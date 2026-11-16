@@ -372,6 +372,184 @@ pub fn has_markdown(fields: &[Field], input: &Value) -> bool {
         .is_some_and(|obj| any(&data_fields(fields), obj))
 }
 
+/// For each of `paths` of `sent` (`body`, `layout.0.copy`), where in `stored` that value was,
+/// if it was. Groups are the same place. A block row is the stored row with the same `id`,
+/// compared as an ID, and the same block type, wherever it sat. A list row has no ID (a
+/// field named `id` in it is just a value), so it's the row at its index while the list keeps
+/// its length. Once rows were added or removed, it's the one stored row whose values match
+/// it, if no other row sent matches them too, and none otherwise: never a row by index once
+/// the counts differ. The values matched are a row's plain fields that `shows` (given a
+/// field's path in `sent`) says the writer reads, as validation stores them; texts and
+/// nested fields aren't compared. Callers pass what was sent, never the validated document,
+/// so every use of it agrees.
+pub fn stored_paths(
+    fields: &[Field],
+    paths: &[&str],
+    sent: &Map<String, Value>,
+    stored: &Map<String, Value>,
+    shows: &dyn Fn(&str) -> bool,
+) -> Vec<Option<String>> {
+    /// For each list sent, by its path in `sent`, the stored row each of its rows is.
+    type Memo = std::collections::HashMap<String, Vec<Option<usize>>>;
+    /// For each of `rows`, sent at `sent_at` for a list of `kind`, the row of `held` it is.
+    fn match_rows(
+        kind: &FieldKind,
+        sent_at: &str,
+        rows: &[Value],
+        held: &[Value],
+        shows: &dyn Fn(&str) -> bool,
+    ) -> Vec<Option<usize>> {
+        use std::collections::HashMap;
+        match kind {
+            FieldKind::Blocks { .. } => {
+                let id = |r: &Value| Uuid::try_parse(r.get("id")?.as_str()?).ok();
+                let mut by_id: HashMap<Uuid, usize> = HashMap::new();
+                for (j, h) in held.iter().enumerate() {
+                    if let Some(u) = id(h) {
+                        by_id.entry(u).or_insert(j);
+                    }
+                }
+                rows.iter()
+                    .map(|r| {
+                        let j = *by_id.get(&id(r)?)?;
+                        (held[j].get("blockType") == r.get("blockType")).then_some(j)
+                    })
+                    .collect()
+            }
+            _ if rows.len() == held.len() => (0..rows.len()).map(Some).collect(),
+            FieldKind::Array { fields, .. } => {
+                let plain: Vec<Field> = fields
+                    .iter()
+                    .filter(|f| {
+                        !matches!(
+                            f.kind,
+                            FieldKind::RichText { .. }
+                                | FieldKind::Group { .. }
+                                | FieldKind::Array { .. }
+                                | FieldKind::Blocks { .. }
+                        ) && shows(&format!("{sent_at}.0.{}", f.name))
+                    })
+                    .cloned()
+                    .collect();
+                // A row's plain values as they'd be stored, as one string to look up by.
+                let key = |row: &Value| -> Option<String> {
+                    let row = row.as_object()?;
+                    let mut values: Map<String, Value> = plain
+                        .iter()
+                        .filter_map(|f| {
+                            let v = row.get(&f.name).filter(|v| !v.is_null())?;
+                            Some((f.name.clone(), v.clone()))
+                        })
+                        .collect();
+                    unpopulate(&plain, &mut values);
+                    normalize(&plain, &mut values);
+                    values.values_mut().for_each(same_numbers);
+                    serde_json::to_string(&values).ok()
+                };
+                let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+                for (j, h) in held.iter().enumerate() {
+                    if let Some(k) = key(h) {
+                        by_key.entry(k).or_default().push(j);
+                    }
+                }
+                let keys: Vec<Option<String>> = rows.iter().map(key).collect();
+                let mut sent_with: HashMap<&str, usize> = HashMap::new();
+                for k in keys.iter().flatten() {
+                    *sent_with.entry(k).or_default() += 1;
+                }
+                keys.iter()
+                    .map(|k| {
+                        let k = k.as_deref()?;
+                        match (sent_with.get(k), by_key.get(k).map(Vec::as_slice)) {
+                            (Some(1), Some([j])) => Some(*j),
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            }
+            _ => vec![None; rows.len()],
+        }
+    }
+    /// Numbers in one form whatever was sent: `1.0` is `1`, as a number field compares them.
+    fn same_numbers(v: &mut Value) {
+        match v {
+            Value::Number(n) => {
+                if let Some(f) = n.as_f64() {
+                    *v = match f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
+                        true => (f as i64).into(),
+                        false => f.into(),
+                    };
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(same_numbers),
+            _ => {}
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        fields: &[Field],
+        keys: &[&str],
+        sent: &Map<String, Value>,
+        stored: &Map<String, Value>,
+        sent_at: &str,
+        at: &str,
+        shows: &dyn Fn(&str) -> bool,
+        memo: &mut Memo,
+    ) -> Option<String> {
+        let (name, rest) = keys.split_first()?;
+        let f = fields.iter().find(|f| f.name == *name)?;
+        let (sent_here, here) = (join(sent_at, name), join(at, name));
+        let held = stored.get(*name)?;
+        let Some((key, rest)) = rest.split_first() else {
+            return Some(here);
+        };
+        match &f.kind {
+            FieldKind::Group { fields } => walk(
+                fields,
+                &keys[1..],
+                sent.get(*name)?.as_object()?,
+                held.as_object()?,
+                &sent_here,
+                &here,
+                shows,
+                memo,
+            ),
+            kind @ (FieldKind::Array { .. } | FieldKind::Blocks { .. }) => {
+                let rows = sent.get(*name)?.as_array()?;
+                let held_rows = held.as_array()?;
+                let i: usize = key.parse().ok()?;
+                let row = rows.get(i)?.as_object()?;
+                let j = memo
+                    .entry(sent_here.clone())
+                    .or_insert_with(|| match_rows(kind, &sent_here, rows, held_rows, shows))
+                    .get(i)
+                    .copied()
+                    .flatten()?;
+                walk(
+                    row_fields(kind, row),
+                    rest,
+                    row,
+                    held_rows[j].as_object()?,
+                    &format!("{sent_here}.{i}"),
+                    &format!("{here}.{j}"),
+                    shows,
+                    memo,
+                )
+            }
+            _ => None,
+        }
+    }
+    let fields = data_fields(fields);
+    let mut memo = Memo::new();
+    paths
+        .iter()
+        .map(|path| {
+            let keys: Vec<&str> = path.split('.').collect();
+            walk(&fields, &keys, sent, stored, "", "", shows, &mut memo)
+        })
+        .collect()
+}
+
 /// The document `validate_document` checks, before defaults: `existing` with `input`
 /// written over it. The row indices in its error paths count rows of this.
 pub fn merged(
@@ -2327,6 +2505,121 @@ mod tests {
         }
         // A populated document is a link's ID, not a polymorphic link.
         assert!(!errs(&f, json!({"link": doc})).is_empty());
+    }
+
+    #[test]
+    fn a_sent_text_finds_the_stored_one_it_replaces() {
+        let text = json!({"name": "copy", "type": "richText"});
+        let f = fields(json!([
+            text,
+            {"name": "meta", "type": "group", "fields": [text]},
+            {"name": "rows", "type": "array", "fields": [text, {"name": "title", "type": "text"}]},
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "a", "fields": [text]}, {"slug": "b", "fields": [text]}
+            ]}
+        ]));
+        let doc = json!({"type": "doc", "content": []});
+        let (x, y) = (
+            "0199d5c4-0000-7000-8000-00000000000a",
+            "0199d5c4-0000-7000-8000-00000000000b",
+        );
+        let row = |title: &str| json!({"title": title, "copy": doc});
+        let stored = json!({"copy": doc, "meta": {"copy": doc}, "rows": [row("one"), row("two")],
+            "layout": [{"id": x, "blockType": "a", "copy": doc}, {"id": y, "blockType": "a", "copy": doc}]});
+        let stored = stored.as_object().unwrap();
+        let at = |sent: Value, path: &str| {
+            stored_paths(&f, &[path], sent.as_object().unwrap(), stored, &|_| true).remove(0)
+        };
+        // A block row by its ID, in any case, wherever it moved; not if its type changed, or
+        // it's new.
+        let layout = json!({"layout": [
+            {"id": y.to_uppercase(), "blockType": "a", "copy": doc},
+            {"id": x, "blockType": "b", "copy": doc},
+            {"blockType": "a", "copy": doc}
+        ]});
+        assert_eq!(
+            at(layout.clone(), "layout.0.copy").as_deref(),
+            Some("layout.1.copy")
+        );
+        assert_eq!(at(layout.clone(), "layout.1.copy"), None);
+        assert_eq!(at(layout, "layout.2.copy"), None);
+        let top = json!({"copy": doc, "meta": {"copy": doc}});
+        assert_eq!(at(top.clone(), "copy").as_deref(), Some("copy"));
+        assert_eq!(at(top, "meta.copy").as_deref(), Some("meta.copy"));
+        // A list row by index while the list keeps its length.
+        let edited = json!({"rows": [row("One"), row("two")]});
+        assert_eq!(at(edited, "rows.0.copy").as_deref(), Some("rows.0.copy"));
+        // Once a row went, by what else it holds, never by index.
+        let deleted = json!({"rows": [row("two")]});
+        assert_eq!(at(deleted, "rows.0.copy").as_deref(), Some("rows.1.copy"));
+        let added = json!({"rows": [row("new"), row("one"), row("two")]});
+        assert_eq!(at(added.clone(), "rows.0.copy"), None);
+        assert_eq!(at(added, "rows.2.copy").as_deref(), Some("rows.1.copy"));
+        // Nothing else tells the rows apart: none of them.
+        let bare = json!({"rows": [{"copy": doc}]});
+        assert_eq!(at(bare, "rows.0.copy"), None);
+        let twins = json!({"rows": [row("two"), row("two"), row("one")]});
+        assert_eq!(at(twins, "rows.0.copy"), None);
+    }
+
+    #[test]
+    fn list_rows_match_on_what_the_writer_reads_as_stored() {
+        let f = fields(json!([{"name": "rows", "type": "array", "fields": [
+            {"name": "id", "type": "text"},
+            {"name": "title", "type": "text"},
+            {"name": "secret", "type": "text"},
+            {"name": "author", "type": "relationship", "relationTo": "authors"},
+            {"name": "when", "type": "date"},
+            {"name": "rank", "type": "number"},
+            {"name": "copy", "type": "richText"},
+            {"name": "other", "type": "richText"}
+        ]}]));
+        let doc = |s: &str| json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": s}]}]});
+        let author = "0199d5c4-0000-7000-8000-00000000000a";
+        // Row `id` values that look like row IDs.
+        let (u, v) = (
+            "0199d5c4-0000-7000-8000-0000000000b1",
+            "0199d5c4-0000-7000-8000-0000000000b2",
+        );
+        let row = |id: &str, title: &str, secret: &str| {
+            json!({"id": id, "title": title, "secret": secret, "author": author,
+                "when": "2026-01-01T00:00:00.000Z", "rank": 1, "copy": doc("c"), "other": doc(title)})
+        };
+        let stored = json!({"rows": [row(u, "a", "s1"), row(v, "b", "s2")]});
+        let stored = stored.as_object().unwrap();
+        // The writer doesn't read `secret`, so what they send there decides nothing.
+        let shows = |path: &str| !path.ends_with(".secret");
+        let at = |sent: Value| {
+            let sent = json!({ "rows": sent });
+            let paths: Vec<String> = (0..sent["rows"].as_array().unwrap().len())
+                .map(|i| format!("rows.{i}.copy"))
+                .collect();
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            stored_paths(&f, &paths, sent.as_object().unwrap(), stored, &shows)
+        };
+        // A field named `id` is a value, not the row's identity: rows sharing one aren't
+        // all that stored row, and a row naming another row's `id` doesn't become it.
+        let dup = |title: &str| {
+            let mut r = row(u, title, "s1");
+            r["other"] = doc("x");
+            r
+        };
+        assert_eq!(
+            at(json!([dup("x"), dup("y"), dup("z")])),
+            vec![None, None, None]
+        );
+        assert_eq!(at(json!([row(v, "a", "s1")])), vec![None]);
+        // As validation would store them: a link ID in upper case, populated or not, a date
+        // in another form and `1.0` for `1` still match; another text in the row and a wrong guess at
+        // `secret` don't count.
+        let mut b = row(v, "b", "guess");
+        b["author"] = json!({"id": author.to_uppercase(), "name": "A"});
+        b["when"] = json!("2026-01-01T00:00:00+00:00");
+        b["rank"] = json!(1.0);
+        b["other"] = doc("edited");
+        assert_eq!(at(json!([b.clone()])), vec![Some("rows.1.copy".into())]);
+        b["secret"] = json!("s2");
+        assert_eq!(at(json!([b])), vec![Some("rows.1.copy".into())]);
     }
 
     #[test]
