@@ -22,12 +22,27 @@ pub enum Rule {
     Bool(bool),
     /// The caller has one of these roles.
     Role(Vec<String>),
-    /// The caller is (or isn't) signed in.
+    /// The caller is (or isn't) signed in. A write rule (create, update, delete, publish)
+    /// admits signed-out callers only when it names `{"signedIn": false}` somewhere
+    /// (`admits_signed_out`), so `true` or a filter alone never opens writes to everyone.
     SignedIn(bool),
     And(Vec<Rule>),
     Or(Vec<Rule>),
     /// A `where` filter the document must match, as written (with shorthand and `$user`).
     Where(Map<String, Value>),
+}
+
+impl Rule {
+    /// Whether the rule names `{"signedIn": false}`, alone or inside `and`/`or`: how a
+    /// write rule opts in to signed-out callers, such as
+    /// `{"or": [{"signedIn": true}, {"signedIn": false}]}` for a public form.
+    pub fn admits_signed_out(&self) -> bool {
+        match self {
+            Rule::SignedIn(false) => true,
+            Rule::And(rules) | Rule::Or(rules) => rules.iter().any(Rule::admits_signed_out),
+            _ => false,
+        }
+    }
 }
 
 impl TryFrom<Value> for Rule {
