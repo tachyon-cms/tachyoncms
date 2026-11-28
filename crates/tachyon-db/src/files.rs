@@ -297,8 +297,9 @@ pub enum Issued {
 /// claim's grace is over, whatever happens to the file. That sweep is what's counted,
 /// while the URL works, so a file given up or cleaned up early still counts. Its name is
 /// numbered against the client's other waiting files in every scope, so a claim by name
-/// finds one. A file issued earlier for the same document under the same name, in any
-/// scope, not yet claimed, is given up: only the newest can be claimed.
+/// finds one. A file issued earlier to the same client for the same document under the
+/// same name, in any scope, not yet claimed, is given up: only their newest can be
+/// claimed. Another client's is theirs to keep.
 pub async fn issue(
     pool: &PgPool,
     f: &NewFile<'_>,
@@ -384,13 +385,16 @@ pub async fn issue(
         let earlier = sqlx::query_scalar!(
             "UPDATE files SET state = 'gone', released_at = now()
              WHERE tenant_id = $1 AND collection_id = $2 AND document_id = $3 AND filename = $4
-               AND state = 'pending' AND issued_to IS NOT NULL AND id <> $5
+               AND state = 'pending' AND issued_to = $6 AND issued_key IS NOT DISTINCT FROM $7
+               AND id <> $5
              RETURNING id",
             DEFAULT_TENANT,
             f.collection_id,
             document,
             row.filename,
             row.id,
+            user,
+            key,
         )
         .fetch_all(&mut *tx)
         .await?;
