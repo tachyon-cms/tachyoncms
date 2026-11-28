@@ -705,6 +705,24 @@ pub(crate) async fn check_rule_roles(
     }
 }
 
+/// The slug of the first schema whose access rules name `role`, if any does.
+pub async fn rules_naming(
+    db: impl sqlx::PgExecutor<'_>,
+    role: &str,
+) -> Result<Option<String>, DbError> {
+    let schemas = sqlx::query_scalar!(
+        r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections
+           WHERE tenant_id = $1 ORDER BY slug"#,
+        DEFAULT_TENANT,
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(schemas
+        .into_iter()
+        .find(|s| tachyon_core::access::named_roles(s).contains(role))
+        .map(|s| s.0.slug))
+}
+
 /// Removes a custom role nobody has and no access rule names.
 pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
@@ -734,20 +752,9 @@ pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
             "Some users have the role `{slug}`. Give them another role first."
         )));
     }
-    let schemas = sqlx::query_scalar!(
-        r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections
-           WHERE tenant_id = $1 ORDER BY slug"#,
-        DEFAULT_TENANT,
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    if let Some(s) = schemas
-        .iter()
-        .find(|s| tachyon_core::access::named_roles(s).contains(slug))
-    {
+    if let Some(s) = rules_naming(&mut *tx, slug).await? {
         return Err(DbError::Refused(format!(
-            "access rules in {} name the role `{slug}`; change them first",
-            s.slug
+            "access rules in {s} name the role `{slug}`; change them first"
         )));
     }
     sqlx::query!(

@@ -295,6 +295,107 @@ async fn managing_users_never_hands_out_more_than_you_hold(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn managing_users_cant_cut_down_or_borrow_a_stronger_role(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    for (slug, content, users) in [
+        ("helper", "read", true),
+        ("lead", "all", true),
+        ("spare", "all", false),
+        ("hr", "read", false),
+        ("reader", "read", false),
+    ] {
+        let role = json!({"slug": slug, "name": slug,
+                          "abilities": {"content": content, "schemas": false, "users": users}});
+        let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    // A rule naming `hr` lets it read what its abilities alone don't say.
+    let files = json!({"slug": "files", "access": {"read": {"role": "hr"}},
+                       "fields": [{"name": "title", "type": "text"}]});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(&files.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    common::add_user(&pool, "lee@example.com", "lead").await;
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    let me = send(&hal, "GET", "/api/auth/me", None).await.json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let me = format!("/api/users/{me}");
+    let vic = common::add_user(&pool, "vic@example.com", "viewer").await;
+    let vic = format!("/api/users/{vic}");
+    let weak =
+        json!({"name": "Lead", "abilities": {"content": "read", "schemas": false, "users": false}});
+    let refused = [
+        send(
+            &hal,
+            "PUT",
+            "/api/admin/roles/lead",
+            Some(&weak.to_string()),
+        )
+        .await,
+        send(&hal, "DELETE", "/api/admin/roles/spare", None).await,
+        send(&hal, "PATCH", &me, Some(r#"{"role": "reader"}"#)).await,
+        send(&hal, "PATCH", &me, Some(r#"{"role": "hr"}"#)).await,
+        send(&hal, "PATCH", &vic, Some(r#"{"role": "hr"}"#)).await,
+        send(
+            &hal,
+            "POST",
+            "/api/users",
+            Some(
+                &json!({"email": "x@example.com", "name": "X", "password": PASSWORD, "role": "hr"})
+                    .to_string(),
+            ),
+        )
+        .await,
+    ];
+    for res in &refused {
+        assert_problem(res, 403);
+    }
+    let lead = send(&admin, "GET", "/api/admin/roles", None).await;
+    let lead = lead.json["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["slug"] == "lead")
+        .unwrap()
+        .clone();
+    assert_eq!(lead["abilities"]["content"], "all", "{lead}");
+    // Roles within reach that no rule names, their own role, and a no-op on themselves.
+    for (url, role) in [(&vic, "reader"), (&vic, "helper"), (&me, "helper")] {
+        let body = json!({"role": role}).to_string();
+        let res = send(&hal, "PATCH", url, Some(&body)).await;
+        assert_eq!(res.status, 200, "{role}: {}", res.json);
+    }
+    let res = send(
+        &hal,
+        "PUT",
+        "/api/admin/roles/reader",
+        Some(&weak.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // An Admin still may do all of it.
+    let res = send(&admin, "PATCH", &vic, Some(r#"{"role": "hr"}"#)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = send(
+        &admin,
+        "PUT",
+        "/api/admin/roles/lead",
+        Some(&weak.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = send(&admin, "DELETE", "/api/admin/roles/spare", None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn only_an_admin_changes_or_deletes_an_admin(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     let helper = json!({"slug": "helper", "name": "Helper",

@@ -110,6 +110,33 @@ pub(crate) fn may_grant(
     }
 }
 
+/// Refuses a caller who isn't an Admin giving `account` (`None` for a new one) `role`:
+/// one able to do more than theirs, any change to their own, or a role some access rule
+/// names, other than their own. Abilities don't show what such a rule lets the role reach.
+async fn may_assign(
+    state: &AppState,
+    principal: &Principal,
+    account: Option<&auth::Account>,
+    role: &str,
+) -> Result<(), ApiError> {
+    may_grant(principal, role, &known_role(state, role).await?)?;
+    if is_admin(principal) {
+        return Ok(());
+    }
+    let me = principal.require()?;
+    if account.is_some_and(|a| a.user_id == me.user_id && a.role != role) {
+        return Err(ApiError::Forbidden(
+            "Only an Admin can change your own role.".into(),
+        ));
+    }
+    if role != me.role && auth::rules_naming(&state.pool, role).await?.is_some() {
+        return Err(ApiError::Forbidden(
+            "Only an Admin can give out a role that access rules name.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// What these routes let the caller change, for `/api/access`: anything when they manage
 /// users, otherwise only their own account (when acting as themselves), never create or
 /// delete. Reading profiles is answered like content: they show wherever linked.
@@ -266,7 +293,7 @@ pub(crate) async fn create(
             Some(&doc),
         ));
     }
-    may_grant(&principal, &role, &known_role(&state, &role).await?)?;
+    may_assign(&state, &principal, None, &role).await?;
     check_new_password(&state, "password", &password, &email).await?;
     let targets = link_targets(&state, &users).await?;
     let prepared = data
@@ -347,7 +374,7 @@ pub(crate) async fn update(
                 "Only an Admin can change a role.".into(),
             ));
         }
-        may_grant(&principal, role, &known_role(&state, role).await?)?;
+        may_assign(&state, &principal, Some(&current), role).await?;
     }
     let email = text(&account, "email")?.map(str::trim);
     if let Some(email) = email {
