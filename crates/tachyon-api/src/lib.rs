@@ -175,6 +175,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     let collections = tachyon_db::collections::list(&pool).await?;
     let heal = pool.clone();
     tokio::spawn(async move {
+        // And drops any a new collection's change built before it was cut short.
+        if let Err(error) = tachyon_db::indexes::drop_orphans(&heal).await {
+            tracing::warn!(%error, "couldn't drop indexes left by an unfinished change");
+        }
         for c in collections {
             if let Err(error) = tachyon_db::indexes::reconcile_indexes(&heal, c.id).await {
                 tracing::warn!(%error, collection = %c.schema.slug, "couldn't build indexes");

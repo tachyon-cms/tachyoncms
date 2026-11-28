@@ -755,6 +755,108 @@ async fn serving_cuts_off_long_statements_but_not_schema_changes(pool: PgPool) {
     assert_eq!(built, 3, "the unique index and both filter indexes");
 }
 
+/// Inserts a document into `collection` on a connection of its own that gives up after
+/// half a second waiting for a lock.
+async fn insert_quickly(pool: &PgPool, collection: Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '500ms'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         VALUES (gen_random_uuid(), $1, $2, 'published', '{}')",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(collection)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn building_unique_indexes_never_holds_up_other_collections(pool: PgPool) {
+    let other = collections::create(&pool, &schema(json!({"slug": "other", "fields": []})))
+        .await
+        .unwrap()
+        .id;
+    let posts_id = collections::create(&pool, &posts(json!([{"name": "title", "type": "text"}])))
+        .await
+        .unwrap()
+        .id;
+    // A writer mid-transaction keeps any index build on `documents` waiting.
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         VALUES (gen_random_uuid(), $1, $2, 'published', '{}')",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(other)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+
+    // A new collection's unique index, then an existing one's.
+    let unique = || posts(json!([{"name": "title", "type": "text", "unique": true}]));
+    let new = {
+        let (pool, mut s) = (pool.clone(), unique());
+        s.slug = "pages".into();
+        tokio::spawn(async move { tachyon_db::schema_change::create(&pool, &s).await })
+    };
+    let changed = {
+        let (pool, s) = (pool.clone(), unique());
+        tokio::spawn(async move { apply(&pool, "posts", &s, &Renames::new(), true).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !new.is_finished() && !changed.is_finished(),
+        "the builds are waiting"
+    );
+    insert_quickly(&pool, other).await.unwrap();
+    insert_quickly(&pool, posts_id).await.unwrap();
+
+    writer.commit().await.unwrap();
+    new.await.unwrap().unwrap();
+    changed.await.unwrap().unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_cut_short_leaves_no_index_behind(pool: PgPool) {
+    collections::create(&pool, &posts(json!([{"name": "title", "type": "text"}])))
+        .await
+        .unwrap();
+    let count = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE indexname LIKE 'documents_uq_%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = count().await;
+    // Refused after its index was built: duplicates need sorting out first.
+    for title in ["a", "a"] {
+        let doc = Prepared::plain(json!({"title": title}).as_object().unwrap().clone());
+        let id = collections::get_by_slug(&pool, "posts").await.unwrap().id;
+        documents::insert(&pool, id, 1, None, &doc).await.unwrap();
+    }
+    let unique = posts(json!([{"name": "title", "type": "text", "unique": true}]));
+    let err = apply(&pool, "posts", &unique, &Renames::new(), true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ChangeError::Duplicates(_)), "{err:?}");
+    assert_eq!(count().await, before, "the refused change's index is gone");
+
+    // A new collection's, built for a create that never committed, goes at the next sweep.
+    let ghost = Uuid::now_v7();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE UNIQUE INDEX documents_uq_ghost ON documents ((published->>'x')) \
+         WHERE collection_id = '{ghost}'::uuid AND deleted_at IS NULL"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    tachyon_db::indexes::drop_orphans(&pool).await.unwrap();
+    assert_eq!(count().await, before, "the orphan is gone");
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_new_collection_is_unique_from_its_first_write(pool: PgPool) {
     let c = tachyon_db::schema_change::create(

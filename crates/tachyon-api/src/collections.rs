@@ -24,7 +24,7 @@ use tachyon_db::DbError;
 use tachyon_db::collections::{self, Collection};
 use tachyon_db::indexes::reconcile_indexes;
 use tachyon_db::jobs::{self, Job, NewJob};
-use tachyon_db::schema_change::{self, ChangeError};
+use tachyon_db::schema_change::{self, ChangeError, Prebuilt, Save};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -659,35 +659,69 @@ pub(crate) async fn run_job(state: &AppState, job: &Job) -> Result<(), JobError>
     if leased.lost() {
         return Ok(());
     }
-    let (mut tx, result, changed) = if job.kind == SCHEMA_PREVIEW {
-        let p = schema_change::preview(&state.pool, slug, &schema, &req.renames)
+    // A change's unique indexes are built before its transaction, and dropped unless it
+    // commits (see `schema_change::prebuild`).
+    let built = match job.kind == SCHEMA_PREVIEW {
+        true => Prebuilt::default(),
+        false => {
+            let save = Save {
+                slug,
+                schema: &schema,
+                renames: &req.renames,
+                new: false,
+            };
+            schema_change::prebuild(&state.pool, &[save])
+                .await
+                .map_err(db)?
+        }
+    };
+    let committed = async {
+        let (mut tx, result, changed) = if job.kind == SCHEMA_PREVIEW {
+            let p = schema_change::preview(&state.pool, slug, &schema, &req.renames)
+                .await
+                .map_err(change)?;
+            if leased.lost() {
+                return Ok(None);
+            }
+            let tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
+            (tx, json!(p), None)
+        } else {
+            let mut tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
+            let (c, p) = schema_change::apply_in(&mut tx, slug, &schema, &req.renames, req.confirm)
+                .await
+                .map_err(change)?;
+            let result = json!({ "collection": to_json(&c), "preview": p });
+            (tx, result, Some(c.id))
+        };
+        drop(leased);
+        if !jobs::complete_with(&mut tx, job, Some(&result))
             .await
-            .map_err(change)?;
-        if leased.lost() {
+            .map_err(db)?
+        {
+            // Another worker took the job over, and its run is the one that counts. Rolled
+            // back now, not when the connection is next used, so the takeover's wait on
+            // these locks ends here.
+            tx.rollback().await.map_err(|e| db(e.into()))?;
+            return Ok(None);
+        }
+        tx.commit().await.map_err(|e| db(e.into()))?;
+        Ok(Some(changed))
+    }
+    .await;
+    let changed = match committed {
+        Ok(Some(changed)) => {
+            drop(built);
+            changed
+        }
+        Ok(None) => {
+            built.discard().await;
             return Ok(());
         }
-        let tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
-        (tx, json!(p), None)
-    } else {
-        let mut tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
-        let (c, p) = schema_change::apply_in(&mut tx, slug, &schema, &req.renames, req.confirm)
-            .await
-            .map_err(change)?;
-        let result = json!({ "collection": to_json(&c), "preview": p });
-        (tx, result, Some(c.id))
+        Err(e) => {
+            built.discard().await;
+            return Err(e);
+        }
     };
-    drop(leased);
-    if !jobs::complete_with(&mut tx, job, Some(&result))
-        .await
-        .map_err(db)?
-    {
-        // Another worker took the job over, and its run is the one that counts. Rolled
-        // back now, not when the connection is next used, so the takeover's wait on these
-        // locks ends here.
-        tx.rollback().await.map_err(|e| db(e.into()))?;
-        return Ok(());
-    }
-    tx.commit().await.map_err(|e| db(e.into()))?;
     if let Some(id) = changed {
         // As the route does, though the change is saved and its result kept already.
         let indexed = reconcile_indexes(&state.pool, id).await;
