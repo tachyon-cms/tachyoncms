@@ -1021,11 +1021,21 @@ mod cross {
         let w = world(&pool).await;
         let lookup = |slug: &str| w.schemas.iter().find(|s| s.slug == slug).cloned();
         let posts = w.schemas.iter().find(|s| s.slug == "posts").unwrap();
-        let qs = "where[author.name][equals]=Ann";
-        let f =
-            parse_filter_with(&posts.fields, &parse_query(qs).unwrap()["where"], &lookup).unwrap();
+        let found = async |qs: &str| {
+            let f = parse_filter_with(&posts.fields, &parse_query(qs).unwrap()["where"], &lookup)
+                .unwrap();
+            let mut found = titles(&pool, w.posts, q(Some(&f), None)).await;
+            found.sort();
+            found
+        };
         let none: Vec<String> = Vec::new();
-        assert_eq!(titles(&pool, w.posts, q(Some(&f), None)).await, none);
+        assert_eq!(found("where[author.name][equals]=Ann").await, none);
+        // Every author counts as unreadable, so a negative matches every post alike and
+        // tells nothing about any author's name.
+        let mut every = titles(&pool, w.posts, q(None, None)).await;
+        every.sort();
+        assert_eq!(found("where[author.name][not_equals]=Ann").await, every);
+        assert_eq!(found("where[author.name][not_equals]=Nobody").await, every);
     }
 
     /// Puts `guards` on every relationship the filter crosses, at any depth.

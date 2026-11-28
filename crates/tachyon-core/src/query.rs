@@ -115,7 +115,8 @@ impl Filter {
 /// Which linked documents a filter may see through a relationship.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Guards {
-    /// None yet, as parsed: nothing linked matches, so a filter nobody guarded fails closed.
+    /// None yet, as parsed: every linked document counts as unreadable, so a filter nobody
+    /// guarded fails closed. A negative such as `not_equals` then matches every document.
     Unset,
     /// Every linked document, in its published copy (see `Filter::unguarded`).
     Unguarded,
