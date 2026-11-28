@@ -15,6 +15,12 @@ use crate::schema::{
 /// of thousands of stray keys can't make an error list as large as itself.
 const MAX_UNKNOWN: usize = 100;
 
+/// How many errors one document lists before the rest are left out, so a body of millions
+/// of bad rows can't make an answer many times its size. Lists stop being checked once
+/// past it, so the rest are never built.
+const MAX_ERRORS: usize = 1000;
+const MORE_ERRORS: &str = "and more errors, not listed";
+
 const DATE: &[BorrowedFormatItem<'_>] = format_description!("[year]-[month]-[day]");
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -96,6 +102,12 @@ pub fn validate_document_in(
         }
     }
     errors.extend(nul);
+    // Past the cap only when a list stopped early, so some are left out. No path: one
+    // could name a field the caller can't read.
+    if errors.len() > MAX_ERRORS {
+        errors.truncate(MAX_ERRORS);
+        errors.push(error(String::new(), MORE_ERRORS));
+    }
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -603,6 +615,9 @@ pub(crate) fn check_value(
             check_row_count(items.len(), *min_rows, *max_rows, path, errors);
             // `scalar_error` ignores `has_many`, so it checks one element.
             for (i, item) in items.iter().enumerate() {
+                if errors.len() > MAX_ERRORS {
+                    break;
+                }
                 if let Some(message) = scalar_error(&f.kind, item) {
                     errors.push(error(format!("{path}.{i}"), &message));
                 }
@@ -635,6 +650,9 @@ pub(crate) fn check_value(
         ) => {
             check_row_count(rows.len(), *min_rows, *max_rows, path, errors);
             for (i, row) in rows.iter().enumerate() {
+                if errors.len() > MAX_ERRORS {
+                    break;
+                }
                 let row_path = format!("{path}.{i}");
                 match row {
                     Value::Object(obj) => check_object(
@@ -661,7 +679,12 @@ pub(crate) fn check_value(
             let limit = |n: &Option<u32>| n.map(|n| n as usize);
             check_row_count(rows.len(), limit(min_rows), limit(max_rows), path, errors);
             let mut seen = std::collections::HashSet::new();
+            // The first row of an unknown type lists the types; the rest point to it.
+            let mut listed: Option<String> = None;
             for (i, row) in rows.iter().enumerate() {
+                if errors.len() > MAX_ERRORS {
+                    break;
+                }
                 let row_path = format!("{path}.{i}");
                 let Value::Object(obj) = row else {
                     errors.push(error(row_path, "expected an object"));
@@ -686,15 +709,21 @@ pub(crate) fn check_value(
                     Some(t) => match t.as_str().and_then(|slug| f.kind.block(slug)) {
                         Some(block) => block,
                         None => {
-                            let slugs: Vec<&str> = blocks
-                                .iter()
-                                .filter_map(BlockSource::def)
-                                .map(|b| b.slug.as_str())
-                                .collect();
-                            errors.push(error(
-                                format!("{row_path}.blockType"),
-                                &format!("expected one of: {}", slugs.join(", ")),
-                            ));
+                            let message = match &listed {
+                                Some(first) => {
+                                    format!("expected one of the types listed for {first}")
+                                }
+                                None => {
+                                    let slugs: Vec<&str> = blocks
+                                        .iter()
+                                        .filter_map(BlockSource::def)
+                                        .map(|b| b.slug.as_str())
+                                        .collect();
+                                    listed = Some(row_path.clone());
+                                    format!("expected one of: {}", slugs.join(", "))
+                                }
+                            };
+                            errors.push(error(format!("{row_path}.blockType"), &message));
                             continue;
                         }
                     },
@@ -1484,8 +1513,50 @@ mod tests {
         // Linear work is well under a second even in a debug build; keys times errors took
         // many seconds.
         assert!(start.elapsed() < std::time::Duration::from_secs(3));
-        assert_eq!(got.len(), 100_000 + MAX_UNKNOWN + 1);
-        assert!(got.contains(&e("links.99999.url", "expected text")));
+        // The rows fill the list up to the cap, beside the unknown keys.
+        assert_eq!(got.len(), MAX_ERRORS + 1);
+        assert!(got.contains(&e("k00100", "unknown field, and 899 more not listed")));
+        assert!(got.contains(&e("links.0.url", "expected text")));
+        assert_eq!(got[MAX_ERRORS], e("", MORE_ERRORS));
+    }
+
+    #[test]
+    fn a_body_of_millions_of_bad_rows_is_refused_with_a_short_list() {
+        // About 10 MiB of `1,` rows: each list kind used to answer one error a row,
+        // gigabytes of them.
+        let f = fields(json!([
+            {"name": "rows", "type": "array", "fields": [{"name": "a", "type": "text"}]},
+            {"name": "tags", "type": "text", "hasMany": true},
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "hero", "fields": [{"name": "t", "type": "text", "required": true}]},
+                {"slug": "quote", "fields": []}]}
+        ]));
+        for key in ["rows", "tags", "layout"] {
+            let mut input = Map::new();
+            input.insert(key.into(), Value::Array(vec![json!(1); 5_000_000]));
+            let start = std::time::Instant::now();
+            let got = errs(&f, Value::Object(input));
+            assert!(start.elapsed() < std::time::Duration::from_secs(3), "{key}");
+            assert_eq!(got.len(), MAX_ERRORS + 1, "{key}");
+            assert_eq!(got[MAX_ERRORS], e("", MORE_ERRORS), "{key}");
+        }
+        // Each bad row of a block list says what's wrong; only the first lists the types.
+        let rows = vec![json!({"blockType": "nope"}); 5_000_000];
+        let got = errs(&f, json!({"layout": rows}));
+        assert_eq!(got.len(), MAX_ERRORS + 1);
+        assert_eq!(
+            got[0],
+            e("layout.0.blockType", "expected one of: hero, quote")
+        );
+        assert_eq!(
+            got[1],
+            e(
+                "layout.1.blockType",
+                "expected one of the types listed for layout.0"
+            )
+        );
+        let rows = vec![json!({"blockType": "hero"}); 5_000_000];
+        assert_eq!(errs(&f, json!({"layout": rows})).len(), MAX_ERRORS + 1);
     }
 
     #[test]
