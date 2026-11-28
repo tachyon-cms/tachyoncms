@@ -190,8 +190,9 @@ fn shown(
         return Ok(None);
     }
     let caller = access.caller();
+    let lookup = |slug: &str| access.lookup(slug);
     let show = |c: &Collection| Collection {
-        schema: sqlx::types::Json(access::shown_schema(&c.schema, &caller)),
+        schema: sqlx::types::Json(access::shown_schema(&c.schema, &caller, &lookup)),
         ..c.clone()
     };
     let mut out: Vec<Collection> = all

@@ -408,3 +408,118 @@ async fn schemas_show_each_caller_only_what_they_can_read(pool: PgPool) {
     }
     assert_problem(&get(&anon, None, "/api/admin/collections").await, 401);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_shown_schema_names_nothing_the_caller_cant_read(pool: PgPool) {
+    let admin = common::admin_app(pool.clone()).await;
+    let ed = json!({"read": {"role": "editor"}});
+    let post = |admin: &axum::Router, uri: &str, body: serde_json::Value| {
+        let (admin, uri) = (admin.clone(), uri.to_owned());
+        async move {
+            let res = send(&admin, "POST", &uri, Some(&body.to_string())).await;
+            assert_eq!(res.status, 201, "{}", res.json);
+        }
+    };
+    post(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "authors", "fields": [{"name": "name", "type": "text"}]}),
+    )
+    .await;
+    post(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "media", "upload": true, "fields": []}),
+    )
+    .await;
+    post(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "payroll", "access": ed, "fields": [
+            {"name": "amount", "type": "number"},
+            {"name": "post", "type": "relationship", "relationTo": "authors"}
+        ]}),
+    )
+    .await;
+    let posts = json!({
+        "slug": "posts",
+        "url": "/blog/{slug}",
+        "defaultPopulate": {"title": true, "secret": true},
+        "fields": [
+            {"type": "row", "fields": [
+                {"name": "title", "type": "text", "admin": {"condition": {"field": "secret", "equals": "x"}}},
+                {"name": "secret", "type": "text", "access": ed}
+            ]},
+            {"name": "slug", "type": "slug", "from": "secret"},
+            {"name": "author", "type": "relationship", "relationTo": "authors"},
+            {"name": "pay", "type": "relationship", "relationTo": "payroll"},
+            {"name": "either", "type": "relationship", "relationTo": ["authors", "payroll"]},
+            {"name": "pic", "type": "upload", "relationTo": "media",
+             "filterOptions": {"mimeType": {"like": "image"}}},
+            {"name": "authorName", "type": "text", "virtual": "author.name"},
+            {"name": "payAmount", "type": "number", "virtual": "pay.amount"},
+            {"name": "body", "type": "richText", "relationTo": ["authors", "payroll"]}
+        ]
+    });
+    post(&admin, "/api/admin/collections", posts.clone()).await;
+    let authors = json!({"schema": {"slug": "authors", "fields": [
+        {"name": "name", "type": "text"},
+        {"name": "posts", "type": "join", "collection": "posts", "on": "author",
+         "where": {"secret": {"equals": "x"}}, "defaultSort": "secret"},
+        {"name": "pays", "type": "join", "collection": "payroll", "on": "post"}
+    ]}});
+    let res = send(
+        &admin,
+        "PUT",
+        "/api/admin/collections/authors",
+        Some(&authors.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+
+    let viewer = common::app_as(&pool, "v@example.com", "viewer").await;
+    let shown = |slug: &'static str| {
+        let viewer = viewer.clone();
+        async move {
+            let res = send(
+                &viewer,
+                "GET",
+                &format!("/api/admin/collections/{slug}"),
+                None,
+            )
+            .await;
+            assert_eq!(res.status, 200, "{}", res.json);
+            res.json["schema"].clone()
+        }
+    };
+    let p = shown("posts").await;
+    assert_eq!(
+        p,
+        json!({"slug": "posts", "kind": "collection", "fields": [
+            {"type": "row", "fields": [{"name": "title", "type": "text"}]},
+            {"name": "slug", "type": "slug"},
+            {"name": "author", "type": "relationship", "relationTo": "authors"},
+            {"name": "either", "type": "relationship", "relationTo": ["authors"]},
+            {"name": "pic", "type": "upload", "relationTo": "media"},
+            {"name": "authorName", "type": "text", "virtual": "author.name"},
+            {"name": "body", "type": "richText", "relationTo": ["authors"]}
+        ]})
+    );
+    let a = shown("authors").await;
+    assert_eq!(
+        a["fields"],
+        json!([
+            {"name": "name", "type": "text"},
+            {"name": "posts", "type": "join", "collection": "posts", "on": "author"}
+        ])
+    );
+    // Only the fields stored, none of those an upload collection adds.
+    assert_eq!(shown("media").await["fields"], json!([]));
+    // Those who may change schemas still see them as saved.
+    let res = send(&admin, "GET", "/api/admin/collections/posts", None).await;
+    assert_eq!(res.json["schema"]["url"], "/blog/{slug}");
+    assert_eq!(
+        res.json["schema"]["fields"][0]["fields"][1]["name"],
+        "secret"
+    );
+}
