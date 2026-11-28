@@ -10,12 +10,14 @@
 //!
 //! Lock order, for every transaction that takes the numbering lock of a collection and
 //! scope (`free_name`, `names_taken_in`): the documents' rows, then the files' rows, then
-//! the numbering locks in scope order. Rows written after a numbering lock are only those
-//! of the documents and files already held, the versions of those files, a new file's own
-//! row and the jobs queued; whoever else locks those versions (a size job) holds the
-//! document first, so waits before it. A trash or version restore (`renumber_in`) locks
-//! the document, then its files, then numbers; a size job
-//! locks the documents, versions and file (`lock_for_size_in`) before `names_taken_in`; a
+//! the numbering locks in scope order. Rows written after a numbering lock are those of
+//! the documents and files already held, the versions of those files, a new file's own
+//! row and the jobs queued, with one exception: a trash or version restore (`renumber_in`)
+//! locks the document, then its files, then numbers, and then records a version whose
+//! prune drops older ones and locks their files (`release_in`), rows it didn't hold. Only a
+//! size job holds such a file's rows while it numbers: it locks the documents, versions and
+//! file (`lock_for_size_in`), then only tries the numbering lock
+//! (`try_numbering_lock_in`), deferring when it's held, before `names_taken_in`; a
 //! claim (`settle_in`) locks its pending file first; `issue` locks the pending files it
 //! may give up first; `reserve` locks no row. Document writes, deletes and folder moves
 //! take no numbering lock.
@@ -220,6 +222,22 @@ pub async fn names_taken_in(
     .await?
     .into_iter()
     .collect())
+}
+
+/// Takes the numbering lock `names_taken_in` takes for file `id`, only if no one holds it:
+/// false when someone does. For a write that already holds rows a numbering lock's holder
+/// may wait on.
+pub async fn try_numbering_lock_in(tx: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT pg_try_advisory_xact_lock(
+                      hashtextextended('files:' || collection_id || ':' || scope, 0)) AS "got!"
+           FROM files WHERE tenant_id = $1 AND id = $2"#,
+        DEFAULT_TENANT,
+        id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(true))
 }
 
 /// The first `n` at which each of `names`, `numbered` by it (as they are at 0), is free for

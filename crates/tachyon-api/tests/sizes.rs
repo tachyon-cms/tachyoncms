@@ -1483,6 +1483,49 @@ async fn a_restore_racing_a_size_job_never_deadlocks(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_size_write_never_waits_on_a_held_numbering_lock(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated(&pool, &d).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({}),
+    )
+    .await;
+    let image = png(fixtures::gradient(200, 100));
+    let res = post(&app, "/api/images", &image, "a.png", None).await;
+    let id = res.json["id"].as_str().unwrap().to_owned();
+    let file = held(&pool, &id).await;
+    until_waiting(&gate, 1).await;
+    // As a restore holds it while its version's prune locks files: the job, holding the
+    // file, must not wait on it.
+    let mut restore = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('files:' || collection_id || ':' || scope, 0))
+         FROM files WHERE id = $1",
+    )
+    .bind(file)
+    .execute(&mut *restore)
+    .await
+    .unwrap();
+    gate.open.send_replace(true);
+    until("the job defers", async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM jobs WHERE kind = 'image_sizes'
+               AND (payload->>'deferred')::int >= 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            >= 1
+    })
+    .await;
+    restore.commit().await.unwrap();
+    until("the job is done", async || jobs_in(&pool, "done").await == 1).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_restored_versions_file_keeps_clear_of_other_files(pool: PgPool) {
     let d = dirs();
     let app = admin(&pool, &d, 1).await;
