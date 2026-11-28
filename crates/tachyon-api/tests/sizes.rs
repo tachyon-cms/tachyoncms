@@ -1487,3 +1487,56 @@ async fn a_restored_versions_file_keeps_clear_of_other_files(pool: PgPool) {
     let (status, _, body) = fetch(&app, &squatter.json["url"]).await;
     assert_eq!((status, body), (StatusCode::OK, small));
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_numbered_size_keeps_its_number_when_made_again(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 40, "height": 30}]}),
+        json!({}),
+    )
+    .await;
+    let red = DynamicImage::ImageRgb8(RgbImage::from_pixel(200, 150, Rgb([255, 0, 0])));
+    let first = post(
+        &app,
+        "/api/images?wait=true",
+        &png(red.clone()),
+        "logo.png",
+        None,
+    )
+    .await;
+    let bmp = fixtures::encoded(&red, image::ImageFormat::Bmp);
+    let second = post(&app, "/api/images?wait=true", &bmp, "logo.bmp", None).await;
+    let thumb = second.json["sizes"]["thumb"].clone();
+    assert_eq!(thumb["filename"], "logo-40x30-1.png", "{thumb}");
+    // The name it kept apart from is free again, and one of its objects is lost.
+    let a = first.json["id"].as_str().unwrap();
+    ok(&app, "DELETE", &format!("/api/images/{a}"), None).await;
+    let id = second.json["id"].as_str().unwrap();
+    let file = files::get(&pool, held(&pool, id).await).await.unwrap();
+    let dir = d.root.join(file.key.rsplit_once('/').unwrap().0);
+    let lost = dir.join("logo-40x30-1.webp");
+    std::fs::remove_file(&lost).unwrap();
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'image_sizes' AND state = 'queued'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    until("the verify runs are done", async || {
+        jobs_in(&pool, "done").await == 4
+    })
+    .await;
+    assert!(lost.exists(), "made again under its own name");
+    let doc = ok(&app, "GET", &format!("/api/images/{id}"), None).await;
+    assert_eq!(
+        doc["sizes"]["thumb"]["filename"], "logo-40x30-1.png",
+        "{doc}"
+    );
+    assert_eq!(
+        doc["sizes"]["thumb"]["formats"]["webp"]["filename"],
+        "logo-40x30-1.webp"
+    );
+    serves(&app, &doc["sizes"]["thumb"]).await;
+}

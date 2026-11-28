@@ -445,6 +445,12 @@ impl Write<'_> {
     ) -> Result<bool, JobError> {
         let pool = &self.state.pool;
         // Made again (a verify run), its own objects don't count as another size's.
+        let had: Vec<String> = self
+            .known
+            .iter()
+            .filter(|(_, (owner, _))| owner == name)
+            .map(|(n, _)| n.clone())
+            .collect();
         self.known.retain(|_, (owner, _)| owner != name);
         for _ in 0..STORE_TRIES {
             let (entry, objects) = match made {
@@ -456,7 +462,7 @@ impl Write<'_> {
                 ),
                 Some(m) => {
                     let (entry, objects) = self.shared(name, named(m, name, &self.filename));
-                    self.apart(id, entry, objects).await?
+                    self.apart(id, entry, objects, &had).await?
                 }
             };
             let keys: Vec<String> = objects
@@ -592,23 +598,49 @@ impl Write<'_> {
 
     /// `entry` and `objects` of a size of file `id` with each object's name numbered
     /// (`a-640x400-1.webp`), at the first number free for all, when another file is
-    /// already served under one: the file route would serve either for it.
+    /// already served under one: the file route would serve either for it. A size made
+    /// again keeps the number it `had` while that's free, so its URLs don't change.
     async fn apart(
         &self,
         id: Uuid,
         mut entry: Value,
         mut objects: Vec<(String, PathBuf, String)>,
+        had: &[String],
     ) -> Result<(Value, Vec<(String, PathBuf, String)>), JobError> {
         if objects.is_empty() {
             return Ok((entry, objects));
         }
         let mine: Vec<String> = objects.iter().map(|(n, _, _)| n.clone()).collect();
+        let kept = had.iter().find_map(|h| {
+            let n = h.rsplit_once('.').map_or(h.as_str(), |(stem, _)| stem);
+            let n: u32 = n.rsplit_once('-')?.1.parse().ok()?;
+            (n > 0 && numbered(&mine[0], n) == *h).then_some(n)
+        });
+        let numbered_by = |n: u32| -> Vec<String> {
+            mine.iter()
+                .map(|m| match n {
+                    0 => m.clone(),
+                    n => numbered(m, n),
+                })
+                .collect()
+        };
         // Only a look: the write checks again under the numbering lock.
         let others: HashSet<String> = self.known.keys().cloned().collect();
         let mut tx = self.state.pool.begin().await.map_err(retry)?;
-        let n = files::free_number_in(&mut tx, id, &mine, &others)
-            .await
-            .map_err(retry)?;
+        let n = match kept {
+            Some(k)
+                if numbered_by(k).iter().all(|m| !others.contains(m))
+                    && files::names_taken_in(&mut tx, id, &numbered_by(k))
+                        .await
+                        .map_err(retry)?
+                        .is_empty() =>
+            {
+                k
+            }
+            _ => files::free_number_in(&mut tx, id, &mine, &others)
+                .await
+                .map_err(retry)?,
+        };
         drop(tx);
         if n == 0 {
             return Ok((entry, objects));
