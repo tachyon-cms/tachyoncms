@@ -129,6 +129,9 @@ impl Wanted {
 pub async fn reconcile_indexes(pool: &PgPool, collection_id: Uuid) -> Result<(), DbError> {
     let key = i64::from_le_bytes(collection_id.as_bytes()[..8].try_into().expect("8 bytes"));
     let mut conn = pool.acquire().await?;
+    // The lock is the session's: if this future is dropped before the unlock, the connection
+    // must end rather than go back to the pool still holding it.
+    conn.close_on_drop();
     sqlx::query!("SELECT pg_advisory_lock($1)", key)
         .fetch_one(&mut *conn)
         .await?;

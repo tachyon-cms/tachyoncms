@@ -255,9 +255,16 @@ async fn a_cancelled_reconcile_releases_its_lock(pool: PgPool) {
         .execute(&mut *writer)
         .await
         .unwrap();
+    // A pool that keeps idle connections, as the server's does: the test pool closes them
+    // after a second, which would release a leaked lock by itself.
+    let keeping = sqlx::postgres::PgPoolOptions::new()
+        .idle_timeout(None)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
     let cancelled = tokio::time::timeout(
         std::time::Duration::from_millis(300),
-        reconcile_indexes(&pool, c.id),
+        reconcile_indexes(&keeping, c.id),
     )
     .await;
     assert!(cancelled.is_err(), "the build should still be waiting");
@@ -266,6 +273,7 @@ async fn a_cancelled_reconcile_releases_its_lock(pool: PgPool) {
     let key = i64::from_le_bytes(c.id.as_bytes()[..8].try_into().unwrap());
     let mut free = false;
     for _ in 0..100 {
+        // From the test pool, so never the reconcile's connection, which already holds it.
         free = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(key)
             .fetch_one(&pool)
