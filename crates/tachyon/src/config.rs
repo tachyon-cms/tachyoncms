@@ -234,6 +234,7 @@ fn byte_size(text: &str) -> Option<u64> {
 
 /// Can files be made in `dir`, and by nobody else? Creates it, private, if missing. Uploads
 /// are spooled here, so a spool another user can write to could have them read or swapped.
+/// A symbolic link is refused rather than followed, since what it points at can change.
 fn check_writable(dir: &std::path::Path) -> Result<(), String> {
     let bad =
         |e: std::io::Error| format!("uploads.temp_dir: can't write to {}: {e}", dir.display());
@@ -242,35 +243,49 @@ fn check_writable(dir: &std::path::Path) -> Result<(), String> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
     make.create(dir).map_err(bad)?;
-    let probe = dir.join(format!(".tachyon-probe-{}", std::process::id()));
-    std::fs::write(&probe, b"").map_err(bad)?;
-    #[cfg(unix)]
-    let owned = {
-        use std::os::unix::fs::MetadataExt;
-        // The probe belongs to the user the server runs as.
-        let (spool, me) = (std::fs::metadata(dir), std::fs::metadata(&probe));
-        spool
-            .and_then(|s| me.map(|m| (s, m)))
-            .map(|(s, m)| (s.uid() == m.uid(), s.mode()))
-    };
-    std::fs::remove_file(&probe).map_err(bad)?;
-    #[cfg(unix)]
-    {
-        let (mine, mode) = owned.map_err(bad)?;
-        if !mine {
-            return Err(format!(
-                "uploads.temp_dir: {} belongs to another user; make it the server's own, or set temp_dir to a directory that is",
-                dir.display()
-            ));
-        }
-        if mode & 0o022 != 0 {
-            return Err(format!(
-                "uploads.temp_dir: {} can be written by other users; run `chmod go-w {}` or set temp_dir to a private directory",
-                dir.display(),
-                dir.display()
-            ));
-        }
+    let found = std::fs::symlink_metadata(dir).map_err(bad)?;
+    if found.file_type().is_symlink() {
+        return Err(format!(
+            "uploads.temp_dir: {} is a symbolic link; set temp_dir to the directory itself",
+            dir.display()
+        ));
     }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::mode(&found) & 0o022 != 0 {
+        return Err(format!(
+            "uploads.temp_dir: {} can be written by other users; run `chmod go-w {}` or set temp_dir to a private directory",
+            dir.display(),
+            dir.display()
+        ));
+    }
+    // A new file of a name nobody can guess, never one already there, nor through a link:
+    // it belongs to the user the server runs as, which std has no other way to ask.
+    let mut probe = std::fs::OpenOptions::new();
+    probe.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut probe, 0o600);
+    let name = {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        format!(".tachyon-probe-{:016x}", h.finish())
+    };
+    let path = dir.join(name);
+    let file = probe.open(&path).map_err(bad)?;
+    let me = file.metadata();
+    drop(file);
+    std::fs::remove_file(&path).map_err(bad)?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::uid(&me.map_err(bad)?)
+        != std::os::unix::fs::MetadataExt::uid(&found)
+    {
+        return Err(format!(
+            "uploads.temp_dir: {} belongs to another user; make it the server's own, or set temp_dir to a directory that is",
+            dir.display()
+        ));
+    }
+    #[cfg(not(unix))]
+    me.map_err(bad)?;
     Ok(())
 }
 
@@ -1380,6 +1395,32 @@ mod tests {
         }
         std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o755)).unwrap();
         super::check_writable(&spool).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_spool_check_follows_no_links() {
+        let root = std::env::temp_dir().join(format!("tachyon-links-{}", std::process::id()));
+        let spool = root.join("spool");
+        super::check_writable(&spool).unwrap();
+        // A link to a private directory is still refused: what it points at can change.
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&spool, &link).unwrap();
+        let err = super::check_writable(&link).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "uploads.temp_dir: {} is a symbolic link; set temp_dir to the directory itself",
+                link.display()
+            )
+        );
+        // A link planted where an older server put its probe isn't followed.
+        let target = root.join("planted");
+        let planted = spool.join(format!(".tachyon-probe-{}", std::process::id()));
+        std::os::unix::fs::symlink(&target, &planted).unwrap();
+        super::check_writable(&spool).unwrap();
+        assert!(!target.exists(), "the probe wrote through a planted link");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
