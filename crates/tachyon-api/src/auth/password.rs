@@ -45,7 +45,7 @@ impl Hasher {
 
     /// A turn at the gate, or a 429 when none comes within `HASH_WAIT`. It's moved into the
     /// blocking work, so a request dropped meanwhile can't give it back early.
-    async fn turn(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+    pub(crate) async fn turn(&self) -> Result<OwnedSemaphorePermit, ApiError> {
         match tokio::time::timeout(HASH_WAIT, self.gate.clone().acquire_owned()).await {
             Ok(turn) => Ok(turn.expect("the gate is never closed")),
             Err(_) => Err(ApiError::TooManyRequests {
@@ -74,25 +74,42 @@ impl Hasher {
     }
 
     /// Whether `password` matches `hash`. A malformed hash never matches.
+    #[cfg(test)]
     pub(crate) async fn verify(&self, password: &str, hash: &str) -> Result<bool, ApiError> {
         let turn = self.turn().await?;
+        Ok(self.verify_in(turn, password, hash).await)
+    }
+
+    /// `verify` on a turn already taken.
+    pub(crate) async fn verify_in(
+        &self,
+        turn: OwnedSemaphorePermit,
+        password: &str,
+        hash: &str,
+    ) -> bool {
         let argon2 = self.argon2.clone();
         let (password, hash) = (password.to_owned(), hash.to_owned());
-        Ok(tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let _turn = turn;
             PasswordHash::new(&hash)
                 .is_ok_and(|parsed| argon2.verify_password(password.as_bytes(), &parsed).is_ok())
         })
         .await
-        .unwrap_or(false))
+        .unwrap_or(false)
     }
 
     /// Spends the time a real check takes, for logins with an unknown email.
     pub(crate) async fn dummy_verify(&self) -> Result<(), ApiError> {
+        let turn = self.turn().await?;
+        self.dummy_in(turn).await;
+        Ok(())
+    }
+
+    /// `dummy_verify` on a turn already taken.
+    pub(crate) async fn dummy_in(&self, turn: OwnedSemaphorePermit) {
         // A fresh random guess each time, so there's no fixed input to reason about.
         let guess = hex::encode(rand::random::<[u8; 16]>());
-        let dummy = self.dummy.as_str().to_owned();
-        self.verify(&guess, &dummy).await.map(drop)
+        self.verify_in(turn, &guess, &self.dummy).await;
     }
 }
 

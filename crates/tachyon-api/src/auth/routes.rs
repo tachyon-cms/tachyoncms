@@ -205,11 +205,17 @@ pub(crate) async fn check_attempt(
 ) -> Result<bool, ApiError> {
     let hasher = &state.auth.hasher;
     let limits = state.auth.config.limits();
+    // The turn first, so an attempt turned away busy (429) isn't counted; each counted
+    // attempt is still counted on its own before its check.
+    let turn = hasher.turn().await?;
     if !auth::count_attempt(&state.pool, account.user_id, &limits).await? {
-        hasher.dummy_verify().await?;
+        hasher.dummy_in(turn).await;
         return Ok(false);
     }
-    if !hasher.verify(password, &account.password_hash).await? {
+    if !hasher
+        .verify_in(turn, password, &account.password_hash)
+        .await
+    {
         return Ok(false);
     }
     auth::reset_failures(&state.pool, account.user_id).await?;
@@ -373,4 +379,53 @@ async fn change_password(
     auth::revoke_other_sessions(&state.pool, identity.user_id, Some(*session)).await?;
     auth::revoke_api_keys(&state.pool, identity.user_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_attempt_turned_away_busy_isnt_counted(pool: sqlx::PgPool) {
+        let users = auth::ensure_users_collection(&pool).await.unwrap();
+        let new = NewAccount {
+            email: "a@example.com",
+            name: "A",
+            password_hash: "not a hash",
+            role: "editor",
+        };
+        auth::create_account(&pool, &users, &new, false)
+            .await
+            .unwrap();
+        let state = AppState {
+            pool: pool.clone(),
+            schemas: Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
+            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
+            inline_rows: crate::collections::INLINE_ROWS,
+            media: Default::default(),
+            fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+        };
+        // Every turn taken, as by a flood of other checks.
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let mut held = Vec::new();
+        for _ in 0..cores {
+            held.push(state.auth.hasher.turn().await.unwrap());
+        }
+        let account = auth::account_by_email(&pool, "a@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..2 {
+            let busy = check_attempt(&state, &account, "a guess").await;
+            assert!(matches!(busy, Err(ApiError::TooManyRequests { .. })));
+        }
+        let counted: i32 =
+            sqlx::query_scalar("SELECT failed_logins FROM accounts WHERE user_id = $1")
+                .bind(account.user_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(counted, 0);
+    }
 }
