@@ -145,6 +145,40 @@ async fn users_see_and_edit_only_themselves(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_email_cant_be_the_password(pool: PgPool) {
+    let _admin = admin_app(pool.clone()).await;
+    let me_id = add_user(&pool, "v@example.com", "viewer").await;
+    let viewer = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "v@example.com",
+    )
+    .await;
+    let change = json!({"current": PASSWORD, "new": "v2@example.com"});
+    let res = send(
+        &viewer,
+        "POST",
+        "/api/auth/password",
+        Some(&change.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let body = json!({"email": " V2@Example.com ", "currentPassword": "v2@example.com"});
+    let res = send(
+        &viewer,
+        "PATCH",
+        &format!("/api/users/{me_id}"),
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["errors"][0]["path"], "email");
+    assert_eq!(
+        res.json["errors"][0]["message"],
+        "a password can't be the account's email"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_last_admin_is_protected_everywhere(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     let me = send(&admin, "GET", "/api/auth/me", None).await.json["id"]
