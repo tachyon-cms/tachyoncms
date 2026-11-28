@@ -15,7 +15,6 @@ use uuid::Uuid;
 use crate::ApiError;
 use crate::access::Access;
 use crate::populate::Shapes;
-use crate::schemas::Schemas;
 
 const DEFAULT_LIMIT: i64 = 10;
 const MAX_LIMIT: i64 = 100;
@@ -278,6 +277,7 @@ fn number(params: &Map<String, Value>, name: &str) -> Result<Option<i64>, ApiErr
         .transpose()
 }
 
+/// `select`, with `fields` the caller can read: a hidden one is an unknown field.
 fn select(
     params: &Map<String, Value>,
     fields: &[Field],
@@ -291,7 +291,9 @@ fn select(
 }
 
 /// `populate[authors][name]=true`: a `select` for each collection's populated documents.
-fn populate(params: &Map<String, Value>, schemas: &Schemas) -> Result<Shapes, ApiError> {
+/// Parsed with only what the caller can read, so a collection or field hidden from them is
+/// answered as one that doesn't exist.
+fn populate(params: &Map<String, Value>, access: &Access) -> Result<Shapes, ApiError> {
     let Some(input) = params.get("populate") else {
         return Ok(Shapes::new());
     };
@@ -301,9 +303,11 @@ fn populate(params: &Map<String, Value>, schemas: &Schemas) -> Result<Shapes, Ap
     };
     let mut out = Shapes::new();
     for (slug, tree) in by_slug {
-        let c = schemas
+        let c = access
+            .schemas()
             .get(slug)
             .filter(|c| c.schema.kind == CollectionKind::Collection)
+            .filter(|c| access.linked_of(c).is_some())
             .ok_or_else(|| bad(format!("populate[{slug}]: no such collection")))?;
         if !tree.is_object() {
             return Err(bad(format!(
@@ -311,7 +315,7 @@ fn populate(params: &Map<String, Value>, schemas: &Schemas) -> Result<Shapes, Ap
             )));
         }
         let select = parse_select(
-            c.schema.data(),
+            &access.readable_fields(&c),
             c.schema.drafts(),
             tree,
             &format!("populate[{slug}]"),
@@ -585,8 +589,8 @@ fn list_params_of(
         after,
         count,
         depth: depth(&params)?,
-        select: select(&params, fields, c.schema.drafts())?,
-        populate: populate(&params, schemas)?,
+        select: select(&params, &visible, c.schema.drafts())?,
+        populate: populate(&params, access)?,
         joins: joins(&params, c, access)?,
         format: format(&params)?,
         filter,
@@ -607,8 +611,8 @@ pub(crate) fn read_params(
     draft(&params, c, access)?;
     Ok(ReadParams {
         depth: depth(&params)?,
-        select: select(&params, c.schema.data(), c.schema.drafts())?,
-        populate: populate(&params, access.schemas())?,
+        select: select(&params, &access.readable_fields(c), c.schema.drafts())?,
+        populate: populate(&params, access)?,
         joins: joins(&params, c, access)?,
         format: format(&params)?,
     })

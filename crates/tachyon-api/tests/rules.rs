@@ -1644,15 +1644,16 @@ async fn unreadable_fields_are_removed_everywhere(pool: PgPool) {
     assert_eq!(hidden_in_post(&deep.json["related"]), ALL_POST);
     assert_eq!(deep.json["related"]["author"]["salary"], 100);
 
-    // `select` asking for a hidden field gets nothing for it, not an error.
+    // `select` asking for a hidden field is told what a field that doesn't exist is told.
     let picked = get(
         &s.viewer,
         &format!("{one}?select[secret]=true&select[title]=true"),
     )
     .await;
-    assert_eq!(picked.status, 200, "{}", picked.json);
+    assert_problem(&picked, 400);
+    assert_eq!(picked.json["detail"], "select[secret]: unknown field");
+    let picked = get(&s.viewer, &format!("{one}?select[title]=true")).await;
     assert_eq!(picked.json["title"], "One");
-    assert!(picked.json.get("secret").is_none(), "{}", picked.json);
     let picked = get(&s.editor, &format!("{one}?select[secret]=true")).await;
     assert_eq!(picked.json["secret"], "s1");
 
@@ -2043,7 +2044,7 @@ async fn virtual_fields_dont_read_hidden_fields(pool: PgPool) {
             all
         ]
     );
-    // Asking for them by name changes nothing.
+    // Asking for them by name changes nothing: the fields are readable, their sources aren't.
     let picked = get(
         &s.viewer,
         &format!(
@@ -2055,6 +2056,69 @@ async fn virtual_fields_dont_read_hidden_fields(pool: PgPool) {
     assert_eq!(picked.status, 200, "{}", picked.json);
     assert!(picked.json.get("authorSalary").is_none(), "{}", picked.json);
     assert!(picked.json.get("hiddenName").is_none(), "{}", picked.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn select_and_populate_name_nothing_the_caller_cant_read(pool: PgPool) {
+    let s = staff(&pool).await;
+    create(
+        &s.admin,
+        "/api/admin/collections",
+        json!({"slug": "payroll", "access": {"read": {"role": "editor"}}, "fields": [
+            {"name": "amount", "type": "number"}
+        ]}),
+    )
+    .await;
+    let viewer = signed_in(visitor(&pool).await, "vic@example.com").await;
+    let one = format!("/api/posts/{}", s.p1);
+    // Each pair reads the same: one names something hidden, the other something that isn't
+    // there at all.
+    let pairs = [
+        (
+            "payroll",
+            "nopes",
+            "populate[{}][amount]=true",
+            "populate[{}]: no such collection",
+        ),
+        (
+            "salary",
+            "nope",
+            "populate[people][{}]=true",
+            "populate[people][{}]: unknown field",
+        ),
+        (
+            "secret",
+            "nope",
+            "populate[posts][{}]=true",
+            "populate[posts][{}]: unknown field",
+        ),
+        (
+            "rank",
+            "nope",
+            "select[{}]=true",
+            "select[{}]: unknown field",
+        ),
+        (
+            "note",
+            "nope",
+            "select[meta][{}]=true",
+            "select[meta][{}]: unknown field",
+        ),
+    ];
+    for (hidden, missing, query, detail) in pairs {
+        for name in [hidden, missing] {
+            let q = query.replace("{}", name);
+            for url in [format!("{one}?{q}"), format!("/api/posts?{q}")] {
+                let res = get(&viewer, &url).await;
+                assert_problem(&res, 400);
+                assert_eq!(res.json["detail"], detail.replace("{}", name), "{url}");
+            }
+        }
+        let hidden = query.replace("{}", hidden);
+        // Editors may name what they can read.
+        let res = get(&s.editor, &format!("{one}?{hidden}")).await;
+        assert_eq!(res.status, 200, "{hidden}: {}", res.json);
+    }
 }
 
 /// Stores `value` at `key` in document `id` behind the API's back, as bad data would be.

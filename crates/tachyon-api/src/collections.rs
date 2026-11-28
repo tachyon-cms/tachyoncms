@@ -1,4 +1,5 @@
-//! `/api/admin/collections`. Unauthenticated until M3, which is why the server binds to localhost by default.
+//! `/api/admin/collections`: reading schemas takes a sign-in, and changing them the
+//! Schemas ability.
 //!
 //! A change or preview too big to finish inside its request (over `INLINE_ROWS`) runs on a
 //! job worker instead: the route answers 202 with the job, which `GET /api/admin/jobs/{id}`
