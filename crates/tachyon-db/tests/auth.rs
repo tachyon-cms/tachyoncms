@@ -219,6 +219,26 @@ async fn sessions_expire_idle_and_absolute(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_session_sweep_finds_ended_sessions_by_index(pool: PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN SELECT id FROM sessions
+         WHERE expires_at <= now() OR last_seen_at <= now() - interval '7 days'",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    let plan = plan.join("\n");
+    for index in ["sessions_expires", "sessions_last_seen"] {
+        assert!(plan.contains(index), "{plan}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn revoking_other_sessions_keeps_the_current_one(pool: PgPool) {
     let id = account(&pool, "a@b.co", "author").await;
     let keep = auth::create_session(&pool, id, b"keep", &limits(), None, None)
