@@ -266,3 +266,145 @@ async fn schema_names_a_configured_storage(pool: PgPool) {
     assert_problem(&res, 422);
     assert_eq!(res.json["errors"][0]["path"], "upload.storage");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn schemas_show_each_caller_only_what_they_can_read(pool: PgPool) {
+    let admin = common::admin_app(pool.clone()).await;
+    let editors = json!({"read": {"role": "editor"}});
+    for body in [
+        json!({"slug": "seo", "kind": "block", "fields": [
+            {"name": "path", "type": "text"},
+            {"name": "score", "type": "number", "access": editors}
+        ]}),
+        json!({"slug": "unused", "kind": "block", "fields": [{"name": "x", "type": "text"}]}),
+        json!({"slug": "posts", "access": {"update": {"role": "editor"}}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "secret", "type": "text", "access": editors},
+            {"name": "layout", "type": "blocks", "blocks": [{"blockRef": "seo"}]}
+        ]}),
+        json!({"slug": "payroll", "access": editors, "fields": [{"name": "amount", "type": "number"}]}),
+        json!({"slug": "media", "upload": {"staticDir": "private/media"}, "fields": []}),
+    ] {
+        let res = send(
+            &admin,
+            "POST",
+            "/api/admin/collections",
+            Some(&body.to_string()),
+        )
+        .await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    let key = |scopes: serde_json::Value| {
+        let admin = admin.clone();
+        async move {
+            let body = json!({"name": "k", "scopes": scopes}).to_string();
+            send(&admin, "POST", "/api/auth/keys", Some(&body))
+                .await
+                .json["key"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let (read_key, admin_key) = (
+        key(json!(["posts:read"])).await,
+        key(json!(["admin"])).await,
+    );
+    let viewer = common::app_as(&pool, "v@example.com", "viewer").await;
+    let author = common::app_as(&pool, "a@example.com", "author").await;
+    let editor = common::app_as(&pool, "e@example.com", "editor").await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let get = async |app: &axum::Router, key: Option<&str>, uri: &str| {
+        let mut req = Request::builder().method("GET").uri(uri);
+        if let Some(key) = key {
+            req = req.header("authorization", format!("Bearer {key}"));
+        }
+        send_with(app, req, None).await
+    };
+    let listed = |res: &common::Res| -> Vec<String> {
+        assert_eq!(res.status, 200, "{}", res.json);
+        res.json["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["schema"]["slug"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let names = |schema: &serde_json::Value| -> Vec<String> {
+        schema["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    // Who may change schemas sees them whole, by session or admin key.
+    for (app, key) in [(&admin, None), (&anon, Some(admin_key.as_str()))] {
+        let res = get(app, key, "/api/admin/collections").await;
+        assert_eq!(
+            listed(&res),
+            [
+                "folders", "media", "payroll", "posts", "seo", "unused", "users"
+            ]
+        );
+        let posts = get(app, key, "/api/admin/collections/posts").await;
+        assert_eq!(posts.json["schema"]["access"]["update"]["role"], "editor");
+        assert!(names(&posts.json["schema"]).contains(&"secret".to_owned()));
+        let media = get(app, key, "/api/admin/collections/media").await;
+        assert_eq!(media.json["schema"]["upload"]["staticDir"], "private/media");
+    }
+
+    // Everyone else: what they can read, with no rules and no storage internals.
+    let cases: [(&axum::Router, Option<&str>, &[&str], bool); 4] = [
+        (
+            &viewer,
+            None,
+            &["folders", "media", "posts", "seo", "users"],
+            false,
+        ),
+        (
+            &author,
+            None,
+            &["folders", "media", "posts", "seo", "users"],
+            false,
+        ),
+        (
+            &editor,
+            None,
+            &["folders", "media", "payroll", "posts", "seo", "users"],
+            true,
+        ),
+        // A key reads as its owner, an admin here, but only what its scopes reach.
+        (&anon, Some(read_key.as_str()), &["posts", "seo"], true),
+    ];
+    for (app, key, slugs, editor) in cases {
+        let res = get(app, key, "/api/admin/collections").await;
+        assert_eq!(listed(&res), slugs);
+        let text = res.json.to_string();
+        for internal in ["\"access\"", "staticDir", "private/media", "\"storage\""] {
+            assert!(!text.contains(internal), "{internal}: {text}");
+        }
+        let posts = get(app, key, "/api/admin/collections/posts").await;
+        assert_eq!(posts.status, 200, "{}", posts.json);
+        assert_eq!(
+            names(&posts.json["schema"]).contains(&"secret".to_owned()),
+            editor
+        );
+        let seo = get(app, key, "/api/admin/collections/seo").await;
+        assert_eq!(
+            names(&seo.json["schema"]).contains(&"score".to_owned()),
+            editor
+        );
+        // What they can't read reads as what isn't there.
+        for slug in ["nope", "unused"].into_iter().chain(
+            ["payroll", "users"]
+                .into_iter()
+                .filter(|s| !slugs.contains(s)),
+        ) {
+            let res = get(app, key, &format!("/api/admin/collections/{slug}")).await;
+            assert_problem(&res, 404);
+        }
+    }
+    assert_problem(&get(&anon, None, "/api/admin/collections").await, 401);
+}

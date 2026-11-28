@@ -857,6 +857,29 @@ pub fn readable_schema(schema: &CollectionSchema, caller: &Caller) -> Collection
     schema.with_data(readable_fields(schema.data(), caller).into_owned())
 }
 
+/// `schema` as shown to a caller who can't change schemas: `readable_schema`, without the
+/// access rules, which would say what's hidden and from whom.
+pub fn shown_schema(schema: &CollectionSchema, caller: &Caller) -> CollectionSchema {
+    fn unruled(fields: &mut [Field]) {
+        for f in fields {
+            f.access = None;
+            match &mut f.kind {
+                FieldKind::Group { fields } | FieldKind::Array { fields, .. } => unruled(fields),
+                kind => {
+                    for (_, fields) in kind.node_types_mut() {
+                        unruled(fields);
+                    }
+                }
+            }
+        }
+    }
+    let mut data = readable_fields(schema.data(), caller).into_owned();
+    unruled(&mut data);
+    let mut shown = schema.with_data(data);
+    shown.access = None;
+    shown
+}
+
 /// Removes every field the caller can't read from `doc` of `fields` (data fields), at any
 /// depth: inside groups and in each list row, and cuts rows of removed block types down.
 pub fn strip_unreadable(fields: &[Field], doc: &mut Map<String, Value>, caller: &Caller) {

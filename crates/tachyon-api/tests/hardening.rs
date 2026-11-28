@@ -120,8 +120,6 @@ async fn read_only_keys_stay_read_only(pool: PgPool) {
     for (method, uri, body) in [
         ("GET", "/api/auth/sessions".to_owned(), None),
         ("DELETE", format!("/api/auth/sessions/{session}"), None),
-        ("GET", "/api/admin/collections".to_owned(), None),
-        ("GET", "/api/admin/collections/posts".to_owned(), None),
         ("GET", "/api/admin/roles".to_owned(), None),
         ("GET", "/api/auth/me".to_owned(), None),
         ("GET", format!("/api/users/{me}"), None),
@@ -134,6 +132,11 @@ async fn read_only_keys_stay_read_only(pool: PgPool) {
         let res = with_key(&anon, &key, method, &uri, body).await;
         assert_problem(&res, 403);
     }
+    // Schemas it reads as anyone without the Schemas ability does: only what it can read.
+    let listed = with_key(&anon, &key, "GET", "/api/admin/collections", None).await;
+    assert_eq!(listed.status, 200, "{}", listed.json);
+    assert_eq!(listed.json["docs"].as_array().unwrap().len(), 1);
+    assert_eq!(listed.json["docs"][0]["schema"]["slug"], "posts");
     assert_eq!(
         send(&admin, "GET", "/api/auth/me", None).await.status,
         200,

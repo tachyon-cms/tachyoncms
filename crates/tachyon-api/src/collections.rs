@@ -1,5 +1,6 @@
-//! `/api/admin/collections`: reading schemas takes a sign-in, and changing them the
-//! Schemas ability.
+//! `/api/admin/collections`: changing schemas takes the Schemas ability, as does reading
+//! them whole. Anyone else signed in, or a key without the admin scope, reads each schema
+//! as they can read its documents (see `shown`).
 //!
 //! A change or preview too big to finish inside its request (over `INLINE_ROWS`) runs on a
 //! job worker instead: the route answers 202 with the job, which `GET /api/admin/jobs/{id}`
@@ -28,6 +29,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+use crate::access::Access;
 use crate::auth::authorize;
 use crate::auth::principal::Principal;
 use crate::documents::json_body;
@@ -162,16 +164,79 @@ fn log_index_failure(indexed: &Result<(), tachyon_db::DbError>, slug: &str) {
     }
 }
 
+/// Upload settings that say where and how files are stored, which only those who may change
+/// schemas are shown.
+const STORAGE_INTERNALS: &[&str] = &[
+    "storage",
+    "staticDir",
+    "disableLocalStorage",
+    "skipSafeFetch",
+    "constructorOptions",
+    "modifyResponseHeaders",
+];
+
+/// The schemas a caller without the Schemas ability is shown: each collection and global
+/// they can read, pruned to the fields they can read and without its access rules, and the
+/// shared blocks those still reach, pruned the same way. `None` when they may see them all.
+fn shown(
+    principal: &Principal,
+    access: &Access,
+    all: &[Collection],
+) -> Result<Option<Vec<Collection>>, ApiError> {
+    if matches!(principal, Principal::Anonymous) {
+        return Err(ApiError::Unauthorized("Sign in first.".into()));
+    }
+    if authorize(principal, Action::Schemas, "").is_ok() {
+        return Ok(None);
+    }
+    let caller = access.caller();
+    let show = |c: &Collection| Collection {
+        schema: sqlx::types::Json(access::shown_schema(&c.schema, &caller)),
+        ..c.clone()
+    };
+    let mut out: Vec<Collection> = all
+        .iter()
+        .filter(|c| c.schema.kind != CollectionKind::Block)
+        .filter(|c| access.permits_any(Action::Read, c))
+        .map(show)
+        .collect();
+    let mut i = 0;
+    while i < out.len() {
+        for slug in out[i].schema.block_refs() {
+            let block = all
+                .iter()
+                .find(|b| b.schema.slug == slug && b.schema.kind == CollectionKind::Block);
+            if let Some(b) = block
+                && !out.iter().any(|o| o.schema.slug == slug)
+            {
+                out.push(show(b));
+            }
+        }
+        i += 1;
+    }
+    out.sort_by(|a, b| a.schema.slug.cmp(&b.schema.slug));
+    Ok(Some(out))
+}
+
+/// `to_json` for a schema `shown` gave.
+fn shown_json(c: &Collection) -> Value {
+    let mut v = to_json(c);
+    if let Some(Value::Object(upload)) = v["schema"].get_mut("upload") {
+        upload.retain(|k, _| !STORAGE_INTERNALS.contains(&k.as_str()));
+    }
+    v
+}
+
 pub async fn list(
     State(state): State<AppState>,
     principal: Principal,
+    access: Access,
 ) -> Result<Json<Value>, ApiError> {
-    principal.require()?;
-    let docs: Vec<Value> = collections::list(&state.pool)
-        .await?
-        .iter()
-        .map(to_json)
-        .collect();
+    let all = collections::list(&state.pool).await?;
+    let docs: Vec<Value> = match shown(&principal, &access, &all)? {
+        None => all.iter().map(to_json).collect(),
+        Some(shown) => shown.iter().map(shown_json).collect(),
+    };
     Ok(Json(json!({ "docs": docs })))
 }
 
@@ -216,13 +281,22 @@ pub async fn create(
 pub async fn get_one(
     State(state): State<AppState>,
     principal: Principal,
+    access: Access,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    principal.require()?;
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
     // As stored, shared blocks included and references kept.
-    let c = collections::get_by_slug(&state.pool, &slug).await?;
-    Ok(Json(to_json(&c)))
+    let all = collections::list(&state.pool).await?;
+    let found = |all: &[Collection]| {
+        all.iter()
+            .find(|c| c.schema.slug == slug)
+            .ok_or(ApiError::NotFound)
+            .cloned()
+    };
+    Ok(Json(match shown(&principal, &access, &all)? {
+        None => to_json(&found(&all)?),
+        Some(shown) => shown_json(&found(&shown)?),
+    }))
 }
 
 /// Deletes a shared block that no schema names. Collections and globals can't be deleted yet.
