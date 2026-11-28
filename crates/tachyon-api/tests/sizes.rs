@@ -1797,3 +1797,61 @@ async fn a_restored_numbered_size_is_numbered_again_not_twice(pool: PgPool) {
     assert_eq!(thumb["formats"]["webp"]["filename"], "logo-40x30-2.webp");
     serves(&app, thumb).await;
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_version_restore_gets_sizes_written_while_it_waited(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated(&pool, &d).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({"versions": {"maxVersions": 10}}),
+    )
+    .await;
+    let image = png(fixtures::gradient(200, 100));
+    let first = post(&app, "/api/images", &image, "a.png", None).await;
+    assert_eq!(first.status, 201, "{}", first.json);
+    let id = first.json["id"].as_str().unwrap().to_owned();
+    let one = format!("/api/images/{id}");
+    until_waiting(&gate, 1).await;
+    let versions = ok(&app, "GET", &format!("{one}/versions"), None).await;
+    let first_version = versions["docs"][0]["id"].as_str().unwrap().to_owned();
+    // Replaced while its sizes are being made: the first file is only in a version.
+    let res = upload(&app, "PATCH", &one, Some(&image), "b.png", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // The restore reads the version, then waits on the document while the job writes.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM documents WHERE id = $1 FOR UPDATE")
+        .bind(id.parse::<Uuid>().unwrap())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let restore = {
+        let (app, uri) = (
+            app.clone(),
+            format!("{one}/versions/{first_version}/restore"),
+        );
+        tokio::spawn(async move { send(&app, "POST", &uri, None).await })
+    };
+    until("the restore waits", async || lock_waiters(&pool).await >= 1).await;
+    gate.open.send_replace(true);
+    until("the first file's sizes are written", async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM files WHERE filename = 'a.png' AND sizes ? 'thumb'
+               AND sizes->'thumb' <> 'null'::jsonb",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == 1
+    })
+    .await;
+    hold.commit().await.unwrap();
+    let res = restore.await.unwrap();
+    assert_eq!(res.status, 200, "{}", res.json);
+    let doc = ok(&app, "GET", &one, None).await;
+    assert_eq!(doc["filename"], "a.png", "{doc}");
+    assert_eq!(doc["sizes"]["thumb"]["filename"], "a-50x25.png", "{doc}");
+    serves(&app, &doc["sizes"]["thumb"]).await;
+}
