@@ -1584,7 +1584,7 @@ async fn upload_instructions_in(
         }
     };
     let url = match storage
-        .presign_put(&staging, &mime, files::ISSUED_PUT)
+        .presign_put(&staging, &mime, ask.filesize, files::ISSUED_PUT)
         .await
     {
         Ok(url) => url,
@@ -1598,7 +1598,7 @@ async fn upload_instructions_in(
         "request": {
             "url": url.as_str(),
             "method": "PUT",
-            "headers": storage.put_headers(&mime),
+            "headers": storage.put_headers(&mime, ask.filesize),
         },
         "file": {"filename": file.filename, "mimeType": mime, "filesize": ask.filesize},
     })))

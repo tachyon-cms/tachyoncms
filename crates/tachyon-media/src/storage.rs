@@ -503,16 +503,18 @@ impl Storage {
             .ok_or_else(|| StorageError::Unsigned(self.name.clone()))
     }
 
-    /// A URL a client `PUT`s a file of type `mime` to at `key`, for `expires`. The type is
-    /// signed: a `PUT` with another `content-type` is refused by the bucket.
+    /// A URL a client `PUT`s a file of type `mime`, `size` bytes, to at `key`, for
+    /// `expires`. What `put_headers` gives, Azure's aside, is signed: a `PUT` without it,
+    /// or of another type, is refused by the bucket.
     pub async fn presign_put(
         &self,
         key: &str,
         mime: &str,
+        size: u64,
         expires: Duration,
     ) -> Result<Url, StorageError> {
         let signer = self.signer_or_refuse()?;
-        let mime = HeaderValue::from_str(mime)
+        HeaderValue::from_str(mime)
             .map_err(|_| StorageError::BadKey(format!("`{mime}` isn't a content type")))?;
         // A SAS signs no headers, so Azure can't hold the client to the type; the server's
         // check of the bytes after the put is what does.
@@ -521,10 +523,15 @@ impl Storage {
                 .signed_url(Method::PUT, &self.key(key)?, expires)
                 .await?);
         }
-        let options = SignedUrlOptions::default().with_signed_header(
-            object_store::signer::HeaderName::from_static("content-type"),
-            mime,
-        );
+        let mut options = SignedUrlOptions::default();
+        for (name, value) in self.put_headers(mime, size) {
+            let value = value.as_str().unwrap_or_default();
+            let value = HeaderValue::from_str(value)
+                .map_err(|_| StorageError::BadKey(format!("`{value}` isn't a header value")))?;
+            let name = object_store::signer::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| StorageError::BadKey(format!("`{name}` isn't a header name")))?;
+            options = options.with_signed_header(name, value);
+        }
         Ok(signer
             .signed_url_opts(Method::PUT, &self.key(key)?, expires, &options)
             .await?)
@@ -538,13 +545,27 @@ impl Storage {
             .await?)
     }
 
-    /// The headers a client sends with its `PUT` to a `presign_put` URL for type `mime`.
-    pub fn put_headers(&self, mime: &str) -> serde_json::Map<String, serde_json::Value> {
+    /// The headers a client sends with its `PUT` to a `presign_put` URL for a file of type
+    /// `mime`, `size` bytes.
+    pub fn put_headers(&self, mime: &str, size: u64) -> serde_json::Map<String, serde_json::Value> {
         let mut headers = serde_json::Map::new();
         headers.insert("content-type".into(), mime.into());
         // Azure's Put Blob refuses a request that doesn't say which kind of blob it makes.
         if matches!(self.config.adapter, Adapter::Azure { .. }) {
+            // shortcut: a SAS signs no headers, so the type, a download-only staging object
+            // and the size rest on the server's checks after the put, until Azure signs them.
             headers.insert("x-ms-blob-type".into(), "BlockBlob".into());
+            return headers;
+        }
+        // A public bucket never serves what a client put inline, whatever its type.
+        headers.insert("content-disposition".into(), "attachment".into());
+        // shortcut: on S3 the size rests on the server's check after the put, as
+        // `object_store` won't sign `content-length`; sign it once that's allowed.
+        if matches!(self.config.adapter, Adapter::Gcs { .. }) {
+            headers.insert(
+                "x-goog-content-length-range".into(),
+                format!("0,{size}").into(),
+            );
         }
         headers
     }

@@ -314,7 +314,8 @@ async fn instructions_shape_and_rights(pool: PgPool) {
         res.json,
         json!({
             "type": "http",
-            "request": {"url": url, "method": "PUT", "headers": {"content-type": "image/png"}},
+            "request": {"url": url, "method": "PUT",
+                        "headers": {"content-type": "image/png", "content-disposition": "attachment"}},
             "file": {"filename": "a b.png", "mimeType": "image/png", "filesize": 10}
         })
     );
