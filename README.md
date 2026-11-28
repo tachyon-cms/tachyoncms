@@ -39,7 +39,7 @@ We think you can have both. Here's what we're building toward:
 - Filter (`where[price][gt]=10`), including through relationships (`where[author.name][equals]=Ann`) and into list rows (`where[links.url][like]=docs`), sort (`sort=-price`) and page through results with cursors; link documents with relationship fields and get them back populated (`depth=2`); edit singleton globals such as site settings.
 - Ask for only what you need. `select[title]=true` returns just the title (and `id`), `populate[authors][name]=true` trims the documents your links fill in, and a collection's `defaultPopulate` sets that trim once. A relationship's `maxDepth` stops population going deeper than you want, whatever `depth` a request asks for.
 - Virtual fields show a value from a linked document without storing it: a field with `"virtual": "author.name"` reads the author's name on every read, and you can filter on it like any other field.
-- Join fields list the documents that link to this one. Give a category `{"type": "join", "collection": "posts", "on": "category"}` and every read shows its posts, newest first. Page, sort, filter and count them per request with `joins[posts][limit]=5&joins[posts][sort]=-title`, or switch them off with `joins=false`. A join inside a group goes by its path, `joins[meta.recent]` or `joins[meta][recent]`.
+- Join fields list the documents that link to this one. Give a category `{"type": "join", "collection": "posts", "on": "category"}` and every read shows its posts, newest first. Page, sort, filter and count them per request with `joins[posts][limit]=5&joins[posts][sort]=-title`, or switch them off with `joins=false`. One join field loads at most 1,000 documents for a whole page, so on a page of 100 each gets up to 10, and `hasNextPage` tells you when there are more. A join inside a group goes by its path, `joins[meta.recent]` or `joins[meta][recent]`.
 - Build pages from blocks, and write long-form text as rich text, in JSON or Markdown. Read it back as JSON, HTML, Markdown or plain text with `?format=`. [Pages and rich text](#pages-and-rich-text) shows how.
 - Write in drafts and publish when you're ready, now or at a set time. Every document can keep its history, show what changed between any two versions and go back to one, and a deleted document waits in the trash until you restore it or delete it for good. [Drafts, versions and publishing](#drafts-versions-and-publishing) shows how.
 - Upload images and files into any collection you like, get each image back resized in AVIF and WebP, crop it, paste it from a URL, and keep it on disk, S3, R2, Azure or Google Cloud Storage. Files answer to the same access rules as everything else. [Uploads and the media library](#uploads-and-the-media-library) shows how.
@@ -71,6 +71,8 @@ TACHYON_DATABASE_URL=postgres://user:pass@localhost:5432/tachyon ./tachyon_0.2.0
 ```
 
 The release notes show how to check a download's signature with cosign.
+
+Putting a connection pooler such as PgBouncer in front of Postgres? Use session pooling: the server sets per-connection limits and holds advisory locks for index builds, and transaction pooling would hand those to someone else.
 
 ### From source
 
@@ -204,7 +206,7 @@ A rule replaces the role defaults for the action it covers, and only that action
 - If a write succeeds but you can't read the result, the response holds only its `id`.
 - A new link to a document you can't read gets the same 422 as a link to one that doesn't exist.
 - A delete refused because other documents link to it is a 409. Only an Admin whose credential isn't narrowed by key scopes sees how many; everyone else just hears that something does.
-- Field rules can only use roles, sign-in and `true`/`false` for now. A field you can't read is left out of every response, populated and joined documents included. Filtering, sorting, `select` or `populate` on it gets the same 400 as a field that doesn't exist, so nobody can learn it's there. Sending it in a write you're not allowed (even as `null`) is a 403 that names the field.
+- Field rules can only use roles, sign-in and `true`/`false` for now. A field you can't read is left out of every response, populated and joined documents included. Filtering, sorting, `select` or `populate` on it gets the same 400 as a field that doesn't exist. Sending it in a write you're not allowed (even as `null`) is a 403 that names the field.
 - API keys stay narrowed by their scopes on top of every rule.
 
 **What am I allowed to do?** `GET /api/access` answers for whoever asks, so an admin screen can hide the buttons that would fail. Here's an Author under the blog rules above, trimmed to one field and one global:
