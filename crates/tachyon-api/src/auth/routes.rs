@@ -336,7 +336,8 @@ struct PasswordChange {
     new: String,
 }
 
-/// Changing a password ends every other session, so a stolen one stops working.
+/// Changing a password ends every other session and revokes every API key, so a stolen one
+/// stops working.
 async fn change_password(
     State(state): State<AppState>,
     principal: Principal,
@@ -370,5 +371,6 @@ async fn change_password(
         .await?;
     auth::set_password(&state.pool, identity.user_id, &hash).await?;
     auth::revoke_other_sessions(&state.pool, identity.user_id, Some(*session)).await?;
+    auth::revoke_api_keys(&state.pool, identity.user_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

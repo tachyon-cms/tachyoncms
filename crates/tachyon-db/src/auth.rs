@@ -499,6 +499,17 @@ pub async fn revoke_other_sessions(
     Ok(())
 }
 
+/// Revokes every API key of a user.
+pub async fn revoke_api_keys(db: impl sqlx::PgExecutor<'_>, user_id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE api_keys SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+        user_id,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// A user's sessions that still work: not past their end, and not idle too long.
 pub async fn list_sessions(
     pool: &PgPool,
@@ -558,13 +569,7 @@ pub(crate) async fn before_removing(conn: &mut PgConnection, id: Uuid) -> Result
     sqlx::query!("DELETE FROM sessions WHERE user_id = $1", id)
         .execute(&mut *conn)
         .await?;
-    sqlx::query!(
-        "UPDATE api_keys SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
-        id,
-    )
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
+    revoke_api_keys(&mut *conn, id).await
 }
 
 /// Changes a user's role, never leaving the install without an Admin. Run it in a

@@ -235,11 +235,7 @@ pub(crate) async fn create(
             let doc = merged(users.schema.data(), &profile, None);
             hide_errors(&users, e, &caller, Some(&doc))
         })?;
-    let hash = state
-        .auth
-        .hasher
-        .hash(&password)
-        .await?;
+    let hash = state.auth.hasher.hash(&password).await?;
     let new = NewAccount {
         email: &email,
         name: "",
@@ -447,7 +443,8 @@ pub(crate) async fn update(
     }
     if let Some(hash) = &password_hash {
         auth::set_password(&mut *tx, id, hash).await?;
-        // Every other session of theirs ends; an Admin setting their own keeps this one.
+        // Every other session of theirs ends and every key is revoked; an Admin setting
+        // their own keeps this session.
         let keep = match &principal {
             Principal::User {
                 identity, session, ..
@@ -455,6 +452,7 @@ pub(crate) async fn update(
             _ => None,
         };
         auth::revoke_other_sessions(&mut *tx, id, keep).await?;
+        auth::revoke_api_keys(&mut *tx, id).await?;
     }
     tx.commit().await.map_err(tachyon_db::DbError::from)?;
     Ok(Json(user_json(&state, id, &caller_of(&principal)).await?))
