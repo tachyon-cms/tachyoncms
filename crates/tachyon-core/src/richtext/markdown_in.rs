@@ -1111,8 +1111,7 @@ fn attributes(s: &str) -> Option<Vec<(String, String)>> {
                     match chars.next()? {
                         '"' => break,
                         '\\' => value.push(match chars.next()? {
-                            '\\' => '\\',
-                            '"' => '"',
+                            c @ ('\\' | '"' | '<' | '>' | '&') => c,
                             'n' => '\n',
                             'r' => '\r',
                             _ => return None,
@@ -1871,7 +1870,7 @@ mod tests {
         let file = |id: &str, fields: Value| json!({"type": "upload", "attrs": {"relationTo": "media", "value": id, "fields": fields}});
         let hidden = "0199d5c4-0000-7000-8000-0000000000ff";
         let d = doc(json!([
-            file(M1, json!({"caption": "A \"quoted\"\nline", "width": 50})),
+            file(M1, json!({"caption": "A \"quoted\"\nline <img src=x onerror=alert(1)> &amp;", "width": 50})),
             {"type": "bulletList", "content": [{"type": "listItem", "content": [
                 file(M2, json!({"note": doc(json!([
                     para(json!([t("in")])),
@@ -1885,7 +1884,8 @@ mod tests {
             markdown,
             format!(
                 concat!(
-                    "::media:media/{m1}{{caption=\"A \\\"quoted\\\"\\nline\" width=\"50\"}}\n\n",
+                    // Escaped as Markdown escapes them, so a stock renderer shows no HTML.
+                    "::media:media/{m1}{{caption=\"A \\\"quoted\\\"\\nline \\<img src=x onerror=alert(1)\\> \\&amp;\" width=\"50\"}}\n\n",
                     "- :::media:media/{m2}\n",
                     "  in\n\n",
                     "  ::media:media/{m1}{{caption=\"inner\"}}\n",

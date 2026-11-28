@@ -363,11 +363,21 @@ fn directive(type_name: &str, defs: Option<&[Field]>, node: &Value, ctx: &Render
 /// `s` inside a directive's double-quoted attribute.
 fn quoted(s: &str) -> String {
     // A line break would end the directive's line; Markdown input reads `\n` and `\r` back
-    // (W1-R25).
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    // (W1-R25). `<`, `>` and `&` are escaped as Markdown escapes them, so a renderer that
+    // doesn't know directives shows them as text, not HTML.
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\\' | '"' | '<' | '>' | '&' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// The longest run of `c` in `s`.
