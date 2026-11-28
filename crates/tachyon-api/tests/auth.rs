@@ -503,3 +503,40 @@ async fn public_urls_with_a_path_and_extra_origins_match(pool: PgPool) {
         );
     }
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn signed_in_answers_are_never_cached(pool: PgPool) {
+    let app = tachyon_api::router(pool).await.unwrap();
+    setup(&app).await;
+    let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
+    let me = as_cookie(&app, &session, "GET", "/api/auth/me", None).await;
+    assert_eq!(me.headers["cache-control"], "no-store");
+    let users = as_cookie(&app, &session, "GET", "/api/users", None).await;
+    assert_eq!(users.headers["cache-control"], "no-store");
+    // A signed-out answer is the same for everyone, so it may be cached.
+    let open = send(&app, "GET", "/api/setup", None).await;
+    assert!(open.headers.get("cache-control").is_none());
+    assert!(
+        open.headers.get("strict-transport-security").is_none(),
+        "not over http"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_https_public_url_turns_on_hsts(pool: PgPool) {
+    let options = tachyon_api::Options {
+        auth: tachyon_api::auth::AuthConfig {
+            public_url: "https://cms.example.com".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let app = tachyon_api::router_with(pool, options).await.unwrap();
+    for uri in ["/api/setup", "/api/auth/me"] {
+        let res = send(&app, "GET", uri, None).await;
+        assert_eq!(
+            res.headers["strict-transport-security"], "max-age=31536000",
+            "{uri}"
+        );
+    }
+}

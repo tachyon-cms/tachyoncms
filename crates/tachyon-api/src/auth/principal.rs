@@ -1,9 +1,9 @@
 //! Who is asking: an API key, a session (bearer or cookie), or nobody.
 
 use axum::extract::{FromRequestParts, Request, State};
-use axum::http::HeaderMap;
-use axum::http::header::{AUTHORIZATION, COOKIE, ORIGIN};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, ORIGIN, STRICT_TRANSPORT_SECURITY};
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use subtle::ConstantTimeEq;
@@ -109,12 +109,20 @@ impl<S: Send + Sync> FromRequestParts<S> for Principal {
 /// it takes JSON, which a cross-site form can't send and a cross-site fetch can't send
 /// without a CORS preflight this API never answers. Credentials that are present but
 /// don't work are a 401, never a quiet fall back to anonymous, so a broken client finds out.
-pub(crate) async fn resolve(
-    State(state): State<AppState>,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    let p = match principal(&state, req.headers()).await {
+pub(crate) async fn resolve(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let mut response = resolved(&state, req, next).await;
+    // Over https, browsers keep to https from then on.
+    if state.auth.config.public_url.starts_with("https://") {
+        response.headers_mut().insert(
+            STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
+    response
+}
+
+async fn resolved(state: &AppState, mut req: Request, next: Next) -> Response {
+    let p = match principal(state, req.headers()).await {
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
@@ -122,12 +130,21 @@ pub(crate) async fn resolve(
     // also come from one of ours. Bearer tokens and keys aren't sent automatically.
     if matches!(p, Principal::User { cookie: true, .. })
         && !req.method().is_safe()
-        && !same_site(&state, req.headers())
+        && !same_site(state, req.headers())
     {
         return ApiError::Forbidden("This request came from another site.".into()).into_response();
     }
+    let signed_in = p.identity().is_some();
     req.extensions_mut().insert(p);
-    next.run(req).await
+    let mut response = next.run(req).await;
+    // What a signed-in caller sees is theirs alone, so no cache keeps it, unless the
+    // handler said otherwise (a file does).
+    if signed_in && !response.headers().contains_key(CACHE_CONTROL) {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 /// Whether `Origin` is the configured public URL or one of the allowed origins.
