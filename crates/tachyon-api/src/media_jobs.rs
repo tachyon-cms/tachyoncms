@@ -181,6 +181,13 @@ pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), Jo
             .put_file(&f.key, fetched.file.path(), &f.mime_type)
             .await
             .map_err(retry)?;
+        // A put that outlasted the grace, for a file released meanwhile, would leave its
+        // object behind: looked at again now, and kept while the file serves it.
+        let mut conn = state.pool.acquire().await.map_err(retry)?;
+        let now = OffsetDateTime::now_utc();
+        files::queue_key_cleanup(&mut conn, storage.name(), std::slice::from_ref(&f.key), now)
+            .await
+            .map_err(retry)?;
     }
     drop(leased);
     let mut tx = state.pool.begin().await.map_err(retry)?;
