@@ -2258,6 +2258,31 @@ async fn a_hidden_null_in_something_new_reads_like_any_other(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_null_in_a_stored_group_reads_like_any_other(pool: PgPool) {
+    let s = staff(&pool).await;
+    // Authors may set `meta.note` when creating, but neither read nor change it after.
+    let mine = id(&create(
+        &s.author,
+        "/api/posts",
+        json!({"title": "A", "meta": {"topic": "t", "note": "n"}}),
+    )
+    .await);
+    let mine = format!("/api/posts/{mine}");
+    let answer = async |body: Value| {
+        let res = patch(&s.author, &mine, body).await;
+        let mut json = res.json.clone();
+        json.as_object_mut().unwrap().remove("requestId");
+        (res.status, json.to_string())
+    };
+    let hidden = answer(json!({"meta": {"note": null}})).await;
+    let missing = answer(json!({"meta": {"bogus": null}})).await;
+    assert_eq!(hidden.0, 422, "{}", hidden.1);
+    assert_eq!((hidden.0, hidden.1.replace("note", "bogus")), missing);
+    let stored = get(&s.admin, &mine).await.json;
+    assert_eq!(stored["meta"], json!({"topic": "t", "note": "n"}));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn virtual_fields_dont_read_hidden_fields(pool: PgPool) {
     let s = staff(&pool).await;
     // Through a hidden field at the far end, a hidden link, or a rule of its own: no value.
