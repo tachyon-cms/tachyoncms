@@ -35,7 +35,9 @@ pub enum Rule {
 impl Rule {
     /// Whether the rule names `{"signedIn": false}`, alone or inside `and`/`or`: how a
     /// write rule opts in to signed-out callers, such as
-    /// `{"or": [{"signedIn": true}, {"signedIn": false}]}` for a public form.
+    /// `{"or": [{"signedIn": true}, {"signedIn": false}]}` for a public form. Naming it is
+    /// enough, even in a branch nobody can pass: `{"and": [{"signedIn": false}, false]}`
+    /// opts in and still admits nobody.
     pub fn admits_signed_out(&self) -> bool {
         match self {
             Rule::SignedIn(false) => true,
