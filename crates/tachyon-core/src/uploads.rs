@@ -741,6 +741,52 @@ fn essence(mime: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Whether `mime` could run script or show active content on the origin serving it:
+/// everything but raster images, audio, video and PDF (call 7).
+pub fn sandboxed(mime: &str) -> bool {
+    let m = essence(mime);
+    let inert = m.starts_with("audio/")
+        || m.starts_with("video/")
+        || m == "application/pdf"
+        || (m.starts_with("image/") && m != "image/svg+xml");
+    !inert
+}
+
+/// A `Content-Disposition` of `kind` (`inline` or `attachment`) for a file named `name`.
+pub fn content_disposition(kind: &str, name: &str) -> String {
+    format!(
+        "{kind}; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_name(name),
+        encoded(name, attr_char)
+    )
+}
+
+/// `name` for a quoted `filename=`: printable ASCII, with anything else as `_`.
+fn ascii_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '"' | '\\' => '_',
+            c if c == ' ' || c.is_ascii_graphic() => c,
+            _ => '_',
+        })
+        .collect()
+}
+
+/// RFC 8187's `attr-char`, what `filename*` keeps as it is.
+fn attr_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b)
+}
+
+/// `s` with each byte `keep` refuses percent-encoded.
+pub fn encoded(s: &str, keep: fn(u8) -> bool) -> String {
+    s.bytes()
+        .map(|b| match keep(b) {
+            true => char::from(b).to_string(),
+            false => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// Whether `mime` matches one of `patterns`, such as `image/*`; no patterns allow any type.
 pub fn mime_allowed(patterns: &[String], mime: &str) -> bool {
     let mime = essence(mime);
@@ -1316,6 +1362,38 @@ impl CropRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_types_are_sandboxed() {
+        for m in [
+            "image/png",
+            "image/webp",
+            "audio/mpeg",
+            "video/mp4",
+            "application/pdf",
+        ] {
+            assert!(!sandboxed(m), "{m}");
+        }
+        for m in [
+            "image/svg+xml",
+            "text/html",
+            "text/plain",
+            "application/xml",
+            "IMAGE/SVG+XML",
+        ] {
+            assert!(sandboxed(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn names_are_encoded_for_headers() {
+        assert_eq!(ascii_name("café \"x\".png"), "caf_ _x_.png");
+        assert_eq!(encoded("café 1.png", attr_char), "caf%C3%A9%201.png");
+        assert_eq!(
+            content_disposition("attachment", "café.xml"),
+            "attachment; filename=\"caf_.xml\"; filename*=UTF-8''caf%C3%A9.xml"
+        );
+    }
 
     #[test]
     fn focal_fields_come_with_the_focal_point() {

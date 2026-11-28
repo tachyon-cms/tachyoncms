@@ -24,7 +24,7 @@ use serde_json::{Map, Value};
 use sha2::Digest;
 use tachyon_core::auth::Action;
 use tachyon_core::query::DocCopy;
-use tachyon_core::uploads::PROTECTED_HEADERS;
+use tachyon_core::uploads::{PROTECTED_HEADERS, content_disposition, encoded, sandboxed};
 use tachyon_db::collections::Collection;
 use tachyon_db::files::{self, FileRow};
 use tachyon_media::storage::StorageError;
@@ -147,11 +147,7 @@ async fn serve_file(
         let at_second = modified
             .as_deref()
             .and_then(|m| httpdate::parse_http_date(m).ok());
-        let disposition = format!(
-            "inline; filename=\"{}\"; filename*=UTF-8''{}",
-            ascii_name(&name),
-            encoded(&name, attr_char)
-        );
+        let disposition = content_disposition("inline", &name);
         let mut set = |k: HeaderName, v: &str| {
             if let Ok(v) = HeaderValue::from_str(v) {
                 out.insert(k, v);
@@ -451,52 +447,10 @@ fn range(header: Option<&HeaderValue>, size: u64) -> Wanted {
     }
 }
 
-/// Whether `mime` could run script or show active content on the CMS origin: everything
-/// but raster images, audio, video and PDF (call 7).
-fn sandboxed(mime: &str) -> bool {
-    let m = mime
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let inert = m.starts_with("audio/")
-        || m.starts_with("video/")
-        || m == "application/pdf"
-        || (m.starts_with("image/") && m != "image/svg+xml");
-    !inert
-}
-
-/// `name` for a quoted `filename=`: printable ASCII, with anything else as `_`.
-fn ascii_name(name: &str) -> String {
-    name.chars()
-        .map(|c| match c {
-            '"' | '\\' => '_',
-            c if c == ' ' || c.is_ascii_graphic() => c,
-            _ => '_',
-        })
-        .collect()
-}
-
-/// RFC 8187's `attr-char`, what `filename*` keeps as it is.
-fn attr_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b)
-}
-
 /// What an entity tag may hold, less `%`, which marks what's encoded, and `,`, which
 /// `If-None-Match` splits tags on.
 fn etag_char(b: u8) -> bool {
     b.is_ascii_graphic() && !matches!(b, b'"' | b'%' | b',')
-}
-
-/// `s` with each byte `keep` refuses percent-encoded.
-fn encoded(s: &str, keep: fn(u8) -> bool) -> String {
-    s.bytes()
-        .map(|b| match keep(b) {
-            true => char::from(b).to_string(),
-            false => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 /// Whether documents of `c` link straight to the bucket (call 6): only when a signed-out
@@ -689,31 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn active_types_are_sandboxed() {
-        for m in [
-            "image/png",
-            "image/webp",
-            "audio/mpeg",
-            "video/mp4",
-            "application/pdf",
-        ] {
-            assert!(!sandboxed(m), "{m}");
-        }
-        for m in [
-            "image/svg+xml",
-            "text/html",
-            "text/plain",
-            "application/xml",
-            "IMAGE/SVG+XML",
-        ] {
-            assert!(sandboxed(m), "{m}");
-        }
-    }
-
-    #[test]
-    fn names_are_encoded_for_headers() {
-        assert_eq!(ascii_name("café \"x\".png"), "caf_ _x_.png");
-        assert_eq!(encoded("café 1.png", attr_char), "caf%C3%A9%201.png");
+    fn names_are_encoded_for_etags() {
         assert_eq!(encoded("a\"b%.png", etag_char), "a%22b%25.png");
         // A comma separates tags in `If-None-Match`.
         assert_eq!(encoded("a,b.png", etag_char), "a%2Cb.png");

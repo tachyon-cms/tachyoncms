@@ -19,6 +19,7 @@ use object_store::signer::{HeaderValue, Method, SignedUrlOptions, Signer};
 use object_store::{
     Attribute, Attributes, GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt,
 };
+use tachyon_core::uploads::{content_disposition, sandboxed};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 use uuid::Uuid;
@@ -561,12 +562,11 @@ impl Storage {
     pub async fn put_file(&self, key: &str, from: &Path, mime: &str) -> Result<u64, StorageError> {
         let key = self.key(key)?;
         let mut file = tokio::fs::File::open(from).await?;
+        let attributes = attributes(&key, mime);
         let mut out = BufWriter::new(self.store.clone(), key);
         // The local store can't keep attributes; the type is known from the files table.
         if !self.is_local() {
-            let mut a = Attributes::new();
-            a.insert(Attribute::ContentType, mime.to_owned().into());
-            out = out.with_attributes(a);
+            out = out.with_attributes(attributes);
         }
         match tokio::io::copy(&mut file, &mut out).await {
             // A writer that began shutting down can't be aborted (`abort` panics then), so
@@ -958,6 +958,23 @@ fn checked(key: &str) -> Result<Key, StorageError> {
     Ok(parsed)
 }
 
+/// What a bucket serves object `key` of type `mime` with. A bucket's own URL carries none
+/// of the file route's sandbox, so whatever the route sandboxes is a download there, but a
+/// stored SVG, which was sanitised.
+fn attributes(key: &Key, mime: &str) -> Attributes {
+    let mut a = Attributes::new();
+    a.insert(Attribute::ContentType, mime.to_owned().into());
+    let svg = mime.trim().eq_ignore_ascii_case("image/svg+xml");
+    if sandboxed(mime) && !svg {
+        let name = key.filename().unwrap_or_default();
+        a.insert(
+            Attribute::ContentDisposition,
+            content_disposition("attachment", name).into(),
+        );
+    }
+    a
+}
+
 /// The key of an uploaded original: `{staticDir}/{collection}/{file id}/{filename}`, without
 /// the first part when the collection sets no `staticDir`. Sizes go under the same prefix.
 /// A name or directory that could climb out of it is refused.
@@ -1042,6 +1059,31 @@ impl Default for Storages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_types_are_stored_as_downloads() {
+        let key = Key::from("media/01/a b.xml");
+        let disposition = |mime: &str| {
+            attributes(&key, mime)
+                .get(&Attribute::ContentDisposition)
+                .map(|v| v.as_ref().to_owned())
+        };
+        for mime in ["text/xml", "text/html", "application/xml", "text/plain"] {
+            assert_eq!(
+                disposition(mime).as_deref(),
+                Some("attachment; filename=\"a b.xml\"; filename*=UTF-8''a%20b.xml"),
+                "{mime}"
+            );
+        }
+        for mime in ["image/svg+xml", "image/png", "video/mp4", "application/pdf"] {
+            assert_eq!(disposition(mime), None, "{mime}");
+        }
+        let types = attributes(&key, "text/xml");
+        assert_eq!(
+            types.get(&Attribute::ContentType).map(|v| v.as_ref()),
+            Some("text/xml")
+        );
+    }
 
     #[test]
     fn an_azure_identity_takes_only_identity_variables() {
