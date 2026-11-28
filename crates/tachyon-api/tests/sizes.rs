@@ -573,11 +573,14 @@ async fn a_restored_files_sizes_keep_serving(pool: PgPool) {
 }
 
 /// Local storage whose puts of sizes (names ending `-<w>x<h>.<ext>`) wait until `open`.
+/// What each put asked to be served with (`Content-Disposition`) is noted, by key, and
+/// not passed on: a local store keeps no attributes.
 #[derive(Debug)]
 struct Gated {
     inner: LocalFileSystem,
     open: tokio::sync::watch::Sender<bool>,
     waiting: AtomicUsize,
+    disposition: std::sync::Mutex<HashMap<String, Option<String>>>,
 }
 
 impl fmt::Display for Gated {
@@ -587,6 +590,16 @@ impl fmt::Display for Gated {
 }
 
 impl Gated {
+    fn note(&self, key: &Key, attributes: &object_store::Attributes) {
+        let d = attributes
+            .get(&object_store::Attribute::ContentDisposition)
+            .map(|v| v.as_ref().to_owned());
+        self.disposition
+            .lock()
+            .unwrap()
+            .insert(key.as_ref().to_owned(), d);
+    }
+
     async fn pass(&self, key: &Key) {
         let name = key.filename().unwrap_or_default();
         let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
@@ -609,18 +622,22 @@ impl ObjectStore for Gated {
         &self,
         location: &Key,
         payload: PutPayload,
-        opts: PutOptions,
+        mut opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.pass(location).await;
+        self.note(location, &opts.attributes);
+        opts.attributes = Default::default();
         self.inner.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(
         &self,
         location: &Key,
-        opts: PutMultipartOptions,
+        mut opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         self.pass(location).await;
+        self.note(location, &opts.attributes);
+        opts.attributes = Default::default();
         self.inner.put_multipart_opts(location, opts).await
     }
 
@@ -660,14 +677,20 @@ impl ObjectStore for Gated {
 /// The API over `d` with one worker, its `default` storage gated: the gate and the API,
 /// signed in as its Admin.
 async fn gated(pool: &PgPool, d: &Dirs) -> (Arc<Gated>, Router) {
+    gated_as(pool, d, StorageConfig::local(&d.root)).await
+}
+
+/// `gated`, its storage configured as `config` says.
+async fn gated_as(pool: &PgPool, d: &Dirs, config: StorageConfig) -> (Arc<Gated>, Router) {
     let gate = Arc::new(Gated {
         inner: LocalFileSystem::new_with_prefix(&d.root)
             .unwrap()
             .with_automatic_cleanup(true),
         open: tokio::sync::watch::Sender::new(false),
         waiting: AtomicUsize::new(0),
+        disposition: Default::default(),
     });
-    let storage = Storage::with_store("default", gate.clone(), None, StorageConfig::local(&d.root));
+    let storage = Storage::with_store("default", gate.clone(), None, config);
     let mut o = options(d, 1, Duration::from_secs(600));
     o.uploads.storages = Arc::new(Storages(HashMap::from([(
         "default".to_owned(),
@@ -1539,4 +1562,87 @@ async fn a_numbered_size_keeps_its_number_when_made_again(pool: PgPool) {
         "logo-40x30-1.webp"
     );
     serves(&app, &doc["sizes"]["thumb"]).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn files_stored_before_downloads_are_stored_again_as_downloads(pool: PgPool) {
+    let d = dirs();
+    let bucket = StorageConfig {
+        adapter: tachyon_media::storage::Adapter::S3 {
+            bucket: "b".into(),
+            endpoint: None,
+            region: Some("us-east-1".into()),
+        },
+        ..StorageConfig::local(&d.root)
+    };
+    let (gate, app) = gated_as(&pool, &d, bucket).await;
+    gate.open.send_replace(true);
+    collection(&app, "media", json!({}), json!({})).await;
+    let page = post(&app, "/api/media", b"<x:html>hi</x:html>", "a.xml", None).await;
+    assert_eq!(page.status, 201, "{}", page.json);
+    let image = post(
+        &app,
+        "/api/media",
+        &png(fixtures::gradient(4, 4)),
+        "a.png",
+        None,
+    )
+    .await;
+    let key = |res: &Res| {
+        let id = res.json["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+        let pool = pool.clone();
+        async move {
+            let file: Uuid =
+                sqlx::query_scalar("SELECT published_file FROM documents WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            files::get(&pool, file).await.unwrap().key
+        }
+    };
+    let (page_key, image_key) = (key(&page).await, key(&image).await);
+    // As they were stored before: no attributes beyond the type.
+    gate.disposition.lock().unwrap().clear();
+    let mut conn = pool.acquire().await.unwrap();
+    tachyon_db::jobs::add(
+        &mut conn,
+        &tachyon_db::jobs::NewJob {
+            kind: "file_attributes",
+            document_id: None,
+            collection_id: None,
+            payload: json!({ "after": null }),
+            run_at: time::OffsetDateTime::now_utc(),
+            dedupe_key: Some("file_attributes".into()),
+            created_by: None,
+            key_id: None,
+            max_attempts: None,
+        },
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    until("the walk is done", async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM jobs WHERE kind = 'file_attributes' AND state = 'done'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == 1
+    })
+    .await;
+    let seen = gate.disposition.lock().unwrap().clone();
+    let path = |key: &str| format!("{}", Key::from(key));
+    assert_eq!(
+        seen.get(&path(&page_key)),
+        Some(&Some(
+            "attachment; filename=\"a.xml\"; filename*=UTF-8''a.xml".to_owned()
+        )),
+        "{seen:?}"
+    );
+    assert!(
+        !seen.contains_key(&path(&image_key)),
+        "an image is left: {seen:?}"
+    );
 }

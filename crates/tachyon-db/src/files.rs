@@ -877,6 +877,29 @@ pub async fn get<'e>(conn: impl sqlx::PgExecutor<'e>, id: Uuid) -> Result<FileRo
     .ok_or(DbError::NotFound)
 }
 
+/// Up to `limit` live files after file `after` (from the first without one), in ID order.
+pub async fn live_after(
+    pool: &PgPool,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<FileRow>, DbError> {
+    Ok(sqlx::query_as!(
+        FileRow,
+        r#"SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,
+                  height, focal_x, focal_y, blurhash,
+                  sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
+                  issued_to, issued_key
+           FROM files
+           WHERE tenant_id = $1 AND state = 'live' AND ($2::uuid IS NULL OR id > $2)
+           ORDER BY id LIMIT $3"#,
+        DEFAULT_TENANT,
+        after,
+        limit,
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
 /// What `lock_for_size_in` found.
 #[derive(Debug)]
 pub enum SizeLock {

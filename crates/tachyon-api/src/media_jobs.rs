@@ -9,7 +9,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool};
 use tachyon_core::uploads::{
-    ImageFormat, ImageSize, numbered, rename_filenames, rename_sizes, suffixed_size_filename,
+    ImageFormat, ImageSize, essence, numbered, rename_filenames, rename_sizes, sandboxed,
+    suffixed_size_filename,
 };
 use tachyon_db::DbError;
 use tachyon_db::collections::Collection;
@@ -118,6 +119,91 @@ pub(crate) async fn run_regenerate(state: &AppState, job: &Job) -> Result<(), Jo
         jobs::add(&mut tx, &files::regenerate_job(collection, Some(*last)))
             .await
             .map_err(retry)?;
+    }
+    tx.commit().await.map_err(retry)?;
+    Ok(())
+}
+
+/// Stores again, with the attributes `Storage::put_file` gives them now, the originals of
+/// active types on a bucket, which were stored before they were made downloads there. Queued
+/// once, by a migration, for a database that had files. A run takes a batch of live files
+/// after `after` and queues the next batch from the last, as a size walk goes; one cut off
+/// goes on from its batch, and storing a file again twice does no harm.
+pub(crate) const FILE_ATTRIBUTES: &str = "file_attributes";
+const ATTRIBUTES_BATCH: i64 = 50;
+
+pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), JobError> {
+    let after = match job.payload.get("after") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(|s| s.parse::<Uuid>().ok())
+                .ok_or_else(|| JobError::Permanent("the payload's `after` isn't a file".into()))?,
+        ),
+    };
+    let batch = files::live_after(&state.pool, after, ATTRIBUTES_BATCH)
+        .await
+        .map_err(retry)?;
+    let leased = keep_leased(state, job, LEASE).await?;
+    let grace = time::Duration::try_from(files::PENDING_GRACE).expect("an hour fits");
+    for f in &batch {
+        if leased.lost() {
+            return Ok(());
+        }
+        // Raster images, audio, video, PDF and sanitised SVG are served inline as before.
+        if !sandboxed(&f.mime_type) || essence(&f.mime_type) == "image/svg+xml" {
+            continue;
+        }
+        let Some(storage) = state.media.storages.get(&f.storage) else {
+            continue;
+        };
+        if storage.is_local() {
+            continue;
+        }
+        // Kept while the file serves it; removed with it should the file go meanwhile.
+        let mut conn = state.pool.acquire().await.map_err(retry)?;
+        let at = OffsetDateTime::now_utc() + grace;
+        files::queue_key_cleanup(&mut conn, storage.name(), std::slice::from_ref(&f.key), at)
+            .await
+            .map_err(retry)?;
+        drop(conn);
+        let size = u64::try_from(f.filesize).unwrap_or_default();
+        let dir = &state.media.temp_dir;
+        let fetched = match crate::uploads::download(storage, &f.key, dir, &f.filename, size).await
+        {
+            Ok(Some(spool)) => spool,
+            // Bigger than it was checked at, or gone: nothing of it to store again.
+            Ok(None) => continue,
+            Err(e) if e.is_not_found() => continue,
+            Err(e) => return Err(retry(e)),
+        };
+        storage
+            .put_file(&f.key, fetched.file.path(), &f.mime_type)
+            .await
+            .map_err(retry)?;
+    }
+    drop(leased);
+    let mut tx = state.pool.begin().await.map_err(retry)?;
+    if !jobs::complete_in(&mut tx, job).await.map_err(retry)? {
+        return Ok(());
+    }
+    if let Some(last) = batch
+        .last()
+        .filter(|_| batch.len() as i64 == ATTRIBUTES_BATCH)
+    {
+        let next = NewJob {
+            kind: FILE_ATTRIBUTES,
+            document_id: None,
+            collection_id: None,
+            payload: json!({ "after": last.id }),
+            run_at: OffsetDateTime::now_utc(),
+            dedupe_key: Some(FILE_ATTRIBUTES.into()),
+            created_by: None,
+            key_id: None,
+            // A walk that gave up would leave files served inline: it keeps trying.
+            max_attempts: Some(i32::MAX),
+        };
+        jobs::add(&mut tx, &next).await.map_err(retry)?;
     }
     tx.commit().await.map_err(retry)?;
     Ok(())
