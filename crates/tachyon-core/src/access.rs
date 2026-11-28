@@ -1093,6 +1093,78 @@ pub fn strip_to(fields: &[Field], visible: &[Field], doc: &mut Map<String, Value
     }
 }
 
+/// Appended to the name of a key `mark_unknown` renames: no field can be named with it.
+pub const UNKNOWN_MARK: char = '\u{0}';
+
+/// Renames each key in `doc` (of data `fields`) naming a field the caller may neither read
+/// nor write with `action`, at any depth, by appending `UNKNOWN_MARK`: validation then
+/// reports it exactly as it does a key that names no field. Returns their paths as
+/// `unwritable` gives them, row indices and block types left out.
+pub fn mark_unknown(
+    fields: &[Field],
+    doc: &mut Map<String, Value>,
+    action: Action,
+    caller: &Caller,
+) -> Vec<String> {
+    fn mark(
+        fields: &[Field],
+        doc: &mut Map<String, Value>,
+        action: Action,
+        caller: &Caller,
+        prefix: &str,
+        out: &mut Vec<String>,
+    ) {
+        for f in fields {
+            let path = match prefix {
+                "" => f.name.clone(),
+                p => format!("{p}.{}", f.name),
+            };
+            let Some(value) = doc.get_mut(&f.name) else {
+                continue;
+            };
+            if !field_allows(f, Action::Read, caller) && !field_allows(f, action, caller) {
+                let value = doc.remove(&f.name).expect("just found");
+                doc.insert(format!("{}{UNKNOWN_MARK}", f.name), value);
+                if !out.contains(&path) {
+                    out.push(path);
+                }
+                continue;
+            }
+            match (&f.kind, value) {
+                (FieldKind::Group { fields }, Value::Object(inner)) => {
+                    mark(fields, inner, action, caller, &path, out)
+                }
+                (FieldKind::Array { fields, .. }, Value::Array(rows)) => {
+                    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                        mark(fields, row, action, caller, &path, out);
+                    }
+                }
+                (FieldKind::Blocks { .. }, Value::Array(rows)) => {
+                    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                        let slug = row.get("blockType").and_then(Value::as_str);
+                        if let Some(b) = slug.and_then(|s| f.kind.block(s)) {
+                            mark(&b.fields, row, action, caller, &path, out);
+                        }
+                    }
+                }
+                (FieldKind::RichText { .. }, text) => {
+                    crate::richtext::field_nodes_mut(text, &mut |upload, key, attrs| {
+                        if let (Some(node), Some(Value::Object(inner))) =
+                            (f.kind.node_type(upload, key), attrs.get_mut("fields"))
+                        {
+                            mark(node, inner, action, caller, &path, out);
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    mark(fields, doc, action, caller, "", &mut out);
+    out
+}
+
 /// Walks `path` (dotted, as validation and references name fields) in `fields` (data
 /// fields): `Some(false)` at the first field the caller can't read, `Some(true)` when every
 /// field along it is readable, `None` when it names no field. A list's row index is

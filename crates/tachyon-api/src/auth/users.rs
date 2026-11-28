@@ -9,6 +9,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use serde_json::{Map, Value};
 use tachyon_core::auth::{Abilities, Action, Decision, check_password};
+use tachyon_core::validate::Mode;
 use tachyon_core::{FieldError, is_email, merged, validate_document};
 use tachyon_db::DocCopy;
 use tachyon_db::auth::{self, NewAccount};
@@ -249,7 +250,7 @@ pub(crate) async fn create(
         Err(ApiError::Validation(more)) => Err(more),
         Err(e) => return Err(e),
         Ok(()) => {
-            refuse_fields(&users, &profile, Action::Create, &caller, None)?;
+            refuse_fields(&users, &profile, Action::Create, &caller, None, Mode::Full)?;
             validate_document(users.schema.data(), &profile, None)
         }
     };
@@ -320,7 +321,14 @@ pub(crate) async fn update(
             .0;
         let access = Access::new(&state, principal.clone(), Reach::From(&users)).await?;
         from_markdown(&state, &access, &users, &mut profile, Some(&stored)).await?;
-        refuse_fields(&users, &profile, Action::Update, &caller, Some(&stored))?;
+        refuse_fields(
+            &users,
+            &profile,
+            Action::Update,
+            &caller,
+            Some(&stored),
+            Mode::Full,
+        )?;
         Some(stored)
     } else {
         None
@@ -394,7 +402,14 @@ pub(crate) async fn update(
         let targets = link_targets(&state, &users).await?;
         let (users, patch, caller) = (&users, &profile, &caller);
         let apply = move |current: &Map<String, Value>| {
-            refuse_fields(users, patch, Action::Update, caller, Some(current))?;
+            refuse_fields(
+                users,
+                patch,
+                Action::Update,
+                caller,
+                Some(current),
+                Mode::Full,
+            )?;
             validate_document(users.schema.data(), patch, Some(current))
                 .map_err(ApiError::Validation)
                 .and_then(|data| prepare(&targets, users, data))

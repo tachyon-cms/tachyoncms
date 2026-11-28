@@ -2021,22 +2021,31 @@ async fn unwritable_fields_are_refused_by_name(pool: PgPool) {
         async move { send(&app, "POST", "/api/posts", Some(&body.to_string())).await }
     };
 
-    // Create: `secret` and `links.url` need Editors; `meta.note` has no create rule.
-    refused(
+    // Create: `secret` and `links.url` need Editors, who alone read them too, so to an
+    // Author they're fields that aren't there; `meta.note` has no create rule.
+    let unknown = |res: Res, path: &str| {
+        assert_problem(&res, 422);
+        assert_eq!(
+            res.json["errors"],
+            json!([{"path": path, "message": "unknown field"}]),
+            "{path}"
+        );
+    };
+    unknown(
         post(&s.author, json!({"title": "A", "secret": "x"})).await,
         "secret",
     );
-    refused(
+    unknown(
         post(&s.author, json!({"title": "A", "secret": null})).await,
         "secret",
     );
-    refused(
+    unknown(
         post(
             &s.author,
             json!({"title": "A", "links": [{"label": "a"}, {"url": "u"}]}),
         )
         .await,
-        "links.url",
+        "links.1.url",
     );
     let mine = id(&create(
         &s.author,
@@ -2059,31 +2068,31 @@ async fn unwritable_fields_are_refused_by_name(pool: PgPool) {
     );
 
     // Update: sending the field at all counts, even with the value it already has.
-    refused(
+    unknown(
         patch(&s.author, &mine, json!({"secret": "x"})).await,
         "secret",
     );
-    refused(
+    unknown(
         patch(&s.author, &mine, json!({"secret": "s3"})).await,
         "secret",
     );
-    refused(
+    unknown(
         patch(&s.author, &mine, json!({"meta": {"note": "x"}})).await,
         "meta.note",
     );
-    // Clearing the group, or replacing the list, would change what they can't.
-    refused(
-        patch(&s.author, &mine, json!({"meta": null})).await,
-        "meta.note",
-    );
+    // Clearing the group, or replacing the list, would change what they can't: refused,
+    // naming what they sent, not what's hidden inside it.
+    refused(patch(&s.author, &mine, json!({"meta": null})).await, "meta");
     refused(
         patch(&s.author, &mine, json!({"links": [{"label": "b"}]})).await,
-        "links.url",
+        "links",
     );
     refused(
         patch(&s.author, &mine, json!({"links": null})).await,
-        "links.url",
+        "links",
     );
+    let res = patch(&s.author, &mine, json!({"links": null})).await;
+    assert!(!res.json.to_string().contains("url"), "{}", res.json);
     // Nothing changed, and what they may change still can be.
     let ok = patch(
         &s.author,
@@ -2105,7 +2114,7 @@ async fn unwritable_fields_are_refused_by_name(pool: PgPool) {
     assert_eq!(ok.status, 200, "{}", ok.json);
     assert_eq!(ok.json["secret"], "y");
 
-    // Globals: only Admins may set the key.
+    // Globals: only Admins may set the key, which Editors can read, so it's named.
     refused(
         patch(&s.editor, "/api/globals/site", json!({"apiKey": "x"})).await,
         "apiKey",
@@ -2129,12 +2138,74 @@ async fn unwritable_fields_are_refused_by_name(pool: PgPool) {
 
     // Profiles: a Viewer can't give themselves a raise.
     let me = format!("/api/users/{}", s.viewer_id);
-    refused(patch(&s.viewer, &me, json!({"pay": 1000})).await, "pay");
+    unknown(patch(&s.viewer, &me, json!({"pay": 1000})).await, "pay");
     assert_eq!(
         patch(&s.viewer, &me, json!({"name": "Vic"})).await.status,
         200
     );
     assert_eq!(get(&s.admin, &me).await.json["pay"], 9);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn writing_a_hidden_field_reads_like_writing_one_that_isnt_there(pool: PgPool) {
+    let s = staff(&pool).await;
+    let mine = id(&create(&s.author, "/api/posts", json!({"title": "A"})).await);
+    let mine = format!("/api/posts/{mine}");
+    let body = |res: Res| {
+        let mut json = res.json;
+        json.as_object_mut().unwrap().remove("requestId");
+        (res.status, json.to_string())
+    };
+    // The same body, with the hidden name in one and a name nowhere in the other. Each
+    // also has a bad title, so the field's error sits among others as it would.
+    let pairs = [
+        (
+            json!({"title": 5, "secret": "x"}),
+            json!({"title": 5, "nope": "x"}),
+        ),
+        (
+            json!({"links": [{"label": "a"}, {"url": "u"}]}),
+            json!({"links": [{"label": "a"}, {"nope": "u"}]}),
+        ),
+        // A group's field Authors may set on create, but neither change nor read.
+        (
+            json!({"title": 5, "meta": {"topic": "t", "note": "n"}}),
+            json!({"title": 5, "meta": {"topic": "t", "nope": "n"}}),
+        ),
+    ];
+    for (hidden, missing) in pairs {
+        let (h, m) = (hidden.to_string(), missing.to_string());
+        let send_both = |method: &'static str, uri: String| {
+            let (author, h, m) = (s.author.clone(), h.clone(), m.clone());
+            async move {
+                let a = send(&author, method, &uri, Some(&h)).await;
+                let b = send(&author, method, &uri, Some(&m)).await;
+                (body(a), body(b))
+            }
+        };
+        let creates = !h.contains("note");
+        let methods = [("POST", "/api/posts".to_owned()), ("PATCH", mine.clone())];
+        for (method, uri) in methods
+            .into_iter()
+            .filter(|(m, _)| creates || *m == "PATCH")
+        {
+            let ((hs, hb), (ms, mb)) = send_both(method, uri).await;
+            // Replacing the list would change the hidden `url` in its rows: refused either
+            // way, naming only the list.
+            let replaces = method == "PATCH" && h.contains("links");
+            assert_eq!(hs, if replaces { 403 } else { 422 }, "{method} {h}: {hb}");
+            assert_eq!(
+                (
+                    hs,
+                    hb.replace("secret", "nope")
+                        .replace("1.url", "1.nope")
+                        .replace("meta.note", "meta.nope")
+                ),
+                (ms, mb),
+                "{method} {h}"
+            );
+        }
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -2388,13 +2459,15 @@ fn went_through(res: &Res) -> bool {
 }
 
 /// `went_through` for a write of one field, where a join or virtual field's "can't be set"
-/// 422 is a refusal too.
+/// 422 is a refusal too, as is the "unknown field" one a field the caller can't read gets.
 fn wrote(res: &Res) -> bool {
     let unsettable = res.status == 422
         && res.json["errors"].as_array().is_some_and(|errors| {
             errors.iter().all(|e| {
                 let m = e["message"].as_str().unwrap_or_default();
-                m.ends_with("it can't be set") || m.ends_with("set that instead")
+                m.ends_with("it can't be set")
+                    || m.ends_with("set that instead")
+                    || m == "unknown field"
             })
         });
     !unsettable && went_through(res)

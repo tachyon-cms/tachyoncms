@@ -14,12 +14,15 @@ use axum::http::request::Parts;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use tachyon_core::access::{
-    Caller, Compiled, Rule, compile, field_answers, has_blocks, path_exists, readable_fields,
-    readable_rows, strip_to, unwritable, visible_errors,
+    Caller, Compiled, Rule, UNKNOWN_MARK, compile, field_answers, has_blocks, mark_unknown,
+    path_exists, readable_fields, readable_rows, strip_to, unwritable, visible_errors,
 };
 use tachyon_core::auth::{Action, Decision, Scope, decide, decide_anonymous, scopes_allow};
 use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
-use tachyon_core::{CollectionKind, CollectionSchema, FOLDERS, Field};
+use tachyon_core::validate::Mode;
+use tachyon_core::{
+    CollectionKind, CollectionSchema, FOLDERS, Field, FieldError, merged, validate_document_in,
+};
 use tachyon_db::DbError;
 use tachyon_db::auth::USERS;
 use tachyon_db::collections::Collection;
@@ -182,27 +185,80 @@ pub(crate) fn hide_errors(
     }
 }
 
-/// A 403 naming each field in `input` that `caller` may not write with `action`, over
-/// `existing` (the stored document) when it's known.
+/// Refuses a write of `input` naming fields `caller` may not write with `action`, over
+/// `existing` (the stored document) when it's known: a 403 naming those they can read. One
+/// they can't read either is answered as validation answers a key naming no field, the same
+/// 422 byte for byte, so nothing says it's there; validated in `mode`, as the write would be.
+/// One they didn't send, but that replacing a group or list would change, is a 403 naming
+/// what they sent.
 pub(crate) fn refuse_fields(
     c: &Collection,
     input: &Value,
     action: Action,
     caller: &Caller,
     existing: Option<&Map<String, Value>>,
+    mode: Mode,
 ) -> Result<(), ApiError> {
     let Value::Object(input) = input else {
         return Ok(());
     };
-    let refused = unwritable(c.schema.data(), input, action, caller, existing);
+    let data = c.schema.data();
+    let refused = unwritable(data, input, action, caller, existing);
     if refused.is_empty() {
         return Ok(());
     }
-    let names: Vec<String> = refused.iter().map(|p| format!("`{p}`")).collect();
-    Err(ApiError::Forbidden(format!(
-        "You don't have permission to write {}.",
-        names.join(", ")
-    )))
+    // Judged as if each hidden key sent were one naming no field, as a caller who can't
+    // read them would expect: what's still refused then is refused either way.
+    let mut marked = input.clone();
+    mark_unknown(data, &mut marked, action, caller);
+    let mut names = Vec::new();
+    // Names the caller reads somewhere, in any block type, give nothing away.
+    let rows = readable_rows(data, caller);
+    for p in unwritable(data, &marked, action, caller, existing) {
+        // A hidden field is never named: the top-level field sent stands for it.
+        let name = match path_exists(&rows, &p) {
+            true => p,
+            false => p.split('.').next().unwrap_or(&p).to_owned(),
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if !names.is_empty() {
+        let names: Vec<String> = names.iter().map(|p| format!("`{p}`")).collect();
+        return Err(ApiError::Forbidden(format!(
+            "You don't have permission to write {}.",
+            names.join(", ")
+        )));
+    }
+    let marked = Value::Object(marked);
+    let errors = validate_document_in(mode, data, &marked, existing)
+        .err()
+        .unwrap_or_default();
+    if errors.is_empty() {
+        // Validation dropped the key, as a `null` inside a new group: still not theirs.
+        let tops: Vec<String> = refused
+            .iter()
+            .map(|p| format!("`{}`", p.split('.').next().unwrap_or(p)))
+            .collect();
+        return Err(ApiError::Forbidden(format!(
+            "You don't have permission to write {}.",
+            tops.join(", ")
+        )));
+    }
+    let doc = merged(data, &marked, existing);
+    match hide_errors(c, ApiError::Validation(errors), caller, Some(&doc)) {
+        ApiError::Validation(errors) => Err(ApiError::Validation(
+            errors
+                .into_iter()
+                .map(|e| FieldError {
+                    path: e.path.replace(UNKNOWN_MARK, ""),
+                    ..e
+                })
+                .collect(),
+        )),
+        e => Err(e),
+    }
 }
 
 /// A filter that matches nothing.
@@ -467,7 +523,13 @@ impl Access {
         action: Action,
         existing: Option<&Map<String, Value>>,
     ) -> Result<(), ApiError> {
-        refuse_fields(c, input, action, &self.caller(), existing)
+        // Validated as the write will be (`write_copy`): its draft leniently, what's
+        // published in full.
+        let mode = match c.schema.drafts() {
+            true => Mode::Draft,
+            false => Mode::Full,
+        };
+        refuse_fields(c, input, action, &self.caller(), existing, mode)
     }
 
     /// The role default, narrowed by a key's scopes when `scoped`; otherwise what a key's

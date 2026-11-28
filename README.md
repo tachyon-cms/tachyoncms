@@ -206,7 +206,7 @@ A rule replaces the role defaults for the action it covers, and only that action
 - If a write succeeds but you can't read the result, the response holds only its `id`.
 - A new link to a document you can't read gets the same 422 as a link to one that doesn't exist.
 - A delete refused because other documents link to it is a 409. Only an Admin whose credential isn't narrowed by key scopes sees how many; everyone else just hears that something does.
-- Field rules can only use roles, sign-in and `true`/`false` for now. A field you can't read is left out of every response, populated and joined documents included. Filtering, sorting, `select` or `populate` on it gets the same 400 as a field that doesn't exist. Sending it in a write you're not allowed (even as `null`) is a 403 that names the field.
+- Field rules can only use roles, sign-in and `true`/`false` for now. A field you can't read is left out of every response, populated and joined documents included. Filtering, sorting, `select` or `populate` on it gets the same 400 as a field that doesn't exist, and sending it in a write you're not allowed (even as `null`) gets the same 422, so nobody can learn it's there. A field you can read but not write is a 403 that names it. Replacing a group or list that holds a field you can't write, without sending that field, is a 403 too, naming the group or list.
 - API keys stay narrowed by their scopes on top of every rule.
 
 **What am I allowed to do?** `GET /api/access` answers for whoever asks, so an admin screen can hide the buttons that would fail. Here's an Author under the blog rules above, trimmed to one field and one global:

@@ -207,7 +207,8 @@ fn merge(fields: &[Field], doc: &mut Map<String, Value>, input: &Map<String, Val
             continue;
         }
         match (field.map(|f| &f.kind), value, doc.get_mut(key)) {
-            (_, Value::Null, _) => {
+            // A key naming no field is reported whatever its value, `null` included.
+            (Some(_), Value::Null, _) => {
                 doc.remove(key);
             }
             (
