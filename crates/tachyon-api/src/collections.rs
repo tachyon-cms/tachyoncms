@@ -430,7 +430,7 @@ pub async fn preview(
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_dependents(&world)?;
     check_rules(&state, &world).await?;
-    if let Some(queued) = queue(&state, &principal, SCHEMA_PREVIEW, &slug, &req).await? {
+    if let Some(queued) = queue(&state, &principal, SCHEMA_PREVIEW, &slug, &req, None).await? {
         return Ok(queued);
     }
     let p = schema_change::preview(&state.pool, &slug, &schema, &req.renames)
@@ -452,7 +452,8 @@ pub async fn update(
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_dependents(&world)?;
     check_rules(&state, &world).await?;
-    if let Some(queued) = queue(&state, &principal, SCHEMA_CHANGE, &slug, &req).await? {
+    let built = Some(&schema);
+    if let Some(queued) = queue(&state, &principal, SCHEMA_CHANGE, &slug, &req, built).await? {
         return Ok(queued);
     }
     let (c, p) = schema_change::apply(&state.pool, &slug, &schema, &req.renames, req.confirm)
@@ -466,8 +467,9 @@ pub async fn update(
 }
 
 /// Queues a change or preview too big to run inside its request (over
-/// `AppState::inline_rows`) as a `kind` job, and answers 202 with it; `None` when it's small
-/// enough to run here. A schema has one such job at a time. A second is a 409, never a
+/// `AppState::inline_rows`, see `schema_change::inline`) as a `kind` job, and answers 202
+/// with it; `None` when it's small enough to run here. `schema` is the change's, `None`
+/// for a preview. A schema has one such job at a time. A second is a 409, never a
 /// replacement: dropping an admin's change unseen is worse than asking them to wait.
 async fn queue(
     state: &AppState,
@@ -475,9 +477,10 @@ async fn queue(
     kind: &str,
     slug: &str,
     req: &ChangeRequest,
+    schema: Option<&CollectionSchema>,
 ) -> Result<Option<Response>, ApiError> {
     let key = format!("schema:{slug}");
-    if schema_change::rows(&state.pool, slug).await? <= state.inline_rows {
+    if schema_change::inline(&state.pool, slug, schema, state.inline_rows).await? {
         // Small enough to run here, but not ahead of a change already waiting (Ruling P1-3).
         return match jobs::pending_key(&state.pool, &key).await? {
             Some(id) => Err(already_queued(slug, id)),

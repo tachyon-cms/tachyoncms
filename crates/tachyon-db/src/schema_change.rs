@@ -233,17 +233,30 @@ pub async fn apply_in(
     Ok((o.collection, o.preview))
 }
 
-/// How many rows changing `slug` scans: documents, trashed ones included, and their
-/// versions, in it or, for a shared block, in every schema reaching it. 0 when there's no
+/// How many more times rows than `inline`'s `limit` an index build may scan inside a
+/// request: it reads each document once, where a change validates and rewrites it.
+const INDEX_ROWS: i64 = 50;
+
+/// Whether changing `slug` to `new` is small enough to run inside a request, `limit` the
+/// most rows it may scan there: documents, trashed ones included, and their versions, in it
+/// or, for a shared block, in every schema reaching it. One building an index scans every
+/// collection's documents too, so it must also find no more than `INDEX_ROWS * limit` of
+/// them. A preview builds nothing, so `new` is `None` for one. Rows are counted no further
+/// than the limits, so this is quick however big the tables are. True when there's no
 /// `slug`, which the change itself reports.
-pub async fn rows(pool: &PgPool, slug: &str) -> Result<i64, DbError> {
+pub async fn inline(
+    pool: &PgPool,
+    slug: &str,
+    new: Option<&CollectionSchema>,
+    limit: i64,
+) -> Result<bool, DbError> {
     let stored = crate::collections::list(pool).await?;
     let before = |s: &str| stored.iter().map(|c| &c.schema.0).find(|c| c.slug == s);
     let Some(target) = stored.iter().find(|c| c.schema.slug == slug) else {
-        return Ok(0);
+        return Ok(true);
     };
     // Who reaches a shared block doesn't change with it, so the stored schemas say.
-    let ids: Vec<Uuid> = match target.schema.kind {
+    let reached: Vec<&Collection> = match target.schema.kind {
         CollectionKind::Block => stored
             .iter()
             .filter(|c| c.schema.kind != CollectionKind::Block)
@@ -252,22 +265,58 @@ pub async fn rows(pool: &PgPool, slug: &str) -> Result<i64, DbError> {
                     .expand_placed(before)
                     .is_ok_and(|(_, placed)| placed.iter().any(|(_, s)| s == slug))
             })
-            .map(|c| c.id)
             .collect(),
-        _ => vec![target.id],
+        _ => vec![target],
     };
+    let ids: Vec<Uuid> = reached.iter().map(|c| c.id).collect();
     let rows = sqlx::query_scalar!(
-        r#"SELECT (SELECT count(*) FROM documents WHERE tenant_id = $1 AND collection_id = ANY($2))
-                + (SELECT count(*) FROM versions
-                   WHERE document_id IN (SELECT id FROM documents
-                                         WHERE tenant_id = $1 AND collection_id = ANY($2)))
+        r#"SELECT (SELECT count(*) FROM (SELECT 1 FROM documents
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) LIMIT $3) d)
+                + (SELECT count(*) FROM (SELECT 1 FROM versions
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) LIMIT $3) v)
                 AS "rows!""#,
         DEFAULT_TENANT,
         &ids,
+        limit.saturating_add(1),
     )
     .fetch_one(pool)
     .await?;
-    Ok(rows)
+    let Some(new) = new.filter(|_| rows <= limit) else {
+        return Ok(rows <= limit);
+    };
+    let after = |s: &str| if s == slug { Some(new) } else { before(s) };
+    let mut conn = pool.acquire().await?;
+    let mut builds = false;
+    for c in reached {
+        // A schema that doesn't expand is refused by the change itself.
+        let raw = if c.schema.slug == slug {
+            new
+        } else {
+            &c.schema.0
+        };
+        let Ok(expanded) = raw.expand(after) else {
+            continue;
+        };
+        let existing = existing_indexes(&mut conn, c.id).await?;
+        builds |= wanted_indexes(c.id, &expanded)
+            .iter()
+            .any(|w| !existing.iter().any(|e| e.name == w.name && e.valid));
+    }
+    if !builds {
+        return Ok(true);
+    }
+    let documents = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "rows!" FROM (SELECT 1 FROM documents LIMIT $1) d"#,
+        limit.saturating_mul(INDEX_ROWS).saturating_add(1),
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(fits(rows, documents, builds, limit))
+}
+
+/// `inline`'s decision, from what it counted.
+fn fits(rows: i64, documents: i64, builds_index: bool, limit: i64) -> bool {
+    rows <= limit && !(builds_index && documents > limit.saturating_mul(INDEX_ROWS))
 }
 
 /// Several saves as one change, such as a schema file's: each sees the others' versions,
@@ -1443,6 +1492,18 @@ fn unique_key(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_change_building_an_index_minds_the_whole_documents_table() {
+        assert!(fits(2_000, 1_000_000, false, 2_000), "builds nothing");
+        assert!(!fits(2_001, 0, false, 2_000), "too many rows of its own");
+        assert!(fits(10, 100_000, true, 2_000), "at the index limit");
+        assert!(!fits(10, 100_001, true, 2_000), "over it");
+        assert!(
+            fits(0, i64::MAX, true, i64::MAX),
+            "a limit too big to multiply"
+        );
+    }
 
     #[test]
     fn a_versions_only_scope_names_the_versions() {

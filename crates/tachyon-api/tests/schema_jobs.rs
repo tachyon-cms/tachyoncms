@@ -429,6 +429,42 @@ async fn a_shared_block_counts_the_documents_it_reaches(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_index_on_a_big_documents_table_is_built_on_a_worker(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "posts", 1).await;
+    collection(&app, "archive", 0).await;
+    // Every collection shares `documents`, so building any index scans all of these.
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         SELECT gen_random_uuid(), $1, id, 'published', '{}'
+         FROM collections, generate_series(1, $2) WHERE schema->>'slug' = 'archive'",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(ROWS as i32 * 50)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // `posts` is small, so a change building nothing still runs inline, and so does a
+    // preview of one building an index.
+    let res = call(&app, "PUT", "/api/admin/collections/posts", rename("posts")).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let unique = json!({"schema": {"slug": "posts", "fields": [
+        {"name": "headline", "type": "text", "unique": true}, {"name": "summary", "type": "textarea"}
+    ]}});
+    let res = call(
+        &app,
+        "POST",
+        "/api/admin/collections/posts/preview",
+        unique.clone(),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = call(&app, "PUT", "/api/admin/collections/posts", unique).await;
+    let (_, job) = queued(&res);
+    assert_eq!(job["kind"], "schema_change");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn an_inline_change_waits_for_a_queued_one(pool: PgPool) {
     let app = admin(&pool).await;
     collection(&app, "posts", 3).await;
