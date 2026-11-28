@@ -56,9 +56,16 @@ jobs:
           [ "$INPUT" = "$crate" ] \
             || { echo "Cargo.toml says $crate; bump it in a PR first" >&2; exit 1; }
           echo "version=$INPUT" >> "$GITHUB_OUTPUT"
+      # A release never ships a lockfile with a known vulnerability, whenever it was found.
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check advisories
 
+  # Only once every target has built and passed its smoke test, so a failed build leaves no
+  # tag behind to block the next attempt.
   tag:
-    needs: version
+    needs: [version, build]
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     environment: release
@@ -72,11 +79,7 @@ jobs:
         run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA"
 
   build:
-    needs: [version, tag]
-    # A real release builds once tagged; a pull request, where tag is skipped, builds anyway.
-    if: >-
-      !cancelled() && needs.version.result == 'success'
-      && (github.event_name != 'workflow_dispatch' || needs.tag.result == 'success')
+    needs: version
     strategy:
       fail-fast: false
       matrix:
