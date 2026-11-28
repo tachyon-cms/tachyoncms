@@ -362,6 +362,42 @@ async fn an_account_able_to_do_more_is_out_of_reach(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn managing_users_still_reaches_yourself_and_your_equals(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let helper = json!({"slug": "helper", "name": "Helper",
+                        "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        Some(&helper.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    let me = send(&hal, "GET", "/api/auth/me", None).await.json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let me = format!("/api/users/{me}");
+    for body in [
+        json!({"name": "Hal"}),
+        json!({"email": "hal2@example.com", "currentPassword": PASSWORD}),
+    ] {
+        let res = send(&hal, "PATCH", &me, Some(&body.to_string())).await;
+        assert_eq!(res.status, 200, "{body}: {}", res.json);
+    }
+    // Another helper, and a viewer below.
+    for (email, role) in [("hap@example.com", "helper"), ("vic@example.com", "viewer")] {
+        let id = common::add_user(&pool, email, role).await;
+        let url = format!("/api/users/{id}");
+        let res = send(&hal, "PATCH", &url, Some(r#"{"name": "Renamed"}"#)).await;
+        assert_eq!(res.status, 200, "{role}: {}", res.json);
+        assert_eq!(send(&hal, "DELETE", &url, None).await.status, 204, "{role}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_last_admin_is_protected_everywhere(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     let me = send(&admin, "GET", "/api/auth/me", None).await.json["id"]
