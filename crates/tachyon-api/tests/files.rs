@@ -947,6 +947,33 @@ async fn urls_are_filled_on_every_read(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_renamed_originals_bucket_url_is_its_objects(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "public", json!({"upload": {"storage": "r2"}})).await;
+    let doc = put(&app, "public", &png(4, 4), "cat.png", None).await;
+    let id = doc["id"].as_str().unwrap();
+    let file = held(&pool, &doc["id"], "published_file").await.unwrap();
+    let key = files::get(&pool, file).await.unwrap().key;
+    ok(&app, "DELETE", &format!("/api/public/{id}"), None).await;
+    put(&app, "public", &png(2, 2), "cat.png", None).await;
+    // Renamed on the way back, its object stays where it was stored.
+    let back = ok(
+        &app,
+        "POST",
+        &format!("/api/public/trash/{id}/restore"),
+        None,
+    )
+    .await;
+    assert_eq!(back["filename"], "cat-1.png");
+    assert!(key.ends_with("/cat.png"), "{key}");
+    assert_eq!(back["url"], format!("https://media.tachyoncms.com/{key}"));
+    let anon = router(&pool, &d).await;
+    let got = ok(&anon, "GET", &format!("/api/public/{id}"), None).await;
+    assert_eq!(got["url"], back["url"]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn drafts_fall_back_only_where_drafts_are_readable(pool: PgPool) {
     let d = dirs();
     let app = admin(&pool, &d).await;
