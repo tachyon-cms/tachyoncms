@@ -510,6 +510,26 @@ pub async fn revoke_api_keys(db: impl sqlx::PgExecutor<'_>, user_id: Uuid) -> Re
     Ok(())
 }
 
+/// The most ended sessions one `delete_dead_sessions` removes, so a backlog clears over a
+/// few runs instead of in one long delete.
+pub const DEAD_SESSIONS_PER_RUN: i64 = 10_000;
+
+/// Deletes sessions that can no longer work: past their end, or idle too long. Returns how
+/// many went.
+pub async fn delete_dead_sessions(pool: &PgPool, limits: &Limits) -> Result<u64, DbError> {
+    let done = sqlx::query!(
+        r#"DELETE FROM sessions WHERE id IN (
+             SELECT id FROM sessions
+             WHERE expires_at <= now() OR last_seen_at <= now() - make_interval(secs => $1)
+             LIMIT $2)"#,
+        secs(limits.idle),
+        DEAD_SESSIONS_PER_RUN,
+    )
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 /// A user's sessions that still work: not past their end, and not idle too long.
 pub async fn list_sessions(
     pool: &PgPool,

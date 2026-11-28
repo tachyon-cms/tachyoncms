@@ -937,6 +937,30 @@ async fn the_sweep_requeues_only_what_still_waits(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_sweep_deletes_ended_sessions(pool: PgPool) {
+    let (storage, _root) = storage(0);
+    let app = serve(&pool, storage).await;
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+    // Two sessions; one is about to end.
+    let _first = signed_in(app.clone(), ADMIN).await;
+    let _second = signed_in(app, ADMIN).await;
+    sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 second'
+         WHERE id = (SELECT id FROM sessions ORDER BY id LIMIT 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sweep_now(&pool).await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 1, "only the live session is left");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_failing_sweep_still_has_a_next_run(pool: PgPool) {
     let (storage, _root) = storage(usize::MAX);
     let c = seed(&pool).await;

@@ -903,8 +903,9 @@ async fn complete(state: &AppState, job: &Job, forget: Option<Uuid>) -> Result<(
 }
 
 /// Queues the next sweep, then each failed cleanup still worth trying and each failed size
-/// walk still its collection's latest. The next run is queued first, in its own
-/// transaction, so it's there whatever happens to this one's work, which is safe to repeat.
+/// walk still its collection's latest, and deletes sessions that have ended. The next run
+/// is queued first, in its own transaction, so it's there whatever happens to this one's
+/// work, which is safe to repeat.
 pub(crate) async fn run_cleanup_sweep(state: &AppState, job: &Job) -> Result<(), JobError> {
     let mut tx = state.pool.begin().await.map_err(retry)?;
     if !jobs::complete_in(&mut tx, job).await.map_err(retry)? {
@@ -917,6 +918,14 @@ pub(crate) async fn run_cleanup_sweep(state: &AppState, job: &Job) -> Result<(),
     let names: Vec<String> = state.media.storages.0.keys().cloned().collect();
     // This run is done whatever happens now, and the next one is queued: a failure is only
     // logged, and the next run tries again.
+    let limits = state.auth.config.limits();
+    match tachyon_db::auth::delete_dead_sessions(&state.pool, &limits).await {
+        Ok(0) => {}
+        Ok(sessions) => tracing::info!(sessions, "deleted sessions that had ended"),
+        Err(error) => {
+            tracing::error!(%error, "couldn't delete ended sessions; the next sweep tries in an hour");
+        }
+    }
     // Walks in a transaction of their own, so one that can't be queued again never takes
     // the cleanups with it.
     let walks = async {

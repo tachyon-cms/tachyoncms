@@ -202,6 +202,20 @@ async fn sessions_expire_idle_and_absolute(pool: PgPool) {
             .unwrap()
             .is_none()
     );
+
+    // Both are gone for good once the sweep deletes them; a live one stays.
+    auth::create_session(&pool, id, b"token-3", &limits(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth::delete_dead_sessions(&pool, &limits()).await.unwrap(),
+        2
+    );
+    let left: Vec<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM sessions")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, [b"token-3".to_vec()]);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
