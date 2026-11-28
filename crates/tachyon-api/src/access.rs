@@ -261,23 +261,57 @@ fn nothing() -> Filter {
     Filter::Any(Vec::new())
 }
 
-/// Whether `rule` reads a `$user` value other than `id` and `role`, which need the profile.
-fn uses_profile(rule: &Rule) -> bool {
-    fn value(v: &Value) -> bool {
+/// The `$user` values other than `id` and `role` (which need the profile) `rule` reads.
+fn profile_names<'r>(rule: &'r Rule, out: &mut Vec<&'r str>) {
+    fn value<'v>(v: &'v Value, out: &mut Vec<&'v str>) {
         match v {
-            Value::String(s) => s
-                .strip_prefix("$user.")
-                .is_some_and(|name| name != "id" && name != "role"),
-            Value::Array(items) => items.iter().any(value),
-            Value::Object(m) => m.values().any(value),
-            _ => false,
+            Value::String(s) => out.extend(
+                s.strip_prefix("$user.")
+                    .filter(|name| *name != "id" && *name != "role"),
+            ),
+            Value::Array(items) => items.iter().for_each(|v| value(v, out)),
+            Value::Object(m) => m.values().for_each(|v| value(v, out)),
+            _ => {}
         }
     }
     match rule {
-        Rule::And(rules) | Rule::Or(rules) => rules.iter().any(uses_profile),
-        Rule::Where(w) => w.values().any(value),
-        Rule::Bool(_) | Rule::Role(_) | Rule::SignedIn(_) => false,
+        Rule::And(rules) | Rule::Or(rules) => rules.iter().for_each(|r| profile_names(r, out)),
+        Rule::Where(w) => w.values().for_each(|v| value(v, out)),
+        Rule::Bool(_) | Rule::Role(_) | Rule::SignedIn(_) => {}
     }
+}
+
+/// Whether `rule` reads a `$user` value other than `id` and `role`, which need the profile.
+fn uses_profile(rule: &Rule) -> bool {
+    let mut names = Vec::new();
+    profile_names(rule, &mut names);
+    !names.is_empty()
+}
+
+/// Every profile field a collection's or global's rule reads as `$user.<name>`. Field
+/// rules are static, so they never read one.
+pub(crate) fn profile_fields(schemas: &Schemas) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for c in schemas.all() {
+        let Some(a) = &c.schema.access else { continue };
+        let mut found = Vec::new();
+        [
+            &a.read,
+            &a.create,
+            &a.update,
+            &a.delete,
+            &a.read_drafts,
+            &a.read_versions,
+            &a.publish,
+        ]
+        .into_iter()
+        .flatten()
+        .for_each(|r| profile_names(r, &mut found));
+        names.extend(found.into_iter().map(str::to_owned));
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Whether a rule the request can reach reads a profile field. Rules that don't match the

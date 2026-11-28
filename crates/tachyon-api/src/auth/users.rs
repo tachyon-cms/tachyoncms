@@ -137,6 +137,32 @@ async fn may_assign(
     Ok(())
 }
 
+/// Refuses someone who doesn't manage users changing a profile field an access rule
+/// reads as `$user.<name>`: the rule trusts it. A field whose own update rule allows the
+/// caller (`refuse_fields` has checked it) is the schema author's choice to let them.
+fn refuse_rule_fields(
+    state: &AppState,
+    users: &tachyon_db::collections::Collection,
+    profile: &Value,
+) -> Result<(), ApiError> {
+    let read = crate::access::profile_fields(&state.schemas);
+    let names: Vec<String> = users
+        .schema
+        .data()
+        .iter()
+        .filter(|f| profile.get(&f.name).is_some() && read.contains(&f.name))
+        .filter(|f| f.access.as_ref().is_none_or(|a| a.update.is_none()))
+        .map(|f| format!("`{}`", f.name))
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::Forbidden(format!(
+        "You don't have permission to write {}.",
+        names.join(", ")
+    )))
+}
+
 /// What these routes let the caller change, for `/api/access`: anything when they manage
 /// users, otherwise only their own account (when acting as themselves), never create or
 /// delete. Reading profiles is answered like content: they show wherever linked.
@@ -356,6 +382,9 @@ pub(crate) async fn update(
             Some(&stored),
             Mode::Full,
         )?;
+        if !admin {
+            refuse_rule_fields(&state, &users, &profile)?;
+        }
         Some(stored)
     } else {
         None

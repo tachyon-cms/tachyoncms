@@ -661,3 +661,53 @@ async fn the_users_collection_keeps_its_credentials_apart(pool: PgPool) {
         409,
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_profile_field_a_rule_reads_is_for_user_managers_to_set(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let users = json!({"schema": {"slug": "users", "fields": [
+        {"name": "name", "type": "text", "required": true},
+        {"name": "team", "type": "text"},
+        {"name": "badge", "type": "text", "access": {"update": {"role": "viewer"}}},
+        {"name": "nick", "type": "text"}
+    ]}});
+    let res = send(
+        &admin,
+        "PUT",
+        "/api/admin/collections/users",
+        Some(&users.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let boards = json!({"slug": "boards",
+        "access": {"read": {"or": [{"team": "$user.team"}, {"badge": {"in": ["$user.badge"]}}]}},
+        "fields": [{"name": "team", "type": "text"}, {"name": "badge", "type": "text"}]});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(&boards.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let viv = app_as(&pool, "viv@example.com", "viewer").await;
+    let me = send(&viv, "GET", "/api/auth/me", None).await.json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let me = format!("/api/users/{me}");
+    let res = send(&viv, "PATCH", &me, Some(r#"{"team": "red"}"#)).await;
+    assert_problem(&res, 403);
+    assert!(
+        res.json["detail"].as_str().unwrap().contains("`team`"),
+        "{}",
+        res.json
+    );
+    for body in [r#"{"nick": "V"}"#, r#"{"badge": "gold"}"#] {
+        let res = send(&viv, "PATCH", &me, Some(body)).await;
+        assert_eq!(res.status, 200, "{body}: {}", res.json);
+    }
+    let res = send(&admin, "PATCH", &me, Some(r#"{"team": "red"}"#)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["team"], "red");
+}
