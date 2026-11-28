@@ -18,7 +18,7 @@ use tachyon_core::access::{
     readable_rows, strip_to, unwritable, visible_errors,
 };
 use tachyon_core::auth::{Action, Decision, Scope, decide, decide_anonymous, scopes_allow};
-use tachyon_core::query::{DocCopy, Filter, Readable, Target};
+use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
 use tachyon_core::{CollectionKind, CollectionSchema, FOLDERS, Field};
 use tachyon_db::DbError;
 use tachyon_db::auth::USERS;
@@ -1300,7 +1300,7 @@ impl Access {
                 inner,
                 ..
             } => {
-                let mut guards: Vec<(String, Readable)> = collections
+                let guards = collections
                     .iter()
                     .map(|slug| {
                         let read = self
@@ -1312,17 +1312,13 @@ impl Access {
                         (slug.clone(), guard)
                     })
                     .collect();
-                // No guards would mean unguarded; with no collections nothing should match.
-                if guards.is_empty() {
-                    guards.push((String::new(), Readable::published(Some(nothing()))));
-                }
                 Target::Via {
                     link,
                     many,
                     polymorphic,
                     collections,
                     inner: Box::new(self.guard_target(*inner)),
-                    guards,
+                    guards: Guards::Each(guards),
                 }
             }
             Target::Row {

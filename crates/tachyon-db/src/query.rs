@@ -10,7 +10,7 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 pub use tachyon_core::query::Readable;
 use tachyon_core::query::{
-    Cond, Cursor, DocCopy, Filter, Op, Operand, Scalar, Sort, Target, ValueKind,
+    Cond, Cursor, DocCopy, Filter, Guards, Op, Operand, Scalar, Sort, Target, ValueKind,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -440,19 +440,25 @@ fn push_exists(
             .push(" AND slug = ANY(")
             .push_bind(collections.clone())
             .push("))");
-            if guards.is_empty() {
-                qb.push(" AND ");
-                push_linked_copy(
-                    qb,
-                    &alias,
-                    depth,
-                    inner,
-                    op,
-                    value,
-                    &Readable::published(None),
-                );
-            } else {
-                push_guards(qb, &alias, depth, collections, guards, (inner, op, value));
+            match guards {
+                Guards::Unguarded => {
+                    qb.push(" AND ");
+                    push_linked_copy(
+                        qb,
+                        &alias,
+                        depth,
+                        inner,
+                        op,
+                        value,
+                        &Readable::published(None),
+                    );
+                }
+                Guards::Unset => {
+                    push_guards(qb, &alias, depth, collections, &[], (inner, op, value))
+                }
+                Guards::Each(guards) => {
+                    push_guards(qb, &alias, depth, collections, guards, (inner, op, value))
+                }
             }
         }
         _ => unreachable!("push_exists is only called on nested targets"),

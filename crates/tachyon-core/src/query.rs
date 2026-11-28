@@ -96,6 +96,34 @@ impl Filter {
             _ => None,
         }
     }
+
+    /// This, reading every document it reaches through a relationship in its published
+    /// copy whatever the caller may read. Only for filters the schema's author wrote, such
+    /// as access rules, which have to see past the reader's rights to judge them.
+    pub fn unguarded(self) -> Filter {
+        match self {
+            Filter::All(parts) => Filter::All(parts.into_iter().map(Filter::unguarded).collect()),
+            Filter::Any(parts) => Filter::Any(parts.into_iter().map(Filter::unguarded).collect()),
+            Filter::Cond(mut c) => {
+                c.target = c.target.unguarded();
+                Filter::Cond(c)
+            }
+        }
+    }
+}
+
+/// Which linked documents a filter may see through a relationship.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Guards {
+    /// None yet, as parsed: every linked document counts as unreadable, so a filter nobody
+    /// guarded fails closed. A negative such as `not_equals` then matches every document.
+    Unset,
+    /// Every linked document, in its published copy (see `Filter::unguarded`).
+    Unguarded,
+    /// How the caller may read each linked collection, so hidden documents never match
+    /// and each is read in its own copy. A collection missing from the list is
+    /// unreadable, and nothing in it matches.
+    Each(Vec<(String, Readable)>),
 }
 
 /// One of a document's two copies: what's live, or the working draft beside it (drafts on).
@@ -180,11 +208,7 @@ pub enum Target {
         polymorphic: bool,
         collections: Vec<String>,
         inner: Box<Target>,
-        /// How the caller may read each linked collection, so hidden documents never match
-        /// and each is read in its own copy. Empty means unguarded, reading published
-        /// copies. Otherwise a collection missing from the list is unreadable, and nothing
-        /// in it matches.
-        guards: Vec<(String, Readable)>,
+        guards: Guards,
     },
     /// Some row of the list at `list` matches `inner`, whose path is relative to the row.
     Row {
@@ -197,6 +221,36 @@ pub enum Target {
 }
 
 impl Target {
+    fn unguarded(self) -> Target {
+        match self {
+            Target::Via {
+                link,
+                many,
+                polymorphic,
+                collections,
+                inner,
+                ..
+            } => Target::Via {
+                link,
+                many,
+                polymorphic,
+                collections,
+                inner: Box::new(inner.unguarded()),
+                guards: Guards::Unguarded,
+            },
+            Target::Row {
+                list,
+                inner,
+                blocks,
+            } => Target::Row {
+                list,
+                inner: Box::new(inner.unguarded()),
+                blocks,
+            },
+            other => other,
+        }
+    }
+
     pub fn kind(&self) -> ValueKind {
         match self.innermost() {
             Self::Id => ValueKind::Text,
@@ -851,7 +905,7 @@ fn resolve(
                             .map(|s| (*s).to_owned())
                             .collect(),
                         inner: Box::new(inner),
-                        guards: Vec::new(),
+                        guards: Guards::Unset,
                     },
                     field,
                 ));
@@ -1901,7 +1955,7 @@ mod tests {
                 polymorphic,
                 collections: collections.iter().map(|s| (*s).to_owned()).collect(),
                 inner: Box::new(inner),
-                guards: Vec::new(),
+                guards: Guards::Unset,
             }
         }
 

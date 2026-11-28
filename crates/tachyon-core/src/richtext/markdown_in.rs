@@ -1092,6 +1092,8 @@ fn directive_at(line: &str) -> Option<usize> {
 fn attributes(s: &str) -> Option<Vec<(String, String)>> {
     let mut chars = s.strip_prefix('{')?.chars().peekable();
     let mut out: Vec<(String, String)> = Vec::new();
+    // Keys so far, so a repeat is found without scanning `out` each time.
+    let mut seen = std::collections::HashSet::new();
     loop {
         while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
         match chars.next()? {
@@ -1118,7 +1120,7 @@ fn attributes(s: &str) -> Option<Vec<(String, String)>> {
                         c => value.push(c),
                     }
                 }
-                if out.iter().any(|(k, _)| *k == key) {
+                if !seen.insert(key.clone()) {
                     return None;
                 }
                 out.push((key, value));
@@ -3054,6 +3056,22 @@ mod tests {
         assert_eq!(
             validate_document(&fields, &input, None).unwrap_err()[0].message,
             "names its document by slug; it must be saved with the document's ID"
+        );
+    }
+
+    #[test]
+    fn many_directive_attributes_parse_in_linear_time() {
+        let mut s: String = (0..50_000).map(|i| format!("k{i}=\"v\" ")).collect();
+        s.insert(0, '{');
+        s.push('}');
+        let start = std::time::Instant::now();
+        assert_eq!(attributes(&s).map(|a| a.len()), Some(50_000));
+        // Linear work is milliseconds even in a debug build; quadratic took seconds.
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(
+            attributes(r#"{a="1" b="2" a="3"}"#),
+            None,
+            "a key given twice"
         );
     }
 }

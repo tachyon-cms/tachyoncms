@@ -198,7 +198,7 @@ pub(crate) async fn create(
     if !is_email(&email) {
         errors.push(field("email", "expected an email address"));
     }
-    if let Err(m) = check_password(&password) {
+    if let Err(m) = check_password(&password, &email) {
         errors.push(field("password", m));
     }
     let users = any_collection(&state, auth::USERS)?;
@@ -226,7 +226,7 @@ pub(crate) async fn create(
         ));
     }
     known_role(&state, &role).await?;
-    check_new_password(&state, "password", &password).await?;
+    check_new_password(&state, "password", &password, &email).await?;
     let targets = link_targets(&state, &users).await?;
     let prepared = data
         .map_err(ApiError::Validation)
@@ -315,7 +315,8 @@ pub(crate) async fn update(
         }
         if !admin {
             // Taking over an account starts with changing its email, so prove it's yours.
-            let confirmed = match text(&account, "currentPassword")? {
+            let given = text(&account, "currentPassword")?;
+            let confirmed = match given {
                 Some(p) => state.auth.hasher.verify(p, &current.password_hash).await,
                 None => false,
             };
@@ -323,6 +324,13 @@ pub(crate) async fn update(
                 return Err(ApiError::Forbidden(
                     "Confirm your current password (currentPassword) to change your email.".into(),
                 ));
+            }
+            // The same rule `check_password` keeps, from the email's side.
+            if given.is_some_and(|p| p.to_lowercase() == email.to_lowercase()) {
+                return Err(ApiError::Validation(vec![field(
+                    "email",
+                    "a password can't be the account's email",
+                )]));
             }
         }
     }
@@ -334,7 +342,13 @@ pub(crate) async fn update(
                     "Change your own password with POST /api/auth/password.".into(),
                 ));
             }
-            check_new_password(&state, "password", password).await?;
+            check_new_password(
+                &state,
+                "password",
+                password,
+                email.unwrap_or(&current.email),
+            )
+            .await?;
             let hash = state
                 .auth
                 .hasher

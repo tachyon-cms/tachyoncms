@@ -77,13 +77,15 @@ fn field(path: &str, message: &str) -> FieldError {
     }
 }
 
-/// A new password must be long enough and not known from a breach.
+/// A new password must pass `check_password` for the account's `email`, and not be known
+/// from a breach.
 pub(crate) async fn check_new_password(
     state: &AppState,
     path: &str,
     password: &str,
+    email: &str,
 ) -> Result<(), ApiError> {
-    check_password(password).map_err(|m| ApiError::Validation(vec![field(path, m)]))?;
+    check_password(password, email).map_err(|m| ApiError::Validation(vec![field(path, m)]))?;
     if let Some(breach) = &state.auth.breach
         && breach.check(password).await == Breach::Found
     {
@@ -150,7 +152,7 @@ async fn setup(
     if auth::has_accounts(&state.pool).await? {
         return Err(setup_done());
     }
-    check_new_password(&state, "password", &req.password).await?;
+    check_new_password(&state, "password", &req.password, email).await?;
     let hash = state
         .auth
         .hasher
@@ -352,7 +354,7 @@ async fn change_password(
             "Your current password is wrong.".into(),
         ));
     }
-    check_new_password(&state, "new", &req.new).await?;
+    check_new_password(&state, "new", &req.new, &account.email).await?;
     let hash = state
         .auth
         .hasher

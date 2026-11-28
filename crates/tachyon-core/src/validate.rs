@@ -11,6 +11,10 @@ use crate::schema::{
     upload_node_key,
 };
 
+/// How many unknown fields one object lists by name before the rest are counted, so a body
+/// of thousands of stray keys can't make an error list as large as itself.
+const MAX_UNKNOWN: usize = 100;
+
 const DATE: &[BorrowedFormatItem<'_>] = format_description!("[year]-[month]-[day]");
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -75,14 +79,23 @@ pub fn validate_document_in(
     check_object(fields, &doc, &[], "", &mut errors, None, mode);
     // Postgres jsonb can't store U+0000, so catch it here as a field error instead of a 500,
     // unless the field's own rules already named it.
+    // Each top-level key an error already names, found once, so this stays linear.
+    let named: std::collections::HashSet<&str> = errors
+        .iter()
+        .map(|e| e.path.split('.').next().unwrap_or_default())
+        .collect();
+    let mut nul = Vec::new();
     for (key, value) in &doc {
-        let named = errors
-            .iter()
-            .any(|e| e.path == *key || e.path.starts_with(&format!("{key}.")));
-        if !named && (key.contains('\0') || nul_at(value, key).is_some()) {
-            errors.push(error(key.clone(), NUL));
+        // An unknown key is refused already, listed or counted, so it isn't named again.
+        let known = fields.iter().any(|f| f.name == *key);
+        if known
+            && !named.contains(key.as_str())
+            && (key.contains('\0') || nul_at(value, key).is_some())
+        {
+            nul.push(error(key.clone(), NUL));
         }
     }
+    errors.extend(nul);
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -488,10 +501,18 @@ pub(crate) fn check_object(
     mode: Mode,
 ) {
     let required = |f: &Field| f.required && mode == Mode::Full;
-    for key in obj.keys() {
-        if !fields.iter().any(|f| &f.name == key) && !own.contains(&key.as_str()) {
-            errors.push(error(join(prefix, key), "unknown field"));
-        }
+    let mut unknown = obj
+        .keys()
+        .filter(|key| !fields.iter().any(|f| &f.name == *key) && !own.contains(&key.as_str()));
+    for key in unknown.by_ref().take(MAX_UNKNOWN) {
+        errors.push(error(join(prefix, key), "unknown field"));
+    }
+    if let Some(key) = unknown.next() {
+        let more = unknown.count();
+        errors.push(error(
+            join(prefix, key),
+            &format!("unknown field, and {more} more not listed"),
+        ));
     }
     for f in fields {
         let path = join(prefix, &f.name);
@@ -871,15 +892,35 @@ fn text_error(v: &Value, min: Option<usize>, max: Option<usize>) -> Option<Strin
     None
 }
 
-/// A plausible email address: one `@`, a dotted domain, no spaces, at most 254 characters.
+/// A plausible email address: one `@`, a dotted domain, at most 254 characters, and no
+/// spaces or characters that can disguise it or break out of where it's shown: control
+/// characters, bidirectional overrides, invisible ones such as a zero-width space, `<`, `>`
+/// and `"`.
 pub fn is_email(s: &str) -> bool {
     let Some((local, domain)) = s.rsplit_once('@') else {
         return false;
     };
+    let unsafe_char = |c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                '\u{ad}'
+                    | '\u{61c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+                    | '<'
+                    | '>'
+                    | '"'
+            )
+    };
     s.len() <= 254
         && !local.is_empty()
         && !local.contains('@')
-        && !s.chars().any(char::is_whitespace)
+        && !s.chars().any(unsafe_char)
         && domain.contains('.')
         && !domain.starts_with('.')
         && !domain.ends_with('.')
@@ -1404,6 +1445,49 @@ mod tests {
     }
 
     #[test]
+    fn many_unknown_fields_are_cheap_and_listed_up_to_a_cap() {
+        let f = fields(json!([{"name": "title", "type": "text"}]));
+        let input: Map<String, Value> = (0..20_000)
+            .map(|i| (format!("k{i:05}"), json!("x")))
+            .collect();
+        let start = std::time::Instant::now();
+        let got = errs(&f, Value::Object(input));
+        // Linear work is milliseconds even in a debug build; quadratic was most of a minute.
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(got.len(), MAX_UNKNOWN + 1);
+        assert_eq!(got[0], e("k00000", "unknown field"));
+        assert_eq!(
+            got[MAX_UNKNOWN],
+            e("k00100", "unknown field, and 19899 more not listed")
+        );
+    }
+
+    #[test]
+    fn many_fields_beside_many_row_errors_and_unknown_keys_are_cheap() {
+        // 2,000 fields set, a list of 100,000 bad rows and 1,000 stray keys: each known
+        // key is checked against what the errors name, once.
+        let mut schema: Vec<Value> = (0..2_000)
+            .map(|i| json!({"name": format!("f{i}"), "type": "text"}))
+            .collect();
+        schema.push(json!({"name": "links", "type": "array",
+            "fields": [{"name": "url", "type": "text"}]}));
+        let f = fields(Value::Array(schema));
+        let mut input: Map<String, Value> = (0..2_000)
+            .map(|i| (format!("f{i}"), json!("x")))
+            .chain((0..1_000).map(|i| (format!("k{i:05}"), json!("x"))))
+            .collect();
+        let rows: Vec<Value> = (0..100_000).map(|_| json!({"url": 1})).collect();
+        input.insert("links".into(), Value::Array(rows));
+        let start = std::time::Instant::now();
+        let got = errs(&f, Value::Object(input));
+        // Linear work is well under a second even in a debug build; keys times errors took
+        // many seconds.
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(got.len(), 100_000 + MAX_UNKNOWN + 1);
+        assert!(got.contains(&e("links.99999.url", "expected text")));
+    }
+
+    #[test]
     fn rejects_unknown_fields_and_non_objects() {
         let f = fields(json!([{"name": "title", "type": "text"}]));
         assert_eq!(
@@ -1499,6 +1583,19 @@ mod tests {
             "jo@example",
             "jo @example.com",
             "jo@.example.com",
+            "jo\u{7f}@example.com",
+            "jo\u{1b}[31m@example.com",
+            "jo\u{202e}moc@example.com",
+            "jo\u{2066}@example.com",
+            "<jo>@example.com",
+            "\"jo\"@example.com",
+            "ad\u{200b}min@example.com",
+            "ad\u{ad}min@example.com",
+            "ad\u{61c}min@example.com",
+            "ad\u{200f}min@example.com",
+            "ad\u{2060}min@example.com",
+            "ad\u{2064}min@example.com",
+            "\u{feff}admin@example.com",
         ] {
             assert_eq!(
                 errs(&f, json!({"email": bad})),

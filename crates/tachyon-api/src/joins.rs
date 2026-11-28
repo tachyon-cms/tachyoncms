@@ -74,7 +74,12 @@ fn plan(state: &AppState, access: &Access, j: &JoinField, req: &mut JoinRequest)
     let schema_filter = match &j.r#where {
         Some(w) => {
             let lookup = |slug: &str| state.schemas.lookup(slug);
-            Some(parse_filter_with(target.schema.data(), &Value::Object(w.clone()), &lookup).ok()?)
+            // The schema's author wrote it, like an access rule, so it reads past the caller's rights.
+            Some(
+                parse_filter_with(target.schema.data(), &Value::Object(w.clone()), &lookup)
+                    .ok()?
+                    .unguarded(),
+            )
         }
         None => None,
     };

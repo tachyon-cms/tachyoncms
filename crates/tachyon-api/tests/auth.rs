@@ -259,6 +259,11 @@ async fn short_passwords_and_bad_emails_are_refused(pool: PgPool) {
             "a password needs at least 12 characters",
         ),
         (
+            json!({"email": "Ada@Example.com", "name": "A", "password": "ada@example.com"}),
+            "password",
+            "a password can't be the account's email",
+        ),
+        (
             json!({"email": "nope", "name": "A", "password": PASSWORD}),
             "email",
             "expected an email address",
