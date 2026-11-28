@@ -857,6 +857,126 @@ async fn a_change_cut_short_leaves_no_index_behind(pool: PgPool) {
     assert_eq!(count().await, before, "the orphan is gone");
 }
 
+/// Waits until no advisory lock is held in the test database, then answers whether the
+/// stored `posts` schema and its indexes agree: a unique `title` exactly when the index is
+/// there, valid.
+async fn settled(pool: &PgPool) -> bool {
+    for _ in 0..200 {
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if held == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let stored = collections::get_by_slug(pool, "posts").await.unwrap();
+    let unique = stored.schema.data().iter().any(|f| f.unique);
+    let indexes: Vec<bool> = sqlx::query_scalar(
+        "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+         WHERE c.relname LIKE 'documents_uq_%'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    indexes == if unique { vec![true] } else { vec![] }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_whose_caller_gives_up_still_ends_cleanly(pool: PgPool) {
+    collections::create(&pool, &posts(json!([{"name": "title", "type": "text"}])))
+        .await
+        .unwrap();
+    let other = collections::create(&pool, &schema(json!({"slug": "other", "fields": []})))
+        .await
+        .unwrap()
+        .id;
+    // Holds the index build up, so the caller gives up while it's under way.
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         VALUES (gen_random_uuid(), $1, $2, 'published', '{}')",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(other)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let unique = posts(json!([{"name": "title", "type": "text", "unique": true}]));
+    let gave_up = tokio::time::timeout(
+        Duration::from_millis(300),
+        apply(&pool, "posts", &unique, &Renames::new(), true),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the change should still be building");
+    writer.commit().await.unwrap();
+    assert!(
+        settled(&pool).await,
+        "an index the schema doesn't have, or the reverse"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn prebuilt_indexes_go_when_dropped_unkept(pool: PgPool) {
+    collections::create(&pool, &posts(json!([{"name": "title", "type": "text"}])))
+        .await
+        .unwrap();
+    let unique = posts(json!([{"name": "title", "type": "text", "unique": true}]));
+    let save = tachyon_db::schema_change::Save {
+        slug: "posts",
+        schema: &unique,
+        renames: &Renames::new(),
+        new: false,
+    };
+    let built = tachyon_db::schema_change::prebuild(&pool, &[save])
+        .await
+        .unwrap();
+    drop(built);
+    assert!(settled(&pool).await, "the index outlived its change");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_reaching_more_collections_than_connections_completes(pool: PgPool) {
+    let small = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .acquire_timeout(Duration::from_secs(3))
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let slugs = ["a", "b", "c", "d", "e"];
+    for slug in slugs {
+        collections::create(
+            &small,
+            &schema(json!({"slug": slug, "fields": [{"name": "t", "type": "text"}]})),
+        )
+        .await
+        .unwrap();
+    }
+    let unique: Vec<CollectionSchema> = slugs
+        .iter()
+        .map(|slug| {
+            schema(json!({"slug": slug, "fields": [{"name": "t", "type": "text", "unique": true}]}))
+        })
+        .collect();
+    let renames = Renames::new();
+    let saves: Vec<tachyon_db::schema_change::Save> = unique
+        .iter()
+        .map(|s| tachyon_db::schema_change::Save {
+            slug: &s.slug,
+            schema: s,
+            renames: &renames,
+            new: false,
+        })
+        .collect();
+    tachyon_db::schema_change::apply_all(&small, &saves, true)
+        .await
+        .unwrap();
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_new_collection_is_unique_from_its_first_write(pool: PgPool) {
     let c = tachyon_db::schema_change::create(

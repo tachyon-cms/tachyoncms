@@ -145,19 +145,44 @@ pub(crate) async fn locked(
     pool: &PgPool,
     collection_id: Uuid,
 ) -> Result<PoolConnection<Postgres>, DbError> {
+    let mut conn = session(pool).await?;
+    take_lock(&mut conn, collection_id, None).await?;
+    Ok(conn)
+}
+
+/// A connection of its own for index work: ended when dropped, so the advisory locks it
+/// takes end with it, and with no statement limit, so a build can take as long as it takes.
+pub(crate) async fn session(pool: &PgPool) -> Result<PoolConnection<Postgres>, DbError> {
     let mut conn = pool.acquire().await?;
     conn.close_on_drop();
     sqlx::query("SET statement_timeout = 0")
         .execute(&mut *conn)
         .await?;
-    take_lock(&mut conn, lock_key(collection_id)).await?;
     Ok(conn)
+}
+
+/// What a schema change answers when another holds what it needs past its wait.
+pub const BUSY: &str = "another schema change or index build is running; try again in a moment";
+
+/// Takes `collection_id`'s index lock on `conn`'s session, giving up with `BUSY` at
+/// `until`. A session may hold several, so one connection serves every collection a
+/// change reaches.
+pub(crate) async fn take_lock(
+    conn: &mut PgConnection,
+    collection_id: Uuid,
+    until: Option<tokio::time::Instant>,
+) -> Result<(), DbError> {
+    take(conn, lock_key(collection_id), until).await
 }
 
 /// Takes the session advisory lock `key`, trying again until it's free rather than waiting
 /// in a statement: a statement waiting holds a snapshot, which a concurrent index build
 /// waits out, while the build's session may hold the lock it waits for.
-async fn take_lock(conn: &mut PgConnection, key: i64) -> Result<(), DbError> {
+async fn take(
+    conn: &mut PgConnection,
+    key: i64,
+    until: Option<tokio::time::Instant>,
+) -> Result<(), DbError> {
     loop {
         let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(key)
@@ -165,6 +190,9 @@ async fn take_lock(conn: &mut PgConnection, key: i64) -> Result<(), DbError> {
             .await?;
         if taken {
             return Ok(());
+        }
+        if until.is_some_and(|u| tokio::time::Instant::now() >= u) {
+            return Err(DbError::Refused(BUSY.into()));
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -189,12 +217,21 @@ pub async fn drop_orphans(pool: &PgPool) -> Result<(), DbError> {
         let Some(collection) = o.collection else {
             continue;
         };
-        let mut conn = pool.acquire().await?;
-        conn.close_on_drop();
+        let gone = sqlx::query_scalar!(
+            r#"SELECT NOT EXISTS (SELECT 1 FROM collections WHERE id = $1) AS "gone!""#,
+            collection
+        )
+        .fetch_one(pool)
+        .await?;
+        if !gone {
+            continue;
+        }
+        let mut conn = session(pool).await?;
         let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(lock_key(collection))
             .fetch_one(&mut *conn)
             .await?;
+        // Looked at again under the lock: a create may have committed in between.
         let gone = sqlx::query_scalar!(
             r#"SELECT NOT EXISTS (SELECT 1 FROM collections WHERE id = $1) AS "gone!""#,
             collection
@@ -202,13 +239,11 @@ pub async fn drop_orphans(pool: &PgPool) -> Result<(), DbError> {
         .fetch_one(&mut *conn)
         .await?;
         if free && gone {
-            sqlx::query("SET statement_timeout = 0")
-                .execute(&mut *conn)
-                .await?;
             let quoted = o.name.replace('"', "\"\"");
             concurrently(
                 &mut conn,
                 format!("DROP INDEX CONCURRENTLY IF EXISTS \"{quoted}\""),
+                None,
             )
             .await?;
         }
@@ -234,6 +269,7 @@ async fn reconcile_locked(conn: &mut PgConnection, collection_id: Uuid) -> Resul
             concurrently(
                 &mut *conn,
                 format!("DROP INDEX CONCURRENTLY IF EXISTS \"{quoted}\""),
+                None,
             )
             .await?;
         }
@@ -247,6 +283,7 @@ async fn reconcile_locked(conn: &mut PgConnection, collection_id: Uuid) -> Resul
                     "CREATE {unique}INDEX CONCURRENTLY {} {}",
                     w.name, w.definition
                 ),
+                None,
             )
             .await?;
         }
@@ -289,8 +326,13 @@ pub(crate) async fn ddl(conn: &mut PgConnection, sql: String) -> Result<(), DbEr
 const BUILDING: i64 = 0x7461_6368_7969_6478;
 
 /// `ddl` for a `CREATE` or `DROP INDEX CONCURRENTLY`, one at a time across every server.
-pub(crate) async fn concurrently(conn: &mut PgConnection, sql: String) -> Result<(), DbError> {
-    take_lock(&mut *conn, BUILDING).await?;
+/// The wait for its turn ends at `until`, with `BUSY`.
+pub(crate) async fn concurrently(
+    conn: &mut PgConnection,
+    sql: String,
+    until: Option<tokio::time::Instant>,
+) -> Result<(), DbError> {
+    take(&mut *conn, BUILDING, until).await?;
     let result = ddl(&mut *conn, sql).await;
     sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(BUILDING)

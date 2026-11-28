@@ -412,57 +412,112 @@ fn summarize(own: &SchemaDiff, reached: Vec<(String, Preview)>) -> Preview {
 }
 
 /// `run_in`, in a transaction of its own: a write commits, a preview rolls back. A write's
-/// unique indexes are built first (`prebuild`), and dropped again if it doesn't commit.
+/// unique indexes are built first (`prebuild`), and dropped again if it doesn't commit. A
+/// write runs on a task of its own, so a caller giving up (a request's time limit, a client
+/// gone) can't stop it halfway: it commits, or gives back what it built, either way.
 async fn run(
     pool: &PgPool,
     saves: &[Save<'_>],
     write: Option<bool>,
 ) -> Result<Vec<Outcome>, ChangeError> {
-    let built = match write {
-        Some(_) => prebuild(pool, saves).await?,
-        None => Prebuilt::default(),
-    };
-    let out = async {
+    if write.is_none() {
         let mut tx = pool.begin().await?;
-        let out = run_in(&mut tx, saves, write, &built.ids).await?;
-        if write.is_some() {
+        return run_in(&mut tx, saves, None, &HashMap::new()).await;
+    }
+    let owned: Vec<(String, CollectionSchema, Renames, bool)> = saves
+        .iter()
+        .map(|s| {
+            (
+                s.slug.to_owned(),
+                s.schema.clone(),
+                s.renames.clone(),
+                s.new,
+            )
+        })
+        .collect();
+    let pool = pool.clone();
+    let change = tokio::spawn(async move {
+        let saves: Vec<Save> = owned
+            .iter()
+            .map(|(slug, schema, renames, new)| Save {
+                slug,
+                schema,
+                renames,
+                new: *new,
+            })
+            .collect();
+        let built = prebuild(&pool, &saves).await?;
+        let out = async {
+            let mut tx = pool.begin().await?;
+            let out = run_in(&mut tx, &saves, write, &built.ids).await?;
             tx.commit().await?;
+            Ok(out)
         }
-        Ok(out)
-    }
-    .await;
-    match out {
-        Ok(_) => drop(built),
-        Err(_) => built.discard().await,
-    }
-    out
+        .await;
+        match out {
+            Ok(_) => built.keep(),
+            Err(_) => built.discard().await,
+        }
+        out
+    });
+    change
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
+/// How long `prebuild` waits for another change's or build's locks before giving up with
+/// `indexes::BUSY`: inside a request's time limit.
+const PREBUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// The unique indexes a write's change needs, built before its transaction by `prebuild`,
-/// with each collection's index lock held until this is dropped: until the change has
-/// committed or been given up, no reconcile drops them as unwanted and no sweep as orphans.
+/// with the index lock of every collection it reaches held, on one session, until this is
+/// kept or given up: until then no reconcile drops them as unwanted and no sweep as
+/// orphans. Dropped without `keep`, as by a run cut short, it drops what it built.
 #[derive(Default)]
 pub struct Prebuilt {
     /// The ID each new collection is created with, which its indexes already name.
     ids: HashMap<String, Uuid>,
-    /// Each collection's lock, on its own connection, with the indexes built for it.
-    held: Vec<(sqlx::pool::PoolConnection<sqlx::Postgres>, Vec<String>)>,
+    /// The session holding the locks, and the indexes built on it.
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    built: Vec<String>,
 }
 
 impl Prebuilt {
+    /// Keeps the indexes, for a change that committed, and lets the locks go.
+    pub fn keep(mut self) {
+        self.built.clear();
+    }
+
     /// Drops the indexes built, for a change that didn't commit. One left behind by a drop
     /// that fails too is an orphan (for a new collection) or unwanted, and goes at the next
     /// sweep or reconcile.
-    pub async fn discard(self) {
-        for (mut conn, built) in self.held {
-            for name in built {
-                let _ = concurrently(
-                    &mut conn,
-                    format!("DROP INDEX CONCURRENTLY IF EXISTS {name}"),
-                )
-                .await;
-            }
+    pub async fn discard(mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            drop_all(&mut conn, std::mem::take(&mut self.built)).await;
         }
+    }
+}
+
+impl Drop for Prebuilt {
+    fn drop(&mut self) {
+        if self.built.is_empty() {
+            return;
+        }
+        let (Some(mut conn), Ok(runtime)) =
+            (self.conn.take(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let built = std::mem::take(&mut self.built);
+        runtime.spawn(async move { drop_all(&mut conn, built).await });
+    }
+}
+
+async fn drop_all(conn: &mut PgConnection, names: Vec<String>) {
+    for name in names {
+        let quoted = name.replace('"', "\"\"");
+        let sql = format!("DROP INDEX CONCURRENTLY IF EXISTS \"{quoted}\"");
+        let _ = concurrently(conn, sql, None).await;
     }
 }
 
@@ -472,8 +527,8 @@ impl Prebuilt {
 /// built for the ID it will be created with, before it has a document; an existing one's
 /// on its documents as they are, the rewrite then keeping them unique. A build a duplicate
 /// fails is dropped, and the change, finding its index missing, is refused for duplicates.
-/// Call `Prebuilt::discard` if the change doesn't commit. Only indexes on collections the
-/// change reaches, its own or through a shared block it saves, are built.
+/// `Prebuilt::keep` it once the change commits. Only indexes on collections the change
+/// reaches, its own or through a shared block it saves, are built, all on one connection.
 pub async fn prebuild(pool: &PgPool, saves: &[Save<'_>]) -> Result<Prebuilt, DbError> {
     let stored = crate::collections::list(pool).await?;
     let saved = |slug: &str| saves.iter().find(|s| s.slug == slug);
@@ -521,48 +576,51 @@ pub async fn prebuild(pool: &PgPool, saves: &[Save<'_>]) -> Result<Prebuilt, DbE
     wanted.sort_by_key(|(id, _)| *id);
     let mut out = Prebuilt {
         ids,
-        held: Vec::new(),
+        conn: None,
+        built: Vec::new(),
     };
-    for (id, unique) in wanted {
-        let mut conn = match crate::indexes::locked(pool, id).await {
-            Ok(conn) => conn,
-            Err(e) => {
-                out.discard().await;
-                return Err(e);
-            }
-        };
-        let mut built = Vec::new();
-        let result = async {
-            let existing = existing_indexes(&mut conn, id).await?;
+    if wanted.is_empty() {
+        return Ok(out);
+    }
+    let until = Some(tokio::time::Instant::now() + PREBUILD_WAIT);
+    let conn = out.conn.insert(crate::indexes::session(pool).await?);
+    let built = &mut out.built;
+    let result = async {
+        for (id, _) in &wanted {
+            crate::indexes::take_lock(conn, *id, until).await?;
+        }
+        for (id, unique) in wanted {
+            let existing = existing_indexes(conn, id).await?;
             for w in unique {
                 if existing.iter().any(|e| e.name == w.name && e.valid) {
                     continue;
                 }
                 let drop = format!("DROP INDEX CONCURRENTLY IF EXISTS {}", w.name);
-                concurrently(&mut conn, drop.clone()).await?;
+                concurrently(conn, drop.clone(), until).await?;
                 let create = format!(
                     "CREATE UNIQUE INDEX CONCURRENTLY {} {}",
                     w.name, w.definition
                 );
-                match concurrently(&mut conn, create).await {
+                match concurrently(conn, create, until).await {
                     Ok(()) => built.push(w.name),
                     // Left invalid: dropped, and the change refused for its duplicates.
                     Err(DbError::Sqlx(sqlx::Error::Database(e))) if e.is_unique_violation() => {
-                        concurrently(&mut conn, drop).await?
+                        concurrently(conn, drop, until).await?
                     }
                     Err(e) => return Err(e),
                 }
             }
-            Ok(())
         }
-        .await;
-        out.held.push((conn, built));
-        if let Err(e) = result {
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => Ok(out),
+        Err(e) => {
             out.discard().await;
-            return Err(e);
+            Err(e)
         }
     }
-    Ok(out)
 }
 
 /// The whole change, in `tx`, left open for the caller. The API runs one too big for a

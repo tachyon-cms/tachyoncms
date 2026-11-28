@@ -711,7 +711,7 @@ pub(crate) async fn run_job(state: &AppState, job: &Job) -> Result<(), JobError>
     .await;
     let changed = match committed {
         Ok(Some(changed)) => {
-            drop(built);
+            built.keep();
             changed
         }
         Ok(None) => {
