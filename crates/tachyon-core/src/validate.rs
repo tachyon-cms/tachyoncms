@@ -11,6 +11,10 @@ use crate::schema::{
     upload_node_key,
 };
 
+/// How many unknown fields one object lists by name before the rest are counted, so a body
+/// of thousands of stray keys can't make an error list as large as itself.
+const MAX_UNKNOWN: usize = 100;
+
 const DATE: &[BorrowedFormatItem<'_>] = format_description!("[year]-[month]-[day]");
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -75,14 +79,23 @@ pub fn validate_document_in(
     check_object(fields, &doc, &[], "", &mut errors, None, mode);
     // Postgres jsonb can't store U+0000, so catch it here as a field error instead of a 500,
     // unless the field's own rules already named it.
+    // Each top-level key an error already names, found once, so this stays linear.
+    let named: std::collections::HashSet<&str> = errors
+        .iter()
+        .map(|e| e.path.split('.').next().unwrap_or_default())
+        .collect();
+    let mut nul = Vec::new();
     for (key, value) in &doc {
-        let named = errors
-            .iter()
-            .any(|e| e.path == *key || e.path.starts_with(&format!("{key}.")));
-        if !named && (key.contains('\0') || nul_at(value, key).is_some()) {
-            errors.push(error(key.clone(), NUL));
+        // An unknown key is refused already, listed or counted, so it isn't named again.
+        let known = fields.iter().any(|f| f.name == *key);
+        if known
+            && !named.contains(key.as_str())
+            && (key.contains('\0') || nul_at(value, key).is_some())
+        {
+            nul.push(error(key.clone(), NUL));
         }
     }
+    errors.extend(nul);
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -488,10 +501,18 @@ pub(crate) fn check_object(
     mode: Mode,
 ) {
     let required = |f: &Field| f.required && mode == Mode::Full;
-    for key in obj.keys() {
-        if !fields.iter().any(|f| &f.name == key) && !own.contains(&key.as_str()) {
-            errors.push(error(join(prefix, key), "unknown field"));
-        }
+    let mut unknown = obj
+        .keys()
+        .filter(|key| !fields.iter().any(|f| &f.name == *key) && !own.contains(&key.as_str()));
+    for key in unknown.by_ref().take(MAX_UNKNOWN) {
+        errors.push(error(join(prefix, key), "unknown field"));
+    }
+    if let Some(key) = unknown.next() {
+        let more = unknown.count();
+        errors.push(error(
+            join(prefix, key),
+            &format!("unknown field, and {more} more not listed"),
+        ));
     }
     for f in fields {
         let path = join(prefix, &f.name);
@@ -1389,6 +1410,24 @@ mod tests {
                 e("title", "must be at most 3 characters"),
                 e("layout.0.blockType", "is required")
             ]
+        );
+    }
+
+    #[test]
+    fn many_unknown_fields_are_cheap_and_listed_up_to_a_cap() {
+        let f = fields(json!([{"name": "title", "type": "text"}]));
+        let input: Map<String, Value> = (0..20_000)
+            .map(|i| (format!("k{i:05}"), json!("x")))
+            .collect();
+        let start = std::time::Instant::now();
+        let got = errs(&f, Value::Object(input));
+        // Linear work is milliseconds even in a debug build; quadratic was most of a minute.
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(got.len(), MAX_UNKNOWN + 1);
+        assert_eq!(got[0], e("k00000", "unknown field"));
+        assert_eq!(
+            got[MAX_UNKNOWN],
+            e("k00100", "unknown field, and 19899 more not listed")
         );
     }
 
