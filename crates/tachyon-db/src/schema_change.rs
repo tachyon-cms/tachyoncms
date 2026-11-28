@@ -496,15 +496,19 @@ async fn run(
             })
             .collect();
         let built = prebuild(&pool, &saves).await?;
+        let mut committing = false;
         let out = async {
             let mut tx = pool.begin().await?;
             let out = run_in(&mut tx, &saves, write, &built.ids).await?;
+            committing = true;
             tx.commit().await?;
             Ok(out)
         }
         .await;
         match out {
             Ok(_) => built.keep(),
+            // It may have committed all the same, its answer lost with the connection.
+            Err(_) if committing => built.settle(&pool).await,
             Err(_) => built.discard().await,
         }
         out
@@ -534,6 +538,8 @@ pub struct Prebuilt {
     /// The session holding the locks, and the indexes built on it.
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
     built: Vec<String>,
+    /// Every collection it built for, and holds the lock of.
+    collections: Vec<Uuid>,
 }
 
 impl Prebuilt {
@@ -548,6 +554,27 @@ impl Prebuilt {
     pub async fn discard(mut self) {
         if let Some(mut conn) = self.conn.take() {
             drop_all(&mut conn, std::mem::take(&mut self.built)).await;
+        }
+    }
+
+    /// For a change whose commit failed, which may have committed all the same with only
+    /// its answer lost: lets the locks go, keeping what was built, then reconciles each
+    /// collection built for and sweeps orphans. Both go by what's stored, so the indexes
+    /// stay exactly if the change did.
+    pub async fn settle(mut self, pool: &PgPool) {
+        let collections = std::mem::take(&mut self.collections);
+        self.keep();
+        for id in collections {
+            match crate::indexes::reconcile_indexes(pool, id).await {
+                // A new collection whose create didn't commit: its indexes are orphans.
+                Ok(()) | Err(DbError::NotFound) => {}
+                Err(error) => {
+                    tracing::warn!(%error, collection = %id, "couldn't reconcile indexes after a failed commit");
+                }
+            }
+        }
+        if let Err(error) = crate::indexes::drop_orphans(pool).await {
+            tracing::warn!(%error, "couldn't sweep orphaned indexes after a failed commit");
         }
     }
 }
@@ -634,6 +661,7 @@ pub async fn prebuild(pool: &PgPool, saves: &[Save<'_>]) -> Result<Prebuilt, DbE
         ids,
         conn: None,
         built: Vec::new(),
+        collections: wanted.iter().map(|(id, _)| *id).collect(),
     };
     if wanted.is_empty() {
         return Ok(out);

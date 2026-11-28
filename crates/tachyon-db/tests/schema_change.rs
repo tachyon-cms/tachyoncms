@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -8,6 +10,7 @@ use tachyon_db::DocCopy;
 use tachyon_db::collections;
 use tachyon_db::documents::{self, FileChange, Prepared, Relation};
 use tachyon_db::schema_change::{ChangeError, apply, preview};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 fn schema(v: Value) -> CollectionSchema {
@@ -994,6 +997,79 @@ async fn a_new_collection_is_unique_from_its_first_write(pool: PgPool) {
     assert!(
         matches!(err, tachyon_db::DbError::UniqueViolation(_)),
         "{err:?}"
+    );
+}
+
+/// `pool`'s database through a proxy that, once `cut` is set, passes the next `COMMIT` on
+/// but never its answer, and hangs up: the change commits, and its caller sees it fail.
+async fn cutting_pool(pool: &PgPool, cut: Arc<AtomicBool>) -> PgPool {
+    let upstream = pool.connect_options();
+    let upstream = format!("{}:{}", upstream.get_host(), upstream.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let Ok(mut server) = tokio::net::TcpStream::connect(&upstream).await else {
+                continue;
+            };
+            let cut = cut.clone();
+            tokio::spawn(async move {
+                let (mut up, mut down) = ([0u8; 8192], [0u8; 8192]);
+                loop {
+                    tokio::select! {
+                        n = client.read(&mut up) => {
+                            let Ok(n @ 1..) = n else { return };
+                            if server.write_all(&up[..n]).await.is_err() {
+                                return;
+                            }
+                            let commit = up[..n].windows(7).any(|w| w == b"COMMIT\0");
+                            if commit && cut.swap(false, Ordering::SeqCst) {
+                                // Postgres has committed once it answers; the answer is lost.
+                                let _ = server.read(&mut down).await;
+                                return;
+                            }
+                        }
+                        n = server.read(&mut down) => {
+                            let Ok(n @ 1..) = n else { return };
+                            if client.write_all(&down[..n]).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .host("127.0.0.1")
+                .port(port),
+        )
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_whose_commit_answer_is_lost_keeps_its_indexes_if_it_committed(pool: PgPool) {
+    collections::create(&pool, &posts(json!([{"name": "title", "type": "text"}])))
+        .await
+        .unwrap();
+    let cut = Arc::new(AtomicBool::new(false));
+    let cutting = cutting_pool(&pool, cut.clone()).await;
+    let unique = posts(json!([{"name": "title", "type": "text", "unique": true}]));
+    cut.store(true, Ordering::SeqCst);
+    let result = apply(&cutting, "posts", &unique, &Renames::new(), true).await;
+    assert!(result.is_err(), "the commit's answer never came");
+    assert!(!cut.load(Ordering::SeqCst), "the commit went through");
+    let stored = collections::get_by_slug(&pool, "posts").await.unwrap();
+    assert!(stored.schema.data()[0].unique, "it committed all the same");
+    assert!(
+        settled(&pool).await,
+        "an index the schema doesn't have, or the reverse"
     );
 }
 

@@ -691,6 +691,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
                 .map_err(db)?
         }
     };
+    let mut committing = false;
     let committed = async {
         let (mut tx, result, changed) = if job.kind == SCHEMA_PREVIEW {
             let p = schema_change::preview(&state.pool, slug, &schema, &req.renames)
@@ -720,6 +721,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
             tx.rollback().await.map_err(|e| db(e.into()))?;
             return Ok(None);
         }
+        committing = true;
         tx.commit().await.map_err(|e| db(e.into()))?;
         Ok(Some(changed))
     }
@@ -732,6 +734,11 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         Ok(None) => {
             built.discard().await;
             return Ok(());
+        }
+        // It may have committed all the same, its answer lost with the connection.
+        Err(e) if committing => {
+            built.settle(&state.pool).await;
+            return Err(e);
         }
         Err(e) => {
             built.discard().await;
