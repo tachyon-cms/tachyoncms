@@ -1705,3 +1705,44 @@ async fn a_file_released_while_stored_again_loses_its_object(pool: PgPool) {
     })
     .await;
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_file_that_cant_be_stored_again_is_passed_over(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated_as(&pool, &d, bucket(&d), 1).await;
+    gate.open.send_replace(true);
+    collection(&app, "media", json!({}), json!({})).await;
+    let stuck = post(&app, "/api/media", b"<x:html>1</x:html>", "a.xml", None).await;
+    let next = post(&app, "/api/media", b"<x:html>2</x:html>", "b.xml", None).await;
+    let (stuck_key, next_key) = (key_of(&pool, &stuck).await, key_of(&pool, &next).await);
+    *gate.fail.lock().unwrap() = Some(stuck_key.clone());
+    gate.disposition.lock().unwrap().clear();
+    walk_attributes(&pool).await;
+    until("the walk gets past the file", async || {
+        // Its retries, without their waits.
+        sqlx::query(
+            "UPDATE jobs SET run_at = now() WHERE kind = 'file_attributes' AND state = 'queued'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        walked(&pool).await
+    })
+    .await;
+    assert!(
+        gate.disposition.lock().unwrap().contains_key(&next_key),
+        "the file after it is stored again"
+    );
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'file_cleanup' AND state <> 'cancelled'
+           AND payload->'keys' ? $1",
+    )
+    .bind(&stuck_key)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        pending, 1,
+        "one cleanup of its key, however often it was tried"
+    );
+}

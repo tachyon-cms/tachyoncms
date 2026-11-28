@@ -131,6 +131,9 @@ pub(crate) async fn run_regenerate(state: &AppState, job: &Job) -> Result<(), Jo
 /// goes on from its batch, and storing a file again twice does no harm.
 pub(crate) const FILE_ATTRIBUTES: &str = "file_attributes";
 const ATTRIBUTES_BATCH: i64 = 50;
+/// How many runs of a batch try a file its storage keeps refusing, before it's passed over
+/// (and logged) so the walk goes on past it.
+const ATTRIBUTE_TRIES: i32 = 5;
 
 pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), JobError> {
     let after = match job.payload.get("after") {
@@ -160,32 +163,39 @@ pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), Jo
         if storage.is_local() {
             continue;
         }
-        // Kept while the file serves it; removed with it should the file go meanwhile.
+        // Kept while the file serves it; removed with it should the file go meanwhile. One
+        // per key, however often the batch is tried.
         let mut conn = state.pool.acquire().await.map_err(retry)?;
         let at = OffsetDateTime::now_utc() + grace;
-        files::queue_key_cleanup(&mut conn, storage.name(), std::slice::from_ref(&f.key), at)
+        files::queue_key_cleanup_once(&mut conn, storage.name(), &f.key, at)
             .await
             .map_err(retry)?;
         drop(conn);
         let size = u64::try_from(f.filesize).unwrap_or_default();
         let dir = &state.media.temp_dir;
-        let fetched = match crate::uploads::download(storage, &f.key, dir, &f.filename, size).await
-        {
-            Ok(Some(spool)) => spool,
-            // Bigger than it was checked at, or gone: nothing of it to store again.
-            Ok(None) => continue,
-            Err(e) if e.is_not_found() => continue,
-            Err(e) => return Err(retry(e)),
+        let stored = async {
+            match crate::uploads::download(storage, &f.key, dir, &f.filename, size).await {
+                Ok(Some(spool)) => storage
+                    .put_file(&f.key, spool.file.path(), &f.mime_type)
+                    .await
+                    .map(|_| ()),
+                // Bigger than it was checked at, or gone: nothing of it to store again.
+                Ok(None) => Ok(()),
+                Err(e) if e.is_not_found() => Ok(()),
+                Err(e) => Err(e),
+            }
         };
-        storage
-            .put_file(&f.key, fetched.file.path(), &f.mime_type)
-            .await
-            .map_err(retry)?;
+        if let Err(error) = stored.await {
+            if job.attempts < ATTRIBUTE_TRIES {
+                return Err(retry(error));
+            }
+            tracing::error!(file = %f.id, %error, "gave up storing a file again as a download; its bucket URL still serves it inline");
+        }
         // A put that outlasted the grace, for a file released meanwhile, would leave its
         // object behind: looked at again now, and kept while the file serves it.
         let mut conn = state.pool.acquire().await.map_err(retry)?;
         let now = OffsetDateTime::now_utc();
-        files::queue_key_cleanup(&mut conn, storage.name(), std::slice::from_ref(&f.key), now)
+        files::queue_key_cleanup_once(&mut conn, storage.name(), &f.key, now)
             .await
             .map_err(retry)?;
     }
@@ -207,8 +217,9 @@ pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), Jo
             dedupe_key: Some(FILE_ATTRIBUTES.into()),
             created_by: None,
             key_id: None,
-            // A walk that gave up would leave files served inline: it keeps trying.
-            max_attempts: Some(i32::MAX),
+            // Past each file it can't store again (`ATTRIBUTE_TRIES`); these attempts are
+            // for the database.
+            max_attempts: Some(files::CLEANUP_ATTEMPTS),
         };
         jobs::add(&mut tx, &next).await.map_err(retry)?;
     }

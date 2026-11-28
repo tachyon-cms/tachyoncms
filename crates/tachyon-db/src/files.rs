@@ -1092,6 +1092,31 @@ pub async fn queue_key_cleanup(
     .await
 }
 
+/// `queue_key_cleanup` of the one key `key`, replacing any cleanup of it this queued that's
+/// still pending: asked again and again, it keeps one.
+pub async fn queue_key_cleanup_once(
+    conn: &mut PgConnection,
+    storage: &str,
+    key: &str,
+    run_at: OffsetDateTime,
+) -> Result<Uuid, DbError> {
+    jobs::enqueue(
+        conn,
+        &NewJob {
+            kind: CLEANUP,
+            document_id: None,
+            collection_id: None,
+            payload: json!({ "keys": [key], "storage": storage }),
+            run_at,
+            dedupe_key: Some(format!("{CLEANUP}:{storage}:{key}")),
+            created_by: None,
+            key_id: None,
+            max_attempts: Some(CLEANUP_ATTEMPTS),
+        },
+    )
+    .await
+}
+
 /// Live files of `collection_id` served under `name`, the original's or a size's, each with
 /// the live documents whose copy holds it now, once per copy. More than one file when
 /// scopes share a name; the holders tell them apart. One query, so a name only a hidden
