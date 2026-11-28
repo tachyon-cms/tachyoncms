@@ -1452,6 +1452,31 @@ mod tests {
     }
 
     #[test]
+    fn many_fields_beside_many_row_errors_and_unknown_keys_are_cheap() {
+        // 2,000 fields set, a list of 100,000 bad rows and 1,000 stray keys: each known
+        // key is checked against what the errors name, once.
+        let mut schema: Vec<Value> = (0..2_000)
+            .map(|i| json!({"name": format!("f{i}"), "type": "text"}))
+            .collect();
+        schema.push(json!({"name": "links", "type": "array",
+            "fields": [{"name": "url", "type": "text"}]}));
+        let f = fields(Value::Array(schema));
+        let mut input: Map<String, Value> = (0..2_000)
+            .map(|i| (format!("f{i}"), json!("x")))
+            .chain((0..1_000).map(|i| (format!("k{i:05}"), json!("x"))))
+            .collect();
+        let rows: Vec<Value> = (0..100_000).map(|_| json!({"url": 1})).collect();
+        input.insert("links".into(), Value::Array(rows));
+        let start = std::time::Instant::now();
+        let got = errs(&f, Value::Object(input));
+        // Linear work is well under a second even in a debug build; keys times errors took
+        // many seconds.
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(got.len(), 100_000 + MAX_UNKNOWN + 1);
+        assert!(got.contains(&e("links.99999.url", "expected text")));
+    }
+
+    #[test]
     fn rejects_unknown_fields_and_non_objects() {
         let f = fields(json!([{"name": "title", "type": "text"}]));
         assert_eq!(
