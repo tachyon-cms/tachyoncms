@@ -132,6 +132,11 @@ pub async fn reconcile_indexes(pool: &PgPool, collection_id: Uuid) -> Result<(),
     // The lock is the session's: if this future is dropped before the unlock, the connection
     // must end rather than go back to the pool still holding it.
     conn.close_on_drop();
+    // An index build on a big collection can take minutes, and CREATE INDEX CONCURRENTLY
+    // runs outside a transaction, so the limit is lifted for the session; it ends with it.
+    sqlx::query("SET statement_timeout = 0")
+        .execute(&mut *conn)
+        .await?;
     sqlx::query!("SELECT pg_advisory_lock($1)", key)
         .fetch_one(&mut *conn)
         .await?;

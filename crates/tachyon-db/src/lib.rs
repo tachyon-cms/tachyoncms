@@ -17,6 +17,42 @@ use uuid::Uuid;
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
 
+/// How long a serving connection's transaction may sit idle before Postgres ends it: past
+/// any storage call a job makes inside one, short of leaving locks held for good.
+pub const IDLE_IN_TRANSACTION: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A pool for serving requests, whose statements Postgres cancels after `statement`: a
+/// request's time limit only stops waiting for its query, which would otherwise carry on.
+/// Schema changes and index builds, which may rightly take longer, lift it for themselves.
+pub fn serving_pool(statement: std::time::Duration) -> sqlx::postgres::PgPoolOptions {
+    let (statement, idle) = (
+        format!("{}ms", statement.as_millis()),
+        format!("{}ms", IDLE_IN_TRANSACTION.as_millis()),
+    );
+    sqlx::postgres::PgPoolOptions::new().after_connect(move |conn, _| {
+        let (statement, idle) = (statement.clone(), idle.clone());
+        Box::pin(async move {
+            sqlx::query(
+                "SELECT set_config('statement_timeout', $1, false),
+                        set_config('idle_in_transaction_session_timeout', $2, false)",
+            )
+            .bind(statement)
+            .bind(idle)
+            .execute(conn)
+            .await
+            .map(drop)
+        })
+    })
+}
+
+/// Lifts the statement limit `serving_pool` sets for the rest of `conn`'s transaction.
+pub(crate) async fn unlimited(conn: &mut sqlx::PgConnection) -> Result<(), DbError> {
+    sqlx::query("SET LOCAL statement_timeout = 0")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Every row belongs to a tenant. Until multi-tenancy ships, this is the only one.
 pub const DEFAULT_TENANT: Uuid = Uuid::from_u128(1);
 

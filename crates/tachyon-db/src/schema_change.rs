@@ -454,6 +454,9 @@ async fn run_in(
         crate::auth::check_users_schema(s.schema).map_err(|e| own(s.slug, e))?;
         crate::folders::check_folders_schema(s.schema, s.new).map_err(|e| own(s.slug, e))?;
     }
+    // A change scans and rewrites every document it reaches, and builds unique indexes. It
+    // takes the Schemas ability, and one too big for a request runs on a job worker.
+    crate::unlimited(&mut *tx).await?;
     if write.is_some() {
         // Every schema save holds R42's lock to its commit (W1-R16), so what's read below
         // stays true until then: no other schema, shared block or role changes meanwhile.

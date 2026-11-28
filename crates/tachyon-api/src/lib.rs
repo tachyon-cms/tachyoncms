@@ -109,6 +109,9 @@ impl Default for UploadsConfig {
     }
 }
 
+/// How long a request without a file may take, unless `Options::request_timeout` says.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How the router is set up. `Default` suits development and tests.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -288,7 +291,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
     let limits = TimeLimits {
-        normal: options.request_timeout.unwrap_or(Duration::from_secs(30)),
+        normal: options.request_timeout.unwrap_or(REQUEST_TIMEOUT),
         uploads: state.media.timeout,
     };
     let routes = routes

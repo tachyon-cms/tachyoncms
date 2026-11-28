@@ -711,6 +711,51 @@ async fn changes_reach_into_upload_node_fields(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn serving_cuts_off_long_statements_but_not_schema_changes(pool: PgPool) {
+    let serving = tachyon_db::serving_pool(Duration::from_millis(20))
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let Err(sqlx::Error::Database(e)) = sqlx::query("SELECT pg_sleep(1)").execute(&serving).await
+    else {
+        panic!("the statement ran to the end");
+    };
+    assert_eq!(e.code().as_deref(), Some("57014"), "{e}");
+
+    // Enough documents that a unique index, the scan and the filter indexes each take
+    // longer than the limit.
+    let c = collections::create(&pool, &posts(json!([{"name": "title", "type": "text"}])))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         SELECT gen_random_uuid(), $1, $2, 'published',
+                jsonb_build_object('title', repeat(md5(n::text), 8) || n)
+         FROM generate_series(1, 40000) AS n",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(c.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let unique =
+        posts(json!([{"name": "title", "type": "text", "unique": true, "filterable": true}]));
+    apply(&serving, "posts", &unique, &Renames::new(), true)
+        .await
+        .unwrap();
+    tachyon_db::indexes::reconcile_indexes(&serving, c.id)
+        .await
+        .unwrap();
+    let built: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE indexdef LIKE '%' || $1 || '%'")
+            .bind(c.id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(built, 3, "the unique index and both filter indexes");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_new_collection_is_unique_from_its_first_write(pool: PgPool) {
     let c = tachyon_db::schema_change::create(
         &pool,

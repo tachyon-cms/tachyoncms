@@ -613,9 +613,9 @@ impl Config {
         })
     }
 
-    /// The database pool, `database_pool` connections at most.
-    pub fn pool_options(&self) -> PgPoolOptions {
-        PgPoolOptions::new().max_connections(self.database_pool)
+    /// `base` with at most `database_pool` connections.
+    pub fn pool_options(&self, base: PgPoolOptions) -> PgPoolOptions {
+        base.max_connections(self.database_pool)
     }
 
     /// Where people reach the CMS: `public_url`, else this machine on the listening port.
@@ -1110,27 +1110,43 @@ mod tests {
     #[test]
     fn the_pool_is_ten_unless_set_and_the_workers_fit_it() {
         let config = load("");
-        assert_eq!(config.pool_options().get_max_connections(), 10);
+        assert_eq!(
+            config
+                .pool_options(PgPoolOptions::new())
+                .get_max_connections(),
+            10
+        );
         assert_eq!(
             config.jobs_config(10).unwrap().workers,
             2,
             "the default workers fit the default pool"
         );
         let config = load("database_pool = 33\n[jobs]\nworkers = 16");
-        let pool = config.pool_options().get_max_connections();
+        let pool = config
+            .pool_options(PgPoolOptions::new())
+            .get_max_connections();
         assert_eq!(pool, 33);
         assert_eq!(config.jobs_config(pool).unwrap().workers, 16);
         let config = load("database_pool = 32\n[jobs]\nworkers = 16");
         assert_eq!(
             config
-                .jobs_config(config.pool_options().get_max_connections())
+                .jobs_config(
+                    config
+                        .pool_options(PgPoolOptions::new())
+                        .get_max_connections()
+                )
                 .unwrap_err(),
             "jobs.workers is 16, but the database pool has 32 connections; each worker can hold two and requests need one, so use at most 15 or raise database_pool to 33"
         );
         Jail::expect_with(|jail| {
             jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
             jail.set_env("TACHYON_DATABASE_POOL", "33");
-            assert_eq!(Config::load(None)?.pool_options().get_max_connections(), 33);
+            assert_eq!(
+                Config::load(None)?
+                    .pool_options(PgPoolOptions::new())
+                    .get_max_connections(),
+                33
+            );
             Ok(())
         });
     }
