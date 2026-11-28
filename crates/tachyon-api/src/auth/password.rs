@@ -99,6 +99,7 @@ impl Hasher {
     }
 
     /// Spends the time a real check takes, for logins with an unknown email.
+    #[cfg(test)]
     pub(crate) async fn dummy_verify(&self) -> Result<(), ApiError> {
         let turn = self.turn().await?;
         self.dummy_in(turn).await;

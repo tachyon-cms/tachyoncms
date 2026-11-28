@@ -208,6 +208,8 @@ pub(crate) async fn check_attempt(
     // The turn first, so an attempt turned away busy (429) isn't counted; each counted
     // attempt is still counted on its own before its check.
     let turn = hasher.turn().await?;
+    // Held across the count on purpose: nothing holds a connection or transaction while
+    // it waits for a turn, so the two can't deadlock.
     if !auth::count_attempt(&state.pool, account.user_id, &limits).await? {
         hasher.dummy_in(turn).await;
         return Ok(false);
@@ -239,7 +241,11 @@ async fn login(
     // Every refusal takes about the same time and says the same thing, so nobody can learn
     // which emails have accounts or which accounts are locked.
     let Some(account) = auth::account_by_email(&state.pool, req.email.trim()).await? else {
-        state.auth.hasher.dummy_verify().await?;
+        // The turn, the count's round trip (matching no account) and a check, as a known
+        // email costs.
+        let turn = state.auth.hasher.turn().await?;
+        auth::count_attempt(&state.pool, Uuid::nil(), &limits).await?;
+        state.auth.hasher.dummy_in(turn).await;
         return Err(wrong());
     };
     if !check_attempt(&state, &account, &req.password).await? {
