@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tachyon_core::auth::Action;
+use tachyon_core::query::ValueKind;
 use tachyon_core::select::{Select, project};
 use tachyon_core::validate::Mode;
 use tachyon_core::{CollectionKind, FieldError, merged, validate_document_in};
@@ -61,17 +62,28 @@ pub(crate) fn any_collection(state: &AppState, slug: &str) -> Result<Arc<Collect
         .ok_or(ApiError::NotFound)
 }
 
+/// Every kind of value an index name can carry. The match stops compiling when a kind is
+/// added, so none is missed.
+fn value_kinds() -> [ValueKind; 8] {
+    use ValueKind::*;
+    let all = [Text, Number, Boolean, Date, List, LinkList, Point, RichText];
+    for kind in all {
+        match kind {
+            Text | Number | Boolean | Date | List | LinkList | Point | RichText => {}
+        }
+    }
+    all
+}
+
 /// Turns a unique-index rejection into a field error, when the index belongs to one of `c`'s fields.
 pub(crate) fn unique_error(c: &Collection, e: ApiError) -> ApiError {
     let fields = c.schema.data();
     // Any field, not only the unique ones, and as any kind of value: a change making one
     // unique builds its index before it commits, so a write under the old schema can meet
     // it, even one for a field the change renames onto this one's name and retypes.
-    use tachyon_core::query::ValueKind::*;
-    let kinds = [Text, Number, Boolean, Date, List, LinkList, Point, RichText];
     if let ApiError::Unique(constraint) = &e
         && let Some(f) = fields.iter().find(|f| {
-            kinds
+            value_kinds()
                 .iter()
                 .any(|v| index_name(c.id, &f.name, IndexKind::Unique, *v) == *constraint)
         })
