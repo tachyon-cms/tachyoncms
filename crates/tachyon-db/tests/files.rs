@@ -1439,7 +1439,10 @@ async fn a_key_cleanup_already_running_doesnt_stand_for_a_new_one(pool: PgPool) 
     let second = files::queue_key_cleanup_once(&mut conn, "s3", "k", now)
         .await
         .unwrap();
-    assert_ne!(first, second, "a running cleanup can't stand in for one asked for after it");
+    assert_ne!(
+        first, second,
+        "a running cleanup can't stand in for one asked for after it"
+    );
     let queued: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM jobs WHERE kind = $1 AND state = 'queued' AND payload->'keys' ? 'k'",
     )
