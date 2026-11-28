@@ -460,9 +460,14 @@ async fn run(
         }
         out
     });
-    change
-        .await
-        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    change.await.unwrap_or_else(|e| match e.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        // Only a runtime shutting down cancels it.
+        Err(_) => Err(DbError::Sqlx(sqlx::Error::Protocol(
+            "the schema change was stopped as the server shut down".into(),
+        ))
+        .into()),
+    })
 }
 
 /// How long `prebuild` waits for another change's or build's locks before giving up with
@@ -517,7 +522,9 @@ async fn drop_all(conn: &mut PgConnection, names: Vec<String>) {
     for name in names {
         let quoted = name.replace('"', "\"\"");
         let sql = format!("DROP INDEX CONCURRENTLY IF EXISTS \"{quoted}\"");
-        let _ = concurrently(conn, sql, None).await;
+        if let Err(error) = concurrently(conn, sql, None).await {
+            tracing::warn!(%error, index = %name, "couldn't drop an index a change built; a reconcile or sweep will");
+        }
     }
 }
 
@@ -601,11 +608,15 @@ pub async fn prebuild(pool: &PgPool, saves: &[Save<'_>]) -> Result<Prebuilt, DbE
                     "CREATE UNIQUE INDEX CONCURRENTLY {} {}",
                     w.name, w.definition
                 );
+                // Counted before it's made, so a build that fails any way is given back.
+                built.push(w.name.clone());
                 match concurrently(conn, create, until).await {
-                    Ok(()) => built.push(w.name),
-                    // Left invalid: dropped, and the change refused for its duplicates.
+                    Ok(()) => {}
+                    // Left invalid: dropped, however long that waits, and the change refused
+                    // for its duplicates.
                     Err(DbError::Sqlx(sqlx::Error::Database(e))) if e.is_unique_violation() => {
-                        concurrently(conn, drop, until).await?
+                        concurrently(conn, drop, None).await?;
+                        built.pop();
                     }
                     Err(e) => return Err(e),
                 }
