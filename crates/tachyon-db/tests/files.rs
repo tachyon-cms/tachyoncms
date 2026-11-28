@@ -1422,3 +1422,30 @@ async fn a_key_cleanup_asked_for_again_keeps_the_earlier_time(pool: PgPool) {
     assert_eq!(soon.len(), 1);
     assert!(soon[0] < later, "{soon:?}");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_cleanup_already_running_doesnt_stand_for_a_new_one(pool: PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let first = files::queue_key_cleanup_once(&mut conn, "s3", "k", now)
+        .await
+        .unwrap();
+    // It started before the file was stored again, so it may have looked too early.
+    sqlx::query("UPDATE jobs SET state = 'running' WHERE id = $1")
+        .bind(first)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let second = files::queue_key_cleanup_once(&mut conn, "s3", "k", now)
+        .await
+        .unwrap();
+    assert_ne!(first, second, "a running cleanup can't stand in for one asked for after it");
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = $1 AND state = 'queued' AND payload->'keys' ? 'k'",
+    )
+    .bind(CLEANUP)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(queued, 1);
+}

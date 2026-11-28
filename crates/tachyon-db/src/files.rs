@@ -1112,11 +1112,11 @@ pub async fn queue_key_cleanup_once(
     run_at: OffsetDateTime,
 ) -> Result<Uuid, DbError> {
     let dedupe = format!("{CLEANUP}:{storage}:{key}");
-    // One due no later is left as it is: a later one would only put its delete off.
+    // One still queued and due no later is left as it is: a later one would only put its
+    // delete off. A running one may have looked before this was asked for, so it doesn't count.
     let sooner = sqlx::query_scalar!(
         "SELECT id FROM jobs
-         WHERE tenant_id = $1 AND dedupe_key = $2 AND state IN ('queued', 'running')
-           AND run_at <= $3",
+         WHERE tenant_id = $1 AND dedupe_key = $2 AND state = 'queued' AND run_at <= $3",
         DEFAULT_TENANT,
         dedupe,
         run_at,
