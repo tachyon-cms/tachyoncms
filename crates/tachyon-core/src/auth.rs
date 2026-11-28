@@ -1,11 +1,19 @@
 //! The rules of signing in and of who may do what, with no I/O.
 
-/// Long enough to resist guessing, short enough that hashing can't be used to burn CPU.
-pub fn check_password(p: &str) -> Result<(), &'static str> {
+/// Long enough to resist guessing, short enough that hashing can't be used to burn CPU,
+/// and not the first two things an attacker tries: one key held down, or the account's
+/// own `email`.
+pub fn check_password(p: &str, email: &str) -> Result<(), &'static str> {
     match p.chars().count() {
         0..=11 => Err("a password needs at least 12 characters"),
-        12..=256 => Ok(()),
-        _ => Err("a password can be at most 256 characters"),
+        257.. => Err("a password can be at most 256 characters"),
+        _ if p.chars().all(|c| p.starts_with(c)) => {
+            Err("a password can't be one character repeated")
+        }
+        _ if p.to_lowercase() == email.trim().to_lowercase() => {
+            Err("a password can't be the account's email")
+        }
+        _ => Ok(()),
     }
 }
 
@@ -192,21 +200,32 @@ mod tests {
 
     #[test]
     fn passwords_need_12_to_256_characters() {
-        assert!(check_password("short").is_err());
-        assert!(
-            check_password(&"é".repeat(11)).is_err(),
-            "characters, not bytes"
-        );
-        assert!(check_password(&"é".repeat(12)).is_ok());
-        assert!(check_password(&"a".repeat(256)).is_ok());
+        let check = |p: &str| check_password(p, "ada@example.com");
+        assert!(check("short").is_err());
+        assert!(check(&"é".repeat(11)).is_err(), "characters, not bytes");
+        assert!(check(&"éa".repeat(6)).is_ok());
+        assert!(check(&"ab".repeat(128)).is_ok());
         assert_eq!(
-            check_password(&"a".repeat(257)),
+            check(&"a".repeat(257)),
             Err("a password can be at most 256 characters")
         );
         assert_eq!(
-            check_password("eleven-char"),
+            check("eleven-char"),
             Err("a password needs at least 12 characters")
         );
+    }
+
+    #[test]
+    fn passwords_cant_be_one_character_or_the_email() {
+        let check = |p: &str| check_password(p, "Ada.Lovelace@example.com");
+        let repeated = Err("a password can't be one character repeated");
+        assert_eq!(check(&"a".repeat(12)), repeated);
+        assert_eq!(check(&"é".repeat(40)), repeated);
+        assert!(check(&format!("{}b", "a".repeat(11))).is_ok());
+        let email = Err("a password can't be the account's email");
+        assert_eq!(check("ada.lovelace@example.com"), email);
+        assert_eq!(check("ADA.LOVELACE@EXAMPLE.COM"), email);
+        assert!(check("ada.lovelace@example.co").is_ok());
     }
 
     #[test]
