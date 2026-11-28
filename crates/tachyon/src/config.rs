@@ -346,13 +346,14 @@ fn duration(name: &str, text: &str) -> Result<Duration, String> {
     };
     let (number, unit) = t.split_at(last);
     let n: u64 = number.parse().map_err(|_| bad())?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86_400,
+    let unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
         _ => return Err(bad()),
     };
+    let secs = n.checked_mul(unit).ok_or_else(bad)?;
     if secs == 0 {
         return Err(bad());
     }
@@ -862,6 +863,24 @@ mod tests {
                 .unwrap_err(),
             "auth.session_idle: `soon` isn't a duration; use a number and s, m, h or d, like 15m or 7d"
         );
+    }
+
+    #[test]
+    fn a_duration_too_long_to_hold_is_refused_not_wrapped() {
+        // The most of each unit that fits in a u64 of seconds, then one more.
+        assert!(super::duration("x", "213503982334601d").is_ok());
+        for bigger in [
+            "213503982334602d",
+            "5124095576030432h",
+            "307445734561825861m",
+        ] {
+            assert_eq!(
+                super::duration("x", bigger).unwrap_err(),
+                format!(
+                    "x: `{bigger}` isn't a duration; use a number and s, m, h or d, like 15m or 7d"
+                )
+            );
+        }
     }
 
     #[test]
