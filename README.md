@@ -480,6 +480,28 @@ What happens to the file before it's saved matters more than how fast. Its type 
 
 Files go wherever `[storage.<name>]` in `tachyon.toml` says, and `upload.storage` picks one per collection. It's local disk out of the box, and S3, Cloudflare R2, MinIO, Azure and Google Cloud Storage work too. Keys come only from the environment, as `TACHYON_STORAGE__R2__ACCESS_KEY_ID` and friends; write one into the file and the server refuses to start, since config files get committed. A bucket with a `public_url` serves a public collection's files directly. `signed_downloads` hands out short-lived links after the access check, and `client_uploads` lets a browser put a big file straight into the bucket via `POST /api/media/upload-instructions`. Send that `PUT` with every header in the answer's `request.headers`, exactly as given. Most of them are signed into the URL, so the bucket turns away a request that drops or changes one.
 
+A `public_url` can't sit on the CMS's own host, whatever the port, or on a host under it, like `files.cms.example.com`. Cookies don't care about ports, and a host under the CMS's counts as the same site, so an uploaded SVG or HTML file there would run right beside your admin. Use a separate host, such as `https://files.example.com`. The server won't start otherwise.
+
+A bucket stores each file's type and download headers with it. Local disk can't, so when a local storage has a `public_url`, the web server in front of that folder has to add them: `X-Content-Type-Options: nosniff` on every file, and `Content-Disposition: attachment` on anything that isn't an image, video, audio or PDF, the same split a bucket gets. Without them, an uploaded HTML file opens as a page. With nginx:
+
+```nginx
+# Images, video, audio and PDFs display; everything else downloads.
+map $sent_http_content_type $tachyon_disposition {
+    ~^(image|video|audio)/   "";
+    ~^application/pdf        "";
+    default                  attachment;
+}
+
+server {
+    server_name files.example.com;
+    root /srv/tachyon/uploads;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Content-Disposition $tachyon_disposition always;
+}
+```
+
+If your file server can't send those headers, leave `public_url` off the local storage, and the CMS serves the files itself with them.
+
 A few honest limits. A signed upload URL can't carry a size, so the size is checked when the document is created; set a size limit and lifecycle rules on the bucket, one for `_staging/` (older versions too, if versioning's on) and one to abort incomplete multipart uploads. Someone who can upload can tell that a filename they guess is taken, though not what holds it. Hiding `filename` with a field rule doesn't hide a file whose `sizes` they can still read. A file that isn't re-encoded keeps whatever its own format can hide inside its data, so set `formatOptions` when you need every image rewritten. Collections can't be deleted yet, so there's no file cleanup for that. Vercel Blob and Uploadthing will come as plugins. The [uploads](https://docs.tachyoncms.com/uploads) and [storage](https://docs.tachyoncms.com/storage) docs cover the rest, every option included.
 
 ### Putting it online

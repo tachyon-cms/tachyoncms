@@ -650,17 +650,22 @@ impl Config {
     }
 
     /// Each `[storage.<name>]` as the storage reads it, checked but not opened. A bucket's
-    /// `public_url` on the CMS's own host and port is refused: its files have no `sandbox`
-    /// there, so an SVG or HTML upload would run as the CMS.
+    /// `public_url` on the CMS's own host, on any port, or on a host under it is refused:
+    /// its files have no `sandbox` there, cookies aren't kept apart by port, and a host under
+    /// the CMS's is the same site, so an SVG or HTML upload would run beside the CMS. A
+    /// sibling (`files.example.com` for `cms.example.com`) can't be told from another site
+    /// without the public suffix list, and can't set the CMS's `__Host-` cookie.
     fn storage_configs(&self) -> Result<BTreeMap<String, StorageConfig>, String> {
         // `cms.example.com.` is the same host as `cms.example.com`.
-        let origin = |u: &url::Url| {
-            let host = u
-                .host_str()
-                .map(|h| h.strip_suffix('.').unwrap_or(h).to_owned());
-            (host, u.port_or_known_default())
+        let host = |u: &url::Url| {
+            u.host_str()
+                .map(|h| h.strip_suffix('.').unwrap_or(h).to_owned())
         };
-        let cms = web_url(&self.cms_url()).map(|u| origin(&u));
+        let cms = web_url(&self.cms_url()).and_then(|u| host(&u));
+        let under = |h: &str| {
+            cms.as_ref()
+                .is_some_and(|c| h == c || h.ends_with(&format!(".{c}")))
+        };
         let mut configs = BTreeMap::new();
         for (name, s) in &self.storage {
             // Environment variables are named from it, upper-cased and split on `__`.
@@ -676,11 +681,11 @@ impl Config {
             if config
                 .public_url
                 .as_ref()
-                .map(origin)
-                .is_some_and(|o| Some(o) == cms)
+                .and_then(host)
+                .is_some_and(|h| under(&h))
             {
                 return Err(format!(
-                    "storage.{name}.public_url is on the CMS's own address (public_url), where an uploaded SVG or HTML file would run as the CMS; serve the bucket from another host, like https://files.example.com"
+                    "storage.{name}.public_url is on the CMS's own host (public_url) or under it, where an uploaded SVG or HTML file would run beside the CMS on any port; serve the bucket from another host, like https://files.example.com"
                 ));
             }
             configs.insert(name.clone(), config);
@@ -1345,13 +1350,18 @@ mod tests {
             ("TACHYON_STORAGE__R2__ACCESS_KEY_ID", "id"),
             ("TACHYON_STORAGE__R2__SECRET_ACCESS_KEY", "secret"),
         ];
-        let refused = "storage.r2.public_url is on the CMS's own address (public_url), where an uploaded SVG or HTML file would run as the CMS; serve the bucket from another host, like https://files.example.com";
+        let refused = "storage.r2.public_url is on the CMS's own host (public_url) or under it, where an uploaded SVG or HTML file would run beside the CMS on any port; serve the bucket from another host, like https://files.example.com";
         for (cms, bucket) in [
             ("https://cms.example.com", "https://cms.example.com/files"),
             ("https://cms.example.com", "https://CMS.example.com:443/"),
             ("https://cms.example.com", "https://cms.example.com./files"),
             ("https://cms.example.com.", "https://cms.example.com/files"),
             ("http://localhost:3000", "http://localhost:3000/media"),
+            // Cookies aren't kept apart by port, and a host under the CMS's is same-site.
+            ("https://cms.example.com", "https://cms.example.com:8443"),
+            ("http://localhost:3000", "http://localhost:3001"),
+            ("https://cms.example.com", "https://files.cms.example.com"),
+            ("https://cms.example.com", "https://a.b.CMS.example.com./x"),
         ] {
             assert_eq!(
                 uploads_with(&toml(cms, bucket), &keys).unwrap_err(),
@@ -1361,8 +1371,8 @@ mod tests {
         }
         for (cms, bucket) in [
             ("https://cms.example.com", "https://files.example.com"),
-            ("https://cms.example.com", "https://cms.example.com:8443"),
-            ("http://localhost:3000", "http://localhost:3001"),
+            ("https://cms.example.com", "https://xcms.example.com"),
+            ("http://localhost:3000", "http://127.0.0.1:3001"),
         ] {
             assert!(uploads_with(&toml(cms, bucket), &keys).is_ok(), "{bucket}");
         }

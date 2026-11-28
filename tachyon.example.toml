@@ -34,6 +34,13 @@ timeout = "10m"                 # how long one upload request may take; under 1h
 # [storage.default]
 # adapter = "local"
 # root = "./uploads"
+# public_url = "https://files.example.com"    # never on the CMS's host, on any port, or under it
+#
+# A local storage stores no headers with its files, so the web server behind its public_url
+# has to send them: `X-Content-Type-Options: nosniff` on every file, and
+# `Content-Disposition: attachment` on anything that isn't an image, video, audio or PDF
+# (the README has an nginx example). If yours can't, leave public_url out and let the CMS
+# serve the files.
 
 # A bucket on S3, R2, MinIO or another S3-compatible store. Its keys come only from the
 # environment, never this file: TACHYON_STORAGE__R2__ACCESS_KEY_ID and
