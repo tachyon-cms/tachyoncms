@@ -65,11 +65,12 @@ pub(crate) fn any_collection(state: &AppState, slug: &str) -> Result<Arc<Collect
 /// Turns a unique-index rejection into a field error, when the index belongs to one of `c`'s fields.
 pub(crate) fn unique_error(c: &Collection, e: ApiError) -> ApiError {
     let fields = c.schema.data();
+    // Any field, not only the unique ones: a change making one unique builds its index
+    // before it commits, so a write under the old schema can meet it.
     if let ApiError::Unique(constraint) = &e
         && let Some(f) = fields.iter().find(|f| {
-            f.is_unique()
-                && value_kind(&f.kind)
-                    .is_some_and(|v| index_name(c.id, &f.name, IndexKind::Unique, v) == *constraint)
+            value_kind(&f.kind)
+                .is_some_and(|v| index_name(c.id, &f.name, IndexKind::Unique, v) == *constraint)
         })
     {
         return ApiError::Validation(vec![FieldError {
