@@ -1654,3 +1654,31 @@ async fn another_scopes_original_doesnt_hide_a_size(pool: PgPool) {
     .await;
     assert_eq!((res.status.as_u16(), size_of(&res)), (200, (6, 6)));
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_draft_cant_take_its_published_files_size_name(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(
+        &app,
+        "images",
+        json!({"upload": {"imageSizes": [{"name": "thumb", "width": 10}]},
+               "versions": {"drafts": true}, "access": {"read": true}}),
+    )
+    .await;
+    let doc = put(&app, "images", &png(4, 4), "a.png", None).await;
+    let one = format!("/api/images/{}", doc["id"].as_str().unwrap());
+    ok(&app, "POST", &format!("{one}/publish"), None).await;
+    let file = held(&pool, &doc["id"], "published_file").await.unwrap();
+    seed_size(&pool, &d.root, file, "thumb").await;
+    // The draft's new original, named as the published file's size, is numbered.
+    let res = upload(&app, "PATCH", &one, Some(&png(6, 6)), "a-10x5.png", None).await;
+    assert_eq!(res.json["filename"], "a-10x5-1.png", "{}", res.json);
+    let anon = router(&pool, &d).await;
+    let res = fetch(&anon, "/api/images/file/a-10x5.png").await;
+    assert_eq!(res.status, 200, "{:?}", String::from_utf8_lossy(&res.body));
+    assert_eq!(size_of(&res), (10, 5));
+    // A replacement under the original's own name keeps it, as before.
+    let res = upload(&app, "PATCH", &one, Some(&png(6, 6)), "a.png", None).await;
+    assert_eq!(res.json["filename"], "a.png", "{}", res.json);
+}

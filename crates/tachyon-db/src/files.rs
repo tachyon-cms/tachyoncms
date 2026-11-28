@@ -95,8 +95,9 @@ fn cleanup(id: Uuid, run_at: OffsetDateTime) -> NewJob<'static> {
 /// transaction: `a.png`, then `a-1.png`, `a-2.png`… A name is taken when the current file
 /// of another live document (either copy), or a pending file not uploaded for `document`,
 /// is served under it, as its original's or a size's: the file route finds either. A
-/// version's file and `document`'s own don't count, so an edit or a replacement keeps its
-/// name. Names in `also` count as taken too, and file `except`'s doesn't. Holds the
+/// version's file doesn't count, nor the original's name of a file of `document`, so an
+/// edit or a replacement keeps its name; its sizes' names do, as the route would serve the
+/// original for them. Names in `also` count as taken too, and file `except`'s doesn't. Holds the
 /// numbering lock of the collection and scope until the transaction ends.
 pub(crate) async fn free_name(
     conn: &mut PgConnection,
@@ -125,8 +126,9 @@ pub(crate) async fn free_name(
                   OR EXISTS (
                       SELECT 1 FROM documents d
                       WHERE d.tenant_id = $1 AND d.collection_id = $2
-                        AND d.deleted_at IS NULL AND d.id IS DISTINCT FROM $4
-                        AND (d.published_file = fl.id OR d.draft_file = fl.id)))"#,
+                        AND (d.published_file = fl.id OR d.draft_file = fl.id)
+                        AND CASE WHEN d.id IS NOT DISTINCT FROM $4 THEN n <> fl.filename
+                                 ELSE d.deleted_at IS NULL END))"#,
         DEFAULT_TENANT,
         collection_id,
         scope,
@@ -155,7 +157,9 @@ pub(crate) async fn free_name(
 }
 
 /// Which of `names` another file in file `id`'s collection and scope is served under, as
-/// `free_name` counts them, the documents holding `id` counting as its own. Holds the
+/// `free_name` counts them, the documents holding `id` counting as its own: their other
+/// files' sizes may share a size's name (a replacement keeps its names), their originals
+/// may not, and a pending file's name always counts. Holds the
 /// numbering lock `free_name` takes until the transaction ends, so no upload is numbered
 /// between this check and the write of a size's names.
 pub async fn names_taken_in(
@@ -185,13 +189,13 @@ pub async fn names_taken_in(
            SELECT DISTINCT n AS "n!" FROM files fl, unnest(fl.names || fl.filename) n
            WHERE fl.tenant_id = $1 AND fl.collection_id = $3 AND fl.scope = $4
              AND fl.id <> $2 AND n = ANY($5)
-             AND ((fl.state = 'pending'
-                   AND (fl.document_id IS NULL OR fl.document_id NOT IN (SELECT id FROM own)))
+             AND (fl.state = 'pending'
                   OR EXISTS (
                       SELECT 1 FROM documents d
                       WHERE d.tenant_id = $1 AND d.collection_id = $3
-                        AND d.deleted_at IS NULL AND d.id NOT IN (SELECT id FROM own)
-                        AND (d.published_file = fl.id OR d.draft_file = fl.id)))"#,
+                        AND (d.published_file = fl.id OR d.draft_file = fl.id)
+                        AND CASE WHEN d.id IN (SELECT id FROM own) THEN n = fl.filename
+                                 ELSE d.deleted_at IS NULL END))"#,
         DEFAULT_TENANT,
         id,
         f.collection_id,

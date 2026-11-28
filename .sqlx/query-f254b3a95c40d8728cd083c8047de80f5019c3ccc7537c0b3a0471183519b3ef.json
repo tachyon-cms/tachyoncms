@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH own AS (SELECT id FROM documents\n                        WHERE tenant_id = $1 AND (published_file = $2 OR draft_file = $2))\n           SELECT DISTINCT n AS \"n!\" FROM files fl, unnest(fl.names || fl.filename) n\n           WHERE fl.tenant_id = $1 AND fl.collection_id = $3 AND fl.scope = $4\n             AND fl.id <> $2 AND n = ANY($5)\n             AND (fl.state = 'pending'\n                  OR EXISTS (\n                      SELECT 1 FROM documents d\n                      WHERE d.tenant_id = $1 AND d.collection_id = $3\n                        AND (d.published_file = fl.id OR d.draft_file = fl.id)\n                        AND CASE WHEN d.id IN (SELECT id FROM own) THEN n = fl.filename\n                                 ELSE d.deleted_at IS NULL END))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f254b3a95c40d8728cd083c8047de80f5019c3ccc7537c0b3a0471183519b3ef"
+}
