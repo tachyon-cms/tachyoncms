@@ -996,3 +996,104 @@ async fn a_new_collection_is_unique_from_its_first_write(pool: PgPool) {
         "{err:?}"
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_whose_index_is_dropped_before_it_commits_is_refused(pool: PgPool) {
+    let field = |unique: bool| json!([{"name": "t", "type": "text", "unique": unique}]);
+    let make = |slug: &str, fields: Value| schema(json!({"slug": slug, "fields": fields}));
+    let a = collections::create(&pool, &make("a", field(false)))
+        .await
+        .unwrap()
+        .id;
+    let b = collections::create(&pool, &make("b", field(false)))
+        .await
+        .unwrap()
+        .id;
+    let doc = Prepared::plain(json!({"t": "x"}).as_object().unwrap().clone());
+    let held = documents::insert(&pool, b, 1, None, &doc).await.unwrap().id;
+    // Holds `b`'s rewrite up once `a`'s part is done: a row lock, which no index build waits
+    // for.
+    let mut locker = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1 FOR UPDATE")
+        .bind(held)
+        .execute(&mut *locker)
+        .await
+        .unwrap();
+    let (unique_a, renamed_b) = (
+        make("a", field(true)),
+        make("b", json!([{"name": "u", "type": "text"}])),
+    );
+    let change = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let renames: Renames = [("t".to_owned(), "u".to_owned())].into_iter().collect();
+            let none = Renames::new();
+            let saves = [
+                tachyon_db::schema_change::Save {
+                    slug: "a",
+                    schema: &unique_a,
+                    renames: &none,
+                    new: false,
+                },
+                tachyon_db::schema_change::Save {
+                    slug: "b",
+                    schema: &renamed_b,
+                    renames: &renames,
+                    new: false,
+                },
+            ];
+            tachyon_db::schema_change::apply_all(&pool, &saves, true).await
+        })
+    };
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+               AND wait_event_type = 'Lock' AND query LIKE 'UPDATE documents%')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // As another server's reconcile would once the change's session, and its locks, died.
+    let index: String = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes WHERE indexname LIKE 'documents_uq_%'
+           AND indexdef LIKE '%' || $1 || '%'",
+    )
+    .bind(a.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let dropping = {
+        let pool = pool.clone();
+        let sql = format!("DROP INDEX CONCURRENTLY \"{index}\"");
+        tokio::spawn(async move { sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await })
+    };
+    for _ in 0..200 {
+        let valid: Option<bool> = sqlx::query_scalar(
+            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+             WHERE c.relname = $1",
+        )
+        .bind(&index)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        if valid != Some(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    locker.commit().await.unwrap();
+    let result = change.await.unwrap();
+    dropping.await.unwrap().unwrap();
+    let err = result.expect_err("committed with its unique index gone");
+    assert!(
+        matches!(&err, ChangeError::Db(tachyon_db::DbError::Refused(m)) if m.contains("`a`")),
+        "{err:?}"
+    );
+    let stored = collections::get_by_slug(&pool, "a").await.unwrap();
+    assert!(!stored.schema.data()[0].unique, "the change rolled back");
+}

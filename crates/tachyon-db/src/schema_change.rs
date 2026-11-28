@@ -1086,6 +1086,31 @@ async fn run_in(
     {
         current[i] = folders;
     }
+    // Every unique index the change added, checked once more last: `prebuild`'s locks end
+    // with its session, so if that died, another server's reconcile or sweep may have
+    // dropped one since, and the change mustn't commit without it.
+    let added = parts
+        .iter()
+        .map(|p| (p.id, &p.slug, p.new.clone(), wanted_indexes(p.id, &p.old)));
+    let created = saves
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.new)
+        .map(|(i, s)| {
+            let expanded = lookup(s.slug).expect("a save is in the world");
+            (current[i].id, &s.schema.slug, expanded, Vec::new())
+        });
+    for (id, slug, schema, had) in added.chain(created) {
+        if !unique_missing(&mut *tx, id, &schema, &had)
+            .await?
+            .is_empty()
+        {
+            return Err(DbError::Refused(format!(
+                "a unique index `{slug}` needs was dropped while it was being saved; save it again"
+            ))
+            .into());
+        }
+    }
     for s in saves {
         // Delivered to every listening server when the transaction commits.
         sqlx::query!("SELECT pg_notify('tachyon_schema', $1)", s.slug)
