@@ -680,6 +680,33 @@ pub fn size_filename(filename: &str, width: u32, height: u32, ext: &str) -> Stri
     compose(stem, &format!("-{width}x{height}"), ext)
 }
 
+/// `name`, a size's file name, without the number `numbered` gave it to keep it apart from
+/// another file's: `a-40x30-2.png` → `a-40x30.png`, `a-40x30-right-2.png` →
+/// `a-40x30-right.png`. A name without one is returned as it is.
+pub fn unnumbered(name: &str) -> String {
+    let dims = |s: &str| {
+        s.split_once('x').is_some_and(|(w, h)| {
+            !w.is_empty() && !h.is_empty() && w.bytes().chain(h.bytes()).all(|b| b.is_ascii_digit())
+        })
+    };
+    let (stem, ext) = split(name);
+    let Some((rest, n)) = stem.rsplit_once('-') else {
+        return name.to_owned();
+    };
+    let Ok(n) = n.parse::<u32>() else {
+        return name.to_owned();
+    };
+    // After the size's dimensions, or after its name past them.
+    let sized = rest.rsplit_once('-').is_some_and(|(before, last)| {
+        dims(last) || before.rsplit_once('-').is_some_and(|(_, d)| dims(d))
+    });
+    let plain = compose(rest, "", ext);
+    match sized && n > 0 && numbered(&plain, n) == name {
+        true => plain,
+        false => name.to_owned(),
+    }
+}
+
 /// `name` (a size's file name) with `-<size>` before its extension, for a size whose
 /// output would otherwise share another size's name without being the same image:
 /// `a-100x100.png` for `right` → `a-100x100-right.png`.
@@ -1392,6 +1419,19 @@ impl CropRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_sizes_lose_their_number() {
+        assert_eq!(unnumbered("a-40x30-2.png"), "a-40x30.png");
+        assert_eq!(unnumbered("a-40x30-right-1.webp"), "a-40x30-right.webp");
+        assert_eq!(unnumbered("a-40x30.png"), "a-40x30.png");
+        assert_eq!(unnumbered("a-40x30-right.png"), "a-40x30-right.png");
+        assert_eq!(
+            unnumbered("a-2.png"),
+            "a-2.png",
+            "an original's number isn't a size's"
+        );
+    }
 
     #[test]
     fn active_types_are_sandboxed() {

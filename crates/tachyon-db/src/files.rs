@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 use tachyon_core::uploads::{
-    numbered, numbered_bounds, numbers, rename_filenames, rename_sizes, size_names,
+    numbered, numbered_bounds, numbers, rename_filenames, rename_sizes, size_names, unnumbered,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -738,10 +738,21 @@ pub async fn renumber_in(tx: &mut PgConnection, doc: Uuid) -> Result<Vec<Renamed
         // Its sizes are kept apart from other files' names, as a size job keeps them: they
         // may have taken one while this file was in the trash or only in a version.
         let current = size_names(&sizes);
-        let n = free_number_in(&mut *tx, f.id, &current, &HashSet::from([name.clone()])).await?;
-        if n > 0 {
-            let to = |m: &str| current.contains(&m.to_owned()).then(|| numbered(m, n));
-            sizes.values_mut().for_each(|e| rename_filenames(e, &to));
+        let also = HashSet::from([name.clone()]);
+        if free_number_in(&mut *tx, f.id, &current, &also).await? > 0 {
+            // From their plain names, so a numbered size is numbered again (`-2`), not twice.
+            let plain: Vec<String> = current.iter().map(|m| unnumbered(m)).collect();
+            let n = free_number_in(&mut *tx, f.id, &plain, &also).await?;
+            let new_of = |m: &str| {
+                let i = current.iter().position(|c| c == m)?;
+                Some(match n {
+                    0 => plain[i].clone(),
+                    n => numbered(&plain[i], n),
+                })
+            };
+            sizes
+                .values_mut()
+                .for_each(|e| rename_filenames(e, &new_of));
             let old_of = |m: &String| {
                 moved
                     .iter()
@@ -750,7 +761,7 @@ pub async fn renumber_in(tx: &mut PgConnection, doc: Uuid) -> Result<Vec<Renamed
             };
             moved = current
                 .iter()
-                .map(|m| (old_of(m), numbered(m, n)))
+                .filter_map(|m| Some((old_of(m), new_of(m)?)))
                 .collect();
         }
         moved.retain(|(old, new)| old != new);

@@ -1746,3 +1746,54 @@ async fn a_file_that_cant_be_stored_again_is_passed_over(pool: PgPool) {
         "one cleanup of its key, however often it was tried"
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restored_numbered_size_is_numbered_again_not_twice(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 40, "height": 30}]}),
+        json!({}),
+    )
+    .await;
+    let red = DynamicImage::ImageRgb8(RgbImage::from_pixel(200, 150, Rgb([255, 0, 0])));
+    let first = post(
+        &app,
+        "/api/images?wait=true",
+        &png(red.clone()),
+        "logo.png",
+        None,
+    )
+    .await;
+    assert_eq!(first.status, 201, "{}", first.json);
+    let bmp = fixtures::encoded(&red, image::ImageFormat::Bmp);
+    let second = post(&app, "/api/images?wait=true", &bmp, "logo.bmp", None).await;
+    assert_eq!(
+        second.json["sizes"]["thumb"]["filename"],
+        "logo-40x30-1.png"
+    );
+    let id = second.json["id"].as_str().unwrap().to_owned();
+    ok(&app, "DELETE", &format!("/api/images/{id}"), None).await;
+    // Its size's name, taken while it's in the trash.
+    let small = png(fixtures::gradient(30, 20));
+    let squatter = post(&app, "/api/images", &small, "logo-40x30-1.png", None).await;
+    assert_eq!(
+        squatter.json["filename"], "logo-40x30-1.png",
+        "{}",
+        squatter.json
+    );
+    let restored = ok(
+        &app,
+        "POST",
+        &format!("/api/images/trash/{id}/restore"),
+        None,
+    )
+    .await;
+    assert_eq!(restored["filename"], "logo.bmp", "{restored}");
+    let thumb = &restored["sizes"]["thumb"];
+    assert_eq!(thumb["filename"], "logo-40x30-2.png", "{restored}");
+    assert_eq!(thumb["formats"]["webp"]["filename"], "logo-40x30-2.webp");
+    serves(&app, thumb).await;
+}
