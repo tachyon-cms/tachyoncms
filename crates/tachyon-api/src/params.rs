@@ -295,7 +295,13 @@ fn joins(params: &Map<String, Value>, c: &Collection, access: &Access) -> Result
         Some(Value::Object(by_name)) => by_name,
         Some(_) => return Err(bad("joins: use joins=false, or joins[field][option]")),
     };
-    let fields = c.schema.join_fields();
+    // A join field they can't read is one that isn't there.
+    let fields: Vec<_> = c
+        .schema
+        .join_fields()
+        .into_iter()
+        .filter(|j| access.reads(c, &j.path))
+        .collect();
     // A join inside a group can be named `joins[meta.recent]` or `joins[meta][recent]`.
     fn named<'a>(
         prefix: &str,
@@ -334,9 +340,12 @@ fn joins(params: &Map<String, Value>, c: &Collection, access: &Access) -> Result
         let Value::Object(options) = options else {
             return Err(bad(format!("{here}: expected {here}[option]=value")));
         };
-        // The joined collection's fields, for its sort and filter. A join whose collection
-        // has gone comes back empty, so its options only need to be well formed.
-        let target = schemas.get(&j.collection);
+        // The joined collection's fields the caller can read, for its sort and filter. A join
+        // whose collection has gone, or that they can't read, comes back empty, so its
+        // options name no field.
+        let target = schemas
+            .get(&j.collection)
+            .filter(|t| access.linked_of(t).is_some());
         let visible = target.as_deref().map(|t| access.readable_fields(t));
         let seen: &[Field] = visible.as_deref().unwrap_or_default();
         let mut req = JoinRequest::default();

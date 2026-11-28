@@ -896,7 +896,8 @@ async fn keys_stay_narrowed_by_scopes(pool: PgPool) {
         None,
     )
     .await;
-    assert_eq!(found.json["docs"], json!([]));
+    // Users are out of its scopes, so they read as a collection that isn't there.
+    assert_problem(&found, 400);
     assert_problem(&call(&read_posts, "GET", "/api/pages", None).await, 403);
     assert_problem(
         &call(&read_posts, "GET", &format!("/api/pages/{page}"), None).await,
@@ -1908,23 +1909,102 @@ async fn a_hidden_field_filters_like_one_that_isnt_there(pool: PgPool) {
             "/api/people?joins[posts][sort]=nope",
         ),
     ];
-    for (hidden, missing) in pairs {
-        let (h, m) = (get(&s.viewer, hidden).await, get(&s.viewer, missing).await);
-        assert_eq!(h.status, m.status, "{hidden}");
-        assert_problem(&h, 400);
-        // Byte for byte, once each names its own field and loses its own request ID.
-        let named = |res: &Res, url: &str| {
-            let mut json = res.json.clone();
-            json.as_object_mut().unwrap().remove("requestId");
-            let mut body = json.to_string();
-            for name in ["secret", "rank", "salary", "hiddenName", "nope"] {
-                if url.contains(name) {
-                    body = body.replace(name, "FIELD");
-                }
+    let names = ["secret", "rank", "salary", "hiddenName", "nope"];
+    same_answers(&s.viewer, &pairs, &names).await;
+}
+
+/// Asserts each pair, one naming something hidden and one something that isn't there, gets
+/// the same 400, byte for byte once each loses its own request ID and has the `names` it
+/// uses replaced.
+async fn same_answers(app: &Router, pairs: &[(&str, &str)], names: &[&str]) {
+    let named = |res: &Res, url: &str| {
+        let mut json = res.json.clone();
+        json.as_object_mut().unwrap().remove("requestId");
+        let mut body = json.to_string();
+        for name in names {
+            if url.contains(name) {
+                body = body.replace(name, "FIELD");
             }
-            body
-        };
+        }
+        body
+    };
+    for (hidden, missing) in pairs {
+        let (h, m) = (get(app, hidden).await, get(app, missing).await);
+        assert_eq!(h.status, m.status, "{hidden}: {} / {}", h.json, m.json);
+        assert_problem(&h, 400);
         assert_eq!(named(&h, hidden), named(&m, missing), "{hidden}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn what_the_caller_cant_read_is_never_reached_through(pool: PgPool) {
+    let s = staff(&pool).await;
+    let ed = json!({"read": {"role": "editor"}});
+    create(
+        &s.admin,
+        "/api/admin/collections",
+        json!({"slug": "slips", "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    create(
+        &s.admin,
+        "/api/admin/collections",
+        json!({"slug": "payroll", "access": ed, "fields": [
+            {"name": "amount", "type": "number"},
+            {"name": "slip", "type": "relationship", "relationTo": "slips"}
+        ]}),
+    )
+    .await;
+    let change = json!({"schema": {"slug": "slips", "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "payslip", "type": "relationship", "relationTo": "payroll"},
+        {"name": "who", "type": "relationship", "relationTo": ["people", "payroll"]},
+        {"name": "payrolls", "type": "join", "collection": "payroll", "on": "slip"}
+    ]}});
+    let res = send(
+        &s.admin,
+        "PUT",
+        "/api/admin/collections/slips",
+        Some(&change.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let viewer = signed_in(visitor(&pool).await, "vic@example.com").await;
+    let pairs = [
+        // A link into a collection they can't read, and a join field they can't.
+        (
+            "/api/slips?where[payslip.amount][equals]=1",
+            "/api/slips?where[payslip.nope][equals]=1",
+        ),
+        (
+            "/api/slips?where[payslip.amount][equals]=abc",
+            "/api/slips?where[payslip.nope][equals]=abc",
+        ),
+        (
+            "/api/slips?where[who.amount][equals]=1",
+            "/api/slips?where[who.nope][equals]=1",
+        ),
+        (
+            "/api/slips?joins[payrolls][where][amount][equals]=1",
+            "/api/slips?joins[payrolls][where][nope][equals]=1",
+        ),
+        (
+            "/api/slips?joins[payrolls][sort]=amount",
+            "/api/slips?joins[payrolls][sort]=nope",
+        ),
+        (
+            "/api/people?joins[edPosts][limit]=1",
+            "/api/people?joins[nope][limit]=1",
+        ),
+    ];
+    same_answers(&viewer, &pairs, &["amount", "edPosts", "nope"]).await;
+    // Through the readable side of a polymorphic link, filters still work.
+    let res = get(&viewer, "/api/slips?where[who.name][equals]=Ann").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // Editors reach all of it.
+    for (hidden, _) in &pairs {
+        let res = get(&s.editor, hidden).await;
+        assert!(res.status != 403, "{hidden}: {}", res.json);
     }
 }
 
@@ -3747,8 +3827,14 @@ async fn rich_text_links_respect_read_rules(pool: PgPool) {
         .await,
         400,
     );
+    // Through a row's link into a collection the viewer can't read: as if it didn't exist.
     let probe = "/api/pages?where[layout.who.title][equals]=Classified";
-    assert_eq!(titles(&get(&viewer, probe).await), Vec::<String>::new());
+    let res = get(&viewer, probe).await;
+    assert_problem(&res, 400);
+    assert_eq!(
+        res.json["detail"],
+        "where[layout.who.title][equals]: `layout.who.title`: collection `secrets` doesn't exist"
+    );
     assert_eq!(titles(&get(&editor, probe).await), ["R"]);
 
     // Its references are as hidden as it is; the editor sees every link.

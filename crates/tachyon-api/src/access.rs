@@ -433,12 +433,14 @@ impl Access {
         }
     }
 
-    /// Another collection's schema as the caller can read it, for filters through links.
+    /// Another collection's schema as the caller can read it, for filters through links;
+    /// `None` for one they can't read at all, as for one that doesn't exist.
     pub(crate) fn lookup(&self, slug: &str) -> Option<CollectionSchema> {
         let c = self
             .schemas
             .get(slug)
-            .filter(|c| c.schema.kind == CollectionKind::Collection)?;
+            .filter(|c| c.schema.kind == CollectionKind::Collection)
+            .filter(|c| self.linked_of(c).is_some())?;
         Some(match self.pruned(&c) {
             Some(schema) => (*schema).clone(),
             None => c.schema.0.clone(),
