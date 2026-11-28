@@ -21,6 +21,9 @@ const MAX_UNKNOWN: usize = 100;
 const MAX_ERRORS: usize = 1000;
 const MORE_ERRORS: &str = "and more errors, not listed";
 
+/// The longest slug, in bytes.
+const MAX_SLUG: usize = 200;
+
 const DATE: &[BorrowedFormatItem<'_>] = format_description!("[year]-[month]-[day]");
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -74,7 +77,17 @@ pub fn validate_document_in(
                 && !doc.contains_key(&f.name)
                 && let Some(Value::String(text)) = doc.get(source)
             {
-                let slug = slugify(text);
+                let mut slug = slugify(text);
+                // Cut to what a slug may hold, so a long title doesn't fail on a value
+                // the caller never sent.
+                let mut end = slug.len().min(MAX_SLUG);
+                while !slug.is_char_boundary(end) {
+                    end -= 1;
+                }
+                slug.truncate(end);
+                while slug.ends_with('-') {
+                    slug.pop();
+                }
                 if !slug.is_empty() {
                     doc.insert(f.name.clone(), Value::String(slug));
                 }
@@ -1004,7 +1017,7 @@ pub fn slugify(s: &str) -> String {
 }
 
 fn is_slug(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 200 && slugify(s) == s
+    !s.is_empty() && s.len() <= MAX_SLUG && slugify(s) == s
 }
 
 fn is_uuid(s: &str) -> bool {
@@ -1809,6 +1822,19 @@ mod tests {
         assert_eq!(
             ok(&f, json!({"title": "x", "slug": "my-own"}))["slug"],
             "my-own"
+        );
+        // A long title gives the longest slug allowed, cut between characters and words.
+        let title = format!("{} b{}", "a".repeat(199), "é".repeat(100));
+        assert_eq!(ok(&f, json!({"title": title}))["slug"], "a".repeat(199));
+        let title = format!("{}é{}", "a".repeat(198), "b".repeat(100));
+        assert_eq!(
+            ok(&f, json!({"title": title}))["slug"],
+            format!("{}é", "a".repeat(198))
+        );
+        let title = format!("{}éé", "a".repeat(197));
+        assert_eq!(
+            ok(&f, json!({"title": title}))["slug"],
+            format!("{}é", "a".repeat(197))
         );
         for bad in ["Has-Caps", "two--dashes", "-lead", "trail-", "sp ace", ""] {
             assert_eq!(
