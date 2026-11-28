@@ -1,7 +1,7 @@
 //! Who is asking: an API key, a session (bearer or cookie), or nobody.
 
 use axum::extract::{FromRequestParts, Request, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, ORIGIN, STRICT_TRANSPORT_SECURITY};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, ORIGIN};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::Next;
@@ -109,19 +109,12 @@ impl<S: Send + Sync> FromRequestParts<S> for Principal {
 /// it takes JSON, which a cross-site form can't send and a cross-site fetch can't send
 /// without a CORS preflight this API never answers. Credentials that are present but
 /// don't work are a 401, never a quiet fall back to anonymous, so a broken client finds out.
-pub(crate) async fn resolve(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let mut response = resolved(&state, req, next).await;
-    // Over https, browsers keep to https from then on.
-    if state.auth.config.public_url.starts_with("https://") {
-        response.headers_mut().insert(
-            STRICT_TRANSPORT_SECURITY,
-            HeaderValue::from_static("max-age=31536000"),
-        );
-    }
-    response
-}
-
-async fn resolved(state: &AppState, mut req: Request, next: Next) -> Response {
+pub(crate) async fn resolve(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let state = &state;
     let p = match principal(state, req.headers()).await {
         Ok(p) => p,
         Err(e) => return e.into_response(),

@@ -531,12 +531,24 @@ async fn an_https_public_url_turns_on_hsts(pool: PgPool) {
         },
         ..Default::default()
     };
-    let app = tachyon_api::router_with(pool, options).await.unwrap();
-    for uri in ["/api/setup", "/api/auth/me"] {
+    let app = tachyon_api::router_with(pool.clone(), options.clone())
+        .await
+        .unwrap();
+    // Including a route that doesn't exist, which no handler answers.
+    for uri in ["/api/setup", "/api/auth/me", "/nowhere"] {
         let res = send(&app, "GET", uri, None).await;
         assert_eq!(
             res.headers["strict-transport-security"], "max-age=31536000",
             "{uri}"
         );
     }
+    // And a request cut off by its time limit.
+    let hurried = tachyon_api::Options {
+        request_timeout: Some(Duration::from_nanos(1)),
+        ..options
+    };
+    let app = tachyon_api::router_with(pool, hurried).await.unwrap();
+    let res = send(&app, "GET", "/api/setup", None).await;
+    assert_problem(&res, 503);
+    assert_eq!(res.headers["strict-transport-security"], "max-age=31536000");
 }

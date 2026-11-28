@@ -298,7 +298,9 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             auth::principal::resolve,
         ));
     jobs::spawn_workers(state.clone(), &options.jobs);
-    Ok(layers(routes, limits).with_state(state))
+    // Over https, browsers keep to https from then on.
+    let hsts = state.auth.config.public_url.starts_with("https://");
+    Ok(layers(routes, limits, hsts).with_state(state))
 }
 
 /// How long a request may take: `uploads` for one that may carry a file or waits for its
@@ -353,8 +355,13 @@ fn upload_time(req: &Request) -> Option<UploadTime> {
 }
 
 /// What every route sits behind: a body limit, a time limit and a panic guard, all answering
-/// in problem+json with the request's ID. Outermost last.
-fn layers<S: Clone + Send + Sync + 'static>(routes: Router<S>, limit: TimeLimits) -> Router<S> {
+/// in problem+json with the request's ID, with `hsts` when the public URL is https.
+/// Outermost last.
+fn layers<S: Clone + Send + Sync + 'static>(
+    routes: Router<S>,
+    limit: TimeLimits,
+    hsts: bool,
+) -> Router<S> {
     routes
         .fallback(|| async { ApiError::NotFound })
         .layer(DefaultBodyLimit::max(documents::JSON_LIMIT))
@@ -369,14 +376,17 @@ fn layers<S: Clone + Send + Sync + 'static>(routes: Router<S>, limit: TimeLimits
         .layer(axum::middleware::from_fn_with_state(limit, time_limit))
         .layer(axum::middleware::from_fn(request_id::middleware))
         // Outermost: also decorate responses created by panic/timeout guards.
-        .layer(axum::middleware::map_response(add_security_headers))
+        .layer(axum::middleware::map_response_with_state(
+            hsts,
+            add_security_headers,
+        ))
 }
 
 /// On a response that may be framed: a served file, whose body is inert or sandboxed.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Frameable;
 
-async fn add_security_headers(mut response: Response) -> Response {
+async fn add_security_headers(State(hsts): State<bool>, mut response: Response) -> Response {
     let frameable = response.extensions().get::<Frameable>().is_some();
     let headers = response.headers_mut();
     headers.insert(
@@ -388,6 +398,12 @@ async fn add_security_headers(mut response: Response) -> Response {
         headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
     }
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    if hsts {
+        headers.insert(
+            "strict-transport-security",
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
     response
 }
 
@@ -578,7 +594,7 @@ mod tests {
         };
         // No `resolve` here, so every caller is signed out.
         let routes = routes.layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        layers(routes, limits)
+        layers(routes, limits, false)
     }
 
     #[tokio::test]
@@ -664,7 +680,7 @@ mod tests {
                     async move { req }
                 },
             ));
-        let app = layers(routes, limits);
+        let app = layers(routes, limits, false);
         for (uri, status) in [
             ("/api/images?wait=true", StatusCode::OK),
             ("/api/images", StatusCode::SERVICE_UNAVAILABLE),
@@ -691,7 +707,7 @@ mod tests {
         let routes = Router::new()
             .route("/api/{collection}", post(left))
             .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        let app = layers(routes, limits);
+        let app = layers(routes, limits, false);
         for (uri, most) in [("/api/images?wait=true", 50), ("/api/images", 5_000)] {
             let req = Request::builder()
                 .method("POST")
@@ -792,7 +808,7 @@ mod tests {
             .route("/api/{collection}", post(pasted.clone()))
             .route("/api/{collection}/{id}", axum::routing::patch(pasted))
             .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        let app = layers(routes, limits);
+        let app = layers(routes, limits, false);
         let json =
             |addr: std::net::SocketAddr| format!(r#"{{"file": {{"url": "http://{addr}/a.txt"}}}}"#);
         let part = |addr| {
