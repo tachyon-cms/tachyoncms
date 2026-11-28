@@ -153,11 +153,7 @@ async fn setup(
         return Err(setup_done());
     }
     check_new_password(&state, "password", &req.password, email).await?;
-    let hash = state
-        .auth
-        .hasher
-        .hash(&req.password)
-        .await?;
+    let hash = state.auth.hasher.hash(&req.password).await?;
     let users = auth::ensure_users_collection(&state.pool).await?;
     state.schemas.reload(&state.pool).await?;
     let new = NewAccount {
