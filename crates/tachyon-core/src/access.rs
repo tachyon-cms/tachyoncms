@@ -647,20 +647,21 @@ impl Checker<'_> {
 
 /// Whether `f`'s rule for `action` lets the caller do it. A field with no rule for the
 /// action adds nothing to the collection's rule. Field rules are static, so they come to
-/// allow or deny; a filter (which saving refuses) counts as deny.
+/// allow or deny; a filter (which saving refuses) counts as deny. With no write rule, the
+/// read rule decides writes too: writing blind over what you can't see, and learning
+/// from the answer that it's there, are both refused.
 pub fn field_allows(f: &Field, action: Action, caller: &Caller) -> bool {
     let Some(a) = &f.access else {
         return true;
     };
     let rule = match action {
         // A field hidden from readers stays hidden in drafts and past versions.
-        Action::Read | Action::ReadDrafts | Action::ReadVersions => &a.read,
-        Action::Create => &a.create,
-        Action::Update | Action::UpdateGlobal => &a.update,
+        Action::Read | Action::ReadDrafts | Action::ReadVersions => a.read.as_ref(),
+        Action::Create => a.create.as_ref().or(a.read.as_ref()),
+        Action::Update | Action::UpdateGlobal => a.update.as_ref().or(a.read.as_ref()),
         Action::Delete | Action::Schemas | Action::Users | Action::Publish => return true,
     };
-    rule.as_ref()
-        .is_none_or(|r| compile(r, caller, &[], &|_| None) == Compiled::Allow)
+    rule.is_none_or(|r| compile(r, caller, &[], &|_| None) == Compiled::Allow)
 }
 
 /// The fields directly inside `f`: a group's or a list's, or each block type's (of a
@@ -1810,14 +1811,15 @@ mod tests {
             "links": [{"label": "a"}, {"url": "u"}, {"url": "v"}], "inRow": "r"});
         assert_eq!(
             refused(input.clone(), Action::Create, &viewer),
-            ["secret"],
-            "only secret has a create rule"
+            ["secret", "seo.note", "links.url", "inRow"],
+            "with no create rule, the read rule decides"
         );
         assert_eq!(
             refused(input.clone(), Action::Update, &viewer),
-            ["seo.note", "links.url", "inRow"]
+            ["secret", "seo.note", "links.url", "inRow"]
         );
-        assert!(refused(input.clone(), Action::Update, &editor).is_empty());
+        // Nobody but an Admin reads `secret`, so nobody else writes it.
+        assert_eq!(refused(input.clone(), Action::Update, &editor), ["secret"]);
         assert!(refused(input, Action::Create, &admin).is_empty());
         // An update that would replace what the caller can't change.
         assert_eq!(
@@ -3196,5 +3198,23 @@ mod tests {
             assert!(field_allows(&f, action, &signed_in("editor")), "{action:?}");
         }
         assert!(field_allows(&f, Action::Publish, &author));
+    }
+
+    #[test]
+    fn a_field_hidden_from_you_is_unwritable_too_unless_its_rule_says() {
+        let f: Field = serde_json::from_value(
+            json!({"name": "reviewNotes", "type": "text", "access": {"read": {"role": "editor"}}}),
+        )
+        .unwrap();
+        let author = signed_in("author");
+        for action in [Action::Create, Action::Update, Action::UpdateGlobal] {
+            assert!(!field_allows(&f, action, &author), "{action:?}");
+            assert!(field_allows(&f, action, &signed_in("editor")), "{action:?}");
+        }
+        let f: Field = serde_json::from_value(json!({"name": "reviewNotes", "type": "text",
+            "access": {"read": {"role": "editor"}, "update": {"role": "author"}}}))
+        .unwrap();
+        assert!(field_allows(&f, Action::Update, &author));
+        assert!(!field_allows(&f, Action::Create, &author));
     }
 }

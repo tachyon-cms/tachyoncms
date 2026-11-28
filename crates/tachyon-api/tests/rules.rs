@@ -1409,7 +1409,7 @@ async fn staff(pool: &PgPool) -> Staff {
             {"name": "related", "type": "relationship", "relationTo": "posts"},
             {"name": "meta", "type": "group", "fields": [
                 {"name": "topic", "type": "text"},
-                {"name": "note", "type": "text", "access": {"read": {"role": "editor"}, "update": {"role": "editor"}}}
+                {"name": "note", "type": "text", "access": {"read": {"role": "editor"}, "create": true, "update": {"role": "editor"}}}
             ]},
             {"name": "links", "type": "array", "fields": [
                 {"name": "label", "type": "text"},
@@ -2163,6 +2163,11 @@ async fn writing_a_hidden_field_reads_like_writing_one_that_isnt_there(pool: PgP
             json!({"title": 5, "secret": "x"}),
             json!({"title": 5, "nope": "x"}),
         ),
+        // Only a read rule: what you can't read, you can't write either.
+        (
+            json!({"title": 5, "rank": 1}),
+            json!({"title": 5, "nope": 1}),
+        ),
         (
             json!({"links": [{"label": "a"}, {"url": "u"}]}),
             json!({"links": [{"label": "a"}, {"nope": "u"}]}),
@@ -2198,6 +2203,7 @@ async fn writing_a_hidden_field_reads_like_writing_one_that_isnt_there(pool: PgP
                 (
                     hs,
                     hb.replace("secret", "nope")
+                        .replace("rank", "nope")
                         .replace("1.url", "1.nope")
                         .replace("meta.note", "meta.nope")
                 ),
@@ -3180,7 +3186,7 @@ async fn access_answers_match_what_the_api_allows(pool: PgPool) {
             };
             let res = patch(app, "/api/globals/home", json!({ path: value })).await;
             let what = format!("{who}: home field {path} update");
-            agrees(&what, &f["update"], &[went_through(&res)]);
+            agrees(&what, &f["update"], &[wrote(&res)]);
         }
 
         // users: their own account, someone else's, a new one. A profile is read the way
@@ -4196,7 +4202,7 @@ async fn access_answers_cover_blocks(pool: PgPool) {
             {"name": "article", "type": "richText", "blocks": [
                 {"slug": "note", "fields": [
                     {"name": "text", "type": "text"},
-                    {"name": "secret", "type": "text", "access": {"read": editor}}
+                    {"name": "secret", "type": "text", "access": {"read": editor, "create": true, "update": true}}
                 ]}
             ]}
         ]}),
