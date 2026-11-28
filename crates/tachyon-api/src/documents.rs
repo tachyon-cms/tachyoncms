@@ -28,7 +28,8 @@ use crate::folders;
 use crate::joins::fill_joins;
 use crate::media_jobs::queue_sizes;
 use crate::params::{
-    Format, Joins, create_params, list_params, move_params, no_params, read_params, update_params,
+    Format, Joins, create_params, list_params, move_params, no_params, page_params, read_params,
+    update_params,
 };
 use crate::populate::{
     Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown, link_ids,
@@ -814,11 +815,12 @@ pub(crate) fn delete_error(access: &Access, e: DbError) -> ApiError {
     }
 }
 
-/// The documents that link to this one, among those the caller may read.
+/// A page of the documents that link to this one, among those the caller may read.
 pub async fn references(
     State(state): State<AppState>,
     access: Access,
     path: Result<Path<(String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     // Checked again later; here so a key's 403 comes before a malformed ID's 404.
@@ -828,6 +830,7 @@ pub async fn references(
     if !access.sees(&state.pool, &c, id).await? {
         return Err(ApiError::NotFound);
     }
+    let (limit, page) = page_params(raw.as_deref())?;
     let mut refs =
         documents::references(&state.pool, id, &[DocCopy::Published, DocCopy::Draft]).await?;
     if !refs.is_empty() {
@@ -859,7 +862,17 @@ pub async fn references(
                         .is_some_and(|from| access.reads(&from, &r.path)))
         });
     }
-    Ok(Json(json!({ "docs": refs })))
+    // shortcut: paged after the read rules filter every link, so the database still reads
+    // them all; push the rules into the query if one document gathers too many.
+    let start = usize::try_from((page - 1).saturating_mul(limit)).unwrap_or(usize::MAX);
+    let more = refs.len() > start.saturating_add(limit as usize);
+    let docs: Vec<_> = refs.into_iter().skip(start).take(limit as usize).collect();
+    Ok(Json(json!({
+        "docs": docs,
+        "limit": limit,
+        "page": page,
+        "hasNextPage": more,
+    })))
 }
 
 #[cfg(test)]
