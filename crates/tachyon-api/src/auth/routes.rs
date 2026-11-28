@@ -376,14 +376,13 @@ async fn change_password(
         ));
     }
     check_new_password(&state, "new", &req.new, &account.email).await?;
-    let hash = state
-        .auth
-        .hasher
-        .hash(&req.new)
-        .await?;
-    auth::set_password(&state.pool, identity.user_id, &hash).await?;
-    auth::revoke_other_sessions(&state.pool, identity.user_id, Some(*session)).await?;
-    auth::revoke_api_keys(&state.pool, identity.user_id).await?;
+    let hash = state.auth.hasher.hash(&req.new).await?;
+    // Together, so a new password never stands with the old sessions or keys still live.
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    auth::set_password(&mut *tx, identity.user_id, &hash).await?;
+    auth::revoke_other_sessions(&mut *tx, identity.user_id, Some(*session)).await?;
+    auth::revoke_api_keys(&mut *tx, identity.user_id).await?;
+    tx.commit().await.map_err(DbError::from)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

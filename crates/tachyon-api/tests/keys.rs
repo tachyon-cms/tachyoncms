@@ -272,3 +272,49 @@ async fn a_new_password_revokes_every_key(pool: PgPool) {
     assert_eq!(res.status, 200, "{}", res.json);
     assert_problem(&with_key(&ed, &key, "GET", "/api/posts", None).await, 401);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_password_change_that_fails_part_way_changes_nothing(pool: PgPool) {
+    let admin = site(&pool).await;
+    let key = make_key(&admin, json!({"name": "mine", "scopes": ["posts:read"]})).await;
+    let key = key.json["key"].as_str().unwrap().to_owned();
+    // The database refuses the last step: revoking the keys.
+    sqlx::query(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'the database is failing'; END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER no_revoke BEFORE UPDATE ON api_keys EXECUTE FUNCTION refuse()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let change = json!({"current": common::PASSWORD, "new": "another long passphrase"});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/auth/password",
+        Some(&change.to_string()),
+    )
+    .await;
+    assert_problem(&res, 500);
+    let stays = json!({"email": common::ADMIN, "password": common::PASSWORD});
+    let res = send(&admin, "POST", "/api/auth/login", Some(&stays.to_string())).await;
+    assert_eq!(
+        res.status, 200,
+        "the old password still works: {}",
+        res.json
+    );
+    // Using a key notes it in its row, so let updates through again.
+    sqlx::query("DROP TRIGGER no_revoke ON api_keys")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        with_key(&admin, &key, "GET", "/api/posts", None)
+            .await
+            .status,
+        200
+    );
+}
