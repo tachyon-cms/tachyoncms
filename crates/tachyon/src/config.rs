@@ -367,7 +367,11 @@ fn default_pool() -> u32 {
 /// Ten times Postgres's default `max_connections`: a bigger pool is a typo, not a plan.
 const MAX_POOL: u32 = 1000;
 
-/// `15m`, `12h`, `7d`: a whole number and a unit.
+/// The longest any duration setting may be. Each is added to the time now, in Rust or in
+/// Postgres, where a value near the limit of its type would overflow; nothing needs more.
+const MAX_DURATION_DAYS: u64 = 3650;
+
+/// `15m`, `12h`, `7d`: a whole number and a unit, at most `MAX_DURATION_DAYS`.
 fn duration(name: &str, text: &str) -> Result<Duration, String> {
     let bad = || {
         format!("{name}: `{text}` isn't a duration; use a number and s, m, h or d, like 15m or 7d")
@@ -388,6 +392,11 @@ fn duration(name: &str, text: &str) -> Result<Duration, String> {
     let secs = n.checked_mul(unit).ok_or_else(bad)?;
     if secs == 0 {
         return Err(bad());
+    }
+    if secs > MAX_DURATION_DAYS * 86_400 {
+        return Err(format!(
+            "{name}: `{text}` is too long; it can be at most {MAX_DURATION_DAYS}d"
+        ));
     }
     Ok(Duration::from_secs(secs))
 }
@@ -803,7 +812,7 @@ impl Config {
 #[cfg(test)]
 #[allow(clippy::result_large_err)] // figment::Jail closures return figment::Error
 mod tests {
-    use super::{Adapter, Config};
+    use super::{Adapter, Config, PgPoolOptions};
     use figment::Jail;
 
     fn load(toml: &str) -> Config {
@@ -899,8 +908,25 @@ mod tests {
 
     #[test]
     fn a_duration_too_long_to_hold_is_refused_not_wrapped() {
-        // The most of each unit that fits in a u64 of seconds, then one more.
-        assert!(super::duration("x", "213503982334601d").is_ok());
+        // Ten years is the most, in any unit; past it, adding one to the time is refused.
+        let ten_years = std::time::Duration::from_secs(3650 * 86_400);
+        for most in ["3650d", "87600h", "5256000m", "315360000s"] {
+            assert_eq!(super::duration("x", most).unwrap(), ten_years);
+        }
+        for longer in [
+            "3651d",
+            "87601h",
+            "5256001m",
+            "315360001s",
+            "213503982334601d",
+        ] {
+            assert_eq!(
+                super::duration("x", longer).unwrap_err(),
+                format!("x: `{longer}` is too long; it can be at most 3650d")
+            );
+        }
+        // The most of each unit that fits in a u64 of seconds, plus one, isn't a number of
+        // seconds at all.
         for bigger in [
             "213503982334602d",
             "5124095576030432h",
