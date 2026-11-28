@@ -293,6 +293,9 @@ pub async fn create(
     require_file(&c, file.is_some())?;
     from_markdown(&state, &access, &c, &mut body, None).await?;
     access.writes(&c, &body, Action::Create, None)?;
+    if file.is_some() {
+        unknown_first(&access, &c, &body, None)?;
+    }
     // Decoded only once the write is allowed.
     let checked = match (&c.schema.upload, file) {
         (Some(u), Some(file)) => Some((u, file.checked(&state, &access, &c, u, None).await?)),
@@ -569,6 +572,9 @@ pub async fn update(
         .map_err(|e| access.hide(&c, e, Some(&merged(c.schema.data(), &sent, Some(&stored)))))?;
     from_markdown(&state, &access, &c, &mut patch, Some(&stored)).await?;
     access.writes(&c, &patch, Action::Update, Some(&stored))?;
+    if file.is_some() || edit.is_some() {
+        unknown_first(&access, &c, &patch, Some(&stored))?;
+    }
     // Decoded only once the write is allowed. An edit makes its new file as a replacement
     // would arrive, and goes the same way from here.
     let checked = match (&c.schema.upload, file, &edit) {
@@ -769,6 +775,32 @@ pub async fn delete(
             .map_err(|e| delete_error(&access, e)),
     }?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A 422 for a key in `input` naming no field, given before a file is looked at: `writes`
+/// refuses a hidden key there, judged as unknown, so a key that is unknown answers alike.
+fn unknown_first(
+    access: &Access,
+    c: &Collection,
+    input: &Value,
+    existing: Option<&Map<String, Value>>,
+) -> Result<(), ApiError> {
+    // Validated as `writes` validates it.
+    let mode = match c.schema.drafts() {
+        true => Mode::Draft,
+        false => Mode::Full,
+    };
+    match validate_document_in(mode, c.schema.data(), input, existing) {
+        Err(errors)
+            if errors
+                .iter()
+                .any(|e| e.message.starts_with("unknown field")) =>
+        {
+            let doc = merged(c.schema.data(), input, existing);
+            Err(access.hide(c, ApiError::Validation(errors), Some(&doc)))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A delete's refusal: how many link here would count documents the caller may not be

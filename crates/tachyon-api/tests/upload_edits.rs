@@ -949,6 +949,41 @@ async fn field_rules_cover_what_a_restore_sets(pool: PgPool) {
     assert_eq!(got["filename"], "a.png");
 }
 
+/// A field the caller can't read is refused, beside a file, as a key naming no field is:
+/// the same answer, from the same check, before the file is looked at.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn hidden_keys_beside_a_file_answer_as_unknown_ones(pool: PgPool) {
+    let d = dirs();
+    let admin = admin(&pool, &d).await;
+    let admins = json!({"role": "admin"});
+    let hidden = json!({"read": admins, "create": admins, "update": admins});
+    collection(
+        &admin,
+        "pngs",
+        json!({"mimeTypes": ["image/png"]}),
+        json!({"fields": [{"name": "secret", "type": "text", "access": hidden}]}),
+    )
+    .await;
+    let doc = post(&admin, "pngs", &png(fixtures::gradient(10, 10)), "a.png").await;
+    let one = format!("/api/pngs/{}", doc["id"].as_str().unwrap());
+    add_user(&pool, "ed@example.com", "editor").await;
+    let editor = signed_in(app(&pool, &d).await, "ed@example.com").await;
+    let text = b"plain text, not a PNG".as_slice();
+    for (method, uri) in [("POST", "/api/pngs"), ("PATCH", one.as_str())] {
+        let secret = json!({"secret": "x"});
+        let a = upload(&editor, method, uri, Some(text), "a.txt", Some(&secret)).await;
+        let nope = json!({"nope": "x"});
+        let b = upload(&editor, method, uri, Some(text), "a.txt", Some(&nope)).await;
+        assert_problem(&a, 422);
+        let named = |r: &Res| {
+            let mut j = r.json.clone();
+            j.as_object_mut().unwrap().remove("requestId");
+            j.to_string().replace("secret", "nope")
+        };
+        assert_eq!((a.status, named(&a)), (b.status, named(&b)), "{method}");
+    }
+}
+
 /// A refusal of a focal value beside an edit is hidden like any other validation error at
 /// a field the caller can't read.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
