@@ -616,6 +616,18 @@ fn failed(job: &Job, e: ApiError, retry: bool) -> JobError {
 /// own transaction, so a run that lost the job can't commit it. Its result is the route's
 /// 200 body.
 pub(crate) async fn run_job(state: &AppState, job: &Job) -> Result<(), JobError> {
+    // On a task of its own, as `schema_change` runs a route's change: a worker stopped
+    // mid-commit can't leave it committed with its indexes given back.
+    let (state, job) = (state.clone(), job.clone());
+    tokio::spawn(async move { run_job_in(&state, &job).await })
+        .await
+        .unwrap_or_else(|e| match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => Err(JobError::Retry("stopped as the server shut down".into())),
+        })
+}
+
+async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
     let (Some(slug), Ok(req)) = (
         job.payload["slug"].as_str(),
         ChangeRequest::deserialize(&job.payload["request"]),
