@@ -333,6 +333,35 @@ async fn only_an_admin_changes_or_deletes_an_admin(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_account_able_to_do_more_is_out_of_reach(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    for role in [
+        json!({"slug": "helper", "name": "Helper",
+               "abilities": {"content": "read", "schemas": false, "users": true}}),
+        json!({"slug": "developer", "name": "Developer",
+               "abilities": {"content": "read", "schemas": true, "users": false}}),
+    ] {
+        let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    let dev = common::add_user(&pool, "dev@example.com", "developer").await;
+    let dev = format!("/api/users/{dev}");
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    for body in [
+        json!({"password": "a takeover passphrase"}),
+        json!({"email": "mine@example.com"}),
+    ] {
+        let res = send(&hal, "PATCH", &dev, Some(&body.to_string())).await;
+        assert_problem(&res, 403);
+    }
+    assert_problem(&send(&hal, "DELETE", &dev, None).await, 403);
+    let reset = json!({"password": "a reset long passphrase"});
+    let res = send(&admin, "PATCH", &dev, Some(&reset.to_string())).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(send(&admin, "DELETE", &dev, None).await.status, 204);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_last_admin_is_protected_everywhere(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     let me = send(&admin, "GET", "/api/auth/me", None).await.json["id"]

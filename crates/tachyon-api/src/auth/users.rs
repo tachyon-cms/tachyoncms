@@ -72,12 +72,21 @@ fn is_admin(principal: &Principal) -> bool {
     principal.identity().is_some_and(|i| i.role == "admin")
 }
 
-/// An Admin's account is an Admin's to change or delete: anyone else who manages users
-/// is refused, whatever the change.
-fn guard_admin(principal: &Principal, account: &auth::Account) -> Result<(), ApiError> {
-    if account.role == "admin" && !is_admin(principal) {
+/// An account able to do more than the caller is an Admin's to change or delete, as is
+/// any Admin's: otherwise a new password or email for it would be a way into it.
+async fn guard_account(
+    state: &AppState,
+    principal: &Principal,
+    account: &auth::Account,
+) -> Result<(), ApiError> {
+    if is_admin(principal) {
+        return Ok(());
+    }
+    let abilities = auth::role_abilities(&state.pool, &account.role).await?;
+    let me = principal.require()?;
+    if account.role == "admin" || abilities.is_none_or(|a| !me.abilities.covers(&a)) {
         return Err(ApiError::Forbidden(
-            "Only an Admin can change or delete an Admin's account.".into(),
+            "Only an Admin can change or delete an account able to do more than yours.".into(),
         ));
     }
     Ok(())
@@ -319,7 +328,7 @@ pub(crate) async fn update(
     let current = auth::account(&state.pool, id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    guard_admin(&principal, &current)?;
+    guard_account(&state, &principal, &current).await?;
 
     // Everything is checked before anything is written, then written in one transaction,
     // so a refused part leaves the whole account as it was.
@@ -497,7 +506,7 @@ pub(crate) async fn delete(
     let id = user_id(path)?;
     authorize(&principal, Action::Users, "users")?;
     if let Some(account) = auth::account(&state.pool, id).await? {
-        guard_admin(&principal, &account)?;
+        guard_account(&state, &principal, &account).await?;
     }
     let users = any_collection(&state, auth::USERS)?;
     let who = actor(&principal, Decision::Allow);
