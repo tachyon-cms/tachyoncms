@@ -72,6 +72,17 @@ fn is_admin(principal: &Principal) -> bool {
     principal.identity().is_some_and(|i| i.role == "admin")
 }
 
+/// An Admin's account is an Admin's to change or delete: anyone else who manages users
+/// is refused, whatever the change.
+fn guard_admin(principal: &Principal, account: &auth::Account) -> Result<(), ApiError> {
+    if account.role == "admin" && !is_admin(principal) {
+        return Err(ApiError::Forbidden(
+            "Only an Admin can change or delete an Admin's account.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuses a caller who isn't an Admin handing out what they don't hold themselves: the
 /// admin role, or a role able to do more than theirs.
 pub(crate) fn may_grant(
@@ -308,22 +319,16 @@ pub(crate) async fn update(
     let current = auth::account(&state.pool, id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    guard_admin(&principal, &current)?;
 
     // Everything is checked before anything is written, then written in one transaction,
     // so a refused part leaves the whole account as it was.
     let role = text(&account, "role")?;
-    // An Admin's role and password are an Admin's to change.
-    let admins_only =
-        || ApiError::Forbidden("Only an Admin can change an Admin's role or password.".into());
-    let guarded = current.role == "admin" && !is_admin(&principal);
     if let Some(role) = role {
         if !admin {
             return Err(ApiError::Forbidden(
                 "Only an Admin can change a role.".into(),
             ));
-        }
-        if guarded {
-            return Err(admins_only());
         }
         may_grant(&principal, role, &known_role(&state, role).await?)?;
     }
@@ -363,9 +368,6 @@ pub(crate) async fn update(
                 return Err(ApiError::Forbidden(
                     "Change your own password with POST /api/auth/password.".into(),
                 ));
-            }
-            if guarded {
-                return Err(admins_only());
             }
             check_new_password(
                 &state,
@@ -494,6 +496,9 @@ pub(crate) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let id = user_id(path)?;
     authorize(&principal, Action::Users, "users")?;
+    if let Some(account) = auth::account(&state.pool, id).await? {
+        guard_admin(&principal, &account)?;
+    }
     let users = any_collection(&state, auth::USERS)?;
     let who = actor(&principal, Decision::Allow);
     documents::delete_as(&state.pool, users.id, id, who, None, DocCopy::Published).await?;

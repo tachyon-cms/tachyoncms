@@ -295,6 +295,44 @@ async fn managing_users_never_hands_out_more_than_you_hold(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn only_an_admin_changes_or_deletes_an_admin(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let helper = json!({"slug": "helper", "name": "Helper",
+                        "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        Some(&helper.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    // A second Admin, so deleting one isn't refused as the last.
+    let ann = common::add_user(&pool, "ann@example.com", "admin").await;
+    let ann = format!("/api/users/{ann}");
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    for body in [
+        json!({"email": "hal2@example.com"}),
+        json!({"name": "Hacked"}),
+    ] {
+        let res = send(&hal, "PATCH", &ann, Some(&body.to_string())).await;
+        assert_problem(&res, 403);
+    }
+    assert_problem(&send(&hal, "DELETE", &ann, None).await, 403);
+    let res = send(&admin, "PATCH", &ann, Some(r#"{"name": "Ann"}"#)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // An Admin still edits themselves.
+    let ann_app = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "ann@example.com",
+    )
+    .await;
+    let res = send(&ann_app, "PATCH", &ann, Some(r#"{"name": "Ann B"}"#)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(send(&admin, "DELETE", &ann, None).await.status, 204);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_last_admin_is_protected_everywhere(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     let me = send(&admin, "GET", "/api/auth/me", None).await.json["id"]
