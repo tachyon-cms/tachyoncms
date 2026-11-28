@@ -239,8 +239,7 @@ pub(crate) async fn create(
         .auth
         .hasher
         .hash(&password)
-        .await
-        .map_err(ApiError::Internal)?;
+        .await?;
     let new = NewAccount {
         email: &email,
         name: "",
@@ -317,7 +316,7 @@ pub(crate) async fn update(
             // Taking over an account starts with changing its email, so prove it's yours.
             let given = text(&account, "currentPassword")?;
             let confirmed = match given {
-                Some(p) => state.auth.hasher.verify(p, &current.password_hash).await,
+                Some(p) => state.auth.hasher.verify(p, &current.password_hash).await?,
                 None => false,
             };
             if !confirmed {
@@ -353,8 +352,7 @@ pub(crate) async fn update(
                 .auth
                 .hasher
                 .hash(password)
-                .await
-                .map_err(ApiError::Internal)?;
+                .await?;
             Some(hash)
         }
     };

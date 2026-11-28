@@ -157,8 +157,7 @@ async fn setup(
         .auth
         .hasher
         .hash(&req.password)
-        .await
-        .map_err(ApiError::Internal)?;
+        .await?;
     let users = auth::ensure_users_collection(&state.pool).await?;
     state.schemas.reload(&state.pool).await?;
     let new = NewAccount {
@@ -214,10 +213,10 @@ async fn login(
     // Every refusal takes about the same time and says the same thing, so nobody can learn
     // which emails have accounts or which accounts are locked.
     let Some(account) = auth::account_by_email(&state.pool, req.email.trim()).await? else {
-        hasher.dummy_verify().await;
+        hasher.dummy_verify().await?;
         return Err(wrong());
     };
-    let matches = hasher.verify(&req.password, &account.password_hash).await;
+    let matches = hasher.verify(&req.password, &account.password_hash).await?;
     if account.locked {
         return Err(wrong());
     }
@@ -348,7 +347,7 @@ async fn change_password(
         .auth
         .hasher
         .verify(&req.current, &account.password_hash)
-        .await
+        .await?
     {
         return Err(ApiError::Forbidden(
             "Your current password is wrong.".into(),
@@ -359,8 +358,7 @@ async fn change_password(
         .auth
         .hasher
         .hash(&req.new)
-        .await
-        .map_err(ApiError::Internal)?;
+        .await?;
     auth::set_password(&state.pool, identity.user_id, &hash).await?;
     auth::revoke_other_sessions(&state.pool, identity.user_id, Some(*session)).await?;
     Ok(StatusCode::NO_CONTENT)

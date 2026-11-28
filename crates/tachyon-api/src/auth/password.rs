@@ -7,6 +7,12 @@ use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 use sha1::{Digest, Sha1};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::ApiError;
+
+/// How long a hash or check waits for its turn before the caller is told to come back.
+const HASH_WAIT: Duration = Duration::from_secs(2);
 
 /// Argon2id with the configured memory, time cost 2 and parallelism 1 (the OWASP baseline).
 /// Hashing runs off the async threads, since it's deliberately slow.
@@ -15,6 +21,9 @@ pub(crate) struct Hasher {
     argon2: Argon2<'static>,
     /// A real hash of a random password, so an unknown email costs a real verify.
     dummy: Arc<String>,
+    /// Hashes and checks running at once, one per core: each holds the configured memory,
+    /// so a flood of logins waits its turn instead of piling up.
+    gate: Arc<Semaphore>,
 }
 
 impl Hasher {
@@ -26,43 +35,64 @@ impl Hasher {
             .hash_password(&random)
             .map_err(|e| e.to_string())?
             .to_string();
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
         Ok(Self {
             argon2,
             dummy: Arc::new(dummy),
+            gate: Arc::new(Semaphore::new(cores)),
         })
     }
 
-    pub(crate) async fn hash(&self, password: &str) -> Result<String, String> {
+    /// A turn at the gate, or a 429 when none comes within `HASH_WAIT`. It's moved into the
+    /// blocking work, so a request dropped meanwhile can't give it back early.
+    async fn turn(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        match tokio::time::timeout(HASH_WAIT, self.gate.clone().acquire_owned()).await {
+            Ok(turn) => Ok(turn.expect("the gate is never closed")),
+            Err(_) => Err(ApiError::TooManyRequests {
+                detail: "Too many passwords are being checked right now; try again in a moment."
+                    .into(),
+                retry_after: 1,
+            }),
+        }
+    }
+
+    pub(crate) async fn hash(&self, password: &str) -> Result<String, ApiError> {
+        let turn = self.turn().await?;
         let argon2 = self.argon2.clone();
         let password = password.to_owned();
         tokio::task::spawn_blocking(move || {
+            let _turn = turn;
             argon2
                 .hash_password(password.as_bytes())
                 .map(|h| h.to_string())
                 .map_err(|e| e.to_string())
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+        .and_then(|hashed| hashed)
+        .map_err(ApiError::Internal)
     }
 
     /// Whether `password` matches `hash`. A malformed hash never matches.
-    pub(crate) async fn verify(&self, password: &str, hash: &str) -> bool {
+    pub(crate) async fn verify(&self, password: &str, hash: &str) -> Result<bool, ApiError> {
+        let turn = self.turn().await?;
         let argon2 = self.argon2.clone();
         let (password, hash) = (password.to_owned(), hash.to_owned());
-        tokio::task::spawn_blocking(move || {
+        Ok(tokio::task::spawn_blocking(move || {
+            let _turn = turn;
             PasswordHash::new(&hash)
                 .is_ok_and(|parsed| argon2.verify_password(password.as_bytes(), &parsed).is_ok())
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(false))
     }
 
     /// Spends the time a real check takes, for logins with an unknown email.
-    pub(crate) async fn dummy_verify(&self) {
+    pub(crate) async fn dummy_verify(&self) -> Result<(), ApiError> {
         // A fresh random guess each time, so there's no fixed input to reason about.
         let guess = hex::encode(rand::random::<[u8; 16]>());
         let dummy = self.dummy.as_str().to_owned();
-        self.verify(&guess, &dummy).await;
+        self.verify(&guess, &dummy).await.map(drop)
     }
 }
 
@@ -147,9 +177,32 @@ mod tests {
         let b = h.hash("correct horse battery").await.unwrap();
         assert_ne!(a, b, "a fresh salt each time");
         assert!(a.starts_with("$argon2id$"));
-        assert!(h.verify("correct horse battery", &a).await);
-        assert!(!h.verify("wrong horse battery", &a).await);
-        assert!(!h.verify("anything", "not a hash").await);
+        assert!(h.verify("correct horse battery", &a).await.unwrap());
+        assert!(!h.verify("wrong horse battery", &a).await.unwrap());
+        assert!(!h.verify("anything", "not a hash").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_full_gate_answers_429_with_retry_after() {
+        let h = Hasher {
+            gate: Arc::new(Semaphore::new(1)),
+            ..hasher()
+        };
+        let a = h.hash("correct horse battery").await.unwrap();
+        let held = h.gate.clone().acquire_owned().await.unwrap();
+        let start = Instant::now();
+        let busy = h.verify("correct horse battery", &a).await.unwrap_err();
+        assert!(start.elapsed() >= HASH_WAIT, "waits its turn first");
+        assert!(matches!(
+            busy,
+            ApiError::TooManyRequests { retry_after: 1, .. }
+        ));
+        assert!(matches!(
+            h.hash("another passphrase").await,
+            Err(ApiError::TooManyRequests { .. })
+        ));
+        drop(held);
+        assert!(h.verify("correct horse battery", &a).await.unwrap());
     }
 
     #[tokio::test]
@@ -157,10 +210,10 @@ mod tests {
         let h = Hasher::new(19_456).unwrap();
         let real = h.hash("correct horse battery").await.unwrap();
         let start = Instant::now();
-        h.verify("nope nope nope", &real).await;
+        h.verify("nope nope nope", &real).await.unwrap();
         let verify = start.elapsed();
         let start = Instant::now();
-        h.dummy_verify().await;
+        h.dummy_verify().await.unwrap();
         let dummy = start.elapsed();
         let (lo, hi) = (verify.min(dummy), verify.max(dummy));
         assert!(hi < lo * 3, "verify {verify:?} vs dummy {dummy:?}");
