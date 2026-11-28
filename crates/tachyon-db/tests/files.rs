@@ -1380,3 +1380,45 @@ async fn a_walk_batch_waits_out_a_removal(pool: PgPool) {
     .unwrap();
     assert_eq!(left, 0, "no size job for a collection that holds no files");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_cleanup_asked_for_again_keeps_the_earlier_time(pool: PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let later = now + time::Duration::HOUR;
+    let due = async |conn: &mut sqlx::PgConnection| -> Vec<time::OffsetDateTime> {
+        sqlx::query_scalar(
+            "SELECT run_at FROM jobs WHERE kind = $1 AND state = 'queued' AND payload->'keys' ? 'k'",
+        )
+        .bind(CLEANUP)
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap()
+    };
+    files::queue_key_cleanup_once(&mut conn, "s3", "k", now)
+        .await
+        .unwrap();
+    files::queue_key_cleanup_once(&mut conn, "s3", "k", later)
+        .await
+        .unwrap();
+    let at = due(&mut conn).await;
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0] < later, "the earlier one is kept: {at:?}");
+    // A sooner one still replaces a later one.
+    let mut conn2 = pool.acquire().await.unwrap();
+    files::queue_key_cleanup_once(&mut conn2, "s3", "j", later)
+        .await
+        .unwrap();
+    files::queue_key_cleanup_once(&mut conn2, "s3", "j", now)
+        .await
+        .unwrap();
+    let soon: Vec<time::OffsetDateTime> = sqlx::query_scalar(
+        "SELECT run_at FROM jobs WHERE kind = $1 AND state = 'queued' AND payload->'keys' ? 'j'",
+    )
+    .bind(CLEANUP)
+    .fetch_all(&mut *conn2)
+    .await
+    .unwrap();
+    assert_eq!(soon.len(), 1);
+    assert!(soon[0] < later, "{soon:?}");
+}

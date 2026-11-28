@@ -1103,14 +1103,29 @@ pub async fn queue_key_cleanup(
     .await
 }
 
-/// `queue_key_cleanup` of the one key `key`, replacing any cleanup of it this queued that's
-/// still pending: asked again and again, it keeps one.
+/// `queue_key_cleanup` of the one key `key`, keeping one pending however often it's asked
+/// for: the sooner of the one pending and this.
 pub async fn queue_key_cleanup_once(
     conn: &mut PgConnection,
     storage: &str,
     key: &str,
     run_at: OffsetDateTime,
 ) -> Result<Uuid, DbError> {
+    let dedupe = format!("{CLEANUP}:{storage}:{key}");
+    // One due no later is left as it is: a later one would only put its delete off.
+    let sooner = sqlx::query_scalar!(
+        "SELECT id FROM jobs
+         WHERE tenant_id = $1 AND dedupe_key = $2 AND state IN ('queued', 'running')
+           AND run_at <= $3",
+        DEFAULT_TENANT,
+        dedupe,
+        run_at,
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = sooner {
+        return Ok(id);
+    }
     jobs::enqueue(
         conn,
         &NewJob {
@@ -1119,7 +1134,7 @@ pub async fn queue_key_cleanup_once(
             collection_id: None,
             payload: json!({ "keys": [key], "storage": storage }),
             run_at,
-            dedupe_key: Some(format!("{CLEANUP}:{storage}:{key}")),
+            dedupe_key: Some(dedupe),
             created_by: None,
             key_id: None,
             max_attempts: Some(CLEANUP_ATTEMPTS),

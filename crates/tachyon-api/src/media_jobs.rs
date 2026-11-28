@@ -189,7 +189,7 @@ pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), Jo
             if job.attempts < ATTRIBUTE_TRIES {
                 return Err(retry(error));
             }
-            tracing::error!(file = %f.id, %error, "gave up storing a file again as a download; its bucket URL still serves it inline");
+            tracing::error!(file = %f.id, storage = storage.name(), attempts = job.attempts, %error, "gave up storing a file again as a download; its bucket URL still serves it inline");
         }
         // A put that outlasted the grace, for a file released meanwhile, would leave its
         // object behind: looked at again now, and kept while the file serves it.
