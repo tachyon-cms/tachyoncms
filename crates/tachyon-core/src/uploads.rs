@@ -688,6 +688,22 @@ pub fn suffixed_size_filename(name: &str, size: &str) -> String {
     compose(stem, &format!("-{size}"), ext)
 }
 
+/// Every name `sizes` (a file's `sizes`) stores an object under, each once.
+pub fn size_names(sizes: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in sizes.values() {
+        let formats = entry.get("formats").and_then(Value::as_object);
+        for e in std::iter::once(entry).chain(formats.into_iter().flat_map(|f| f.values())) {
+            if let Some(name) = e.get("filename").and_then(Value::as_str)
+                && !out.iter().any(|n| n == name)
+            {
+                out.push(name.to_owned());
+            }
+        }
+    }
+    out
+}
+
 /// Renames `entry` (a size's) and each of its `formats` to what `to` gives for its
 /// `filename`, where it gives one.
 pub fn rename_filenames(entry: &mut Value, to: &impl Fn(&str) -> Option<String>) {

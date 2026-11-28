@@ -1435,3 +1435,55 @@ async fn a_restore_racing_a_size_job_never_deadlocks(pool: PgPool) {
         "{errors:?}"
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restored_versions_file_keeps_clear_of_other_files(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({"versions": {"maxVersions": 10}}),
+    )
+    .await;
+    let image = png(fixtures::gradient(200, 100));
+    let first = post(&app, "/api/images?wait=true", &image, "a.png", None).await;
+    assert_eq!(first.json["sizes"]["thumb"]["filename"], "a-50x25.png");
+    let id = first.json["id"].as_str().unwrap().to_owned();
+    let one = format!("/api/images/{id}");
+    let versions = ok(&app, "GET", &format!("{one}/versions"), None).await;
+    let first_version = versions["docs"][0]["id"].as_str().unwrap().to_owned();
+    let res = upload(
+        &app,
+        "PATCH",
+        &format!("{one}?wait=true"),
+        Some(&image),
+        "b.png",
+        None,
+    )
+    .await;
+    assert_eq!(res.json["filename"], "b.png", "{}", res.json);
+    // While the first file is held only by a version, its names are free to others.
+    let small = png(fixtures::gradient(30, 20));
+    let squatter = post(&app, "/api/images", &small, "a-50x25.png", None).await;
+    assert_eq!(
+        squatter.json["filename"], "a-50x25.png",
+        "{}",
+        squatter.json
+    );
+    let restored = ok(
+        &app,
+        "POST",
+        &format!("{one}/versions/{first_version}/restore"),
+        None,
+    )
+    .await;
+    assert_eq!(restored["filename"], "a.png", "{restored}");
+    let thumb = &restored["sizes"]["thumb"];
+    assert_eq!(thumb["filename"], "a-50x25-1.png", "{restored}");
+    assert_eq!(thumb["formats"]["webp"]["filename"], "a-50x25-1.webp");
+    serves(&app, thumb).await;
+    let (status, _, body) = fetch(&app, &squatter.json["url"]).await;
+    assert_eq!((status, body), (StatusCode::OK, small));
+}

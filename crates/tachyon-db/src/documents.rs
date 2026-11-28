@@ -318,8 +318,8 @@ pub(crate) async fn check_schema(
 }
 
 /// Live document `id`, as its `copy`. A published read never finds one that's unpublished.
-pub async fn get(
-    pool: &PgPool,
+pub async fn get<'e>(
+    conn: impl sqlx::PgExecutor<'e>,
     collection_id: Uuid,
     id: Uuid,
     copy: DocCopy,
@@ -338,7 +338,7 @@ pub async fn get(
         id,
         copy == DocCopy::Draft,
     )
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?
     .ok_or(DbError::NotFound)
 }

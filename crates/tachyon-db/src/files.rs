@@ -13,8 +13,8 @@
 //! the numbering locks in scope order. Rows written after a numbering lock are only those
 //! of the documents and files already held, the versions of those files, a new file's own
 //! row and the jobs queued; whoever else locks those versions (a size job) holds the
-//! document first, so waits before it. A trash restore (`renumber_in`) locks the
-//! document, then its files, then numbers; a size job
+//! document first, so waits before it. A trash or version restore (`renumber_in`) locks
+//! the document, then its files, then numbers; a size job
 //! locks the documents, versions and file (`lock_for_size_in`) before `names_taken_in`; a
 //! claim (`settle_in`) locks its pending file first; `issue` locks the pending files it
 //! may give up first; `reserve` locks no row. Document writes, deletes and folder moves
@@ -26,7 +26,9 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
-use tachyon_core::uploads::{numbered, numbered_bounds, numbers, rename_filenames, rename_sizes};
+use tachyon_core::uploads::{
+    numbered, numbered_bounds, numbers, rename_filenames, rename_sizes, size_names,
+};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -650,14 +652,16 @@ pub struct Renamed {
     pub sizes: Vec<(String, String)>,
 }
 
-/// Gives the files document `doc` holds (either copy), just taken out of the trash, a free
-/// name again: another live document may have taken theirs meanwhile. A renamed file's
-/// `filename` changes in both copies that hold it and in every version holding it, and
-/// never to a name another of the document's files ends with; its sizes are renamed after
-/// it everywhere they're described, and the caller moves their objects (`Renamed`).
-/// The files are locked first, then the numbering locks in scope order, so two restores
-/// can't deadlock on them. Returns those renamed.
-pub(crate) async fn renumber_in(tx: &mut PgConnection, doc: Uuid) -> Result<Vec<Renamed>, DbError> {
+/// Gives the files document `doc` holds (either copy) a free name again, inside the write
+/// that took them back: out of the trash, or from a version. Another live document may
+/// have taken one meanwhile, its original's name or a size's. A renamed file's `filename`
+/// changes in both copies that hold it and in every version holding it, and never to a
+/// name another of the document's files ends with; its sizes are renamed after it, and
+/// numbered apart from other files' names (as a size job numbers them), everywhere
+/// they're described, and the caller moves their objects (`Renamed`). The caller holds
+/// the document; its files are locked next, then the numbering locks in scope order, so
+/// two restores can't deadlock on them. Returns those renamed.
+pub async fn renumber_in(tx: &mut PgConnection, doc: Uuid) -> Result<Vec<Renamed>, DbError> {
     let held = sqlx::query!(
         r#"SELECT f.id, f.collection_id, f.scope, f.filename FROM files f
            JOIN documents d ON f.id IN (d.published_file, d.draft_file)
@@ -691,52 +695,67 @@ pub(crate) async fn renumber_in(tx: &mut PgConnection, doc: Uuid) -> Result<Vec<
     }
     let mut names: Vec<String> = held.iter().map(|f| f.filename.clone()).collect();
     let mut renamed = Vec::new();
-    for &i in &clashing {
-        let f = &held[i];
-        // Every other file of the document in this scope keeps, or already got, its name.
-        let also: HashSet<String> = held
-            .iter()
-            .enumerate()
-            .filter(|&(j, g)| j != i && g.scope == f.scope && (!clashing.contains(&j) || j < i))
-            .map(|(j, _)| names[j].clone())
-            .collect();
-        let name = free_name(
-            &mut *tx,
-            f.collection_id,
-            &f.scope,
-            &f.filename,
-            Some(doc),
-            &also,
-            None,
-        )
-        .await?;
-        // Locked before its sizes are read, so a size being written waits or is seen.
+    for (i, f) in held.iter().enumerate() {
+        let clash = clashing.contains(&i);
+        let name = match clash {
+            false => f.filename.clone(),
+            true => {
+                // Every other file of the document in this scope keeps, or already got,
+                // its name.
+                let also: HashSet<String> = held
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, g)| {
+                        j != i && g.scope == f.scope && (!clashing.contains(&j) || j < i)
+                    })
+                    .map(|(j, _)| names[j].clone())
+                    .collect();
+                free_name(
+                    &mut *tx,
+                    f.collection_id,
+                    &f.scope,
+                    &f.filename,
+                    Some(doc),
+                    &also,
+                    None,
+                )
+                .await?
+            }
+        };
         let row = sqlx::query!(
             r#"SELECT storage, key, names, sizes AS "sizes: Json<Map<String, Value>>"
-               FROM files WHERE tenant_id = $1 AND id = $2 FOR UPDATE"#,
+               FROM files WHERE tenant_id = $1 AND id = $2"#,
             DEFAULT_TENANT,
             f.id,
         )
         .fetch_one(&mut *tx)
         .await?;
         let mut sizes = row.sizes.0;
-        let mut moved = rename_sizes(&mut sizes, &name);
-        // Renamed sizes are kept apart from other files' names, as a size job keeps them.
-        let new: Vec<String> = moved.iter().map(|(_, new)| new.clone()).collect();
-        let mut kept: HashSet<String> = row
-            .names
-            .iter()
-            .filter(|n| *n != &f.filename && !moved.iter().any(|(old, _)| old == *n))
-            .cloned()
-            .collect();
-        kept.insert(name.clone());
-        let n = free_number_in(&mut *tx, f.id, &new, &kept).await?;
+        let mut moved = match clash {
+            true => rename_sizes(&mut sizes, &name),
+            false => Vec::new(),
+        };
+        // Its sizes are kept apart from other files' names, as a size job keeps them: they
+        // may have taken one while this file was in the trash or only in a version.
+        let current = size_names(&sizes);
+        let n = free_number_in(&mut *tx, f.id, &current, &HashSet::from([name.clone()])).await?;
         if n > 0 {
-            let to = |m: &str| new.contains(&m.to_owned()).then(|| numbered(m, n));
+            let to = |m: &str| current.contains(&m.to_owned()).then(|| numbered(m, n));
             sizes.values_mut().for_each(|e| rename_filenames(e, &to));
-            for (_, new) in &mut moved {
-                *new = numbered(new, n);
-            }
+            let old_of = |m: &String| {
+                moved
+                    .iter()
+                    .find(|(_, new)| new == m)
+                    .map_or_else(|| m.clone(), |(old, _)| old.clone())
+            };
+            moved = current
+                .iter()
+                .map(|m| (old_of(m), numbered(m, n)))
+                .collect();
+        }
+        moved.retain(|(old, new)| old != new);
+        if !clash && moved.is_empty() {
+            continue;
         }
         let served: Vec<String> = row
             .names
