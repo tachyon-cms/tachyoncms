@@ -8,7 +8,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use serde_json::{Map, Value};
-use tachyon_core::auth::{Action, Decision, check_password};
+use tachyon_core::auth::{Abilities, Action, Decision, check_password};
 use tachyon_core::{FieldError, is_email, merged, validate_document};
 use tachyon_db::DocCopy;
 use tachyon_db::auth::{self, NewAccount};
@@ -65,6 +65,28 @@ fn text<'a>(account: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str
 
 pub(crate) fn manages_users(principal: &Principal) -> bool {
     authorize(principal, Action::Users, "users").is_ok()
+}
+
+/// Whether the caller acts as an Admin, not just someone who manages users.
+fn is_admin(principal: &Principal) -> bool {
+    principal.identity().is_some_and(|i| i.role == "admin")
+}
+
+/// Refuses a caller who isn't an Admin handing out what they don't hold themselves: the
+/// admin role, or a role able to do more than theirs.
+pub(crate) fn may_grant(
+    principal: &Principal,
+    role: &str,
+    abilities: &Abilities,
+) -> Result<(), ApiError> {
+    let me = principal.require()?;
+    if is_admin(principal) || (role != "admin" && me.abilities.covers(abilities)) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(
+            "Only an Admin can give out abilities you don't have yourself.".into(),
+        ))
+    }
 }
 
 /// What these routes let the caller change, for `/api/access`: anything when they manage
@@ -170,15 +192,13 @@ fn user_id(path: Result<Path<String>, PathRejection>) -> Result<Uuid, ApiError> 
     id.parse().map_err(|_| ApiError::NotFound)
 }
 
-/// A role that exists, or a field error naming it.
-async fn known_role(state: &AppState, role: &str) -> Result<(), ApiError> {
-    if auth::role_abilities(&state.pool, role).await?.is_none() {
-        return Err(ApiError::Validation(vec![field(
-            "role",
-            &format!("there's no role `{role}`"),
-        )]));
-    }
-    Ok(())
+/// What a role that exists may do, or a field error naming it.
+async fn known_role(state: &AppState, role: &str) -> Result<Abilities, ApiError> {
+    auth::role_abilities(&state.pool, role)
+        .await?
+        .ok_or_else(|| {
+            ApiError::Validation(vec![field("role", &format!("there's no role `{role}`"))])
+        })
 }
 
 pub(crate) async fn create(
@@ -225,7 +245,7 @@ pub(crate) async fn create(
             Some(&doc),
         ));
     }
-    known_role(&state, &role).await?;
+    may_grant(&principal, &role, &known_role(&state, &role).await?)?;
     check_new_password(&state, "password", &password, &email).await?;
     let targets = link_targets(&state, &users).await?;
     let prepared = data
@@ -292,13 +312,20 @@ pub(crate) async fn update(
     // Everything is checked before anything is written, then written in one transaction,
     // so a refused part leaves the whole account as it was.
     let role = text(&account, "role")?;
+    // An Admin's role and password are an Admin's to change.
+    let admins_only =
+        || ApiError::Forbidden("Only an Admin can change an Admin's role or password.".into());
+    let guarded = current.role == "admin" && !is_admin(&principal);
     if let Some(role) = role {
         if !admin {
             return Err(ApiError::Forbidden(
                 "Only an Admin can change a role.".into(),
             ));
         }
-        known_role(&state, role).await?;
+        if guarded {
+            return Err(admins_only());
+        }
+        may_grant(&principal, role, &known_role(&state, role).await?)?;
     }
     let email = text(&account, "email")?.map(str::trim);
     if let Some(email) = email {
@@ -337,6 +364,9 @@ pub(crate) async fn update(
                     "Change your own password with POST /api/auth/password.".into(),
                 ));
             }
+            if guarded {
+                return Err(admins_only());
+            }
             check_new_password(
                 &state,
                 "password",
@@ -344,11 +374,7 @@ pub(crate) async fn update(
                 email.unwrap_or(&current.email),
             )
             .await?;
-            let hash = state
-                .auth
-                .hasher
-                .hash(password)
-                .await?;
+            let hash = state.auth.hasher.hash(password).await?;
             Some(hash)
         }
     };

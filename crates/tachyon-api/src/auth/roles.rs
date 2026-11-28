@@ -80,6 +80,7 @@ pub(crate) async fn create(
     authorize(&principal, Action::Users, "users")?;
     let role: NewRole = parse(body)?;
     check(&role.slug, &role.name)?;
+    super::users::may_grant(&principal, &role.slug, &role.abilities)?;
     if auth::role_abilities(&state.pool, &role.slug)
         .await?
         .is_some()
@@ -108,6 +109,7 @@ pub(crate) async fn update(
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
     let change: RoleChange = parse(body)?;
     check(&slug, &change.name)?;
+    super::users::may_grant(&principal, &slug, &change.abilities)?;
     if auth::role_abilities(&state.pool, &slug).await?.is_none() {
         return Err(ApiError::NotFound);
     }
