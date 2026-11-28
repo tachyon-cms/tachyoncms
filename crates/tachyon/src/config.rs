@@ -232,14 +232,46 @@ fn byte_size(text: &str) -> Option<u64> {
     n.checked_mul(unit).filter(|&b| b > 0)
 }
 
-/// Can files be made in `dir`? Creates it if missing.
+/// Can files be made in `dir`, and by nobody else? Creates it, private, if missing. Uploads
+/// are spooled here, so a spool another user can write to could have them read or swapped.
 fn check_writable(dir: &std::path::Path) -> Result<(), String> {
     let bad =
         |e: std::io::Error| format!("uploads.temp_dir: can't write to {}: {e}", dir.display());
-    std::fs::create_dir_all(dir).map_err(bad)?;
+    let mut make = std::fs::DirBuilder::new();
+    make.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make.create(dir).map_err(bad)?;
     let probe = dir.join(format!(".tachyon-probe-{}", std::process::id()));
     std::fs::write(&probe, b"").map_err(bad)?;
-    std::fs::remove_file(&probe).map_err(bad)
+    #[cfg(unix)]
+    let owned = {
+        use std::os::unix::fs::MetadataExt;
+        // The probe belongs to the user the server runs as.
+        let (spool, me) = (std::fs::metadata(dir), std::fs::metadata(&probe));
+        spool
+            .and_then(|s| me.map(|m| (s, m)))
+            .map(|(s, m)| (s.uid() == m.uid(), s.mode()))
+    };
+    std::fs::remove_file(&probe).map_err(bad)?;
+    #[cfg(unix)]
+    {
+        let (mine, mode) = owned.map_err(bad)?;
+        if !mine {
+            return Err(format!(
+                "uploads.temp_dir: {} belongs to another user; make it the server's own, or set temp_dir to a directory that is",
+                dir.display()
+            ));
+        }
+        if mode & 0o022 != 0 {
+            return Err(format!(
+                "uploads.temp_dir: {} can be written by other users; run `chmod go-w {}` or set temp_dir to a private directory",
+                dir.display(),
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl StorageSettings {
@@ -1280,6 +1312,33 @@ mod tests {
         // No public_url: the CMS is at localhost on its port.
         let default = "listen = \"127.0.0.1:3000\"\n[storage.r2]\nadapter = \"s3\"\nbucket = \"media\"\nregion = \"auto\"\npublic_url = \"http://localhost:3000/m\"\n";
         assert_eq!(uploads_with(default, &keys).unwrap_err(), refused);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_spool_is_private_to_the_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!("tachyon-spool-{}", std::process::id()));
+        let spool = root.join("spool");
+        super::check_writable(&spool).unwrap();
+        assert_eq!(mode(&spool), 0o700, "made for the server alone");
+
+        // One that others can write to could have files swapped under an upload.
+        for open in [0o770, 0o707, 0o777] {
+            std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(open)).unwrap();
+            let err = super::check_writable(&spool).unwrap_err();
+            assert!(
+                err.starts_with(&format!(
+                    "uploads.temp_dir: {} can be written by other users",
+                    spool.display()
+                )),
+                "{open:o}: {err}"
+            );
+        }
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::check_writable(&spool).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
