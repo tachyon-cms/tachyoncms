@@ -59,9 +59,6 @@ pub fn index_name(collection_id: Uuid, field: &str, kind: IndexKind, value: Valu
     format!("documents_{prefix}_{hash:016x}")
 }
 
-/// Makes a collection's indexes match its schema: creates missing ones, drops ones no field
-/// asks for any more, and rebuilds any a failed `CREATE INDEX CONCURRENTLY` left invalid.
-/// Runs outside a transaction because the concurrent DDL must.
 /// An index a collection's schema asks for.
 pub(crate) struct Wanted {
     pub name: String,
