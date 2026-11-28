@@ -560,6 +560,65 @@ async fn schema_changes_keep_file_references(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_changed_compound_index_scopes_old_files_again(pool: PgPool) {
+    use tachyon_core::diff::Renames;
+    use tachyon_db::schema_change::apply;
+    let images = |upload: Value| -> CollectionSchema {
+        serde_json::from_value(json!({
+            "slug": "images", "upload": upload,
+            "fields": [{"name": "alt", "type": "text"}]
+        }))
+        .unwrap()
+    };
+    let c = collections::create(&pool, &images(json!({"filenameCompoundIndex": ["alt"]})))
+        .await
+        .unwrap();
+    let a = reserve(&pool, &c, "a.png", r#"["x"]"#, None).await.id;
+    let data = json!({"filename": "a.png", "alt": "x"});
+    let mut tx = pool.begin().await.unwrap();
+    documents::insert_in(
+        &mut tx,
+        c.id,
+        c.schema_version,
+        None,
+        DocCopy::Published,
+        &Prepared {
+            file: FileChange::Set(a),
+            ..Prepared::plain(data.as_object().unwrap().clone())
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let scope = async || -> String {
+        sqlx::query_scalar("SELECT scope FROM files WHERE id = $1")
+            .bind(a)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    // Without the index, every file shares one scope: a new upload is numbered against it.
+    apply(&pool, "images", &images(json!(true)), &Renames::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(scope().await, "");
+    let c = collections::get_by_slug(&pool, "images").await.unwrap();
+    assert_eq!(
+        reserve(&pool, &c, "a.png", "", None).await.filename,
+        "a-1.png"
+    );
+
+    // With it back, the file's scope is its document's values again.
+    let back = images(json!({"filenameCompoundIndex": ["alt"]}));
+    apply(&pool, "images", &back, &Renames::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(scope().await, r#"["x"]"#);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn many_clashes_take_the_next_number(pool: PgPool) {
     let c = seed(&pool).await;
     for n in 0..50 {

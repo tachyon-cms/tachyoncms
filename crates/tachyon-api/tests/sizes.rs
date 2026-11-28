@@ -1522,7 +1522,10 @@ async fn a_size_write_never_waits_on_a_held_numbering_lock(pool: PgPool) {
     })
     .await;
     restore.commit().await.unwrap();
-    until("the job is done", async || jobs_in(&pool, "done").await == 1).await;
+    until("the job is done", async || {
+        jobs_in(&pool, "done").await == 1
+    })
+    .await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

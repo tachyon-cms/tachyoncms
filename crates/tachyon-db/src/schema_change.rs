@@ -996,6 +996,7 @@ async fn run_in(
         if part.old.upload.is_some() && part.new.upload.is_none() {
             crate::files::drop_collection_in(&mut *tx, part.id).await?;
         }
+        crate::files::rescope_in(&mut *tx, part.id, part.old.uploads(), part.new.uploads()).await?;
         // Each file's sizes are made again once this commits, with what it saves; without
         // sizes before or after, there's nothing to make or drop.
         let remade = |c: &Change| matches!(c, Change::UploadChanged { removed: false, .. });

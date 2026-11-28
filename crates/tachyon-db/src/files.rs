@@ -29,7 +29,8 @@ use serde_json::{Map, Value, json};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 use tachyon_core::uploads::{
-    numbered, numbered_bounds, numbers, rename_filenames, rename_sizes, size_names, unnumbered,
+    Upload, numbered, numbered_bounds, numbers, rename_filenames, rename_sizes, scope_of,
+    size_names, unnumbered,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -1455,6 +1456,50 @@ pub async fn key_in_use_in(
     Ok(files
         .iter()
         .any(|f| f.key == key || f.names.iter().any(|n| n == name)))
+}
+
+/// Inside the schema change that takes upload collection `collection_id` from `old` to
+/// `new`, scopes its files again when their `filenameCompoundIndex` changes, from the
+/// document copy holding each, or else its newest version: each is numbered against the
+/// files a new upload is.
+pub async fn rescope_in(
+    tx: &mut PgConnection,
+    collection_id: Uuid,
+    old: Option<&Upload>,
+    new: Option<&Upload>,
+) -> Result<(), DbError> {
+    let index = |u: Option<&Upload>| u.and_then(|u| u.filename_compound_index.clone());
+    let Some(new) = new.filter(|_| index(old) != index(new)) else {
+        return Ok(());
+    };
+    let held = sqlx::query!(
+        r#"SELECT f.id, coalesce(
+               (SELECT CASE WHEN d.draft_file = f.id THEN d.draft ELSE d.published END
+                FROM documents d
+                WHERE d.tenant_id = $1 AND (d.published_file = f.id OR d.draft_file = f.id)
+                ORDER BY d.id LIMIT 1),
+               (SELECT v.data FROM versions v WHERE v.tenant_id = $1 AND v.file_id = f.id
+                ORDER BY v.created_at DESC, v.id DESC LIMIT 1),
+               '{}') AS "data!: Json<Map<String, Value>>"
+           FROM files f WHERE f.tenant_id = $1 AND f.collection_id = $2 AND f.state <> 'gone'"#,
+        DEFAULT_TENANT,
+        collection_id,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let ids: Vec<Uuid> = held.iter().map(|f| f.id).collect();
+    let scopes: Vec<String> = held.iter().map(|f| scope_of(new, &f.data)).collect();
+    sqlx::query!(
+        r#"UPDATE files f SET scope = s.scope
+           FROM unnest($2::uuid[], $3::text[]) AS s(id, scope)
+           WHERE f.tenant_id = $1 AND f.id = s.id"#,
+        DEFAULT_TENANT,
+        &ids,
+        &scopes,
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 /// The job that makes every live file's sizes in a collection again, after a schema change
