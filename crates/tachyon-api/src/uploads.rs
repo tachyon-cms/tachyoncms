@@ -769,10 +769,13 @@ pub(crate) async fn check_and_process(
     let (mut mime, mut width, mut height, mut blurhash) = (mime, None, None, None);
     if mime == "image/svg+xml" {
         let path = spool.file.path().to_path_buf();
+        // The file and what it's sanitised to are held whole, as a decode holds an image.
+        let permit = Decoding::permit().await;
         // The spool moves into the blocking work and comes back with its result: should the
         // request be dropped meanwhile, the work still owns it and deletes it when done, so
         // nothing it writes outlives it.
         let (back, clean) = blocking(move || {
+            let _decoding = Decoding::running(permit);
             let clean = (|| {
                 let bytes = std::fs::read(&path)
                     .map_err(|e| ApiError::Internal(format!("can't read a spooled upload: {e}")))?;
@@ -839,12 +842,13 @@ async fn processed(
 ) -> Result<(Spool, picture::Processed), ApiError> {
     let path = spool.file.path().to_path_buf();
     let (at, head) = (path.clone(), spool.head.clone());
-    let probe = blocking(move || picture::probe(&at, &head))
-        .await?
-        .map_err(refused)?;
+    // Taken before the probe, which may read the whole file, and kept for the decode. Moved
+    // into the probe's work and back, so a dropped request can't give it back early.
+    let permit = Decoding::permit().await;
+    let (permit, probe) = blocking(move || (permit, picture::probe(&at, &head))).await?;
+    let probe = probe.map_err(refused)?;
     let max_pixels = state.media.max_pixels;
     picture::check_cap(&probe, picture::cap(u, max_pixels)).map_err(refused)?;
-    let permit = Decoding::permit().await;
     let (u, out_dir) = (u.clone(), state.media.temp_dir.clone());
     // The spool moves into the blocking work and comes back with its result: should the
     // request be dropped meanwhile, the work still owns it and deletes it when done, so
@@ -1711,5 +1715,50 @@ mod tests {
              --x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nhi\r\n--x--\r\n"
         );
         assert_eq!(refusal(body.into_bytes()).await, None);
+    }
+
+    /// Reading a whole file to sanitise an SVG or probe an image waits for a decode's
+    /// permit, as decoding does.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn whole_file_reads_wait_for_a_permit(pool: sqlx::PgPool) {
+        let state = AppState {
+            pool: pool.clone(),
+            schemas: Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
+            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
+            inline_rows: crate::collections::INLINE_ROWS,
+            media: Default::default(),
+            fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+        };
+        let spool = |name: &str, bytes: &[u8]| {
+            let mut file = tachyon_media::spool_in(&std::env::temp_dir()).unwrap();
+            std::io::Write::write_all(&mut file, bytes).unwrap();
+            Spool {
+                file,
+                len: bytes.len() as u64,
+                head: bytes[..bytes.len().min(HEAD)].to_vec(),
+                name: name.into(),
+            }
+        };
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+        // Refused by its probe: past the signature, nothing a PNG needs.
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\0junk";
+        let u = Upload::default();
+        let held = DECODES.acquire_many(2).await.unwrap();
+        for (name, bytes) in [("a.svg", &svg[..]), ("a.png", &png[..])] {
+            let work = check_and_process(&state, &u, spool(name, bytes));
+            let waited = tokio::time::timeout(std::time::Duration::from_millis(300), work).await;
+            assert!(waited.is_err(), "{name} was read without a permit");
+        }
+        drop(held);
+        assert!(
+            check_and_process(&state, &u, spool("a.svg", svg))
+                .await
+                .is_ok()
+        );
+        assert!(
+            check_and_process(&state, &u, spool("a.png", png))
+                .await
+                .is_err()
+        );
     }
 }
