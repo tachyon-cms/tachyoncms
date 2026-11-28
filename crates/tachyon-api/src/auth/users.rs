@@ -430,8 +430,17 @@ pub(crate) async fn update(
     if let Some(role) = role {
         auth::set_role(&mut tx, id, role).await?;
     }
+    // A new email or password ends every other session of theirs; an Admin changing their
+    // own keeps this one.
+    let keep = match &principal {
+        Principal::User {
+            identity, session, ..
+        } if identity.user_id == id => Some(*session),
+        _ => None,
+    };
     if let Some(email) = email {
-        // Saying the address is taken would tell any signed-in user who has an account.
+        // A 409 here does tell the caller that another account has this address; only one
+        // who has confirmed their own password (or an Admin) gets this far.
         auth::set_email(&mut *tx, id, email)
             .await
             .map_err(|e| match e {
@@ -440,17 +449,11 @@ pub(crate) async fn update(
                 }
                 e => e.into(),
             })?;
+        auth::revoke_other_sessions(&mut *tx, id, keep).await?;
     }
     if let Some(hash) = &password_hash {
         auth::set_password(&mut *tx, id, hash).await?;
-        // Every other session of theirs ends and every key is revoked; an Admin setting
-        // their own keeps this session.
-        let keep = match &principal {
-            Principal::User {
-                identity, session, ..
-            } if identity.user_id == id => Some(*session),
-            _ => None,
-        };
+        // Its keys are revoked too.
         auth::revoke_other_sessions(&mut *tx, id, keep).await?;
         auth::revoke_api_keys(&mut *tx, id).await?;
     }
