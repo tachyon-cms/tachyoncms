@@ -1,5 +1,7 @@
 //! What changed between two copies of a document, field by field, for history views.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -122,9 +124,16 @@ fn diff_rows(f: &Field, before: &[Value], after: &[Value], path: &str, out: &mut
     let mut matched = vec![false; before.len()];
     // One to one, the first match winning, so a repeated ID can't pair twice. A row
     // without an ID can't be followed, so it's matched by its place in the list.
+    // Where each ID first appears in `before`, found once, so a long list diffs in linear time.
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    for (j, r) in before.iter().enumerate() {
+        if let Some(id) = row_id(r) {
+            first.entry(id).or_insert(j);
+        }
+    }
     let find = |row: &Value, i: usize, matched: &[bool]| {
         let j = match row_id(row) {
-            Some(id) => before.iter().position(|r| row_id(r) == Some(id)),
+            Some(id) => first.get(id).copied(),
             None => (i < before.len() && row_id(&before[i]).is_none()).then_some(i),
         }?;
         (!matched[j]).then_some(j)
@@ -350,6 +359,31 @@ mod tests {
         assert_eq!(
             diff_documents(&fields, &doc(base.clone()), &doc(next)),
             [change("links.1", Op::Added, Value::Null, extra, Some("l1"))]
+        );
+    }
+
+    #[test]
+    fn many_rows_with_ids_diff_in_linear_time() {
+        let fields = fields();
+        let rows: Vec<Value> = (0..20_000)
+            .map(|i| json!({"id": format!("r{i}"), "url": "a"}))
+            .collect();
+        let before = doc(json!({"links": rows}));
+        let mut after = before.clone();
+        after["links"][19_999]["url"] = json!("b");
+        let start = std::time::Instant::now();
+        let got = diff_documents(&fields, &before, &after);
+        // Linear work is milliseconds even in a debug build; quadratic took seconds.
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(
+            got,
+            [change(
+                "links.19999.url",
+                Op::Changed,
+                json!("a"),
+                json!("b"),
+                Some("r19999")
+            )]
         );
     }
 }
