@@ -102,10 +102,15 @@ fn plan(state: &AppState, access: &Access, j: &JoinField, req: &mut JoinRequest)
     })
 }
 
+/// The most documents one join field loads across a page of parents. A page of 100 asking
+/// 100 each would load and populate 10,000, so each parent's limit is cut to its share
+/// (never below 1); `hasNextPage` still says when there are more.
+const MAX_JOINED: i64 = 1000;
+
 /// Fills every join field `select` keeps, on documents of one or more collections: one
 /// query per join field for the whole batch. Joined documents are populated objects,
 /// shaped by `populate`/`defaultPopulate`, their own links filled to `depth - 1`; at depth 0
-/// they're IDs.
+/// they're IDs. Each field loads at most `MAX_JOINED` documents in all.
 // Each argument is a separate part of the read's shape, passed straight through to populate.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fill_joins(
@@ -149,7 +154,12 @@ pub(crate) async fn fill_joins(
                 }
                 continue;
             };
-            let limit = req.limit.unwrap_or(i64::from(j.limit)).clamp(1, 100);
+            let share = (MAX_JOINED / parents.len().max(1) as i64).max(1);
+            let limit = req
+                .limit
+                .unwrap_or(i64::from(j.limit))
+                .clamp(1, 100)
+                .min(share);
             let offset = (req.page.unwrap_or(1) - 1).saturating_mul(limit);
             let ids: Vec<Uuid> = parents.iter().map(|(_, id)| *id).collect();
             let q = JoinQuery {
@@ -292,5 +302,76 @@ mod tests {
             })
             .await;
         assert_eq!(queries, 1, "five categories, one join field, one query");
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_big_page_gets_fewer_joined_documents_each(pool: PgPool) {
+        let app = crate::auth::admin_router(pool).await;
+        call(
+            &app,
+            "POST",
+            "/api/admin/collections",
+            json!({"slug": "categories", "fields": [{"name": "name", "type": "text"}]}),
+        )
+        .await;
+        call(
+            &app,
+            "POST",
+            "/api/admin/collections",
+            json!({"slug": "posts", "fields": [
+                {"name": "category", "type": "relationship", "relationTo": "categories"}
+            ]}),
+        )
+        .await;
+        call(
+            &app,
+            "PUT",
+            "/api/admin/collections/categories",
+            json!({"schema": {"slug": "categories", "fields": [
+                {"name": "name", "type": "text"},
+                {"name": "posts", "type": "join", "collection": "posts", "on": "category"}
+            ]}}),
+        )
+        .await;
+        let read = |uri: String| {
+            let app = app.clone();
+            async move {
+                let res = app
+                    .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert!(res.status().is_success());
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        for i in 0..11 {
+            call(
+                &app,
+                "POST",
+                "/api/categories",
+                json!({"name": i.to_string()}),
+            )
+            .await;
+        }
+        let first = read("/api/categories?sort=name&limit=1".into()).await["docs"][0]["id"].clone();
+        for _ in 0..92 {
+            call(&app, "POST", "/api/posts", json!({"category": first})).await;
+        }
+        // 11 parents asking for 100 each could load 1,100; each gets 1,000 / 11 = 90.
+        let page =
+            read("/api/categories?sort=name&limit=11&depth=0&joins[posts][limit]=100".into()).await;
+        let posts = &page["docs"][0]["posts"];
+        assert_eq!(posts["docs"].as_array().unwrap().len(), 90);
+        assert_eq!(posts["hasNextPage"], true);
+        // A smaller page gets what it asked for.
+        let page =
+            read("/api/categories?sort=name&limit=1&depth=0&joins[posts][limit]=100".into()).await;
+        assert_eq!(
+            page["docs"][0]["posts"]["docs"].as_array().unwrap().len(),
+            92
+        );
     }
 }
