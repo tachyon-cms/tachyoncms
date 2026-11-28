@@ -1836,7 +1836,7 @@ async fn unreadable_fields_cant_be_filtered_or_sorted(pool: PgPool) {
     ];
     for (url, param) in probes {
         let res = get(&s.viewer, url).await;
-        assert_problem(&res, 403);
+        assert_problem(&res, 400);
         let detail = res.json["detail"].as_str().unwrap();
         assert!(detail.starts_with(param), "{url}: {detail}");
         // Editors can use every one of them.
@@ -1859,7 +1859,7 @@ async fn unreadable_fields_cant_be_filtered_or_sorted(pool: PgPool) {
     );
     assert_problem(
         &get(&s.viewer, "/api/posts?where[rank][gt]=nope").await,
-        403,
+        400,
     );
     assert_eq!(
         titles(
@@ -1875,6 +1875,57 @@ async fn unreadable_fields_cant_be_filtered_or_sorted(pool: PgPool) {
         titles(&get(&s.viewer, "/api/posts?where[meta.topic][equals]=t").await),
         ["One"]
     );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_field_filters_like_one_that_isnt_there(pool: PgPool) {
+    let s = staff(&pool).await;
+    // People have no `secret` or `rank`, which posts hide from viewers; `nope` is nowhere.
+    let pairs = [
+        (
+            "/api/posts?where[secret][equals]=s1",
+            "/api/people?where[secret][equals]=s1",
+        ),
+        (
+            "/api/posts?where[rank][gt]=nope",
+            "/api/people?where[rank][gt]=nope",
+        ),
+        ("/api/posts?sort=-rank", "/api/people?sort=-rank"),
+        (
+            "/api/posts?where[author.salary][gt]=0",
+            "/api/posts?where[author.nope][gt]=0",
+        ),
+        (
+            "/api/posts?where[hiddenName][equals]=Ann",
+            "/api/posts?where[nope][equals]=Ann",
+        ),
+        (
+            "/api/people?joins[posts][where][secret][equals]=s1",
+            "/api/people?joins[posts][where][nope][equals]=s1",
+        ),
+        (
+            "/api/people?joins[posts][sort]=rank",
+            "/api/people?joins[posts][sort]=nope",
+        ),
+    ];
+    for (hidden, missing) in pairs {
+        let (h, m) = (get(&s.viewer, hidden).await, get(&s.viewer, missing).await);
+        assert_eq!(h.status, m.status, "{hidden}");
+        assert_problem(&h, 400);
+        // Byte for byte, once each names its own field and loses its own request ID.
+        let named = |res: &Res, url: &str| {
+            let mut json = res.json.clone();
+            json.as_object_mut().unwrap().remove("requestId");
+            let mut body = json.to_string();
+            for name in ["secret", "rank", "salary", "hiddenName", "nope"] {
+                if url.contains(name) {
+                    body = body.replace(name, "FIELD");
+                }
+            }
+            body
+        };
+        assert_eq!(named(&h, hidden), named(&m, missing), "{hidden}");
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -3454,7 +3505,7 @@ async fn linked_profiles_read_like_content(pool: PgPool) {
         let url = "/api/posts?where[author.name][equals]=Ada";
         assert_eq!(titles(&get(&app, url).await), ["p1"], "{who}");
         let url = "/api/posts?where[author.salary][equals]=100";
-        assert_problem(&get(&app, url).await, 403);
+        assert_problem(&get(&app, url).await, 400);
     }
 
     // `/api/access` says the same: a profile reads, its Admin-only field doesn't.
@@ -3861,13 +3912,14 @@ async fn field_rules_cover_blocks_and_rich_text(pool: PgPool) {
     }
     assert_eq!(doc["layout"][1]["secret"], "public");
 
-    // Filtering on what's hidden is a 403 that names the parameter, at the top or in rows.
+    // Filtering on what's hidden is a 400, as for a field that isn't there, at the top or
+    // in rows.
     for (param, name) in [
         ("where[notes][exists]=true", "notes"),
         ("where[layout.secret][equals]=hush3", "layout.secret"),
     ] {
         let res = get(&viewer, &format!("/api/pages?{param}")).await;
-        assert_problem(&res, 403);
+        assert_problem(&res, 400);
         let detail = res.json["detail"].as_str().unwrap();
         assert!(detail.contains(name), "{detail}");
         assert_eq!(

@@ -3,9 +3,7 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value};
-use tachyon_core::query::{
-    Cursor, Filter, FilterError, Sort, parse_filter_with, parse_query, parse_sort,
-};
+use tachyon_core::query::{Cursor, Filter, Sort, parse_filter_with, parse_query, parse_sort};
 use tachyon_core::schema::NEAR_IN_JOIN;
 use tachyon_core::select::{Select, parse_select};
 use tachyon_core::{CollectionKind, Field};
@@ -78,43 +76,6 @@ pub(crate) struct JoinRequest {
 
 fn bad(message: impl Into<String>) -> ApiError {
     ApiError::BadRequest(message.into())
-}
-
-/// Why a filter or sort didn't parse.
-enum Unparsed {
-    /// It names a field the caller can't read.
-    Hidden(FilterError),
-    Bad(FilterError),
-}
-
-/// Parses a filter or sort with only the fields the caller can read (`parse(true)`). When
-/// that fails but the whole schema doesn't, or fails differently, the parameter names a
-/// field they can't read: refused, whatever else is wrong with it, so nothing about its
-/// values (not even its type) can be learned.
-fn readable<T>(parse: impl Fn(bool) -> Result<T, FilterError>) -> Result<T, Unparsed> {
-    let visible = match parse(true) {
-        Ok(v) => return Ok(v),
-        Err(e) => e,
-    };
-    match parse(false) {
-        Err(full) if full == visible => Err(Unparsed::Bad(full)),
-        _ => Err(Unparsed::Hidden(visible)),
-    }
-}
-
-fn hidden(param: &str) -> ApiError {
-    ApiError::Forbidden(format!(
-        "{param}: you can't filter or sort by a field you can't read"
-    ))
-}
-
-impl From<Unparsed> for ApiError {
-    fn from(e: Unparsed) -> Self {
-        match e {
-            Unparsed::Hidden(e) => hidden(&e.param),
-            Unparsed::Bad(e) => bad(e.to_string()),
-        }
-    }
 }
 
 fn params(raw: Option<&str>, allowed: &[&str]) -> Result<Map<String, Value>, ApiError> {
@@ -376,10 +337,8 @@ fn joins(params: &Map<String, Value>, c: &Collection, access: &Access) -> Result
         // The joined collection's fields, for its sort and filter. A join whose collection
         // has gone comes back empty, so its options only need to be well formed.
         let target = schemas.get(&j.collection);
-        let all: &[Field] = target.as_deref().map_or(&[], |t| t.schema.data());
         let visible = target.as_deref().map(|t| access.readable_fields(t));
         let seen: &[Field] = visible.as_deref().unwrap_or_default();
-        let fields = |visible: bool| if visible { seen } else { all };
         let mut req = JoinRequest::default();
         for (option, value) in options {
             let param = format!("{here}[{option}]");
@@ -418,34 +377,17 @@ fn joins(params: &Map<String, Value>, c: &Collection, access: &Access) -> Result
                 "sort" => {
                     let text = text()?;
                     req.sort = Some(
-                        readable(|visible| parse_sort(fields(visible), text)).map_err(
-                            |e| match e {
-                                Unparsed::Hidden(_) => hidden(&param),
-                                Unparsed::Bad(e) => bad(format!("{param}: {}", e.message)),
-                            },
-                        )?,
+                        parse_sort(seen, text)
+                            .map_err(|e| bad(format!("{param}: {}", e.message)))?,
                     );
                 }
                 "where" => {
                     // `where[title][equals]` from the parser becomes `joins[posts][where][title][equals]`.
-                    let lookup = |slug: &str| schemas.lookup(slug);
-                    let visible_lookup = |slug: &str| access.lookup(slug);
-                    let filter = readable(|visible| match visible {
-                        true => parse_filter_with(fields(true), value, &visible_lookup),
-                        false => parse_filter_with(fields(false), value, &lookup),
-                    })
-                    .map_err(|e| {
-                        let named = |e: &FilterError| {
-                            let rest = e.param.strip_prefix("where").unwrap_or(&e.param);
-                            format!("{param}{rest}")
-                        };
-                        match e {
-                            Unparsed::Hidden(e) => hidden(&named(&e)),
-                            Unparsed::Bad(e) => {
-                                let hint = e.message.replace("where[", &format!("{param}["));
-                                bad(format!("{}: {hint}", named(&e)))
-                            }
-                        }
+                    let lookup = |slug: &str| access.lookup(slug);
+                    let filter = parse_filter_with(seen, value, &lookup).map_err(|e| {
+                        let rest = e.param.strip_prefix("where").unwrap_or(&e.param);
+                        let hint = e.message.replace("where[", &format!("{param}["));
+                        bad(format!("{param}{rest}: {hint}"))
                     })?;
                     if filter.near().is_some() {
                         return Err(bad(format!("{param}: {NEAR_IN_JOIN}")));
@@ -534,10 +476,8 @@ fn list_params_of(
     allowed: &[&str],
     trash: bool,
 ) -> Result<ListParams, ApiError> {
-    let schemas = access.schemas();
     let params = params(raw, allowed)?;
     draft(&params, c, access)?;
-    let fields = c.schema.data();
 
     let limit = number(&params, "limit")?.unwrap_or(DEFAULT_LIMIT);
     if limit < 1 {
@@ -548,14 +488,14 @@ fn list_params_of(
         return Err(bad("page must be at least 1"));
     }
     let count = flag(&params, "count")?;
+    // Filters and sorts, here and in joins, are parsed with only what the caller can read:
+    // a hidden field is an unknown one, whatever else is wrong with it.
     let visible = access.readable_fields(c);
     let filter = params
         .get("where")
         .map(|w| {
-            readable(|v| match v {
-                true => parse_filter_with(&visible, w, &|slug: &str| access.lookup(slug)),
-                false => parse_filter_with(fields, w, &|slug: &str| schemas.lookup(slug)),
-            })
+            parse_filter_with(&visible, w, &|slug: &str| access.lookup(slug))
+                .map_err(|e| bad(e.to_string()))
         })
         .transpose()?
         .map(|f| access.guard(f));
@@ -563,7 +503,7 @@ fn list_params_of(
         Some("deletedAt") if trash => (None, true),
         Some("-deletedAt") if trash => (None, false),
         sort => (
-            sort.map(|s| readable(|v| parse_sort(if v { &visible } else { fields }, s)))
+            sort.map(|s| parse_sort(&visible, s).map_err(|e| bad(e.to_string())))
                 .transpose()?,
             false,
         ),

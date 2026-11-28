@@ -268,7 +268,7 @@ async fn block_rows_follow_list_rules(pool: PgPool) {
     assert_eq!(full["layout"][1]["secret"], "s5");
 
     // A filter has no row to say which type it means, so `layout.secret` answers for every
-    // type: refused as for any hidden field. Unknown names stay 400; the type is anyone's.
+    // type: refused as for any hidden field, with the 400 an unknown name gets.
     for app in [&viewer, &author] {
         for query in [
             "where[layout.secret][equals]=s5",
@@ -276,7 +276,7 @@ async fn block_rows_follow_list_rules(pool: PgPool) {
             "where[layout.cards.secret][exists]=true",
             "where[layout.inner.secret][like]=s",
         ] {
-            assert_problem(&get(app, &format!("/api/pages?{query}")).await, 403);
+            assert_problem(&get(app, &format!("/api/pages?{query}")).await, 400);
         }
         assert_problem(
             &get(app, "/api/pages?where[layout.nope][equals]=1").await,
