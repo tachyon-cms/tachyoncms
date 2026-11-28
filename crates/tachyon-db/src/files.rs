@@ -7,6 +7,18 @@
 //! `versions.file_id`, trashed documents included. Each write that drops a reference passes
 //! the old file to `release_in`, which turns it `gone` and queues its cleanup once nothing
 //! points at it.
+//!
+//! Lock order, for every transaction that takes the numbering lock of a collection and
+//! scope (`free_name`, `names_taken_in`): the documents' rows, then the files' rows, then
+//! the numbering locks in scope order. Rows written after a numbering lock are only those
+//! of the documents and files already held, the versions of those files, a new file's own
+//! row and the jobs queued; whoever else locks those versions (a size job) holds the
+//! document first, so waits before it. A trash or version restore (`renumber_in`) locks
+//! the document, then its files, then numbers; a size job
+//! locks the documents, versions and file (`lock_for_size_in`) before `names_taken_in`; a
+//! claim (`settle_in`) locks its pending file first; `issue` locks the pending files it
+//! may give up first; `reserve` locks no row. Document writes, deletes and folder moves
+//! take no numbering lock.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -14,7 +26,9 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
-use tachyon_core::uploads::{numbered, numbered_bounds, numbers, rename_sizes};
+use tachyon_core::uploads::{
+    numbered, numbered_bounds, numbers, rename_filenames, rename_sizes, size_names, unnumbered,
+};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -92,10 +106,12 @@ fn cleanup(id: Uuid, run_at: OffsetDateTime) -> NewJob<'static> {
 }
 
 /// The first free name for `filename` in `collection_id` and `scope`, inside `conn`'s
-/// transaction: `a.png`, then `a-1.png`, `a-2.png`… A name is taken by the current file of
-/// another live document (either copy) or by a pending file not uploaded for `document`. A
-/// version's file and `document`'s own don't count, so an edit or a replacement keeps its
-/// name. Names in `also` count as taken too, and file `except`'s doesn't. Holds the
+/// transaction: `a.png`, then `a-1.png`, `a-2.png`… A name is taken when the current file
+/// of another live document (either copy), or a pending file not uploaded for `document`,
+/// is served under it, as its original's or a size's: the file route finds either. A
+/// version's file doesn't count, nor the original's name of a file of `document`, so an
+/// edit or a replacement keeps its name; its sizes' names do, as the route would serve the
+/// original for them. Names in `also` count as taken too, and file `except`'s doesn't. Holds the
 /// numbering lock of the collection and scope until the transaction ends.
 pub(crate) async fn free_name(
     conn: &mut PgConnection,
@@ -116,17 +132,17 @@ pub(crate) async fn free_name(
     // Every name the series could reach, in one query; the first free one is picked here.
     let (head, tail) = numbered_bounds(filename);
     let mut taken: HashSet<String> = sqlx::query_scalar!(
-        r#"SELECT fl.filename FROM files fl
+        r#"SELECT n AS "n!" FROM files fl, unnest(fl.names || fl.filename) n
            WHERE fl.tenant_id = $1 AND fl.collection_id = $2 AND fl.scope = $3
              AND fl.id IS DISTINCT FROM $8
-             AND (fl.filename = $5
-                  OR (starts_with(fl.filename, $6) AND right(fl.filename, length($7)) = $7))
+             AND (n = $5 OR (starts_with(n, $6) AND right(n, length($7)) = $7))
              AND ((fl.state = 'pending' AND (fl.document_id IS DISTINCT FROM $4 OR $4 IS NULL))
                   OR EXISTS (
                       SELECT 1 FROM documents d
                       WHERE d.tenant_id = $1 AND d.collection_id = $2
-                        AND d.deleted_at IS NULL AND d.id IS DISTINCT FROM $4
-                        AND (d.published_file = fl.id OR d.draft_file = fl.id)))"#,
+                        AND (d.published_file = fl.id OR d.draft_file = fl.id)
+                        AND CASE WHEN d.id IS NOT DISTINCT FROM $4 THEN n <> fl.filename
+                                 ELSE d.deleted_at IS NULL END))"#,
         DEFAULT_TENANT,
         collection_id,
         scope,
@@ -152,6 +168,84 @@ pub(crate) async fn free_name(
         .map(|n| numbered(filename, n))
         .find(|name| !taken.contains(name))
         .expect("more numbers than names taken"))
+}
+
+/// Which of `names` another file in file `id`'s collection and scope is served under, as
+/// `free_name` counts them, the documents holding `id` counting as its own: their other
+/// files' sizes may share a size's name (a replacement keeps its names), their originals
+/// may not, and a pending file's name always counts. Holds the
+/// numbering lock `free_name` takes until the transaction ends, so no upload is numbered
+/// between this check and the write of a size's names.
+pub async fn names_taken_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    names: &[String],
+) -> Result<HashSet<String>, DbError> {
+    let Some(f) = sqlx::query!(
+        "SELECT collection_id, scope FROM files WHERE tenant_id = $1 AND id = $2",
+        DEFAULT_TENANT,
+        id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(HashSet::new());
+    };
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        format!("files:{}:{}", f.collection_id, f.scope),
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(sqlx::query_scalar!(
+        r#"WITH own AS (SELECT id FROM documents
+                        WHERE tenant_id = $1 AND (published_file = $2 OR draft_file = $2))
+           SELECT DISTINCT n AS "n!" FROM files fl, unnest(fl.names || fl.filename) n
+           WHERE fl.tenant_id = $1 AND fl.collection_id = $3 AND fl.scope = $4
+             AND fl.id <> $2 AND n = ANY($5)
+             AND (fl.state = 'pending'
+                  OR EXISTS (
+                      SELECT 1 FROM documents d
+                      WHERE d.tenant_id = $1 AND d.collection_id = $3
+                        AND (d.published_file = fl.id OR d.draft_file = fl.id)
+                        AND CASE WHEN d.id IN (SELECT id FROM own) THEN n = fl.filename
+                                 ELSE d.deleted_at IS NULL END))"#,
+        DEFAULT_TENANT,
+        id,
+        f.collection_id,
+        f.scope,
+        names,
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect())
+}
+
+/// The first `n` at which each of `names`, `numbered` by it (as they are at 0), is free for
+/// file `id` (`names_taken_in`) and none is among `also`.
+pub async fn free_number_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    names: &[String],
+    also: &HashSet<String>,
+) -> Result<u32, DbError> {
+    let mut n = 0;
+    loop {
+        let tried: Vec<String> = names
+            .iter()
+            .map(|m| match n {
+                0 => m.clone(),
+                n => numbered(m, n),
+            })
+            .collect();
+        if !tried.iter().any(|m| also.contains(m))
+            && names_taken_in(&mut *tx, id, &tried).await?.is_empty()
+        {
+            return Ok(n);
+        }
+        n += 1;
+    }
 }
 
 /// Records a `pending` file in its own transaction, under the first free name (see
@@ -247,8 +341,9 @@ pub enum Issued {
 /// claim's grace is over, whatever happens to the file. That sweep is what's counted,
 /// while the URL works, so a file given up or cleaned up early still counts. Its name is
 /// numbered against the client's other waiting files in every scope, so a claim by name
-/// finds one. A file issued earlier for the same document under the same name, in any
-/// scope, not yet claimed, is given up: only the newest can be claimed.
+/// finds one. A file issued earlier to the same client for the same document under the
+/// same name, in any scope, not yet claimed, is given up: only their newest can be
+/// claimed. Another client's is theirs to keep.
 pub async fn issue(
     pool: &PgPool,
     f: &NewFile<'_>,
@@ -305,6 +400,23 @@ pub async fn issue(
     .await?
     .into_iter()
     .collect();
+    // The files this may give up, locked before the numbering lock, as a claim (`settle_in`)
+    // takes them.
+    if let Some(document) = f.document {
+        sqlx::query!(
+            "SELECT id FROM files
+             WHERE tenant_id = $1 AND collection_id = $2 AND document_id = $3
+               AND state = 'pending' AND issued_to = $4 AND issued_key IS NOT DISTINCT FROM $5
+             ORDER BY id FOR UPDATE",
+            DEFAULT_TENANT,
+            f.collection_id,
+            document,
+            user,
+            key,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+    }
     let row = reserve_in(&mut tx, f, &waiting, key_of).await?;
     sqlx::query!(
         "UPDATE files SET staging_key = $3 WHERE tenant_id = $1 AND id = $2",
@@ -334,13 +446,16 @@ pub async fn issue(
         let earlier = sqlx::query_scalar!(
             "UPDATE files SET state = 'gone', released_at = now()
              WHERE tenant_id = $1 AND collection_id = $2 AND document_id = $3 AND filename = $4
-               AND state = 'pending' AND issued_to IS NOT NULL AND id <> $5
+               AND state = 'pending' AND issued_to = $6 AND issued_key IS NOT DISTINCT FROM $7
+               AND id <> $5
              RETURNING id",
             DEFAULT_TENANT,
             f.collection_id,
             document,
             row.filename,
             row.id,
+            user,
+            key,
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -537,14 +652,16 @@ pub struct Renamed {
     pub sizes: Vec<(String, String)>,
 }
 
-/// Gives the files document `doc` holds (either copy), just taken out of the trash, a free
-/// name again: another live document may have taken theirs meanwhile. A renamed file's
-/// `filename` changes in both copies that hold it and in every version holding it, and
-/// never to a name another of the document's files ends with; its sizes are renamed after
-/// it everywhere they're described, and the caller moves their objects (`Renamed`).
-/// Numbering locks are taken in scope order (`reserve` takes one), so two restores can't
-/// deadlock on them. Returns those renamed.
-pub(crate) async fn renumber_in(tx: &mut PgConnection, doc: Uuid) -> Result<Vec<Renamed>, DbError> {
+/// Gives the files document `doc` holds (either copy) a free name again, inside the write
+/// that took them back: out of the trash, or from a version. Another live document may
+/// have taken one meanwhile, its original's name or a size's. A renamed file's `filename`
+/// changes in both copies that hold it and in every version holding it, and never to a
+/// name another of the document's files ends with; its sizes are renamed after it, and
+/// numbered apart from other files' names (as a size job numbers them), everywhere
+/// they're described, and the caller moves their objects (`Renamed`). The caller holds
+/// the document; its files are locked next, then the numbering locks in scope order, so
+/// two restores can't deadlock on them. Returns those renamed.
+pub async fn renumber_in(tx: &mut PgConnection, doc: Uuid) -> Result<Vec<Renamed>, DbError> {
     let held = sqlx::query!(
         r#"SELECT f.id, f.collection_id, f.scope, f.filename FROM files f
            JOIN documents d ON f.id IN (d.published_file, d.draft_file)
@@ -555,6 +672,9 @@ pub(crate) async fn renumber_in(tx: &mut PgConnection, doc: Uuid) -> Result<Vec<
     )
     .fetch_all(&mut *tx)
     .await?;
+    // The files before any numbering lock, in the order the module sets out.
+    let ids: Vec<Option<Uuid>> = held.iter().map(|f| Some(f.id)).collect();
+    lock_in(&mut *tx, &ids).await?;
     // First which clash at all, so a kept name is known before a renamed one is picked.
     let none = HashSet::new();
     let mut clashing = Vec::new();
@@ -575,36 +695,79 @@ pub(crate) async fn renumber_in(tx: &mut PgConnection, doc: Uuid) -> Result<Vec<
     }
     let mut names: Vec<String> = held.iter().map(|f| f.filename.clone()).collect();
     let mut renamed = Vec::new();
-    for &i in &clashing {
-        let f = &held[i];
-        // Every other file of the document in this scope keeps, or already got, its name.
-        let also: HashSet<String> = held
-            .iter()
-            .enumerate()
-            .filter(|&(j, g)| j != i && g.scope == f.scope && (!clashing.contains(&j) || j < i))
-            .map(|(j, _)| names[j].clone())
-            .collect();
-        let name = free_name(
-            &mut *tx,
-            f.collection_id,
-            &f.scope,
-            &f.filename,
-            Some(doc),
-            &also,
-            None,
-        )
-        .await?;
-        // Locked before its sizes are read, so a size being written waits or is seen.
+    for (i, f) in held.iter().enumerate() {
+        let clash = clashing.contains(&i);
+        let name = match clash {
+            false => f.filename.clone(),
+            true => {
+                // Every other file of the document in this scope keeps, or already got,
+                // its name.
+                let also: HashSet<String> = held
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, g)| {
+                        j != i && g.scope == f.scope && (!clashing.contains(&j) || j < i)
+                    })
+                    .map(|(j, _)| names[j].clone())
+                    .collect();
+                free_name(
+                    &mut *tx,
+                    f.collection_id,
+                    &f.scope,
+                    &f.filename,
+                    Some(doc),
+                    &also,
+                    None,
+                )
+                .await?
+            }
+        };
         let row = sqlx::query!(
             r#"SELECT storage, key, names, sizes AS "sizes: Json<Map<String, Value>>"
-               FROM files WHERE tenant_id = $1 AND id = $2 FOR UPDATE"#,
+               FROM files WHERE tenant_id = $1 AND id = $2"#,
             DEFAULT_TENANT,
             f.id,
         )
         .fetch_one(&mut *tx)
         .await?;
         let mut sizes = row.sizes.0;
-        let moved = rename_sizes(&mut sizes, &name);
+        let mut moved = match clash {
+            true => rename_sizes(&mut sizes, &name),
+            false => Vec::new(),
+        };
+        // Its sizes are kept apart from other files' names, as a size job keeps them: they
+        // may have taken one while this file was in the trash or only in a version.
+        let current = size_names(&sizes);
+        let also = HashSet::from([name.clone()]);
+        if free_number_in(&mut *tx, f.id, &current, &also).await? > 0 {
+            // From their plain names, so a numbered size is numbered again (`-2`), not twice.
+            let plain: Vec<String> = current.iter().map(|m| unnumbered(m)).collect();
+            let n = free_number_in(&mut *tx, f.id, &plain, &also).await?;
+            let new_of = |m: &str| {
+                let i = current.iter().position(|c| c == m)?;
+                Some(match n {
+                    0 => plain[i].clone(),
+                    n => numbered(&plain[i], n),
+                })
+            };
+            sizes
+                .values_mut()
+                .for_each(|e| rename_filenames(e, &new_of));
+            let old_of = |m: &String| {
+                moved
+                    .iter()
+                    .find(|(_, new)| new == m)
+                    .map_or_else(|| m.clone(), |(old, _)| old.clone())
+            };
+            moved = current
+                .iter()
+                .filter_map(|m| Some((old_of(m), new_of(m)?)))
+                .collect();
+        }
+        moved.retain(|(old, new)| old != new);
+        if !clash && moved.is_empty() {
+            continue;
+        }
         let served: Vec<String> = row
             .names
             .iter()
@@ -723,6 +886,29 @@ pub async fn get<'e>(conn: impl sqlx::PgExecutor<'e>, id: Uuid) -> Result<FileRo
     .fetch_optional(conn)
     .await?
     .ok_or(DbError::NotFound)
+}
+
+/// Up to `limit` live files after file `after` (from the first without one), in ID order.
+pub async fn live_after(
+    pool: &PgPool,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<FileRow>, DbError> {
+    Ok(sqlx::query_as!(
+        FileRow,
+        r#"SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,
+                  height, focal_x, focal_y, blurhash,
+                  sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
+                  issued_to, issued_key
+           FROM files
+           WHERE tenant_id = $1 AND state = 'live' AND ($2::uuid IS NULL OR id > $2)
+           ORDER BY id LIMIT $3"#,
+        DEFAULT_TENANT,
+        after,
+        limit,
+    )
+    .fetch_all(pool)
+    .await?)
 }
 
 /// What `lock_for_size_in` found.
@@ -909,6 +1095,46 @@ pub async fn queue_key_cleanup(
             payload: json!({ "keys": keys, "storage": storage }),
             run_at,
             dedupe_key: None,
+            created_by: None,
+            key_id: None,
+            max_attempts: Some(CLEANUP_ATTEMPTS),
+        },
+    )
+    .await
+}
+
+/// `queue_key_cleanup` of the one key `key`, keeping one pending however often it's asked
+/// for: the sooner of the one pending and this.
+pub async fn queue_key_cleanup_once(
+    conn: &mut PgConnection,
+    storage: &str,
+    key: &str,
+    run_at: OffsetDateTime,
+) -> Result<Uuid, DbError> {
+    let dedupe = format!("{CLEANUP}:{storage}:{key}");
+    // One still queued and due no later is left as it is: a later one would only put its
+    // delete off. A running one may have looked before this was asked for, so it doesn't count.
+    let sooner = sqlx::query_scalar!(
+        "SELECT id FROM jobs
+         WHERE tenant_id = $1 AND dedupe_key = $2 AND state = 'queued' AND run_at <= $3",
+        DEFAULT_TENANT,
+        dedupe,
+        run_at,
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = sooner {
+        return Ok(id);
+    }
+    jobs::enqueue(
+        conn,
+        &NewJob {
+            kind: CLEANUP,
+            document_id: None,
+            collection_id: None,
+            payload: json!({ "keys": [key], "storage": storage }),
+            run_at,
+            dedupe_key: Some(dedupe),
             created_by: None,
             key_id: None,
             max_attempts: Some(CLEANUP_ATTEMPTS),

@@ -19,6 +19,7 @@ use object_store::signer::{HeaderValue, Method, SignedUrlOptions, Signer};
 use object_store::{
     Attribute, Attributes, GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt,
 };
+use tachyon_core::uploads::{content_disposition, essence, sandboxed};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 use uuid::Uuid;
@@ -502,16 +503,18 @@ impl Storage {
             .ok_or_else(|| StorageError::Unsigned(self.name.clone()))
     }
 
-    /// A URL a client `PUT`s a file of type `mime` to at `key`, for `expires`. The type is
-    /// signed: a `PUT` with another `content-type` is refused by the bucket.
+    /// A URL a client `PUT`s a file of type `mime`, `size` bytes, to at `key`, for
+    /// `expires`. What `put_headers` gives, Azure's aside, is signed: a `PUT` without it,
+    /// or of another type, is refused by the bucket.
     pub async fn presign_put(
         &self,
         key: &str,
         mime: &str,
+        size: u64,
         expires: Duration,
     ) -> Result<Url, StorageError> {
         let signer = self.signer_or_refuse()?;
-        let mime = HeaderValue::from_str(mime)
+        HeaderValue::from_str(mime)
             .map_err(|_| StorageError::BadKey(format!("`{mime}` isn't a content type")))?;
         // A SAS signs no headers, so Azure can't hold the client to the type; the server's
         // check of the bytes after the put is what does.
@@ -520,10 +523,15 @@ impl Storage {
                 .signed_url(Method::PUT, &self.key(key)?, expires)
                 .await?);
         }
-        let options = SignedUrlOptions::default().with_signed_header(
-            object_store::signer::HeaderName::from_static("content-type"),
-            mime,
-        );
+        let mut options = SignedUrlOptions::default();
+        for (name, value) in self.put_headers(mime, size) {
+            let value = value.as_str().unwrap_or_default();
+            let value = HeaderValue::from_str(value)
+                .map_err(|_| StorageError::BadKey(format!("`{value}` isn't a header value")))?;
+            let name = object_store::signer::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| StorageError::BadKey(format!("`{name}` isn't a header name")))?;
+            options = options.with_signed_header(name, value);
+        }
         Ok(signer
             .signed_url_opts(Method::PUT, &self.key(key)?, expires, &options)
             .await?)
@@ -537,13 +545,27 @@ impl Storage {
             .await?)
     }
 
-    /// The headers a client sends with its `PUT` to a `presign_put` URL for type `mime`.
-    pub fn put_headers(&self, mime: &str) -> serde_json::Map<String, serde_json::Value> {
+    /// The headers a client sends with its `PUT` to a `presign_put` URL for a file of type
+    /// `mime`, `size` bytes.
+    pub fn put_headers(&self, mime: &str, size: u64) -> serde_json::Map<String, serde_json::Value> {
         let mut headers = serde_json::Map::new();
         headers.insert("content-type".into(), mime.into());
         // Azure's Put Blob refuses a request that doesn't say which kind of blob it makes.
         if matches!(self.config.adapter, Adapter::Azure { .. }) {
+            // shortcut: a SAS signs no headers, so the type, a download-only staging object
+            // and the size rest on the server's checks after the put, until Azure signs them.
             headers.insert("x-ms-blob-type".into(), "BlockBlob".into());
+            return headers;
+        }
+        // A public bucket never serves what a client put inline, whatever its type.
+        headers.insert("content-disposition".into(), "attachment".into());
+        // shortcut: on S3 the size rests on the server's check after the put, as
+        // `object_store` won't sign `content-length`; sign it once that's allowed.
+        if matches!(self.config.adapter, Adapter::Gcs { .. }) {
+            headers.insert(
+                "x-goog-content-length-range".into(),
+                format!("0,{size}").into(),
+            );
         }
         headers
     }
@@ -561,12 +583,11 @@ impl Storage {
     pub async fn put_file(&self, key: &str, from: &Path, mime: &str) -> Result<u64, StorageError> {
         let key = self.key(key)?;
         let mut file = tokio::fs::File::open(from).await?;
+        let attributes = attributes(&key, mime);
         let mut out = BufWriter::new(self.store.clone(), key);
         // The local store can't keep attributes; the type is known from the files table.
         if !self.is_local() {
-            let mut a = Attributes::new();
-            a.insert(Attribute::ContentType, mime.to_owned().into());
-            out = out.with_attributes(a);
+            out = out.with_attributes(attributes);
         }
         match tokio::io::copy(&mut file, &mut out).await {
             // A writer that began shutting down can't be aborted (`abort` panics then), so
@@ -958,6 +979,23 @@ fn checked(key: &str) -> Result<Key, StorageError> {
     Ok(parsed)
 }
 
+/// What a bucket serves object `key` of type `mime` with. A bucket's own URL carries none
+/// of the file route's sandbox, so whatever the route sandboxes is a download there, but a
+/// stored SVG, which was sanitised.
+fn attributes(key: &Key, mime: &str) -> Attributes {
+    let mut a = Attributes::new();
+    a.insert(Attribute::ContentType, mime.to_owned().into());
+    let svg = essence(mime) == "image/svg+xml";
+    if sandboxed(mime) && !svg {
+        let name = key.filename().unwrap_or_default();
+        a.insert(
+            Attribute::ContentDisposition,
+            content_disposition("attachment", name).into(),
+        );
+    }
+    a
+}
+
 /// The key of an uploaded original: `{staticDir}/{collection}/{file id}/{filename}`, without
 /// the first part when the collection sets no `staticDir`. Sizes go under the same prefix.
 /// A name or directory that could climb out of it is refused.
@@ -1042,6 +1080,37 @@ impl Default for Storages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_types_are_stored_as_downloads() {
+        let key = Key::from("media/01/a b.xml");
+        let disposition = |mime: &str| {
+            attributes(&key, mime)
+                .get(&Attribute::ContentDisposition)
+                .map(|v| v.as_ref().to_owned())
+        };
+        for mime in ["text/xml", "text/html", "application/xml", "text/plain"] {
+            assert_eq!(
+                disposition(mime).as_deref(),
+                Some("attachment; filename=\"a b.xml\"; filename*=UTF-8''a%20b.xml"),
+                "{mime}"
+            );
+        }
+        for mime in [
+            "image/svg+xml",
+            "image/svg+xml; charset=utf-8",
+            "image/png",
+            "video/mp4",
+            "application/pdf",
+        ] {
+            assert_eq!(disposition(mime), None, "{mime}");
+        }
+        let types = attributes(&key, "text/xml");
+        assert_eq!(
+            types.get(&Attribute::ContentType).map(|v| v.as_ref()),
+            Some("text/xml")
+        );
+    }
 
     #[test]
     fn an_azure_identity_takes_only_identity_variables() {

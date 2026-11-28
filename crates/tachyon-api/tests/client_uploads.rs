@@ -314,7 +314,8 @@ async fn instructions_shape_and_rights(pool: PgPool) {
         res.json,
         json!({
             "type": "http",
-            "request": {"url": url, "method": "PUT", "headers": {"content-type": "image/png"}},
+            "request": {"url": url, "method": "PUT",
+                        "headers": {"content-type": "image/png", "content-disposition": "attachment"}},
             "file": {"filename": "a b.png", "mimeType": "image/png", "filesize": 10}
         })
     );
@@ -880,6 +881,33 @@ async fn replacing(app: &Router, slug: &str, id: &str, filename: &str, size: u64
         body,
     )
     .await
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn another_editors_instructions_leave_mine(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "media", json!({})).await;
+    // Made after the collection, so its schemas have it.
+    let editor = as_role(&pool, &d, "editor@example.com", "editor").await;
+    let image = png(1, 1);
+    let size = image.len() as u64;
+    let res = instructions(&app, "media", "a.png", "image/png", size).await;
+    let file = put_to(&d.bucket, &res.json, &image);
+    let doc = ok(&app, "POST", "/api/media", json!({"file": file})).await;
+    let id = doc["id"].as_str().unwrap();
+    let mine = replacing(&app, "media", id, "a.png", size).await;
+    let file = put_to(&d.bucket, &mine.json, &png(3, 3));
+    let theirs = replacing(&editor, "media", id, "a.png", size).await;
+    assert_eq!(theirs.status, 200, "{}", theirs.json);
+    let doc = ok(
+        &app,
+        "PATCH",
+        &format!("/api/media/{id}"),
+        json!({"file": file}),
+    )
+    .await;
+    assert_eq!(doc["width"], 3, "{doc}");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

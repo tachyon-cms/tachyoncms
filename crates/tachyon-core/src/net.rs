@@ -4,20 +4,21 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// IPv4 ranges a server-side fetch never reaches, as (network, prefix length).
 const V4_REFUSED: &[([u8; 4], u8)] = &[
-    ([0, 0, 0, 0], 8),       // "this network", 0.0.0.0 included
-    ([10, 0, 0, 0], 8),      // RFC 1918
-    ([100, 64, 0, 0], 10),   // carrier-grade NAT
-    ([127, 0, 0, 0], 8),     // loopback
-    ([169, 254, 0, 0], 16),  // link-local, the cloud metadata service included
-    ([172, 16, 0, 0], 12),   // RFC 1918
-    ([192, 0, 0, 0], 24),    // IETF protocol assignments
-    ([192, 0, 2, 0], 24),    // documentation
-    ([192, 168, 0, 0], 16),  // RFC 1918
-    ([198, 18, 0, 0], 15),   // benchmarking
-    ([198, 51, 100, 0], 24), // documentation
-    ([203, 0, 113, 0], 24),  // documentation
-    ([224, 0, 0, 0], 4),     // multicast
-    ([240, 0, 0, 0], 4),     // reserved, the broadcast address included
+    ([0, 0, 0, 0], 8),        // "this network", 0.0.0.0 included
+    ([10, 0, 0, 0], 8),       // RFC 1918
+    ([100, 64, 0, 0], 10),    // carrier-grade NAT
+    ([127, 0, 0, 0], 8),      // loopback
+    ([168, 63, 129, 16], 32), // Azure WireServer, which hands out a VM's config and keys
+    ([169, 254, 0, 0], 16),   // link-local, the cloud metadata service included
+    ([172, 16, 0, 0], 12),    // RFC 1918
+    ([192, 0, 0, 0], 24),     // IETF protocol assignments
+    ([192, 0, 2, 0], 24),     // documentation
+    ([192, 168, 0, 0], 16),   // RFC 1918
+    ([198, 18, 0, 0], 15),    // benchmarking
+    ([198, 51, 100, 0], 24),  // documentation
+    ([203, 0, 113, 0], 24),   // documentation
+    ([224, 0, 0, 0], 4),      // multicast
+    ([240, 0, 0, 0], 4),      // reserved, the broadcast address included
 ];
 
 /// IPv6 ranges refused outright; those carrying an IPv4 address are judged by it instead.
@@ -116,6 +117,8 @@ mod tests {
             "169.254.0.0",
             "169.254.169.254",
             "169.254.255.255",
+            "168.63.129.16",
+            "::ffff:168.63.129.16",
             "172.16.0.0",
             "172.20.1.1",
             "172.31.255.255",

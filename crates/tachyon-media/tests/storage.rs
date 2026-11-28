@@ -173,7 +173,7 @@ async fn local_storage_cant_sign() {
             .is_err()
     );
     assert!(
-        disk.presign_put(&key, "image/png", Duration::from_secs(60))
+        disk.presign_put(&key, "image/png", 10, Duration::from_secs(60))
             .await
             .is_err()
     );
@@ -270,11 +270,14 @@ async fn s3_round_trip() {
 async fn client_put_round_trip(storage: &Storage, type_signed: bool) {
     let key = staging_key();
     let ten = Duration::from_secs(600);
-    let put = storage.presign_put(&key, "image/png", ten).await.unwrap();
+    let put = storage
+        .presign_put(&key, "image/png", 10, ten)
+        .await
+        .unwrap();
     let client = reqwest::Client::new();
     let send = |mime: &str, body: &'static str| {
         let mut req = client.put(put.clone());
-        for (name, value) in storage.put_headers(mime) {
+        for (name, value) in storage.put_headers(mime, 10) {
             req = req.header(name, value.as_str().unwrap());
         }
         req.body(body).send()
@@ -380,12 +383,12 @@ async fn azure_instructions_carry_blob_type() {
     assert!(!az.is_local());
     assert!(az.takes_client_uploads());
     assert_eq!(
-        serde_json::Value::Object(az.put_headers("image/png")),
+        serde_json::Value::Object(az.put_headers("image/png", 10)),
         json!({"content-type": "image/png", "x-ms-blob-type": "BlockBlob"})
     );
     let key = staging_key();
     let put = az
-        .presign_put(&key, "image/png", Duration::from_secs(900))
+        .presign_put(&key, "image/png", 10, Duration::from_secs(900))
         .await
         .unwrap();
     assert_eq!(put.scheme(), "https");
@@ -415,12 +418,27 @@ async fn azure_instructions_carry_blob_type() {
         &[("service_account_path", &key_file)],
     )
     .unwrap();
-    for other in [open("s3", &s3, &[]).unwrap(), g] {
-        assert_eq!(
-            serde_json::Value::Object(other.put_headers("image/png")),
-            json!({"content-type": "image/png"})
-        );
-    }
+    // Elsewhere what's put is a download, and on GCS held to its size.
+    assert_eq!(
+        serde_json::Value::Object(open("s3", &s3, &[]).unwrap().put_headers("image/png", 10)),
+        json!({"content-type": "image/png", "content-disposition": "attachment"})
+    );
+    assert_eq!(
+        serde_json::Value::Object(g.put_headers("image/png", 10)),
+        json!({"content-type": "image/png", "content-disposition": "attachment",
+               "x-goog-content-length-range": "0,10"})
+    );
+    let s3_keys = [("access_key_id", "id"), ("secret_access_key", "secret")];
+    let signed = open("s3", &signing(s3), &s3_keys).unwrap();
+    let put = signed
+        .presign_put(&key, "image/png", 10, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(
+        query(&put, "X-Amz-SignedHeaders").as_deref(),
+        Some("content-disposition;content-type;host"),
+        "the type and the download are signed"
+    );
 }
 
 #[tokio::test]
@@ -433,7 +451,7 @@ async fn azure_links_point_at_the_configured_endpoint() {
     let az = open("az", &c, &[("access_key", AZURE_KEY)]).unwrap();
     let key = staging_key();
     let put = az
-        .presign_put(&key, "image/png", Duration::from_secs(60))
+        .presign_put(&key, "image/png", 10, Duration::from_secs(60))
         .await
         .unwrap();
     assert_eq!(
@@ -604,7 +622,7 @@ async fn gcs_signs_with_its_service_account() {
     assert!(g.takes_client_uploads());
     let key = staging_key();
     let put = g
-        .presign_put(&key, "image/png", Duration::from_secs(900))
+        .presign_put(&key, "image/png", 10, Duration::from_secs(900))
         .await
         .unwrap();
     assert_eq!(
@@ -613,8 +631,8 @@ async fn gcs_signs_with_its_service_account() {
     );
     assert_eq!(
         query(&put, "X-Goog-SignedHeaders").as_deref(),
-        Some("content-type;host"),
-        "the type is signed"
+        Some("content-disposition;content-type;host;x-goog-content-length-range"),
+        "the type, the download and the size are signed"
     );
     assert!(query(&put, "X-Goog-Signature").is_some());
     let get = g.presign_get(&key, Duration::from_secs(60)).await.unwrap();
@@ -660,12 +678,12 @@ async fn azure_round_trip() {
 async fn leased_staging_deletes(storage: &Storage) {
     let key = staging_key();
     let put = storage
-        .presign_put(&key, "image/png", Duration::from_secs(600))
+        .presign_put(&key, "image/png", 10, Duration::from_secs(600))
         .await
         .unwrap();
     let client = reqwest::Client::new();
     let mut req = client.put(put.clone());
-    for (name, value) in storage.put_headers("image/png") {
+    for (name, value) in storage.put_headers("image/png", 10) {
         req = req.header(name, value.as_str().unwrap());
     }
     let done = req.body("x").send().await.unwrap();

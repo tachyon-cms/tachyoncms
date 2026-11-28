@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool};
-use tachyon_core::uploads::{ImageFormat, ImageSize, rename_sizes, suffixed_size_filename};
+use tachyon_core::uploads::{
+    ImageFormat, ImageSize, essence, numbered, rename_filenames, rename_sizes, sandboxed,
+    suffixed_size_filename,
+};
 use tachyon_db::DbError;
 use tachyon_db::collections::Collection;
 use tachyon_db::files::{self, Renamed, SizeLock};
@@ -116,6 +119,109 @@ pub(crate) async fn run_regenerate(state: &AppState, job: &Job) -> Result<(), Jo
         jobs::add(&mut tx, &files::regenerate_job(collection, Some(*last)))
             .await
             .map_err(retry)?;
+    }
+    tx.commit().await.map_err(retry)?;
+    Ok(())
+}
+
+/// Stores again, with the attributes `Storage::put_file` gives them now, the originals of
+/// active types on a bucket, which were stored before they were made downloads there. Queued
+/// once, by a migration, for a database that had files. A run takes a batch of live files
+/// after `after` and queues the next batch from the last, as a size walk goes; one cut off
+/// goes on from its batch, and storing a file again twice does no harm.
+pub(crate) const FILE_ATTRIBUTES: &str = "file_attributes";
+const ATTRIBUTES_BATCH: i64 = 50;
+/// How many runs of a batch try a file its storage keeps refusing, before it's passed over
+/// (and logged) so the walk goes on past it.
+const ATTRIBUTE_TRIES: i32 = 5;
+
+pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), JobError> {
+    let after = match job.payload.get("after") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(|s| s.parse::<Uuid>().ok())
+                .ok_or_else(|| JobError::Permanent("the payload's `after` isn't a file".into()))?,
+        ),
+    };
+    let batch = files::live_after(&state.pool, after, ATTRIBUTES_BATCH)
+        .await
+        .map_err(retry)?;
+    let leased = keep_leased(state, job, LEASE).await?;
+    let grace = time::Duration::try_from(files::PENDING_GRACE).expect("an hour fits");
+    for f in &batch {
+        if leased.lost() {
+            return Ok(());
+        }
+        // Raster images, audio, video, PDF and sanitised SVG are served inline as before.
+        if !sandboxed(&f.mime_type) || essence(&f.mime_type) == "image/svg+xml" {
+            continue;
+        }
+        let Some(storage) = state.media.storages.get(&f.storage) else {
+            continue;
+        };
+        if storage.is_local() {
+            continue;
+        }
+        // Kept while the file serves it; removed with it should the file go meanwhile. One
+        // per key, however often the batch is tried.
+        let mut conn = state.pool.acquire().await.map_err(retry)?;
+        let at = OffsetDateTime::now_utc() + grace;
+        files::queue_key_cleanup_once(&mut conn, storage.name(), &f.key, at)
+            .await
+            .map_err(retry)?;
+        drop(conn);
+        let size = u64::try_from(f.filesize).unwrap_or_default();
+        let dir = &state.media.temp_dir;
+        let stored = async {
+            match crate::uploads::download(storage, &f.key, dir, &f.filename, size).await {
+                Ok(Some(spool)) => storage
+                    .put_file(&f.key, spool.file.path(), &f.mime_type)
+                    .await
+                    .map(|_| ()),
+                // Bigger than it was checked at, or gone: nothing of it to store again.
+                Ok(None) => Ok(()),
+                Err(e) if e.is_not_found() => Ok(()),
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(error) = stored.await {
+            if job.attempts < ATTRIBUTE_TRIES {
+                return Err(retry(error));
+            }
+            tracing::error!(file = %f.id, storage = storage.name(), attempts = job.attempts, %error, "gave up storing a file again as a download; its bucket URL still serves it inline");
+        }
+        // A put that outlasted the grace, for a file released meanwhile, would leave its
+        // object behind: looked at again now, and kept while the file serves it.
+        let mut conn = state.pool.acquire().await.map_err(retry)?;
+        let now = OffsetDateTime::now_utc();
+        files::queue_key_cleanup_once(&mut conn, storage.name(), &f.key, now)
+            .await
+            .map_err(retry)?;
+    }
+    drop(leased);
+    let mut tx = state.pool.begin().await.map_err(retry)?;
+    if !jobs::complete_in(&mut tx, job).await.map_err(retry)? {
+        return Ok(());
+    }
+    if let Some(last) = batch
+        .last()
+        .filter(|_| batch.len() as i64 == ATTRIBUTES_BATCH)
+    {
+        let next = NewJob {
+            kind: FILE_ATTRIBUTES,
+            document_id: None,
+            collection_id: None,
+            payload: json!({ "after": last.id }),
+            run_at: OffsetDateTime::now_utc(),
+            dedupe_key: Some(FILE_ATTRIBUTES.into()),
+            created_by: None,
+            key_id: None,
+            // Past each file it can't store again (`ATTRIBUTE_TRIES`); these attempts are
+            // for the database.
+            max_attempts: Some(files::CLEANUP_ATTEMPTS),
+        };
+        jobs::add(&mut tx, &next).await.map_err(retry)?;
     }
     tx.commit().await.map_err(retry)?;
     Ok(())
@@ -443,6 +549,12 @@ impl Write<'_> {
     ) -> Result<bool, JobError> {
         let pool = &self.state.pool;
         // Made again (a verify run), its own objects don't count as another size's.
+        let had: Vec<String> = self
+            .known
+            .iter()
+            .filter(|(_, (owner, _))| owner == name)
+            .map(|(n, _)| n.clone())
+            .collect();
         self.known.retain(|_, (owner, _)| owner != name);
         for _ in 0..STORE_TRIES {
             let (entry, objects) = match made {
@@ -452,7 +564,10 @@ impl Write<'_> {
                            "filename": null}),
                     Vec::new(),
                 ),
-                Some(m) => self.shared(name, named(m, name, &self.filename)),
+                Some(m) => {
+                    let (entry, objects) = self.shared(name, named(m, name, &self.filename));
+                    self.apart(id, entry, objects, &had).await?
+                }
             };
             let keys: Vec<String> = objects
                 .iter()
@@ -476,6 +591,7 @@ impl Write<'_> {
                 }
                 self.verify_after = true;
             }
+            let names: Vec<String> = objects.iter().map(|(n, _, _)| n.clone()).collect();
             let mut tx = pool.begin().await.map_err(retry)?;
             let file = locked(&mut tx, self.c, id).await?;
             // Renamed by a restore since: stored again under the new names.
@@ -483,7 +599,15 @@ impl Write<'_> {
                 self.filename = file.filename;
                 continue;
             }
-            let names: Vec<String> = objects.iter().map(|(n, _, _)| n.clone()).collect();
+            // The numbering lock after the rows, in the order `files` sets out. Taken since
+            // they were picked: stored again under free ones.
+            if !files::names_taken_in(&mut tx, id, &names)
+                .await
+                .map_err(retry)?
+                .is_empty()
+            {
+                continue;
+            }
             files::fill_size_in(&mut tx, id, name, &entry, &names)
                 .await
                 .map_err(retry)?;
@@ -574,6 +698,63 @@ impl Write<'_> {
         }
         objects.retain(|(n, _, _)| clash(n).is_none());
         (entry, objects)
+    }
+
+    /// `entry` and `objects` of a size of file `id` with each object's name numbered
+    /// (`a-640x400-1.webp`), at the first number free for all, when another file is
+    /// already served under one: the file route would serve either for it. A size made
+    /// again keeps the number it `had` while that's free, so its URLs don't change.
+    async fn apart(
+        &self,
+        id: Uuid,
+        mut entry: Value,
+        mut objects: Vec<(String, PathBuf, String)>,
+        had: &[String],
+    ) -> Result<(Value, Vec<(String, PathBuf, String)>), JobError> {
+        if objects.is_empty() {
+            return Ok((entry, objects));
+        }
+        let mine: Vec<String> = objects.iter().map(|(n, _, _)| n.clone()).collect();
+        let kept = had.iter().find_map(|h| {
+            let n = h.rsplit_once('.').map_or(h.as_str(), |(stem, _)| stem);
+            let n: u32 = n.rsplit_once('-')?.1.parse().ok()?;
+            (n > 0 && numbered(&mine[0], n) == *h).then_some(n)
+        });
+        let numbered_by = |n: u32| -> Vec<String> {
+            mine.iter()
+                .map(|m| match n {
+                    0 => m.clone(),
+                    n => numbered(m, n),
+                })
+                .collect()
+        };
+        // Only a look: the write checks again under the numbering lock.
+        let others: HashSet<String> = self.known.keys().cloned().collect();
+        let mut tx = self.state.pool.begin().await.map_err(retry)?;
+        let n = match kept {
+            Some(k)
+                if numbered_by(k).iter().all(|m| !others.contains(m))
+                    && files::names_taken_in(&mut tx, id, &numbered_by(k))
+                        .await
+                        .map_err(retry)?
+                        .is_empty() =>
+            {
+                k
+            }
+            _ => files::free_number_in(&mut tx, id, &mine, &others)
+                .await
+                .map_err(retry)?,
+        };
+        drop(tx);
+        if n == 0 {
+            return Ok((entry, objects));
+        }
+        let to = |m: &str| mine.contains(&m.to_owned()).then(|| numbered(m, n));
+        rename_filenames(&mut entry, &to);
+        for (name, _, _) in &mut objects {
+            *name = numbered(name, n);
+        }
+        Ok((entry, objects))
     }
 }
 

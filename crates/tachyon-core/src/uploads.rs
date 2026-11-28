@@ -680,12 +680,69 @@ pub fn size_filename(filename: &str, width: u32, height: u32, ext: &str) -> Stri
     compose(stem, &format!("-{width}x{height}"), ext)
 }
 
+/// `name`, a size's file name, without the number `numbered` gave it to keep it apart from
+/// another file's: `a-40x30-2.png` → `a-40x30.png`, `a-40x30-right-2.png` →
+/// `a-40x30-right.png`. A name without one is returned as it is.
+pub fn unnumbered(name: &str) -> String {
+    let dims = |s: &str| {
+        s.split_once('x').is_some_and(|(w, h)| {
+            !w.is_empty() && !h.is_empty() && w.bytes().chain(h.bytes()).all(|b| b.is_ascii_digit())
+        })
+    };
+    let (stem, ext) = split(name);
+    let Some((rest, n)) = stem.rsplit_once('-') else {
+        return name.to_owned();
+    };
+    let Ok(n) = n.parse::<u32>() else {
+        return name.to_owned();
+    };
+    // After the size's dimensions, or after its name past them.
+    let sized = rest.rsplit_once('-').is_some_and(|(before, last)| {
+        dims(last) || before.rsplit_once('-').is_some_and(|(_, d)| dims(d))
+    });
+    let plain = compose(rest, "", ext);
+    match sized && n > 0 && numbered(&plain, n) == name {
+        true => plain,
+        false => name.to_owned(),
+    }
+}
+
 /// `name` (a size's file name) with `-<size>` before its extension, for a size whose
 /// output would otherwise share another size's name without being the same image:
 /// `a-100x100.png` for `right` → `a-100x100-right.png`.
 pub fn suffixed_size_filename(name: &str, size: &str) -> String {
     let (stem, ext) = split(name);
     compose(stem, &format!("-{size}"), ext)
+}
+
+/// Every name `sizes` (a file's `sizes`) stores an object under, each once.
+pub fn size_names(sizes: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in sizes.values() {
+        let formats = entry.get("formats").and_then(Value::as_object);
+        for e in std::iter::once(entry).chain(formats.into_iter().flat_map(|f| f.values())) {
+            if let Some(name) = e.get("filename").and_then(Value::as_str)
+                && !out.iter().any(|n| n == name)
+            {
+                out.push(name.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Renames `entry` (a size's) and each of its `formats` to what `to` gives for its
+/// `filename`, where it gives one.
+pub fn rename_filenames(entry: &mut Value, to: &impl Fn(&str) -> Option<String>) {
+    let rename = |e: &mut Value| {
+        if let Some(new) = e.get("filename").and_then(Value::as_str).and_then(to) {
+            e["filename"] = new.into();
+        }
+    };
+    rename(entry);
+    if let Some(Value::Object(formats)) = entry.get_mut("formats") {
+        formats.values_mut().for_each(rename);
+    }
 }
 
 /// `sizes` (a file's `sizes`, each entry with its `formats`) named after `filename`, as a
@@ -733,12 +790,58 @@ pub fn rename_sizes(
 }
 
 /// `mime` without parameters, lowercased.
-fn essence(mime: &str) -> String {
+pub fn essence(mime: &str) -> String {
     mime.split(';')
         .next()
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase()
+}
+
+/// Whether `mime` could run script or show active content on the origin serving it:
+/// everything but raster images, audio, video and PDF (call 7).
+pub fn sandboxed(mime: &str) -> bool {
+    let m = essence(mime);
+    let inert = m.starts_with("audio/")
+        || m.starts_with("video/")
+        || m == "application/pdf"
+        || (m.starts_with("image/") && m != "image/svg+xml");
+    !inert
+}
+
+/// A `Content-Disposition` of `kind` (`inline` or `attachment`) for a file named `name`.
+pub fn content_disposition(kind: &str, name: &str) -> String {
+    format!(
+        "{kind}; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_name(name),
+        encoded(name, attr_char)
+    )
+}
+
+/// `name` for a quoted `filename=`: printable ASCII, with anything else as `_`.
+fn ascii_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '"' | '\\' => '_',
+            c if c == ' ' || c.is_ascii_graphic() => c,
+            _ => '_',
+        })
+        .collect()
+}
+
+/// RFC 8187's `attr-char`, what `filename*` keeps as it is.
+fn attr_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b)
+}
+
+/// `s` with each byte `keep` refuses percent-encoded.
+pub fn encoded(s: &str, keep: fn(u8) -> bool) -> String {
+    s.bytes()
+        .map(|b| match keep(b) {
+            true => char::from(b).to_string(),
+            false => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// Whether `mime` matches one of `patterns`, such as `image/*`; no patterns allow any type.
@@ -1316,6 +1419,51 @@ impl CropRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_sizes_lose_their_number() {
+        assert_eq!(unnumbered("a-40x30-2.png"), "a-40x30.png");
+        assert_eq!(unnumbered("a-40x30-right-1.webp"), "a-40x30-right.webp");
+        assert_eq!(unnumbered("a-40x30.png"), "a-40x30.png");
+        assert_eq!(unnumbered("a-40x30-right.png"), "a-40x30-right.png");
+        assert_eq!(
+            unnumbered("a-2.png"),
+            "a-2.png",
+            "an original's number isn't a size's"
+        );
+    }
+
+    #[test]
+    fn active_types_are_sandboxed() {
+        for m in [
+            "image/png",
+            "image/webp",
+            "audio/mpeg",
+            "video/mp4",
+            "application/pdf",
+        ] {
+            assert!(!sandboxed(m), "{m}");
+        }
+        for m in [
+            "image/svg+xml",
+            "text/html",
+            "text/plain",
+            "application/xml",
+            "IMAGE/SVG+XML",
+        ] {
+            assert!(sandboxed(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn names_are_encoded_for_headers() {
+        assert_eq!(ascii_name("café \"x\".png"), "caf_ _x_.png");
+        assert_eq!(encoded("café 1.png", attr_char), "caf%C3%A9%201.png");
+        assert_eq!(
+            content_disposition("attachment", "café.xml"),
+            "attachment; filename=\"caf_.xml\"; filename*=UTF-8''caf%C3%A9.xml"
+        );
+    }
 
     #[test]
     fn focal_fields_come_with_the_focal_point() {

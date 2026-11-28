@@ -572,12 +572,18 @@ async fn a_restored_files_sizes_keep_serving(pool: PgPool) {
     assert!(dir.join("a-1-50x25.png").exists());
 }
 
-/// Local storage whose puts of sizes (names ending `-<w>x<h>.<ext>`) wait until `open`.
+/// Local storage whose puts of sizes (names ending `-<w>x<h>.<ext>`), and of the key in
+/// `hold`, wait until `open`; puts of the key in `fail` fail. What each put asked to be
+/// served with (`Content-Disposition`) is noted, by key, and not passed on: a local store
+/// keeps no attributes.
 #[derive(Debug)]
 struct Gated {
     inner: LocalFileSystem,
     open: tokio::sync::watch::Sender<bool>,
     waiting: AtomicUsize,
+    disposition: std::sync::Mutex<HashMap<String, Option<String>>>,
+    hold: std::sync::Mutex<Option<String>>,
+    fail: std::sync::Mutex<Option<String>>,
 }
 
 impl fmt::Display for Gated {
@@ -587,6 +593,26 @@ impl fmt::Display for Gated {
 }
 
 impl Gated {
+    fn note(&self, key: &Key, attributes: &object_store::Attributes) {
+        let d = attributes
+            .get(&object_store::Attribute::ContentDisposition)
+            .map(|v| v.as_ref().to_owned());
+        self.disposition
+            .lock()
+            .unwrap()
+            .insert(key.as_ref().to_owned(), d);
+    }
+
+    fn refused(&self, key: &Key) -> object_store::Result<()> {
+        match self.fail.lock().unwrap().as_deref() == Some(key.as_ref()) {
+            true => Err(object_store::Error::Generic {
+                store: "gated",
+                source: "refused".into(),
+            }),
+            false => Ok(()),
+        }
+    }
+
     async fn pass(&self, key: &Key) {
         let name = key.filename().unwrap_or_default();
         let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
@@ -595,7 +621,8 @@ impl Gated {
                 !w.is_empty() && w.bytes().chain(h.bytes()).all(|b| b.is_ascii_digit())
             })
         });
-        if sized && !*self.open.borrow() {
+        let held = self.hold.lock().unwrap().as_deref() == Some(key.as_ref());
+        if (sized || held) && !*self.open.borrow() {
             self.waiting.fetch_add(1, Ordering::SeqCst);
             let mut open = self.open.subscribe();
             let _ = open.wait_for(|o| *o).await;
@@ -609,18 +636,24 @@ impl ObjectStore for Gated {
         &self,
         location: &Key,
         payload: PutPayload,
-        opts: PutOptions,
+        mut opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.pass(location).await;
+        self.refused(location)?;
+        self.note(location, &opts.attributes);
+        opts.attributes = Default::default();
         self.inner.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(
         &self,
         location: &Key,
-        opts: PutMultipartOptions,
+        mut opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         self.pass(location).await;
+        self.refused(location)?;
+        self.note(location, &opts.attributes);
+        opts.attributes = Default::default();
         self.inner.put_multipart_opts(location, opts).await
     }
 
@@ -660,15 +693,28 @@ impl ObjectStore for Gated {
 /// The API over `d` with one worker, its `default` storage gated: the gate and the API,
 /// signed in as its Admin.
 async fn gated(pool: &PgPool, d: &Dirs) -> (Arc<Gated>, Router) {
+    gated_as(pool, d, StorageConfig::local(&d.root), 1).await
+}
+
+/// `gated`, its storage configured as `config` says, with `workers`.
+async fn gated_as(
+    pool: &PgPool,
+    d: &Dirs,
+    config: StorageConfig,
+    workers: usize,
+) -> (Arc<Gated>, Router) {
     let gate = Arc::new(Gated {
         inner: LocalFileSystem::new_with_prefix(&d.root)
             .unwrap()
             .with_automatic_cleanup(true),
         open: tokio::sync::watch::Sender::new(false),
         waiting: AtomicUsize::new(0),
+        disposition: Default::default(),
+        hold: Default::default(),
+        fail: Default::default(),
     });
-    let storage = Storage::with_store("default", gate.clone(), None, StorageConfig::local(&d.root));
-    let mut o = options(d, 1, Duration::from_secs(600));
+    let storage = Storage::with_store("default", gate.clone(), None, config);
+    let mut o = options(d, workers, Duration::from_secs(600));
     o.uploads.storages = Arc::new(Storages(HashMap::from([(
         "default".to_owned(),
         Arc::new(storage),
@@ -1263,4 +1309,549 @@ async fn a_version_restore_racing_a_job_succeeds(pool: PgPool) {
     .await;
     let doc = ok(&app, "GET", &format!("/api/images/{id}"), None).await;
     assert_eq!(doc["sizes"]["thumb"]["filename"], "a-50x25.png", "{doc}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_upload_cant_take_another_files_size_name(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 40, "height": 30}]}),
+        json!({}),
+    )
+    .await;
+    let hero = post(
+        &app,
+        "/api/images?wait=true",
+        &png(fixtures::gradient(200, 150)),
+        "hero.png",
+        None,
+    )
+    .await;
+    assert_eq!(hero.status, 201, "{}", hero.json);
+    let thumb = &hero.json["sizes"]["thumb"];
+    assert_eq!(thumb["filename"], "hero-40x30.png", "{thumb}");
+    // Uploaded under the size's name, the new original is numbered instead.
+    let other = png(fixtures::gradient(90, 70));
+    let res = post(&app, "/api/images", &other, "hero-40x30.png", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["filename"], "hero-40x30-1.png", "{}", res.json);
+    let (status, _, body) = fetch(&app, &thumb["url"]).await;
+    assert_eq!(status, StatusCode::OK);
+    let served = image::load_from_memory(&body).unwrap();
+    assert_eq!((served.width(), served.height()), (40, 30), "hero's size");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn two_originals_never_share_a_size_name(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 40, "height": 30}]}),
+        json!({}),
+    )
+    .await;
+    let red = DynamicImage::ImageRgb8(RgbImage::from_pixel(200, 150, Rgb([255, 0, 0])));
+    let blue = DynamicImage::ImageRgb8(RgbImage::from_pixel(200, 150, Rgb([0, 0, 255])));
+    let first = post(&app, "/api/images?wait=true", &png(red), "logo.png", None).await;
+    assert_eq!(first.status, 201, "{}", first.json);
+    let bmp = fixtures::encoded(&blue, image::ImageFormat::Bmp);
+    let second = post(&app, "/api/images?wait=true", &bmp, "logo.bmp", None).await;
+    assert_eq!(second.status, 201, "{}", second.json);
+    let (a, b) = (
+        &first.json["sizes"]["thumb"],
+        &second.json["sizes"]["thumb"],
+    );
+    assert_eq!(a["filename"], "logo-40x30.png", "{a}");
+    assert_eq!(b["filename"], "logo-40x30-1.png", "{b}");
+    assert_eq!(b["formats"]["webp"]["filename"], "logo-40x30-1.webp", "{b}");
+    for (entry, red) in [(a, true), (b, false)] {
+        serves(&app, entry).await;
+        let (_, _, body) = fetch(&app, &entry["url"]).await;
+        let [r, _, _] = image::load_from_memory(&body)
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(5, 5)
+            .0;
+        assert_eq!(r > 200, red, "{entry}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restored_files_sizes_keep_clear_of_other_files(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({}),
+    )
+    .await;
+    let image = png(fixtures::gradient(200, 100));
+    let first = post(&app, "/api/images?wait=true", &image, "a.png", None).await;
+    assert_eq!(first.status, 201, "{}", first.json);
+    let id = first.json["id"].as_str().unwrap().to_owned();
+    ok(&app, "DELETE", &format!("/api/images/{id}"), None).await;
+    let other = post(&app, "/api/images?wait=true", &image, "a.png", None).await;
+    assert_eq!(other.status, 201, "{}", other.json);
+    // An original under the name the restored file's size would be renamed to.
+    let small = png(fixtures::gradient(30, 20));
+    let squatter = post(&app, "/api/images", &small, "a-1-50x25.png", None).await;
+    assert_eq!(
+        squatter.json["filename"], "a-1-50x25.png",
+        "{}",
+        squatter.json
+    );
+    let restored = ok(
+        &app,
+        "POST",
+        &format!("/api/images/trash/{id}/restore"),
+        None,
+    )
+    .await;
+    assert_eq!(restored["filename"], "a-1.png");
+    let thumb = &restored["sizes"]["thumb"];
+    assert_eq!(thumb["filename"], "a-1-50x25-1.png", "{restored}");
+    assert_eq!(thumb["formats"]["webp"]["filename"], "a-1-50x25-1.webp");
+    serves(&app, thumb).await;
+    let (status, _, body) = fetch(&app, &squatter.json["url"]).await;
+    assert_eq!((status, body), (StatusCode::OK, small));
+}
+
+/// Sessions of this test's database waiting on a lock.
+async fn lock_waiters(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restore_racing_a_size_job_never_deadlocks(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated(&pool, &d).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({}),
+    )
+    .await;
+    let image = png(fixtures::gradient(200, 100));
+    let first = post(&app, "/api/images", &image, "a.png", None).await;
+    let id = first.json["id"].as_str().unwrap().to_owned();
+    until_waiting(&gate, 1).await;
+    ok(&app, "DELETE", &format!("/api/images/{id}"), None).await;
+    // The document held, the restore queues on it first, then the job's write behind it.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM documents WHERE id = $1 FOR UPDATE")
+        .bind(id.parse::<Uuid>().unwrap())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let restore = {
+        let (app, uri) = (app.clone(), format!("/api/images/trash/{id}/restore"));
+        tokio::spawn(async move { send(&app, "POST", &uri, None).await })
+    };
+    until("the restore waits", async || lock_waiters(&pool).await >= 1).await;
+    gate.open.send_replace(true);
+    until("the job waits too", async || lock_waiters(&pool).await >= 2).await;
+    hold.commit().await.unwrap();
+    let res = restore.await.unwrap();
+    assert_eq!(res.status, 200, "{}", res.json);
+    until("the job is done", async || {
+        jobs_in(&pool, "done").await == 1
+    })
+    .await;
+    let errors: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT last_error FROM jobs WHERE kind = 'image_sizes'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(
+        errors.iter().flatten().all(|e| !e.contains("deadlock")),
+        "{errors:?}"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restored_versions_file_keeps_clear_of_other_files(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({"versions": {"maxVersions": 10}}),
+    )
+    .await;
+    let image = png(fixtures::gradient(200, 100));
+    let first = post(&app, "/api/images?wait=true", &image, "a.png", None).await;
+    assert_eq!(first.json["sizes"]["thumb"]["filename"], "a-50x25.png");
+    let id = first.json["id"].as_str().unwrap().to_owned();
+    let one = format!("/api/images/{id}");
+    let versions = ok(&app, "GET", &format!("{one}/versions"), None).await;
+    let first_version = versions["docs"][0]["id"].as_str().unwrap().to_owned();
+    let res = upload(
+        &app,
+        "PATCH",
+        &format!("{one}?wait=true"),
+        Some(&image),
+        "b.png",
+        None,
+    )
+    .await;
+    assert_eq!(res.json["filename"], "b.png", "{}", res.json);
+    // While the first file is held only by a version, its names are free to others.
+    let small = png(fixtures::gradient(30, 20));
+    let squatter = post(&app, "/api/images", &small, "a-50x25.png", None).await;
+    assert_eq!(
+        squatter.json["filename"], "a-50x25.png",
+        "{}",
+        squatter.json
+    );
+    let restored = ok(
+        &app,
+        "POST",
+        &format!("{one}/versions/{first_version}/restore"),
+        None,
+    )
+    .await;
+    assert_eq!(restored["filename"], "a.png", "{restored}");
+    let thumb = &restored["sizes"]["thumb"];
+    assert_eq!(thumb["filename"], "a-50x25-1.png", "{restored}");
+    assert_eq!(thumb["formats"]["webp"]["filename"], "a-50x25-1.webp");
+    serves(&app, thumb).await;
+    let (status, _, body) = fetch(&app, &squatter.json["url"]).await;
+    assert_eq!((status, body), (StatusCode::OK, small));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_numbered_size_keeps_its_number_when_made_again(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 40, "height": 30}]}),
+        json!({}),
+    )
+    .await;
+    let red = DynamicImage::ImageRgb8(RgbImage::from_pixel(200, 150, Rgb([255, 0, 0])));
+    let first = post(
+        &app,
+        "/api/images?wait=true",
+        &png(red.clone()),
+        "logo.png",
+        None,
+    )
+    .await;
+    let bmp = fixtures::encoded(&red, image::ImageFormat::Bmp);
+    let second = post(&app, "/api/images?wait=true", &bmp, "logo.bmp", None).await;
+    let thumb = second.json["sizes"]["thumb"].clone();
+    assert_eq!(thumb["filename"], "logo-40x30-1.png", "{thumb}");
+    // The name it kept apart from is free again, and one of its objects is lost.
+    let a = first.json["id"].as_str().unwrap();
+    ok(&app, "DELETE", &format!("/api/images/{a}"), None).await;
+    let id = second.json["id"].as_str().unwrap();
+    let file = files::get(&pool, held(&pool, id).await).await.unwrap();
+    let dir = d.root.join(file.key.rsplit_once('/').unwrap().0);
+    let lost = dir.join("logo-40x30-1.webp");
+    std::fs::remove_file(&lost).unwrap();
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'image_sizes' AND state = 'queued'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    until("the verify runs are done", async || {
+        jobs_in(&pool, "done").await == 4
+    })
+    .await;
+    assert!(lost.exists(), "made again under its own name");
+    let doc = ok(&app, "GET", &format!("/api/images/{id}"), None).await;
+    assert_eq!(
+        doc["sizes"]["thumb"]["filename"], "logo-40x30-1.png",
+        "{doc}"
+    );
+    assert_eq!(
+        doc["sizes"]["thumb"]["formats"]["webp"]["filename"],
+        "logo-40x30-1.webp"
+    );
+    serves(&app, &doc["sizes"]["thumb"]).await;
+}
+
+/// A storage configured as an S3 bucket, over `d.root`.
+fn bucket(d: &Dirs) -> StorageConfig {
+    StorageConfig {
+        adapter: tachyon_media::storage::Adapter::S3 {
+            bucket: "b".into(),
+            endpoint: None,
+            region: Some("us-east-1".into()),
+        },
+        ..StorageConfig::local(&d.root)
+    }
+}
+
+/// The storage key of the file document `res` (an upload's answer) holds.
+async fn key_of(pool: &PgPool, res: &Res) -> String {
+    let id = res.json["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let file: Uuid = sqlx::query_scalar("SELECT published_file FROM documents WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    files::get(pool, file).await.unwrap().key
+}
+
+/// Queues the walk that stores active files again, as the migration does.
+async fn walk_attributes(pool: &PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    tachyon_db::jobs::add(
+        &mut conn,
+        &tachyon_db::jobs::NewJob {
+            kind: "file_attributes",
+            document_id: None,
+            collection_id: None,
+            payload: json!({ "after": null }),
+            run_at: time::OffsetDateTime::now_utc(),
+            dedupe_key: Some("file_attributes".into()),
+            created_by: None,
+            key_id: None,
+            max_attempts: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn walked(pool: &PgPool) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM jobs WHERE kind = 'file_attributes' AND state = 'done'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+        == 1
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn files_stored_before_downloads_are_stored_again_as_downloads(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated_as(&pool, &d, bucket(&d), 1).await;
+    gate.open.send_replace(true);
+    collection(&app, "media", json!({}), json!({})).await;
+    let page = post(&app, "/api/media", b"<x:html>hi</x:html>", "a.xml", None).await;
+    assert_eq!(page.status, 201, "{}", page.json);
+    let image = post(
+        &app,
+        "/api/media",
+        &png(fixtures::gradient(4, 4)),
+        "a.png",
+        None,
+    )
+    .await;
+    let (page_key, image_key) = (key_of(&pool, &page).await, key_of(&pool, &image).await);
+    // As they were stored before: no attributes beyond the type.
+    gate.disposition.lock().unwrap().clear();
+    walk_attributes(&pool).await;
+    until("the walk is done", async || walked(&pool).await).await;
+    let seen = gate.disposition.lock().unwrap().clone();
+    assert_eq!(
+        seen.get(&page_key),
+        Some(&Some(
+            "attachment; filename=\"a.xml\"; filename*=UTF-8''a.xml".to_owned()
+        )),
+        "{seen:?}"
+    );
+    assert!(!seen.contains_key(&image_key), "an image is left: {seen:?}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_file_released_while_stored_again_loses_its_object(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated_as(&pool, &d, bucket(&d), 2).await;
+    collection(&app, "media", json!({}), json!({})).await;
+    let page = post(&app, "/api/media", b"<x:html>hi</x:html>", "a.xml", None).await;
+    assert_eq!(page.status, 201, "{}", page.json);
+    let key = key_of(&pool, &page).await;
+    *gate.hold.lock().unwrap() = Some(key.clone());
+    walk_attributes(&pool).await;
+    until_waiting(&gate, 1).await;
+    // Replaced while the walk stores it again: the old file goes, and its cleanup runs.
+    let id = page.json["id"].as_str().unwrap();
+    let res = upload(
+        &app,
+        "PATCH",
+        &format!("/api/media/{id}"),
+        Some(b"<x:html>new</x:html>"),
+        "b.xml",
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let object = d.root.join(&key);
+    until("the old file is cleaned up", async || !object.exists()).await;
+    gate.open.send_replace(true);
+    until("the walk is done", async || walked(&pool).await).await;
+    until("what the walk stored is cleaned up too", async || {
+        !object.exists()
+    })
+    .await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_file_that_cant_be_stored_again_is_passed_over(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated_as(&pool, &d, bucket(&d), 1).await;
+    gate.open.send_replace(true);
+    collection(&app, "media", json!({}), json!({})).await;
+    let stuck = post(&app, "/api/media", b"<x:html>1</x:html>", "a.xml", None).await;
+    let next = post(&app, "/api/media", b"<x:html>2</x:html>", "b.xml", None).await;
+    let (stuck_key, next_key) = (key_of(&pool, &stuck).await, key_of(&pool, &next).await);
+    *gate.fail.lock().unwrap() = Some(stuck_key.clone());
+    gate.disposition.lock().unwrap().clear();
+    walk_attributes(&pool).await;
+    until("the walk gets past the file", async || {
+        // Its retries, without their waits.
+        sqlx::query(
+            "UPDATE jobs SET run_at = now() WHERE kind = 'file_attributes' AND state = 'queued'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        walked(&pool).await
+    })
+    .await;
+    assert!(
+        gate.disposition.lock().unwrap().contains_key(&next_key),
+        "the file after it is stored again"
+    );
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'file_cleanup' AND state <> 'cancelled'
+           AND payload->'keys' ? $1",
+    )
+    .bind(&stuck_key)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        pending, 1,
+        "one cleanup of its key, however often it was tried"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restored_numbered_size_is_numbered_again_not_twice(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 40, "height": 30}]}),
+        json!({}),
+    )
+    .await;
+    let red = DynamicImage::ImageRgb8(RgbImage::from_pixel(200, 150, Rgb([255, 0, 0])));
+    let first = post(
+        &app,
+        "/api/images?wait=true",
+        &png(red.clone()),
+        "logo.png",
+        None,
+    )
+    .await;
+    assert_eq!(first.status, 201, "{}", first.json);
+    let bmp = fixtures::encoded(&red, image::ImageFormat::Bmp);
+    let second = post(&app, "/api/images?wait=true", &bmp, "logo.bmp", None).await;
+    assert_eq!(
+        second.json["sizes"]["thumb"]["filename"],
+        "logo-40x30-1.png"
+    );
+    let id = second.json["id"].as_str().unwrap().to_owned();
+    ok(&app, "DELETE", &format!("/api/images/{id}"), None).await;
+    // Its size's name, taken while it's in the trash.
+    let small = png(fixtures::gradient(30, 20));
+    let squatter = post(&app, "/api/images", &small, "logo-40x30-1.png", None).await;
+    assert_eq!(
+        squatter.json["filename"], "logo-40x30-1.png",
+        "{}",
+        squatter.json
+    );
+    let restored = ok(
+        &app,
+        "POST",
+        &format!("/api/images/trash/{id}/restore"),
+        None,
+    )
+    .await;
+    assert_eq!(restored["filename"], "logo.bmp", "{restored}");
+    let thumb = &restored["sizes"]["thumb"];
+    assert_eq!(thumb["filename"], "logo-40x30-2.png", "{restored}");
+    assert_eq!(thumb["formats"]["webp"]["filename"], "logo-40x30-2.webp");
+    serves(&app, thumb).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_version_restore_gets_sizes_written_while_it_waited(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated(&pool, &d).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({"versions": {"maxVersions": 10}}),
+    )
+    .await;
+    let image = png(fixtures::gradient(200, 100));
+    let first = post(&app, "/api/images", &image, "a.png", None).await;
+    assert_eq!(first.status, 201, "{}", first.json);
+    let id = first.json["id"].as_str().unwrap().to_owned();
+    let one = format!("/api/images/{id}");
+    until_waiting(&gate, 1).await;
+    let versions = ok(&app, "GET", &format!("{one}/versions"), None).await;
+    let first_version = versions["docs"][0]["id"].as_str().unwrap().to_owned();
+    // Replaced while its sizes are being made: the first file is only in a version.
+    let res = upload(&app, "PATCH", &one, Some(&image), "b.png", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // The restore reads the version, then waits on the document while the job writes.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM documents WHERE id = $1 FOR UPDATE")
+        .bind(id.parse::<Uuid>().unwrap())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let restore = {
+        let (app, uri) = (
+            app.clone(),
+            format!("{one}/versions/{first_version}/restore"),
+        );
+        tokio::spawn(async move { send(&app, "POST", &uri, None).await })
+    };
+    until("the restore waits", async || lock_waiters(&pool).await >= 1).await;
+    gate.open.send_replace(true);
+    until("the first file's sizes are written", async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM files WHERE filename = 'a.png' AND sizes ? 'thumb'
+               AND sizes->'thumb' <> 'null'::jsonb",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == 1
+    })
+    .await;
+    hold.commit().await.unwrap();
+    let res = restore.await.unwrap();
+    assert_eq!(res.status, 200, "{}", res.json);
+    let doc = ok(&app, "GET", &one, None).await;
+    assert_eq!(doc["filename"], "a.png", "{doc}");
+    assert_eq!(doc["sizes"]["thumb"]["filename"], "a-50x25.png", "{doc}");
+    serves(&app, &doc["sizes"]["thumb"]).await;
 }

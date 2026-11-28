@@ -322,36 +322,55 @@ async fn restore_version(
     };
     let vouched = check_links(state, access, &apply(&stored)?, &link_ids(c, &stored)).await?;
     let actor = access.actor(action, c);
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    let doc = documents::update_in(
-        &mut tx,
-        c.id,
-        c.schema_version,
-        d.id,
-        copy,
-        actor,
-        guard.as_ref(),
-        |current| {
-            let next = apply(current)?;
-            vouched_links(&next, &link_ids(c, current), &vouched)?;
-            Ok(next)
-        },
-    )
-    .await
-    .map_err(|e| access.hide(c, unique_error(c, e), None))?;
-    filtered_links(
-        &mut tx,
-        state,
-        access,
-        c,
-        &doc.data.0,
-        Sent::All,
-        access.linked(),
-    )
-    .await?;
-    record(&mut tx, c, &doc, copy, actor.map(|a| a.id), false).await?;
-    tx.commit().await.map_err(DbError::from)?;
-    answer(state, access, &d, &doc, copy).await
+    // The version's file comes back under a free name, as a trash restore's does: a write
+    // that renames its sizes is rolled back, their objects copied with nothing locked, and
+    // tried again.
+    let mut copied = crate::media_jobs::Copied::default();
+    for _ in 0..crate::media_jobs::RESTORE_TRIES {
+        let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+        let mut doc = documents::update_in(
+            &mut tx,
+            c.id,
+            c.schema_version,
+            d.id,
+            copy,
+            actor,
+            guard.as_ref(),
+            |current| {
+                let next = apply(current)?;
+                vouched_links(&next, &link_ids(c, current), &vouched)?;
+                Ok(next)
+            },
+        )
+        .await
+        .map_err(|e| access.hide(c, unique_error(c, e), None))?;
+        let renamed = files::renumber_in(&mut tx, d.id).await?;
+        if !copied.covers(&renamed) {
+            drop(tx);
+            copied.copy(state, &renamed).await?;
+            continue;
+        }
+        if !renamed.is_empty() {
+            doc = documents::get(&mut *tx, c.id, d.id, copy).await?;
+        }
+        filtered_links(
+            &mut tx,
+            state,
+            access,
+            c,
+            &doc.data.0,
+            Sent::All,
+            access.linked(),
+        )
+        .await?;
+        record(&mut tx, c, &doc, copy, actor.map(|a| a.id), false).await?;
+        crate::media_jobs::forget_old_in(&mut tx, &renamed).await?;
+        tx.commit().await.map_err(DbError::from)?;
+        return answer(state, access, &d, &doc, copy).await;
+    }
+    Err(ApiError::Conflict(
+        "its file was renamed while the version was being restored; try again".into(),
+    ))
 }
 
 /// One side of a diff, without the fields the caller can't read: a version (which needs
