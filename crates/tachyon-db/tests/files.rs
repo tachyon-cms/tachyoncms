@@ -754,6 +754,16 @@ async fn a_restored_file_is_renumbered_on_a_clash(pool: PgPool) {
         (f.filename.as_str(), f.names.clone()),
         ("a-1.png", vec!["a-1.png".to_owned()])
     );
+    // Its object stays under the old key, which a cleanup of that key must keep.
+    assert!(f.key.ends_with("/a.png"), "{}", f.key);
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        files::key_in_use_in(&mut tx, "default", &f.key)
+            .await
+            .unwrap(),
+        "the renamed original's object is still served"
+    );
+    drop(tx);
     let (published, draft): (Value, Value) =
         sqlx::query_as("SELECT published, draft FROM documents WHERE id = $1")
             .bind(doc)

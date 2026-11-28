@@ -1328,7 +1328,6 @@ pub async fn abandon(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
 /// longer pending (its grace ran out and its cleanup ran meanwhile), its key is queued for
 /// deletion now, kept should a file serve it by then: the object may have landed after
 /// that cleanup looked.
-/// `key_in_use_in` matches an original's key by basename: don't rely on it after a trash-restore rename.
 pub async fn abandon_stored(pool: &PgPool, file: &FileRow) -> Result<bool, DbError> {
     if abandon(pool, file.id).await? {
         return Ok(true);
@@ -1409,9 +1408,10 @@ pub async fn on_unknown_storage(pool: &PgPool, storages: &[String]) -> Result<i6
     .await?)
 }
 
-/// Whether `key` on `storage` is still served: a file that isn't gone sits in the key's
-/// directory and lists its last part among its names, as a size remade under a name a
-/// cleanup was queued for does. The file is locked `FOR SHARE` until the caller's
+/// Whether `key` on `storage` is still served: a file that isn't gone is stored under it,
+/// as an original renamed by a restore still is, or sits in the key's directory and lists
+/// its last part among its names, as a size remade under a name a cleanup was queued for
+/// does. The file is locked `FOR SHARE` until the caller's
 /// transaction ends, so a size can't be written in (`lock_for_size_in`) between this
 /// answer and a delete it leads to; a size job whose object such a delete took finds it
 /// missing once committed and stores it again.
@@ -1423,8 +1423,8 @@ pub async fn key_in_use_in(
     let Some((dir, name)) = key.rsplit_once('/') else {
         return Ok(false);
     };
-    let names = sqlx::query_scalar!(
-        r#"SELECT names FROM files
+    let files = sqlx::query!(
+        r#"SELECT key, names FROM files
            WHERE tenant_id = $1 AND storage = $2 AND state <> 'gone'
              AND starts_with(key, $3 || '/') AND strpos(substr(key, length($3) + 2), '/') = 0
            ORDER BY id FOR SHARE"#,
@@ -1434,7 +1434,9 @@ pub async fn key_in_use_in(
     )
     .fetch_all(&mut *tx)
     .await?;
-    Ok(names.iter().any(|n| n.iter().any(|n| n == name)))
+    Ok(files
+        .iter()
+        .any(|f| f.key == key || f.names.iter().any(|n| n == name)))
 }
 
 /// The job that makes every live file's sizes in a collection again, after a schema change
