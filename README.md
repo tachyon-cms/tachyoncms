@@ -32,7 +32,7 @@ We think you can have both. Here's what we're building toward:
 - Access rules in the schema narrow that per collection, global and field: published posts for everyone, drafts for their authors, a salary field for HR. `GET /api/access` tells each caller what they may do.
 - Create, read, update and delete documents, with validation errors that tell you exactly which field is wrong (`seo.title`, `links.0.url`).
 - Send only what changed. An update to `seo.title` leaves the rest of `seo` alone, lists are replaced whole, and `null` clears a field wherever it sits (inside a `json` field it's just a value).
-- Date-times are stored in UTC to the millisecond, so what you filter on is exactly what was saved.
+- Date fields are stored in UTC to the millisecond, and `createdAt` and `updatedAt` to the microsecond, so what you filter on is exactly what was saved. Copy a timestamp out of a read, filter on it, and you get that document back.
 - Paginated lists, newest first.
 - Errors in the standard [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) format, each with a request ID you can find in the logs.
 - Soft delete, UUIDv7 IDs, and date-times stored in UTC.
@@ -434,7 +434,7 @@ Since every write to a collection with drafts lands on the draft, changing or de
 
 API keys have a third kind of scope. `posts:read` reads what's published and nothing else. `posts:write` adds drafts, versions, restoring and the trash, but it can't publish. That takes `posts:publish` (or `*:publish`, or `admin`), which can publish, unpublish and schedule, and nothing more: no reading, no writing. It checks what it publishes with its owner's rights, and its answers hold only the document's `id`. A deploy script that only ever presses the button is what it's for.
 
-`GET /api/access` answers `readDrafts` and `publish` for each collection and global with drafts, and `readVersions` for each with versions, as `true`, `false` or `"conditional"`, like every other answer there.
+`GET /api/access` answers `readDrafts` and `publish` for each collection and global with drafts, and `readVersions` for each with versions, as `true`, `false` or `"conditional"`, like every other answer there. Its `update` and `delete` follow the draft rule too. Where you can't read the drafts, they're `false`. Where a `readDrafts` rule lets only some through, or you may read only your own, they're `"conditional"`.
 
 #### Also changed since v0.2.0
 
