@@ -1123,7 +1123,8 @@ impl Access {
     /// the trash; a global, whose existence isn't secret, is refused with a 403 (Ruling
     /// T5-5), even before it's saved when a rule limits the caller. Answers whether they may
     /// also read the versions that were drafts, which takes `readDrafts` on the document too
-    /// (Ruling T5-3).
+    /// (Ruling T5-3); where it doesn't, the published copy is judged as well, since only what
+    /// was published is shown.
     pub(crate) async fn versions_of(
         &self,
         pool: &PgPool,
@@ -1136,36 +1137,48 @@ impl Access {
         // A rule could refuse even what isn't saved yet, so a global it limits is refused,
         // saved or not; only a global nothing limits can be missing, a 404.
         let limited = versions.filter.is_some();
-        let one = HashMap::from([(c.id, versions)]);
-        if get_many_readable(pool, &[id], &one).await?.is_empty() {
+        let refused = async || {
             // Saved in any copy counts: a global never published, or taken down, is still known.
             let saved = async |copy| documents::get(pool, c.id, id, copy).await.is_ok();
             let known = global
                 && (limited
                     || (c.schema.drafts() && saved(DocCopy::Draft).await)
                     || saved(DocCopy::Published).await);
-            return Err(if known {
-                self.refuse()
-            } else {
-                ApiError::NotFound
-            });
+            match known {
+                true => self.refuse(),
+                false => ApiError::NotFound,
+            }
+        };
+        let found = async |versions: &Readable| -> Result<bool, ApiError> {
+            let one = HashMap::from([(c.id, versions.clone())]);
+            Ok(!get_many_readable(pool, &[id], &one).await?.is_empty())
+        };
+        if !found(&versions).await? {
+            return Err(refused().await);
         }
         // Without drafts, every version is of what was published; judged on the published
         // copy, the caller may not read drafts.
         if copy == DocCopy::Published {
             return Ok(!c.schema.drafts());
         }
-        let Some(drafts) = self.draft_readable(c, read) else {
-            return Ok(false);
-        };
         // The draft was just found, so only a filter or an owner can still hide it. Not
         // folded into the query above: each takes one readable per collection, and these
         // two judge the same copy by different rules.
-        if drafts.filter.is_none() && drafts.owner.is_none() {
-            return Ok(true);
+        let drafts = match self.draft_readable(c, read) {
+            None => false,
+            Some(d) if d.filter.is_none() && d.owner.is_none() => true,
+            Some(d) => found(&d).await?,
+        };
+        // Without this draft's history they're shown what was published, so that copy must
+        // pass the same rules: one taken down, never published or failing them is hidden.
+        let published = Readable {
+            copy: DocCopy::Published,
+            ..versions
+        };
+        if !drafts && !found(&published).await? {
+            return Err(refused().await);
         }
-        let one = HashMap::from([(c.id, drafts)]);
-        Ok(!get_many_readable(pool, &[id], &one).await?.is_empty())
+        Ok(drafts)
     }
 
     /// What reading the past versions of a document of `c` runs under, before any document

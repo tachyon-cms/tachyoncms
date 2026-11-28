@@ -833,6 +833,105 @@ async fn history_follows_the_copy_the_caller_reads(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn history_of_someone_elses_draft_needs_its_published_copy(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    // Authors read their own drafts only, so another's is judged on what's published.
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "posts", "versions": {"drafts": true},
+        "access": {"read": {"visibility": "public"}, "readVersions": true},
+        "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "visibility", "type": "select", "options": ["public", "private"]}
+        ]})),
+    )
+    .await;
+    let ann = app_as(&pool, "ann@example.com", "author").await;
+    let bob = app_as(&pool, "bob@example.com", "author").await;
+    let post = async |title: &str, visibility: &str| {
+        let body = json!({"title": title, "visibility": visibility});
+        format!(
+            "/api/posts/{}",
+            id_of(&ok(&ann, "POST", "/api/posts", Some(body)).await)
+        )
+    };
+    let published_version = async |one: &str| {
+        let all = ok(&admin, "GET", &format!("{one}/versions"), None).await;
+        all["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["kind"] == "published")
+            .map(|v| v["id"].as_str().unwrap().to_owned())
+    };
+    let hidden = async |one: &str, vid: Option<String>| {
+        assert_problem(&call(&bob, "GET", one, None).await, 404);
+        let mut uris = vec![format!("{one}/versions")];
+        if let Some(vid) = vid {
+            uris.push(format!("{one}/versions/{vid}"));
+            uris.push(format!("{one}/diff?from={vid}&to={vid}"));
+            uris.push(format!("{one}/versions/{vid}/restore"));
+        }
+        for uri in uris {
+            let method = if uri.ends_with("/restore") {
+                "POST"
+            } else {
+                "GET"
+            };
+            let res = call(&bob, method, &uri, None).await;
+            assert!(
+                [403, 404].contains(&res.status.as_u16()),
+                "{uri}: {} {}",
+                res.status,
+                res.json
+            );
+            assert!(
+                !res.json.to_string().contains("Ann's"),
+                "{uri}: {}",
+                res.json
+            );
+        }
+        let res = call(&bob, "GET", &format!("{one}/versions"), None).await;
+        assert_problem(&res, 404);
+    };
+
+    // Published, then taken down: nothing of it is Bob's to read any more.
+    let gone = post("Ann's", "public").await;
+    ok(&admin, "POST", &format!("{gone}/publish"), None).await;
+    let vid = published_version(&gone).await;
+    ok(&admin, "POST", &format!("{gone}/unpublish"), None).await;
+    hidden(&gone, vid).await;
+
+    // The draft passes the read rule, what's published doesn't.
+    let private = post("Ann's", "private").await;
+    ok(&admin, "POST", &format!("{private}/publish"), None).await;
+    let vid = published_version(&private).await;
+    ok(
+        &admin,
+        "PATCH",
+        &private,
+        Some(json!({"visibility": "public"})),
+    )
+    .await;
+    hidden(&private, vid).await;
+
+    // Never published: no empty list to say it's there.
+    let never = post("Ann's", "public").await;
+    hidden(&never, None).await;
+
+    // Ann reads all of hers, drafts included; Bob reads what's published and readable.
+    let list = ok(&ann, "GET", &format!("{gone}/versions"), None).await;
+    assert!(list["docs"].as_array().unwrap().len() >= 2, "{list}");
+    let shown = post("Ann's", "public").await;
+    ok(&admin, "POST", &format!("{shown}/publish"), None).await;
+    let list = ok(&bob, "GET", &format!("{shown}/versions"), None).await;
+    assert_eq!(list["docs"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["docs"][0]["kind"], "published");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn unpublishing_what_isnt_published_is_refused(pool: PgPool) {
     let admin = blog(&pool).await;
     let id = id_of(&ok(&admin, "POST", "/api/posts", Some(json!({"title": "New"}))).await);
