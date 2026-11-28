@@ -1,23 +1,23 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT pg_advisory_unlock($1)",
+  "query": "SELECT NOT EXISTS (SELECT 1 FROM collections WHERE id = $1) AS \"gone!\"",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "pg_advisory_unlock",
+        "name": "gone!",
         "type_info": "Bool",
         "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
-        "Int8"
+        "Uuid"
       ]
     },
     "nullable": [
       null
     ]
   },
-  "hash": "0115c52b6c77a377e6585308ba0df3daaaf7d30a19a37b28abcae7efbe9b4ca7"
+  "hash": "94c473e09fe221b68e4781d8af864aa8c04cedb8bce4aee7e1ae2951fc0fc452"
 }

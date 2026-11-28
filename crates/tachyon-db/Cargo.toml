@@ -13,10 +13,9 @@ sqlx.workspace = true
 tachyon-core.workspace = true
 thiserror.workspace = true
 time.workspace = true
-uuid.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

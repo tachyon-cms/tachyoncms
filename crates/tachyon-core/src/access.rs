@@ -857,6 +857,173 @@ pub fn readable_schema(schema: &CollectionSchema, caller: &Caller) -> Collection
     schema.with_data(readable_fields(schema.data(), caller).into_owned())
 }
 
+/// `schema` as shown to a caller who can't change schemas: its fields as stored, layout
+/// kept, without those they can't read, and without anything naming what they can't read.
+/// `lookup` gives another collection as they can read it, `None` when they can't at all.
+/// Access rules go, which would say what's hidden and from whom; so do a link's targets
+/// they can't read (the link itself when none is left), a join of a collection or through
+/// a field they can't read, and a virtual field reaching anything they can't. A join's
+/// `where` and `defaultSort`, an upload's `filterOptions`, `defaultPopulate` and `url`
+/// always go, being filters and templates that may name anything; a slug's `from` and a
+/// condition go unless what they name is readable.
+pub fn shown_schema(
+    schema: &CollectionSchema,
+    caller: &Caller,
+    lookup: Lookup,
+) -> CollectionSchema {
+    let root = readable_fields(schema.data(), caller);
+    let readable = |slug: &str| slug == schema.slug || lookup(slug).is_some();
+    let mut shown = schema.with_fields(shown_fields(
+        &schema.fields,
+        &root,
+        caller,
+        lookup,
+        &readable,
+    ));
+    shown.access = None;
+    shown.default_populate = None;
+    shown.url = None;
+    shown
+}
+
+fn shown_fields(
+    fields: &[Field],
+    root: &[Field],
+    caller: &Caller,
+    lookup: Lookup,
+    readable: &dyn Fn(&str) -> bool,
+) -> Vec<Field> {
+    let inner = |fields: &[Field]| shown_fields(fields, root, caller, lookup, readable);
+    let mut out = Vec::new();
+    for f in fields {
+        if !field_allows(f, Action::Read, caller) {
+            continue;
+        }
+        if let Some(path) = &f.virtual_path
+            && !reaches(root, path, caller, lookup)
+        {
+            continue;
+        }
+        let mut f = f.clone();
+        f.access = None;
+        if let Some(c) = &f.admin.condition
+            && !path_readable(root, &c.field, caller)
+        {
+            f.admin.condition = None;
+        }
+        match &mut f.kind {
+            FieldKind::Group { fields }
+            | FieldKind::Array { fields, .. }
+            | FieldKind::Row { fields }
+            | FieldKind::Collapsible { fields, .. } => *fields = inner(fields),
+            FieldKind::Tabs { tabs } => {
+                for tab in tabs {
+                    tab.fields = inner(&tab.fields);
+                }
+            }
+            FieldKind::Relationship { relation_to, .. } => {
+                if !keep_readable(relation_to, readable) {
+                    continue;
+                }
+            }
+            FieldKind::Upload {
+                relation_to,
+                filter_options,
+                ..
+            } => {
+                *filter_options = None;
+                if !keep_readable(relation_to, readable) {
+                    continue;
+                }
+            }
+            FieldKind::Join {
+                collection,
+                on,
+                r#where,
+                default_sort,
+                ..
+            } => {
+                let reached =
+                    lookup(collection).is_some_and(|t| path_readable(t.data(), on, caller));
+                if !reached {
+                    continue;
+                }
+                *r#where = None;
+                *default_sort = None;
+            }
+            FieldKind::Slug { from } => {
+                if from
+                    .as_deref()
+                    .is_some_and(|p| !path_readable(root, p, caller))
+                {
+                    *from = None;
+                }
+            }
+            kind => {
+                if let FieldKind::RichText {
+                    relation_to,
+                    upload,
+                    ..
+                } = kind
+                {
+                    relation_to.retain(|t| readable(t));
+                    if let Some(u) = upload {
+                        u.collections.retain(|t, _| readable(t));
+                    }
+                }
+                for (_, fields) in kind.node_types_mut() {
+                    *fields = inner(fields);
+                }
+            }
+        }
+        out.push(f);
+    }
+    out
+}
+
+/// Keeps the targets of a link the caller can read; `false` when none is left.
+fn keep_readable(
+    relation_to: &mut crate::schema::RelationTo,
+    readable: &dyn Fn(&str) -> bool,
+) -> bool {
+    use crate::schema::RelationTo;
+    match relation_to {
+        RelationTo::One(t) => readable(t),
+        RelationTo::Many(list) => {
+            list.retain(|t| readable(t));
+            !list.is_empty()
+        }
+    }
+}
+
+/// Whether the caller can read every field along `path` from `fields` (data fields), through
+/// links too: a link's every target, as `lookup` gives it, must hold the rest.
+fn reaches(fields: &[Field], path: &str, caller: &Caller, lookup: Lookup) -> bool {
+    let (head, rest) = match path.split_once('.') {
+        Some((h, r)) => (h, Some(r)),
+        None => (path, None),
+    };
+    let Some(f) = fields
+        .iter()
+        .find(|f| f.name == head && field_allows(f, Action::Read, caller))
+    else {
+        return false;
+    };
+    let Some(rest) = rest else {
+        return true;
+    };
+    match &f.kind {
+        FieldKind::Group { fields } => reaches(fields, rest, caller, lookup),
+        FieldKind::Relationship { relation_to, .. } | FieldKind::Upload { relation_to, .. } => {
+            relation_to
+                .targets()
+                .iter()
+                .all(|t| lookup(t).is_some_and(|s| reaches(s.data(), rest, caller, lookup)))
+        }
+        _ => false,
+    }
+}
+
 /// Removes every field the caller can't read from `doc` of `fields` (data fields), at any
 /// depth: inside groups and in each list row, and cuts rows of removed block types down.
 pub fn strip_unreadable(fields: &[Field], doc: &mut Map<String, Value>, caller: &Caller) {
@@ -924,6 +1091,78 @@ pub fn strip_to(fields: &[Field], visible: &[Field], doc: &mut Map<String, Value
             }
         }
     }
+}
+
+/// Appended to the name of a key `mark_unknown` renames: no field can be named with it.
+pub const UNKNOWN_MARK: char = '\u{0}';
+
+/// Renames each key in `doc` (of data `fields`) naming a field the caller may neither read
+/// nor write with `action`, at any depth, by appending `UNKNOWN_MARK`: validation then
+/// reports it exactly as it does a key that names no field. Returns their paths as
+/// `unwritable` gives them, row indices and block types left out.
+pub fn mark_unknown(
+    fields: &[Field],
+    doc: &mut Map<String, Value>,
+    action: Action,
+    caller: &Caller,
+) -> Vec<String> {
+    fn mark(
+        fields: &[Field],
+        doc: &mut Map<String, Value>,
+        action: Action,
+        caller: &Caller,
+        prefix: &str,
+        out: &mut Vec<String>,
+    ) {
+        for f in fields {
+            let path = match prefix {
+                "" => f.name.clone(),
+                p => format!("{p}.{}", f.name),
+            };
+            let Some(value) = doc.get_mut(&f.name) else {
+                continue;
+            };
+            if !field_allows(f, Action::Read, caller) && !field_allows(f, action, caller) {
+                let value = doc.remove(&f.name).expect("just found");
+                doc.insert(format!("{}{UNKNOWN_MARK}", f.name), value);
+                if !out.contains(&path) {
+                    out.push(path);
+                }
+                continue;
+            }
+            match (&f.kind, value) {
+                (FieldKind::Group { fields }, Value::Object(inner)) => {
+                    mark(fields, inner, action, caller, &path, out)
+                }
+                (FieldKind::Array { fields, .. }, Value::Array(rows)) => {
+                    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                        mark(fields, row, action, caller, &path, out);
+                    }
+                }
+                (FieldKind::Blocks { .. }, Value::Array(rows)) => {
+                    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                        let slug = row.get("blockType").and_then(Value::as_str);
+                        if let Some(b) = slug.and_then(|s| f.kind.block(s)) {
+                            mark(&b.fields, row, action, caller, &path, out);
+                        }
+                    }
+                }
+                (FieldKind::RichText { .. }, text) => {
+                    crate::richtext::field_nodes_mut(text, &mut |upload, key, attrs| {
+                        if let (Some(node), Some(Value::Object(inner))) =
+                            (f.kind.node_type(upload, key), attrs.get_mut("fields"))
+                        {
+                            mark(node, inner, action, caller, &path, out);
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    mark(fields, doc, action, caller, "", &mut out);
+    out
 }
 
 /// Walks `path` (dotted, as validation and references name fields) in `fields` (data

@@ -1,4 +1,6 @@
-//! `/api/admin/collections`. Unauthenticated until M3, which is why the server binds to localhost by default.
+//! `/api/admin/collections`: changing schemas takes the Schemas ability, as does reading
+//! them whole. Anyone else signed in, or a key without the admin scope, reads each schema
+//! as they can read its documents (see `shown`).
 //!
 //! A change or preview too big to finish inside its request (over `INLINE_ROWS`) runs on a
 //! job worker instead: the route answers 202 with the job, which `GET /api/admin/jobs/{id}`
@@ -22,11 +24,12 @@ use tachyon_db::DbError;
 use tachyon_db::collections::{self, Collection};
 use tachyon_db::indexes::reconcile_indexes;
 use tachyon_db::jobs::{self, Job, NewJob};
-use tachyon_db::schema_change::{self, ChangeError};
+use tachyon_db::schema_change::{self, ChangeError, Prebuilt, Save};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+use crate::access::Access;
 use crate::auth::authorize;
 use crate::auth::principal::Principal;
 use crate::documents::json_body;
@@ -161,16 +164,80 @@ fn log_index_failure(indexed: &Result<(), tachyon_db::DbError>, slug: &str) {
     }
 }
 
+/// Upload settings that say where and how files are stored, which only those who may change
+/// schemas are shown.
+const STORAGE_INTERNALS: &[&str] = &[
+    "storage",
+    "staticDir",
+    "disableLocalStorage",
+    "skipSafeFetch",
+    "constructorOptions",
+    "modifyResponseHeaders",
+];
+
+/// The schemas a caller without the Schemas ability is shown: each collection and global
+/// they can read, pruned to the fields they can read and without its access rules, and the
+/// shared blocks those still reach, pruned the same way. `None` when they may see them all.
+fn shown(
+    principal: &Principal,
+    access: &Access,
+    all: &[Collection],
+) -> Result<Option<Vec<Collection>>, ApiError> {
+    if matches!(principal, Principal::Anonymous) {
+        return Err(ApiError::Unauthorized("Sign in first.".into()));
+    }
+    if authorize(principal, Action::Schemas, "").is_ok() {
+        return Ok(None);
+    }
+    let caller = access.caller();
+    let lookup = |slug: &str| access.lookup(slug);
+    let show = |c: &Collection| Collection {
+        schema: sqlx::types::Json(access::shown_schema(&c.schema, &caller, &lookup)),
+        ..c.clone()
+    };
+    let mut out: Vec<Collection> = all
+        .iter()
+        .filter(|c| c.schema.kind != CollectionKind::Block)
+        .filter(|c| access.permits_any(Action::Read, c))
+        .map(show)
+        .collect();
+    let mut i = 0;
+    while i < out.len() {
+        for slug in out[i].schema.block_refs() {
+            let block = all
+                .iter()
+                .find(|b| b.schema.slug == slug && b.schema.kind == CollectionKind::Block);
+            if let Some(b) = block
+                && !out.iter().any(|o| o.schema.slug == slug)
+            {
+                out.push(show(b));
+            }
+        }
+        i += 1;
+    }
+    out.sort_by(|a, b| a.schema.slug.cmp(&b.schema.slug));
+    Ok(Some(out))
+}
+
+/// `to_json` for a schema `shown` gave.
+fn shown_json(c: &Collection) -> Value {
+    let mut v = to_json(c);
+    if let Some(Value::Object(upload)) = v["schema"].get_mut("upload") {
+        upload.retain(|k, _| !STORAGE_INTERNALS.contains(&k.as_str()));
+    }
+    v
+}
+
 pub async fn list(
     State(state): State<AppState>,
     principal: Principal,
+    access: Access,
 ) -> Result<Json<Value>, ApiError> {
-    principal.require()?;
-    let docs: Vec<Value> = collections::list(&state.pool)
-        .await?
-        .iter()
-        .map(to_json)
-        .collect();
+    let all = collections::list(&state.pool).await?;
+    let docs: Vec<Value> = match shown(&principal, &access, &all)? {
+        None => all.iter().map(to_json).collect(),
+        Some(shown) => shown.iter().map(shown_json).collect(),
+    };
     Ok(Json(json!({ "docs": docs })))
 }
 
@@ -215,13 +282,22 @@ pub async fn create(
 pub async fn get_one(
     State(state): State<AppState>,
     principal: Principal,
+    access: Access,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    principal.require()?;
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
     // As stored, shared blocks included and references kept.
-    let c = collections::get_by_slug(&state.pool, &slug).await?;
-    Ok(Json(to_json(&c)))
+    let all = collections::list(&state.pool).await?;
+    let found = |all: &[Collection]| {
+        all.iter()
+            .find(|c| c.schema.slug == slug)
+            .ok_or(ApiError::NotFound)
+            .cloned()
+    };
+    Ok(Json(match shown(&principal, &access, &all)? {
+        None => to_json(&found(&all)?),
+        Some(shown) => shown_json(&found(&shown)?),
+    }))
 }
 
 /// Deletes a shared block that no schema names. Collections and globals can't be deleted yet.
@@ -540,6 +616,18 @@ fn failed(job: &Job, e: ApiError, retry: bool) -> JobError {
 /// own transaction, so a run that lost the job can't commit it. Its result is the route's
 /// 200 body.
 pub(crate) async fn run_job(state: &AppState, job: &Job) -> Result<(), JobError> {
+    // On a task of its own, as `schema_change` runs a route's change: a worker stopped
+    // mid-commit can't leave it committed with its indexes given back.
+    let (state, job) = (state.clone(), job.clone());
+    tokio::spawn(async move { run_job_in(&state, &job).await })
+        .await
+        .unwrap_or_else(|e| match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => Err(JobError::Retry("stopped as the server shut down".into())),
+        })
+}
+
+async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
     let (Some(slug), Ok(req)) = (
         job.payload["slug"].as_str(),
         ChangeRequest::deserialize(&job.payload["request"]),
@@ -584,35 +672,69 @@ pub(crate) async fn run_job(state: &AppState, job: &Job) -> Result<(), JobError>
     if leased.lost() {
         return Ok(());
     }
-    let (mut tx, result, changed) = if job.kind == SCHEMA_PREVIEW {
-        let p = schema_change::preview(&state.pool, slug, &schema, &req.renames)
+    // A change's unique indexes are built before its transaction, and dropped unless it
+    // commits (see `schema_change::prebuild`).
+    let built = match job.kind == SCHEMA_PREVIEW {
+        true => Prebuilt::default(),
+        false => {
+            let save = Save {
+                slug,
+                schema: &schema,
+                renames: &req.renames,
+                new: false,
+            };
+            schema_change::prebuild(&state.pool, &[save])
+                .await
+                .map_err(db)?
+        }
+    };
+    let committed = async {
+        let (mut tx, result, changed) = if job.kind == SCHEMA_PREVIEW {
+            let p = schema_change::preview(&state.pool, slug, &schema, &req.renames)
+                .await
+                .map_err(change)?;
+            if leased.lost() {
+                return Ok(None);
+            }
+            let tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
+            (tx, json!(p), None)
+        } else {
+            let mut tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
+            let (c, p) = schema_change::apply_in(&mut tx, slug, &schema, &req.renames, req.confirm)
+                .await
+                .map_err(change)?;
+            let result = json!({ "collection": to_json(&c), "preview": p });
+            (tx, result, Some(c.id))
+        };
+        drop(leased);
+        if !jobs::complete_with(&mut tx, job, Some(&result))
             .await
-            .map_err(change)?;
-        if leased.lost() {
+            .map_err(db)?
+        {
+            // Another worker took the job over, and its run is the one that counts. Rolled
+            // back now, not when the connection is next used, so the takeover's wait on
+            // these locks ends here.
+            tx.rollback().await.map_err(|e| db(e.into()))?;
+            return Ok(None);
+        }
+        tx.commit().await.map_err(|e| db(e.into()))?;
+        Ok(Some(changed))
+    }
+    .await;
+    let changed = match committed {
+        Ok(Some(changed)) => {
+            built.keep();
+            changed
+        }
+        Ok(None) => {
+            built.discard().await;
             return Ok(());
         }
-        let tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
-        (tx, json!(p), None)
-    } else {
-        let mut tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
-        let (c, p) = schema_change::apply_in(&mut tx, slug, &schema, &req.renames, req.confirm)
-            .await
-            .map_err(change)?;
-        let result = json!({ "collection": to_json(&c), "preview": p });
-        (tx, result, Some(c.id))
+        Err(e) => {
+            built.discard().await;
+            return Err(e);
+        }
     };
-    drop(leased);
-    if !jobs::complete_with(&mut tx, job, Some(&result))
-        .await
-        .map_err(db)?
-    {
-        // Another worker took the job over, and its run is the one that counts. Rolled
-        // back now, not when the connection is next used, so the takeover's wait on these
-        // locks ends here.
-        tx.rollback().await.map_err(|e| db(e.into()))?;
-        return Ok(());
-    }
-    tx.commit().await.map_err(|e| db(e.into()))?;
     if let Some(id) = changed {
         // As the route does, though the change is saved and its result kept already.
         let indexed = reconcile_indexes(&state.pool, id).await;

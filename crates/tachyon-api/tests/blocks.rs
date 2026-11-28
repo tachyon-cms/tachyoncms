@@ -268,7 +268,7 @@ async fn block_rows_follow_list_rules(pool: PgPool) {
     assert_eq!(full["layout"][1]["secret"], "s5");
 
     // A filter has no row to say which type it means, so `layout.secret` answers for every
-    // type: refused as for any hidden field. Unknown names stay 400; the type is anyone's.
+    // type: refused as for any hidden field, with the 400 an unknown name gets.
     for app in [&viewer, &author] {
         for query in [
             "where[layout.secret][equals]=s5",
@@ -276,7 +276,7 @@ async fn block_rows_follow_list_rules(pool: PgPool) {
             "where[layout.cards.secret][exists]=true",
             "where[layout.inner.secret][like]=s",
         ] {
-            assert_problem(&get(app, &format!("/api/pages?{query}")).await, 403);
+            assert_problem(&get(app, &format!("/api/pages?{query}")).await, 400);
         }
         assert_problem(
             &get(app, "/api/pages?where[layout.nope][equals]=1").await,
@@ -302,15 +302,16 @@ async fn block_rows_follow_list_rules(pool: PgPool) {
         ["P"]
     );
 
-    // A PATCH replaces the list whole, so it writes `secret` in every row: refused by name,
-    // even with no `secret` in the body.
+    // A PATCH replaces the list whole, so it writes `secret` in every row: refused even
+    // with no `secret` in the body. `layout.secret` is named, as a quote row shows it;
+    // the nested ones the Author reads nowhere stand behind the list's name.
     let shown = get(&author, &url).await.json;
     let res = patch(&author, &url, json!({"layout": shown["layout"]})).await;
     assert_problem(&res, 403);
-    let detail = res.json["detail"].as_str().unwrap();
-    assert!(detail.contains("`layout.secret`"), "{detail}");
-    assert!(detail.contains("`layout.cards.secret`"), "{detail}");
-    assert!(detail.contains("`layout.inner.secret`"), "{detail}");
+    assert_eq!(
+        res.json["detail"],
+        "You don't have permission to write `layout.secret`, `layout`."
+    );
     assert_eq!(get(&admin, &url).await.json["layout"], full["layout"]);
     assert_eq!(
         patch(&author, &url, json!({"title": "P2"})).await.status,
@@ -362,16 +363,18 @@ async fn block_rows_follow_list_rules(pool: PgPool) {
     assert_eq!(res.status, 200, "{}", res.json);
     let res = patch(&viewer, &n_url, nested(&["plain", "note"])).await;
     assert_problem(&res, 403);
+    // `secret` is in no inner type the viewer reads, so the list's name stands for it.
     assert_eq!(
         res.json["detail"],
-        "You don't have permission to write `layout.inner.secret`."
+        "You don't have permission to write `layout`."
     );
     assert_eq!(patch(&admin, &n_url, nested(&["note"])).await.status, 200);
     let res = patch(&viewer, &n_url, nested(&["plain"])).await;
     assert_problem(&res, 403);
+    // `secret` is in no inner type the viewer reads, so the list's name stands for it.
     assert_eq!(
         res.json["detail"],
-        "You don't have permission to write `layout.inner.secret`."
+        "You don't have permission to write `layout`."
     );
     // Creating: each row answers to its own type, so quote's `secret` is the viewer's to
     // write and hero's isn't.
@@ -396,10 +399,11 @@ async fn block_rows_follow_list_rules(pool: PgPool) {
         ),
     )
     .await;
-    assert_problem(&refused, 403);
+    // In a hero row `secret` is one the viewer can't read, so it's a field that isn't there.
+    assert_problem(&refused, 422);
     assert_eq!(
-        refused.json["detail"],
-        "You don't have permission to write `layout.secret`."
+        refused.json["errors"],
+        json!([{"path": "layout.0.secret", "message": "unknown field"}])
     );
 
     // A bad stored value inside a row is named only to someone who can read it in that

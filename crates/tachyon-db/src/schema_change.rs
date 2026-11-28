@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::collections::Collection;
 use crate::documents::{DocCopy, Relation, sync_relations};
-use crate::indexes::{Wanted, ddl, existing_indexes, wanted_indexes};
+use crate::indexes::{Wanted, concurrently, existing_indexes, wanted_indexes};
 use crate::{DEFAULT_TENANT, DbError};
 
 const BATCH: i64 = 500;
@@ -227,7 +227,9 @@ pub async fn apply_in(
         renames,
         new: false,
     };
-    let o = run_in(conn, &[save], Some(confirm)).await?.remove(0);
+    let o = run_in(conn, &[save], Some(confirm), &HashMap::new())
+        .await?
+        .remove(0);
     Ok((o.collection, o.preview))
 }
 
@@ -409,18 +411,227 @@ fn summarize(own: &SchemaDiff, reached: Vec<(String, Preview)>) -> Preview {
     }
 }
 
-/// `run_in`, in a transaction of its own: a write commits, a preview rolls back.
+/// `run_in`, in a transaction of its own: a write commits, a preview rolls back. A write's
+/// unique indexes are built first (`prebuild`), and dropped again if it doesn't commit. A
+/// write runs on a task of its own, so a caller giving up (a request's time limit, a client
+/// gone) can't stop it halfway: it commits, or gives back what it built, either way.
 async fn run(
     pool: &PgPool,
     saves: &[Save<'_>],
     write: Option<bool>,
 ) -> Result<Vec<Outcome>, ChangeError> {
-    let mut tx = pool.begin().await?;
-    let out = run_in(&mut tx, saves, write).await?;
-    if write.is_some() {
-        tx.commit().await?;
+    if write.is_none() {
+        let mut tx = pool.begin().await?;
+        return run_in(&mut tx, saves, None, &HashMap::new()).await;
     }
-    Ok(out)
+    let owned: Vec<(String, CollectionSchema, Renames, bool)> = saves
+        .iter()
+        .map(|s| {
+            (
+                s.slug.to_owned(),
+                s.schema.clone(),
+                s.renames.clone(),
+                s.new,
+            )
+        })
+        .collect();
+    let pool = pool.clone();
+    let change = tokio::spawn(async move {
+        let saves: Vec<Save> = owned
+            .iter()
+            .map(|(slug, schema, renames, new)| Save {
+                slug,
+                schema,
+                renames,
+                new: *new,
+            })
+            .collect();
+        let built = prebuild(&pool, &saves).await?;
+        let out = async {
+            let mut tx = pool.begin().await?;
+            let out = run_in(&mut tx, &saves, write, &built.ids).await?;
+            tx.commit().await?;
+            Ok(out)
+        }
+        .await;
+        match out {
+            Ok(_) => built.keep(),
+            Err(_) => built.discard().await,
+        }
+        out
+    });
+    change.await.unwrap_or_else(|e| match e.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        // Only a runtime shutting down cancels it.
+        Err(_) => Err(DbError::Sqlx(sqlx::Error::Protocol(
+            "the schema change was stopped as the server shut down".into(),
+        ))
+        .into()),
+    })
+}
+
+/// How long `prebuild` waits for another change's or build's locks before giving up with
+/// `indexes::BUSY`: inside a request's time limit.
+const PREBUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The unique indexes a write's change needs, built before its transaction by `prebuild`,
+/// with the index lock of every collection it reaches held, on one session, until this is
+/// kept or given up: until then no reconcile drops them as unwanted and no sweep as
+/// orphans. Dropped without `keep`, as by a run cut short, it drops what it built.
+#[derive(Default)]
+pub struct Prebuilt {
+    /// The ID each new collection is created with, which its indexes already name.
+    ids: HashMap<String, Uuid>,
+    /// The session holding the locks, and the indexes built on it.
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    built: Vec<String>,
+}
+
+impl Prebuilt {
+    /// Keeps the indexes, for a change that committed, and lets the locks go.
+    pub fn keep(mut self) {
+        self.built.clear();
+    }
+
+    /// Drops the indexes built, for a change that didn't commit. One left behind by a drop
+    /// that fails too is an orphan (for a new collection) or unwanted, and goes at the next
+    /// sweep or reconcile.
+    pub async fn discard(mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            drop_all(&mut conn, std::mem::take(&mut self.built)).await;
+        }
+    }
+}
+
+impl Drop for Prebuilt {
+    fn drop(&mut self) {
+        if self.built.is_empty() {
+            return;
+        }
+        let (Some(mut conn), Ok(runtime)) =
+            (self.conn.take(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let built = std::mem::take(&mut self.built);
+        runtime.spawn(async move { drop_all(&mut conn, built).await });
+    }
+}
+
+async fn drop_all(conn: &mut PgConnection, names: Vec<String>) {
+    for name in names {
+        let quoted = name.replace('"', "\"\"");
+        let sql = format!("DROP INDEX CONCURRENTLY IF EXISTS \"{quoted}\"");
+        if let Err(error) = concurrently(conn, sql, None).await {
+            tracing::warn!(%error, index = %name, "couldn't drop an index a change built; a reconcile or sweep will");
+        }
+    }
+}
+
+/// Builds the unique indexes `saves` will need, each with CREATE UNIQUE INDEX CONCURRENTLY,
+/// before the change's transaction: a plain build inside it would scan all of `documents`
+/// and hold back writes to every collection until it committed. A new collection's are
+/// built for the ID it will be created with, before it has a document; an existing one's
+/// on its documents as they are, the rewrite then keeping them unique. A build a duplicate
+/// fails is dropped, and the change, finding its index missing, is refused for duplicates.
+/// `Prebuilt::keep` it once the change commits. Only indexes on collections the change
+/// reaches, its own or through a shared block it saves, are built, all on one connection.
+pub async fn prebuild(pool: &PgPool, saves: &[Save<'_>]) -> Result<Prebuilt, DbError> {
+    let stored = crate::collections::list(pool).await?;
+    let saved = |slug: &str| saves.iter().find(|s| s.slug == slug);
+    let after = |slug: &str| {
+        saved(slug)
+            .map(|s| s.schema)
+            .or_else(|| stored.iter().map(|c| &c.schema.0).find(|c| c.slug == slug))
+    };
+    let mut ids = HashMap::new();
+    for s in saves.iter().filter(|s| s.new) {
+        ids.insert(s.slug.to_owned(), Uuid::now_v7());
+    }
+    let blocks: Vec<&str> = saves
+        .iter()
+        .filter(|s| s.schema.kind == CollectionKind::Block)
+        .map(|s| s.slug)
+        .collect();
+    let mut wanted: Vec<(Uuid, Vec<Wanted>)> = Vec::new();
+    let slugs = stored.iter().map(|c| c.schema.slug.as_str());
+    for slug in slugs.chain(ids.keys().map(String::as_str)) {
+        let Some(id) = ids
+            .get(slug)
+            .copied()
+            .or_else(|| stored.iter().find(|c| c.schema.slug == slug).map(|c| c.id))
+        else {
+            continue;
+        };
+        // A schema that doesn't expand is refused by the change itself.
+        let Some(Ok((schema, placed))) = after(slug).map(|s| s.expand_placed(after)) else {
+            continue;
+        };
+        let reached = placed.iter().any(|(_, b)| blocks.contains(&b.as_str()));
+        if schema.kind == CollectionKind::Block || !(saved(slug).is_some() || reached) {
+            continue;
+        }
+        let unique: Vec<Wanted> = wanted_indexes(id, &schema)
+            .into_iter()
+            .filter(|w| w.unique)
+            .collect();
+        if !unique.is_empty() {
+            wanted.push((id, unique));
+        }
+    }
+    // Locked in one order, so two changes never wait on each other.
+    wanted.sort_by_key(|(id, _)| *id);
+    let mut out = Prebuilt {
+        ids,
+        conn: None,
+        built: Vec::new(),
+    };
+    if wanted.is_empty() {
+        return Ok(out);
+    }
+    let until = Some(tokio::time::Instant::now() + PREBUILD_WAIT);
+    let conn = out.conn.insert(crate::indexes::session(pool).await?);
+    let built = &mut out.built;
+    let result = async {
+        for (id, _) in &wanted {
+            crate::indexes::take_lock(conn, *id, until).await?;
+        }
+        for (id, unique) in wanted {
+            let existing = existing_indexes(conn, id).await?;
+            for w in unique {
+                if existing.iter().any(|e| e.name == w.name && e.valid) {
+                    continue;
+                }
+                let drop = format!("DROP INDEX CONCURRENTLY IF EXISTS {}", w.name);
+                concurrently(conn, drop.clone(), until).await?;
+                let create = format!(
+                    "CREATE UNIQUE INDEX CONCURRENTLY {} {}",
+                    w.name, w.definition
+                );
+                // Counted before it's made, so a build that fails any way is given back.
+                built.push(w.name.clone());
+                match concurrently(conn, create, until).await {
+                    Ok(()) => {}
+                    // Left invalid: dropped, however long that waits, and the change refused
+                    // for its duplicates.
+                    Err(DbError::Sqlx(sqlx::Error::Database(e))) if e.is_unique_violation() => {
+                        concurrently(conn, drop, None).await?;
+                        built.pop();
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => Ok(out),
+        Err(e) => {
+            out.discard().await;
+            Err(e)
+        }
+    }
 }
 
 /// The whole change, in `tx`, left open for the caller. The API runs one too big for a
@@ -429,6 +640,7 @@ async fn run_in(
     tx: &mut PgConnection,
     saves: &[Save<'_>],
     write: Option<bool>,
+    ids: &HashMap<String, Uuid>,
 ) -> Result<Vec<Outcome>, ChangeError> {
     // Several saves name the one at fault; with one, the caller knows which.
     let named = saves.len() > 1;
@@ -454,6 +666,9 @@ async fn run_in(
         crate::auth::check_users_schema(s.schema).map_err(|e| own(s.slug, e))?;
         crate::folders::check_folders_schema(s.schema, s.new).map_err(|e| own(s.slug, e))?;
     }
+    // A change scans and rewrites every document it reaches, and builds unique indexes. It
+    // takes the Schemas ability, and one too big for a request runs on a job worker.
+    crate::unlimited(&mut *tx).await?;
     if write.is_some() {
         // Every schema save holds R42's lock to its commit (W1-R16), so what's read below
         // stays true until then: no other schema, shared block or role changes meanwhile.
@@ -488,7 +703,7 @@ async fn run_in(
             (None, true) => {
                 let now = OffsetDateTime::now_utc();
                 Collection {
-                    id: Uuid::now_v7(),
+                    id: ids.get(s.slug).copied().unwrap_or_else(Uuid::now_v7),
                     schema: Json(s.schema.clone()),
                     schema_version: 1,
                     created_at: now,
@@ -741,6 +956,18 @@ async fn run_in(
     // New ones first, so links into them are kept.
     for (i, s) in saves.iter().enumerate().filter(|(_, s)| s.new) {
         current[i] = crate::collections::insert(&mut *tx, current[i].id, s.schema).await?;
+        // Unique from its first write: another server can take one before the reconcile
+        // after commit. `prebuild` made the indexes; one missing means a shared block it
+        // uses changed in between, or the change wasn't prebuilt.
+        let expanded = lookup(s.slug).expect("a save is in the world");
+        let missing = unique_missing(&mut *tx, current[i].id, &expanded, &[]).await?;
+        if !missing.is_empty() {
+            return Err(DbError::Refused(format!(
+                "`{}` changed while it was being saved; save it again",
+                s.slug
+            ))
+            .into());
+        }
     }
 
     // Pass 2.
@@ -1098,14 +1325,26 @@ async fn rewrite(
                 .as_ref()
                 .map(|d| rewritten(part, links, d, Mode::Draft));
             if published != row.data || draft != row.draft {
-                sqlx::query!(
+                let result = sqlx::query!(
                     "UPDATE documents SET published = $2, draft = $3 WHERE id = $1",
                     row.id,
                     published.as_ref().map(Json) as _,
                     draft.as_ref().map(Json) as _,
                 )
                 .execute(&mut *conn)
-                .await?;
+                .await;
+                // A value that slipped past the scan meets the index `prebuild` made.
+                if let Err(sqlx::Error::Database(e)) = &result
+                    && e.is_unique_violation()
+                {
+                    let named = e.constraint().unwrap_or_default();
+                    let field = wanted_indexes(part.id, new)
+                        .into_iter()
+                        .find(|w| w.name == named)
+                        .map_or_else(String::new, |w| w.field);
+                    return Ok(Some(field));
+                }
+                result?;
             }
             // Trashed documents keep their old link rows; a restore re-syncs both copies.
             if row.live {
@@ -1166,35 +1405,31 @@ async fn rewrite(
         }
     }
 
-    // Build new unique indexes inside the transaction: a value that slipped past the scan
-    // (or arrived in between) rolls the whole change back instead of leaving a unique field
-    // without its constraint.
-    // NOTE: a plain CREATE INDEX blocks writes to `documents` while it builds; fine at
-    // today's sizes, revisit with the M4 job queue.
-    let existing = existing_indexes(&mut *conn, part.id).await?;
-    for w in wanted_indexes(part.id, new)
+    // Each unique index the change adds was built before this transaction (`prebuild`).
+    // One missing is one a duplicate failed, a value that slipped past the scan: the whole
+    // change rolls back rather than leave a unique field without its constraint.
+    let old = wanted_indexes(part.id, &part.old);
+    Ok(unique_missing(&mut *conn, part.id, new, &old)
+        .await?
         .into_iter()
-        .filter(|w| w.unique)
-    {
-        if existing.iter().any(|e| e.name == w.name && e.valid) {
-            continue;
-        }
-        if existing.iter().any(|e| e.name == w.name) {
-            ddl(&mut *conn, format!("DROP INDEX {}", w.name)).await?;
-        }
-        match ddl(
-            &mut *conn,
-            format!("CREATE UNIQUE INDEX {} {}", w.name, w.definition),
-        )
-        .await
-        {
-            Err(DbError::Sqlx(sqlx::Error::Database(e))) if e.is_unique_violation() => {
-                return Ok(Some(w.field));
-            }
-            result => result?,
-        }
-    }
-    Ok(None)
+        .next())
+}
+
+/// The fields of `schema`'s unique indexes, other than those in `had`, that `collection`
+/// doesn't have valid.
+async fn unique_missing(
+    conn: &mut PgConnection,
+    collection: Uuid,
+    schema: &CollectionSchema,
+    had: &[Wanted],
+) -> Result<Vec<String>, DbError> {
+    let existing = existing_indexes(&mut *conn, collection).await?;
+    Ok(wanted_indexes(collection, schema)
+        .into_iter()
+        .filter(|w| w.unique && !had.iter().any(|h| h.name == w.name))
+        .filter(|w| !existing.iter().any(|e| e.name == w.name && e.valid))
+        .map(|w| w.field)
+        .collect())
 }
 
 /// How a unique index sees a value: numbers by numeric value, so 1 and 1.0 collide.

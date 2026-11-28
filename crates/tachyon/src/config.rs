@@ -232,14 +232,61 @@ fn byte_size(text: &str) -> Option<u64> {
     n.checked_mul(unit).filter(|&b| b > 0)
 }
 
-/// Can files be made in `dir`? Creates it if missing.
+/// Can files be made in `dir`, and by nobody else? Creates it, private, if missing. Uploads
+/// are spooled here, so a spool another user can write to could have them read or swapped.
+/// A symbolic link is refused rather than followed, since what it points at can change.
 fn check_writable(dir: &std::path::Path) -> Result<(), String> {
     let bad =
         |e: std::io::Error| format!("uploads.temp_dir: can't write to {}: {e}", dir.display());
-    std::fs::create_dir_all(dir).map_err(bad)?;
-    let probe = dir.join(format!(".tachyon-probe-{}", std::process::id()));
-    std::fs::write(&probe, b"").map_err(bad)?;
-    std::fs::remove_file(&probe).map_err(bad)
+    let mut make = std::fs::DirBuilder::new();
+    make.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make.create(dir).map_err(bad)?;
+    let found = std::fs::symlink_metadata(dir).map_err(bad)?;
+    if found.file_type().is_symlink() {
+        return Err(format!(
+            "uploads.temp_dir: {} is a symbolic link; set temp_dir to the directory itself",
+            dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::mode(&found) & 0o022 != 0 {
+        return Err(format!(
+            "uploads.temp_dir: {} can be written by other users; run `chmod go-w {}` or set temp_dir to a private directory",
+            dir.display(),
+            dir.display()
+        ));
+    }
+    // A new file of a name nobody can guess, never one already there, nor through a link:
+    // it belongs to the user the server runs as, which std has no other way to ask.
+    let mut probe = std::fs::OpenOptions::new();
+    probe.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut probe, 0o600);
+    let name = {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        format!(".tachyon-probe-{:016x}", h.finish())
+    };
+    let path = dir.join(name);
+    let file = probe.open(&path).map_err(bad)?;
+    let me = file.metadata();
+    drop(file);
+    std::fs::remove_file(&path).map_err(bad)?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::uid(&me.map_err(bad)?)
+        != std::os::unix::fs::MetadataExt::uid(&found)
+    {
+        return Err(format!(
+            "uploads.temp_dir: {} belongs to another user; make it the server's own, or set temp_dir to a directory that is",
+            dir.display()
+        ));
+    }
+    #[cfg(not(unix))]
+    me.map_err(bad)?;
+    Ok(())
 }
 
 impl StorageSettings {
@@ -335,7 +382,11 @@ fn default_pool() -> u32 {
 /// Ten times Postgres's default `max_connections`: a bigger pool is a typo, not a plan.
 const MAX_POOL: u32 = 1000;
 
-/// `15m`, `12h`, `7d`: a whole number and a unit.
+/// The longest any duration setting may be. Each is added to the time now, in Rust or in
+/// Postgres, where a value near the limit of its type would overflow; nothing needs more.
+const MAX_DURATION_DAYS: u64 = 3650;
+
+/// `15m`, `12h`, `7d`: a whole number and a unit, at most `MAX_DURATION_DAYS`.
 fn duration(name: &str, text: &str) -> Result<Duration, String> {
     let bad = || {
         format!("{name}: `{text}` isn't a duration; use a number and s, m, h or d, like 15m or 7d")
@@ -346,15 +397,21 @@ fn duration(name: &str, text: &str) -> Result<Duration, String> {
     };
     let (number, unit) = t.split_at(last);
     let n: u64 = number.parse().map_err(|_| bad())?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86_400,
+    let unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
         _ => return Err(bad()),
     };
+    let secs = n.checked_mul(unit).ok_or_else(bad)?;
     if secs == 0 {
         return Err(bad());
+    }
+    if secs > MAX_DURATION_DAYS * 86_400 {
+        return Err(format!(
+            "{name}: `{text}` is too long; it can be at most {MAX_DURATION_DAYS}d"
+        ));
     }
     Ok(Duration::from_secs(secs))
 }
@@ -580,9 +637,9 @@ impl Config {
         })
     }
 
-    /// The database pool, `database_pool` connections at most.
-    pub fn pool_options(&self) -> PgPoolOptions {
-        PgPoolOptions::new().max_connections(self.database_pool)
+    /// `base` with at most `database_pool` connections.
+    pub fn pool_options(&self, base: PgPoolOptions) -> PgPoolOptions {
+        base.max_connections(self.database_pool)
     }
 
     /// Where people reach the CMS: `public_url`, else this machine on the listening port.
@@ -770,7 +827,7 @@ impl Config {
 #[cfg(test)]
 #[allow(clippy::result_large_err)] // figment::Jail closures return figment::Error
 mod tests {
-    use super::{Adapter, Config};
+    use super::{Adapter, Config, PgPoolOptions};
     use figment::Jail;
 
     fn load(toml: &str) -> Config {
@@ -862,6 +919,41 @@ mod tests {
                 .unwrap_err(),
             "auth.session_idle: `soon` isn't a duration; use a number and s, m, h or d, like 15m or 7d"
         );
+    }
+
+    #[test]
+    fn a_duration_too_long_to_hold_is_refused_not_wrapped() {
+        // Ten years is the most, in any unit; past it, adding one to the time is refused.
+        let ten_years = std::time::Duration::from_secs(3650 * 86_400);
+        for most in ["3650d", "87600h", "5256000m", "315360000s"] {
+            assert_eq!(super::duration("x", most).unwrap(), ten_years);
+        }
+        for longer in [
+            "3651d",
+            "87601h",
+            "5256001m",
+            "315360001s",
+            "213503982334601d",
+        ] {
+            assert_eq!(
+                super::duration("x", longer).unwrap_err(),
+                format!("x: `{longer}` is too long; it can be at most 3650d")
+            );
+        }
+        // The most of each unit that fits in a u64 of seconds, plus one, isn't a number of
+        // seconds at all.
+        for bigger in [
+            "213503982334602d",
+            "5124095576030432h",
+            "307445734561825861m",
+        ] {
+            assert_eq!(
+                super::duration("x", bigger).unwrap_err(),
+                format!(
+                    "x: `{bigger}` isn't a duration; use a number and s, m, h or d, like 15m or 7d"
+                )
+            );
+        }
     }
 
     #[test]
@@ -1059,27 +1151,43 @@ mod tests {
     #[test]
     fn the_pool_is_ten_unless_set_and_the_workers_fit_it() {
         let config = load("");
-        assert_eq!(config.pool_options().get_max_connections(), 10);
+        assert_eq!(
+            config
+                .pool_options(PgPoolOptions::new())
+                .get_max_connections(),
+            10
+        );
         assert_eq!(
             config.jobs_config(10).unwrap().workers,
             2,
             "the default workers fit the default pool"
         );
         let config = load("database_pool = 33\n[jobs]\nworkers = 16");
-        let pool = config.pool_options().get_max_connections();
+        let pool = config
+            .pool_options(PgPoolOptions::new())
+            .get_max_connections();
         assert_eq!(pool, 33);
         assert_eq!(config.jobs_config(pool).unwrap().workers, 16);
         let config = load("database_pool = 32\n[jobs]\nworkers = 16");
         assert_eq!(
             config
-                .jobs_config(config.pool_options().get_max_connections())
+                .jobs_config(
+                    config
+                        .pool_options(PgPoolOptions::new())
+                        .get_max_connections()
+                )
                 .unwrap_err(),
             "jobs.workers is 16, but the database pool has 32 connections; each worker can hold two and requests need one, so use at most 15 or raise database_pool to 33"
         );
         Jail::expect_with(|jail| {
             jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
             jail.set_env("TACHYON_DATABASE_POOL", "33");
-            assert_eq!(Config::load(None)?.pool_options().get_max_connections(), 33);
+            assert_eq!(
+                Config::load(None)?
+                    .pool_options(PgPoolOptions::new())
+                    .get_max_connections(),
+                33
+            );
             Ok(())
         });
     }
@@ -1261,6 +1369,59 @@ mod tests {
         // No public_url: the CMS is at localhost on its port.
         let default = "listen = \"127.0.0.1:3000\"\n[storage.r2]\nadapter = \"s3\"\nbucket = \"media\"\nregion = \"auto\"\npublic_url = \"http://localhost:3000/m\"\n";
         assert_eq!(uploads_with(default, &keys).unwrap_err(), refused);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_spool_is_private_to_the_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!("tachyon-spool-{}", std::process::id()));
+        let spool = root.join("spool");
+        super::check_writable(&spool).unwrap();
+        assert_eq!(mode(&spool), 0o700, "made for the server alone");
+
+        // One that others can write to could have files swapped under an upload.
+        for open in [0o770, 0o707, 0o777] {
+            std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(open)).unwrap();
+            let err = super::check_writable(&spool).unwrap_err();
+            assert!(
+                err.starts_with(&format!(
+                    "uploads.temp_dir: {} can be written by other users",
+                    spool.display()
+                )),
+                "{open:o}: {err}"
+            );
+        }
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::check_writable(&spool).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_spool_check_follows_no_links() {
+        let root = std::env::temp_dir().join(format!("tachyon-links-{}", std::process::id()));
+        let spool = root.join("spool");
+        super::check_writable(&spool).unwrap();
+        // A link to a private directory is still refused: what it points at can change.
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&spool, &link).unwrap();
+        let err = super::check_writable(&link).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "uploads.temp_dir: {} is a symbolic link; set temp_dir to the directory itself",
+                link.display()
+            )
+        );
+        // A link planted where an older server put its probe isn't followed.
+        let target = root.join("planted");
+        let planted = spool.join(format!(".tachyon-probe-{}", std::process::id()));
+        std::os::unix::fs::symlink(&target, &planted).unwrap();
+        super::check_writable(&spool).unwrap();
+        assert!(!target.exists(), "the probe wrote through a planted link");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

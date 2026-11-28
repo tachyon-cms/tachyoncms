@@ -896,7 +896,8 @@ async fn keys_stay_narrowed_by_scopes(pool: PgPool) {
         None,
     )
     .await;
-    assert_eq!(found.json["docs"], json!([]));
+    // Users are out of its scopes, so they read as a collection that isn't there.
+    assert_problem(&found, 400);
     assert_problem(&call(&read_posts, "GET", "/api/pages", None).await, 403);
     assert_problem(
         &call(&read_posts, "GET", &format!("/api/pages/{page}"), None).await,
@@ -1644,15 +1645,16 @@ async fn unreadable_fields_are_removed_everywhere(pool: PgPool) {
     assert_eq!(hidden_in_post(&deep.json["related"]), ALL_POST);
     assert_eq!(deep.json["related"]["author"]["salary"], 100);
 
-    // `select` asking for a hidden field gets nothing for it, not an error.
+    // `select` asking for a hidden field is told what a field that doesn't exist is told.
     let picked = get(
         &s.viewer,
         &format!("{one}?select[secret]=true&select[title]=true"),
     )
     .await;
-    assert_eq!(picked.status, 200, "{}", picked.json);
+    assert_problem(&picked, 400);
+    assert_eq!(picked.json["detail"], "select[secret]: unknown field");
+    let picked = get(&s.viewer, &format!("{one}?select[title]=true")).await;
     assert_eq!(picked.json["title"], "One");
-    assert!(picked.json.get("secret").is_none(), "{}", picked.json);
     let picked = get(&s.editor, &format!("{one}?select[secret]=true")).await;
     assert_eq!(picked.json["secret"], "s1");
 
@@ -1835,7 +1837,7 @@ async fn unreadable_fields_cant_be_filtered_or_sorted(pool: PgPool) {
     ];
     for (url, param) in probes {
         let res = get(&s.viewer, url).await;
-        assert_problem(&res, 403);
+        assert_problem(&res, 400);
         let detail = res.json["detail"].as_str().unwrap();
         assert!(detail.starts_with(param), "{url}: {detail}");
         // Editors can use every one of them.
@@ -1858,7 +1860,7 @@ async fn unreadable_fields_cant_be_filtered_or_sorted(pool: PgPool) {
     );
     assert_problem(
         &get(&s.viewer, "/api/posts?where[rank][gt]=nope").await,
-        403,
+        400,
     );
     assert_eq!(
         titles(
@@ -1877,6 +1879,136 @@ async fn unreadable_fields_cant_be_filtered_or_sorted(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_field_filters_like_one_that_isnt_there(pool: PgPool) {
+    let s = staff(&pool).await;
+    // People have no `secret` or `rank`, which posts hide from viewers; `nope` is nowhere.
+    let pairs = [
+        (
+            "/api/posts?where[secret][equals]=s1",
+            "/api/people?where[secret][equals]=s1",
+        ),
+        (
+            "/api/posts?where[rank][gt]=nope",
+            "/api/people?where[rank][gt]=nope",
+        ),
+        ("/api/posts?sort=-rank", "/api/people?sort=-rank"),
+        (
+            "/api/posts?where[author.salary][gt]=0",
+            "/api/posts?where[author.nope][gt]=0",
+        ),
+        (
+            "/api/posts?where[hiddenName][equals]=Ann",
+            "/api/posts?where[nope][equals]=Ann",
+        ),
+        (
+            "/api/people?joins[posts][where][secret][equals]=s1",
+            "/api/people?joins[posts][where][nope][equals]=s1",
+        ),
+        (
+            "/api/people?joins[posts][sort]=rank",
+            "/api/people?joins[posts][sort]=nope",
+        ),
+    ];
+    let names = ["secret", "rank", "salary", "hiddenName", "nope"];
+    same_answers(&s.viewer, &pairs, &names).await;
+}
+
+/// Asserts each pair, one naming something hidden and one something that isn't there, gets
+/// the same 400, byte for byte once each loses its own request ID and has the `names` it
+/// uses replaced.
+async fn same_answers(app: &Router, pairs: &[(&str, &str)], names: &[&str]) {
+    let named = |res: &Res, url: &str| {
+        let mut json = res.json.clone();
+        json.as_object_mut().unwrap().remove("requestId");
+        let mut body = json.to_string();
+        for name in names {
+            if url.contains(name) {
+                body = body.replace(name, "FIELD");
+            }
+        }
+        body
+    };
+    for (hidden, missing) in pairs {
+        let (h, m) = (get(app, hidden).await, get(app, missing).await);
+        assert_eq!(h.status, m.status, "{hidden}: {} / {}", h.json, m.json);
+        assert_problem(&h, 400);
+        assert_eq!(named(&h, hidden), named(&m, missing), "{hidden}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn what_the_caller_cant_read_is_never_reached_through(pool: PgPool) {
+    let s = staff(&pool).await;
+    let ed = json!({"read": {"role": "editor"}});
+    create(
+        &s.admin,
+        "/api/admin/collections",
+        json!({"slug": "slips", "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    create(
+        &s.admin,
+        "/api/admin/collections",
+        json!({"slug": "payroll", "access": ed, "fields": [
+            {"name": "amount", "type": "number"},
+            {"name": "slip", "type": "relationship", "relationTo": "slips"}
+        ]}),
+    )
+    .await;
+    let change = json!({"schema": {"slug": "slips", "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "payslip", "type": "relationship", "relationTo": "payroll"},
+        {"name": "who", "type": "relationship", "relationTo": ["people", "payroll"]},
+        {"name": "payrolls", "type": "join", "collection": "payroll", "on": "slip"}
+    ]}});
+    let res = send(
+        &s.admin,
+        "PUT",
+        "/api/admin/collections/slips",
+        Some(&change.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let viewer = signed_in(visitor(&pool).await, "vic@example.com").await;
+    let pairs = [
+        // A link into a collection they can't read, and a join field they can't.
+        (
+            "/api/slips?where[payslip.amount][equals]=1",
+            "/api/slips?where[payslip.nope][equals]=1",
+        ),
+        (
+            "/api/slips?where[payslip.amount][equals]=abc",
+            "/api/slips?where[payslip.nope][equals]=abc",
+        ),
+        (
+            "/api/slips?where[who.amount][equals]=1",
+            "/api/slips?where[who.nope][equals]=1",
+        ),
+        (
+            "/api/slips?joins[payrolls][where][amount][equals]=1",
+            "/api/slips?joins[payrolls][where][nope][equals]=1",
+        ),
+        (
+            "/api/slips?joins[payrolls][sort]=amount",
+            "/api/slips?joins[payrolls][sort]=nope",
+        ),
+        (
+            "/api/people?joins[edPosts][limit]=1",
+            "/api/people?joins[nope][limit]=1",
+        ),
+    ];
+    same_answers(&viewer, &pairs, &["amount", "edPosts", "nope"]).await;
+    // Through the readable side of a polymorphic link, filters still work.
+    let res = get(&viewer, "/api/slips?where[who.name][equals]=Ann").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // Editors reach all of it.
+    for (hidden, _) in &pairs {
+        let res = get(&s.editor, hidden).await;
+        assert!(res.status != 403, "{hidden}: {}", res.json);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn unwritable_fields_are_refused_by_name(pool: PgPool) {
     let s = staff(&pool).await;
     let refused = |res: Res, field: &str| {
@@ -1889,22 +2021,31 @@ async fn unwritable_fields_are_refused_by_name(pool: PgPool) {
         async move { send(&app, "POST", "/api/posts", Some(&body.to_string())).await }
     };
 
-    // Create: `secret` and `links.url` need Editors; `meta.note` has no create rule.
-    refused(
+    // Create: `secret` and `links.url` need Editors, who alone read them too, so to an
+    // Author they're fields that aren't there; `meta.note` has no create rule.
+    let unknown = |res: Res, path: &str| {
+        assert_problem(&res, 422);
+        assert_eq!(
+            res.json["errors"],
+            json!([{"path": path, "message": "unknown field"}]),
+            "{path}"
+        );
+    };
+    unknown(
         post(&s.author, json!({"title": "A", "secret": "x"})).await,
         "secret",
     );
-    refused(
+    unknown(
         post(&s.author, json!({"title": "A", "secret": null})).await,
         "secret",
     );
-    refused(
+    unknown(
         post(
             &s.author,
             json!({"title": "A", "links": [{"label": "a"}, {"url": "u"}]}),
         )
         .await,
-        "links.url",
+        "links.1.url",
     );
     let mine = id(&create(
         &s.author,
@@ -1927,31 +2068,31 @@ async fn unwritable_fields_are_refused_by_name(pool: PgPool) {
     );
 
     // Update: sending the field at all counts, even with the value it already has.
-    refused(
+    unknown(
         patch(&s.author, &mine, json!({"secret": "x"})).await,
         "secret",
     );
-    refused(
+    unknown(
         patch(&s.author, &mine, json!({"secret": "s3"})).await,
         "secret",
     );
-    refused(
+    unknown(
         patch(&s.author, &mine, json!({"meta": {"note": "x"}})).await,
         "meta.note",
     );
-    // Clearing the group, or replacing the list, would change what they can't.
-    refused(
-        patch(&s.author, &mine, json!({"meta": null})).await,
-        "meta.note",
-    );
+    // Clearing the group, or replacing the list, would change what they can't: refused,
+    // naming what they sent, not what's hidden inside it.
+    refused(patch(&s.author, &mine, json!({"meta": null})).await, "meta");
     refused(
         patch(&s.author, &mine, json!({"links": [{"label": "b"}]})).await,
-        "links.url",
+        "links",
     );
     refused(
         patch(&s.author, &mine, json!({"links": null})).await,
-        "links.url",
+        "links",
     );
+    let res = patch(&s.author, &mine, json!({"links": null})).await;
+    assert!(!res.json.to_string().contains("url"), "{}", res.json);
     // Nothing changed, and what they may change still can be.
     let ok = patch(
         &s.author,
@@ -1973,7 +2114,7 @@ async fn unwritable_fields_are_refused_by_name(pool: PgPool) {
     assert_eq!(ok.status, 200, "{}", ok.json);
     assert_eq!(ok.json["secret"], "y");
 
-    // Globals: only Admins may set the key.
+    // Globals: only Admins may set the key, which Editors can read, so it's named.
     refused(
         patch(&s.editor, "/api/globals/site", json!({"apiKey": "x"})).await,
         "apiKey",
@@ -1997,12 +2138,148 @@ async fn unwritable_fields_are_refused_by_name(pool: PgPool) {
 
     // Profiles: a Viewer can't give themselves a raise.
     let me = format!("/api/users/{}", s.viewer_id);
-    refused(patch(&s.viewer, &me, json!({"pay": 1000})).await, "pay");
+    unknown(patch(&s.viewer, &me, json!({"pay": 1000})).await, "pay");
     assert_eq!(
         patch(&s.viewer, &me, json!({"name": "Vic"})).await.status,
         200
     );
     assert_eq!(get(&s.admin, &me).await.json["pay"], 9);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn writing_a_hidden_field_reads_like_writing_one_that_isnt_there(pool: PgPool) {
+    let s = staff(&pool).await;
+    let mine = id(&create(&s.author, "/api/posts", json!({"title": "A"})).await);
+    let mine = format!("/api/posts/{mine}");
+    let body = |res: Res| {
+        let mut json = res.json;
+        json.as_object_mut().unwrap().remove("requestId");
+        (res.status, json.to_string())
+    };
+    // The same body, with the hidden name in one and a name nowhere in the other. Each
+    // also has a bad title, so the field's error sits among others as it would.
+    let pairs = [
+        (
+            json!({"title": 5, "secret": "x"}),
+            json!({"title": 5, "nope": "x"}),
+        ),
+        (
+            json!({"links": [{"label": "a"}, {"url": "u"}]}),
+            json!({"links": [{"label": "a"}, {"nope": "u"}]}),
+        ),
+        // A group's field Authors may set on create, but neither change nor read.
+        (
+            json!({"title": 5, "meta": {"topic": "t", "note": "n"}}),
+            json!({"title": 5, "meta": {"topic": "t", "nope": "n"}}),
+        ),
+    ];
+    for (hidden, missing) in pairs {
+        let (h, m) = (hidden.to_string(), missing.to_string());
+        let send_both = |method: &'static str, uri: String| {
+            let (author, h, m) = (s.author.clone(), h.clone(), m.clone());
+            async move {
+                let a = send(&author, method, &uri, Some(&h)).await;
+                let b = send(&author, method, &uri, Some(&m)).await;
+                (body(a), body(b))
+            }
+        };
+        let creates = !h.contains("note");
+        let methods = [("POST", "/api/posts".to_owned()), ("PATCH", mine.clone())];
+        for (method, uri) in methods
+            .into_iter()
+            .filter(|(m, _)| creates || *m == "PATCH")
+        {
+            let ((hs, hb), (ms, mb)) = send_both(method, uri).await;
+            // Replacing the list would change the hidden `url` in its rows: refused either
+            // way, naming only the list.
+            let replaces = method == "PATCH" && h.contains("links");
+            assert_eq!(hs, if replaces { 403 } else { 422 }, "{method} {h}: {hb}");
+            assert_eq!(
+                (
+                    hs,
+                    hb.replace("secret", "nope")
+                        .replace("1.url", "1.nope")
+                        .replace("meta.note", "meta.nope")
+                ),
+                (ms, mb),
+                "{method} {h}"
+            );
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_null_in_something_new_reads_like_any_other(pool: PgPool) {
+    let s = staff(&pool).await;
+    // In a new row, or a group not stored yet, a `null` sets nothing, whatever it names.
+    let cases = [
+        (
+            "POST",
+            json!({"title": "A", "links": [{"label": "a", "url": null}]}),
+            json!({"title": "A", "links": [{"label": "a", "bogus": null}]}),
+        ),
+        (
+            "PATCH",
+            json!({"meta": {"note": null}}),
+            json!({"meta": {"bogus": null}}),
+        ),
+    ];
+    for (method, hidden, missing) in cases {
+        let mut answers = Vec::new();
+        for body in [&hidden, &missing] {
+            let uri = match method {
+                "POST" => "/api/posts".to_owned(),
+                _ => format!(
+                    "/api/posts/{}",
+                    id(&create(&s.author, "/api/posts", json!({"title": "A"})).await)
+                ),
+            };
+            let res = send(&s.author, method, &uri, Some(&body.to_string())).await;
+            let mut json = res.json.clone();
+            for key in [
+                "requestId",
+                "id",
+                "createdAt",
+                "updatedAt",
+                "createdBy",
+                "updatedBy",
+            ] {
+                json.as_object_mut().unwrap().remove(key);
+            }
+            answers.push((res.status, json));
+        }
+        assert_eq!(answers[0], answers[1], "{method} {hidden}");
+        assert!(
+            answers[0].0.is_success(),
+            "{method} {hidden}: {:?}",
+            answers[0]
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_null_in_a_stored_group_reads_like_any_other(pool: PgPool) {
+    let s = staff(&pool).await;
+    // Authors may set `meta.note` when creating, but neither read nor change it after.
+    let mine = id(&create(
+        &s.author,
+        "/api/posts",
+        json!({"title": "A", "meta": {"topic": "t", "note": "n"}}),
+    )
+    .await);
+    let mine = format!("/api/posts/{mine}");
+    let answer = async |body: Value| {
+        let res = patch(&s.author, &mine, body).await;
+        let mut json = res.json.clone();
+        json.as_object_mut().unwrap().remove("requestId");
+        (res.status, json.to_string())
+    };
+    let hidden = answer(json!({"meta": {"note": null}})).await;
+    let missing = answer(json!({"meta": {"bogus": null}})).await;
+    assert_eq!(hidden.0, 422, "{}", hidden.1);
+    assert_eq!((hidden.0, hidden.1.replace("note", "bogus")), missing);
+    let stored = get(&s.admin, &mine).await.json;
+    assert_eq!(stored["meta"], json!({"topic": "t", "note": "n"}));
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -2043,7 +2320,7 @@ async fn virtual_fields_dont_read_hidden_fields(pool: PgPool) {
             all
         ]
     );
-    // Asking for them by name changes nothing.
+    // Asking for them by name changes nothing: the fields are readable, their sources aren't.
     let picked = get(
         &s.viewer,
         &format!(
@@ -2055,6 +2332,69 @@ async fn virtual_fields_dont_read_hidden_fields(pool: PgPool) {
     assert_eq!(picked.status, 200, "{}", picked.json);
     assert!(picked.json.get("authorSalary").is_none(), "{}", picked.json);
     assert!(picked.json.get("hiddenName").is_none(), "{}", picked.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn select_and_populate_name_nothing_the_caller_cant_read(pool: PgPool) {
+    let s = staff(&pool).await;
+    create(
+        &s.admin,
+        "/api/admin/collections",
+        json!({"slug": "payroll", "access": {"read": {"role": "editor"}}, "fields": [
+            {"name": "amount", "type": "number"}
+        ]}),
+    )
+    .await;
+    let viewer = signed_in(visitor(&pool).await, "vic@example.com").await;
+    let one = format!("/api/posts/{}", s.p1);
+    // Each pair reads the same: one names something hidden, the other something that isn't
+    // there at all.
+    let pairs = [
+        (
+            "payroll",
+            "nopes",
+            "populate[{}][amount]=true",
+            "populate[{}]: no such collection",
+        ),
+        (
+            "salary",
+            "nope",
+            "populate[people][{}]=true",
+            "populate[people][{}]: unknown field",
+        ),
+        (
+            "secret",
+            "nope",
+            "populate[posts][{}]=true",
+            "populate[posts][{}]: unknown field",
+        ),
+        (
+            "rank",
+            "nope",
+            "select[{}]=true",
+            "select[{}]: unknown field",
+        ),
+        (
+            "note",
+            "nope",
+            "select[meta][{}]=true",
+            "select[meta][{}]: unknown field",
+        ),
+    ];
+    for (hidden, missing, query, detail) in pairs {
+        for name in [hidden, missing] {
+            let q = query.replace("{}", name);
+            for url in [format!("{one}?{q}"), format!("/api/posts?{q}")] {
+                let res = get(&viewer, &url).await;
+                assert_problem(&res, 400);
+                assert_eq!(res.json["detail"], detail.replace("{}", name), "{url}");
+            }
+        }
+        let hidden = query.replace("{}", hidden);
+        // Editors may name what they can read.
+        let res = get(&s.editor, &format!("{one}?{hidden}")).await;
+        assert_eq!(res.status, 200, "{hidden}: {}", res.json);
+    }
 }
 
 /// Stores `value` at `key` in document `id` behind the API's back, as bad data would be.
@@ -2193,13 +2533,15 @@ fn went_through(res: &Res) -> bool {
 }
 
 /// `went_through` for a write of one field, where a join or virtual field's "can't be set"
-/// 422 is a refusal too.
+/// 422 is a refusal too, as is the "unknown field" one a field the caller can't read gets.
 fn wrote(res: &Res) -> bool {
     let unsettable = res.status == 422
         && res.json["errors"].as_array().is_some_and(|errors| {
             errors.iter().all(|e| {
                 let m = e["message"].as_str().unwrap_or_default();
-                m.ends_with("it can't be set") || m.ends_with("set that instead")
+                m.ends_with("it can't be set")
+                    || m.ends_with("set that instead")
+                    || m == "unknown field"
             })
         });
     !unsettable && went_through(res)
@@ -3390,7 +3732,7 @@ async fn linked_profiles_read_like_content(pool: PgPool) {
         let url = "/api/posts?where[author.name][equals]=Ada";
         assert_eq!(titles(&get(&app, url).await), ["p1"], "{who}");
         let url = "/api/posts?where[author.salary][equals]=100";
-        assert_problem(&get(&app, url).await, 403);
+        assert_problem(&get(&app, url).await, 400);
     }
 
     // `/api/access` says the same: a profile reads, its Admin-only field doesn't.
@@ -3632,8 +3974,14 @@ async fn rich_text_links_respect_read_rules(pool: PgPool) {
         .await,
         400,
     );
+    // Through a row's link into a collection the viewer can't read: as if it didn't exist.
     let probe = "/api/pages?where[layout.who.title][equals]=Classified";
-    assert_eq!(titles(&get(&viewer, probe).await), Vec::<String>::new());
+    let res = get(&viewer, probe).await;
+    assert_problem(&res, 400);
+    assert_eq!(
+        res.json["detail"],
+        "where[layout.who.title][equals]: `layout.who.title`: collection `secrets` doesn't exist"
+    );
     assert_eq!(titles(&get(&editor, probe).await), ["R"]);
 
     // Its references are as hidden as it is; the editor sees every link.
@@ -3797,13 +4145,14 @@ async fn field_rules_cover_blocks_and_rich_text(pool: PgPool) {
     }
     assert_eq!(doc["layout"][1]["secret"], "public");
 
-    // Filtering on what's hidden is a 403 that names the parameter, at the top or in rows.
+    // Filtering on what's hidden is a 400, as for a field that isn't there, at the top or
+    // in rows.
     for (param, name) in [
         ("where[notes][exists]=true", "notes"),
         ("where[layout.secret][equals]=hush3", "layout.secret"),
     ] {
         let res = get(&viewer, &format!("/api/pages?{param}")).await;
-        assert_problem(&res, 403);
+        assert_problem(&res, 400);
         let detail = res.json["detail"].as_str().unwrap();
         assert!(detail.contains(name), "{detail}");
         assert_eq!(

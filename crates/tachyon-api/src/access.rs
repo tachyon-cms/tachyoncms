@@ -14,12 +14,15 @@ use axum::http::request::Parts;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use tachyon_core::access::{
-    Caller, Compiled, Rule, compile, field_answers, has_blocks, path_exists, readable_fields,
-    readable_rows, strip_to, unwritable, visible_errors,
+    Caller, Compiled, Rule, UNKNOWN_MARK, compile, field_answers, has_blocks, mark_unknown,
+    path_exists, readable_fields, readable_rows, strip_to, unwritable, visible_errors,
 };
 use tachyon_core::auth::{Action, Decision, Scope, decide, decide_anonymous, scopes_allow};
 use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
-use tachyon_core::{CollectionKind, CollectionSchema, FOLDERS, Field};
+use tachyon_core::validate::Mode;
+use tachyon_core::{
+    CollectionKind, CollectionSchema, FOLDERS, Field, FieldError, merged, validate_document_in,
+};
 use tachyon_db::DbError;
 use tachyon_db::auth::USERS;
 use tachyon_db::collections::Collection;
@@ -182,27 +185,75 @@ pub(crate) fn hide_errors(
     }
 }
 
-/// A 403 naming each field in `input` that `caller` may not write with `action`, over
-/// `existing` (the stored document) when it's known.
+/// Refuses a write of `input` naming fields `caller` may not write with `action`, over
+/// `existing` (the stored document) when it's known: a 403 naming those they can read. One
+/// they can't read either is answered as validation answers a key naming no field, the same
+/// 422 byte for byte, so nothing says it's there; validated in `mode`, as the write would be.
+/// One they didn't send, but that replacing a group or list would change, is a 403 naming
+/// what they sent.
 pub(crate) fn refuse_fields(
     c: &Collection,
     input: &Value,
     action: Action,
     caller: &Caller,
     existing: Option<&Map<String, Value>>,
+    mode: Mode,
 ) -> Result<(), ApiError> {
     let Value::Object(input) = input else {
         return Ok(());
     };
-    let refused = unwritable(c.schema.data(), input, action, caller, existing);
+    let data = c.schema.data();
+    let refused = unwritable(data, input, action, caller, existing);
     if refused.is_empty() {
         return Ok(());
     }
-    let names: Vec<String> = refused.iter().map(|p| format!("`{p}`")).collect();
-    Err(ApiError::Forbidden(format!(
-        "You don't have permission to write {}.",
-        names.join(", ")
-    )))
+    // Judged as if each hidden key sent were one naming no field, as a caller who can't
+    // read them would expect: what's still refused then is refused either way.
+    let mut marked = input.clone();
+    mark_unknown(data, &mut marked, action, caller);
+    let mut names = Vec::new();
+    // Names the caller reads somewhere, in any block type, give nothing away.
+    let rows = readable_rows(data, caller);
+    for p in unwritable(data, &marked, action, caller, existing) {
+        // A hidden field is never named: the top-level field sent stands for it.
+        let name = match path_exists(&rows, &p) {
+            true => p,
+            false => p.split('.').next().unwrap_or(&p).to_owned(),
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if !names.is_empty() {
+        let names: Vec<String> = names.iter().map(|p| format!("`{p}`")).collect();
+        return Err(ApiError::Forbidden(format!(
+            "You don't have permission to write {}.",
+            names.join(", ")
+        )));
+    }
+    let marked = Value::Object(marked);
+    let errors = validate_document_in(mode, data, &marked, existing)
+        .err()
+        .unwrap_or_default();
+    if errors.is_empty() {
+        // Validation dropped every hidden key, as it drops any `null` in a new row or a
+        // group not yet stored: one there sets nothing, so the write goes ahead as it would
+        // with a key naming no field. A `null` anywhere else is reported, so isn't here.
+        return Ok(());
+    }
+    let doc = merged(data, &marked, existing);
+    match hide_errors(c, ApiError::Validation(errors), caller, Some(&doc)) {
+        ApiError::Validation(errors) => Err(ApiError::Validation(
+            errors
+                .into_iter()
+                .map(|e| FieldError {
+                    path: e.path.replace(UNKNOWN_MARK, ""),
+                    ..e
+                })
+                .collect(),
+        )),
+        e => Err(e),
+    }
 }
 
 /// A filter that matches nothing.
@@ -433,12 +484,14 @@ impl Access {
         }
     }
 
-    /// Another collection's schema as the caller can read it, for filters through links.
+    /// Another collection's schema as the caller can read it, for filters through links;
+    /// `None` for one they can't read at all, as for one that doesn't exist.
     pub(crate) fn lookup(&self, slug: &str) -> Option<CollectionSchema> {
         let c = self
             .schemas
             .get(slug)
-            .filter(|c| c.schema.kind == CollectionKind::Collection)?;
+            .filter(|c| c.schema.kind == CollectionKind::Collection)
+            .filter(|c| self.linked_of(c).is_some())?;
         Some(match self.pruned(&c) {
             Some(schema) => (*schema).clone(),
             None => c.schema.0.clone(),
@@ -465,7 +518,13 @@ impl Access {
         action: Action,
         existing: Option<&Map<String, Value>>,
     ) -> Result<(), ApiError> {
-        refuse_fields(c, input, action, &self.caller(), existing)
+        // Validated as the write will be (`write_copy`): its draft leniently, what's
+        // published in full.
+        let mode = match c.schema.drafts() {
+            true => Mode::Draft,
+            false => Mode::Full,
+        };
+        refuse_fields(c, input, action, &self.caller(), existing, mode)
     }
 
     /// The role default, narrowed by a key's scopes when `scoped`; otherwise what a key's
@@ -1123,7 +1182,8 @@ impl Access {
     /// the trash; a global, whose existence isn't secret, is refused with a 403 (Ruling
     /// T5-5), even before it's saved when a rule limits the caller. Answers whether they may
     /// also read the versions that were drafts, which takes `readDrafts` on the document too
-    /// (Ruling T5-3).
+    /// (Ruling T5-3); where it doesn't, the published copy is judged as well, since only what
+    /// was published is shown.
     pub(crate) async fn versions_of(
         &self,
         pool: &PgPool,
@@ -1136,36 +1196,48 @@ impl Access {
         // A rule could refuse even what isn't saved yet, so a global it limits is refused,
         // saved or not; only a global nothing limits can be missing, a 404.
         let limited = versions.filter.is_some();
-        let one = HashMap::from([(c.id, versions)]);
-        if get_many_readable(pool, &[id], &one).await?.is_empty() {
+        let refused = async || {
             // Saved in any copy counts: a global never published, or taken down, is still known.
             let saved = async |copy| documents::get(pool, c.id, id, copy).await.is_ok();
             let known = global
                 && (limited
                     || (c.schema.drafts() && saved(DocCopy::Draft).await)
                     || saved(DocCopy::Published).await);
-            return Err(if known {
-                self.refuse()
-            } else {
-                ApiError::NotFound
-            });
+            match known {
+                true => self.refuse(),
+                false => ApiError::NotFound,
+            }
+        };
+        let found = async |versions: &Readable| -> Result<bool, ApiError> {
+            let one = HashMap::from([(c.id, versions.clone())]);
+            Ok(!get_many_readable(pool, &[id], &one).await?.is_empty())
+        };
+        if !found(&versions).await? {
+            return Err(refused().await);
         }
         // Without drafts, every version is of what was published; judged on the published
         // copy, the caller may not read drafts.
         if copy == DocCopy::Published {
             return Ok(!c.schema.drafts());
         }
-        let Some(drafts) = self.draft_readable(c, read) else {
-            return Ok(false);
-        };
         // The draft was just found, so only a filter or an owner can still hide it. Not
         // folded into the query above: each takes one readable per collection, and these
         // two judge the same copy by different rules.
-        if drafts.filter.is_none() && drafts.owner.is_none() {
-            return Ok(true);
+        let drafts = match self.draft_readable(c, read) {
+            None => false,
+            Some(d) if d.filter.is_none() && d.owner.is_none() => true,
+            Some(d) => found(&d).await?,
+        };
+        // Without this draft's history they're shown what was published, so that copy must
+        // pass the same rules: one taken down, never published or failing them is hidden.
+        let published = Readable {
+            copy: DocCopy::Published,
+            ..versions
+        };
+        if !drafts && !found(&published).await? {
+            return Err(refused().await);
         }
-        let one = HashMap::from([(c.id, drafts)]);
-        Ok(!get_many_readable(pool, &[id], &one).await?.is_empty())
+        Ok(drafts)
     }
 
     /// What reading the past versions of a document of `c` runs under, before any document

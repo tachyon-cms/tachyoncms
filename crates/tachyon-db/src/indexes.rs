@@ -1,8 +1,9 @@
 //! Per-collection expression indexes. DDL can't take bind parameters, so the statements are
 //! built from schema-validated field names (re-checked inside `field_expr`) and a `Uuid`.
 
+use sqlx::pool::PoolConnection;
 use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres};
 use tachyon_core::CollectionSchema;
 use tachyon_core::query::{ValueKind, value_kind};
 use uuid::Uuid;
@@ -127,16 +128,127 @@ impl Wanted {
 /// Only touches indexes it names itself. A per-collection advisory lock stops two servers
 /// reconciling at once, and the schema is read inside that lock so the newest one wins.
 pub async fn reconcile_indexes(pool: &PgPool, collection_id: Uuid) -> Result<(), DbError> {
-    let key = i64::from_le_bytes(collection_id.as_bytes()[..8].try_into().expect("8 bytes"));
+    let mut conn = locked(pool, collection_id).await?;
+    reconcile_locked(&mut conn, collection_id).await
+}
+
+fn lock_key(collection_id: Uuid) -> i64 {
+    i64::from_le_bytes(collection_id.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+/// A connection of its own holding `collection_id`'s index lock, which a reconcile and a
+/// schema change's builds (`schema_change::prebuild`) take. The lock is the session's, so
+/// the connection ends when dropped, never going back to the pool still holding it, and its
+/// statements may run as long as an index build takes: CREATE INDEX CONCURRENTLY runs
+/// outside a transaction, so the limit is lifted for the session, which ends with it.
+pub(crate) async fn locked(
+    pool: &PgPool,
+    collection_id: Uuid,
+) -> Result<PoolConnection<Postgres>, DbError> {
+    let mut conn = session(pool).await?;
+    take_lock(&mut conn, collection_id, None).await?;
+    Ok(conn)
+}
+
+/// A connection of its own for index work: ended when dropped, so the advisory locks it
+/// takes end with it, and with no statement limit, so a build can take as long as it takes.
+pub(crate) async fn session(pool: &PgPool) -> Result<PoolConnection<Postgres>, DbError> {
     let mut conn = pool.acquire().await?;
-    sqlx::query!("SELECT pg_advisory_lock($1)", key)
+    conn.close_on_drop();
+    sqlx::query("SET statement_timeout = 0")
+        .execute(&mut *conn)
+        .await?;
+    Ok(conn)
+}
+
+/// What a schema change answers when another holds what it needs past its wait.
+pub const BUSY: &str = "another schema change or index build is running; try again in a moment";
+
+/// Takes `collection_id`'s index lock on `conn`'s session, giving up with `BUSY` at
+/// `until`. A session may hold several, so one connection serves every collection a
+/// change reaches.
+pub(crate) async fn take_lock(
+    conn: &mut PgConnection,
+    collection_id: Uuid,
+    until: Option<tokio::time::Instant>,
+) -> Result<(), DbError> {
+    take(conn, lock_key(collection_id), until).await
+}
+
+/// Takes the session advisory lock `key`, trying again until it's free rather than waiting
+/// in a statement: a statement waiting holds a snapshot, which a concurrent index build
+/// waits out, while the build's session may hold the lock it waits for.
+async fn take(
+    conn: &mut PgConnection,
+    key: i64,
+    until: Option<tokio::time::Instant>,
+) -> Result<(), DbError> {
+    loop {
+        let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut *conn)
+            .await?;
+        if taken {
+            return Ok(());
+        }
+        if until.is_some_and(|u| tokio::time::Instant::now() >= u) {
+            return Err(DbError::Refused(BUSY.into()));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Drops indexes this module named for a collection that doesn't exist: ones a schema
+/// change built for a new collection before it was cut short. One still being made holds
+/// its collection's lock, so it's left alone.
+pub async fn drop_orphans(pool: &PgPool) -> Result<(), DbError> {
+    let orphans = sqlx::query!(
+        r#"SELECT c.relname AS "name!",
+                  substring(pg_get_expr(i.indpred, i.indrelid)
+                            FROM 'collection_id = ''([0-9a-f-]{36})''::uuid')::uuid AS "collection"
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indexrelid
+           WHERE i.indrelid = 'documents'::regclass
+             AND left(c.relname, 13) IN ('documents_uq_', 'documents_ix_')"#,
+    )
+    .fetch_all(pool)
+    .await?;
+    for o in orphans {
+        let Some(collection) = o.collection else {
+            continue;
+        };
+        let gone = sqlx::query_scalar!(
+            r#"SELECT NOT EXISTS (SELECT 1 FROM collections WHERE id = $1) AS "gone!""#,
+            collection
+        )
+        .fetch_one(pool)
+        .await?;
+        if !gone {
+            continue;
+        }
+        let mut conn = session(pool).await?;
+        let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(lock_key(collection))
+            .fetch_one(&mut *conn)
+            .await?;
+        // Looked at again under the lock: a create may have committed in between.
+        let gone = sqlx::query_scalar!(
+            r#"SELECT NOT EXISTS (SELECT 1 FROM collections WHERE id = $1) AS "gone!""#,
+            collection
+        )
         .fetch_one(&mut *conn)
         .await?;
-    let result = reconcile_locked(&mut conn, collection_id).await;
-    sqlx::query!("SELECT pg_advisory_unlock($1)", key)
-        .fetch_one(&mut *conn)
-        .await?;
-    result
+        if free && gone {
+            let quoted = o.name.replace('"', "\"\"");
+            concurrently(
+                &mut conn,
+                format!("DROP INDEX CONCURRENTLY IF EXISTS \"{quoted}\""),
+                None,
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn reconcile_locked(conn: &mut PgConnection, collection_id: Uuid) -> Result<(), DbError> {
@@ -154,9 +266,10 @@ async fn reconcile_locked(conn: &mut PgConnection, collection_id: Uuid) -> Resul
     for index in &existing {
         if !index.valid || !wanted.iter().any(|w| w.name == index.name) {
             let quoted = index.name.replace('"', "\"\"");
-            ddl(
+            concurrently(
                 &mut *conn,
                 format!("DROP INDEX CONCURRENTLY IF EXISTS \"{quoted}\""),
+                None,
             )
             .await?;
         }
@@ -164,12 +277,13 @@ async fn reconcile_locked(conn: &mut PgConnection, collection_id: Uuid) -> Resul
     for w in wanted {
         if !existing.iter().any(|i| i.name == w.name && i.valid) {
             let unique = if w.unique { "UNIQUE " } else { "" };
-            ddl(
+            concurrently(
                 &mut *conn,
                 format!(
                     "CREATE {unique}INDEX CONCURRENTLY {} {}",
                     w.name, w.definition
                 ),
+                None,
             )
             .await?;
         }
@@ -204,4 +318,25 @@ pub(crate) async fn existing_indexes(
 pub(crate) async fn ddl(conn: &mut PgConnection, sql: String) -> Result<(), DbError> {
     sqlx::query(AssertSqlSafe(sql)).execute(&mut *conn).await?;
     Ok(())
+}
+
+/// Held around each concurrent build or drop on `documents`. Two at once, even for different
+/// collections, can deadlock: each waits out the other's transaction. They take turns on
+/// the table anyway, so nothing is lost by queueing here.
+const BUILDING: i64 = 0x7461_6368_7969_6478;
+
+/// `ddl` for a `CREATE` or `DROP INDEX CONCURRENTLY`, one at a time across every server.
+/// The wait for its turn ends at `until`, with `BUSY`.
+pub(crate) async fn concurrently(
+    conn: &mut PgConnection,
+    sql: String,
+    until: Option<tokio::time::Instant>,
+) -> Result<(), DbError> {
+    take(&mut *conn, BUILDING, until).await?;
+    let result = ddl(&mut *conn, sql).await;
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(BUILDING)
+        .execute(&mut *conn)
+        .await?;
+    result
 }

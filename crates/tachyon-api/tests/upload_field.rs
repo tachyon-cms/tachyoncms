@@ -322,10 +322,10 @@ async fn filters_through_upload(pool: PgPool) {
     let viewer = signed_in(router(&pool, &d).await, "viewer@example.com").await;
     let hidden = send(&viewer, "GET", image, None).await;
     let missing = send(&viewer, "GET", nothing, None).await;
+    // Media they can't read is, to a filter, a collection that isn't there.
     assert_eq!(hidden.status, missing.status);
-    assert_eq!(hidden.json, missing.json);
-    assert_eq!(hidden.status, 200, "{}", hidden.json);
-    assert_eq!(hidden.json["docs"], json!([]));
+    assert_eq!(hidden.json["detail"], missing.json["detail"]);
+    assert_eq!(hidden.status, 400, "{}", hidden.json);
 }
 
 /// `posts` with a filtered `cover`, a filtered list `images`, a filtered polymorphic

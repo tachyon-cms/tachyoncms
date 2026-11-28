@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::Context;
 
 use clap::{Parser, Subcommand};
+use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
 use config::Config;
@@ -95,8 +96,15 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => None,
     };
+    // Serving, Postgres cancels a statement a little after its request has given up on it.
+    let base = match cli.command {
+        Command::Serve => {
+            tachyon_db::serving_pool(tachyon_api::REQUEST_TIMEOUT + Duration::from_secs(5))
+        }
+        _ => PgPoolOptions::new(),
+    };
     let pool = config
-        .pool_options()
+        .pool_options(base)
         .connect(&config.database_url)
         .await
         .with_context(|| {
@@ -105,7 +113,15 @@ async fn main() -> anyhow::Result<()> {
                 database_location(&config.database_url)
             )
         })?;
-    tachyon_db::MIGRATOR.run(&pool).await?;
+    {
+        // A migration may rewrite a big table; the connection, unlimited, ends after it.
+        let mut conn = pool.acquire().await?;
+        conn.close_on_drop();
+        sqlx::query("SET statement_timeout = 0")
+            .execute(&mut *conn)
+            .await?;
+        tachyon_db::MIGRATOR.run(&mut *conn).await?;
+    }
 
     match cli.command {
         Command::Serve => {

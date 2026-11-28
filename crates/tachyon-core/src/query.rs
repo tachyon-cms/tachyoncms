@@ -866,9 +866,12 @@ fn resolve(
                     ..hops
                 };
                 let mut found: Option<(String, Target, Option<Field>)> = None;
+                // A target the caller can't read is left out, as one that doesn't exist; one
+                // that doesn't exist is only an error when no target is left.
                 for slug in relation_to.targets() {
-                    let target = lookup(slug)
-                        .ok_or_else(|| format!("`{full}`: collection `{slug}` doesn't exist"))?;
+                    let Some(target) = lookup(slug) else {
+                        continue;
+                    };
                     let data = target.data();
                     let linked = Scope {
                         root: data,
@@ -893,7 +896,10 @@ fn resolve(
                         found = Some((slug.to_owned(), inner, field));
                     }
                 }
-                let (_, inner, field) = found.expect("a relationship has at least one target");
+                let Some((_, inner, field)) = found else {
+                    let slug = relation_to.targets()[0];
+                    return Err(format!("`{full}`: collection `{slug}` doesn't exist"));
+                };
                 return Ok((
                     Target::Via {
                         link: path,
