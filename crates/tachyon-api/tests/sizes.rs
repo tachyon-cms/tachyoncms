@@ -1376,3 +1376,62 @@ async fn a_restored_files_sizes_keep_clear_of_other_files(pool: PgPool) {
     let (status, _, body) = fetch(&app, &squatter.json["url"]).await;
     assert_eq!((status, body), (StatusCode::OK, small));
 }
+
+/// Sessions of this test's database waiting on a lock.
+async fn lock_waiters(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restore_racing_a_size_job_never_deadlocks(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated(&pool, &d).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({}),
+    )
+    .await;
+    let image = png(fixtures::gradient(200, 100));
+    let first = post(&app, "/api/images", &image, "a.png", None).await;
+    let id = first.json["id"].as_str().unwrap().to_owned();
+    until_waiting(&gate, 1).await;
+    ok(&app, "DELETE", &format!("/api/images/{id}"), None).await;
+    // The document held, the restore queues on it first, then the job's write behind it.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM documents WHERE id = $1 FOR UPDATE")
+        .bind(id.parse::<Uuid>().unwrap())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let restore = {
+        let (app, uri) = (app.clone(), format!("/api/images/trash/{id}/restore"));
+        tokio::spawn(async move { send(&app, "POST", &uri, None).await })
+    };
+    until("the restore waits", async || lock_waiters(&pool).await >= 1).await;
+    gate.open.send_replace(true);
+    until("the job waits too", async || lock_waiters(&pool).await >= 2).await;
+    hold.commit().await.unwrap();
+    let res = restore.await.unwrap();
+    assert_eq!(res.status, 200, "{}", res.json);
+    until("the job is done", async || {
+        jobs_in(&pool, "done").await == 1
+    })
+    .await;
+    let errors: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT last_error FROM jobs WHERE kind = 'image_sizes'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(
+        errors.iter().flatten().all(|e| !e.contains("deadlock")),
+        "{errors:?}"
+    );
+}

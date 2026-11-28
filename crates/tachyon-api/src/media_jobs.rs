@@ -483,19 +483,19 @@ impl Write<'_> {
             }
             let names: Vec<String> = objects.iter().map(|(n, _, _)| n.clone()).collect();
             let mut tx = pool.begin().await.map_err(retry)?;
-            // Before the file's lock, as an upload takes the numbering lock before its rows.
-            // Taken since they were picked: stored again under free ones.
+            let file = locked(&mut tx, self.c, id).await?;
+            // Renamed by a restore since: stored again under the new names.
+            if file.filename != self.filename {
+                self.filename = file.filename;
+                continue;
+            }
+            // The numbering lock after the rows, in the order `files` sets out. Taken since
+            // they were picked: stored again under free ones.
             if !files::names_taken_in(&mut tx, id, &names)
                 .await
                 .map_err(retry)?
                 .is_empty()
             {
-                continue;
-            }
-            let file = locked(&mut tx, self.c, id).await?;
-            // Renamed by a restore since: stored again under the new names.
-            if file.filename != self.filename {
-                self.filename = file.filename;
                 continue;
             }
             files::fill_size_in(&mut tx, id, name, &entry, &names)

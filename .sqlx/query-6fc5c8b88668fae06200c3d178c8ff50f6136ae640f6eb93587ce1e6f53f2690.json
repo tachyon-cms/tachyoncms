@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM files\n             WHERE tenant_id = $1 AND collection_id = $2 AND document_id = $3\n               AND state = 'pending' AND issued_to = $4 AND issued_key IS NOT DISTINCT FROM $5\n             ORDER BY id FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6fc5c8b88668fae06200c3d178c8ff50f6136ae640f6eb93587ce1e6f53f2690"
+}

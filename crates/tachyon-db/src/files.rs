@@ -7,6 +7,18 @@
 //! `versions.file_id`, trashed documents included. Each write that drops a reference passes
 //! the old file to `release_in`, which turns it `gone` and queues its cleanup once nothing
 //! points at it.
+//!
+//! Lock order, for every transaction that takes the numbering lock of a collection and
+//! scope (`free_name`, `names_taken_in`): the documents' rows, then the files' rows, then
+//! the numbering locks in scope order. Rows written after a numbering lock are only those
+//! of the documents and files already held, the versions of those files, a new file's own
+//! row and the jobs queued; whoever else locks those versions (a size job) holds the
+//! document first, so waits before it. A trash restore (`renumber_in`) locks the
+//! document, then its files, then numbers; a size job
+//! locks the documents, versions and file (`lock_for_size_in`) before `names_taken_in`; a
+//! claim (`settle_in`) locks its pending file first; `issue` locks the pending files it
+//! may give up first; `reserve` locks no row. Document writes, deletes and folder moves
+//! take no numbering lock.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -386,6 +398,23 @@ pub async fn issue(
     .await?
     .into_iter()
     .collect();
+    // The files this may give up, locked before the numbering lock, as a claim (`settle_in`)
+    // takes them.
+    if let Some(document) = f.document {
+        sqlx::query!(
+            "SELECT id FROM files
+             WHERE tenant_id = $1 AND collection_id = $2 AND document_id = $3
+               AND state = 'pending' AND issued_to = $4 AND issued_key IS NOT DISTINCT FROM $5
+             ORDER BY id FOR UPDATE",
+            DEFAULT_TENANT,
+            f.collection_id,
+            document,
+            user,
+            key,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+    }
     let row = reserve_in(&mut tx, f, &waiting, key_of).await?;
     sqlx::query!(
         "UPDATE files SET staging_key = $3 WHERE tenant_id = $1 AND id = $2",
@@ -626,8 +655,8 @@ pub struct Renamed {
 /// `filename` changes in both copies that hold it and in every version holding it, and
 /// never to a name another of the document's files ends with; its sizes are renamed after
 /// it everywhere they're described, and the caller moves their objects (`Renamed`).
-/// Numbering locks are taken in scope order (`reserve` takes one), so two restores can't
-/// deadlock on them. Returns those renamed.
+/// The files are locked first, then the numbering locks in scope order, so two restores
+/// can't deadlock on them. Returns those renamed.
 pub(crate) async fn renumber_in(tx: &mut PgConnection, doc: Uuid) -> Result<Vec<Renamed>, DbError> {
     let held = sqlx::query!(
         r#"SELECT f.id, f.collection_id, f.scope, f.filename FROM files f
@@ -639,6 +668,9 @@ pub(crate) async fn renumber_in(tx: &mut PgConnection, doc: Uuid) -> Result<Vec<
     )
     .fetch_all(&mut *tx)
     .await?;
+    // The files before any numbering lock, in the order the module sets out.
+    let ids: Vec<Option<Uuid>> = held.iter().map(|f| Some(f.id)).collect();
+    lock_in(&mut *tx, &ids).await?;
     // First which clash at all, so a kept name is known before a renamed one is picked.
     let none = HashSet::new();
     let mut clashing = Vec::new();
