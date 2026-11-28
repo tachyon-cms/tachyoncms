@@ -10,6 +10,7 @@ use axum::extract::{Path, RawQuery, State};
 use serde_json::{Map, Value, json};
 use tachyon_core::auth::Action;
 use tachyon_core::history::diff_documents;
+use tachyon_core::uploads::SERVER_SET;
 use tachyon_core::validate::Mode;
 use tachyon_core::{CollectionKind, validate_document_in};
 use tachyon_db::DbError;
@@ -28,7 +29,7 @@ use crate::populate::{
     Sent, check_links, filtered_links, link_ids, link_targets, prepare, published_links,
     vouched_links,
 };
-use crate::uploads::keep_server_set;
+use crate::uploads::{file_writes, keep_server_set};
 use crate::{ApiError, AppState};
 
 /// The document a route names: one of a collection, or a global's own.
@@ -303,6 +304,16 @@ async fn restore_version(
     let targets = link_targets(state, c).await?;
     let nothing = Map::new();
     let apply = |current: &Map<String, Value>| {
+        // The version's file writes back what it sets, so the field rules judge what that
+        // changes, as they judge a replacement's.
+        if c.schema.upload.is_some() {
+            let sets: Map<String, Value> = SERVER_SET
+                .iter()
+                .map(|k| ((*k).into(), data.get(*k).cloned().unwrap_or(Value::Null)))
+                .collect();
+            let file = file_writes(Some(&sets), Some(current));
+            access.writes(c, &file, action, Some(current))?;
+        }
         let next = restored(access, c, action, &data, current);
         // Replaces the copy whole: what the version lacks, the copy loses.
         validate_document_in(
