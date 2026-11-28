@@ -894,7 +894,8 @@ fn text_error(v: &Value, min: Option<usize>, max: Option<usize>) -> Option<Strin
 
 /// A plausible email address: one `@`, a dotted domain, at most 254 characters, and no
 /// spaces or characters that can disguise it or break out of where it's shown: control
-/// characters, bidirectional overrides, `<`, `>` and `"`.
+/// characters, bidirectional overrides, invisible ones such as a zero-width space, `<`, `>`
+/// and `"`.
 pub fn is_email(s: &str) -> bool {
     let Some((local, domain)) = s.rsplit_once('@') else {
         return false;
@@ -902,7 +903,19 @@ pub fn is_email(s: &str) -> bool {
     let unsafe_char = |c: char| {
         c.is_whitespace()
             || c.is_control()
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '<' | '>' | '"')
+            || matches!(
+                c,
+                '\u{ad}'
+                    | '\u{61c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+                    | '<'
+                    | '>'
+                    | '"'
+            )
     };
     s.len() <= 254
         && !local.is_empty()
@@ -1540,6 +1553,13 @@ mod tests {
             "jo\u{2066}@example.com",
             "<jo>@example.com",
             "\"jo\"@example.com",
+            "ad\u{200b}min@example.com",
+            "ad\u{ad}min@example.com",
+            "ad\u{61c}min@example.com",
+            "ad\u{200f}min@example.com",
+            "ad\u{2060}min@example.com",
+            "ad\u{2064}min@example.com",
+            "\u{feff}admin@example.com",
         ] {
             assert_eq!(
                 errs(&f, json!({"email": bad})),
