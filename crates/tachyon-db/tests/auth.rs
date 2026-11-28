@@ -91,16 +91,18 @@ async fn accounts_are_unique_by_lowercased_email(pool: PgPool) {
 async fn failures_lock_after_five_in_the_window(pool: PgPool) {
     let id = account(&pool, "a@b.co", "editor").await;
     for _ in 0..4 {
-        auth::record_failure(&pool, id, &limits()).await.unwrap();
+        assert!(auth::count_attempt(&pool, id, &limits()).await.unwrap());
     }
     assert!(!auth::account(&pool, id).await.unwrap().unwrap().locked);
-    auth::record_failure(&pool, id, &limits()).await.unwrap();
+    assert!(auth::count_attempt(&pool, id, &limits()).await.unwrap());
     assert!(auth::account(&pool, id).await.unwrap().unwrap().locked);
+    // A locked account takes no more attempts until the lock runs out.
+    assert!(!auth::count_attempt(&pool, id, &limits()).await.unwrap());
 
     // Failures spread beyond the window start counting again.
     let other = account(&pool, "c@d.co", "editor").await;
     for _ in 0..4 {
-        auth::record_failure(&pool, other, &limits()).await.unwrap();
+        assert!(auth::count_attempt(&pool, other, &limits()).await.unwrap());
     }
     sqlx::query(
         "UPDATE accounts SET first_failure_at = now() - interval '16 minutes' WHERE user_id = $1",
@@ -109,7 +111,7 @@ async fn failures_lock_after_five_in_the_window(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    auth::record_failure(&pool, other, &limits()).await.unwrap();
+    assert!(auth::count_attempt(&pool, other, &limits()).await.unwrap());
     assert!(!auth::account(&pool, other).await.unwrap().unwrap().locked);
 
     auth::reset_failures(&pool, id).await.unwrap();
@@ -120,6 +122,20 @@ async fn failures_lock_after_five_in_the_window(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
+    assert!(!auth::account(&pool, id).await.unwrap().unwrap().locked);
+
+    // A lock runs out on its own, and attempts count from one again.
+    for _ in 0..5 {
+        auth::count_attempt(&pool, id, &limits()).await.unwrap();
+    }
+    sqlx::query(
+        "UPDATE accounts SET first_failure_at = now() - interval '16 minutes', locked_until = now() WHERE user_id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(auth::count_attempt(&pool, id, &limits()).await.unwrap());
     assert!(!auth::account(&pool, id).await.unwrap().unwrap().locked);
 }
 

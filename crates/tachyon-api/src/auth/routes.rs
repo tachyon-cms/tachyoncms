@@ -195,6 +195,27 @@ fn wrong() -> ApiError {
     ApiError::Unauthorized("Email or password is wrong.".into())
 }
 
+/// Whether `password` is `account`'s, counted against its lockout like a login. False when
+/// it's wrong or the account is locked; a locked account isn't checked, but spends a
+/// check's time, so the answer takes as long either way.
+pub(crate) async fn check_attempt(
+    state: &AppState,
+    account: &auth::Account,
+    password: &str,
+) -> Result<bool, ApiError> {
+    let hasher = &state.auth.hasher;
+    let limits = state.auth.config.limits();
+    if !auth::count_attempt(&state.pool, account.user_id, &limits).await? {
+        hasher.dummy_verify().await?;
+        return Ok(false);
+    }
+    if !hasher.verify(password, &account.password_hash).await? {
+        return Ok(false);
+    }
+    auth::reset_failures(&state.pool, account.user_id).await?;
+    Ok(true)
+}
+
 fn session_cookie(token: &str, max_age: u64) -> HeaderValue {
     HeaderValue::from_str(&format!(
         "{SESSION_COOKIE}={token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={max_age}"
@@ -209,22 +230,15 @@ async fn login(
 ) -> Result<Response, ApiError> {
     let req: LoginRequest = parse(body)?;
     let limits = state.auth.config.limits();
-    let hasher = &state.auth.hasher;
     // Every refusal takes about the same time and says the same thing, so nobody can learn
     // which emails have accounts or which accounts are locked.
     let Some(account) = auth::account_by_email(&state.pool, req.email.trim()).await? else {
-        hasher.dummy_verify().await?;
+        state.auth.hasher.dummy_verify().await?;
         return Err(wrong());
     };
-    let matches = hasher.verify(&req.password, &account.password_hash).await?;
-    if account.locked {
+    if !check_attempt(&state, &account, &req.password).await? {
         return Err(wrong());
     }
-    if !matches {
-        auth::record_failure(&state.pool, account.user_id, &limits).await?;
-        return Err(wrong());
-    }
-    auth::reset_failures(&state.pool, account.user_id).await?;
 
     let token = new_session_token();
     let user_agent = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
@@ -343,12 +357,7 @@ async fn change_password(
     let account = auth::account(&state.pool, identity.user_id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    if !state
-        .auth
-        .hasher
-        .verify(&req.current, &account.password_hash)
-        .await?
-    {
+    if !check_attempt(&state, &account, &req.current).await? {
         return Err(ApiError::Forbidden(
             "Your current password is wrong.".into(),
         ));

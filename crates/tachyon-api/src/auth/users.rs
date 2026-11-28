@@ -16,7 +16,7 @@ use tachyon_db::documents::{self, Actor};
 use uuid::Uuid;
 
 use super::principal::Principal;
-use super::routes::{check_new_password, user_json};
+use super::routes::{check_attempt, check_new_password, user_json};
 use super::{actor, authorize};
 use crate::access::{Access, Reach, caller_of, hide_errors, refuse_fields};
 use crate::documents::{any_collection, json_body, unique_error};
@@ -316,7 +316,7 @@ pub(crate) async fn update(
             // Taking over an account starts with changing its email, so prove it's yours.
             let given = text(&account, "currentPassword")?;
             let confirmed = match given {
-                Some(p) => state.auth.hasher.verify(p, &current.password_hash).await?,
+                Some(p) => check_attempt(&state, &current, p).await?,
                 None => false,
             };
             if !confirmed {

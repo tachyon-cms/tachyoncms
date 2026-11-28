@@ -149,6 +149,71 @@ async fn wrong_password_unknown_email_and_lockout_look_the_same(pool: PgPool) {
     );
 }
 
+async fn failed_logins(pool: &PgPool, email: &str) -> i32 {
+    sqlx::query_scalar("SELECT failed_logins FROM accounts WHERE email = $1")
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn parallel_logins_get_no_more_checks_than_the_lockout_allows(pool: PgPool) {
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app).await;
+    let tries = (0..20).map(|i| {
+        let app = app.clone();
+        async move {
+            login(
+                &app,
+                "admin@example.com",
+                &format!("wrong guess {i:02}"),
+                false,
+            )
+            .await
+        }
+    });
+    for res in futures_util::future::join_all(tries).await {
+        assert_problem(&res, 401);
+    }
+    // Each attempt that got a real check was counted first; the default limit is five.
+    assert_eq!(failed_logins(&pool, "admin@example.com").await, 5);
+    assert_problem(
+        &login(&app, "admin@example.com", PASSWORD, false).await,
+        401,
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn wrong_current_passwords_count_toward_the_lockout(pool: PgPool) {
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app).await;
+    common::add_user(&pool, "ed@example.com", "editor").await;
+    let session = cookie(&login(&app, "ed@example.com", PASSWORD, false).await);
+    let me = as_cookie(&app, &session, "GET", "/api/auth/me", None)
+        .await
+        .json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for _ in 0..3 {
+        let body = json!({"current": "not it at all", "new": "another long passphrase"});
+        let res = as_cookie(&app, &session, "POST", "/api/auth/password", Some(body)).await;
+        assert_problem(&res, 403);
+    }
+    let users = format!("/api/users/{me}");
+    for _ in 0..2 {
+        let body = json!({"email": "ed2@example.com", "currentPassword": "not it at all"});
+        let res = as_cookie(&app, &session, "PATCH", &users, Some(body)).await;
+        assert_eq!(res.status, 403, "{}", res.json);
+    }
+    assert_eq!(failed_logins(&pool, "ed@example.com").await, 5);
+    let right = json!({"current": PASSWORD, "new": "another long passphrase"});
+    let res = as_cookie(&app, &session, "POST", "/api/auth/password", Some(right)).await;
+    assert_problem(&res, 403);
+    assert_problem(&login(&app, "ed@example.com", PASSWORD, false).await, 401);
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn logout_and_session_revocation_end_access(pool: PgPool) {
     let app = tachyon_api::router(pool).await.unwrap();
