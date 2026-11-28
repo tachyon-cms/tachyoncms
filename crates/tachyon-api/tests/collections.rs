@@ -553,3 +553,57 @@ async fn a_write_meeting_an_index_built_for_a_change_gets_the_unique_error(pool:
     );
     built.discard().await;
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_write_meeting_an_index_built_for_a_renamed_field_gets_the_unique_error(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let posts = json!({"slug": "posts", "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "code", "type": "number"}
+    ]});
+    let res = send(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        Some(&posts.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let res = send(
+        &app,
+        "POST",
+        "/api/posts",
+        Some(r#"{"title": "a", "code": 5}"#),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    // `code` goes, and `title` takes its name, unique, as text: the index is built for the
+    // new `code` while writes still go by the old schema, where `code` is a number.
+    let unique: tachyon_core::CollectionSchema = serde_json::from_value(json!({"slug": "posts",
+        "fields": [{"name": "code", "type": "text", "unique": true}]}))
+    .unwrap();
+    let renames: tachyon_core::diff::Renames =
+        serde_json::from_value(json!({"title": "code"})).unwrap();
+    let save = tachyon_db::schema_change::Save {
+        slug: "posts",
+        schema: &unique,
+        renames: &renames,
+        new: false,
+    };
+    let built = tachyon_db::schema_change::prebuild(&pool, &[save])
+        .await
+        .unwrap();
+    let res = send(
+        &app,
+        "POST",
+        "/api/posts",
+        Some(r#"{"title": "b", "code": 5}"#),
+    )
+    .await;
+    assert_problem(&res, 422);
+    assert_eq!(
+        res.json["errors"],
+        json!([{"path": "code", "message": "must be unique; another document already uses this value"}])
+    );
+    built.discard().await;
+}
