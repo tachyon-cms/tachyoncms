@@ -937,8 +937,8 @@ fn text_error(v: &Value, min: Option<usize>, max: Option<usize>) -> Option<Strin
 
 /// A plausible email address: one `@`, a dotted domain, at most 254 characters, and no
 /// spaces or characters that can disguise it or break out of where it's shown: control
-/// characters, bidirectional overrides, invisible ones such as a zero-width space, `<`, `>`
-/// and `"`.
+/// characters, format characters such as bidirectional overrides and a zero-width space,
+/// fillers that show as nothing, `<`, `>` and `"`.
 pub fn is_email(s: &str) -> bool {
     let Some((local, domain)) = s.rsplit_once('@') else {
         return false;
@@ -948,13 +948,40 @@ pub fn is_email(s: &str) -> bool {
             || c.is_control()
             || matches!(
                 c,
+                // Every format character (General_Category=Cf, Unicode 16.0
+                // DerivedGeneralCategory.txt), tag characters among them.
                 '\u{ad}'
+                    | '\u{600}'..='\u{605}'
                     | '\u{61c}'
+                    | '\u{6dd}'
+                    | '\u{70f}'
+                    | '\u{890}'..='\u{891}'
+                    | '\u{8e2}'
+                    | '\u{180e}'
                     | '\u{200b}'..='\u{200f}'
                     | '\u{202a}'..='\u{202e}'
                     | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}'
+                    | '\u{2066}'..='\u{206f}'
                     | '\u{feff}'
+                    | '\u{fff9}'..='\u{fffb}'
+                    | '\u{110bd}'
+                    | '\u{110cd}'
+                    | '\u{13430}'..='\u{1343f}'
+                    | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e007f}'
+                    // Letters and marks that show as nothing: the combining grapheme
+                    // joiner, Hangul fillers, Khmer inherent vowels, Mongolian and other
+                    // variation selectors, and the blank Braille pattern.
+                    | '\u{34f}'
+                    | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}'
+                    | '\u{180b}'..='\u{180f}'
+                    | '\u{2800}'
+                    | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{ffa0}'
+                    | '\u{e0100}'..='\u{e01ef}'
                     | '<'
                     | '>'
                     | '"'
@@ -1681,6 +1708,21 @@ mod tests {
             "ad\u{2060}min@example.com",
             "ad\u{2064}min@example.com",
             "\u{feff}admin@example.com",
+            // Fillers and other characters that show as nothing.
+            "ad\u{3164}min@example.com",
+            "ad\u{115f}min@example.com",
+            "ad\u{1160}min@example.com",
+            "ad\u{ffa0}min@example.com",
+            "ad\u{180e}min@example.com",
+            "ad\u{2800}min@example.com",
+            "ad\u{34f}min@example.com",
+            "ad\u{fe0f}min@example.com",
+            "ad\u{e0100}min@example.com",
+            "ad\u{e0041}min@example.com",
+            "ad\u{206f}min@example.com",
+            "ad\u{600}min@example.com",
+            "ad\u{fff9}min@example.com",
+            "ad\u{1d173}min@example.com",
         ] {
             assert_eq!(
                 errs(&f, json!({"email": bad})),
