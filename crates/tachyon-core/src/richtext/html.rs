@@ -670,7 +670,7 @@ mod tests {
             assert_eq!(
                 to_html(&full(), ctx),
                 concat!(
-                    "<h2 id=\"title\">Title</h2>",
+                    "<h2 id=\"h-title\">Title</h2>",
                     "<p><strong>b</strong><em><u><s>i</s></u></em><sub>s</sub><sup><code>S</code></sup><br>",
                     "<a href=\"https://example.com/a?b=c#d\">x</a>",
                     "<a href=\"http://example.com\">x</a>",
@@ -711,7 +711,7 @@ mod tests {
             assert_eq!(
                 to_html(&d, ctx),
                 concat!(
-                    "<h1 id=\"intro\">Intro</h1><h6 id=\"intro-2\">Intro</h6>",
+                    "<h1 id=\"h-intro\">Intro</h1><h6 id=\"h-intro-2\">Intro</h6>",
                     "<div data-block=\"cta\" data-cta-label=\"Go\"></div>",
                     "<pre><code>a</code></pre>"
                 )

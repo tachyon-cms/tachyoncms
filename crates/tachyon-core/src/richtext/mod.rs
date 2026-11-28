@@ -1087,8 +1087,10 @@ pub fn links(value: &Value) -> Vec<(String, LinkRef)> {
 }
 
 /// An `id` for each heading in `value`, in document order, worked out on read rather than
-/// stored: the slug of its text, made unique within the document with `-2`, `-3`… A
-/// heading with no letters or digits is `heading`.
+/// stored: `h-` and the slug of its text, made unique within the document with `-2`,
+/// `-3`… A heading with no letters or digits is `h-heading`. The prefix keeps an id from
+/// naming a page global (`<h1 id="config">` is `window.config`) or one of the host page's
+/// own ids.
 pub fn heading_ids(value: &Value) -> Vec<String> {
     let mut seen = HashSet::new();
     // The next suffix to try for each base: the ones before it are all taken, so the k-th
@@ -1115,7 +1117,7 @@ pub fn heading_ids(value: &Value) -> Vec<String> {
             id = format!("{base}-{n}");
             *n += 1;
         }
-        out.push(id);
+        out.push(format!("h-{id}"));
     });
     out
 }
@@ -2450,15 +2452,15 @@ mod tests {
         assert_eq!(
             heading_ids(&body),
             [
-                "getting-started",
-                "getting-started-2",
-                "getting-started-2-2",
-                "heading",
-                "getting-started-3",
-                "intro",
-                "intro-2",
-                "intro-3",
-                "intro-2-2"
+                "h-getting-started",
+                "h-getting-started-2",
+                "h-getting-started-2-2",
+                "h-heading",
+                "h-getting-started-3",
+                "h-intro",
+                "h-intro-2",
+                "h-intro-3",
+                "h-intro-2-2"
             ]
         );
     }
