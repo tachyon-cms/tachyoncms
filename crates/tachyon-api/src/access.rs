@@ -236,15 +236,10 @@ pub(crate) fn refuse_fields(
         .err()
         .unwrap_or_default();
     if errors.is_empty() {
-        // Validation dropped the key, as a `null` inside a new group: still not theirs.
-        let tops: Vec<String> = refused
-            .iter()
-            .map(|p| format!("`{}`", p.split('.').next().unwrap_or(p)))
-            .collect();
-        return Err(ApiError::Forbidden(format!(
-            "You don't have permission to write {}.",
-            tops.join(", ")
-        )));
+        // Validation dropped every hidden key, as it drops any `null` in a new row or a
+        // group not yet stored: one there sets nothing, so the write goes ahead as it would
+        // with a key naming no field. A `null` anywhere else is reported, so isn't here.
+        return Ok(());
     }
     let doc = merged(data, &marked, existing);
     match hide_errors(c, ApiError::Validation(errors), caller, Some(&doc)) {

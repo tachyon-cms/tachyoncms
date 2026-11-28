@@ -2209,6 +2209,55 @@ async fn writing_a_hidden_field_reads_like_writing_one_that_isnt_there(pool: PgP
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_null_in_something_new_reads_like_any_other(pool: PgPool) {
+    let s = staff(&pool).await;
+    // In a new row, or a group not stored yet, a `null` sets nothing, whatever it names.
+    let cases = [
+        (
+            "POST",
+            json!({"title": "A", "links": [{"label": "a", "url": null}]}),
+            json!({"title": "A", "links": [{"label": "a", "bogus": null}]}),
+        ),
+        (
+            "PATCH",
+            json!({"meta": {"note": null}}),
+            json!({"meta": {"bogus": null}}),
+        ),
+    ];
+    for (method, hidden, missing) in cases {
+        let mut answers = Vec::new();
+        for body in [&hidden, &missing] {
+            let uri = match method {
+                "POST" => "/api/posts".to_owned(),
+                _ => format!(
+                    "/api/posts/{}",
+                    id(&create(&s.author, "/api/posts", json!({"title": "A"})).await)
+                ),
+            };
+            let res = send(&s.author, method, &uri, Some(&body.to_string())).await;
+            let mut json = res.json.clone();
+            for key in [
+                "requestId",
+                "id",
+                "createdAt",
+                "updatedAt",
+                "createdBy",
+                "updatedBy",
+            ] {
+                json.as_object_mut().unwrap().remove(key);
+            }
+            answers.push((res.status, json));
+        }
+        assert_eq!(answers[0], answers[1], "{method} {hidden}");
+        assert!(
+            answers[0].0.is_success(),
+            "{method} {hidden}: {:?}",
+            answers[0]
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn virtual_fields_dont_read_hidden_fields(pool: PgPool) {
     let s = staff(&pool).await;
     // Through a hidden field at the far end, a hidden link, or a rule of its own: no value.
