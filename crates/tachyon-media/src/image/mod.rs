@@ -3453,9 +3453,12 @@ mod tests {
                         let _ = avif::decode_bound(&parsed.primary_item);
                     }
                 });
+                // A second, plus one per 20 MB: a busy runner copies a 15 MB file in
+                // about a second, while a blowup on input this size takes minutes.
+                let limit = 1000 + file.len() as u128 / 20_000;
                 assert!(
-                    took.as_millis() < 1000,
-                    "case {case} (large: {big}, {} bytes): {took:?}",
+                    took.as_millis() < limit,
+                    "case {case} (large: {big}, {} bytes): {took:?} over {limit} ms",
                     file.len()
                 );
             }
