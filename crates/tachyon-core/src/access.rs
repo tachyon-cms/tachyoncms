@@ -265,7 +265,7 @@ fn compile_group(
         };
         let one = json!({ name: { op: value } });
         match parse_filter_with(fields, &one, lookup) {
-            Ok(f) => Compiled::Filter(f),
+            Ok(f) => Compiled::Filter(f.unguarded()),
             Err(e) => {
                 tracing::warn!("an access rule's condition matches nothing for this caller: {e}");
                 Compiled::Deny
@@ -1349,9 +1349,14 @@ mod tests {
         parse_rule(&v).unwrap()
     }
 
-    /// The filter `where` would build from `v`, to compare compiled rules against.
+    /// The filter `where` would build from `v`, unguarded as rules are, to compare compiled
+    /// rules against.
     fn filter(v: Value) -> Compiled {
-        Compiled::Filter(parse_filter_with(&posts().fields, &v, &lookup).unwrap())
+        Compiled::Filter(
+            parse_filter_with(&posts().fields, &v, &lookup)
+                .unwrap()
+                .unguarded(),
+        )
     }
 
     fn run(r: Value, caller: &Caller) -> Compiled {

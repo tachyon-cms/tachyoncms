@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tachyon_core::CollectionSchema;
 use tachyon_core::diff::Renames;
-use tachyon_core::query::{Filter, Target, parse_filter_with, parse_query};
+use tachyon_core::query::{Filter, Guards, Target, parse_filter_with, parse_query};
 use tachyon_db::documents::{self, FileChange, Prepared, Relation};
 use tachyon_db::query::{self, JoinQuery, ListQuery, Readable};
 use tachyon_db::schema_change::{ChangeError, apply};
@@ -633,10 +633,16 @@ fn guarded(
                 polymorphic,
                 collections,
                 inner: Box::new(target(*inner, guards)),
-                guards: guards
-                    .iter()
-                    .map(|(slug, r)| ((*slug).to_owned(), r.clone()))
-                    .collect(),
+                // No guards here means none at all, as an access rule reads.
+                guards: match guards {
+                    [] => Guards::Unguarded,
+                    _ => Guards::Each(
+                        guards
+                            .iter()
+                            .map(|(slug, r)| ((*slug).to_owned(), r.clone()))
+                            .collect(),
+                    ),
+                },
             },
             other => other,
         }

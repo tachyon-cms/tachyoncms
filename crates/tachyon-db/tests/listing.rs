@@ -885,8 +885,9 @@ mod cross {
     async fn titles_where(pool: &PgPool, w: &World, qs: &str) -> Vec<String> {
         let lookup = |slug: &str| w.schemas.iter().find(|s| s.slug == slug).cloned();
         let posts = w.schemas.iter().find(|s| s.slug == "posts").unwrap();
-        let f =
-            parse_filter_with(&posts.fields, &parse_query(qs).unwrap()["where"], &lookup).unwrap();
+        let f = parse_filter_with(&posts.fields, &parse_query(qs).unwrap()["where"], &lookup)
+            .unwrap()
+            .unguarded();
         let by_title = sort("title");
         let mut found = titles(pool, w.posts, q(Some(&f), Some(&by_title))).await;
         found.sort();
@@ -1014,6 +1015,19 @@ mod cross {
         );
     }
 
+    /// A filter that crosses a relationship and was never guarded fails closed.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_filter_nobody_guarded_finds_nothing_through_a_link(pool: PgPool) {
+        let w = world(&pool).await;
+        let lookup = |slug: &str| w.schemas.iter().find(|s| s.slug == slug).cloned();
+        let posts = w.schemas.iter().find(|s| s.slug == "posts").unwrap();
+        let qs = "where[author.name][equals]=Ann";
+        let f =
+            parse_filter_with(&posts.fields, &parse_query(qs).unwrap()["where"], &lookup).unwrap();
+        let none: Vec<String> = Vec::new();
+        assert_eq!(titles(&pool, w.posts, q(Some(&f), None)).await, none);
+    }
+
     /// Puts `guards` on every relationship the filter crosses, at any depth.
     fn guarded(f: Filter, guards: &[(&str, Option<Filter>)]) -> Filter {
         use tachyon_core::query::Target;
@@ -1032,10 +1046,12 @@ mod cross {
                     polymorphic,
                     collections,
                     inner: Box::new(target(*inner, guards)),
-                    guards: guards
-                        .iter()
-                        .map(|(slug, f)| ((*slug).to_owned(), Readable::published(f.clone())))
-                        .collect(),
+                    guards: tachyon_core::query::Guards::Each(
+                        guards
+                            .iter()
+                            .map(|(slug, f)| ((*slug).to_owned(), Readable::published(f.clone())))
+                            .collect(),
+                    ),
                 },
                 Target::Row {
                     list,
@@ -1069,7 +1085,10 @@ mod cross {
         let lookup = |slug: &str| w.schemas.iter().find(|s| s.slug == slug).cloned();
         let parse = |slug: &str, qs: &str| {
             let fields = &lookup(slug).unwrap().fields;
-            parse_filter_with(fields, &parse_query(qs).unwrap()["where"], &lookup).unwrap()
+            // Unguarded, as the read rules these guards stand for are.
+            parse_filter_with(fields, &parse_query(qs).unwrap()["where"], &lookup)
+                .unwrap()
+                .unguarded()
         };
         let titles_guarded = async |qs: &str, guards: &[(&str, Option<Filter>)]| {
             let f = guarded(parse("posts", qs), guards);
