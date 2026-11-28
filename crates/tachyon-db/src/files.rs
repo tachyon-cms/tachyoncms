@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
-use tachyon_core::uploads::{numbered, numbered_bounds, numbers, rename_sizes};
+use tachyon_core::uploads::{numbered, numbered_bounds, numbers, rename_filenames, rename_sizes};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -206,6 +206,32 @@ pub async fn names_taken_in(
     .await?
     .into_iter()
     .collect())
+}
+
+/// The first `n` at which each of `names`, `numbered` by it (as they are at 0), is free for
+/// file `id` (`names_taken_in`) and none is among `also`.
+pub async fn free_number_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    names: &[String],
+    also: &HashSet<String>,
+) -> Result<u32, DbError> {
+    let mut n = 0;
+    loop {
+        let tried: Vec<String> = names
+            .iter()
+            .map(|m| match n {
+                0 => m.clone(),
+                n => numbered(m, n),
+            })
+            .collect();
+        if !tried.iter().any(|m| also.contains(m))
+            && names_taken_in(&mut *tx, id, &tried).await?.is_empty()
+        {
+            return Ok(n);
+        }
+        n += 1;
+    }
 }
 
 /// Records a `pending` file in its own transaction, under the first free name (see
@@ -662,7 +688,24 @@ pub(crate) async fn renumber_in(tx: &mut PgConnection, doc: Uuid) -> Result<Vec<
         .fetch_one(&mut *tx)
         .await?;
         let mut sizes = row.sizes.0;
-        let moved = rename_sizes(&mut sizes, &name);
+        let mut moved = rename_sizes(&mut sizes, &name);
+        // Renamed sizes are kept apart from other files' names, as a size job keeps them.
+        let new: Vec<String> = moved.iter().map(|(_, new)| new.clone()).collect();
+        let mut kept: HashSet<String> = row
+            .names
+            .iter()
+            .filter(|n| *n != &f.filename && !moved.iter().any(|(old, _)| old == *n))
+            .cloned()
+            .collect();
+        kept.insert(name.clone());
+        let n = free_number_in(&mut *tx, f.id, &new, &kept).await?;
+        if n > 0 {
+            let to = |m: &str| new.contains(&m.to_owned()).then(|| numbered(m, n));
+            sizes.values_mut().for_each(|e| rename_filenames(e, &to));
+            for (_, new) in &mut moved {
+                *new = numbered(new, n);
+            }
+        }
         let served: Vec<String> = row
             .names
             .iter()

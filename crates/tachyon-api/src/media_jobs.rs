@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool};
 use tachyon_core::uploads::{
-    ImageFormat, ImageSize, numbered, rename_sizes, suffixed_size_filename,
+    ImageFormat, ImageSize, numbered, rename_filenames, rename_sizes, suffixed_size_filename,
 };
 use tachyon_db::DbError;
 use tachyon_db::collections::Collection;
@@ -603,44 +603,20 @@ impl Write<'_> {
             return Ok((entry, objects));
         }
         let mine: Vec<String> = objects.iter().map(|(n, _, _)| n.clone()).collect();
-        let renamed = |n: u32| -> Vec<String> {
-            mine.iter()
-                .map(|m| match n {
-                    0 => m.clone(),
-                    n => numbered(m, n),
-                })
-                .collect()
-        };
-        let mut n = 0;
-        loop {
-            let names = renamed(n);
-            // Only a look: the write checks again under the numbering lock.
-            let mut tx = self.state.pool.begin().await.map_err(retry)?;
-            let taken = files::names_taken_in(&mut tx, id, &names)
-                .await
-                .map_err(retry)?;
-            drop(tx);
-            if taken.is_empty() && (n == 0 || names.iter().all(|m| !self.known.contains_key(m))) {
-                break;
-            }
-            n += 1;
-        }
+        // Only a look: the write checks again under the numbering lock.
+        let others: HashSet<String> = self.known.keys().cloned().collect();
+        let mut tx = self.state.pool.begin().await.map_err(retry)?;
+        let n = files::free_number_in(&mut tx, id, &mine, &others)
+            .await
+            .map_err(retry)?;
+        drop(tx);
         if n == 0 {
             return Ok((entry, objects));
         }
-        let names = renamed(n);
-        let new = |old: &str| mine.iter().position(|m| m == old).map(|i| names[i].clone());
-        let mut rename = |e: &mut Value| {
-            if let Some(to) = e.get("filename").and_then(Value::as_str).and_then(new) {
-                e["filename"] = to.into();
-            }
-        };
-        rename(&mut entry);
-        if let Some(Value::Object(formats)) = entry.get_mut("formats") {
-            formats.values_mut().for_each(&mut rename);
-        }
-        for ((name, _, _), to) in objects.iter_mut().zip(names) {
-            *name = to;
+        let to = |m: &str| mine.contains(&m.to_owned()).then(|| numbered(m, n));
+        rename_filenames(&mut entry, &to);
+        for (name, _, _) in &mut objects {
+            *name = numbered(name, n);
         }
         Ok((entry, objects))
     }

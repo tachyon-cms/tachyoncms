@@ -1334,3 +1334,45 @@ async fn two_originals_never_share_a_size_name(pool: PgPool) {
         assert_eq!(r > 200, red, "{entry}");
     }
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restored_files_sizes_keep_clear_of_other_files(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({}),
+    )
+    .await;
+    let image = png(fixtures::gradient(200, 100));
+    let first = post(&app, "/api/images?wait=true", &image, "a.png", None).await;
+    assert_eq!(first.status, 201, "{}", first.json);
+    let id = first.json["id"].as_str().unwrap().to_owned();
+    ok(&app, "DELETE", &format!("/api/images/{id}"), None).await;
+    let other = post(&app, "/api/images?wait=true", &image, "a.png", None).await;
+    assert_eq!(other.status, 201, "{}", other.json);
+    // An original under the name the restored file's size would be renamed to.
+    let small = png(fixtures::gradient(30, 20));
+    let squatter = post(&app, "/api/images", &small, "a-1-50x25.png", None).await;
+    assert_eq!(
+        squatter.json["filename"], "a-1-50x25.png",
+        "{}",
+        squatter.json
+    );
+    let restored = ok(
+        &app,
+        "POST",
+        &format!("/api/images/trash/{id}/restore"),
+        None,
+    )
+    .await;
+    assert_eq!(restored["filename"], "a-1.png");
+    let thumb = &restored["sizes"]["thumb"];
+    assert_eq!(thumb["filename"], "a-1-50x25-1.png", "{restored}");
+    assert_eq!(thumb["formats"]["webp"]["filename"], "a-1-50x25-1.webp");
+    serves(&app, thumb).await;
+    let (status, _, body) = fetch(&app, &squatter.json["url"]).await;
+    assert_eq!((status, body), (StatusCode::OK, small));
+}

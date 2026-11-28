@@ -688,6 +688,20 @@ pub fn suffixed_size_filename(name: &str, size: &str) -> String {
     compose(stem, &format!("-{size}"), ext)
 }
 
+/// Renames `entry` (a size's) and each of its `formats` to what `to` gives for its
+/// `filename`, where it gives one.
+pub fn rename_filenames(entry: &mut Value, to: &impl Fn(&str) -> Option<String>) {
+    let rename = |e: &mut Value| {
+        if let Some(new) = e.get("filename").and_then(Value::as_str).and_then(to) {
+            e["filename"] = new.into();
+        }
+    };
+    rename(entry);
+    if let Some(Value::Object(formats)) = entry.get_mut("formats") {
+        formats.values_mut().for_each(rename);
+    }
+}
+
 /// `sizes` (a file's `sizes`, each entry with its `formats`) named after `filename`, as a
 /// file renamed to it has them, and each name changed as (old, new). A name suffixed with
 /// its size's name (`suffixed_size_filename`) keeps the suffix.
