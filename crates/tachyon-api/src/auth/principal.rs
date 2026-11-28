@@ -1,9 +1,9 @@
 //! Who is asking: an API key, a session (bearer or cookie), or nobody.
 
 use axum::extract::{FromRequestParts, Request, State};
-use axum::http::HeaderMap;
-use axum::http::header::{AUTHORIZATION, COOKIE, ORIGIN};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, ORIGIN};
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use subtle::ConstantTimeEq;
@@ -114,7 +114,8 @@ pub(crate) async fn resolve(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let p = match principal(&state, req.headers()).await {
+    let state = &state;
+    let p = match principal(state, req.headers()).await {
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
@@ -122,12 +123,21 @@ pub(crate) async fn resolve(
     // also come from one of ours. Bearer tokens and keys aren't sent automatically.
     if matches!(p, Principal::User { cookie: true, .. })
         && !req.method().is_safe()
-        && !same_site(&state, req.headers())
+        && !same_site(state, req.headers())
     {
         return ApiError::Forbidden("This request came from another site.".into()).into_response();
     }
+    let signed_in = p.identity().is_some();
     req.extensions_mut().insert(p);
-    next.run(req).await
+    let mut response = next.run(req).await;
+    // What a signed-in caller sees is theirs alone, so no cache keeps it, unless the
+    // handler said otherwise (a file does).
+    if signed_in && !response.headers().contains_key(CACHE_CONTROL) {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 /// Whether `Origin` is the configured public URL or one of the allowed origins.

@@ -627,7 +627,11 @@ async fn public_create_rule_lets_visitors_post(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     let body = json!([{"name": "body", "type": "text"}]);
     for (slug, access) in [
-        ("messages", json!({"create": true, "read": false})),
+        (
+            "messages",
+            json!({"create": {"or": [{"signedIn": true}, {"signedIn": false}]}, "read": false}),
+        ),
+        ("notes", json!({"create": true})),
         ("members", json!({"create": {"signedIn": true}})),
         ("memos", json!({"create": {"role": "editor"}})),
         ("closed", json!({})),
@@ -676,9 +680,43 @@ async fn public_create_rule_lets_visitors_post(pool: PgPool) {
     assert_eq!(res.status, 201, "{}", res.json);
     assert_eq!(res.json["body"], "hello", "readable, so shown in full");
     assert_problem(&post(&author, "memos").await, 403);
-    // Without a rule, visitors still can't post.
+    // Without a rule, or with one that doesn't name signed-out callers, visitors can't post.
     assert_problem(&post(&anon, "closed").await, 401);
+    assert_problem(&post(&anon, "notes").await, 401);
+    assert_eq!(post(&viewer, "notes").await.status, 201);
     assert_eq!(post(&author, "closed").await.status, 201);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn open_write_rules_still_need_a_signed_in_caller(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let fields = json!([{"name": "title", "type": "text"}, {"name": "locked", "type": "checkbox"}]);
+    let open = json!({"update": {"locked": false}, "delete": true});
+    // A rule that names signed-out callers lets them in.
+    let opt_in = json!({"update": {"and": [{"signedIn": false}, {"locked": false}]}});
+    for (slug, access) in [("pages", open), ("wiki", opt_in)] {
+        create(
+            &admin,
+            "/api/admin/collections",
+            json!({"slug": slug, "access": access, "fields": fields}),
+        )
+        .await;
+    }
+    let page = id(&create(&admin, "/api/pages", json!({"title": "a", "locked": false})).await);
+    let url = format!("/api/pages/{page}");
+    let anon = visitor(&pool).await;
+    assert_problem(&patch(&anon, &url, json!({"title": "defaced"})).await, 401);
+    assert_problem(&send(&anon, "DELETE", &url, None).await, 401);
+    let viewer = app_as(&pool, "viv@example.com", "viewer").await;
+    assert_eq!(
+        patch(&viewer, &url, json!({"title": "b"})).await.status,
+        200,
+        "the rule still opens it to anyone signed in"
+    );
+    let entry = id(&create(&admin, "/api/wiki", json!({"title": "a", "locked": false})).await);
+    let url = format!("/api/wiki/{entry}");
+    let res = patch(&anon, &url, json!({"title": "c"})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -2661,12 +2699,14 @@ async fn access_answers_match_what_the_api_allows(pool: PgPool) {
         ]}),
     )
     .await;
-    // Anyone may write, but only Editors read: changing what you can't read is refused.
+    // Anyone may write, signed in or not, but only Editors read: changing what you can't
+    // read is refused.
+    let anyone = json!({"or": [{"signedIn": true}, {"signedIn": false}]});
     create(
         &admin,
         "/api/admin/collections",
         json!({"slug": "inbox",
-        "access": {"read": editor, "create": true, "update": true, "delete": true},
+        "access": {"read": editor, "create": anyone, "update": anyone, "delete": anyone},
         "fields": [{"name": "body", "type": "text"}]}),
     )
     .await;

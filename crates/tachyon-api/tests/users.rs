@@ -179,6 +179,225 @@ async fn a_new_email_cant_be_the_password(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_email_signs_out_other_sessions(pool: PgPool) {
+    let _admin = admin_app(pool.clone()).await;
+    let here = app_as(&pool, "ed@example.com", "editor").await;
+    let there = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "ed@example.com",
+    )
+    .await;
+    let me = send(&here, "GET", "/api/auth/me", None).await.json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let body = json!({"email": "ed2@example.com", "currentPassword": PASSWORD});
+    let res = send(
+        &here,
+        "PATCH",
+        &format!("/api/users/{me}"),
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(res.json["email"], "ed2@example.com", "{}", res.json);
+    assert_eq!(send(&here, "GET", "/api/auth/me", None).await.status, 200);
+    assert_problem(&send(&there, "GET", "/api/auth/me", None).await, 401);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn managing_users_never_hands_out_more_than_you_hold(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let admin_id = send(&admin, "GET", "/api/auth/me", None).await.json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let helper = json!({"slug": "helper", "name": "Helper",
+                        "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        Some(&helper.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    let hal_id = send(&hal, "GET", "/api/auth/me", None).await.json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let vic = common::add_user(&pool, "vic@example.com", "viewer").await;
+    let call = |app: &axum::Router, method: &'static str, url: String, body: serde_json::Value| {
+        let app = app.clone();
+        async move { send(&app, method, &url, Some(&body.to_string())).await }
+    };
+    let me = format!("/api/users/{hal_id}");
+    let ada = format!("/api/users/{admin_id}");
+    let refused = [
+        call(&hal, "PATCH", me.clone(), json!({"role": "admin"})).await,
+        call(&hal, "PATCH", me.clone(), json!({"role": "editor"})).await,
+        call(&hal, "PATCH", ada.clone(), json!({"role": "viewer"})).await,
+        call(
+            &hal,
+            "PATCH",
+            ada.clone(),
+            json!({"password": "a takeover passphrase"}),
+        )
+        .await,
+        call(
+            &hal,
+            "POST",
+            "/api/users".into(),
+            json!({"email": "x@example.com", "name": "X", "password": PASSWORD, "role": "admin"}),
+        )
+        .await,
+        call(
+            &hal,
+            "POST",
+            "/api/admin/roles".into(),
+            json!({"slug": "boss", "name": "Boss",
+            "abilities": {"content": "all", "schemas": true, "users": true}}),
+        )
+        .await,
+        call(
+            &hal,
+            "PUT",
+            "/api/admin/roles/helper".into(),
+            json!({"name": "Helper",
+            "abilities": {"content": "all", "schemas": false, "users": true}}),
+        )
+        .await,
+    ];
+    for res in &refused {
+        assert_problem(res, 403);
+    }
+    // What a helper holds, they may hand out.
+    let res = call(
+        &hal,
+        "PATCH",
+        format!("/api/users/{vic}"),
+        json!({"role": "helper"}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // An Admin still may do all of it.
+    let res = call(&admin, "PATCH", me.clone(), json!({"role": "editor"})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = call(
+        &admin,
+        "PUT",
+        "/api/admin/roles/helper".into(),
+        json!({"name": "Helper",
+        "abilities": {"content": "all", "schemas": true, "users": true}}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn only_an_admin_changes_or_deletes_an_admin(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let helper = json!({"slug": "helper", "name": "Helper",
+                        "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        Some(&helper.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    // A second Admin, so deleting one isn't refused as the last.
+    let ann = common::add_user(&pool, "ann@example.com", "admin").await;
+    let ann = format!("/api/users/{ann}");
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    for body in [
+        json!({"email": "hal2@example.com"}),
+        json!({"name": "Hacked"}),
+    ] {
+        let res = send(&hal, "PATCH", &ann, Some(&body.to_string())).await;
+        assert_problem(&res, 403);
+    }
+    assert_problem(&send(&hal, "DELETE", &ann, None).await, 403);
+    let res = send(&admin, "PATCH", &ann, Some(r#"{"name": "Ann"}"#)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // An Admin still edits themselves.
+    let ann_app = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "ann@example.com",
+    )
+    .await;
+    let res = send(&ann_app, "PATCH", &ann, Some(r#"{"name": "Ann B"}"#)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(send(&admin, "DELETE", &ann, None).await.status, 204);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_account_able_to_do_more_is_out_of_reach(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    for role in [
+        json!({"slug": "helper", "name": "Helper",
+               "abilities": {"content": "read", "schemas": false, "users": true}}),
+        json!({"slug": "developer", "name": "Developer",
+               "abilities": {"content": "read", "schemas": true, "users": false}}),
+    ] {
+        let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    let dev = common::add_user(&pool, "dev@example.com", "developer").await;
+    let dev = format!("/api/users/{dev}");
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    for body in [
+        json!({"password": "a takeover passphrase"}),
+        json!({"email": "mine@example.com"}),
+    ] {
+        let res = send(&hal, "PATCH", &dev, Some(&body.to_string())).await;
+        assert_problem(&res, 403);
+    }
+    assert_problem(&send(&hal, "DELETE", &dev, None).await, 403);
+    let reset = json!({"password": "a reset long passphrase"});
+    let res = send(&admin, "PATCH", &dev, Some(&reset.to_string())).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(send(&admin, "DELETE", &dev, None).await.status, 204);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn managing_users_still_reaches_yourself_and_your_equals(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let helper = json!({"slug": "helper", "name": "Helper",
+                        "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        Some(&helper.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    let me = send(&hal, "GET", "/api/auth/me", None).await.json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let me = format!("/api/users/{me}");
+    for body in [
+        json!({"name": "Hal"}),
+        json!({"email": "hal2@example.com", "currentPassword": PASSWORD}),
+    ] {
+        let res = send(&hal, "PATCH", &me, Some(&body.to_string())).await;
+        assert_eq!(res.status, 200, "{body}: {}", res.json);
+    }
+    // Another helper, and a viewer below.
+    for (email, role) in [("hap@example.com", "helper"), ("vic@example.com", "viewer")] {
+        let id = common::add_user(&pool, email, role).await;
+        let url = format!("/api/users/{id}");
+        let res = send(&hal, "PATCH", &url, Some(r#"{"name": "Renamed"}"#)).await;
+        assert_eq!(res.status, 200, "{role}: {}", res.json);
+        assert_eq!(send(&hal, "DELETE", &url, None).await.status, 204, "{role}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_last_admin_is_protected_everywhere(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     let me = send(&admin, "GET", "/api/auth/me", None).await.json["id"]

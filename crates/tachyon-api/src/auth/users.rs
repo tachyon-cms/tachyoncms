@@ -8,7 +8,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use serde_json::{Map, Value};
-use tachyon_core::auth::{Action, Decision, check_password};
+use tachyon_core::auth::{Abilities, Action, Decision, check_password};
 use tachyon_core::{FieldError, is_email, merged, validate_document};
 use tachyon_db::DocCopy;
 use tachyon_db::auth::{self, NewAccount};
@@ -16,7 +16,7 @@ use tachyon_db::documents::{self, Actor};
 use uuid::Uuid;
 
 use super::principal::Principal;
-use super::routes::{check_new_password, user_json};
+use super::routes::{check_attempt, check_new_password, user_json};
 use super::{actor, authorize};
 use crate::access::{Access, Reach, caller_of, hide_errors, refuse_fields};
 use crate::documents::{any_collection, json_body, unique_error};
@@ -65,6 +65,48 @@ fn text<'a>(account: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str
 
 pub(crate) fn manages_users(principal: &Principal) -> bool {
     authorize(principal, Action::Users, "users").is_ok()
+}
+
+/// Whether the caller acts as an Admin, not just someone who manages users.
+fn is_admin(principal: &Principal) -> bool {
+    principal.identity().is_some_and(|i| i.role == "admin")
+}
+
+/// An account able to do more than the caller is an Admin's to change or delete, as is
+/// any Admin's: otherwise a new password or email for it would be a way into it.
+async fn guard_account(
+    state: &AppState,
+    principal: &Principal,
+    account: &auth::Account,
+) -> Result<(), ApiError> {
+    if is_admin(principal) {
+        return Ok(());
+    }
+    let abilities = auth::role_abilities(&state.pool, &account.role).await?;
+    let me = principal.require()?;
+    if account.role == "admin" || abilities.is_none_or(|a| !me.abilities.covers(&a)) {
+        return Err(ApiError::Forbidden(
+            "Only an Admin can change or delete an account able to do more than yours.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a caller who isn't an Admin handing out what they don't hold themselves: the
+/// admin role, or a role able to do more than theirs.
+pub(crate) fn may_grant(
+    principal: &Principal,
+    role: &str,
+    abilities: &Abilities,
+) -> Result<(), ApiError> {
+    let me = principal.require()?;
+    if is_admin(principal) || (role != "admin" && me.abilities.covers(abilities)) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(
+            "Only an Admin can give out abilities you don't have yourself.".into(),
+        ))
+    }
 }
 
 /// What these routes let the caller change, for `/api/access`: anything when they manage
@@ -170,15 +212,13 @@ fn user_id(path: Result<Path<String>, PathRejection>) -> Result<Uuid, ApiError> 
     id.parse().map_err(|_| ApiError::NotFound)
 }
 
-/// A role that exists, or a field error naming it.
-async fn known_role(state: &AppState, role: &str) -> Result<(), ApiError> {
-    if auth::role_abilities(&state.pool, role).await?.is_none() {
-        return Err(ApiError::Validation(vec![field(
-            "role",
-            &format!("there's no role `{role}`"),
-        )]));
-    }
-    Ok(())
+/// What a role that exists may do, or a field error naming it.
+async fn known_role(state: &AppState, role: &str) -> Result<Abilities, ApiError> {
+    auth::role_abilities(&state.pool, role)
+        .await?
+        .ok_or_else(|| {
+            ApiError::Validation(vec![field("role", &format!("there's no role `{role}`"))])
+        })
 }
 
 pub(crate) async fn create(
@@ -225,7 +265,7 @@ pub(crate) async fn create(
             Some(&doc),
         ));
     }
-    known_role(&state, &role).await?;
+    may_grant(&principal, &role, &known_role(&state, &role).await?)?;
     check_new_password(&state, "password", &password, &email).await?;
     let targets = link_targets(&state, &users).await?;
     let prepared = data
@@ -235,12 +275,7 @@ pub(crate) async fn create(
             let doc = merged(users.schema.data(), &profile, None);
             hide_errors(&users, e, &caller, Some(&doc))
         })?;
-    let hash = state
-        .auth
-        .hasher
-        .hash(&password)
-        .await
-        .map_err(ApiError::Internal)?;
+    let hash = state.auth.hasher.hash(&password).await?;
     let new = NewAccount {
         email: &email,
         name: "",
@@ -293,6 +328,7 @@ pub(crate) async fn update(
     let current = auth::account(&state.pool, id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    guard_account(&state, &principal, &current).await?;
 
     // Everything is checked before anything is written, then written in one transaction,
     // so a refused part leaves the whole account as it was.
@@ -303,7 +339,7 @@ pub(crate) async fn update(
                 "Only an Admin can change a role.".into(),
             ));
         }
-        known_role(&state, role).await?;
+        may_grant(&principal, role, &known_role(&state, role).await?)?;
     }
     let email = text(&account, "email")?.map(str::trim);
     if let Some(email) = email {
@@ -317,7 +353,7 @@ pub(crate) async fn update(
             // Taking over an account starts with changing its email, so prove it's yours.
             let given = text(&account, "currentPassword")?;
             let confirmed = match given {
-                Some(p) => state.auth.hasher.verify(p, &current.password_hash).await,
+                Some(p) => check_attempt(&state, &current, p).await?,
                 None => false,
             };
             if !confirmed {
@@ -349,12 +385,7 @@ pub(crate) async fn update(
                 email.unwrap_or(&current.email),
             )
             .await?;
-            let hash = state
-                .auth
-                .hasher
-                .hash(password)
-                .await
-                .map_err(ApiError::Internal)?;
+            let hash = state.auth.hasher.hash(password).await?;
             Some(hash)
         }
     };
@@ -436,8 +467,17 @@ pub(crate) async fn update(
     if let Some(role) = role {
         auth::set_role(&mut tx, id, role).await?;
     }
+    // A new email or password ends every other session of theirs; an Admin changing their
+    // own keeps this one.
+    let keep = match &principal {
+        Principal::User {
+            identity, session, ..
+        } if identity.user_id == id => Some(*session),
+        _ => None,
+    };
     if let Some(email) = email {
-        // Saying the address is taken would tell any signed-in user who has an account.
+        // A 409 here does tell the caller that another account has this address; only one
+        // who has confirmed their own password (or an Admin) gets this far.
         auth::set_email(&mut *tx, id, email)
             .await
             .map_err(|e| match e {
@@ -446,17 +486,13 @@ pub(crate) async fn update(
                 }
                 e => e.into(),
             })?;
+        auth::revoke_other_sessions(&mut *tx, id, keep).await?;
     }
     if let Some(hash) = &password_hash {
         auth::set_password(&mut *tx, id, hash).await?;
-        // Every other session of theirs ends; an Admin setting their own keeps this one.
-        let keep = match &principal {
-            Principal::User {
-                identity, session, ..
-            } if identity.user_id == id => Some(*session),
-            _ => None,
-        };
+        // Its keys are revoked too.
         auth::revoke_other_sessions(&mut *tx, id, keep).await?;
+        auth::revoke_api_keys(&mut *tx, id).await?;
     }
     tx.commit().await.map_err(tachyon_db::DbError::from)?;
     Ok(Json(user_json(&state, id, &caller_of(&principal)).await?))
@@ -469,6 +505,9 @@ pub(crate) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let id = user_id(path)?;
     authorize(&principal, Action::Users, "users")?;
+    if let Some(account) = auth::account(&state.pool, id).await? {
+        guard_account(&state, &principal, &account).await?;
+    }
     let users = any_collection(&state, auth::USERS)?;
     let who = actor(&principal, Decision::Allow);
     documents::delete_as(&state.pool, users.id, id, who, None, DocCopy::Published).await?;

@@ -528,7 +528,15 @@ impl Access {
                 _ => Compiled::Deny,
             };
         }
+        let reads = matches!(
+            action,
+            Action::Read | Action::ReadDrafts | Action::ReadVersions
+        );
         let own = match self.rule(action, c) {
+            // A write rule lets signed-out callers in only when it says so.
+            Some(rule) if !reads && !self.caller().signed_in && !rule.admits_signed_out() => {
+                Compiled::Deny
+            }
             Some(rule) => {
                 let lookup = |s: &str| self.schemas.lookup(s);
                 compile(rule, &self.caller(), c.schema.data(), &lookup)

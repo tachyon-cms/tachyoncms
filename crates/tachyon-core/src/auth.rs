@@ -39,6 +39,20 @@ pub struct Abilities {
     pub users: bool,
 }
 
+impl Abilities {
+    /// Whether these include everything `other` lets a role do.
+    pub fn covers(&self, other: &Abilities) -> bool {
+        let rank = |c: Content| match c {
+            Content::Read => 0,
+            Content::Own => 1,
+            Content::All => 2,
+        };
+        rank(self.content) >= rank(other.content)
+            && (self.schemas || !other.schemas)
+            && (self.users || !other.users)
+    }
+}
+
 /// The roles every install has: `(slug, name, abilities)`.
 pub fn builtin_roles() -> [(&'static str, &'static str, Abilities); 4] {
     let role = |content, admin| Abilities {

@@ -91,16 +91,18 @@ async fn accounts_are_unique_by_lowercased_email(pool: PgPool) {
 async fn failures_lock_after_five_in_the_window(pool: PgPool) {
     let id = account(&pool, "a@b.co", "editor").await;
     for _ in 0..4 {
-        auth::record_failure(&pool, id, &limits()).await.unwrap();
+        assert!(auth::count_attempt(&pool, id, &limits()).await.unwrap());
     }
     assert!(!auth::account(&pool, id).await.unwrap().unwrap().locked);
-    auth::record_failure(&pool, id, &limits()).await.unwrap();
+    assert!(auth::count_attempt(&pool, id, &limits()).await.unwrap());
     assert!(auth::account(&pool, id).await.unwrap().unwrap().locked);
+    // A locked account takes no more attempts until the lock runs out.
+    assert!(!auth::count_attempt(&pool, id, &limits()).await.unwrap());
 
     // Failures spread beyond the window start counting again.
     let other = account(&pool, "c@d.co", "editor").await;
     for _ in 0..4 {
-        auth::record_failure(&pool, other, &limits()).await.unwrap();
+        assert!(auth::count_attempt(&pool, other, &limits()).await.unwrap());
     }
     sqlx::query(
         "UPDATE accounts SET first_failure_at = now() - interval '16 minutes' WHERE user_id = $1",
@@ -109,7 +111,7 @@ async fn failures_lock_after_five_in_the_window(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    auth::record_failure(&pool, other, &limits()).await.unwrap();
+    assert!(auth::count_attempt(&pool, other, &limits()).await.unwrap());
     assert!(!auth::account(&pool, other).await.unwrap().unwrap().locked);
 
     auth::reset_failures(&pool, id).await.unwrap();
@@ -120,6 +122,20 @@ async fn failures_lock_after_five_in_the_window(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
+    assert!(!auth::account(&pool, id).await.unwrap().unwrap().locked);
+
+    // A lock runs out on its own, and attempts count from one again.
+    for _ in 0..5 {
+        auth::count_attempt(&pool, id, &limits()).await.unwrap();
+    }
+    sqlx::query(
+        "UPDATE accounts SET first_failure_at = now() - interval '16 minutes', locked_until = now() WHERE user_id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(auth::count_attempt(&pool, id, &limits()).await.unwrap());
     assert!(!auth::account(&pool, id).await.unwrap().unwrap().locked);
 }
 
@@ -186,6 +202,40 @@ async fn sessions_expire_idle_and_absolute(pool: PgPool) {
             .unwrap()
             .is_none()
     );
+
+    // Both are gone for good once the sweep deletes them; a live one stays.
+    auth::create_session(&pool, id, b"token-3", &limits(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth::delete_dead_sessions(&pool, &limits()).await.unwrap(),
+        2
+    );
+    let left: Vec<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM sessions")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, [b"token-3".to_vec()]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_session_sweep_finds_ended_sessions_by_index(pool: PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN SELECT id FROM sessions
+         WHERE expires_at <= now() OR last_seen_at <= now() - interval '7 days'",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    let plan = plan.join("\n");
+    for index in ["sessions_expires", "sessions_last_seen"] {
+        assert!(plan.contains(index), "{plan}");
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

@@ -329,9 +329,14 @@ pub async fn emails_and_roles(
     .collect())
 }
 
-/// Counts a failed login; enough of them within the window lock the account.
-pub async fn record_failure(pool: &PgPool, user_id: Uuid, limits: &Limits) -> Result<(), DbError> {
-    sqlx::query!(
+/// Counts a password attempt before it's checked, so parallel tries can't all get a check
+/// in before the first failure lands. Enough within the window lock the account until
+/// `limits.lockout` has passed; the attempt that reaches the limit is still checked, and a
+/// right password clears the count (`reset_failures`). False while the account is locked:
+/// that attempt is neither counted nor to be checked.
+pub async fn count_attempt(pool: &PgPool, user_id: Uuid, limits: &Limits) -> Result<bool, DbError> {
+    // One statement, so concurrent attempts queue on the row and each sees the last's count.
+    Ok(sqlx::query_scalar!(
         r#"UPDATE accounts SET
              failed_logins = CASE WHEN first_failure_at > now() - make_interval(secs => $2)
                                   THEN failed_logins + 1 ELSE 1 END,
@@ -340,15 +345,16 @@ pub async fn record_failure(pool: &PgPool, user_id: Uuid, limits: &Limits) -> Re
              locked_until = CASE WHEN (CASE WHEN first_failure_at > now() - make_interval(secs => $2)
                                             THEN failed_logins + 1 ELSE 1 END) >= $3
                                  THEN now() + make_interval(secs => $4) ELSE locked_until END
-           WHERE user_id = $1"#,
+           WHERE user_id = $1 AND (locked_until IS NULL OR locked_until <= now())
+           RETURNING user_id"#,
         user_id,
         secs(limits.window),
         limits.attempts,
         secs(limits.lockout),
     )
-    .execute(pool)
-    .await?;
-    Ok(())
+    .fetch_optional(pool)
+    .await?
+    .is_some())
 }
 
 pub async fn reset_failures(pool: &PgPool, user_id: Uuid) -> Result<(), DbError> {
@@ -493,6 +499,37 @@ pub async fn revoke_other_sessions(
     Ok(())
 }
 
+/// Revokes every API key of a user.
+pub async fn revoke_api_keys(db: impl sqlx::PgExecutor<'_>, user_id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE api_keys SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+        user_id,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The most ended sessions one `delete_dead_sessions` removes, so a backlog clears over a
+/// few runs instead of in one long delete.
+pub const DEAD_SESSIONS_PER_RUN: i64 = 10_000;
+
+/// Deletes sessions that can no longer work: past their end, or idle too long. Returns how
+/// many went.
+pub async fn delete_dead_sessions(pool: &PgPool, limits: &Limits) -> Result<u64, DbError> {
+    let done = sqlx::query!(
+        r#"DELETE FROM sessions WHERE id IN (
+             SELECT id FROM sessions
+             WHERE expires_at <= now() OR last_seen_at <= now() - make_interval(secs => $1)
+             LIMIT $2)"#,
+        secs(limits.idle),
+        DEAD_SESSIONS_PER_RUN,
+    )
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 /// A user's sessions that still work: not past their end, and not idle too long.
 pub async fn list_sessions(
     pool: &PgPool,
@@ -552,13 +589,7 @@ pub(crate) async fn before_removing(conn: &mut PgConnection, id: Uuid) -> Result
     sqlx::query!("DELETE FROM sessions WHERE user_id = $1", id)
         .execute(&mut *conn)
         .await?;
-    sqlx::query!(
-        "UPDATE api_keys SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
-        id,
-    )
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
+    revoke_api_keys(&mut *conn, id).await
 }
 
 /// Changes a user's role, never leaving the install without an Admin. Run it in a

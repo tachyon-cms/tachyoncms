@@ -141,7 +141,7 @@ curl -X POST localhost:3000/api/auth/keys \
 
 ### Who can do what
 
-Unless an access rule says otherwise, anyone can read, and signed-in users write according to their role:
+Unless an access rule says otherwise, anyone can read, and signed-in users write according to their role. Writing always takes a sign-in, unless a rule [opens it to visitors](#access-rules) on purpose:
 
 | Role | Can |
 |---|---|
@@ -150,7 +150,11 @@ Unless an access rule says otherwise, anyone can read, and signed-in users write
 | Editor | change all content and globals |
 | Admin | everything, including content types, users and roles |
 
-Admins manage users at `/api/users` and roles at `/api/admin/roles`, and custom roles can sit alongside the four built-in ones. A user's email, role and password stay private. Their profile is different: `name` and every other profile field show wherever a document links to them, to anyone who can read that document. An API key needs one more thing: a scope that covers `users`, or the author comes back as a bare ID and `where[author.name]` matches nothing. Got a field that shouldn't travel, like a phone number? Give it a field rule such as `"access": {"read": {"role": "admin"}}` and only Admins will see it in a populated author or be able to filter on it. A role with the `users` ability can change anyone's role, its own included, and make `admin`-scoped keys, so treat it as Admin. The last Admin can't be removed. Passwords need at least 12 characters, and ones known from data breaches, one character repeated, or the account's own email are refused. Five wrong passwords in 15 minutes lock an account for 15 minutes.
+Admins manage users at `/api/users` and roles at `/api/admin/roles`, and custom roles can sit alongside the four built-in ones. A user's email, role and password stay private. Their profile is different: `name` and every other profile field show wherever a document links to them, to anyone who can read that document. An API key needs one more thing: a scope that covers `users`, or the author comes back as a bare ID and `where[author.name]` matches nothing. Got a field that shouldn't travel, like a phone number? Give it a field rule such as `"access": {"read": {"role": "admin"}}` and only Admins will see it in a populated author or be able to filter on it. A custom role with the `users` ability manages users, but it can't climb past itself. It can't give out the `admin` role, a role able to do more than its own, or a role edited to do more. It can't change or delete an Admin's account, or any account whose role can do more than its own. Each of those is a 403, and only an Admin may do them. The last Admin can't be removed.
+
+Passwords need at least 12 characters, and ones known from data breaches, one character repeated, or the account's own email are refused. Five wrong passwords in 15 minutes lock an account for 15 minutes. Wrong current passwords count too, on a password change or an email change. A new password, yours or one an Admin sets for you, signs out every other session and revokes every API key the account has. A new email signs out every other session. The session that made the change stays signed in. Checking a password is deliberately slow, so the server checks only a few at once. When it's busy for more than two seconds, a sign-in gets a 429 with `Retry-After`; try again then.
+
+An answer to anyone signed in carries `Cache-Control: no-store`, unless it sets its own (files do). When `public_url` is https, every answer also carries `Strict-Transport-Security`.
 
 ### Access rules
 
@@ -166,7 +170,7 @@ A rule is one of these:
 
 - `true` or `false`;
 - `{"role": "editor"}`, or a list such as `{"role": ["editor", "reviewer"]}`, custom roles included;
-- `{"signedIn": true}` (or `false`);
+- `{"signedIn": true}` (or `false`). On a write rule, `false` is also how you let visitors in, as below;
 - `{"and": [rules]}` or `{"or": [rules]}`;
 - any other object, which is a filter written exactly as `where` takes it: `{"published": {"equals": true}}`, or `{"published": true}` for short. Filters reach through relationships (`{"author.team": "red"}`) and into lists, just as `where` does.
 
@@ -196,6 +200,7 @@ A rule replaces the role defaults for the action it covers, and only that action
 - Reads: the rule's filter goes into the database query wherever a document can appear. That covers lists and single reads, references, joins, populated links (one you can't read stays a bare ID) and virtual fields (no value from a document you can't read). It covers filters through relationships too, so nobody can probe hidden documents with `where[author.team]`. A document you can't read is a 404. A list the rule refuses outright, such as `false` or a role you don't have, answers 401 when you're signed out and 403 when you're not.
 - Updates and deletes are checked against the stored document inside the write. If you can't read the document it's a 404; if you can read it but the rule says no, it's a 403. When the rule refuses every document, such as a role you don't have, the answer is a 401 or 403 straight away. A global's existence is no secret, so an update its rule refuses is always a 403, never a 404.
 - A create rule can only use roles, sign-in and `true`/`false`, since there's no document to compare yet. A refused create is a 401 or 403.
+- A write rule (`create`, `update`, `delete` or `publish`) lets visitors in only when it names `{"signedIn": false}` somewhere, alone or inside `and`/`or`. Without it, `true` or a filter means anyone signed in, and a visitor gets a 401. A contact form that anyone may post to, signed in or not, says so: `"create": {"or": [{"signedIn": true}, {"signedIn": false}]}`. Naming it is what opts in, even in a branch nobody can pass: `{"and": [{"signedIn": false}, false]}` still admits nobody. Read rules aren't affected.
 - If a write succeeds but you can't read the result, the response holds only its `id`.
 - A new link to a document you can't read gets the same 422 as a link to one that doesn't exist.
 - A delete refused because other documents link to it is a 409. Only an Admin whose credential isn't narrowed by key scopes sees how many; everyone else just hears that something does.

@@ -153,12 +153,7 @@ async fn setup(
         return Err(setup_done());
     }
     check_new_password(&state, "password", &req.password, email).await?;
-    let hash = state
-        .auth
-        .hasher
-        .hash(&req.password)
-        .await
-        .map_err(ApiError::Internal)?;
+    let hash = state.auth.hasher.hash(&req.password).await?;
     let users = auth::ensure_users_collection(&state.pool).await?;
     state.schemas.reload(&state.pool).await?;
     let new = NewAccount {
@@ -196,6 +191,35 @@ fn wrong() -> ApiError {
     ApiError::Unauthorized("Email or password is wrong.".into())
 }
 
+/// Whether `password` is `account`'s, counted against its lockout like a login. False when
+/// it's wrong or the account is locked; a locked account isn't checked, but spends a
+/// check's time, so the answer takes as long either way.
+pub(crate) async fn check_attempt(
+    state: &AppState,
+    account: &auth::Account,
+    password: &str,
+) -> Result<bool, ApiError> {
+    let hasher = &state.auth.hasher;
+    let limits = state.auth.config.limits();
+    // The turn first, so an attempt turned away busy (429) isn't counted; each counted
+    // attempt is still counted on its own before its check.
+    let turn = hasher.turn().await?;
+    // Held across the count on purpose: nothing holds a connection or transaction while
+    // it waits for a turn, so the two can't deadlock.
+    if !auth::count_attempt(&state.pool, account.user_id, &limits).await? {
+        hasher.dummy_in(turn).await;
+        return Ok(false);
+    }
+    if !hasher
+        .verify_in(turn, password, &account.password_hash)
+        .await
+    {
+        return Ok(false);
+    }
+    auth::reset_failures(&state.pool, account.user_id).await?;
+    Ok(true)
+}
+
 fn session_cookie(token: &str, max_age: u64) -> HeaderValue {
     HeaderValue::from_str(&format!(
         "{SESSION_COOKIE}={token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={max_age}"
@@ -210,22 +234,19 @@ async fn login(
 ) -> Result<Response, ApiError> {
     let req: LoginRequest = parse(body)?;
     let limits = state.auth.config.limits();
-    let hasher = &state.auth.hasher;
     // Every refusal takes about the same time and says the same thing, so nobody can learn
     // which emails have accounts or which accounts are locked.
     let Some(account) = auth::account_by_email(&state.pool, req.email.trim()).await? else {
-        hasher.dummy_verify().await;
+        // The turn, the count's round trip (matching no account) and a check, as a known
+        // email costs.
+        let turn = state.auth.hasher.turn().await?;
+        auth::count_attempt(&state.pool, Uuid::nil(), &limits).await?;
+        state.auth.hasher.dummy_in(turn).await;
         return Err(wrong());
     };
-    let matches = hasher.verify(&req.password, &account.password_hash).await;
-    if account.locked {
+    if !check_attempt(&state, &account, &req.password).await? {
         return Err(wrong());
     }
-    if !matches {
-        auth::record_failure(&state.pool, account.user_id, &limits).await?;
-        return Err(wrong());
-    }
-    auth::reset_failures(&state.pool, account.user_id).await?;
 
     let token = new_session_token();
     let user_agent = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
@@ -323,7 +344,8 @@ struct PasswordChange {
     new: String,
 }
 
-/// Changing a password ends every other session, so a stolen one stops working.
+/// Changing a password ends every other session and revokes every API key, so a stolen one
+/// stops working.
 async fn change_password(
     State(state): State<AppState>,
     principal: Principal,
@@ -344,24 +366,67 @@ async fn change_password(
     let account = auth::account(&state.pool, identity.user_id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    if !state
-        .auth
-        .hasher
-        .verify(&req.current, &account.password_hash)
-        .await
-    {
+    if !check_attempt(&state, &account, &req.current).await? {
         return Err(ApiError::Forbidden(
             "Your current password is wrong.".into(),
         ));
     }
     check_new_password(&state, "new", &req.new, &account.email).await?;
-    let hash = state
-        .auth
-        .hasher
-        .hash(&req.new)
-        .await
-        .map_err(ApiError::Internal)?;
-    auth::set_password(&state.pool, identity.user_id, &hash).await?;
-    auth::revoke_other_sessions(&state.pool, identity.user_id, Some(*session)).await?;
+    let hash = state.auth.hasher.hash(&req.new).await?;
+    // Together, so a new password never stands with the old sessions or keys still live.
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    auth::set_password(&mut *tx, identity.user_id, &hash).await?;
+    auth::revoke_other_sessions(&mut *tx, identity.user_id, Some(*session)).await?;
+    auth::revoke_api_keys(&mut *tx, identity.user_id).await?;
+    tx.commit().await.map_err(DbError::from)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_attempt_turned_away_busy_isnt_counted(pool: sqlx::PgPool) {
+        let users = auth::ensure_users_collection(&pool).await.unwrap();
+        let new = NewAccount {
+            email: "a@example.com",
+            name: "A",
+            password_hash: "not a hash",
+            role: "editor",
+        };
+        auth::create_account(&pool, &users, &new, false)
+            .await
+            .unwrap();
+        let state = AppState {
+            pool: pool.clone(),
+            schemas: Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
+            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
+            inline_rows: crate::collections::INLINE_ROWS,
+            media: Default::default(),
+            fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+        };
+        // Every turn taken, as by a flood of other checks.
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let mut held = Vec::new();
+        for _ in 0..cores {
+            held.push(state.auth.hasher.turn().await.unwrap());
+        }
+        let account = auth::account_by_email(&pool, "a@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..2 {
+            let busy = check_attempt(&state, &account, "a guess").await;
+            assert!(matches!(busy, Err(ApiError::TooManyRequests { .. })));
+        }
+        let counted: i32 =
+            sqlx::query_scalar("SELECT failed_logins FROM accounts WHERE user_id = $1")
+                .bind(account.user_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(counted, 0);
+    }
 }

@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE accounts SET\n             failed_logins = CASE WHEN first_failure_at > now() - make_interval(secs => $2)\n                                  THEN failed_logins + 1 ELSE 1 END,\n             first_failure_at = CASE WHEN first_failure_at > now() - make_interval(secs => $2)\n                                     THEN first_failure_at ELSE now() END,\n             locked_until = CASE WHEN (CASE WHEN first_failure_at > now() - make_interval(secs => $2)\n                                            THEN failed_logins + 1 ELSE 1 END) >= $3\n                                 THEN now() + make_interval(secs => $4) ELSE locked_until END\n           WHERE user_id = $1 AND (locked_until IS NULL OR locked_until <= now())\n           RETURNING user_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "accounts",
+            "name": "user_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8",
+        "Int4",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e5e73fc5fafcb99896f9af6f92f9eb7af58af3ad33a62588e7b20058a4ab9b6b"
+}

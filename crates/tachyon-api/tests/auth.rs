@@ -149,6 +149,82 @@ async fn wrong_password_unknown_email_and_lockout_look_the_same(pool: PgPool) {
     );
 }
 
+async fn failed_logins(pool: &PgPool, email: &str) -> i32 {
+    sqlx::query_scalar("SELECT failed_logins FROM accounts WHERE email = $1")
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn parallel_logins_get_no_more_checks_than_the_lockout_allows(pool: PgPool) {
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app).await;
+    let tries = (0..20).map(|i| {
+        let app = app.clone();
+        async move {
+            login(
+                &app,
+                "admin@example.com",
+                &format!("wrong guess {i:02}"),
+                false,
+            )
+            .await
+        }
+    });
+    // A slow machine turns some away busy (429); those were never checked or counted.
+    let mut checked = 0;
+    for res in futures_util::future::join_all(tries).await {
+        if res.status == 429 {
+            assert_problem(&res, 429);
+        } else {
+            assert_problem(&res, 401);
+            checked += 1;
+        }
+    }
+    // Each attempt that got a real check was counted first, up to the default limit of
+    // five; the ones after it were turned away locked.
+    let failed = failed_logins(&pool, "admin@example.com").await;
+    assert_eq!(failed, checked.min(5), "{checked} checked");
+    if failed == 5 {
+        assert_problem(
+            &login(&app, "admin@example.com", PASSWORD, false).await,
+            401,
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn wrong_current_passwords_count_toward_the_lockout(pool: PgPool) {
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app).await;
+    common::add_user(&pool, "ed@example.com", "editor").await;
+    let session = cookie(&login(&app, "ed@example.com", PASSWORD, false).await);
+    let me = as_cookie(&app, &session, "GET", "/api/auth/me", None)
+        .await
+        .json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for _ in 0..3 {
+        let body = json!({"current": "not it at all", "new": "another long passphrase"});
+        let res = as_cookie(&app, &session, "POST", "/api/auth/password", Some(body)).await;
+        assert_problem(&res, 403);
+    }
+    let users = format!("/api/users/{me}");
+    for _ in 0..2 {
+        let body = json!({"email": "ed2@example.com", "currentPassword": "not it at all"});
+        let res = as_cookie(&app, &session, "PATCH", &users, Some(body)).await;
+        assert_eq!(res.status, 403, "{}", res.json);
+    }
+    assert_eq!(failed_logins(&pool, "ed@example.com").await, 5);
+    let right = json!({"current": PASSWORD, "new": "another long passphrase"});
+    let res = as_cookie(&app, &session, "POST", "/api/auth/password", Some(right)).await;
+    assert_problem(&res, 403);
+    assert_problem(&login(&app, "ed@example.com", PASSWORD, false).await, 401);
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn logout_and_session_revocation_end_access(pool: PgPool) {
     let app = tachyon_api::router(pool).await.unwrap();
@@ -437,4 +513,62 @@ async fn public_urls_with_a_path_and_extra_origins_match(pool: PgPool) {
             "{origin}"
         );
     }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn signed_in_answers_are_never_cached(pool: PgPool) {
+    let app = tachyon_api::router(pool).await.unwrap();
+    setup(&app).await;
+    let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
+    let me = as_cookie(&app, &session, "GET", "/api/auth/me", None).await;
+    assert_eq!(me.headers["cache-control"], "no-store");
+    let users = as_cookie(&app, &session, "GET", "/api/users", None).await;
+    assert_eq!(users.headers["cache-control"], "no-store");
+    // A signed-out answer is the same for everyone, so it may be cached.
+    let open = send(&app, "GET", "/api/setup", None).await;
+    assert!(open.headers.get("cache-control").is_none());
+    assert!(
+        open.headers.get("strict-transport-security").is_none(),
+        "not over http"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_https_public_url_turns_on_hsts(pool: PgPool) {
+    let options = tachyon_api::Options {
+        auth: tachyon_api::auth::AuthConfig {
+            public_url: "https://cms.example.com".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let app = tachyon_api::router_with(pool.clone(), options.clone())
+        .await
+        .unwrap();
+    // Including a route that doesn't exist, which no handler answers.
+    for uri in ["/api/setup", "/api/auth/me", "/nowhere"] {
+        let res = send(&app, "GET", uri, None).await;
+        assert_eq!(
+            res.headers["strict-transport-security"], "max-age=31536000",
+            "{uri}"
+        );
+    }
+    // And a request cut off by its time limit: the accounts table is held, so the answer
+    // waits on it for longer than the limit allows.
+    let hurried = tachyon_api::Options {
+        request_timeout: Some(Duration::from_millis(200)),
+        ..options
+    };
+    let app = tachyon_api::router_with(pool.clone(), hurried)
+        .await
+        .unwrap();
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let res = send(&app, "GET", "/api/setup", None).await;
+    held.rollback().await.unwrap();
+    assert_problem(&res, 503);
+    assert_eq!(res.headers["strict-transport-security"], "max-age=31536000");
 }
