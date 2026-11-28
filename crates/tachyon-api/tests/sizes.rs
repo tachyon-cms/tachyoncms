@@ -1264,3 +1264,73 @@ async fn a_version_restore_racing_a_job_succeeds(pool: PgPool) {
     let doc = ok(&app, "GET", &format!("/api/images/{id}"), None).await;
     assert_eq!(doc["sizes"]["thumb"]["filename"], "a-50x25.png", "{doc}");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_upload_cant_take_another_files_size_name(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 40, "height": 30}]}),
+        json!({}),
+    )
+    .await;
+    let hero = post(
+        &app,
+        "/api/images?wait=true",
+        &png(fixtures::gradient(200, 150)),
+        "hero.png",
+        None,
+    )
+    .await;
+    assert_eq!(hero.status, 201, "{}", hero.json);
+    let thumb = &hero.json["sizes"]["thumb"];
+    assert_eq!(thumb["filename"], "hero-40x30.png", "{thumb}");
+    // Uploaded under the size's name, the new original is numbered instead.
+    let other = png(fixtures::gradient(90, 70));
+    let res = post(&app, "/api/images", &other, "hero-40x30.png", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["filename"], "hero-40x30-1.png", "{}", res.json);
+    let (status, _, body) = fetch(&app, &thumb["url"]).await;
+    assert_eq!(status, StatusCode::OK);
+    let served = image::load_from_memory(&body).unwrap();
+    assert_eq!((served.width(), served.height()), (40, 30), "hero's size");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn two_originals_never_share_a_size_name(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d, 1).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 40, "height": 30}]}),
+        json!({}),
+    )
+    .await;
+    let red = DynamicImage::ImageRgb8(RgbImage::from_pixel(200, 150, Rgb([255, 0, 0])));
+    let blue = DynamicImage::ImageRgb8(RgbImage::from_pixel(200, 150, Rgb([0, 0, 255])));
+    let first = post(&app, "/api/images?wait=true", &png(red), "logo.png", None).await;
+    assert_eq!(first.status, 201, "{}", first.json);
+    let bmp = fixtures::encoded(&blue, image::ImageFormat::Bmp);
+    let second = post(&app, "/api/images?wait=true", &bmp, "logo.bmp", None).await;
+    assert_eq!(second.status, 201, "{}", second.json);
+    let (a, b) = (
+        &first.json["sizes"]["thumb"],
+        &second.json["sizes"]["thumb"],
+    );
+    assert_eq!(a["filename"], "logo-40x30.png", "{a}");
+    assert_eq!(b["filename"], "logo-40x30-1.png", "{b}");
+    assert_eq!(b["formats"]["webp"]["filename"], "logo-40x30-1.webp", "{b}");
+    for (entry, red) in [(a, true), (b, false)] {
+        serves(&app, entry).await;
+        let (_, _, body) = fetch(&app, &entry["url"]).await;
+        let [r, _, _] = image::load_from_memory(&body)
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(5, 5)
+            .0;
+        assert_eq!(r > 200, red, "{entry}");
+    }
+}

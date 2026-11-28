@@ -270,8 +270,11 @@ async fn find(
     draft: bool,
 ) -> Result<Option<Found>, ApiError> {
     let candidates = files::by_name(&state.pool, c.id, name).await?;
-    // An original's name wins over a size of another file that happens to share it.
-    let originals = candidates.iter().any(|(f, _)| f.filename == name);
+    // An original's name wins over a size of another file that happens to share it, one
+    // held by document `id` when it's given: a name is only unique within a scope.
+    let originals = candidates.iter().any(|(f, holders)| {
+        f.filename == name && holders.iter().any(|(d, _)| id.is_none_or(|id| id == *d))
+    });
     let anonymous = access.anonymous();
     // Every published holder of every file with the name before any draft holder, or the
     // other way round with `draft`: a replace or an edit keeps the name, so the draft's

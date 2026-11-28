@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool};
-use tachyon_core::uploads::{ImageFormat, ImageSize, rename_sizes, suffixed_size_filename};
+use tachyon_core::uploads::{
+    ImageFormat, ImageSize, numbered, rename_sizes, suffixed_size_filename,
+};
 use tachyon_db::DbError;
 use tachyon_db::collections::Collection;
 use tachyon_db::files::{self, Renamed, SizeLock};
@@ -452,7 +454,10 @@ impl Write<'_> {
                            "filename": null}),
                     Vec::new(),
                 ),
-                Some(m) => self.shared(name, named(m, name, &self.filename)),
+                Some(m) => {
+                    let (entry, objects) = self.shared(name, named(m, name, &self.filename));
+                    self.apart(id, entry, objects).await?
+                }
             };
             let keys: Vec<String> = objects
                 .iter()
@@ -476,14 +481,23 @@ impl Write<'_> {
                 }
                 self.verify_after = true;
             }
+            let names: Vec<String> = objects.iter().map(|(n, _, _)| n.clone()).collect();
             let mut tx = pool.begin().await.map_err(retry)?;
+            // Before the file's lock, as an upload takes the numbering lock before its rows.
+            // Taken since they were picked: stored again under free ones.
+            if !files::names_taken_in(&mut tx, id, &names)
+                .await
+                .map_err(retry)?
+                .is_empty()
+            {
+                continue;
+            }
             let file = locked(&mut tx, self.c, id).await?;
             // Renamed by a restore since: stored again under the new names.
             if file.filename != self.filename {
                 self.filename = file.filename;
                 continue;
             }
-            let names: Vec<String> = objects.iter().map(|(n, _, _)| n.clone()).collect();
             files::fill_size_in(&mut tx, id, name, &entry, &names)
                 .await
                 .map_err(retry)?;
@@ -574,6 +588,61 @@ impl Write<'_> {
         }
         objects.retain(|(n, _, _)| clash(n).is_none());
         (entry, objects)
+    }
+
+    /// `entry` and `objects` of a size of file `id` with each object's name numbered
+    /// (`a-640x400-1.webp`), at the first number free for all, when another file is
+    /// already served under one: the file route would serve either for it.
+    async fn apart(
+        &self,
+        id: Uuid,
+        mut entry: Value,
+        mut objects: Vec<(String, PathBuf, String)>,
+    ) -> Result<(Value, Vec<(String, PathBuf, String)>), JobError> {
+        if objects.is_empty() {
+            return Ok((entry, objects));
+        }
+        let mine: Vec<String> = objects.iter().map(|(n, _, _)| n.clone()).collect();
+        let renamed = |n: u32| -> Vec<String> {
+            mine.iter()
+                .map(|m| match n {
+                    0 => m.clone(),
+                    n => numbered(m, n),
+                })
+                .collect()
+        };
+        let mut n = 0;
+        loop {
+            let names = renamed(n);
+            // Only a look: the write checks again under the numbering lock.
+            let mut tx = self.state.pool.begin().await.map_err(retry)?;
+            let taken = files::names_taken_in(&mut tx, id, &names)
+                .await
+                .map_err(retry)?;
+            drop(tx);
+            if taken.is_empty() && (n == 0 || names.iter().all(|m| !self.known.contains_key(m))) {
+                break;
+            }
+            n += 1;
+        }
+        if n == 0 {
+            return Ok((entry, objects));
+        }
+        let names = renamed(n);
+        let new = |old: &str| mine.iter().position(|m| m == old).map(|i| names[i].clone());
+        let mut rename = |e: &mut Value| {
+            if let Some(to) = e.get("filename").and_then(Value::as_str).and_then(new) {
+                e["filename"] = to.into();
+            }
+        };
+        rename(&mut entry);
+        if let Some(Value::Object(formats)) = entry.get_mut("formats") {
+            formats.values_mut().for_each(&mut rename);
+        }
+        for ((name, _, _), to) in objects.iter_mut().zip(names) {
+            *name = to;
+        }
+        Ok((entry, objects))
     }
 }
 

@@ -92,8 +92,9 @@ fn cleanup(id: Uuid, run_at: OffsetDateTime) -> NewJob<'static> {
 }
 
 /// The first free name for `filename` in `collection_id` and `scope`, inside `conn`'s
-/// transaction: `a.png`, then `a-1.png`, `a-2.png`… A name is taken by the current file of
-/// another live document (either copy) or by a pending file not uploaded for `document`. A
+/// transaction: `a.png`, then `a-1.png`, `a-2.png`… A name is taken when the current file
+/// of another live document (either copy), or a pending file not uploaded for `document`,
+/// is served under it, as its original's or a size's: the file route finds either. A
 /// version's file and `document`'s own don't count, so an edit or a replacement keeps its
 /// name. Names in `also` count as taken too, and file `except`'s doesn't. Holds the
 /// numbering lock of the collection and scope until the transaction ends.
@@ -116,11 +117,10 @@ pub(crate) async fn free_name(
     // Every name the series could reach, in one query; the first free one is picked here.
     let (head, tail) = numbered_bounds(filename);
     let mut taken: HashSet<String> = sqlx::query_scalar!(
-        r#"SELECT fl.filename FROM files fl
+        r#"SELECT n AS "n!" FROM files fl, unnest(fl.names || fl.filename) n
            WHERE fl.tenant_id = $1 AND fl.collection_id = $2 AND fl.scope = $3
              AND fl.id IS DISTINCT FROM $8
-             AND (fl.filename = $5
-                  OR (starts_with(fl.filename, $6) AND right(fl.filename, length($7)) = $7))
+             AND (n = $5 OR (starts_with(n, $6) AND right(n, length($7)) = $7))
              AND ((fl.state = 'pending' AND (fl.document_id IS DISTINCT FROM $4 OR $4 IS NULL))
                   OR EXISTS (
                       SELECT 1 FROM documents d
@@ -152,6 +152,56 @@ pub(crate) async fn free_name(
         .map(|n| numbered(filename, n))
         .find(|name| !taken.contains(name))
         .expect("more numbers than names taken"))
+}
+
+/// Which of `names` another file in file `id`'s collection and scope is served under, as
+/// `free_name` counts them, the documents holding `id` counting as its own. Holds the
+/// numbering lock `free_name` takes until the transaction ends, so no upload is numbered
+/// between this check and the write of a size's names.
+pub async fn names_taken_in(
+    tx: &mut PgConnection,
+    id: Uuid,
+    names: &[String],
+) -> Result<HashSet<String>, DbError> {
+    let Some(f) = sqlx::query!(
+        "SELECT collection_id, scope FROM files WHERE tenant_id = $1 AND id = $2",
+        DEFAULT_TENANT,
+        id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(HashSet::new());
+    };
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        format!("files:{}:{}", f.collection_id, f.scope),
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(sqlx::query_scalar!(
+        r#"WITH own AS (SELECT id FROM documents
+                        WHERE tenant_id = $1 AND (published_file = $2 OR draft_file = $2))
+           SELECT DISTINCT n AS "n!" FROM files fl, unnest(fl.names || fl.filename) n
+           WHERE fl.tenant_id = $1 AND fl.collection_id = $3 AND fl.scope = $4
+             AND fl.id <> $2 AND n = ANY($5)
+             AND ((fl.state = 'pending'
+                   AND (fl.document_id IS NULL OR fl.document_id NOT IN (SELECT id FROM own)))
+                  OR EXISTS (
+                      SELECT 1 FROM documents d
+                      WHERE d.tenant_id = $1 AND d.collection_id = $3
+                        AND d.deleted_at IS NULL AND d.id NOT IN (SELECT id FROM own)
+                        AND (d.published_file = fl.id OR d.draft_file = fl.id)))"#,
+        DEFAULT_TENANT,
+        id,
+        f.collection_id,
+        f.scope,
+        names,
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect())
 }
 
 /// Records a `pending` file in its own transaction, under the first free name (see

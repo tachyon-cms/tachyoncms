@@ -421,18 +421,19 @@ async fn serves_the_original_and_sizes(pool: PgPool) {
         "http://localhost:3000/api/images/file/cat-10x5.webp"
     );
 
-    // Another document's original named as this size is: the original wins, and the size
-    // is found only within its own file.
+    // Another document's original uploaded under this size's name is numbered, so the size
+    // keeps serving its own bytes.
     let twin = put(&app, "images", &png(2, 2), "cat-10x5.png", None).await;
-    assert_eq!(twin["filename"], "cat-10x5.png");
+    assert_eq!(twin["filename"], "cat-10x5-1.png");
     let twin_file = held(&pool, &twin["id"], "published_file").await.unwrap();
     let twin_bytes = stored(&d.root, &files::get(&pool, twin_file).await.unwrap().key);
     let res = fetch(&anon, "/api/images/file/cat-10x5.png").await;
-    assert_eq!(res.status, 200);
-    assert_eq!(res.body, twin_bytes);
+    assert_eq!((res.status.as_u16(), &res.body), (200, &png(10, 5)));
+    let res = fetch(&anon, "/api/images/file/cat-10x5-1.png").await;
+    assert_eq!((res.status.as_u16(), &res.body), (200, &twin_bytes));
     assert!(
         res.header("etag")
-            .starts_with(&format!("\"{}-cat-10x5.png-", tag(twin_file))),
+            .starts_with(&format!("\"{}-cat-10x5-1.png-", tag(twin_file))),
         "{}",
         res.header("etag")
     );
@@ -1604,4 +1605,52 @@ async fn shared_names_pick_the_document_and_its_draft(pool: PgPool) {
         assert_eq!((res.status.as_u16(), size_of(&res)), (200, (6, 6)));
         assert_eq!(res.header("cache-control"), "private, no-store");
     }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn another_scopes_original_doesnt_hide_a_size(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(
+        &app,
+        "shared",
+        json!({"upload": {"filenameCompoundIndex": ["alt"],
+                          "imageSizes": [{"name": "thumb", "width": 10}]},
+               "access": {"read": true}}),
+    )
+    .await;
+    let one = put(
+        &app,
+        "shared",
+        &png(4, 4),
+        "a.png",
+        Some(json!({"alt": "x"})),
+    )
+    .await;
+    let file = held(&pool, &one["id"], "published_file").await.unwrap();
+    seed_size(&pool, &d.root, file, "thumb").await;
+    // Another scope may use the size's name for an original of its own.
+    let two = put(
+        &app,
+        "shared",
+        &png(6, 6),
+        "a-10x5.png",
+        Some(json!({"alt": "y"})),
+    )
+    .await;
+    assert_eq!(two["filename"], "a-10x5.png");
+    let id = |doc: &Value| doc["id"].as_str().unwrap().to_owned();
+    let res = fetch(
+        &app,
+        &format!("/api/shared/file/a-10x5.png?id={}", id(&one)),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{:?}", String::from_utf8_lossy(&res.body));
+    assert_eq!((res.status.as_u16(), size_of(&res)), (200, (10, 5)));
+    let res = fetch(
+        &app,
+        &format!("/api/shared/file/a-10x5.png?id={}", id(&two)),
+    )
+    .await;
+    assert_eq!((res.status.as_u16(), size_of(&res)), (200, (6, 6)));
 }
