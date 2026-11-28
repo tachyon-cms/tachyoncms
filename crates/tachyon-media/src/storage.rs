@@ -19,7 +19,7 @@ use object_store::signer::{HeaderValue, Method, SignedUrlOptions, Signer};
 use object_store::{
     Attribute, Attributes, GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt,
 };
-use tachyon_core::uploads::{content_disposition, sandboxed};
+use tachyon_core::uploads::{content_disposition, essence, sandboxed};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 use uuid::Uuid;
@@ -985,7 +985,7 @@ fn checked(key: &str) -> Result<Key, StorageError> {
 fn attributes(key: &Key, mime: &str) -> Attributes {
     let mut a = Attributes::new();
     a.insert(Attribute::ContentType, mime.to_owned().into());
-    let svg = mime.trim().eq_ignore_ascii_case("image/svg+xml");
+    let svg = essence(mime) == "image/svg+xml";
     if sandboxed(mime) && !svg {
         let name = key.filename().unwrap_or_default();
         a.insert(
@@ -1096,7 +1096,13 @@ mod tests {
                 "{mime}"
             );
         }
-        for mime in ["image/svg+xml", "image/png", "video/mp4", "application/pdf"] {
+        for mime in [
+            "image/svg+xml",
+            "image/svg+xml; charset=utf-8",
+            "image/png",
+            "video/mp4",
+            "application/pdf",
+        ] {
             assert_eq!(disposition(mime), None, "{mime}");
         }
         let types = attributes(&key, "text/xml");

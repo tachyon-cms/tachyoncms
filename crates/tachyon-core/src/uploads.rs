@@ -763,7 +763,7 @@ pub fn rename_sizes(
 }
 
 /// `mime` without parameters, lowercased.
-fn essence(mime: &str) -> String {
+pub fn essence(mime: &str) -> String {
     mime.split(';')
         .next()
         .unwrap_or_default()
