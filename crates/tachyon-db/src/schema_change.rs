@@ -741,6 +741,20 @@ async fn run_in(
     // New ones first, so links into them are kept.
     for (i, s) in saves.iter().enumerate().filter(|(_, s)| s.new) {
         current[i] = crate::collections::insert(&mut *tx, current[i].id, s.schema).await?;
+        // Unique from its first write: another server can take one before the reconcile
+        // after commit, and a duplicate then would leave the concurrent build failing. It's
+        // empty, so a plain build here costs nothing; the reconcile adds the rest.
+        let expanded = lookup(s.slug).expect("a save is in the world");
+        for w in wanted_indexes(current[i].id, &expanded)
+            .into_iter()
+            .filter(|w| w.unique)
+        {
+            ddl(
+                &mut *tx,
+                format!("CREATE UNIQUE INDEX {} {}", w.name, w.definition),
+            )
+            .await?;
+        }
     }
 
     // Pass 2.

@@ -709,3 +709,23 @@ async fn changes_reach_into_upload_node_fields(pool: PgPool) {
         node(json!({"alt": "c", "layout": [{"id": row, "blockType": "cta", "u": "x"}]}))
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_collection_is_unique_from_its_first_write(pool: PgPool) {
+    let c = tachyon_db::schema_change::create(
+        &pool,
+        &posts(json!([{"name": "slug", "type": "text", "unique": true}])),
+    )
+    .await
+    .unwrap();
+    // No reconcile has run: another server may take writes before this one's does.
+    let doc = Prepared::plain(json!({"slug": "a"}).as_object().unwrap().clone());
+    documents::insert(&pool, c.id, 1, None, &doc).await.unwrap();
+    let err = documents::insert(&pool, c.id, 1, None, &doc)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, tachyon_db::DbError::UniqueViolation(_)),
+        "{err:?}"
+    );
+}
