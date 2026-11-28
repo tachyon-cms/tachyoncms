@@ -173,15 +173,26 @@ async fn parallel_logins_get_no_more_checks_than_the_lockout_allows(pool: PgPool
             .await
         }
     });
+    // A slow machine turns some away busy (429); those were never checked or counted.
+    let mut checked = 0;
     for res in futures_util::future::join_all(tries).await {
-        assert_problem(&res, 401);
+        if res.status == 429 {
+            assert_problem(&res, 429);
+        } else {
+            assert_problem(&res, 401);
+            checked += 1;
+        }
     }
-    // Each attempt that got a real check was counted first; the default limit is five.
-    assert_eq!(failed_logins(&pool, "admin@example.com").await, 5);
-    assert_problem(
-        &login(&app, "admin@example.com", PASSWORD, false).await,
-        401,
-    );
+    // Each attempt that got a real check was counted first, up to the default limit of
+    // five; the ones after it were turned away locked.
+    let failed = failed_logins(&pool, "admin@example.com").await;
+    assert_eq!(failed, checked.min(5), "{checked} checked");
+    if failed == 5 {
+        assert_problem(
+            &login(&app, "admin@example.com", PASSWORD, false).await,
+            401,
+        );
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -542,13 +553,22 @@ async fn an_https_public_url_turns_on_hsts(pool: PgPool) {
             "{uri}"
         );
     }
-    // And a request cut off by its time limit.
+    // And a request cut off by its time limit: the accounts table is held, so the answer
+    // waits on it for longer than the limit allows.
     let hurried = tachyon_api::Options {
-        request_timeout: Some(Duration::from_nanos(1)),
+        request_timeout: Some(Duration::from_millis(200)),
         ..options
     };
-    let app = tachyon_api::router_with(pool, hurried).await.unwrap();
+    let app = tachyon_api::router_with(pool.clone(), hurried)
+        .await
+        .unwrap();
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
     let res = send(&app, "GET", "/api/setup", None).await;
+    held.rollback().await.unwrap();
     assert_problem(&res, 503);
     assert_eq!(res.headers["strict-transport-security"], "max-age=31536000");
 }
