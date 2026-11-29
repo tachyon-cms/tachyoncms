@@ -698,6 +698,57 @@ async fn a_compound_index_cant_merge_two_files_of_one_name(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_compound_index_cant_merge_a_documents_original_with_its_own_size(pool: PgPool) {
+    use tachyon_core::diff::Renames;
+    let images = |upload: Value| -> CollectionSchema {
+        serde_json::from_value(json!({
+            "slug": "images", "upload": upload, "versions": {"drafts": true},
+            "fields": [{"name": "alt", "type": "text"}]
+        }))
+        .unwrap()
+    };
+    let c = collections::create(&pool, &images(json!({"filenameCompoundIndex": ["alt"]})))
+        .await
+        .unwrap();
+    // The published file has a size named as the draft's original, in another scope.
+    let a = reserve(&pool, &c, "a.png", r#"["x"]"#, None).await.id;
+    sqlx::query("UPDATE files SET names = ARRAY['a.png', 'b.png'] WHERE id = $1")
+        .bind(a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let data = json!({"filename": "a.png", "alt": "x"});
+    let mut tx = pool.begin().await.unwrap();
+    let doc = documents::insert_in(
+        &mut tx,
+        c.id,
+        c.schema_version,
+        None,
+        DocCopy::Draft,
+        &Prepared {
+            file: FileChange::Set(a),
+            ..Prepared::plain(data.as_object().unwrap().clone())
+        },
+        None,
+    )
+    .await
+    .unwrap()
+    .id;
+    tx.commit().await.unwrap();
+    publish(&pool, &c, doc).await;
+    let b = reserve(&pool, &c, "b.png", "[null]", Some(doc)).await;
+    assert_eq!(b.filename, "b.png");
+    set_draft_file(&pool, &c, doc, b.id).await;
+
+    // One scope, and the route would serve the draft's original for the published size.
+    let p =
+        tachyon_db::schema_change::preview(&pool, "images", &images(json!(true)), &Renames::new())
+            .await
+            .unwrap();
+    assert_eq!(p.name_clashes, ["b.png"]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn many_clashes_take_the_next_number(pool: PgPool) {
     let c = seed(&pool).await;
     for n in 0..50 {

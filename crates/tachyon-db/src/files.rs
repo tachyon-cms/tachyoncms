@@ -1509,7 +1509,9 @@ async fn scopes_in(
 }
 
 /// The names (at most 10) two documents would serve were `collection_id`'s files `ids`
-/// given `scopes`. Scopes merged by a narrower index may hold one name twice. Renumbering
+/// given `scopes`, as `free_name` counts them: a document's own files may share their
+/// originals' or their sizes' names, not one's original and another's size. Scopes merged
+/// by a narrower index may hold one name twice. Renumbering
 /// then would move size objects, which a restore copies outside its transaction and a
 /// schema change can't, so the change is refused instead. A trashed or version-only file
 /// is numbered when it comes back, and a pending one when it's claimed.
@@ -1521,7 +1523,7 @@ async fn clashes_in(
 ) -> Result<Vec<String>, DbError> {
     Ok(sqlx::query_scalar!(
         r#"WITH served AS (
-               SELECT s.scope, d.id AS doc, n
+               SELECT s.scope, d.id AS doc, f.id AS file, n = f.filename AS original, n
                FROM unnest($3::uuid[], $4::text[]) AS s(id, scope)
                JOIN files f ON f.tenant_id = $1 AND f.collection_id = $2 AND f.id = s.id
                    AND f.state = 'live'
@@ -1529,7 +1531,8 @@ async fn clashes_in(
                    AND (d.published_file = f.id OR d.draft_file = f.id),
                unnest(f.names || f.filename) n)
            SELECT DISTINCT a.n AS "n!" FROM served a
-           JOIN served b ON b.scope = a.scope AND b.n = a.n AND b.doc <> a.doc
+           JOIN served b ON b.scope = a.scope AND b.n = a.n AND b.file <> a.file
+               AND (b.doc <> a.doc OR b.original <> a.original)
            ORDER BY 1 LIMIT 10"#,
         DEFAULT_TENANT,
         collection_id,
