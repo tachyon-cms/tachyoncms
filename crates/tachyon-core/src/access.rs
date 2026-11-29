@@ -1444,16 +1444,27 @@ pub fn visible_errors(
     caller: &Caller,
     doc: Option<&Map<String, Value>>,
 ) -> Vec<FieldError> {
-    let (hidden, mut out): (Vec<_>, Vec<_>) = errors
+    let (mut out, hidden): (Vec<_>, Vec<_>) = errors
         .into_iter()
-        .partition(|e| walk_path(fields, &e.path, caller, doc) == Some(false));
+        .partition(|e| error_visible(fields, &e.path, caller, doc));
     if !hidden.is_empty() {
         out.push(FieldError {
             path: String::new(),
-            message: "a field you can't see needs fixing; ask someone who can see it".into(),
+            message: crate::validate::HIDDEN_ERRORS.into(),
         });
     }
     out
+}
+
+/// Whether `visible_errors` shows the caller an error at `path`, so validation can leave
+/// out the rest as it finds them (`validate::Errors`).
+pub fn error_visible(
+    fields: &[Field],
+    path: &str,
+    caller: &Caller,
+    doc: Option<&Map<String, Value>>,
+) -> bool {
+    walk_path(fields, path, caller, doc) != Some(false)
 }
 
 /// The fields in `input` the caller may not write with `action` (create or update), by
@@ -3392,5 +3403,102 @@ mod tests {
         .unwrap();
         assert!(field_allows(&f, Action::Update, &author));
         assert!(!field_allows(&f, Action::Create, &author));
+    }
+
+    /// A schema whose `hidden` list and `links.url` the viewer can't read, and what
+    /// validating `input` tells the viewer, with how many paths were asked about.
+    fn seen_by_viewer(input: Value) -> (Vec<FieldError>, usize) {
+        let s = schema(json!({"slug": "posts", "fields": [
+            {"name": "hidden", "type": "array", "access": {"read": false},
+                "fields": [{"name": "n", "type": "text"}]},
+            {"name": "links", "type": "array", "fields": [
+                {"name": "url", "type": "text", "access": {"read": false}}]},
+            {"name": "tags", "type": "text", "hasMany": true}
+        ]}));
+        let viewer = signed_in("viewer");
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let visible = |path: &str, doc: &Map<String, Value>| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            error_visible(s.data(), path, &viewer, Some(doc))
+        };
+        let mode = crate::validate::Mode::Full;
+        let got = crate::validate::validate_document_as(mode, s.data(), &input, None, &visible);
+        (got.unwrap_err(), asked.into_inner())
+    }
+
+    fn hidden_notice() -> FieldError {
+        FieldError {
+            path: String::new(),
+            message: crate::validate::HIDDEN_ERRORS.into(),
+        }
+    }
+
+    #[test]
+    fn errors_on_hidden_fields_leave_the_cap_to_those_the_caller_sees() {
+        let (got, _) = seen_by_viewer(json!({
+            "hidden": vec![json!({"n": 1}); 5_000],
+            "links": vec![json!({"url": 1}); 5_000],
+            "tags": [1, 2, 3]
+        }));
+        let tag = |i: usize| FieldError {
+            path: format!("tags.{i}"),
+            message: "expected text".into(),
+        };
+        assert_eq!(got, [tag(0), tag(1), tag(2), hidden_notice()]);
+    }
+
+    #[test]
+    fn errors_the_caller_sees_are_still_capped() {
+        let (got, _) = seen_by_viewer(json!({
+            "hidden": vec![json!({"n": 1}); 5_000],
+            "tags": vec![json!(1); 5_000]
+        }));
+        let max = crate::validate::MAX_ERRORS;
+        assert_eq!(got.len(), max + 2);
+        assert_eq!(got[0].path, "tags.0");
+        assert_eq!(got[max - 1].path, "tags.999");
+        assert_eq!(got[max].path, "");
+        assert_eq!(got[max].message, "and more errors, not listed");
+        assert_eq!(got[max + 1], hidden_notice());
+    }
+
+    #[test]
+    fn bad_markdown_in_hidden_fields_leaves_the_cap_to_what_the_caller_sees() {
+        let s = schema(json!({"slug": "posts", "fields": [
+            {"name": "hidden", "type": "array", "access": {"read": false},
+                "fields": [{"name": "body", "type": "richText"}]},
+            {"name": "body", "type": "richText"}
+        ]}));
+        let viewer = signed_in("viewer");
+        let mut input = json!({"hidden": vec![json!({"body": {"format": 0}}); 5_000],
+            "body": {"format": 0}});
+        let doc = input.as_object().unwrap().clone();
+        let visible = |path: &str| error_visible(s.data(), path, &viewer, Some(&doc));
+        let got = crate::validate::markdown_inputs(s.data(), &mut input, &visible).unwrap_err();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].path, "body");
+        assert_eq!(got[1], hidden_notice());
+    }
+
+    #[test]
+    fn a_body_of_millions_of_hidden_errors_is_checked_in_linear_time() {
+        // About 10 MiB of bad rows, all on fields the viewer can't read, so nothing they see
+        // stops the check early. A list they can't see stops at its first error; one they
+        // can, whose rows hold a field they can't, asks once a row and once for the list.
+        // Steps are the growth check, and the time bound is loose enough for a loaded
+        // debug run.
+        for (input, most) in [
+            (json!({"hidden": vec![json!(1); 5_000_000]}), 2),
+            (
+                json!({"links": vec![json!({"url": 1}); 1_000_000]}),
+                1_000_001,
+            ),
+        ] {
+            let start = std::time::Instant::now();
+            let (got, asked) = seen_by_viewer(input);
+            assert!(start.elapsed() < std::time::Duration::from_secs(20));
+            assert!(asked <= most, "{asked} paths asked about");
+            assert_eq!(got, [hidden_notice()]);
+        }
     }
 }

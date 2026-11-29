@@ -10,7 +10,7 @@ use sqlx::PgConnection;
 use tachyon_core::query::parse_filter_with;
 use tachyon_core::richtext::{self, RenderCtx};
 use tachyon_core::select::{Select, parse_select, project};
-use tachyon_core::validate::{MAX_ERRORS, cap_errors, markdown_inputs};
+use tachyon_core::validate::{Errors, markdown_inputs};
 use tachyon_core::virtuals::{self, VirtualField};
 use tachyon_core::{
     CollectionKind, FieldError, FieldKind, map_relations, merged, relations, rich_texts_mut,
@@ -130,7 +130,9 @@ pub(crate) async fn from_markdown(
         let doc = merged(fields, input, existing);
         access.hide(c, ApiError::Validation(e), Some(&doc))
     };
-    let paths = markdown_inputs(fields, input).map_err(|e| hide(e, input))?;
+    let doc = merged(fields, input, existing);
+    let visible = |path: &str| access.shows_error(c, path, Some(&doc));
+    let paths = markdown_inputs(fields, input, &visible).map_err(|e| hide(e, input))?;
     let text_at = |path: &str| format!("/{}", path.replace('.', "/"));
     let get = |link: &Map<String, Value>, k: &str| {
         link.get(k)
@@ -253,6 +255,7 @@ pub(crate) type Vouched = HashSet<(Uuid, Uuid)>;
 pub(crate) async fn check_links(
     state: &AppState,
     access: &Access,
+    c: &Collection,
     next: &Prepared,
     before: &Held,
 ) -> Result<Vouched, ApiError> {
@@ -281,7 +284,7 @@ pub(crate) async fn check_links(
         .into_iter()
         .map(|(collection_id, doc)| (doc.id, collection_id))
         .collect();
-    vouched_links(next, before, &vouched)?;
+    vouched_links(access, c, next, before, &vouched)?;
     Ok(vouched)
 }
 
@@ -336,7 +339,8 @@ pub(crate) async fn filtered_links(
         path: at,
         message: MISSING_LINK.into(),
     };
-    let (mut groups, mut errors): (Vec<Group>, Vec<FieldError>) = (Vec::new(), Vec::new());
+    let visible = |path: &str| access.shows_error(c, path, Some(data));
+    let (mut groups, mut errors) = (Vec::<Group>::new(), Errors::new(&visible));
     for r in relations(c.schema.data(), data) {
         let Some(filter) = r.filter_options else {
             continue;
@@ -393,21 +397,17 @@ pub(crate) async fn filtered_links(
             }
             None => HashSet::new(),
         };
-        // One past the cap is enough for cap_errors to say there were more.
-        let room = (MAX_ERRORS + 1).saturating_sub(errors.len());
         errors.extend(
             g.links
                 .into_iter()
                 .filter(|(_, id)| readable.contains(id) && !matched.contains(id))
-                .map(|(at, _)| missing(at))
-                .take(room),
+                .map(|(at, _)| missing(at)),
         );
     }
-    cap_errors(&mut errors);
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(ApiError::Validation(errors))
+        Err(ApiError::Validation(errors.finish()))
     }
 }
 
@@ -445,36 +445,39 @@ pub(crate) async fn published_links(
         .into_iter()
         .map(|(collection_id, doc)| (doc.id, collection_id))
         .collect();
-    vouched_links(next, &Held::new(), &vouched)?;
+    vouched_links(access, c, next, &Held::new(), &vouched)?;
     filtered_links(conn, state, access, c, &next.data, Sent::All, &linkable).await
 }
 
 /// `check_links`' answer applied to the document as locked for the write: a link added
 /// since the check (relative to `before`, the locked document's `link_ids`) that it didn't
-/// vouch for is refused the same way.
+/// vouch for is refused the same way. One in a field the caller can't read is told only as
+/// `validate::Errors` tells it, and doesn't count toward the cap.
 pub(crate) fn vouched_links(
+    access: &Access,
+    c: &Collection,
     next: &Prepared,
     before: &Held,
     vouched: &Vouched,
 ) -> Result<(), ApiError> {
-    let mut missing: Vec<FieldError> = next
-        .relations
-        .iter()
-        .filter(|r| {
-            !before.contains(&(r.field.clone(), r.id))
-                && !vouched.contains(&(r.id, r.collection_id))
-        })
-        .map(|r| FieldError {
-            path: r.at.clone(),
-            message: MISSING_LINK.into(),
-        })
-        .take(MAX_ERRORS + 1)
-        .collect();
-    cap_errors(&mut missing);
+    let visible = |path: &str| access.shows_error(c, path, Some(&next.data));
+    let mut missing = Errors::new(&visible);
+    missing.extend(
+        next.relations
+            .iter()
+            .filter(|r| {
+                !before.contains(&(r.field.clone(), r.id))
+                    && !vouched.contains(&(r.id, r.collection_id))
+            })
+            .map(|r| FieldError {
+                path: r.at.clone(),
+                message: MISSING_LINK.into(),
+            }),
+    );
     if missing.is_empty() {
         Ok(())
     } else {
-        Err(ApiError::Validation(missing))
+        Err(ApiError::Validation(missing.finish()))
     }
 }
 

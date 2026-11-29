@@ -195,7 +195,8 @@ async fn put_schedule(
         let job = match at {
             None => None,
             Some(at) => {
-                validate_document_in(Mode::Full, c.schema.data(), &json!({}), Some(&draft))
+                access
+                    .validate(c, Mode::Full, &json!({}), Some(&draft))
                     .map_err(ApiError::Validation)
                     .and_then(|data| prepare(&targets, c, data))
                     .map_err(|e| access.hide(c, e, Some(&draft)))?;

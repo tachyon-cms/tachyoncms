@@ -12,7 +12,7 @@ use tachyon_core::auth::Action;
 use tachyon_core::query::ValueKind;
 use tachyon_core::select::{Select, project};
 use tachyon_core::validate::Mode;
-use tachyon_core::{CollectionKind, FieldError, merged, validate_document_in};
+use tachyon_core::{CollectionKind, FieldError, merged};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
@@ -311,11 +311,12 @@ pub async fn create(
         // The file is written too: field rules on what it sets apply to it.
         access.writes(&c, &file_writes(would.as_ref(), None), Action::Create, None)?;
         let input = with_fields(&body, would.as_ref());
-        let mut prepared = validate_document_in(mode_for(copy), c.schema.data(), &input, None)
+        let mut prepared = access
+            .validate(&c, mode_for(copy), &input, None)
             .map_err(ApiError::Validation)
             .and_then(|data| prepare(&targets, &c, data))
             .map_err(|e| hide(e, &input))?;
-        check_links(&state, &access, &prepared, &Held::new()).await?;
+        check_links(&state, &access, &c, &prepared, &Held::new()).await?;
         let stored = match &checked {
             Some((u, f)) => {
                 let (scope, focal) = (scope_of(u, &prepared.data), focal_of(&prepared.data));
@@ -602,14 +603,14 @@ pub async fn update(
             let file = file_writes(fields, Some(current));
             access.writes(&c, &file, Action::Update, Some(current))?;
             let input = with_fields(&patch, fields);
-            let mut next =
-                validate_document_in(mode_for(copy), c.schema.data(), &input, Some(current))
-                    .map_err(ApiError::Validation)
-                    .and_then(|data| prepare(&targets, &c, data))
-                    .map_err(|e| {
-                        let doc = merged(c.schema.data(), &input, Some(current));
-                        access.hide(&c, e, Some(&doc))
-                    })?;
+            let mut next = access
+                .validate(&c, mode_for(copy), &input, Some(current))
+                .map_err(ApiError::Validation)
+                .and_then(|data| prepare(&targets, &c, data))
+                .map_err(|e| {
+                    let doc = merged(c.schema.data(), &input, Some(current));
+                    access.hide(&c, e, Some(&doc))
+                })?;
             next.data.extend(fields.cloned().unwrap_or_default());
             Ok::<_, ApiError>(next)
         };
@@ -617,7 +618,7 @@ pub async fn update(
         // Links the patch adds are checked against the stored document, then again against the
         // locked one, in case it changed in between.
         let dry = apply(&stored, would.as_ref())?;
-        let vouched = check_links(&state, &access, &dry, &link_ids(&c, &stored)).await?;
+        let vouched = check_links(&state, &access, &c, &dry, &link_ids(&c, &stored)).await?;
         let saved = match &checked {
             Some((u, f)) => {
                 let (scope, focal) = (scope_of(u, &dry.data), focal_of(&dry.data));
@@ -643,7 +644,7 @@ pub async fn update(
                 |current| {
                     filed_before = current.get("folder").cloned();
                     let mut next = apply(current, saved.as_ref().map(|s| &s.fields))?;
-                    vouched_links(&next, &link_ids(&c, current), &vouched)?;
+                    vouched_links(&access, &c, &next, &link_ids(&c, current), &vouched)?;
                     let from = checked.as_ref().and_then(|(_, f)| f.edits);
                     next.file = match (&saved, from) {
                         (Some(s), Some(from)) => {
@@ -791,7 +792,7 @@ fn unknown_first(
         true => Mode::Draft,
         false => Mode::Full,
     };
-    match validate_document_in(mode, c.schema.data(), input, existing) {
+    match access.validate(c, mode, input, existing) {
         Err(errors)
             if errors
                 .iter()

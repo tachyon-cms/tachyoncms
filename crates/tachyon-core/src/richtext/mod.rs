@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::schema::{BlockSource, Field, FieldKind};
-use crate::validate::{FieldError, slugify};
+use crate::validate::{Errors, FieldError, slugify};
 
 mod html;
 #[cfg(test)]
@@ -19,6 +19,7 @@ mod scaling;
 mod text;
 
 pub use html::to_html;
+pub(crate) use markdown_in::from_markdown_at;
 pub use markdown_in::{from_markdown, slug_refs_mut};
 pub use markdown_out::to_markdown;
 pub use text::to_text;
@@ -307,7 +308,12 @@ pub(crate) fn safe_href(href: &str) -> bool {
 /// set, its features, where each node may go, the limits, and the fields of block nodes.
 /// Paths name the offending node, such as `body.content.3.marks.0.attrs.href`.
 pub fn validate(value: &Value, kind: &FieldKind, path: &str) -> Result<(), Vec<FieldError>> {
-    validate_within(value, kind, path, &mut Budget::default())
+    let mut errors = Errors::all();
+    validate_within(value, kind, path, &mut Budget::default(), &mut errors);
+    match errors.is_empty() {
+        true => Ok(()),
+        false => Err(errors.finish()),
+    }
 }
 
 /// What one rich text value has used of its limits: the nodes counted so far, the depth
@@ -332,46 +338,44 @@ impl Budget {
     }
 }
 
-/// `validate`, for rich text inside a block node of the text `budget` belongs to.
+/// `validate`, for rich text inside a block node of the text `budget` belongs to, into
+/// `errors`.
 pub(crate) fn validate_within(
     value: &Value,
     kind: &FieldKind,
     path: &str,
     budget: &mut Budget,
-) -> Result<(), Vec<FieldError>> {
+    errors: &mut Errors,
+) {
     let FieldKind::RichText {
         features,
         relation_to,
         ..
     } = kind
     else {
-        return Ok(());
+        return;
     };
     let mut check = Check {
         kind,
         features: features.as_deref(),
         relation_to,
         budget,
-        errors: Vec::new(),
+        errors: errors.fresh(),
     };
     check.doc(value, path);
-    if check.errors.is_empty() {
-        Ok(())
-    } else {
-        Err(check.errors)
-    }
+    errors.absorb(check.errors, |e| e);
 }
 
-/// One validation, stopping at the first node at fault.
-struct Check<'a, 'b> {
+/// One validation, stopping at the first node at fault, seen or not.
+struct Check<'a, 'b, 'v> {
     kind: &'a FieldKind,
     features: Option<&'a [Feature]>,
     relation_to: &'a [String],
     budget: &'b mut Budget,
-    errors: Vec<FieldError>,
+    errors: Errors<'v>,
 }
 
-impl Check<'_, '_> {
+impl Check<'_, '_, '_> {
     fn fail(&mut self, path: String, message: impl Into<String>) {
         self.errors.push(FieldError {
             path,
