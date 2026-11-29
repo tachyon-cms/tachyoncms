@@ -403,10 +403,13 @@ pub async fn set_email(
     Ok(())
 }
 
-/// Starts a session that ends after `limits.absolute` at the latest. Returns its ID.
+/// Starts a session, only while the account's password is still `password_hash`, the one
+/// just checked: a change committed since then (which ends every session) wins, and
+/// `NotFound` says so. The account row is share-locked, so a change mid-way waits or is seen.
 pub async fn create_session(
     pool: &PgPool,
     user_id: Uuid,
+    password_hash: &str,
     token_hash: &[u8],
     limits: &Limits,
     user_agent: Option<&str>,
@@ -414,9 +417,11 @@ pub async fn create_session(
 ) -> Result<Uuid, DbError> {
     let id = Uuid::now_v7();
     let user_agent = user_agent.map(|ua| ua.chars().take(256).collect::<String>());
-    sqlx::query!(
+    let made = sqlx::query!(
         r#"INSERT INTO sessions (id, tenant_id, user_id, token_hash, expires_at, user_agent, ip)
-           VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5), $6, $7)"#,
+           SELECT $1, $2, user_id, $4, now() + make_interval(secs => $5), $6, $7
+           FROM accounts WHERE tenant_id = $2 AND user_id = $3 AND password_hash = $8
+           FOR SHARE"#,
         id,
         DEFAULT_TENANT,
         user_id,
@@ -424,9 +429,13 @@ pub async fn create_session(
         secs(limits.absolute),
         user_agent,
         ip,
+        password_hash,
     )
     .execute(pool)
     .await?;
+    if made.rows_affected() == 0 {
+        return Err(DbError::NotFound);
+    }
     Ok(id)
 }
 
