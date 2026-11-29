@@ -1087,8 +1087,10 @@ fn directive_at(line: &str) -> Option<usize> {
     b[i..].starts_with(b"::").then_some(i)
 }
 
-/// `{key="value" …}`: values double-quoted, with `\\`, `\"`, `\n` and `\r` escaped, as
-/// `to_markdown` writes them. `None` for anything else, or a key given twice.
+/// `{key="value" …}`: values double-quoted, with `\"`, `\n`, `\r` and a backslash before
+/// each character body text escapes (`markdown_out::ESCAPED`: \ ` * _ [ ] < > ~ | & !), as
+/// `to_markdown` writes them; one left bare reads as itself. `None` for anything else, or
+/// a key given twice.
 fn attributes(s: &str) -> Option<Vec<(String, String)>> {
     let mut chars = s.strip_prefix('{')?.chars().peekable();
     let mut out: Vec<(String, String)> = Vec::new();
@@ -1111,10 +1113,9 @@ fn attributes(s: &str) -> Option<Vec<(String, String)>> {
                     match chars.next()? {
                         '"' => break,
                         '\\' => value.push(match chars.next()? {
-                            '\\' => '\\',
-                            '"' => '"',
                             'n' => '\n',
                             'r' => '\r',
+                            c if c == '"' || super::markdown_out::ESCAPED.contains(c) => c,
                             _ => return None,
                         }),
                         c => value.push(c),
@@ -1871,7 +1872,7 @@ mod tests {
         let file = |id: &str, fields: Value| json!({"type": "upload", "attrs": {"relationTo": "media", "value": id, "fields": fields}});
         let hidden = "0199d5c4-0000-7000-8000-0000000000ff";
         let d = doc(json!([
-            file(M1, json!({"caption": "A \"quoted\"\nline", "width": 50})),
+            file(M1, json!({"caption": "A \"quoted\"\nline <img src=x onerror=alert(1)> &amp; [x](javascript:alert(1)) !*_`~|\\", "width": 50})),
             {"type": "bulletList", "content": [{"type": "listItem", "content": [
                 file(M2, json!({"note": doc(json!([
                     para(json!([t("in")])),
@@ -1885,7 +1886,8 @@ mod tests {
             markdown,
             format!(
                 concat!(
-                    "::media:media/{m1}{{caption=\"A \\\"quoted\\\"\\nline\" width=\"50\"}}\n\n",
+                    // Escaped as body text is, so a stock renderer shows no HTML or links.
+                    "::media:media/{m1}{{caption=\"A \\\"quoted\\\"\\nline \\<img src=x onerror=alert(1)\\> \\&amp; \\[x\\](javascript:alert(1)) \\!\\*\\_\\`\\~\\|\\\\\" width=\"50\"}}\n\n",
                     "- :::media:media/{m2}\n",
                     "  in\n\n",
                     "  ::media:media/{m1}{{caption=\"inner\"}}\n",
@@ -3073,5 +3075,11 @@ mod tests {
             None,
             "a key given twice"
         );
+        // What older output left unescaped still reads back.
+        assert_eq!(
+            attributes(r#"{a="[x](y) <b> & *_`~|!"}"#),
+            Some(vec![("a".into(), "[x](y) <b> & *_`~|!".into())])
+        );
+        assert_eq!(attributes(r#"{a="\q"}"#), None, "an unknown escape");
     }
 }
