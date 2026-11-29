@@ -52,10 +52,10 @@ pub enum ApiError {
     Internal(String),
 }
 
-/// `errors` as sent: at most `MAX_ERRORS` and a word that more were left out, whatever
-/// built them. Those hidden already were capped by what the caller sees; this caps the rest
-/// alike, and leaves an answer capped already as it was.
-fn capped(errors: Vec<tachyon_core::FieldError>) -> Vec<tachyon_core::FieldError> {
+/// `errors` as sent, logged or kept: at most `MAX_ERRORS` and a word that more were left
+/// out, whatever built them. Those hidden already were capped by what the caller sees; this
+/// caps the rest alike, and leaves an answer capped already as it was.
+pub(crate) fn capped(errors: Vec<tachyon_core::FieldError>) -> Vec<tachyon_core::FieldError> {
     let mut out = tachyon_core::validate::Errors::all();
     out.again(errors);
     out.finish()

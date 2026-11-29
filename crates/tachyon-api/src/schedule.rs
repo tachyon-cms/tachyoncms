@@ -284,7 +284,7 @@ async fn delete_schedule(
 fn why(e: ApiError) -> JobError {
     JobError::Permanent(match e {
         ApiError::Internal(cause) => return JobError::Retry(cause),
-        ApiError::Validation(errors) => errors
+        ApiError::Validation(errors) => crate::error::capped(errors)
             .iter()
             .map(|e| format!("{}: {}", e.path, e.message))
             .collect::<Vec<_>>()
@@ -528,6 +528,22 @@ pub async fn delete_global(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_list_of_errors_is_kept_capped() {
+        let errors = (0..5_000)
+            .map(|i| tachyon_core::FieldError {
+                path: format!("links.{i}"),
+                message: "doesn't match any document in the related collection".into(),
+            })
+            .collect();
+        let JobError::Permanent(why) = why(ApiError::Validation(errors)) else {
+            panic!("a refused publish isn't run again");
+        };
+        let max = tachyon_core::validate::MAX_ERRORS;
+        assert_eq!(why.matches("; ").count(), max);
+        assert!(why.ends_with(": and more errors, not listed"), "{why}");
+    }
 
     #[test]
     fn database_faults_and_schema_changes_run_again() {
