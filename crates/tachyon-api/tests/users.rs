@@ -918,3 +918,66 @@ async fn a_rule_reading_the_callers_role_names_every_role(pool: PgPool) {
     let res = send(&hal, "PATCH", &vic, Some(r#"{"name": "Renamed"}"#)).await;
     assert_problem(&res, 403);
 }
+
+/// Users with a `team` and a `blocked` list that rules trust, and a manager, Hal, on team
+/// blue who blocks red and green. Returns the Admin's app and Hal's.
+async fn teams(pool: &PgPool, boards_read: serde_json::Value) -> (axum::Router, axum::Router) {
+    let admin = admin_app(pool.clone()).await;
+    let users = json!({"schema": {"slug": "users", "fields": [
+        {"name": "name", "type": "text", "required": true},
+        {"name": "team", "type": "text"},
+        {"name": "blocked", "type": "select", "multiple": true, "options": ["red", "green", "blue"]}
+    ]}});
+    let res = send(
+        &admin,
+        "PUT",
+        "/api/admin/collections/users",
+        Some(&users.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let boards = json!({"slug": "boards", "access": {"read": boards_read},
+        "fields": [{"name": "team", "type": "text"}]});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(&boards.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let manager = json!({"slug": "manager", "name": "Manager",
+                         "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/roles",
+        Some(&manager.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let hal = add_user(pool, "hal@example.com", "manager").await;
+    let set = json!({"team": "blue", "blocked": ["red", "green"]}).to_string();
+    let res = send(&admin, "PATCH", &format!("/api/users/{hal}"), Some(&set)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let hal = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "hal@example.com",
+    )
+    .await;
+    (admin, hal)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_trusted_list_is_handed_out_whole_or_not_at_all(pool: PgPool) {
+    // Shorter `blocked` lists let more in, so a part of yours is no safer than any list.
+    let (_, hal) = teams(&pool, json!({"team": {"not_in": "$user.blocked"}})).await;
+    let vic = add_user(&pool, "vic@example.com", "manager").await;
+    let vic = format!("/api/users/{vic}");
+    let res = send(&hal, "PATCH", &vic, Some(r#"{"blocked": ["red"]}"#)).await;
+    assert_problem(&res, 403);
+    for body in [r#"{"blocked": ["red", "green"]}"#, r#"{"blocked": null}"#] {
+        let res = send(&hal, "PATCH", &vic, Some(body)).await;
+        assert_eq!(res.status, 200, "{body}: {}", res.json);
+    }
+}

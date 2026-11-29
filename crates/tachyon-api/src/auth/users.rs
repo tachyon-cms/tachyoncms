@@ -203,6 +203,26 @@ pub(crate) fn rule_fields(
         .collect()
 }
 
+/// The stored profile of user `id`, empty when there's none.
+async fn profile_of(
+    state: &AppState,
+    users: Uuid,
+    id: Uuid,
+) -> Result<Map<String, Value>, ApiError> {
+    match documents::get(&state.pool, users, id, DocCopy::Published).await {
+        Ok(doc) => Ok(doc.data.0),
+        Err(tachyon_db::DbError::NotFound) => Ok(Map::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether `value` for the rule-trusted field `name` is nothing, or exactly what `mine`
+/// (the caller's profile) holds. A list goes whole: a shorter one can let more in, as a
+/// `not_in` rule does.
+fn held(mine: &Map<String, Value>, name: &str, value: &Value) -> bool {
+    value.is_null() || mine.get(name) == Some(value)
+}
+
 /// Refuses someone who isn't an Admin setting a profile field an access rule reads as
 /// `$user.<name>` (the rule trusts it) to anything but what their own profile holds, or
 /// nothing: a team lead may add people to their own team, never to another. A field whose
@@ -225,19 +245,10 @@ async fn refuse_rule_fields(
         return Ok(());
     }
     let me = principal.require()?;
-    let mine = match documents::get(&state.pool, users.id, me.user_id, DocCopy::Published).await {
-        Ok(doc) => doc.data.0,
-        Err(tachyon_db::DbError::NotFound) => Map::new(),
-        Err(e) => return Err(e.into()),
-    };
-    let held = |name: &str, v: &Value| match (v, mine.get(name)) {
-        (Value::Null, _) => true,
-        (Value::Array(items), Some(Value::Array(own))) => items.iter().all(|i| own.contains(i)),
-        (v, own) => own == Some(v),
-    };
+    let mine = profile_of(state, users.id, me.user_id).await?;
     let names: Vec<String> = sent
         .into_iter()
-        .filter(|name| !held(name, &profile[name]))
+        .filter(|name| !held(&mine, name, &profile[name]))
         .map(|name| format!("`{name}`"))
         .collect();
     if names.is_empty() {
