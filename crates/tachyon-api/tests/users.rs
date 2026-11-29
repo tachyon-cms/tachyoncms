@@ -969,6 +969,31 @@ async fn teams(pool: &PgPool, boards_read: serde_json::Value) -> (axum::Router, 
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_manager_cant_take_over_someone_on_another_team(pool: PgPool) {
+    let (admin, hal) = teams(&pool, json!({"team": "$user.team"})).await;
+    let mut urls = Vec::new();
+    for (email, team) in [("bob@example.com", "red"), ("bea@example.com", "blue")] {
+        let id = add_user(&pool, email, "manager").await;
+        let url = format!("/api/users/{id}");
+        let body = json!({"team": team}).to_string();
+        assert_eq!(send(&admin, "PATCH", &url, Some(&body)).await.status, 200);
+        urls.push(url);
+    }
+    let reset = json!({"password": "a takeover passphrase"}).to_string();
+    // Bob holds Hal's own role but is on team red: a new password for him would be a
+    // way into red's boards.
+    for body in [reset.as_str(), r#"{"name": "Renamed"}"#] {
+        assert_problem(&send(&hal, "PATCH", &urls[0], Some(body)).await, 403);
+    }
+    assert_problem(&send(&hal, "DELETE", &urls[0], None).await, 403);
+    // Bea is on Hal's own team.
+    let res = send(&hal, "PATCH", &urls[1], Some(&reset)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = send(&admin, "PATCH", &urls[0], Some(&reset)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_trusted_list_is_handed_out_whole_or_not_at_all(pool: PgPool) {
     // Shorter `blocked` lists let more in, so a part of yours is no safer than any list.
     let (_, hal) = teams(&pool, json!({"team": {"not_in": "$user.blocked"}})).await;

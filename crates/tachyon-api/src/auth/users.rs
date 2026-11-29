@@ -126,17 +126,39 @@ async fn within_reach(
         .all(|c| lets_through_as_far(&c.schema, &mine, &theirs, &lookup)))
 }
 
-/// An account out of the caller's reach (`within_reach`) is an Admin's to change or
-/// delete: otherwise a new password or email for it would be a way into it.
+/// An account out of the caller's reach is an Admin's to change or delete: otherwise a new
+/// password or email for it would be a way into it. Out of reach is a role out of reach
+/// (`within_reach`), or a profile holding a rule-trusted value the caller's doesn't.
 async fn guard_account(
     state: &AppState,
     principal: &Principal,
     account: &auth::Account,
 ) -> Result<(), ApiError> {
-    if !within_reach(state, principal, &account.role).await? {
-        return Err(ApiError::Forbidden(
+    let refused = || {
+        ApiError::Forbidden(
             "Only an Admin can change or delete an account able to do more than yours.".into(),
-        ));
+        )
+    };
+    if !within_reach(state, principal, &account.role).await? {
+        return Err(refused());
+    }
+    if is_admin(principal) {
+        return Ok(());
+    }
+    let me = principal.require()?;
+    let users = any_collection(state, auth::USERS)?;
+    let trusted = rule_fields(&state.schemas, &users);
+    if trusted.is_empty() || account.user_id == me.user_id {
+        return Ok(());
+    }
+    let mine = profile_of(state, users.id, me.user_id).await?;
+    let theirs = profile_of(state, users.id, account.user_id).await?;
+    let null = Value::Null;
+    if trusted
+        .iter()
+        .any(|name| !held(&mine, name, theirs.get(name).unwrap_or(&null)))
+    {
+        return Err(refused());
     }
     Ok(())
 }
