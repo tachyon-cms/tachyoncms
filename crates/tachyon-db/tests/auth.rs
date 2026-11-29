@@ -315,11 +315,31 @@ async fn the_sweep_passes_over_a_count_an_attempt_holds(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_session_needs_the_password_that_was_checked(pool: PgPool) {
+    let id = account(&pool, "a@b.co", "author").await;
+    // A change committed between the check and the session.
+    auth::set_password(&pool, id, "new hash").await.unwrap();
+    assert!(matches!(
+        auth::create_session(&pool, id, "hash", b"old", &limits(), None, None).await,
+        Err(DbError::NotFound)
+    ));
+    let none: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(none, 0);
+    auth::create_session(&pool, id, "new hash", b"new", &limits(), None, None)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn sessions_expire_idle_and_absolute(pool: PgPool) {
     let id = account(&pool, "a@b.co", "author").await;
     let s = auth::create_session(
         &pool,
         id,
+        "hash",
         b"token-1",
         &limits(),
         Some("ua"),
@@ -356,7 +376,7 @@ async fn sessions_expire_idle_and_absolute(pool: PgPool) {
         "idle"
     );
 
-    let s2 = auth::create_session(&pool, id, b"token-2", &limits(), None, None)
+    let s2 = auth::create_session(&pool, id, "hash", b"token-2", &limits(), None, None)
         .await
         .unwrap();
     sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 second' WHERE id = $1")
@@ -379,7 +399,7 @@ async fn sessions_expire_idle_and_absolute(pool: PgPool) {
     );
 
     // Both are gone for good once the sweep deletes them; a live one stays.
-    auth::create_session(&pool, id, b"token-3", &limits(), None, None)
+    auth::create_session(&pool, id, "hash", b"token-3", &limits(), None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -416,10 +436,10 @@ async fn the_session_sweep_finds_ended_sessions_by_index(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn revoking_other_sessions_keeps_the_current_one(pool: PgPool) {
     let id = account(&pool, "a@b.co", "author").await;
-    let keep = auth::create_session(&pool, id, b"keep", &limits(), None, None)
+    let keep = auth::create_session(&pool, id, "hash", b"keep", &limits(), None, None)
         .await
         .unwrap();
-    auth::create_session(&pool, id, b"other", &limits(), None, None)
+    auth::create_session(&pool, id, "hash", b"other", &limits(), None, None)
         .await
         .unwrap();
     auth::revoke_other_sessions(&pool, id, Some(keep))
