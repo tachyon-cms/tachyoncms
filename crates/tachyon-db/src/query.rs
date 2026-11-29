@@ -963,8 +963,10 @@ fn push_references(
 ) {
     qb.push(
         " FROM relations rel JOIN documents src ON src.id = rel.from_doc \
-         JOIN collections col ON col.id = src.collection_id WHERE rel.to_doc = ",
+         JOIN collections col ON col.id = src.collection_id WHERE src.tenant_id = ",
     )
+    .push_bind(DEFAULT_TENANT)
+    .push(" AND rel.to_doc = ")
     .push_bind(to)
     .push(" AND rel.from_doc <> ")
     .push_bind(to)
