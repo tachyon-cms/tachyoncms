@@ -329,6 +329,18 @@ async fn managing_users_cant_cut_down_or_borrow_a_stronger_role(pool: PgPool) {
     let me = format!("/api/users/{me}");
     let vic = common::add_user(&pool, "vic@example.com", "viewer").await;
     let vic = format!("/api/users/{vic}");
+    // Someone who already holds `hr` is out of reach as much as the role is.
+    let hru = common::add_user(&pool, "hru@example.com", "hr").await;
+    let hru = format!("/api/users/{hru}");
+    for body in [
+        json!({"password": "a takeover passphrase"}),
+        json!({"email": "mine@example.com"}),
+        json!({"name": "Renamed"}),
+    ] {
+        let res = send(&hal, "PATCH", &hru, Some(&body.to_string())).await;
+        assert_problem(&res, 403);
+    }
+    assert_problem(&send(&hal, "DELETE", &hru, None).await, 403);
     let weak =
         json!({"name": "Lead", "abilities": {"content": "read", "schemas": false, "users": false}});
     let refused = [
@@ -718,4 +730,36 @@ async fn a_profile_field_a_rule_reads_is_for_user_managers_to_set(pool: PgPool) 
     let res = send(&admin, "PATCH", &me, Some(r#"{"team": "red"}"#)).await;
     assert_eq!(res.status, 200, "{}", res.json);
     assert_eq!(res.json["team"], "red");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rule_reading_the_callers_role_names_every_role(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    for (slug, users) in [("helper", true), ("reader", false)] {
+        let role = json!({"slug": slug, "name": slug,
+                          "abilities": {"content": "read", "schemas": false, "users": users}});
+        let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    // `reader` is named nowhere, but this rule lets in whichever role a post names.
+    let notes = json!({"slug": "notes", "access": {"read": {"audience": "$user.role"}},
+        "fields": [{"name": "audience", "type": "text"}]});
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(&notes.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    let vic = common::add_user(&pool, "vic@example.com", "viewer").await;
+    let vic = format!("/api/users/{vic}");
+    let res = send(&hal, "PATCH", &vic, Some(r#"{"role": "reader"}"#)).await;
+    assert_problem(&res, 403);
+    let res = send(&admin, "PATCH", &vic, Some(r#"{"role": "reader"}"#)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // And whoever holds one is out of reach too.
+    let res = send(&hal, "PATCH", &vic, Some(r#"{"name": "Renamed"}"#)).await;
+    assert_problem(&res, 403);
 }

@@ -268,36 +268,55 @@ fn nothing() -> Filter {
     Filter::Any(Vec::new())
 }
 
-/// The `$user` values other than `id` and `role` (which need the profile) `rule` reads.
-fn profile_names<'r>(rule: &'r Rule, out: &mut Vec<&'r str>) {
+/// The `$user` values `rule` reads, by name.
+fn user_names<'r>(rule: &'r Rule, out: &mut Vec<&'r str>) {
     fn value<'v>(v: &'v Value, out: &mut Vec<&'v str>) {
         match v {
-            Value::String(s) => out.extend(
-                s.strip_prefix("$user.")
-                    .filter(|name| *name != "id" && *name != "role"),
-            ),
+            Value::String(s) => out.extend(s.strip_prefix("$user.")),
             Value::Array(items) => items.iter().for_each(|v| value(v, out)),
             Value::Object(m) => m.values().for_each(|v| value(v, out)),
             _ => {}
         }
     }
     match rule {
-        Rule::And(rules) | Rule::Or(rules) => rules.iter().for_each(|r| profile_names(r, out)),
+        Rule::And(rules) | Rule::Or(rules) => rules.iter().for_each(|r| user_names(r, out)),
         Rule::Where(w) => w.values().for_each(|v| value(v, out)),
         Rule::Bool(_) | Rule::Role(_) | Rule::SignedIn(_) => {}
     }
 }
 
+/// `id` and `role` come with the caller; anything else needs their profile.
+fn from_profile(name: &&str) -> bool {
+    *name != "id" && *name != "role"
+}
+
 /// Whether `rule` reads a `$user` value other than `id` and `role`, which need the profile.
 fn uses_profile(rule: &Rule) -> bool {
     let mut names = Vec::new();
-    profile_names(rule, &mut names);
-    !names.is_empty()
+    user_names(rule, &mut names);
+    names.iter().any(from_profile)
 }
 
 /// Every profile field a collection's or global's rule reads as `$user.<name>`. Field
 /// rules are static, so they never read one.
 pub(crate) fn profile_fields(schemas: &Schemas) -> Vec<String> {
+    let mut names: Vec<String> = rule_user_names(schemas)
+        .into_iter()
+        .filter(|n| from_profile(&n.as_str()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Whether some collection's or global's rule compares with `$user.role`, which lets in
+/// whichever role a document names: then every role counts as one a rule names.
+pub(crate) fn rules_read_role(schemas: &Schemas) -> bool {
+    rule_user_names(schemas).iter().any(|n| n == "role")
+}
+
+/// Every `$user` name the collections' and globals' rules read.
+fn rule_user_names(schemas: &Schemas) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for c in schemas.all() {
         let Some(a) = &c.schema.access else { continue };
@@ -313,11 +332,9 @@ pub(crate) fn profile_fields(schemas: &Schemas) -> Vec<String> {
         ]
         .into_iter()
         .flatten()
-        .for_each(|r| profile_names(r, &mut found));
+        .for_each(|r| user_names(r, &mut found));
         names.extend(found.into_iter().map(str::to_owned));
     }
-    names.sort();
-    names.dedup();
     names
 }
 

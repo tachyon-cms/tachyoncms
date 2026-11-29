@@ -73,19 +73,40 @@ fn is_admin(principal: &Principal) -> bool {
     principal.identity().is_some_and(|i| i.role == "admin")
 }
 
-/// An account able to do more than the caller is an Admin's to change or delete, as is
-/// any Admin's: otherwise a new password or email for it would be a way into it.
+/// Whether `role`, and every account holding it, is within the caller's reach: always for
+/// an Admin; for anyone else, when it isn't `admin`, they hold all it can do, and it's their
+/// own role or no access rule names it. Abilities don't show what such a rule opens.
+async fn within_reach(
+    state: &AppState,
+    principal: &Principal,
+    role: &str,
+) -> Result<bool, ApiError> {
+    if is_admin(principal) {
+        return Ok(true);
+    }
+    let me = principal.require()?;
+    if role == "admin" {
+        return Ok(false);
+    }
+    let Some(abilities) = auth::role_abilities(&state.pool, role).await? else {
+        return Ok(false);
+    };
+    if !me.abilities.covers(&abilities) {
+        return Ok(false);
+    }
+    Ok(role == me.role
+        || !(crate::access::rules_read_role(&state.schemas)
+            || auth::rules_naming(&state.pool, role).await?.is_some()))
+}
+
+/// An account out of the caller's reach (`within_reach`) is an Admin's to change or
+/// delete: otherwise a new password or email for it would be a way into it.
 async fn guard_account(
     state: &AppState,
     principal: &Principal,
     account: &auth::Account,
 ) -> Result<(), ApiError> {
-    if is_admin(principal) {
-        return Ok(());
-    }
-    let abilities = auth::role_abilities(&state.pool, &account.role).await?;
-    let me = principal.require()?;
-    if account.role == "admin" || abilities.is_none_or(|a| !me.abilities.covers(&a)) {
+    if !within_reach(state, principal, &account.role).await? {
         return Err(ApiError::Forbidden(
             "Only an Admin can change or delete an account able to do more than yours.".into(),
         ));
@@ -129,7 +150,8 @@ async fn may_assign(
             "Only an Admin can change your own role.".into(),
         ));
     }
-    if role != me.role && auth::rules_naming(&state.pool, role).await?.is_some() {
+    // What `may_grant` lets through is out of reach only for a rule naming it.
+    if !within_reach(state, principal, role).await? {
         return Err(ApiError::Forbidden(
             "Only an Admin can give out a role that access rules name.".into(),
         ));
