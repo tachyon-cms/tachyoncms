@@ -16,7 +16,7 @@ use tachyon_core::{CollectionKind, FieldError, merged, validate_document_in};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
-use tachyon_db::documents::{self, Document, FileChange};
+use tachyon_db::documents::{self, Document, FileChange, Reference};
 use tachyon_db::indexes::{IndexKind, index_name};
 use tachyon_db::jobs;
 use tachyon_db::query::{self, ListQuery, Readable, get_many_readable};
@@ -843,28 +843,18 @@ pub async fn references(
         drafts: &drafts,
     };
     let offset = (page - 1).saturating_mul(limit);
-    // A link held in a field the caller can't read isn't theirs to see either. A field
-    // rule reads every row of a list alike, so the path shapes up to the page's end that
-    // they can't read are found first and left out; each round leaves out more, and a
-    // schema has only so many. Admins read every field, and see every link, so they can
-    // always tell what blocks a delete.
-    let mut hidden: Vec<(String, String)> = Vec::new();
-    while !access.caller().admin {
-        let upto = offset.saturating_add(limit).saturating_add(1);
-        let shapes = query::reference_shapes(&state.pool, id, &read, &hidden, upto).await?;
-        let before = hidden.len();
-        hidden.extend(shapes.into_iter().filter(|(slug, shape)| {
-            !state
-                .schemas
-                .get(slug)
-                .is_some_and(|from| access.reads(&from, shape))
-        }));
-        if hidden.len() == before {
-            break;
-        }
-    }
-    let (docs, more) =
-        query::references_readable(&state.pool, id, &read, &hidden, limit, offset).await?;
+    // A link held in a field the caller can't read isn't theirs to see either. Admins
+    // read every field, and see every link, so they can always tell what blocks a delete.
+    let judge = |slug: &str, shape: &str| {
+        let from = state.schemas.get(slug);
+        (!from.is_some_and(|from| access.reads(&from, shape))).then(|| shape.to_owned())
+    };
+    let judge: Option<&Judge> = match access.caller().admin {
+        true => None,
+        false => Some(&judge),
+    };
+    let mut tx = query::snapshot(&state.pool).await?;
+    let (docs, more) = visible_references(&mut tx, id, &read, judge, limit, offset).await?;
     Ok(Json(json!({
         "docs": docs,
         "limit": limit,
@@ -873,11 +863,149 @@ pub async fn references(
     })))
 }
 
+/// What hides a link at a path shape (`query::path_shape`) of a collection, by slug: what
+/// to leave out for it, or `None` when the caller may read it.
+type Judge<'a> = dyn Fn(&str, &str) -> Option<String> + Sync + 'a;
+
+/// Adds to `hidden` what `judge` hides among `shapes`; whether it added any.
+fn hide<'s>(
+    hidden: &mut Vec<(String, String)>,
+    judge: &Judge,
+    shapes: impl IntoIterator<Item = (&'s str, &'s str)>,
+) -> bool {
+    let before = hidden.len();
+    for (slug, shape) in shapes {
+        if let Some(out) = judge(slug, shape) {
+            let out = (slug.to_owned(), out);
+            if !hidden.contains(&out) {
+                hidden.push(out);
+            }
+        }
+    }
+    hidden.len() > before
+}
+
+/// A page of the links to `id` the caller may see, read through one snapshot (`conn`) so
+/// what each step finds still holds for the next. With a `judge`, the path shapes up to
+/// the page's end it hides are found first and left out of the page; a field rule reads
+/// every row of a list alike, so that's a handful of rounds, not a pass over every link.
+async fn visible_references(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    read: &query::LinkReads<'_>,
+    judge: Option<&Judge<'_>>,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<Reference>, bool), DbError> {
+    let mut hidden = Vec::new();
+    let Some(judge) = judge else {
+        return query::references_readable(conn, id, read, &hidden, limit, offset).await;
+    };
+    loop {
+        let upto = offset.saturating_add(limit).saturating_add(1);
+        let shapes = query::reference_shapes(&mut *conn, id, read, &hidden, upto).await?;
+        let found = shapes.iter().map(|(s, p)| (s.as_str(), p.as_str()));
+        if hide(&mut hidden, judge, found) {
+            continue;
+        }
+        if let Some(page) = checked_page(conn, id, read, &mut hidden, judge, limit, offset).await? {
+            return Ok(page);
+        }
+    }
+}
+
+/// The page under `hidden`, with every link judged again whatever the query left out:
+/// `None`, with what it hides added to `hidden`, when one of them is hidden.
+async fn checked_page(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    read: &query::LinkReads<'_>,
+    hidden: &mut Vec<(String, String)>,
+    judge: &Judge<'_>,
+    limit: i64,
+    offset: i64,
+) -> Result<Option<(Vec<Reference>, bool)>, DbError> {
+    let page = query::references_readable(&mut *conn, id, read, hidden, limit, offset).await?;
+    let shapes: Vec<_> = page
+        .0
+        .iter()
+        .map(|r| (r.collection.as_str(), query::path_shape(&r.path)))
+        .collect();
+    let found = shapes.iter().map(|(s, p)| (*s, p.as_str()));
+    Ok((!hide(hidden, judge, found)).then_some(page))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+    use tachyon_db::documents::{Prepared, Relation};
     use tokio::time::Instant;
+
+    /// Ann, and a note linking to her at each of `paths`; how everyone reads both.
+    async fn linked(pool: &sqlx::PgPool, paths: &[&str]) -> (Uuid, HashMap<Uuid, Readable>) {
+        let mut read = HashMap::new();
+        let mut ids = Vec::new();
+        for slug in ["authors", "notes"] {
+            let schema = serde_json::from_value(json!({"slug": slug, "fields": []})).unwrap();
+            let c = tachyon_db::collections::create(pool, &schema)
+                .await
+                .unwrap();
+            read.insert(c.id, Readable::published(None));
+            ids.push(c.id);
+        }
+        let ann = documents::insert(pool, ids[0], 1, None, &Prepared::plain(Map::new()))
+            .await
+            .unwrap()
+            .id;
+        let relations = paths
+            .iter()
+            .map(|p| Relation {
+                path: (*p).into(),
+                at: (*p).into(),
+                field: (*p).into(),
+                collection_id: ids[0],
+                id: ann,
+            })
+            .collect();
+        let note = Prepared {
+            relations,
+            ..Prepared::plain(Map::new())
+        };
+        documents::insert(pool, ids[1], 1, None, &note)
+            .await
+            .unwrap();
+        (ann, read)
+    }
+
+    /// A page is judged row by row, so a link the query should have left out, at a shape
+    /// no round found (one saved between them, say), still doesn't come back.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_page_hides_what_its_rounds_missed(pool: sqlx::PgPool) {
+        let (ann, published) = linked(&pool, &["open", "secret"]).await;
+        let drafts = HashMap::new();
+        let read = query::LinkReads {
+            published: &published,
+            drafts: &drafts,
+        };
+        let judge = |_: &str, shape: &str| (shape == "secret").then(|| shape.to_owned());
+        let mut tx = query::snapshot(&pool).await.unwrap();
+        let mut hidden = Vec::new();
+        let page = checked_page(&mut tx, ann, &read, &mut hidden, &judge, 10, 0)
+            .await
+            .unwrap();
+        assert!(page.is_none(), "{page:?}");
+        assert_eq!(hidden, [("notes".to_owned(), "secret".to_owned())]);
+        let (docs, more) = checked_page(&mut tx, ann, &read, &mut hidden, &judge, 10, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            docs.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["open"]
+        );
+        assert!(!more);
+    }
 
     /// A live limit lowered below the wait's cap still ends the wait, a second before it.
     #[tokio::test]

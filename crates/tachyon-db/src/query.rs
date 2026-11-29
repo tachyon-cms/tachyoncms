@@ -1007,6 +1007,16 @@ fn push_references(
     qb.push(" ORDER BY rel.from_doc DESC, rel.field_path, rel.copy");
 }
 
+/// A read-only transaction whose every query sees one snapshot, so what an earlier query
+/// found still holds for a later one.
+pub async fn snapshot(pool: &PgPool) -> Result<sqlx::Transaction<'static, Postgres>, DbError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 /// The (collection slug, `path_shape`) pairs among the first `upto` links
 /// `references_readable` would list, so a caller can find which they may not read before
 /// asking for a page.
