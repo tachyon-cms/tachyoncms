@@ -1013,7 +1013,11 @@ fn push_references(
             ));
     }
     if let Some(r) = after {
-        qb.push(" AND (rel.from_doc < ")
+        // The `<=` says the same as the OR after it, but as an index bound, so a batch
+        // starts where the last ended rather than reading again from the top.
+        qb.push(" AND rel.from_doc <= ")
+            .push_bind(r.id)
+            .push(" AND (rel.from_doc < ")
             .push_bind(r.id)
             .push(" OR rel.from_doc = ")
             .push_bind(r.id)

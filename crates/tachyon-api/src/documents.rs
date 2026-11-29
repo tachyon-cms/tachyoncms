@@ -1114,6 +1114,57 @@ mod tests {
         assert!(judged < 10, "judged {judged} links");
     }
 
+    /// Each batch picks up where the last ended, so a deep page reads its links once,
+    /// not again from the top for every batch.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_deep_page_reads_each_link_once(pool: sqlx::PgPool) {
+        let (ann, published) = linked(&pool, &["open"]).await;
+        sqlx::query(
+            "WITH made AS (
+               INSERT INTO documents
+               SELECT (jsonb_populate_record(d, jsonb_build_object('id',
+                 ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid))).*
+               FROM documents d, generate_series(1, 3000) n
+               WHERE d.id = (SELECT from_doc FROM relations WHERE to_doc = $1 LIMIT 1)
+               RETURNING id, tenant_id)
+             INSERT INTO relations (tenant_id, from_doc, field_path, to_doc, copy)
+             SELECT tenant_id, id, 'open', $1, 'published' FROM made",
+        )
+        .bind(ann)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE relations, documents")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let drafts = HashMap::new();
+        let read = query::LinkReads {
+            published: &published,
+            drafts: &drafts,
+        };
+        let judge = |_: &str, _: &str| None;
+        let (offset, limit) = (2990, 1);
+        let mut tx = query::snapshot(&pool).await.unwrap();
+        let (docs, more) = visible_references(&mut tx, ann, &read, Some(&judge), limit, offset)
+            .await
+            .unwrap();
+        assert_eq!(docs.len(), 1);
+        assert!(more);
+        let (scanned, fetched): (i64, i64) = sqlx::query_as(
+            "SELECT seq_tup_read, idx_tup_fetch FROM pg_stat_xact_user_tables
+             WHERE relname = 'relations'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let end = (offset + limit) as f64;
+        assert!(
+            ((scanned + fetched) as f64) < 2.5 * end,
+            "read {scanned} + {fetched} links for a page ending at {end}"
+        );
+    }
+
     /// One hidden rich text field holds links at many depths, each a shape of its own;
     /// hiding the field hides them all at once, so the scan judges few of them.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
