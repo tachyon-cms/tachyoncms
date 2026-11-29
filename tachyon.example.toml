@@ -12,6 +12,8 @@ listen = "127.0.0.1:3000"
 # Behind a load balancer or reverse proxy, list its addresses so the client's own address
 # is read from client_ip_header; wrong passwords are counted against it. A request from
 # anywhere else is counted against its connecting address, whatever headers it sends.
+# Behind a proxy you haven't listed, every visitor arrives from the proxy's address and
+# shares one limit, so a hundred wrong passwords from anyone lock everyone out for a while.
 # trusted_proxies = ["10.0.0.0/8", "fd00::/8"]
 # client_ip_header = "x-forwarded-for"    # or forwarded, x-real-ip, cf-connecting-ip,
 #                                         # true-client-ip, fly-client-ip
