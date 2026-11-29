@@ -15,6 +15,25 @@ use crate::schema::{
 /// of thousands of stray keys can't make an error list as large as itself.
 const MAX_UNKNOWN: usize = 100;
 
+/// How many errors one document lists before the rest are left out, so a body of millions
+/// of bad rows can't make an answer many times its size. Lists stop being checked once
+/// past it, so the rest are never built.
+pub const MAX_ERRORS: usize = 1000;
+const MORE_ERRORS: &str = "and more errors, not listed";
+
+/// `errors` cut to `MAX_ERRORS`, with one more saying the rest are left out, when there
+/// are more. Whoever builds them stops once past the cap, so the rest are never made. No
+/// path: one could name a field the caller can't read.
+pub fn cap_errors(errors: &mut Vec<FieldError>) {
+    if errors.len() > MAX_ERRORS {
+        errors.truncate(MAX_ERRORS);
+        errors.push(error(String::new(), MORE_ERRORS));
+    }
+}
+
+/// The longest slug, in bytes.
+const MAX_SLUG: usize = 200;
+
 const DATE: &[BorrowedFormatItem<'_>] = format_description!("[year]-[month]-[day]");
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -68,7 +87,17 @@ pub fn validate_document_in(
                 && !doc.contains_key(&f.name)
                 && let Some(Value::String(text)) = doc.get(source)
             {
-                let slug = slugify(text);
+                let mut slug = slugify(text);
+                // Cut to what a slug may hold, so a long title doesn't fail on a value
+                // the caller never sent.
+                let mut end = slug.len().min(MAX_SLUG);
+                while !slug.is_char_boundary(end) {
+                    end -= 1;
+                }
+                slug.truncate(end);
+                while slug.ends_with('-') {
+                    slug.pop();
+                }
                 if !slug.is_empty() {
                     doc.insert(f.name.clone(), Value::String(slug));
                 }
@@ -96,6 +125,7 @@ pub fn validate_document_in(
         }
     }
     errors.extend(nul);
+    cap_errors(&mut errors);
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -133,6 +163,9 @@ pub fn markdown_inputs(
                     Value::Array(rows),
                 ) => {
                     for (i, row) in rows.iter_mut().enumerate() {
+                        if errors.len() > MAX_ERRORS {
+                            break;
+                        }
                         if let Value::Object(inner) = row {
                             let fields = row_fields(kind, inner);
                             walk(fields, inner, &format!("{path}.{i}"), done, errors);
@@ -177,6 +210,7 @@ pub fn markdown_inputs(
     if let Value::Object(obj) = input {
         walk(&data_fields(fields), obj, "", &mut done, &mut errors);
     }
+    cap_errors(&mut errors);
     if errors.is_empty() {
         Ok(done)
     } else {
@@ -603,6 +637,9 @@ pub(crate) fn check_value(
             check_row_count(items.len(), *min_rows, *max_rows, path, errors);
             // `scalar_error` ignores `has_many`, so it checks one element.
             for (i, item) in items.iter().enumerate() {
+                if errors.len() > MAX_ERRORS {
+                    break;
+                }
                 if let Some(message) = scalar_error(&f.kind, item) {
                     errors.push(error(format!("{path}.{i}"), &message));
                 }
@@ -635,6 +672,9 @@ pub(crate) fn check_value(
         ) => {
             check_row_count(rows.len(), *min_rows, *max_rows, path, errors);
             for (i, row) in rows.iter().enumerate() {
+                if errors.len() > MAX_ERRORS {
+                    break;
+                }
                 let row_path = format!("{path}.{i}");
                 match row {
                     Value::Object(obj) => check_object(
@@ -661,7 +701,12 @@ pub(crate) fn check_value(
             let limit = |n: &Option<u32>| n.map(|n| n as usize);
             check_row_count(rows.len(), limit(min_rows), limit(max_rows), path, errors);
             let mut seen = std::collections::HashSet::new();
+            // The first row of an unknown type lists the types; the rest point to it.
+            let mut listed: Option<String> = None;
             for (i, row) in rows.iter().enumerate() {
+                if errors.len() > MAX_ERRORS {
+                    break;
+                }
                 let row_path = format!("{path}.{i}");
                 let Value::Object(obj) = row else {
                     errors.push(error(row_path, "expected an object"));
@@ -686,15 +731,21 @@ pub(crate) fn check_value(
                     Some(t) => match t.as_str().and_then(|slug| f.kind.block(slug)) {
                         Some(block) => block,
                         None => {
-                            let slugs: Vec<&str> = blocks
-                                .iter()
-                                .filter_map(BlockSource::def)
-                                .map(|b| b.slug.as_str())
-                                .collect();
-                            errors.push(error(
-                                format!("{row_path}.blockType"),
-                                &format!("expected one of: {}", slugs.join(", ")),
-                            ));
+                            let message = match &listed {
+                                Some(first) => {
+                                    format!("expected one of the types listed for {first}")
+                                }
+                                None => {
+                                    let slugs: Vec<&str> = blocks
+                                        .iter()
+                                        .filter_map(BlockSource::def)
+                                        .map(|b| b.slug.as_str())
+                                        .collect();
+                                    listed = Some(row_path.clone());
+                                    format!("expected one of: {}", slugs.join(", "))
+                                }
+                            };
+                            errors.push(error(format!("{row_path}.blockType"), &message));
                             continue;
                         }
                     },
@@ -895,8 +946,8 @@ fn text_error(v: &Value, min: Option<usize>, max: Option<usize>) -> Option<Strin
 
 /// A plausible email address: one `@`, a dotted domain, at most 254 characters, and no
 /// spaces or characters that can disguise it or break out of where it's shown: control
-/// characters, bidirectional overrides, invisible ones such as a zero-width space, `<`, `>`
-/// and `"`.
+/// characters, format characters such as bidirectional overrides and a zero-width space,
+/// fillers that show as nothing, `<`, `>` and `"`.
 pub fn is_email(s: &str) -> bool {
     let Some((local, domain)) = s.rsplit_once('@') else {
         return false;
@@ -906,13 +957,41 @@ pub fn is_email(s: &str) -> bool {
             || c.is_control()
             || matches!(
                 c,
+                // Every format character (General_Category=Cf, Unicode 16.0
+                // DerivedGeneralCategory.txt), tag characters among them.
                 '\u{ad}'
+                    | '\u{600}'..='\u{605}'
                     | '\u{61c}'
+                    | '\u{6dd}'
+                    | '\u{70f}'
+                    | '\u{890}'..='\u{891}'
+                    | '\u{8e2}'
+                    | '\u{180e}'
                     | '\u{200b}'..='\u{200f}'
                     | '\u{202a}'..='\u{202e}'
                     | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}'
+                    | '\u{2066}'..='\u{206f}'
                     | '\u{feff}'
+                    | '\u{fff9}'..='\u{fffb}'
+                    | '\u{110bd}'
+                    | '\u{110cd}'
+                    | '\u{13430}'..='\u{1343f}'
+                    | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e007f}'
+                    // Letters and marks that show as nothing: the combining grapheme
+                    // joiner, Hangul and Khitan fillers, Khmer inherent vowels, Mongolian
+                    // and other variation selectors, and the blank Braille pattern.
+                    | '\u{34f}'
+                    | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}'
+                    | '\u{180b}'..='\u{180f}'
+                    | '\u{2800}'
+                    | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{ffa0}'
+                    | '\u{16fe4}'
+                    | '\u{e0100}'..='\u{e01ef}'
                     | '<'
                     | '>'
                     | '"'
@@ -975,7 +1054,7 @@ pub fn slugify(s: &str) -> String {
 }
 
 fn is_slug(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 200 && slugify(s) == s
+    !s.is_empty() && s.len() <= MAX_SLUG && slugify(s) == s
 }
 
 fn is_uuid(s: &str) -> bool {
@@ -1484,8 +1563,61 @@ mod tests {
         // Linear work is well under a second even in a debug build; keys times errors took
         // many seconds.
         assert!(start.elapsed() < std::time::Duration::from_secs(3));
-        assert_eq!(got.len(), 100_000 + MAX_UNKNOWN + 1);
-        assert!(got.contains(&e("links.99999.url", "expected text")));
+        // The rows fill the list up to the cap, beside the unknown keys.
+        assert_eq!(got.len(), MAX_ERRORS + 1);
+        assert!(got.contains(&e("k00100", "unknown field, and 899 more not listed")));
+        assert!(got.contains(&e("links.0.url", "expected text")));
+        assert_eq!(got[MAX_ERRORS], e("", MORE_ERRORS));
+    }
+
+    #[test]
+    fn a_body_of_millions_of_bad_rows_is_refused_with_a_short_list() {
+        // About 10 MiB of `1,` rows: each list kind used to answer one error a row,
+        // gigabytes of them.
+        let f = fields(json!([
+            {"name": "rows", "type": "array", "fields": [{"name": "a", "type": "text"}]},
+            {"name": "tags", "type": "text", "hasMany": true},
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "hero", "fields": [{"name": "t", "type": "text", "required": true}]},
+                {"slug": "quote", "fields": []}]}
+        ]));
+        for key in ["rows", "tags", "layout"] {
+            let mut input = Map::new();
+            input.insert(key.into(), Value::Array(vec![json!(1); 5_000_000]));
+            let start = std::time::Instant::now();
+            let got = errs(&f, Value::Object(input));
+            assert!(start.elapsed() < std::time::Duration::from_secs(3), "{key}");
+            assert_eq!(got.len(), MAX_ERRORS + 1, "{key}");
+            assert_eq!(got[MAX_ERRORS], e("", MORE_ERRORS), "{key}");
+        }
+        // Each bad row of a block list says what's wrong; only the first lists the types.
+        let rows = vec![json!({"blockType": "nope"}); 5_000_000];
+        let got = errs(&f, json!({"layout": rows}));
+        assert_eq!(got.len(), MAX_ERRORS + 1);
+        assert_eq!(
+            got[0],
+            e("layout.0.blockType", "expected one of: hero, quote")
+        );
+        assert_eq!(
+            got[1],
+            e(
+                "layout.1.blockType",
+                "expected one of the types listed for layout.0"
+            )
+        );
+        let rows = vec![json!({"blockType": "hero"}); 5_000_000];
+        assert_eq!(errs(&f, json!({"layout": rows})).len(), MAX_ERRORS + 1);
+    }
+
+    #[test]
+    fn many_bad_markdown_values_are_refused_with_a_short_list() {
+        let f = fields(json!([{"name": "rows", "type": "array",
+            "fields": [{"name": "body", "type": "richText"}]}]));
+        let mut input = json!({"rows": vec![json!({"body": {"format": 0}}); 500_000]});
+        let got = markdown_inputs(&f, &mut input).unwrap_err();
+        assert_eq!(got.len(), MAX_ERRORS + 1);
+        assert_eq!(got[0].path, "rows.0.body");
+        assert_eq!(got[MAX_ERRORS], error(String::new(), MORE_ERRORS));
     }
 
     #[test]
@@ -1597,6 +1729,22 @@ mod tests {
             "ad\u{2060}min@example.com",
             "ad\u{2064}min@example.com",
             "\u{feff}admin@example.com",
+            // Fillers and other characters that show as nothing.
+            "ad\u{3164}min@example.com",
+            "ad\u{115f}min@example.com",
+            "ad\u{1160}min@example.com",
+            "ad\u{ffa0}min@example.com",
+            "ad\u{180e}min@example.com",
+            "ad\u{2800}min@example.com",
+            "ad\u{34f}min@example.com",
+            "ad\u{fe0f}min@example.com",
+            "ad\u{e0100}min@example.com",
+            "ad\u{e0041}min@example.com",
+            "ad\u{206f}min@example.com",
+            "ad\u{600}min@example.com",
+            "ad\u{fff9}min@example.com",
+            "ad\u{1d173}min@example.com",
+            "ad\u{16fe4}min@example.com",
         ] {
             assert_eq!(
                 errs(&f, json!({"email": bad})),
@@ -1738,6 +1886,19 @@ mod tests {
         assert_eq!(
             ok(&f, json!({"title": "x", "slug": "my-own"}))["slug"],
             "my-own"
+        );
+        // A long title gives the longest slug allowed, cut between characters and words.
+        let title = format!("{} b{}", "a".repeat(199), "é".repeat(100));
+        assert_eq!(ok(&f, json!({"title": title}))["slug"], "a".repeat(199));
+        let title = format!("{}é{}", "a".repeat(198), "b".repeat(100));
+        assert_eq!(
+            ok(&f, json!({"title": title}))["slug"],
+            format!("{}é", "a".repeat(198))
+        );
+        let title = format!("{}éé", "a".repeat(197));
+        assert_eq!(
+            ok(&f, json!({"title": title}))["slug"],
+            format!("{}é", "a".repeat(197))
         );
         for bad in ["Has-Caps", "two--dashes", "-lead", "trail-", "sp ace", ""] {
             assert_eq!(

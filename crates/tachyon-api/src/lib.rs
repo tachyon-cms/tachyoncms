@@ -170,6 +170,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     // So are folders, which any collection with `folders` links into.
     tachyon_db::folders::ensure_folders_collection(&pool).await?;
     let schemas = Arc::new(Schemas::load(&pool).await?);
+    schemas.fit_writes(pool.options().get_max_connections(), options.jobs.workers);
     // Builds any index a failed change left missing, in the background: a big build, or one
     // waiting on another server's, mustn't keep this one from answering.
     let collections = tachyon_db::collections::list(&pool).await?;

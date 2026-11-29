@@ -382,6 +382,10 @@ fn default_pool() -> u32 {
 /// Ten times Postgres's default `max_connections`: a bigger pool is a typo, not a plan.
 const MAX_POOL: u32 = 1000;
 
+/// A schema change building a unique index holds two connections, its index session and its
+/// transaction, and requests need one more meanwhile.
+const MIN_POOL: u32 = 3;
+
 /// The longest any duration setting may be. Each is added to the time now, in Rust or in
 /// Postgres, where a value near the limit of its type would overflow; nothing needs more.
 const MAX_DURATION_DAYS: u64 = 3650;
@@ -615,8 +619,8 @@ impl Config {
     }
 
     /// The job workers the API runs with, given the database pool's size. A worker running a
-    /// schema change holds two connections (its heartbeat and the change), so the workers must
-    /// leave at least one for requests.
+    /// schema change holds three connections (its heartbeat, the session building its unique
+    /// indexes, and the change), so the workers must leave at least one for requests.
     pub fn jobs_config(&self, pool_connections: u32) -> Result<JobsConfig, String> {
         let workers = self.jobs.workers;
         if workers > MAX_WORKERS {
@@ -624,11 +628,11 @@ impl Config {
                 "jobs.workers is {workers}; it can be at most {MAX_WORKERS}"
             ));
         }
-        if workers > 0 && 2 * workers + 1 > pool_connections as usize {
-            let most = (pool_connections as usize).saturating_sub(1) / 2;
-            let needed = 2 * workers + 1;
+        if workers > 0 && 3 * workers + 1 > pool_connections as usize {
+            let most = (pool_connections as usize).saturating_sub(1) / 3;
+            let needed = 3 * workers + 1;
             return Err(format!(
-                "jobs.workers is {workers}, but the database pool has {pool_connections} connections; each worker can hold two and requests need one, so use at most {most} or raise database_pool to {needed}"
+                "jobs.workers is {workers}, but the database pool has {pool_connections} connections; each worker can hold three and requests need one, so use at most {most} or raise database_pool to {needed}"
             ));
         }
         Ok(JobsConfig {
@@ -815,10 +819,11 @@ impl Config {
             return Err("database_url is empty".to_owned().into());
         }
         match config.database_pool {
-            0 => {
-                return Err("database_pool is 0; the server needs at least 1 connection"
-                    .to_owned()
-                    .into());
+            n if n < MIN_POOL => {
+                return Err(format!(
+                    "database_pool is {n}; the server needs at least {MIN_POOL} connections"
+                )
+                .into());
             }
             n if n > MAX_POOL => {
                 return Err(format!("database_pool is {n}; it can be at most {MAX_POOL}").into());
@@ -1136,21 +1141,21 @@ mod tests {
     #[test]
     fn jobs_workers_fit_the_pool_and_the_cap() {
         let at = |n: usize, pool: u32| load(&format!("[jobs]\nworkers = {n}")).jobs_config(pool);
-        assert_eq!(at(16, 33).unwrap().workers, 16);
+        assert_eq!(at(16, 49).unwrap().workers, 16);
         assert_eq!(
-            at(17, 40).unwrap_err(),
+            at(17, 60).unwrap_err(),
             "jobs.workers is 17; it can be at most 16"
         );
-        assert_eq!(at(4, 10).unwrap().workers, 4);
+        assert_eq!(at(3, 10).unwrap().workers, 3);
         assert_eq!(
-            at(5, 10).unwrap_err(),
-            "jobs.workers is 5, but the database pool has 10 connections; each worker can hold two and requests need one, so use at most 4 or raise database_pool to 11"
+            at(4, 10).unwrap_err(),
+            "jobs.workers is 4, but the database pool has 10 connections; each worker can hold three and requests need one, so use at most 3 or raise database_pool to 13"
         );
         assert_eq!(
-            at(1, 2).unwrap_err(),
-            "jobs.workers is 1, but the database pool has 2 connections; each worker can hold two and requests need one, so use at most 0 or raise database_pool to 3"
+            at(1, 3).unwrap_err(),
+            "jobs.workers is 1, but the database pool has 3 connections; each worker can hold three and requests need one, so use at most 0 or raise database_pool to 4"
         );
-        assert!(at(0, 1).is_ok(), "no workers fit any pool");
+        assert!(at(0, 3).is_ok(), "no workers fit any pool");
     }
 
     #[test]
@@ -1167,13 +1172,13 @@ mod tests {
             2,
             "the default workers fit the default pool"
         );
-        let config = load("database_pool = 33\n[jobs]\nworkers = 16");
+        let config = load("database_pool = 49\n[jobs]\nworkers = 16");
         let pool = config
             .pool_options(PgPoolOptions::new())
             .get_max_connections();
-        assert_eq!(pool, 33);
+        assert_eq!(pool, 49);
         assert_eq!(config.jobs_config(pool).unwrap().workers, 16);
-        let config = load("database_pool = 32\n[jobs]\nworkers = 16");
+        let config = load("database_pool = 48\n[jobs]\nworkers = 16");
         assert_eq!(
             config
                 .jobs_config(
@@ -1182,7 +1187,7 @@ mod tests {
                         .get_max_connections()
                 )
                 .unwrap_err(),
-            "jobs.workers is 16, but the database pool has 32 connections; each worker can hold two and requests need one, so use at most 15 or raise database_pool to 33"
+            "jobs.workers is 16, but the database pool has 48 connections; each worker can hold three and requests need one, so use at most 15 or raise database_pool to 49"
         );
         Jail::expect_with(|jail| {
             jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
@@ -1198,13 +1203,17 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_needs_one_connection_and_at_most_a_thousand() {
+    fn the_pool_needs_three_connections_and_at_most_a_thousand() {
         Jail::expect_with(|jail| {
             jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
             for (pool, err) in [
                 (
                     "0",
-                    "database_pool is 0; the server needs at least 1 connection",
+                    "database_pool is 0; the server needs at least 3 connections",
+                ),
+                (
+                    "2",
+                    "database_pool is 2; the server needs at least 3 connections",
                 ),
                 ("1001", "database_pool is 1001; it can be at most 1000"),
             ] {
@@ -1213,6 +1222,8 @@ mod tests {
             }
             jail.set_env("TACHYON_DATABASE_POOL", "-1");
             assert!(Config::load(None).is_err(), "a negative size");
+            jail.set_env("TACHYON_DATABASE_POOL", "3");
+            assert_eq!(Config::load(None)?.database_pool, 3);
             jail.set_env("TACHYON_DATABASE_POOL", "1000");
             assert_eq!(Config::load(None)?.database_pool, 1000);
             Ok(())

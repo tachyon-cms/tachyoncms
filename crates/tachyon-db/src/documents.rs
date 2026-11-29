@@ -1040,14 +1040,16 @@ pub(crate) async fn sync_relations(
     // Check the pair, not just the ID: a correct link elsewhere in the document must not
     // vouch for a link that names the wrong collection for the same ID.
     // NOTE: linear scan per link; fine for the few dozen links a document holds.
-    let missing: Vec<FieldError> = relations
+    let mut missing: Vec<FieldError> = relations
         .iter()
         .filter(|r| !found.contains(&(r.id, r.collection_id)))
         .map(|r| FieldError {
             path: r.at.clone(),
             message: MISSING_LINK.into(),
         })
+        .take(tachyon_core::validate::MAX_ERRORS + 1)
         .collect();
+    tachyon_core::validate::cap_errors(&mut missing);
     if !missing.is_empty() {
         return Err(DbError::Validation(missing));
     }

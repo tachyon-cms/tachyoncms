@@ -102,6 +102,24 @@ async fn links_must_point_at_live_documents_of_the_right_collection(pool: PgPool
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn many_missing_links_are_refused_with_a_short_list(pool: PgPool) {
+    let app = app(pool).await;
+    let related: Vec<String> = (0..3_000)
+        .map(|i| format!("0199d5c4-0000-7000-8000-{i:012x}"))
+        .collect();
+    let body = json!({"title": "t", "related": related}).to_string();
+    let res = send(&app, "POST", "/api/posts", Some(&body)).await;
+    assert_problem(&res, 422);
+    let errors = res.json["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1001);
+    assert_eq!(errors[0]["path"], "related.0");
+    assert_eq!(
+        errors[1000],
+        json!({"path": "", "message": "and more errors, not listed"})
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn linked_documents_are_protected_and_listed(pool: PgPool) {
     let app = app(pool).await;
     let ann = create(&app, "/api/authors", json!({"name": "Ann"})).await;
@@ -131,6 +149,49 @@ async fn linked_documents_are_protected_and_listed(pool: PgPool) {
     let post_url = format!("/api/posts/{}", post["id"].as_str().unwrap());
     assert_eq!(send(&app, "DELETE", &post_url, None).await.status, 204);
     assert_eq!(send(&app, "DELETE", &ann_url, None).await.status, 204);
+}
+
+/// References come a page at a time, as a list does: `limit` and `page`, newest first.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn references_come_a_page_at_a_time(pool: PgPool) {
+    let app = app(pool).await;
+    let ann = create(&app, "/api/authors", json!({"name": "Ann"})).await;
+    let refs = format!("/api/authors/{}/references", ann["id"].as_str().unwrap());
+    let mut posts = Vec::new();
+    for i in 0..3 {
+        let body = json!({"title": format!("p{i}"), "author": ann["id"]});
+        posts.push(create(&app, "/api/posts", body).await["id"].clone());
+    }
+    posts.reverse();
+    let page = |q: &str| {
+        let uri = format!("{refs}{q}");
+        let app = app.clone();
+        async move { send(&app, "GET", &uri, None).await }
+    };
+    let ids = |v: &Value| -> Vec<Value> {
+        v["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].clone())
+            .collect()
+    };
+    let all = page("").await.json;
+    assert_eq!(ids(&all), posts);
+    assert_eq!(
+        (&all["limit"], &all["page"], &all["hasNextPage"]),
+        (&json!(10), &json!(1), &json!(false))
+    );
+    let first = page("?limit=2").await.json;
+    assert_eq!(ids(&first), posts[..2]);
+    assert_eq!(first["hasNextPage"], true);
+    let second = page("?limit=2&page=2").await.json;
+    assert_eq!(ids(&second), posts[2..]);
+    assert_eq!(second["hasNextPage"], false);
+    assert_eq!(page("?limit=100000").await.json["limit"], 100);
+    for q in ["?limit=0", "?page=0", "?nope=1"] {
+        assert_problem(&page(q).await, 400);
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

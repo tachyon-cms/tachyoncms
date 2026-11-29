@@ -241,17 +241,30 @@ pub async fn apply_in(
     Ok((o.collection, o.preview))
 }
 
-/// How many rows changing `slug` scans: documents, trashed ones included, and their
-/// versions, in it or, for a shared block, in every schema reaching it. 0 when there's no
+/// How many more times rows than `inline`'s `limit` an index build may scan inside a
+/// request: it reads each document once, where a change validates and rewrites it.
+const INDEX_ROWS: i64 = 50;
+
+/// Whether changing `slug` to `new` is small enough to run inside a request, `limit` the
+/// most rows it may scan there: documents, trashed ones included, and their versions, in it
+/// or, for a shared block, in every schema reaching it. One building an index scans every
+/// collection's documents too, so it must also find no more than `INDEX_ROWS * limit` of
+/// them. A preview builds nothing, so `new` is `None` for one. Rows are counted no further
+/// than the limits, so this is quick however big the tables are. True when there's no
 /// `slug`, which the change itself reports.
-pub async fn rows(pool: &PgPool, slug: &str) -> Result<i64, DbError> {
+pub async fn inline(
+    pool: &PgPool,
+    slug: &str,
+    new: Option<&CollectionSchema>,
+    limit: i64,
+) -> Result<bool, DbError> {
     let stored = crate::collections::list(pool).await?;
     let before = |s: &str| stored.iter().map(|c| &c.schema.0).find(|c| c.slug == s);
     let Some(target) = stored.iter().find(|c| c.schema.slug == slug) else {
-        return Ok(0);
+        return Ok(true);
     };
     // Who reaches a shared block doesn't change with it, so the stored schemas say.
-    let ids: Vec<Uuid> = match target.schema.kind {
+    let reached: Vec<&Collection> = match target.schema.kind {
         CollectionKind::Block => stored
             .iter()
             .filter(|c| c.schema.kind != CollectionKind::Block)
@@ -260,22 +273,97 @@ pub async fn rows(pool: &PgPool, slug: &str) -> Result<i64, DbError> {
                     .expand_placed(before)
                     .is_ok_and(|(_, placed)| placed.iter().any(|(_, s)| s == slug))
             })
-            .map(|c| c.id)
             .collect(),
-        _ => vec![target.id],
+        _ => vec![target],
     };
+    let ids: Vec<Uuid> = reached.iter().map(|c| c.id).collect();
+    // Live and trashed documents apart, so each part reads its partial index.
     let rows = sqlx::query_scalar!(
-        r#"SELECT (SELECT count(*) FROM documents WHERE tenant_id = $1 AND collection_id = ANY($2))
-                + (SELECT count(*) FROM versions
-                   WHERE document_id IN (SELECT id FROM documents
-                                         WHERE tenant_id = $1 AND collection_id = ANY($2)))
+        r#"SELECT (SELECT count(*) FROM (SELECT 1 FROM documents
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) AND deleted_at IS NULL
+                   LIMIT $3) d)
+                + (SELECT count(*) FROM (SELECT 1 FROM documents
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) AND deleted_at IS NOT NULL
+                   LIMIT $3) t)
+                + (SELECT count(*) FROM (SELECT 1 FROM versions
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) LIMIT $3) v)
                 AS "rows!""#,
         DEFAULT_TENANT,
         &ids,
+        limit.saturating_add(1),
     )
     .fetch_one(pool)
     .await?;
-    Ok(rows)
+    let Some(new) = new.filter(|_| rows <= limit) else {
+        return Ok(rows <= limit);
+    };
+    let after = |s: &str| if s == slug { Some(new) } else { before(s) };
+    let mut conn = pool.acquire().await?;
+    let mut builds = false;
+    for c in reached {
+        // A schema that doesn't expand is refused by the change itself.
+        let raw = if c.schema.slug == slug {
+            new
+        } else {
+            &c.schema.0
+        };
+        let Ok(expanded) = raw.expand(after) else {
+            continue;
+        };
+        let existing = existing_indexes(&mut conn, c.id).await?;
+        builds |= wanted_indexes(c.id, &expanded)
+            .iter()
+            .any(|w| !existing.iter().any(|e| e.name == w.name && e.valid));
+    }
+    if !builds {
+        return Ok(true);
+    }
+    Ok(fits(
+        rows,
+        documents(&mut conn, limit).await?,
+        builds,
+        limit,
+    ))
+}
+
+/// `inline` for creating `schema`: it has no rows yet, but building its indexes scans every
+/// collection's documents.
+pub async fn create_inline(
+    pool: &PgPool,
+    schema: &CollectionSchema,
+    limit: i64,
+) -> Result<bool, DbError> {
+    let stored = crate::collections::list(pool).await?;
+    let after = |s: &str| match s == schema.slug {
+        true => Some(schema),
+        false => stored.iter().map(|c| &c.schema.0).find(|c| c.slug == s),
+    };
+    // A schema that doesn't expand is refused by the create itself.
+    let builds = schema.kind != CollectionKind::Block
+        && schema
+            .expand(after)
+            .is_ok_and(|e| !wanted_indexes(Uuid::nil(), &e).is_empty());
+    if !builds {
+        return Ok(true);
+    }
+    let mut conn = pool.acquire().await?;
+    Ok(fits(0, documents(&mut conn, limit).await?, builds, limit))
+}
+
+/// The rows of `documents`, every collection's, counted no further than an index build
+/// inside a request may scan.
+async fn documents(conn: &mut PgConnection, limit: i64) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT count(*) AS "rows!" FROM (SELECT 1 FROM documents LIMIT $1) d"#,
+        limit.saturating_mul(INDEX_ROWS).saturating_add(1),
+    )
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// `inline`'s decision, from what it counted.
+fn fits(rows: i64, documents: i64, builds_index: bool, limit: i64) -> bool {
+    rows <= limit && !(builds_index && documents > limit.saturating_mul(INDEX_ROWS))
 }
 
 /// Several saves as one change, such as a schema file's: each sees the others' versions,
@@ -295,6 +383,25 @@ pub async fn create(pool: &PgPool, schema: &CollectionSchema) -> Result<Collecti
         new: true,
     };
     Ok(run(pool, &[save], Some(true)).await?.remove(0).collection)
+}
+
+/// `create`, in the caller's transaction, which it leaves open as `apply_in` does, with the
+/// indexes `built` made for it (`prebuild` with `new` set).
+pub async fn create_in(
+    conn: &mut PgConnection,
+    schema: &CollectionSchema,
+    built: &Prebuilt,
+) -> Result<Collection, ChangeError> {
+    let save = Save {
+        slug: &schema.slug,
+        schema,
+        renames: &Renames::new(),
+        new: true,
+    };
+    Ok(run_in(conn, &[save], Some(true), &built.ids)
+        .await?
+        .remove(0)
+        .collection)
 }
 
 /// `preview_all`, applied in one transaction: all of it goes in, or none of it.
@@ -456,15 +563,19 @@ async fn run(
             })
             .collect();
         let built = prebuild(&pool, &saves).await?;
+        let mut committing = false;
         let out = async {
             let mut tx = pool.begin().await?;
             let out = run_in(&mut tx, &saves, write, &built.ids).await?;
+            committing = true;
             tx.commit().await?;
             Ok(out)
         }
         .await;
         match out {
             Ok(_) => built.keep(),
+            // It may have committed all the same, its answer lost with the connection.
+            Err(_) if committing => built.settle(&pool).await,
             Err(_) => built.discard().await,
         }
         out
@@ -494,6 +605,8 @@ pub struct Prebuilt {
     /// The session holding the locks, and the indexes built on it.
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
     built: Vec<String>,
+    /// Every collection it built for, and holds the lock of.
+    collections: Vec<Uuid>,
 }
 
 impl Prebuilt {
@@ -509,6 +622,46 @@ impl Prebuilt {
         if let Some(mut conn) = self.conn.take() {
             drop_all(&mut conn, std::mem::take(&mut self.built)).await;
         }
+    }
+
+    /// For a change whose commit failed, which may have committed all the same with only
+    /// its answer lost: lets the locks go, keeping what was built, then reconciles each
+    /// collection built for and sweeps orphans. Both go by what's stored, so the indexes
+    /// stay exactly if the change did. A commit still under way on a server that hasn't
+    /// yet seen its connection go may land after that, so it's all done again once more
+    /// after `SETTLE_AGAIN`, which builds an index such a commit needs.
+    pub async fn settle(mut self, pool: &PgPool) {
+        let collections = std::mem::take(&mut self.collections);
+        self.keep();
+        reconcile_after_failed_commit(pool, &collections).await;
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(SETTLE_AGAIN).await;
+            reconcile_after_failed_commit(&pool, &collections).await;
+        });
+    }
+}
+
+/// How long after a failed commit `Prebuilt::settle` reconciles a second time. 60 s is a
+/// guess at the time a server takes to finish, or abort, a commit whose client has gone; a
+/// commit held up longer is left to the reconcile the next startup runs.
+#[cfg(not(test))]
+const SETTLE_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const SETTLE_AGAIN: std::time::Duration = std::time::Duration::from_millis(500);
+
+async fn reconcile_after_failed_commit(pool: &PgPool, collections: &[Uuid]) {
+    for &id in collections {
+        match crate::indexes::reconcile_indexes(pool, id).await {
+            // A new collection whose create didn't commit: its indexes are orphans.
+            Ok(()) | Err(DbError::NotFound) => {}
+            Err(error) => {
+                tracing::warn!(%error, collection = %id, "couldn't reconcile indexes after a failed commit");
+            }
+        }
+    }
+    if let Err(error) = crate::indexes::drop_orphans(pool).await {
+        tracing::warn!(%error, "couldn't sweep orphaned indexes after a failed commit");
     }
 }
 
@@ -594,6 +747,7 @@ pub async fn prebuild(pool: &PgPool, saves: &[Save<'_>]) -> Result<Prebuilt, DbE
         ids,
         conn: None,
         built: Vec::new(),
+        collections: wanted.iter().map(|(id, _)| *id).collect(),
     };
     if wanted.is_empty() {
         return Ok(out);
@@ -1055,6 +1209,44 @@ async fn run_in(
     {
         current[i] = folders;
     }
+    // Every unique index the change added, checked once more last: `prebuild`'s locks end
+    // with its session, so if that died, another server's reconcile or sweep may have
+    // dropped one since, and the change mustn't commit without it. A drop that marks one
+    // invalid between this check and the commit still slips through: that window is a few
+    // statements long, and the next reconcile, which reads the committed schema, builds the
+    // index again.
+    let mut checks: Vec<(Uuid, &str, CollectionSchema, Vec<Wanted>)> = parts
+        .iter()
+        .map(|p| {
+            (
+                p.id,
+                p.slug.as_str(),
+                p.new.clone(),
+                wanted_indexes(p.id, &p.old),
+            )
+        })
+        .collect();
+    for (i, s) in saves.iter().enumerate().filter(|(_, s)| s.new) {
+        let Some(expanded) = lookup(s.slug) else {
+            return Err(DbError::Refused(format!(
+                "`{}` changed while it was being saved; save it again",
+                s.slug
+            ))
+            .into());
+        };
+        checks.push((current[i].id, s.slug, expanded, Vec::new()));
+    }
+    for (id, slug, schema, had) in checks {
+        if !unique_missing(&mut *tx, id, &schema, &had)
+            .await?
+            .is_empty()
+        {
+            return Err(DbError::Refused(format!(
+                "a unique index `{slug}` needs was dropped while it was being saved; save it again"
+            ))
+            .into());
+        }
+    }
     for s in saves {
         // Delivered to every listening server when the transaction commits.
         sqlx::query!("SELECT pg_notify('tachyon_schema', $1)", s.slug)
@@ -1471,6 +1663,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_change_building_an_index_minds_the_whole_documents_table() {
+        assert!(fits(2_000, 1_000_000, false, 2_000), "builds nothing");
+        assert!(!fits(2_001, 0, false, 2_000), "too many rows of its own");
+        assert!(fits(10, 100_000, true, 2_000), "at the index limit");
+        assert!(!fits(10, 100_001, true, 2_000), "over it");
+        assert!(
+            fits(0, i64::MAX, true, i64::MAX),
+            "a limit too big to multiply"
+        );
+    }
+
+    #[test]
     fn a_versions_only_scope_names_the_versions() {
         let scope = ConfirmationScope {
             fields: false,
@@ -1563,5 +1767,51 @@ mod tests {
             format!("1 document holds files; they'll be removed. {fields}")
         );
         assert_eq!(scope(1).combine(scope(2)).files, 3);
+    }
+
+    #[sqlx::test(migrator = "crate::MIGRATOR")]
+    async fn a_commit_seen_late_gets_its_index_back(pool: PgPool) {
+        let posts = |unique: bool| -> CollectionSchema {
+            serde_json::from_value(serde_json::json!({"slug": "posts",
+                "fields": [{"name": "title", "type": "text", "unique": unique}]}))
+            .unwrap()
+        };
+        let id = crate::collections::create(&pool, &posts(false))
+            .await
+            .unwrap()
+            .id;
+        let unique = posts(true);
+        let save = Save {
+            slug: "posts",
+            schema: &unique,
+            renames: &Renames::new(),
+            new: false,
+        };
+        let built = prebuild(&pool, &[save]).await.unwrap();
+        // The commit's answer was lost, and it isn't visible yet: the first reconcile goes
+        // by the old schema and drops the index.
+        built.settle(&pool).await;
+        let valid = async || {
+            let mut conn = pool.acquire().await.unwrap();
+            let existing = existing_indexes(&mut conn, id).await.unwrap();
+            existing
+                .iter()
+                .any(|e| e.valid && e.name.starts_with("documents_uq_"))
+        };
+        assert!(!valid().await, "dropped by the first reconcile");
+        // Then the commit lands.
+        sqlx::query("UPDATE collections SET schema = $2 WHERE id = $1")
+            .bind(id)
+            .bind(Json(&unique))
+            .execute(&pool)
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if valid().await {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the second reconcile never built the index back");
     }
 }
