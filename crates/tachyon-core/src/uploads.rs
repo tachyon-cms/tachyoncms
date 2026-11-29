@@ -615,6 +615,20 @@ const WINDOWS_RESERVED: &[&str] = &[
     "LPT\u{b3}",
 ];
 
+/// The `filenameCompoundIndex` scope of `data`: those fields' values as JSON, or `""`.
+pub fn scope_of(u: &Upload, data: &serde_json::Map<String, Value>) -> String {
+    u.filename_compound_index
+        .as_ref()
+        .map(|names| {
+            let values: Vec<&Value> = names
+                .iter()
+                .map(|n| data.get(n).unwrap_or(&Value::Null))
+                .collect();
+            json!(values).to_string()
+        })
+        .unwrap_or_default()
+}
+
 /// An uploaded name made safe to show and to put in a URL or storage key: its last path
 /// part, without control or bidi characters, characters Windows refuses, leading dots or a
 /// reserved Windows name, at most 255 bytes with its extension kept. Never empty.

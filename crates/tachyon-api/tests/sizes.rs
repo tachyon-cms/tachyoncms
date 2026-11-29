@@ -563,6 +563,21 @@ async fn a_restored_files_sizes_keep_serving(pool: PgPool) {
         assert_eq!(v["filename"], "a-1.png");
         assert_eq!(v["sizes"]["thumb"]["filename"], "a-1-50x25.png", "{v}");
     }
+    // Read through the API, a version saved before the rename links what's stored now.
+    let listed = ok(&app, "GET", &format!("/api/images/{id}/versions"), None).await;
+    let saved = listed["docs"].as_array().unwrap();
+    assert!(!saved.is_empty(), "{listed}");
+    for v in saved {
+        let vid = v["id"].as_str().unwrap();
+        let read = ok(
+            &app,
+            "GET",
+            &format!("/api/images/{id}/versions/{vid}"),
+            None,
+        )
+        .await;
+        serves(&app, &read["data"]["sizes"]["thumb"]).await;
+    }
     // The old names' objects are cleaned up once nothing serves them.
     let dir = d.root.join(file.key.rsplit_once('/').unwrap().0);
     until("the old objects are gone", async || {
@@ -1483,6 +1498,62 @@ async fn a_restore_racing_a_size_job_never_deadlocks(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_size_write_never_waits_on_a_held_numbering_lock(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated(&pool, &d).await;
+    collection(
+        &app,
+        "images",
+        json!({"imageSizes": [{"name": "thumb", "width": 50}]}),
+        json!({}),
+    )
+    .await;
+    let image = png(fixtures::gradient(200, 100));
+    let res = post(&app, "/api/images", &image, "a.png", None).await;
+    let id = res.json["id"].as_str().unwrap().to_owned();
+    let file = held(&pool, &id).await;
+    until_waiting(&gate, 1).await;
+    // As a restore holds it while its version's prune locks files: the job, holding the
+    // file, must not wait on it.
+    let mut restore = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('files:' || collection_id || ':' || scope, 0))
+         FROM files WHERE id = $1",
+    )
+    .bind(file)
+    .execute(&mut *restore)
+    .await
+    .unwrap();
+    gate.open.send_replace(true);
+    // Never queued behind it, even briefly: a wait could be where Postgres's deadlock
+    // check picks the restore to abort.
+    let started = Instant::now();
+    loop {
+        assert_eq!(lock_waiters(&pool).await, 0, "the job waits on the lock");
+        let deferred: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind = 'image_sizes'
+               AND (payload->>'deferred')::int >= 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if deferred >= 1 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the job never defers"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    restore.commit().await.unwrap();
+    until("the job is done", async || {
+        jobs_in(&pool, "done").await == 1
+    })
+    .await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_restored_versions_file_keeps_clear_of_other_files(pool: PgPool) {
     let d = dirs();
     let app = admin(&pool, &d, 1).await;
@@ -1671,6 +1742,51 @@ async fn files_stored_before_downloads_are_stored_again_as_downloads(pool: PgPoo
         "{seen:?}"
     );
     assert!(!seen.contains_key(&image_key), "an image is left: {seen:?}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restore_renamed_file_keeps_its_object_through_the_walk(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated_as(&pool, &d, bucket(&d), 1).await;
+    gate.open.send_replace(true);
+    collection(&app, "media", json!({}), json!({})).await;
+    let page = post(&app, "/api/media", b"<x:html>hi</x:html>", "a.xml", None).await;
+    assert_eq!(page.status, 201, "{}", page.json);
+    let key = key_of(&pool, &page).await;
+    let id = page.json["id"].as_str().unwrap();
+    ok(&app, "DELETE", &format!("/api/media/{id}"), None).await;
+    let other = post(&app, "/api/media", b"<x:html>2</x:html>", "a.xml", None).await;
+    assert_eq!(other.status, 201, "{}", other.json);
+    let back = ok(
+        &app,
+        "POST",
+        &format!("/api/media/trash/{id}/restore"),
+        None,
+    )
+    .await;
+    assert_eq!(back["filename"], "a-1.xml");
+    // Renamed, its object stays under the key it was stored with.
+    assert!(key.ends_with("/a.xml"), "{key}");
+    walk_attributes(&pool).await;
+    until("the walk is done", async || walked(&pool).await).await;
+    until("the walk's cleanup of its key has run", async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM jobs WHERE kind = 'file_cleanup' AND payload->'keys' ? $1
+               AND state IN ('queued', 'running') AND run_at <= now()",
+        )
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == 0
+    })
+    .await;
+    assert!(d.root.join(&key).exists(), "the object is kept");
+    let (status, _, body) = fetch(&app, &back["url"]).await;
+    assert_eq!(
+        (status, body),
+        (StatusCode::OK, b"<x:html>hi</x:html>".to_vec())
+    );
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

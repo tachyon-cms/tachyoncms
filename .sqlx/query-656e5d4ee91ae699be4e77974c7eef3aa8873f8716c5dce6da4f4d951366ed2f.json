@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM (SELECT 1 FROM documents\n                   WHERE tenant_id = $1 AND collection_id = ANY($2) AND deleted_at IS NULL\n                   LIMIT $3) d)\n                + (SELECT count(*) FROM (SELECT 1 FROM documents\n                   WHERE tenant_id = $1 AND collection_id = ANY($2) AND deleted_at IS NOT NULL\n                   LIMIT $3) t)\n                + (SELECT count(*) FROM (SELECT 1 FROM versions\n                   WHERE tenant_id = $1 AND collection_id = ANY($2) LIMIT $3) v)\n                AS \"rows!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "rows!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "656e5d4ee91ae699be4e77974c7eef3aa8873f8716c5dce6da4f4d951366ed2f"
+}
