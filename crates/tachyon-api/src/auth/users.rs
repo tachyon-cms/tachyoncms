@@ -139,12 +139,66 @@ async fn guard_account(
     account: &auth::Account,
     mine: &Map<String, Value>,
 ) -> Result<(), ApiError> {
+    if is_admin(principal) {
+        return Ok(());
+    }
+    let users = any_collection(state, auth::USERS)?;
+    let theirs = profile_of(state, users.id, account.user_id).await?;
+    guard_target(
+        state,
+        principal,
+        account.user_id,
+        &account.role,
+        &theirs,
+        mine,
+    )
+    .await
+}
+
+/// `guard_account` again inside `tx`, on the target's profile row and then its account
+/// row, locked until the write commits: a role or team changed since the first look is
+/// what's judged, so a reset can't race an Admin moving them out of reach.
+async fn guard_locked(
+    tx: &mut sqlx::PgConnection,
+    state: &AppState,
+    principal: &Principal,
+    users: &tachyon_db::collections::Collection,
+    id: Uuid,
+    mine: &Map<String, Value>,
+) -> Result<(), ApiError> {
+    if is_admin(principal) {
+        return Ok(());
+    }
+    let theirs = documents::lock_in(
+        &mut *tx,
+        users.id,
+        users.schema_version,
+        id,
+        DocCopy::Published,
+        None,
+        None,
+    )
+    .await?;
+    let role = auth::role_locked(&mut *tx, id).await?;
+    guard_target(state, principal, id, &role, &theirs, mine).await
+}
+
+/// Refuses a caller who isn't an Admin an account (`user_id`, holding `role` and profile
+/// `theirs`) out of their reach.
+async fn guard_target(
+    state: &AppState,
+    principal: &Principal,
+    user_id: Uuid,
+    role: &str,
+    theirs: &Map<String, Value>,
+    mine: &Map<String, Value>,
+) -> Result<(), ApiError> {
     let refused = || {
         ApiError::Forbidden(
             "Only an Admin can change or delete an account able to do more than yours.".into(),
         )
     };
-    if !within_reach(state, principal, &account.role, mine).await? {
+    if !within_reach(state, principal, role, mine).await? {
         return Err(refused());
     }
     if is_admin(principal) {
@@ -153,10 +207,9 @@ async fn guard_account(
     let me = principal.require()?;
     let users = any_collection(state, auth::USERS)?;
     let trusted = rule_fields(&state.schemas, &users, &caller_of(principal));
-    if trusted.is_empty() || account.user_id == me.user_id {
+    if trusted.is_empty() || user_id == me.user_id {
         return Ok(());
     }
-    let theirs = profile_of(state, users.id, account.user_id).await?;
     let null = Value::Null;
     if trusted
         .iter()
@@ -652,6 +705,7 @@ pub(crate) async fn update(
         .begin()
         .await
         .map_err(tachyon_db::DbError::from)?;
+    guard_locked(&mut tx, &state, &principal, &users, id, &mine).await?;
     if let Some((apply, vouched, access)) = &profile_write {
         let who = principal.identity().map(|i| Actor {
             id: i.user_id,
@@ -738,17 +792,22 @@ pub(crate) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let id = user_id(path)?;
     authorize(&principal, Action::Users, "users")?;
-    if let Some(account) = auth::account(&state.pool, id).await? {
-        guard_account(
-            &state,
-            &principal,
-            &account,
-            &my_profile(&state, &principal).await?,
-        )
-        .await?;
+    let mine = my_profile(&state, &principal).await?;
+    let account = auth::account(&state.pool, id).await?;
+    if let Some(account) = &account {
+        guard_account(&state, &principal, account, &mine).await?;
     }
     let users = any_collection(&state, auth::USERS)?;
     let who = actor(&principal, Decision::Allow);
-    documents::delete_as(&state.pool, users.id, id, who, None, DocCopy::Published).await?;
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(tachyon_db::DbError::from)?;
+    if account.is_some() {
+        guard_locked(&mut tx, &state, &principal, &users, id, &mine).await?;
+    }
+    documents::delete_in(&mut tx, users.id, id, who, None, DocCopy::Published).await?;
+    tx.commit().await.map_err(tachyon_db::DbError::from)?;
     Ok(StatusCode::NO_CONTENT)
 }

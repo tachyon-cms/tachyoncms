@@ -979,6 +979,49 @@ async fn teams_with(
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_reset_racing_a_move_to_another_team_is_judged_on_the_move(pool: PgPool) {
+    let (_, hal) = teams(&pool, json!({"team": "$user.team"})).await;
+    let bea = add_user(&pool, "bea@example.com", "manager").await;
+    sqlx::query(
+        r#"UPDATE documents SET published = published || '{"team": "blue"}' WHERE id = $1"#,
+    )
+    .bind(bea)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // An Admin's move of Bea to red, not committed yet: the reset's first look sees blue.
+    let mut moving = pool.begin().await.unwrap();
+    sqlx::query(r#"UPDATE documents SET published = published || '{"team": "red"}' WHERE id = $1"#)
+        .bind(bea)
+        .execute(&mut *moving)
+        .await
+        .unwrap();
+    let reset = tokio::spawn({
+        let hal = hal.clone();
+        async move {
+            let body = json!({"password": "a takeover passphrase"}).to_string();
+            send(&hal, "PATCH", &format!("/api/users/{bea}"), Some(&body)).await
+        }
+    });
+    // Commit once the reset waits on Bea's row, or has already answered without waiting.
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting || reset.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    moving.commit().await.unwrap();
+    assert_problem(&reset.await.unwrap(), 403);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_manager_cant_take_over_someone_on_another_team(pool: PgPool) {
     let (admin, hal) = teams(&pool, json!({"team": "$user.team"})).await;
     let mut urls = Vec::new();

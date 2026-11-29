@@ -603,6 +603,19 @@ pub(crate) async fn before_removing(conn: &mut PgConnection, id: Uuid) -> Result
 
 /// Changes a user's role, never leaving the install without an Admin. Run it in a
 /// transaction, so the check and the change hold together.
+/// The role of account `user_id`, its row locked until `conn`'s transaction ends, so the
+/// role judged is the one the transaction's changes land on.
+pub async fn role_locked(conn: &mut PgConnection, user_id: Uuid) -> Result<String, DbError> {
+    sqlx::query_scalar!(
+        "SELECT role FROM accounts WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE",
+        DEFAULT_TENANT,
+        user_id,
+    )
+    .fetch_optional(conn)
+    .await?
+    .ok_or(DbError::NotFound)
+}
+
 pub async fn set_role(conn: &mut PgConnection, user_id: Uuid, role: &str) -> Result<(), DbError> {
     guard_last_admin(&mut *conn, user_id, Some(role)).await?;
     let done = sqlx::query!(
