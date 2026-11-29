@@ -10,7 +10,7 @@ use sqlx::PgConnection;
 use tachyon_core::query::parse_filter_with;
 use tachyon_core::richtext::{self, RenderCtx};
 use tachyon_core::select::{Select, parse_select, project};
-use tachyon_core::validate::markdown_inputs;
+use tachyon_core::validate::{MAX_ERRORS, cap_errors, markdown_inputs};
 use tachyon_core::virtuals::{self, VirtualField};
 use tachyon_core::{
     CollectionKind, FieldError, FieldKind, map_relations, merged, relations, rich_texts_mut,
@@ -393,13 +393,17 @@ pub(crate) async fn filtered_links(
             }
             None => HashSet::new(),
         };
+        // One past the cap is enough for cap_errors to say there were more.
+        let room = (MAX_ERRORS + 1).saturating_sub(errors.len());
         errors.extend(
             g.links
                 .into_iter()
                 .filter(|(_, id)| readable.contains(id) && !matched.contains(id))
-                .map(|(at, _)| missing(at)),
+                .map(|(at, _)| missing(at))
+                .take(room),
         );
     }
+    cap_errors(&mut errors);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -453,7 +457,7 @@ pub(crate) fn vouched_links(
     before: &Held,
     vouched: &Vouched,
 ) -> Result<(), ApiError> {
-    let missing: Vec<FieldError> = next
+    let mut missing: Vec<FieldError> = next
         .relations
         .iter()
         .filter(|r| {
@@ -464,7 +468,9 @@ pub(crate) fn vouched_links(
             path: r.at.clone(),
             message: MISSING_LINK.into(),
         })
+        .take(MAX_ERRORS + 1)
         .collect();
+    cap_errors(&mut missing);
     if missing.is_empty() {
         Ok(())
     } else {
