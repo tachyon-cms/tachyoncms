@@ -672,9 +672,8 @@ async fn a_compound_index_cant_merge_two_files_of_one_name(pool: PgPool) {
     for to in [&narrow, &images(json!(true))] {
         let refused = apply(&pool, "images", to, &Renames::new(), true).await;
         match refused {
-            Err(ChangeError::Db(DbError::Refused(why))) => {
-                assert!(why.contains("`a.png`") && !why.contains("b.png"), "{why}")
-            }
+            // Its own kind of refusal: no retry would change the answer.
+            Err(ChangeError::NameClashes(names)) => assert_eq!(names, ["a.png"]),
             other => panic!("{other:?}"),
         }
         assert_eq!(scopes().await, before, "nothing changes");

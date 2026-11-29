@@ -1470,16 +1470,17 @@ pub async fn key_in_use_in(
 /// Inside the schema change that takes upload collection `collection_id` from `old` to
 /// `new`, scopes its files again when their `filenameCompoundIndex` changes, from the
 /// document copy holding each, or else its newest version: each is numbered against the
-/// files a new upload is. Refused when two documents would then serve one name.
+/// files a new upload is. Returns the names two documents would then serve (at most 10),
+/// for the caller to refuse the change over; none when it went ahead.
 pub async fn rescope_in(
     tx: &mut PgConnection,
     collection_id: Uuid,
     old: Option<&Upload>,
     new: Option<&Upload>,
-) -> Result<(), DbError> {
+) -> Result<Vec<String>, DbError> {
     let index = |u: Option<&Upload>| u.and_then(|u| u.filename_compound_index.clone());
     let Some(new) = new.filter(|_| index(old) != index(new)) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     // Only the index's fields leave the database; `scope_of` formats them as an upload does.
     let fields = new.filename_compound_index.clone().unwrap_or_default();
@@ -1517,7 +1518,7 @@ pub async fn rescope_in(
     // move size objects, which a restore copies outside its transaction and a schema
     // change can't, so the change is refused instead. A trashed or version-only file is
     // numbered when it comes back, and a pending one when it's claimed.
-    let clashing = sqlx::query_scalar!(
+    Ok(sqlx::query_scalar!(
         r#"WITH served AS (
                SELECT f.scope, d.id AS doc, n FROM files f
                JOIN documents d ON d.tenant_id = f.tenant_id AND d.deleted_at IS NULL
@@ -1531,15 +1532,7 @@ pub async fn rescope_in(
         collection_id,
     )
     .fetch_all(&mut *tx)
-    .await?;
-    if !clashing.is_empty() {
-        let names: Vec<String> = clashing.iter().map(|n| format!("`{n}`")).collect();
-        return Err(DbError::Refused(format!(
-            "upload.filenameCompoundIndex: with this change, documents would share the file names {}; replace or delete the files that share each name first",
-            names.join(", ")
-        )));
-    }
-    Ok(())
+    .await?)
 }
 
 /// The job that makes every live file's sizes in a collection again, after a schema change

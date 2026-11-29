@@ -150,6 +150,10 @@ pub enum ChangeError {
     /// Turning drafts off would lose work that isn't published; no `confirm` overrides it.
     #[error("{0}")]
     PendingDrafts(String),
+    /// A narrower `filenameCompoundIndex` would leave documents sharing these file names;
+    /// no `confirm` overrides it.
+    #[error("documents would share the file names {0:?}")]
+    NameClashes(Vec<String>),
     #[error(transparent)]
     Db(#[from] DbError),
 }
@@ -996,7 +1000,12 @@ async fn run_in(
         if part.old.upload.is_some() && part.new.upload.is_none() {
             crate::files::drop_collection_in(&mut *tx, part.id).await?;
         }
-        crate::files::rescope_in(&mut *tx, part.id, part.old.uploads(), part.new.uploads()).await?;
+        let clashes =
+            crate::files::rescope_in(&mut *tx, part.id, part.old.uploads(), part.new.uploads())
+                .await?;
+        if !clashes.is_empty() {
+            return Err(ChangeError::NameClashes(clashes));
+        }
         // Each file's sizes are made again once this commits, with what it saves; without
         // sizes before or after, there's nothing to make or drop.
         let remade = |c: &Change| matches!(c, Change::UploadChanged { removed: false, .. });
