@@ -393,11 +393,14 @@ pub(crate) async fn filtered_links(
             }
             None => HashSet::new(),
         };
+        // One past the cap is enough for cap_errors to say there were more.
+        let room = (MAX_ERRORS + 1).saturating_sub(errors.len());
         errors.extend(
             g.links
                 .into_iter()
                 .filter(|(_, id)| readable.contains(id) && !matched.contains(id))
-                .map(|(at, _)| missing(at)),
+                .map(|(at, _)| missing(at))
+                .take(room),
         );
     }
     cap_errors(&mut errors);
