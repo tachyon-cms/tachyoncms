@@ -1720,6 +1720,51 @@ async fn files_stored_before_downloads_are_stored_again_as_downloads(pool: PgPoo
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restore_renamed_file_keeps_its_object_through_the_walk(pool: PgPool) {
+    let d = dirs();
+    let (gate, app) = gated_as(&pool, &d, bucket(&d), 1).await;
+    gate.open.send_replace(true);
+    collection(&app, "media", json!({}), json!({})).await;
+    let page = post(&app, "/api/media", b"<x:html>hi</x:html>", "a.xml", None).await;
+    assert_eq!(page.status, 201, "{}", page.json);
+    let key = key_of(&pool, &page).await;
+    let id = page.json["id"].as_str().unwrap();
+    ok(&app, "DELETE", &format!("/api/media/{id}"), None).await;
+    let other = post(&app, "/api/media", b"<x:html>2</x:html>", "a.xml", None).await;
+    assert_eq!(other.status, 201, "{}", other.json);
+    let back = ok(
+        &app,
+        "POST",
+        &format!("/api/media/trash/{id}/restore"),
+        None,
+    )
+    .await;
+    assert_eq!(back["filename"], "a-1.xml");
+    // Renamed, its object stays under the key it was stored with.
+    assert!(key.ends_with("/a.xml"), "{key}");
+    walk_attributes(&pool).await;
+    until("the walk is done", async || walked(&pool).await).await;
+    until("the walk's cleanup of its key has run", async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM jobs WHERE kind = 'file_cleanup' AND payload->'keys' ? $1
+               AND state IN ('queued', 'running') AND run_at <= now()",
+        )
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == 0
+    })
+    .await;
+    assert!(d.root.join(&key).exists(), "the object is kept");
+    let (status, _, body) = fetch(&app, &back["url"]).await;
+    assert_eq!(
+        (status, body),
+        (StatusCode::OK, b"<x:html>hi</x:html>".to_vec())
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_file_released_while_stored_again_loses_its_object(pool: PgPool) {
     let d = dirs();
     let (gate, app) = gated_as(&pool, &d, bucket(&d), 2).await;
