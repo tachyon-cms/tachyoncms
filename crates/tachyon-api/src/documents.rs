@@ -870,31 +870,13 @@ pub async fn references(
 /// read it.
 type Judge<'a> = dyn Fn(&str, &str) -> Option<String> + Sync + 'a;
 
-/// Adds to `hidden` what `judge` hides among `shapes`; whether it hid any. One already in
-/// `hidden` counts too: the query should have left it out, so its answer isn't trusted.
-fn hide<'s>(
-    hidden: &mut Vec<(String, String)>,
-    judge: &Judge,
-    shapes: impl IntoIterator<Item = (&'s str, &'s str)>,
-) -> bool {
-    let mut hid = false;
-    for (slug, shape) in shapes {
-        if let Some(out) = judge(slug, shape) {
-            hid = true;
-            let out = (slug.to_owned(), out);
-            if !hidden.contains(&out) {
-                hidden.push(out);
-            }
-        }
-    }
-    hid
-}
+/// The most links a references scan reads at once.
+const BATCH: i64 = 500;
 
-/// A page of the links to `id` the caller may see, read through one snapshot (`conn`) so
-/// what each step finds still holds for the next. With a `judge`, the path shapes up to
-/// the page's end it hides are found first and left out of the page. A field rule reads
-/// every row of a list alike, and hiding a field hides all inside it, so each round
-/// hides another field and it takes a few rounds, not a pass over every link.
+/// A page of the links to `id` the caller may see, read through one snapshot (`conn`).
+/// With a `judge`, the links are scanned in order, in batches, each judged here; what it
+/// hides is left out of the batches after, so a hidden field costs its links once. The
+/// scan stops at the page's end: it reads the links up to there, a batch at a time.
 async fn visible_references(
     conn: &mut sqlx::PgConnection,
     id: Uuid,
@@ -907,32 +889,37 @@ async fn visible_references(
     let Some(judge) = judge else {
         return query::references_readable(conn, id, read, &hidden, limit, offset).await;
     };
-    for _ in 0..ROUNDS {
-        let upto = offset.saturating_add(limit).saturating_add(1);
-        let shapes = query::reference_shapes(&mut *conn, id, read, &hidden, upto).await?;
-        let found = shapes.iter().map(|(s, p)| (s.as_str(), p.as_str()));
-        if hide(&mut hidden, judge, found) {
-            continue;
+    let end = offset.saturating_add(limit);
+    let (mut seen, mut docs, mut last) = (0, Vec::new(), None);
+    // From just what the page needs, doubling while links turn out hidden.
+    let mut batch = end.saturating_add(1).min(BATCH);
+    loop {
+        let rows =
+            query::references_after(&mut *conn, id, read, &hidden, last.as_ref(), batch).await?;
+        let done = (rows.len() as i64) < batch;
+        for r in rows {
+            last = Some(r.clone());
+            if let Some(out) = judge(&r.collection, &query::path_shape(&r.path)) {
+                let out = (r.collection, out);
+                if !hidden.contains(&out) {
+                    hidden.push(out);
+                }
+                continue;
+            }
+            if seen == end {
+                return Ok((docs, true));
+            }
+            if seen >= offset {
+                docs.push(r);
+            }
+            seen += 1;
         }
-        if let Some(page) = checked_page(conn, id, read, &mut hidden, judge, limit, offset).await? {
-            return Ok(page);
+        if done {
+            return Ok((docs, false));
         }
+        batch = batch.saturating_mul(2).min(BATCH);
     }
-    // Out of rounds: every link left, judged here, then paged.
-    let (all, _) = query::references_readable(&mut *conn, id, read, &hidden, i64::MAX, 0).await?;
-    let mut seen = all
-        .into_iter()
-        .filter(|r| judge(&r.collection, &query::path_shape(&r.path)).is_none());
-    let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-    let take = usize::try_from(limit).unwrap_or(usize::MAX);
-    let docs: Vec<_> = seen.by_ref().skip(skip).take(take).collect();
-    Ok((docs, seen.next().is_some()))
 }
-
-/// How many rounds a references page may take finding what to leave out before it judges
-/// every link instead. Each round hides another field the caller can't read, so it takes
-/// a schema with more such fields than this, all linking here, to run out.
-const ROUNDS: usize = 16;
 
 /// The shortest start of `shape` that `reads` refuses, which hides everything inside it
 /// too; `None` when `reads` allows the whole of it.
@@ -945,27 +932,6 @@ fn hidden_prefix(shape: &str, reads: impl Fn(&str) -> bool) -> Option<String> {
         .map(|end| &shape[..end])
         .find(|start| !reads(start))
         .map(str::to_owned)
-}
-
-/// The page under `hidden`, with every link judged again whatever the query left out:
-/// `None`, with what it hides added to `hidden`, when one of them is hidden.
-async fn checked_page(
-    conn: &mut sqlx::PgConnection,
-    id: Uuid,
-    read: &query::LinkReads<'_>,
-    hidden: &mut Vec<(String, String)>,
-    judge: &Judge<'_>,
-    limit: i64,
-    offset: i64,
-) -> Result<Option<(Vec<Reference>, bool)>, DbError> {
-    let page = query::references_readable(&mut *conn, id, read, hidden, limit, offset).await?;
-    let shapes: Vec<_> = page
-        .0
-        .iter()
-        .map(|r| (r.collection.as_str(), query::path_shape(&r.path)))
-        .collect();
-    let found = shapes.iter().map(|(s, p)| (*s, p.as_str()));
-    Ok((!hide(hidden, judge, found)).then_some(page))
 }
 
 #[cfg(test)]
@@ -1011,37 +977,145 @@ mod tests {
         (ann, read)
     }
 
-    /// A page is judged row by row, so a link the query should have left out, at a shape
-    /// no round found (one saved between them, say), still doesn't come back.
+    /// Every page of the links to `ann` at `limit`, through `judge`: each page but the last
+    /// is full and says another follows.
+    async fn every_page(
+        pool: &sqlx::PgPool,
+        ann: Uuid,
+        read: &query::LinkReads<'_>,
+        judge: Option<&Judge<'_>>,
+        limit: i64,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for page in 0.. {
+            let mut tx = query::snapshot(pool).await.unwrap();
+            let (docs, more) = visible_references(&mut tx, ann, read, judge, limit, page * limit)
+                .await
+                .unwrap();
+            out.extend(docs.iter().map(|r| r.path.clone()));
+            if !more {
+                assert!(docs.len() as i64 <= limit);
+                return out;
+            }
+            assert_eq!(docs.len() as i64, limit, "page {page} is short");
+        }
+        unreachable!()
+    }
+
+    /// Links in a hidden rich text node field sit at every depth, each its own hidden start;
+    /// paging past dozens of them, one link a page, stays exact.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-    async fn a_page_hides_what_its_rounds_missed(pool: sqlx::PgPool) {
-        let (ann, published) = linked(&pool, &["open", "secret"]).await;
+    async fn pages_stay_exact_past_hidden_links_at_every_depth(pool: sqlx::PgPool) {
+        let mut paths = Vec::new();
+        for i in 10..40 {
+            let depth = ".content.0".repeat(i % 7);
+            paths.push(format!("f{i}{depth}.attrs.fields.credit"));
+            if i % 3 == 0 {
+                paths.push(format!("f{i}.ok"));
+            }
+        }
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let (ann, published) = linked(&pool, &paths).await;
         let drafts = HashMap::new();
         let read = query::LinkReads {
             published: &published,
             drafts: &drafts,
         };
-        let judge = |_: &str, shape: &str| (shape == "secret").then(|| shape.to_owned());
+        let judge = |_: &str, shape: &str| hidden_prefix(shape, |p| !p.ends_with(".credit"));
+        let every = every_page(&pool, ann, &read, None, 100).await;
+        assert_eq!(every.len(), 40);
+        let readable: Vec<String> = every
+            .into_iter()
+            .filter(|p| !p.ends_with(".credit"))
+            .collect();
+        assert_eq!(readable.len(), 10);
+        for limit in [1, 2, 3, 7] {
+            assert_eq!(
+                every_page(&pool, ann, &read, Some(&judge), limit).await,
+                readable,
+                "{limit}"
+            );
+        }
+    }
+
+    /// The scan reads what the page needs, a batch at a time: a first page reads a couple of
+    /// links however many hidden ones follow, and a later one past them all is handed back
+    /// none of them once the first shows what hides them.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_scan_reads_in_bounded_batches(pool: sqlx::PgPool) {
+        let (ann, published) = linked(&pool, &["secret"]).await;
+        // Fifteen hundred more hidden links, older, and two readable ones, newer.
+        for (ids, path) in [
+            (
+                "('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))",
+                "secret",
+            ),
+            (
+                "('ffffffff-ffff-7fff-bfff-' || lpad(n::text, 12, '0'))",
+                "open",
+            ),
+        ] {
+            let count = if path == "open" { 2 } else { 1500 };
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "WITH made AS (
+                   INSERT INTO documents
+                   SELECT (jsonb_populate_record(d, jsonb_build_object('id', {ids}::uuid))).*
+                   FROM documents d, generate_series(1, $2) n
+                   WHERE d.id = (SELECT from_doc FROM relations WHERE to_doc = $1 LIMIT 1)
+                   RETURNING id, tenant_id)
+                 INSERT INTO relations (tenant_id, from_doc, field_path, to_doc, copy)
+                 SELECT tenant_id, id, '{path}', $1, 'published' FROM made"
+            )))
+            .bind(ann)
+            .bind(count)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("ANALYZE relations, documents")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let drafts = HashMap::new();
+        let read = query::LinkReads {
+            published: &published,
+            drafts: &drafts,
+        };
+        let judged = std::sync::atomic::AtomicUsize::new(0);
+        let judge = |_: &str, shape: &str| {
+            judged.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            hidden_prefix(shape, |p| p != "secret")
+        };
         let mut tx = query::snapshot(&pool).await.unwrap();
-        let mut hidden = Vec::new();
-        let page = checked_page(&mut tx, ann, &read, &mut hidden, &judge, 10, 0)
+        let (docs, more) = visible_references(&mut tx, ann, &read, Some(&judge), 1, 0)
             .await
             .unwrap();
-        assert!(page.is_none(), "{page:?}");
-        assert_eq!(hidden, [("notes".to_owned(), "secret".to_owned())]);
-        let (docs, more) = checked_page(&mut tx, ann, &read, &mut hidden, &judge, 10, 0)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            docs.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
-            ["open"]
+        assert_eq!(docs.len(), 1);
+        assert!(more);
+        let (scanned, fetched): (i64, i64) = sqlx::query_as(
+            "SELECT seq_tup_read, idx_tup_fetch FROM pg_stat_xact_user_tables
+             WHERE relname = 'relations'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            fetched > 0 && scanned + fetched < 100,
+            "read {scanned} + {fetched} links"
         );
+        assert_eq!(judged.swap(0, std::sync::atomic::Ordering::Relaxed), 2);
+
+        let (docs, more) = visible_references(&mut tx, ann, &read, Some(&judge), 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(docs.len(), 1);
         assert!(!more);
+        let judged = judged.into_inner();
+        assert!(judged < 10, "judged {judged} links");
     }
 
     /// One hidden rich text field holds links at many depths, each a shape of its own;
-    /// hiding the field hides them all at once, so the rounds don't grow with them.
+    /// hiding the field hides them all at once, so the scan judges few of them.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_hidden_field_hides_every_shape_inside_it(pool: sqlx::PgPool) {
         let deep: Vec<String> = (1..=40)

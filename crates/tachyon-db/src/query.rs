@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
-use crate::documents::Document;
+use crate::documents::{Document, Reference};
 use crate::{DEFAULT_TENANT, DbError};
 
 pub struct ListQuery<'a> {
@@ -960,6 +960,7 @@ fn push_references(
     to: Uuid,
     read: &LinkReads<'_>,
     hidden: &[(String, String)],
+    after: Option<&Reference>,
 ) {
     qb.push(
         " FROM relations rel JOIN documents src ON src.id = rel.from_doc \
@@ -1011,6 +1012,17 @@ fn push_references(
                  AND ({SHAPE} = h.shape OR {SHAPE} LIKE h.inside))"
             ));
     }
+    if let Some(r) = after {
+        qb.push(" AND (rel.from_doc < ")
+            .push_bind(r.id)
+            .push(" OR rel.from_doc = ")
+            .push_bind(r.id)
+            .push(" AND (rel.field_path, rel.copy) > (")
+            .push_bind(r.path.clone())
+            .push(", ")
+            .push_bind(r.copy.as_str())
+            .push("))");
+    }
     // `from_doc` rather than `src.id`, so the `(to_doc, from_doc)` index gives the order.
     qb.push(" ORDER BY rel.from_doc DESC, rel.field_path, rel.copy");
 }
@@ -1023,24 +1035,6 @@ pub async fn snapshot(pool: &PgPool) -> Result<sqlx::Transaction<'static, Postgr
         .execute(&mut *tx)
         .await?;
     Ok(tx)
-}
-
-/// The (collection slug, `path_shape`) pairs among the first `upto` links
-/// `references_readable` would list, so a caller can find which they may not read before
-/// asking for a page.
-pub async fn reference_shapes(
-    db: impl sqlx::PgExecutor<'_>,
-    to: Uuid,
-    read: &LinkReads<'_>,
-    hidden: &[(String, String)],
-    upto: i64,
-) -> Result<Vec<(String, String)>, DbError> {
-    let mut qb = QueryBuilder::<Postgres>::new(format!(
-        "SELECT DISTINCT slug, shape FROM (SELECT col.slug, {SHAPE} AS shape"
-    ));
-    push_references(&mut qb, to, read, hidden);
-    qb.push(" LIMIT ").push_bind(upto).push(") AS s");
-    Ok(qb.build_query_as().fetch_all(db).await?)
 }
 
 /// A page of the links to document `to` (see `push_references`), keeping only what the
@@ -1057,21 +1051,45 @@ pub async fn references_readable(
     hidden: &[(String, String)],
     limit: i64,
     offset: i64,
-) -> Result<(Vec<crate::documents::Reference>, bool), DbError> {
-    let mut qb =
-        QueryBuilder::<Postgres>::new("SELECT col.slug, rel.from_doc, rel.field_path, rel.copy");
-    push_references(&mut qb, to, read, hidden);
+) -> Result<(Vec<Reference>, bool), DbError> {
+    let mut qb = QueryBuilder::<Postgres>::new(REFERENCE);
+    push_references(&mut qb, to, read, hidden, None);
     qb.push(" LIMIT ")
         .push_bind(limit.saturating_add(1))
         .push(" OFFSET ")
         .push_bind(offset);
+    let mut refs = fetch_references(db, qb).await?;
+    let more = refs.len() as i64 > limit;
+    refs.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    Ok((refs, more))
+}
+
+/// Up to `limit` of the links `references_readable` lists, from just past `after` (from
+/// the first, without it): a scan's next batch.
+pub async fn references_after(
+    db: impl sqlx::PgExecutor<'_>,
+    to: Uuid,
+    read: &LinkReads<'_>,
+    hidden: &[(String, String)],
+    after: Option<&Reference>,
+    limit: i64,
+) -> Result<Vec<Reference>, DbError> {
+    let mut qb = QueryBuilder::<Postgres>::new(REFERENCE);
+    push_references(&mut qb, to, read, hidden, after);
+    qb.push(" LIMIT ").push_bind(limit);
+    fetch_references(db, qb).await
+}
+
+const REFERENCE: &str = "SELECT col.slug, rel.from_doc, rel.field_path, rel.copy";
+
+async fn fetch_references(
+    db: impl sqlx::PgExecutor<'_>,
+    mut qb: QueryBuilder<Postgres>,
+) -> Result<Vec<Reference>, DbError> {
     let rows: Vec<(String, Uuid, String, String)> = qb.build_query_as().fetch_all(db).await?;
-    let more = rows.len() as i64 > limit;
-    let refs = rows
-        .into_iter()
-        .take(usize::try_from(limit).unwrap_or(usize::MAX))
+    rows.into_iter()
         .map(|(collection, id, path, copy)| {
-            Ok(crate::documents::Reference {
+            Ok(Reference {
                 collection,
                 id,
                 path,
@@ -1082,8 +1100,7 @@ pub async fn references_readable(
                 })?,
             })
         })
-        .collect::<Result<_, DbError>>()?;
-    Ok((refs, more))
+        .collect()
 }
 
 /// A link path with every list index as `0` (`links.3.author` is `links.0.author`): what

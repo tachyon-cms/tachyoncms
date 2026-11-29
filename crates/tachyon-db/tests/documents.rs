@@ -664,10 +664,15 @@ async fn references_page_without_reading_every_link(pool: PgPool) {
         drafts: &drafts,
     };
     let mut tx = pool.begin().await.unwrap();
-    let shapes = query::reference_shapes(&mut *tx, ann.id, &read, &[], 4)
+    // A scan's batches go from where the last one ended.
+    let first = query::references_after(&mut *tx, ann.id, &read, &[], None, 2)
         .await
         .unwrap();
-    assert_eq!(shapes, [("posts".to_owned(), "refs.0".to_owned())]);
+    let next = query::references_after(&mut *tx, ann.id, &read, &[], first.last(), 2)
+        .await
+        .unwrap();
+    let batches: Vec<_> = first.iter().chain(&next).map(|r| r.id).collect();
+    assert_eq!(batches, seen[..4]);
     let (page, more) = query::references_readable(&mut *tx, ann.id, &read, &[], 3, 0)
         .await
         .unwrap();
@@ -738,16 +743,25 @@ async fn path_shapes_agree_in_sql_and_rust(pool: PgPool) {
         published: &published,
         drafts: &drafts,
     };
-    let mut sql: Vec<String> = query::reference_shapes(&pool, ann.id, &read, &[], 100)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|(_, shape)| shape)
-        .collect();
-    sql.sort();
-    let mut rust: Vec<String> = paths.iter().map(|p| query::path_shape(p)).collect();
-    rust.sort();
-    rust.dedup();
-    assert_eq!(sql, rust);
-    assert!(rust.contains(&"links.0.author".to_owned()), "{rust:?}");
+    assert_eq!(query::path_shape("links.3.author"), "links.0.author");
+    // Hiding each path's shape in SQL leaves out exactly the paths Rust gives that shape.
+    for path in paths {
+        let shape = query::path_shape(path);
+        let hidden = [("posts".to_owned(), shape.clone())];
+        let (refs, _) = query::references_readable(&pool, ann.id, &read, &hidden, 100, 0)
+            .await
+            .unwrap();
+        let mut left: Vec<&str> = refs.iter().map(|r| r.path.as_str()).collect();
+        left.sort_unstable();
+        let mut kept: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|p| {
+                let s = query::path_shape(p);
+                s != shape && !s.starts_with(&format!("{shape}."))
+            })
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(left, kept, "hiding {shape}");
+    }
 }
