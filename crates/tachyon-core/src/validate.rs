@@ -18,8 +18,18 @@ const MAX_UNKNOWN: usize = 100;
 /// How many errors one document lists before the rest are left out, so a body of millions
 /// of bad rows can't make an answer many times its size. Lists stop being checked once
 /// past it, so the rest are never built.
-const MAX_ERRORS: usize = 1000;
+pub const MAX_ERRORS: usize = 1000;
 const MORE_ERRORS: &str = "and more errors, not listed";
+
+/// `errors` cut to `MAX_ERRORS`, with one more saying the rest are left out, when there
+/// are more. Whoever builds them stops once past the cap, so the rest are never made. No
+/// path: one could name a field the caller can't read.
+pub fn cap_errors(errors: &mut Vec<FieldError>) {
+    if errors.len() > MAX_ERRORS {
+        errors.truncate(MAX_ERRORS);
+        errors.push(error(String::new(), MORE_ERRORS));
+    }
+}
 
 /// The longest slug, in bytes.
 const MAX_SLUG: usize = 200;
@@ -115,12 +125,7 @@ pub fn validate_document_in(
         }
     }
     errors.extend(nul);
-    // Past the cap only when a list stopped early, so some are left out. No path: one
-    // could name a field the caller can't read.
-    if errors.len() > MAX_ERRORS {
-        errors.truncate(MAX_ERRORS);
-        errors.push(error(String::new(), MORE_ERRORS));
-    }
+    cap_errors(&mut errors);
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -158,6 +163,9 @@ pub fn markdown_inputs(
                     Value::Array(rows),
                 ) => {
                     for (i, row) in rows.iter_mut().enumerate() {
+                        if errors.len() > MAX_ERRORS {
+                            break;
+                        }
                         if let Value::Object(inner) = row {
                             let fields = row_fields(kind, inner);
                             walk(fields, inner, &format!("{path}.{i}"), done, errors);
@@ -202,6 +210,7 @@ pub fn markdown_inputs(
     if let Value::Object(obj) = input {
         walk(&data_fields(fields), obj, "", &mut done, &mut errors);
     }
+    cap_errors(&mut errors);
     if errors.is_empty() {
         Ok(done)
     } else {
@@ -1597,6 +1606,17 @@ mod tests {
         );
         let rows = vec![json!({"blockType": "hero"}); 5_000_000];
         assert_eq!(errs(&f, json!({"layout": rows})).len(), MAX_ERRORS + 1);
+    }
+
+    #[test]
+    fn many_bad_markdown_values_are_refused_with_a_short_list() {
+        let f = fields(json!([{"name": "rows", "type": "array",
+            "fields": [{"name": "body", "type": "richText"}]}]));
+        let mut input = json!({"rows": vec![json!({"body": {"format": 0}}); 500_000]});
+        let got = markdown_inputs(&f, &mut input).unwrap_err();
+        assert_eq!(got.len(), MAX_ERRORS + 1);
+        assert_eq!(got[0].path, "rows.0.body");
+        assert_eq!(got[MAX_ERRORS], error(String::new(), MORE_ERRORS));
     }
 
     #[test]
