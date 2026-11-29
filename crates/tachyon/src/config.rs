@@ -9,6 +9,7 @@ use figment::providers::{Env, Format, Serialized, Toml};
 use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
 use tachyon_api::auth::AuthConfig;
+use tachyon_api::auth::client::{ClientIpHeader, IpNet};
 use tachyon_api::{JobsConfig, UploadLimits, UploadsConfig};
 use tachyon_db::files::PENDING_GRACE;
 use tachyon_media::storage::{Adapter, SignedDownloads, StorageConfig, Storages, credential_var};
@@ -24,6 +25,15 @@ pub struct Config {
     /// Where the admin and API are reached from browsers, such as `https://cms.example.com`.
     #[serde(default)]
     pub public_url: Option<String>,
+    /// Proxies in front of the server, as addresses or CIDR ranges, whose
+    /// `client_ip_header` names the client. Without any, the connecting address is the
+    /// client and those headers are ignored.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    /// `x-forwarded-for`, `forwarded`, `x-real-ip`, `cf-connecting-ip`, `true-client-ip` or
+    /// `fly-client-ip`. Only this one is read.
+    #[serde(default = "default_client_ip_header")]
+    pub client_ip_header: String,
     #[serde(default)]
     pub auth: AuthSettings,
     #[serde(default)]
@@ -379,6 +389,22 @@ fn default_pool() -> u32 {
     10
 }
 
+fn default_client_ip_header() -> String {
+    ClientIpHeader::default().name().into()
+}
+
+/// `10.0.0.1`, `10.0.0.0/8` or `fd00::/8`.
+fn trusted_proxy(text: &str) -> Result<IpNet, String> {
+    let t = text.trim();
+    t.parse::<IpNet>()
+        .or_else(|_| t.parse::<std::net::IpAddr>().map(IpNet::from))
+        .map_err(|_| {
+            format!(
+                "trusted_proxies: `{text}` isn't an address or range; use one like 10.0.0.1 or 10.0.0.0/8"
+            )
+        })
+}
+
 /// Ten times Postgres's default `max_connections`: a bigger pool is a typo, not a plan.
 const MAX_POOL: u32 = 1000;
 
@@ -612,6 +638,20 @@ impl Config {
             lockout_attempts: a.lockout_attempts,
             lockout_window: duration("auth.lockout_window", &a.lockout_window)?,
             lockout_duration: duration("auth.lockout_duration", &a.lockout_duration)?,
+            trusted_proxies: self
+                .trusted_proxies
+                .iter()
+                .map(|p| trusted_proxy(p))
+                .collect::<Result<_, _>>()?,
+            client_ip_header: ClientIpHeader::from_name(self.client_ip_header.trim()).ok_or_else(
+                || {
+                    format!(
+                        "client_ip_header: `{}` isn't one the server reads; use one of {}",
+                        self.client_ip_header,
+                        ClientIpHeader::NAMES.join(", ")
+                    )
+                },
+            )?,
             argon2_memory_kib: a.argon2_memory_kib,
             breach_check: a.breach_check,
             breach_check_url: a.breach_check_url.clone(),
@@ -849,6 +889,47 @@ mod tests {
             Ok(())
         });
         out.unwrap()
+    }
+
+    #[test]
+    fn trusted_proxies_and_the_client_header_are_checked() {
+        use tachyon_api::auth::client::ClientIpHeader;
+        let auth = load("").auth_config().unwrap();
+        assert!(auth.trusted_proxies.is_empty());
+        assert_eq!(auth.client_ip_header, ClientIpHeader::XForwardedFor);
+        let auth = load(
+            "trusted_proxies = [\"10.0.0.0/8\", \"192.0.2.7\", \"fd00::/8\"]\nclient_ip_header = \"cf-connecting-ip\"",
+        )
+        .auth_config()
+        .unwrap();
+        let shown: Vec<String> = auth.trusted_proxies.iter().map(|n| n.to_string()).collect();
+        assert_eq!(shown, ["10.0.0.0/8", "192.0.2.7/32", "fd00::/8"]);
+        assert_eq!(auth.client_ip_header, ClientIpHeader::CfConnectingIp);
+        assert_eq!(
+            load("trusted_proxies = [\"10.0.0.0/33\"]")
+                .auth_config()
+                .unwrap_err(),
+            "trusted_proxies: `10.0.0.0/33` isn't an address or range; use one like 10.0.0.1 or 10.0.0.0/8"
+        );
+        assert_eq!(
+            load("client_ip_header = \"x-client-ip\"")
+                .auth_config()
+                .unwrap_err(),
+            "client_ip_header: `x-client-ip` isn't one the server reads; use one of x-forwarded-for, forwarded, x-real-ip, cf-connecting-ip, true-client-ip, fly-client-ip"
+        );
+        // From the environment, as the other keys are.
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            jail.set_env(
+                "TACHYON_TRUSTED_PROXIES",
+                "[\"10.0.0.0/8\", \"172.16.0.0/12\"]",
+            );
+            jail.set_env("TACHYON_CLIENT_IP_HEADER", "forwarded");
+            let auth = Config::load(None)?.auth_config().unwrap();
+            assert_eq!(auth.trusted_proxies.len(), 2);
+            assert_eq!(auth.client_ip_header, ClientIpHeader::Forwarded);
+            Ok(())
+        });
     }
 
     #[test]
@@ -1104,7 +1185,7 @@ mod tests {
             let err = Config::load(None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, auth, jobs, uploads, storage"
+                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, auth, jobs, uploads, storage"
             );
             // A variable that isn't a setting, such as one for another tool, is left alone.
             jail.create_file(

@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO login_failures AS f (user_id, client)\n           SELECT * FROM unnest($1::uuid[], $2::text[])\n           ON CONFLICT (user_id, client) DO UPDATE SET failures = f.failures\n           RETURNING f.user_id,\n                     COALESCE(f.locked_until > now(), false) AS \"locked!\",\n                     ceil(extract(epoch FROM f.locked_until - now()))::bigint AS wait",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "login_failures",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "locked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "wait",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "16c1b64b0b63ea836c611990c9dd3e974020cab0cba9702c690f1e238d4ec763"
+}

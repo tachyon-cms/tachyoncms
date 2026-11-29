@@ -37,7 +37,8 @@ async fn snapshot(pool: &PgPool) -> Value {
     let mut all = serde_json::Map::new();
     for table in TABLES {
         let rows: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT coalesce(jsonb_agg(to_jsonb(t) - 'copy' - 'published_updated_at' - 'published_file' - 'draft_file' ORDER BY to_jsonb(t)::text), '[]')
+            "SELECT coalesce(jsonb_agg(to_jsonb(t) - 'copy' - 'published_updated_at' - 'published_file' - 'draft_file'
+                 - 'failed_logins' - 'first_failure_at' - 'locked_until' ORDER BY to_jsonb(t)::text), '[]')
              FROM {table} t"
         )))
         .fetch_one(pool)

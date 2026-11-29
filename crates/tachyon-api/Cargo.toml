@@ -12,6 +12,7 @@ base64.workspace = true
 futures-util.workspace = true
 httpdate.workspace = true
 hex.workspace = true
+ipnet.workspace = true
 multer.workspace = true
 rand.workspace = true
 reqwest.workspace = true
