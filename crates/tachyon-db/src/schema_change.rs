@@ -633,9 +633,13 @@ impl Prebuilt {
     }
 }
 
-/// How long after a failed commit `Prebuilt::settle` reconciles a second time: past the
-/// time a server takes to finish, or abort, a commit whose client has gone.
+/// How long after a failed commit `Prebuilt::settle` reconciles a second time. 60 s is a
+/// guess at the time a server takes to finish, or abort, a commit whose client has gone; a
+/// commit held up longer is left to the reconcile the next startup runs.
+#[cfg(not(test))]
 const SETTLE_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const SETTLE_AGAIN: std::time::Duration = std::time::Duration::from_millis(500);
 
 async fn reconcile_after_failed_commit(pool: &PgPool, collections: &[Uuid]) {
     for &id in collections {
@@ -1737,5 +1741,51 @@ mod tests {
             format!("1 document holds files; they'll be removed. {fields}")
         );
         assert_eq!(scope(1).combine(scope(2)).files, 3);
+    }
+
+    #[sqlx::test(migrator = "crate::MIGRATOR")]
+    async fn a_commit_seen_late_gets_its_index_back(pool: PgPool) {
+        let posts = |unique: bool| -> CollectionSchema {
+            serde_json::from_value(serde_json::json!({"slug": "posts",
+                "fields": [{"name": "title", "type": "text", "unique": unique}]}))
+            .unwrap()
+        };
+        let id = crate::collections::create(&pool, &posts(false))
+            .await
+            .unwrap()
+            .id;
+        let unique = posts(true);
+        let save = Save {
+            slug: "posts",
+            schema: &unique,
+            renames: &Renames::new(),
+            new: false,
+        };
+        let built = prebuild(&pool, &[save]).await.unwrap();
+        // The commit's answer was lost, and it isn't visible yet: the first reconcile goes
+        // by the old schema and drops the index.
+        built.settle(&pool).await;
+        let valid = async || {
+            let mut conn = pool.acquire().await.unwrap();
+            let existing = existing_indexes(&mut conn, id).await.unwrap();
+            existing
+                .iter()
+                .any(|e| e.valid && e.name.starts_with("documents_uq_"))
+        };
+        assert!(!valid().await, "dropped by the first reconcile");
+        // Then the commit lands.
+        sqlx::query("UPDATE collections SET schema = $2 WHERE id = $1")
+            .bind(id)
+            .bind(Json(&unique))
+            .execute(&pool)
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if valid().await {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the second reconcile never built the index back");
     }
 }
