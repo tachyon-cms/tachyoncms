@@ -14,9 +14,9 @@ use axum::http::request::Parts;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use tachyon_core::access::{
-    Caller, Compiled, Rule, UNKNOWN_MARK, compile, field_answers, has_blocks, mark_unknown,
-    path_exists, reached_fields, readable_fields, readable_rows, strip_to, unwritable,
-    visible_errors,
+    Caller, Compiled, Rule, UNKNOWN_MARK, all_rules, compile, field_answers, has_blocks,
+    mark_unknown, path_exists, profile_names, reached_fields, readable_fields, readable_rows,
+    reads_profile, strip_to, unwritable, visible_errors,
 };
 use tachyon_core::auth::{Action, Decision, Scope, decide, decide_anonymous, scopes_allow};
 use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
@@ -268,65 +268,21 @@ fn nothing() -> Filter {
     Filter::Any(Vec::new())
 }
 
-/// The `$user` values `rule` reads, by name.
-fn user_names<'r>(rule: &'r Rule, out: &mut Vec<&'r str>) {
-    fn value<'v>(v: &'v Value, out: &mut Vec<&'v str>) {
-        match v {
-            Value::String(s) => out.extend(s.strip_prefix("$user.")),
-            Value::Array(items) => items.iter().for_each(|v| value(v, out)),
-            Value::Object(m) => m.values().for_each(|v| value(v, out)),
-            _ => {}
-        }
-    }
-    match rule {
-        Rule::And(rules) | Rule::Or(rules) => rules.iter().for_each(|r| user_names(r, out)),
-        Rule::Where(w) => w.values().for_each(|v| value(v, out)),
-        Rule::Bool(_) | Rule::Role(_) | Rule::SignedIn(_) => {}
-    }
-}
-
-/// `id` and `role` come with the caller; anything else needs their profile.
-fn from_profile(name: &&str) -> bool {
-    *name != "id" && *name != "role"
-}
-
-/// Whether `rule` reads a `$user` value other than `id` and `role`, which need the profile.
-fn uses_profile(rule: &Rule) -> bool {
-    tachyon_core::access::reads_profile(rule)
-}
-
-/// Every profile field a collection's or global's rule reads as `$user.<name>`. Field
-/// rules are static, so they never read one.
+/// Every profile field some rule reads as `$user.<name>`, on any collection or global.
 pub(crate) fn profile_fields(schemas: &Schemas) -> Vec<String> {
-    let mut names: Vec<String> = rule_user_names(schemas)
-        .into_iter()
-        .filter(|n| from_profile(&n.as_str()))
+    let mut names: Vec<String> = schemas
+        .all()
+        .iter()
+        .flat_map(|c| all_rules(&c.schema))
+        .flat_map(|r| {
+            profile_names(&r)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
         .collect();
     names.sort();
     names.dedup();
-    names
-}
-
-/// Every `$user` name the collections' and globals' rules read.
-fn rule_user_names(schemas: &Schemas) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for c in schemas.all() {
-        let Some(a) = &c.schema.access else { continue };
-        let mut found = Vec::new();
-        [
-            &a.read,
-            &a.create,
-            &a.update,
-            &a.delete,
-            &a.read_drafts,
-            &a.read_versions,
-            &a.publish,
-        ]
-        .into_iter()
-        .flatten()
-        .for_each(|r| user_names(r, &mut found));
-        names.extend(found.into_iter().map(str::to_owned));
-    }
     names
 }
 
@@ -340,7 +296,7 @@ fn needs_profile(schemas: &Schemas, reach: &Reach) -> bool {
             [&a.read, &a.read_drafts]
                 .into_iter()
                 .flatten()
-                .any(uses_profile)
+                .any(reads_profile)
         })
     };
     let any_action = |c: &Collection| {
@@ -356,7 +312,7 @@ fn needs_profile(schemas: &Schemas, reach: &Reach) -> bool {
             ]
             .into_iter()
             .flatten()
-            .any(uses_profile)
+            .any(reads_profile)
         })
     };
     let start = match reach {

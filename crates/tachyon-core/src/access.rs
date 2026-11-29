@@ -458,24 +458,35 @@ pub fn named_roles(schema: &CollectionSchema) -> BTreeSet<String> {
     out
 }
 
-/// Whether `rule` compares with a `$user` value from the profile: anything but `id` and
+/// The profile fields `rule` compares with as `$user.<name>`: anything but `id` and
 /// `role`, which come with the caller.
-pub fn reads_profile(rule: &Rule) -> bool {
-    fn value(v: &Value) -> bool {
+pub fn profile_names(rule: &Rule) -> Vec<&str> {
+    fn value<'v>(v: &'v Value, out: &mut Vec<&'v str>) {
         match v {
-            Value::String(s) => s
-                .strip_prefix("$user.")
-                .is_some_and(|name| name != "id" && name != "role"),
-            Value::Array(items) => items.iter().any(value),
-            Value::Object(m) => m.values().any(value),
-            _ => false,
+            Value::String(s) => out.extend(
+                s.strip_prefix("$user.")
+                    .filter(|name| *name != "id" && *name != "role"),
+            ),
+            Value::Array(items) => items.iter().for_each(|v| value(v, out)),
+            Value::Object(m) => m.values().for_each(|v| value(v, out)),
+            _ => {}
         }
     }
-    match rule {
-        Rule::And(rules) | Rule::Or(rules) => rules.iter().any(reads_profile),
-        Rule::Where(w) => w.values().any(value),
-        Rule::Bool(_) | Rule::Role(_) | Rule::SignedIn(_) => false,
+    fn walk<'r>(rule: &'r Rule, out: &mut Vec<&'r str>) {
+        match rule {
+            Rule::And(rules) | Rule::Or(rules) => rules.iter().for_each(|r| walk(r, out)),
+            Rule::Where(w) => w.values().for_each(|v| value(v, out)),
+            Rule::Bool(_) | Rule::Role(_) | Rule::SignedIn(_) => {}
+        }
     }
+    let mut out = Vec::new();
+    walk(rule, &mut out);
+    out
+}
+
+/// Whether `rule` compares with a profile field (`profile_names`).
+pub fn reads_profile(rule: &Rule) -> bool {
+    !profile_names(rule).is_empty()
 }
 
 /// Whether each of the schema's rules lets `mine` through at least as far as `theirs`:

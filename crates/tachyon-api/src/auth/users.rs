@@ -77,11 +77,13 @@ fn is_admin(principal: &Principal) -> bool {
 /// Whether `role`, and every account holding it, is within the caller's reach: always for
 /// an Admin; for anyone else, when it isn't `admin`, they hold all it can do, and it's their
 /// own role or every access rule lets their own role through at least as far. Abilities
-/// don't show what a rule naming a role (or reading `$user.role`) opens to it.
+/// don't show what a rule naming a role (or reading `$user.role`) opens to it. `mine` is
+/// the caller's profile, from `my_profile`, as the other reach checks take it.
 async fn within_reach(
     state: &AppState,
     principal: &Principal,
     role: &str,
+    mine: &Map<String, Value>,
 ) -> Result<bool, ApiError> {
     if is_admin(principal) {
         return Ok(true);
@@ -101,10 +103,8 @@ async fn within_reach(
     }
     // The caller as they are, profile and all, and as if they held `role`: a rule reading
     // `$user.role` sees each one's own.
-    let users = any_collection(state, auth::USERS)?;
-    let profile = profile_of(state, users.id, me.user_id).await?;
     let as_user = |role: &str| {
-        let mut u = profile.clone();
+        let mut u = mine.clone();
         u.insert("id".into(), me.user_id.to_string().into());
         u.insert("role".into(), role.into());
         u
@@ -137,13 +137,14 @@ async fn guard_account(
     state: &AppState,
     principal: &Principal,
     account: &auth::Account,
+    mine: &Map<String, Value>,
 ) -> Result<(), ApiError> {
     let refused = || {
         ApiError::Forbidden(
             "Only an Admin can change or delete an account able to do more than yours.".into(),
         )
     };
-    if !within_reach(state, principal, &account.role).await? {
+    if !within_reach(state, principal, &account.role, mine).await? {
         return Err(refused());
     }
     if is_admin(principal) {
@@ -155,12 +156,11 @@ async fn guard_account(
     if trusted.is_empty() || account.user_id == me.user_id {
         return Ok(());
     }
-    let mine = profile_of(state, users.id, me.user_id).await?;
     let theirs = profile_of(state, users.id, account.user_id).await?;
     let null = Value::Null;
     if trusted
         .iter()
-        .any(|name| !held(&mine, name, theirs.get(name).unwrap_or(&null)))
+        .any(|name| !held(mine, name, theirs.get(name).unwrap_or(&null)))
     {
         return Err(refused());
     }
@@ -192,6 +192,7 @@ async fn may_assign(
     principal: &Principal,
     account: Option<&auth::Account>,
     role: &str,
+    mine: &Map<String, Value>,
 ) -> Result<(), ApiError> {
     may_grant(principal, role, &known_role(state, role).await?)?;
     if is_admin(principal) {
@@ -204,7 +205,7 @@ async fn may_assign(
         ));
     }
     // What `may_grant` lets through is out of reach only for a rule letting it further.
-    if !within_reach(state, principal, role).await? {
+    if !within_reach(state, principal, role, mine).await? {
         return Err(ApiError::Forbidden(
             "Only an Admin can give out a role access rules let further than yours.".into(),
         ));
@@ -232,6 +233,22 @@ pub(crate) fn rule_fields(
         })
         .map(|f| f.name.clone())
         .collect()
+}
+
+/// The caller's stored profile, loaded once per request for the reach checks: empty for an
+/// Admin, who passes them all, and when no rule reads a profile field.
+async fn my_profile(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<Map<String, Value>, ApiError> {
+    let Some(me) = principal.identity() else {
+        return Ok(Map::new());
+    };
+    if is_admin(principal) || crate::access::profile_fields(&state.schemas).is_empty() {
+        return Ok(Map::new());
+    }
+    let users = any_collection(state, auth::USERS)?;
+    profile_of(state, users.id, me.user_id).await
 }
 
 /// The stored profile of user `id`, empty when there's none.
@@ -270,6 +287,7 @@ async fn refuse_rule_fields(
     principal: &Principal,
     users: &tachyon_db::collections::Collection,
     profile: &Value,
+    mine: &Map<String, Value>,
 ) -> Result<(), ApiError> {
     if is_admin(principal) {
         return Ok(());
@@ -281,11 +299,9 @@ async fn refuse_rule_fields(
     if sent.is_empty() {
         return Ok(());
     }
-    let me = principal.require()?;
-    let mine = profile_of(state, users.id, me.user_id).await?;
     let names: Vec<String> = sent
         .into_iter()
-        .filter(|name| !held(&mine, name, &profile[name]))
+        .filter(|name| !held(mine, name, &profile[name]))
         .map(|name| format!("`{name}`"))
         .collect();
     if names.is_empty() {
@@ -415,6 +431,7 @@ pub(crate) async fn create(
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let decision = authorize(&principal, Action::Users, "users")?;
+    let mine = my_profile(&state, &principal).await?;
     let (account, profile) = split(json_body(body)?)?;
     let email = text(&account, "email")?
         .unwrap_or_default()
@@ -456,9 +473,16 @@ pub(crate) async fn create(
     // Judged on the profile as it'll be stored, defaults filled in: a default is handed
     // out as much as a value sent.
     if let Ok(doc) = &data {
-        refuse_rule_fields(&state, &principal, &users, &Value::Object(doc.clone())).await?;
+        refuse_rule_fields(
+            &state,
+            &principal,
+            &users,
+            &Value::Object(doc.clone()),
+            &mine,
+        )
+        .await?;
     }
-    may_assign(&state, &principal, None, &role).await?;
+    may_assign(&state, &principal, None, &role, &mine).await?;
     check_new_password(&state, "password", &password, &email).await?;
     let targets = link_targets(&state, &users).await?;
     let prepared = data
@@ -499,6 +523,7 @@ pub(crate) async fn update(
 ) -> Result<Json<Value>, ApiError> {
     let id = user_id(path)?;
     self_or_admin(&principal, id)?;
+    let mine = my_profile(&state, &principal).await?;
     let admin = manages_users(&principal);
     let (account, profile) = split(json_body(body)?)?;
     let users = any_collection(&state, auth::USERS)?;
@@ -521,7 +546,7 @@ pub(crate) async fn update(
             Some(&stored),
             Mode::Full,
         )?;
-        refuse_rule_fields(&state, &principal, &users, &profile).await?;
+        refuse_rule_fields(&state, &principal, &users, &profile, &mine).await?;
         Some(stored)
     } else {
         None
@@ -529,7 +554,7 @@ pub(crate) async fn update(
     let current = auth::account(&state.pool, id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    guard_account(&state, &principal, &current).await?;
+    guard_account(&state, &principal, &current, &mine).await?;
 
     // Everything is checked before anything is written, then written in one transaction,
     // so a refused part leaves the whole account as it was.
@@ -540,7 +565,7 @@ pub(crate) async fn update(
                 "Only an Admin can change a role.".into(),
             ));
         }
-        may_assign(&state, &principal, Some(&current), role).await?;
+        may_assign(&state, &principal, Some(&current), role, &mine).await?;
     }
     let email = text(&account, "email")?.map(str::trim);
     if let Some(email) = email {
@@ -714,7 +739,13 @@ pub(crate) async fn delete(
     let id = user_id(path)?;
     authorize(&principal, Action::Users, "users")?;
     if let Some(account) = auth::account(&state.pool, id).await? {
-        guard_account(&state, &principal, &account).await?;
+        guard_account(
+            &state,
+            &principal,
+            &account,
+            &my_profile(&state, &principal).await?,
+        )
+        .await?;
     }
     let users = any_collection(&state, auth::USERS)?;
     let who = actor(&principal, Decision::Allow);
