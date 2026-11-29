@@ -670,6 +670,11 @@ async fn a_compound_index_cant_merge_two_files_of_one_name(pool: PgPool) {
     // Narrowed or dropped, the index would leave two documents serving `a.png`.
     let narrow = images(json!({"filenameCompoundIndex": ["alt"]}));
     for to in [&narrow, &images(json!(true))] {
+        // The preview says so before anything is applied.
+        let p = tachyon_db::schema_change::preview(&pool, "images", to, &Renames::new())
+            .await
+            .unwrap();
+        assert_eq!(p.name_clashes, ["a.png"]);
         let refused = apply(&pool, "images", to, &Renames::new(), true).await;
         match refused {
             // Its own kind of refusal: no retry would change the answer.

@@ -55,6 +55,10 @@ pub struct Preview {
     /// Documents holding files, trashed ones and those only a version of holds included,
     /// when the collection stops holding files: their files are removed.
     pub holding_files: i64,
+    /// File names documents would share under a narrower `filenameCompoundIndex`, at most
+    /// 10: the change is refused while there are any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub name_clashes: Vec<String>,
     /// For a shared block: the change in each schema that names it, by slug.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub collections: BTreeMap<String, Preview>,
@@ -389,6 +393,7 @@ impl Preview {
             indexes: IndexChanges::default(),
             pruned: 0,
             holding_files: 0,
+            name_clashes: Vec::new(),
             collections: BTreeMap::new(),
         }
     }
@@ -948,6 +953,9 @@ async fn run_in(
     if let Some(p) = out.iter().find(|p| !p.duplicates.is_empty()) {
         return Err(ChangeError::Duplicates(Box::new(p.clone())));
     }
+    if let Some(p) = out.iter().find(|p| !p.name_clashes.is_empty()) {
+        return Err(ChangeError::NameClashes(p.name_clashes.clone()));
+    }
     for part in parts.iter().filter(|p| p.old.drafts() && !p.new.drafts()) {
         check_no_pending_drafts(&mut *tx, part.id).await?;
     }
@@ -1117,6 +1125,14 @@ async fn scan(
     if old.upload.is_some() && new.upload.is_none() {
         p.holding_files = crate::files::holding_documents(&mut *conn, part.id).await?;
     }
+    p.name_clashes = crate::files::name_clashes_in(
+        &mut *conn,
+        part.id,
+        old.uploads(),
+        new.uploads(),
+        &part.renames,
+    )
+    .await?;
     p.needs_confirmation =
         p.diff.is_destructive() || p.invalid > 0 || p.pruned > 0 || p.holding_files > 0;
     Ok(p)

@@ -970,6 +970,15 @@ async fn dropping_a_compound_index_cant_merge_two_names(pool: PgPool) {
                                  "fields": [{"name": "alt", "type": "text"}]}});
     let res = send(
         &app,
+        "POST",
+        "/api/admin/collections/scoped/preview",
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["nameClashes"], json!(["x.png"]), "{}", res.json);
+    let res = send(
+        &app,
         "PUT",
         "/api/admin/collections/scoped",
         Some(&body.to_string()),
