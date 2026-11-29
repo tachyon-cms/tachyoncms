@@ -542,14 +542,20 @@ async fn a_new_collection_indexed_on_a_big_documents_table_is_made_on_a_worker(p
     assert_eq!(done["result"]["schemaVersion"], 1, "{done}");
     let made = send(&app, "GET", "/api/admin/collections/pages", None).await;
     assert_eq!(made.status, 200, "{}", made.json);
-    for _ in 0..2 {
+    // This server hears of the new collection from the worker's, a moment later.
+    let mut made = 0;
+    for _ in 0..200 {
         let res = call(&app, "POST", "/api/pages", json!({"path": "/a"})).await;
-        if res.status != 201 {
-            assert_problem(&res, 422);
-            return;
+        match res.status.as_u16() {
+            404 => tokio::time::sleep(Duration::from_millis(50)).await,
+            201 if made == 0 => made += 1,
+            _ => {
+                assert_problem(&res, 422);
+                return;
+            }
         }
     }
-    panic!("`path` isn't unique");
+    panic!("`path` isn't unique, or `pages` never reached this server");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
