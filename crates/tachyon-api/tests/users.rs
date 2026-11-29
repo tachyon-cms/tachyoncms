@@ -923,10 +923,19 @@ async fn a_rule_reading_the_callers_role_names_every_role(pool: PgPool) {
 /// Users with a `team` and a `blocked` list that rules trust, and a manager, Hal, on team
 /// blue who blocks red and green. Returns the Admin's app and Hal's.
 async fn teams(pool: &PgPool, boards_read: serde_json::Value) -> (axum::Router, axum::Router) {
+    teams_with(pool, boards_read, json!({"name": "team", "type": "text"})).await
+}
+
+/// `teams`, with `team` defined as given.
+async fn teams_with(
+    pool: &PgPool,
+    boards_read: serde_json::Value,
+    team: serde_json::Value,
+) -> (axum::Router, axum::Router) {
     let admin = admin_app(pool.clone()).await;
     let users = json!({"schema": {"slug": "users", "fields": [
         {"name": "name", "type": "text", "required": true},
-        {"name": "team", "type": "text"},
+        team,
         {"name": "blocked", "type": "select", "multiple": true, "options": ["red", "green", "blue"]}
     ]}});
     let res = send(
@@ -1018,8 +1027,27 @@ async fn a_trusted_list_is_handed_out_whole_or_not_at_all(pool: PgPool) {
     let vic = format!("/api/users/{vic}");
     let res = send(&hal, "PATCH", &vic, Some(r#"{"blocked": ["red"]}"#)).await;
     assert_problem(&res, 403);
-    for body in [r#"{"blocked": ["red", "green"]}"#, r#"{"blocked": null}"#] {
+    for body in [
+        r#"{"blocked": ["red", "green"]}"#,
+        r#"{"blocked": null}"#,
+        r#"{"blocked": []}"#,
+    ] {
         let res = send(&hal, "PATCH", &vic, Some(body)).await;
+        assert_eq!(res.status, 200, "{body}: {}", res.json);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_empty_trusted_value_is_no_value(pool: PgPool) {
+    let (admin, hal) = teams(&pool, json!({"team": "$user.team"})).await;
+    let bea = add_user(&pool, "bea@example.com", "manager").await;
+    let bea = format!("/api/users/{bea}");
+    // A rule reads `""` as no team at all, so it's no more than clearing it.
+    let res = send(&admin, "PATCH", &bea, Some(r#"{"team": ""}"#)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let reset = json!({"password": "a takeover passphrase"}).to_string();
+    for body in [reset.as_str(), r#"{"team": ""}"#] {
+        let res = send(&hal, "PATCH", &bea, Some(body)).await;
         assert_eq!(res.status, 200, "{body}: {}", res.json);
     }
 }

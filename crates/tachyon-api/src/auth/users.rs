@@ -242,11 +242,17 @@ async fn profile_of(
     }
 }
 
-/// Whether `value` for the rule-trusted field `name` is nothing, or exactly what `mine`
-/// (the caller's profile) holds. A list goes whole: a shorter one can let more in, as a
-/// `not_in` rule does.
+/// Whether `value` for the rule-trusted field `name` is nothing (as a rule reads `null`,
+/// `""` and `[]`), or exactly what `mine` (the caller's profile) holds. A list goes whole:
+/// a shorter one can let more in, as a `not_in` rule does.
 fn held(mine: &Map<String, Value>, name: &str, value: &Value) -> bool {
-    value.is_null() || mine.get(name) == Some(value)
+    let nothing = match value {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
+    };
+    nothing || mine.get(name) == Some(value)
 }
 
 /// Refuses someone who isn't an Admin setting a profile field an access rule reads as
