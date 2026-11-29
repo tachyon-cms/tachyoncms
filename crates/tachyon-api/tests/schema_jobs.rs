@@ -465,6 +465,52 @@ async fn an_index_on_a_big_documents_table_is_built_on_a_worker(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_collection_indexed_on_a_big_documents_table_is_made_on_a_worker(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "archive", 0).await;
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         SELECT gen_random_uuid(), $1, id, 'published', '{}'
+         FROM collections, generate_series(1, $2) WHERE schema->>'slug' = 'archive'",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(ROWS as i32 * 50)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Building no index, it's made here as ever.
+    let plain = json!({"slug": "notes", "fields": [{"name": "title", "type": "text"}]});
+    let res = call(&app, "POST", "/api/admin/collections", plain).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+
+    let unique =
+        json!({"slug": "pages", "fields": [{"name": "path", "type": "text", "unique": true}]});
+    let res = call(&app, "POST", "/api/admin/collections", unique.clone()).await;
+    let (location, job) = queued(&res);
+    assert_eq!(job["kind"], "schema_create");
+    let res = call(&app, "POST", "/api/admin/collections", unique).await;
+    assert_problem(&res, 409);
+    let missing = send(&app, "GET", "/api/admin/collections/pages", None).await;
+    assert_eq!(missing.status, 404, "nothing made yet");
+
+    let _worker = worker(&pool).await;
+    let done = finished(&app, &location).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["result"]["schema"]["slug"], "pages", "{done}");
+    assert_eq!(done["result"]["schemaVersion"], 1, "{done}");
+    let made = send(&app, "GET", "/api/admin/collections/pages", None).await;
+    assert_eq!(made.status, 200, "{}", made.json);
+    for _ in 0..2 {
+        let res = call(&app, "POST", "/api/pages", json!({"path": "/a"})).await;
+        if res.status != 201 {
+            assert_problem(&res, 422);
+            return;
+        }
+    }
+    panic!("`path` isn't unique");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn an_inline_change_waits_for_a_queued_one(pool: PgPool) {
     let app = admin(&pool).await;
     collection(&app, "posts", 3).await;

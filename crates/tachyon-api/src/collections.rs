@@ -45,6 +45,8 @@ pub(crate) const INLINE_ROWS: i64 = 2_000;
 /// The jobs a change and a preview too big for their request become.
 pub(crate) const SCHEMA_CHANGE: &str = "schema_change";
 pub(crate) const SCHEMA_PREVIEW: &str = "schema_preview";
+/// A new collection whose indexes take too long to build inside its request.
+pub(crate) const SCHEMA_CREATE: &str = "schema_create";
 
 fn to_json(c: &Collection) -> Value {
     json!({ "id": c.id, "schemaVersion": c.schema_version, "schema": c.schema.to_compact_json() })
@@ -245,16 +247,50 @@ pub async fn create(
     State(state): State<AppState>,
     principal: Principal,
     body: Result<Json<Value>, JsonRejection>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+) -> Result<Response, ApiError> {
     authorize(&principal, Action::Schemas, "")?;
     let body = json_body(body)?;
     let schema = parse_schema(&body)?;
+    check_create(&state, &schema).await?;
+    let inline = schema_change::create_inline(&state.pool, &schema, state.inline_rows).await?;
+    let req = ChangeRequest {
+        schema: body,
+        renames: Renames::new(),
+        confirm: false,
+    };
+    let queued = queue(
+        &state,
+        &principal,
+        SCHEMA_CREATE,
+        &schema.slug,
+        &req,
+        inline,
+    )
+    .await?;
+    if let Some(queued) = queued {
+        return Ok(queued);
+    }
+    let room = state.schemas.write().await?;
+    let created = schema_change::create(&state.pool, &schema)
+        .await
+        .map_err(change_error)?;
+    drop(room);
+    // The schema is saved either way, so serve it even if its indexes failed to build.
+    let indexed = reconcile_indexes(&state.pool, created.id).await;
+    log_index_failure(&indexed, &schema.slug);
+    state.schemas.reload(&state.pool).await?;
+    indexed?;
+    Ok((StatusCode::CREATED, Json(to_json(&created))).into_response())
+}
+
+/// What the create route checks before making `schema`, which its job checks again.
+async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(), ApiError> {
     if schema.slug == tachyon_db::auth::USERS {
         return Err(ApiError::Conflict(
             "users is built in; change its fields with PUT /api/admin/collections/users".into(),
         ));
     }
-    let world = saved(&state, &schema)?;
+    let world = saved(state, schema)?;
     for target in world[0].relation_targets() {
         let ok = (target == schema.slug && schema.kind != CollectionKind::Block)
             || world
@@ -267,18 +303,7 @@ pub async fn create(
         }
     }
     check_virtuals(&world)?;
-    check_rules(&state, &world).await?;
-    let room = state.schemas.write().await?;
-    let created = schema_change::create(&state.pool, &schema)
-        .await
-        .map_err(change_error)?;
-    drop(room);
-    // The schema is saved either way, so serve it even if its indexes failed to build.
-    let indexed = reconcile_indexes(&state.pool, created.id).await;
-    log_index_failure(&indexed, &schema.slug);
-    state.schemas.reload(&state.pool).await?;
-    indexed?;
-    Ok((StatusCode::CREATED, Json(to_json(&created))))
+    check_rules(state, &world).await
 }
 
 pub async fn get_one(
@@ -432,7 +457,8 @@ pub async fn preview(
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_dependents(&world)?;
     check_rules(&state, &world).await?;
-    if let Some(queued) = queue(&state, &principal, SCHEMA_PREVIEW, &slug, &req, None).await? {
+    let inline = schema_change::inline(&state.pool, &slug, None, state.inline_rows).await?;
+    if let Some(queued) = queue(&state, &principal, SCHEMA_PREVIEW, &slug, &req, inline).await? {
         return Ok(queued);
     }
     let p = schema_change::preview(&state.pool, &slug, &schema, &req.renames)
@@ -454,8 +480,9 @@ pub async fn update(
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_dependents(&world)?;
     check_rules(&state, &world).await?;
-    let built = Some(&schema);
-    if let Some(queued) = queue(&state, &principal, SCHEMA_CHANGE, &slug, &req, built).await? {
+    let inline =
+        schema_change::inline(&state.pool, &slug, Some(&schema), state.inline_rows).await?;
+    if let Some(queued) = queue(&state, &principal, SCHEMA_CHANGE, &slug, &req, inline).await? {
         return Ok(queued);
     }
     let room = state.schemas.write().await?;
@@ -470,10 +497,9 @@ pub async fn update(
     Ok(Json(json!({ "collection": to_json(&c), "preview": p })).into_response())
 }
 
-/// Queues a change or preview too big to run inside its request (over
-/// `AppState::inline_rows`, see `schema_change::inline`) as a `kind` job, and answers 202
-/// with it; `None` when it's small enough to run here. `schema` is the change's, `None`
-/// for a preview. A schema has one such job at a time. A second is a 409, never a
+/// Queues a change, preview or create too big to run inside its request (not `inline`, see
+/// `schema_change::inline`) as a `kind` job, and answers 202 with it; `None` when it's
+/// small enough to run here. A schema has one such job at a time. A second is a 409, never a
 /// replacement: dropping an admin's change unseen is worse than asking them to wait.
 async fn queue(
     state: &AppState,
@@ -481,10 +507,10 @@ async fn queue(
     kind: &str,
     slug: &str,
     req: &ChangeRequest,
-    schema: Option<&CollectionSchema>,
+    inline: bool,
 ) -> Result<Option<Response>, ApiError> {
     let key = format!("schema:{slug}");
-    if schema_change::inline(&state.pool, slug, schema, state.inline_rows).await? {
+    if inline {
         // Small enough to run here, but not ahead of a change already waiting (Ruling P1-3).
         return match jobs::pending_key(&state.pool, &key).await? {
             Some(id) => Err(already_queued(slug, id)),
@@ -584,7 +610,9 @@ pub async fn job(
     let Path(id) = path.map_err(|_| ApiError::NotFound)?;
     let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
     match jobs::status(&state.pool, id).await? {
-        Some(s) if s.kind == SCHEMA_CHANGE || s.kind == SCHEMA_PREVIEW => Ok(Json(job_json(&s)?)),
+        Some(s) if [SCHEMA_CHANGE, SCHEMA_PREVIEW, SCHEMA_CREATE].contains(&s.kind.as_str()) => {
+            Ok(Json(job_json(&s)?))
+        }
         _ => Err(ApiError::NotFound),
     }
 }
@@ -669,10 +697,15 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         })?;
     authorize(&principal, Action::Schemas, "").map_err(api)?;
     let schema = parse_schema(&req.schema).map_err(api)?;
-    let world = saved(state, &schema).map_err(api)?;
-    check_virtuals(&world).map_err(api)?;
-    check_dependents(&world).map_err(api)?;
-    check_rules(state, &world).await.map_err(api)?;
+    let creating = job.kind == SCHEMA_CREATE;
+    if creating {
+        check_create(state, &schema).await.map_err(api)?;
+    } else {
+        let world = saved(state, &schema).map_err(api)?;
+        check_virtuals(&world).map_err(api)?;
+        check_dependents(&world).map_err(api)?;
+        check_rules(state, &world).await.map_err(api)?;
+    }
 
     // A run that lost the job stops (see `crate::jobs`): the run that took it is the one
     // that counts, and this one couldn't complete anyway.
@@ -688,7 +721,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
                 slug,
                 schema: &schema,
                 renames: &req.renames,
-                new: false,
+                new: creating,
             };
             schema_change::prebuild(&state.pool, &[save])
                 .await
@@ -706,6 +739,12 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
             }
             let tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
             (tx, json!(p), None)
+        } else if creating {
+            let mut tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
+            let c = schema_change::create_in(&mut tx, &schema, &built)
+                .await
+                .map_err(change)?;
+            (tx, to_json(&c), Some(c.id))
         } else {
             let mut tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
             let (c, p) = schema_change::apply_in(&mut tx, slug, &schema, &req.renames, req.confirm)

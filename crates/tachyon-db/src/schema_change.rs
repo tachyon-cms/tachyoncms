@@ -305,13 +305,47 @@ pub async fn inline(
     if !builds {
         return Ok(true);
     }
-    let documents = sqlx::query_scalar!(
+    Ok(fits(
+        rows,
+        documents(&mut conn, limit).await?,
+        builds,
+        limit,
+    ))
+}
+
+/// `inline` for creating `schema`: it has no rows yet, but building its indexes scans every
+/// collection's documents.
+pub async fn create_inline(
+    pool: &PgPool,
+    schema: &CollectionSchema,
+    limit: i64,
+) -> Result<bool, DbError> {
+    let stored = crate::collections::list(pool).await?;
+    let after = |s: &str| match s == schema.slug {
+        true => Some(schema),
+        false => stored.iter().map(|c| &c.schema.0).find(|c| c.slug == s),
+    };
+    // A schema that doesn't expand is refused by the create itself.
+    let builds = schema.kind != CollectionKind::Block
+        && schema
+            .expand(after)
+            .is_ok_and(|e| !wanted_indexes(Uuid::nil(), &e).is_empty());
+    if !builds {
+        return Ok(true);
+    }
+    let mut conn = pool.acquire().await?;
+    Ok(fits(0, documents(&mut conn, limit).await?, builds, limit))
+}
+
+/// The rows of `documents`, every collection's, counted no further than an index build
+/// inside a request may scan.
+async fn documents(conn: &mut PgConnection, limit: i64) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar!(
         r#"SELECT count(*) AS "rows!" FROM (SELECT 1 FROM documents LIMIT $1) d"#,
         limit.saturating_mul(INDEX_ROWS).saturating_add(1),
     )
     .fetch_one(&mut *conn)
-    .await?;
-    Ok(fits(rows, documents, builds, limit))
+    .await?)
 }
 
 /// `inline`'s decision, from what it counted.
@@ -336,6 +370,25 @@ pub async fn create(pool: &PgPool, schema: &CollectionSchema) -> Result<Collecti
         new: true,
     };
     Ok(run(pool, &[save], Some(true)).await?.remove(0).collection)
+}
+
+/// `create`, in the caller's transaction, which it leaves open as `apply_in` does, with the
+/// indexes `built` made for it (`prebuild` with `new` set).
+pub async fn create_in(
+    conn: &mut PgConnection,
+    schema: &CollectionSchema,
+    built: &Prebuilt,
+) -> Result<Collection, ChangeError> {
+    let save = Save {
+        slug: &schema.slug,
+        schema,
+        renames: &Renames::new(),
+        new: true,
+    };
+    Ok(run_in(conn, &[save], Some(true), &built.ids)
+        .await?
+        .remove(0)
+        .collection)
 }
 
 /// `preview_all`, applied in one transaction: all of it goes in, or none of it.
