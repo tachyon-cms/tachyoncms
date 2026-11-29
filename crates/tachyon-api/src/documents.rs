@@ -5,7 +5,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tachyon_core::auth::Action;
@@ -831,42 +831,40 @@ pub async fn references(
         return Err(ApiError::NotFound);
     }
     let (limit, page) = page_params(raw.as_deref())?;
-    let mut refs =
-        documents::references(&state.pool, id, &[DocCopy::Published, DocCopy::Draft]).await?;
-    if !refs.is_empty() {
-        let ids: Vec<Uuid> = refs.iter().map(|r| r.id).collect();
-        // Each link is seen only by who may read the copy holding it: a draft's, by who
-        // may read that draft.
-        let mut readable: HashSet<(Uuid, DocCopy)> = HashSet::new();
-        for drafts in [false, true] {
-            let mut read = access.readable_with_globals(drafts);
-            read.retain(|_, r| (r.copy == DocCopy::Draft) == drafts);
-            let copy = if drafts {
-                DocCopy::Draft
-            } else {
-                DocCopy::Published
-            };
-            for (_, doc) in get_many_readable(&state.pool, &ids, &read).await? {
-                readable.insert((doc.id, copy));
-            }
+    // Each link is seen only by who may read the copy holding it: a draft's, by who may
+    // read that draft.
+    let [published, drafts] = [false, true].map(|drafts| {
+        let mut read = access.readable_with_globals(drafts);
+        read.retain(|_, r| (r.copy == DocCopy::Draft) == drafts);
+        read
+    });
+    let read = query::LinkReads {
+        published: &published,
+        drafts: &drafts,
+    };
+    let offset = (page - 1).saturating_mul(limit);
+    // A link held in a field the caller can't read isn't theirs to see either. A field
+    // rule reads every row of a list alike, so the path shapes up to the page's end that
+    // they can't read are found first and left out; each round leaves out more, and a
+    // schema has only so many. Admins read every field, and see every link, so they can
+    // always tell what blocks a delete.
+    let mut hidden: Vec<(String, String)> = Vec::new();
+    while !access.caller().admin {
+        let upto = offset.saturating_add(limit).saturating_add(1);
+        let shapes = query::reference_shapes(&state.pool, id, &read, &hidden, upto).await?;
+        let before = hidden.len();
+        hidden.extend(shapes.into_iter().filter(|(slug, shape)| {
+            !state
+                .schemas
+                .get(slug)
+                .is_some_and(|from| access.reads(&from, shape))
+        }));
+        if hidden.len() == before {
+            break;
         }
-        // A link held in a field the caller can't read isn't theirs to see either. Admins
-        // read every field, and see every link, so they can always tell what blocks a delete.
-        let admin = access.caller().admin;
-        refs.retain(|r| {
-            readable.contains(&(r.id, r.copy))
-                && (admin
-                    || state
-                        .schemas
-                        .get(&r.collection)
-                        .is_some_and(|from| access.reads(&from, &r.path)))
-        });
     }
-    // shortcut: paged after the read rules filter every link, so the database still reads
-    // them all; push the rules into the query if one document gathers too many.
-    let start = usize::try_from((page - 1).saturating_mul(limit)).unwrap_or(usize::MAX);
-    let more = refs.len() > start.saturating_add(limit as usize);
-    let docs: Vec<_> = refs.into_iter().skip(start).take(limit as usize).collect();
+    let (docs, more) =
+        query::references_readable(&state.pool, id, &read, &hidden, limit, offset).await?;
     Ok(Json(json!({
         "docs": docs,
         "limit": limit,

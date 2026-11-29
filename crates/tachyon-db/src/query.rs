@@ -942,6 +942,143 @@ pub async fn get_many_readable(
     get_many_matching(pool, ids, read, None).await
 }
 
+/// Who may see a link to a document: how they read it, published and draft (see
+/// `references_readable`).
+pub struct LinkReads<'a> {
+    pub published: &'a HashMap<Uuid, Readable>,
+    pub drafts: &'a HashMap<Uuid, Readable>,
+}
+
+/// A link path with every list index as `0`, in SQL (see `path_shape`).
+const SHAPE: &str = r"regexp_replace(rel.field_path, '(^|\.)[0-9]+(?=\.|$)', '\10', 'g')";
+
+/// ` FROM … WHERE … ORDER BY …`: the links to document `to` from live documents, in
+/// `documents::references` order, that `read` lets the caller see and that aren't at a
+/// `hidden` (collection slug, `path_shape`) pair.
+fn push_references(
+    qb: &mut QueryBuilder<Postgres>,
+    to: Uuid,
+    read: &LinkReads<'_>,
+    hidden: &[(String, String)],
+) {
+    qb.push(
+        " FROM relations rel JOIN documents src ON src.id = rel.from_doc \
+         JOIN collections col ON col.id = src.collection_id WHERE rel.to_doc = ",
+    )
+    .push_bind(to)
+    .push(" AND rel.from_doc <> ")
+    .push_bind(to)
+    .push(" AND src.deleted_at IS NULL AND (FALSE");
+    for (copy, read) in [
+        (DocCopy::Published, read.published),
+        (DocCopy::Draft, read.drafts),
+    ] {
+        // Sorted, so the same maps always build the same SQL text.
+        let mut read: Vec<_> = read.iter().collect();
+        read.sort_unstable_by_key(|(id, _)| **id);
+        qb.push(format!(" OR (rel.copy = '{}' AND (FALSE", copy.as_str()));
+        for (collection_id, r) in read {
+            for (way, unless) in ways(r) {
+                qb.push(" OR (src.collection_id = ")
+                    .push_bind(*collection_id);
+                if let Some(first) = unless {
+                    push_unreadable(qb, "src.", 0, first);
+                }
+                push_readable(qb, "src.", 0, way);
+                qb.push(")");
+            }
+        }
+        qb.push("))");
+    }
+    qb.push(")");
+    if !hidden.is_empty() {
+        let (slugs, shapes): (Vec<String>, Vec<String>) = hidden.iter().cloned().unzip();
+        qb.push(" AND NOT EXISTS (SELECT 1 FROM unnest(")
+            .push_bind(slugs)
+            .push("::text[], ")
+            .push_bind(shapes)
+            .push(format!(
+                "::text[]) AS h(slug, shape) WHERE h.slug = col.slug AND h.shape = {SHAPE})"
+            ));
+    }
+    // `from_doc` rather than `src.id`, so the `(to_doc, from_doc)` index gives the order.
+    qb.push(" ORDER BY rel.from_doc DESC, rel.field_path, rel.copy");
+}
+
+/// The (collection slug, `path_shape`) pairs among the first `upto` links
+/// `references_readable` would list, so a caller can find which they may not read before
+/// asking for a page.
+pub async fn reference_shapes(
+    db: impl sqlx::PgExecutor<'_>,
+    to: Uuid,
+    read: &LinkReads<'_>,
+    hidden: &[(String, String)],
+    upto: i64,
+) -> Result<Vec<(String, String)>, DbError> {
+    let mut qb = QueryBuilder::<Postgres>::new(format!(
+        "SELECT DISTINCT slug, shape FROM (SELECT col.slug, {SHAPE} AS shape"
+    ));
+    push_references(&mut qb, to, read, hidden);
+    qb.push(" LIMIT ").push_bind(upto).push(") AS s");
+    Ok(qb.build_query_as().fetch_all(db).await?)
+}
+
+/// A page of the links to document `to` from live documents, in `documents::references`
+/// order, keeping only what the caller may see: a link held in a published copy where
+/// `read.published` reads that document, in a draft where `read.drafts` does (as
+/// `get_many_readable` judges either), and never one at a `hidden` (collection slug,
+/// `path_shape`) pair. The database pages, so a document with millions of links costs a
+/// page; `true` when another page follows.
+pub async fn references_readable(
+    db: impl sqlx::PgExecutor<'_>,
+    to: Uuid,
+    read: &LinkReads<'_>,
+    hidden: &[(String, String)],
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<crate::documents::Reference>, bool), DbError> {
+    let mut qb =
+        QueryBuilder::<Postgres>::new("SELECT col.slug, rel.from_doc, rel.field_path, rel.copy");
+    push_references(&mut qb, to, read, hidden);
+    qb.push(" LIMIT ")
+        .push_bind(limit.saturating_add(1))
+        .push(" OFFSET ")
+        .push_bind(offset);
+    let rows: Vec<(String, Uuid, String, String)> = qb.build_query_as().fetch_all(db).await?;
+    let more = rows.len() as i64 > limit;
+    let refs = rows
+        .into_iter()
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        .map(|(collection, id, path, copy)| {
+            Ok(crate::documents::Reference {
+                collection,
+                id,
+                path,
+                copy: DocCopy::parse(&copy).ok_or_else(|| {
+                    DbError::Sqlx(sqlx::Error::Decode(
+                        format!("unknown document copy `{copy}`").into(),
+                    ))
+                })?,
+            })
+        })
+        .collect::<Result<_, DbError>>()?;
+    Ok((refs, more))
+}
+
+/// A link path with every list index as `0` (`links.3.author` is `links.0.author`): what
+/// a field read rule judges, since it reads every row of a list alike.
+pub fn path_shape(path: &str) -> String {
+    path.split('.')
+        .map(
+            |s| match !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                true => "0",
+                false => s,
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// Locks the live documents with these IDs `FOR SHARE`, in ID order, until the
 /// transaction ends: what a write checks them against can't change under it.
 pub async fn lock_shared(conn: &mut PgConnection, ids: &[Uuid]) -> Result<(), DbError> {

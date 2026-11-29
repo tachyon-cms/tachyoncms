@@ -600,3 +600,91 @@ async fn write_guards_are_checked_in_the_transaction(pool: PgPool) {
         assert_eq!(stored.data.0["author"], "thief");
     }
 }
+
+/// A page of references reads about a page of links, however many the caller can't see:
+/// the read rules are in the query, so the database stops at the page.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn references_page_without_reading_every_link(pool: PgPool) {
+    use std::collections::HashMap;
+    let posts = collection(&pool, "posts").await;
+    let authors = collection(&pool, "authors").await;
+    let ann = documents::insert(&pool, authors, 1, None, &Prepared::plain(data("Ann")))
+        .await
+        .unwrap();
+    // Thousands of links from posts the caller can't read, all older than the ones they can.
+    let hidden = link(&pool, posts, "secret", &[(authors, ann.id)])
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO documents SELECT (jsonb_populate_record(d, jsonb_build_object('id',
+           ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid))).*
+         FROM documents d, generate_series(1, 5000) n WHERE d.id = $1",
+    )
+    .bind(hidden.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO relations (tenant_id, from_doc, field_path, to_doc, copy)
+         SELECT tenant_id, id, 'refs.0', $1, 'published' FROM documents
+         WHERE id < '00000001-0000-0000-0000-000000000000'",
+    )
+    .bind(ann.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        seen.push(
+            link(&pool, posts, "open", &[(authors, ann.id)])
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    seen.reverse();
+    sqlx::query("ANALYZE relations, documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let published = HashMap::from([(
+        posts,
+        Readable::published(Some(filter("where[title][equals]=open"))),
+    )]);
+    let drafts = HashMap::new();
+    let read = query::LinkReads {
+        published: &published,
+        drafts: &drafts,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let shapes = query::reference_shapes(&mut *tx, ann.id, &read, &[], 4)
+        .await
+        .unwrap();
+    assert_eq!(shapes, [("posts".to_owned(), "refs.0".to_owned())]);
+    let (page, more) = query::references_readable(&mut *tx, ann.id, &read, &[], 3, 0)
+        .await
+        .unwrap();
+    assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), seen[..3]);
+    assert!(more);
+    // What this transaction has read of `relations` so far.
+    let (scanned, fetched): (i64, i64) = sqlx::query_as(
+        "SELECT seq_tup_read, idx_tup_fetch FROM pg_stat_xact_user_tables
+         WHERE relname = 'relations'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(
+        fetched > 0 && scanned + fetched < 100,
+        "read {scanned} + {fetched} links"
+    );
+    drop(tx);
+
+    // The last page, past the links it can't see, is exact.
+    let (page, more) = query::references_readable(&pool, ann.id, &read, &[], 3, 3)
+        .await
+        .unwrap();
+    assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), seen[3..]);
+    assert!(!more);
+}
