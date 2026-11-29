@@ -1064,3 +1064,46 @@ async fn a_trusted_field_with_its_own_rule_still_guards_its_account(pool: PgPool
     let reset = json!({"password": "a takeover passphrase"}).to_string();
     assert_problem(&send(&hal, "PATCH", &bob, Some(&reset)).await, 403);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_default_team_is_handed_out_like_a_sent_one(pool: PgPool) {
+    let team = json!({"name": "team", "type": "text", "default": "red"});
+    let (admin, hal) = teams_with(&pool, json!({"team": "$user.team"}), team).await;
+    let new = |email: &str, team: Option<&str>| {
+        let mut body =
+            json!({"email": email, "name": "N", "password": PASSWORD, "role": "manager"});
+        if let Some(t) = team {
+            body["team"] = t.into();
+        }
+        body.to_string()
+    };
+    let res = send(
+        &hal,
+        "POST",
+        "/api/users",
+        Some(&new("r@example.com", None)),
+    )
+    .await;
+    assert_problem(&res, 403);
+    assert!(
+        res.json["detail"].as_str().unwrap().contains("`team`"),
+        "{}",
+        res.json
+    );
+    let res = send(
+        &hal,
+        "POST",
+        "/api/users",
+        Some(&new("b@example.com", Some("blue"))),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let res = send(
+        &admin,
+        "POST",
+        "/api/users",
+        Some(&new("a@example.com", None)),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+}

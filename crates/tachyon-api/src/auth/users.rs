@@ -453,7 +453,11 @@ pub(crate) async fn create(
             Some(&doc),
         ));
     }
-    refuse_rule_fields(&state, &principal, &users, &profile).await?;
+    // Judged on the profile as it'll be stored, defaults filled in: a default is handed
+    // out as much as a value sent.
+    if let Ok(doc) = &data {
+        refuse_rule_fields(&state, &principal, &users, &Value::Object(doc.clone())).await?;
+    }
     may_assign(&state, &principal, None, &role).await?;
     check_new_password(&state, "password", &password, &email).await?;
     let targets = link_targets(&state, &users).await?;
