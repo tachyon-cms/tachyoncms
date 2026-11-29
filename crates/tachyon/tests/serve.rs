@@ -55,6 +55,16 @@ fn post(port: u16, path: &str, body: &str) -> String {
     )
 }
 
+/// A running server, stopped when dropped, so a failing test never leaves one behind.
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The server as it runs, so a serve path that loses the peer's address is caught: without
 /// it, every client would share one wrong-password limit, and sessions would record
 /// `0.0.0.0`.
@@ -75,16 +85,19 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
             cmd.env_remove(k);
         }
     }
-    let mut child = cmd
-        .arg("serve")
-        .current_dir(dir.path())
-        .env("TACHYON_DATABASE_URL", url.as_str())
-        .env("TACHYON_LISTEN", format!("127.0.0.1:{port}"))
-        .env("TACHYON_JOBS__WORKERS", "0")
-        .env("TACHYON_AUTH__BREACH_CHECK", "false")
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    // To a file rather than a pipe, so a chatty server never blocks on a full one.
+    let log = dir.path().join("stderr.log");
+    let server = Server(
+        cmd.arg("serve")
+            .current_dir(dir.path())
+            .env("TACHYON_DATABASE_URL", url.as_str())
+            .env("TACHYON_LISTEN", format!("127.0.0.1:{port}"))
+            .env("TACHYON_JOBS__WORKERS", "0")
+            .env("TACHYON_AUTH__BREACH_CHECK", "false")
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
     let up = (0..300).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(100));
         std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
@@ -110,8 +123,13 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
             ),
         )
     });
-    child.kill().unwrap();
-    child.wait().unwrap();
-    let sessions = sessions.expect("the server never started listening");
-    assert!(sessions.contains(r#""ip":"127.0.0.1""#), "{sessions}");
+    drop(server);
+    let stderr = std::fs::read_to_string(&log).unwrap_or_default();
+    let Some(sessions) = sessions else {
+        panic!("the server never started listening:\n{stderr}");
+    };
+    assert!(
+        sessions.contains(r#""ip":"127.0.0.1""#),
+        "{sessions}\n{stderr}"
+    );
 }
