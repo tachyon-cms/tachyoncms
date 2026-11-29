@@ -315,6 +315,8 @@ async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(),
             "users is built in; change its fields with PUT /api/admin/collections/users".into(),
         ));
     }
+    // The folders slug is the system's, which says so before saying it's taken.
+    tachyon_db::folders::check_folders_schema(schema, true).map_err(schema_error)?;
     // Before any job is queued, which would build its indexes only to find the slug taken.
     match collections::get_by_slug(&state.pool, &schema.slug).await {
         Ok(_) => return Err(DbError::Conflict(format!("collection `{}`", schema.slug)).into()),
