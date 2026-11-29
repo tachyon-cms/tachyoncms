@@ -28,7 +28,8 @@ use crate::folders;
 use crate::joins::fill_joins;
 use crate::media_jobs::queue_sizes;
 use crate::params::{
-    Format, Joins, create_params, list_params, move_params, no_params, read_params, update_params,
+    Format, Joins, create_params, list_params, move_params, no_params, page_params, read_params,
+    update_params,
 };
 use crate::populate::{
     Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown, link_ids,
@@ -293,6 +294,9 @@ pub async fn create(
     require_file(&c, file.is_some())?;
     from_markdown(&state, &access, &c, &mut body, None).await?;
     access.writes(&c, &body, Action::Create, None)?;
+    if file.is_some() {
+        unknown_first(&access, &c, &body, None)?;
+    }
     // Decoded only once the write is allowed.
     let checked = match (&c.schema.upload, file) {
         (Some(u), Some(file)) => Some((u, file.checked(&state, &access, &c, u, None).await?)),
@@ -569,6 +573,9 @@ pub async fn update(
         .map_err(|e| access.hide(&c, e, Some(&merged(c.schema.data(), &sent, Some(&stored)))))?;
     from_markdown(&state, &access, &c, &mut patch, Some(&stored)).await?;
     access.writes(&c, &patch, Action::Update, Some(&stored))?;
+    if file.is_some() || edit.is_some() {
+        unknown_first(&access, &c, &patch, Some(&stored))?;
+    }
     // Decoded only once the write is allowed. An edit makes its new file as a replacement
     // would arrive, and goes the same way from here.
     let checked = match (&c.schema.upload, file, &edit) {
@@ -771,6 +778,32 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// A 422 for a key in `input` naming no field, given before a file is looked at: `writes`
+/// refuses a hidden key there, judged as unknown, so a key that is unknown answers alike.
+fn unknown_first(
+    access: &Access,
+    c: &Collection,
+    input: &Value,
+    existing: Option<&Map<String, Value>>,
+) -> Result<(), ApiError> {
+    // Validated as `writes` validates it.
+    let mode = match c.schema.drafts() {
+        true => Mode::Draft,
+        false => Mode::Full,
+    };
+    match validate_document_in(mode, c.schema.data(), input, existing) {
+        Err(errors)
+            if errors
+                .iter()
+                .any(|e| e.message.starts_with("unknown field")) =>
+        {
+            let doc = merged(c.schema.data(), input, existing);
+            Err(access.hide(c, ApiError::Validation(errors), Some(&doc)))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A delete's refusal: how many link here would count documents the caller may not be
 /// able to see.
 pub(crate) fn delete_error(access: &Access, e: DbError) -> ApiError {
@@ -782,11 +815,12 @@ pub(crate) fn delete_error(access: &Access, e: DbError) -> ApiError {
     }
 }
 
-/// The documents that link to this one, among those the caller may read.
+/// A page of the documents that link to this one, among those the caller may read.
 pub async fn references(
     State(state): State<AppState>,
     access: Access,
     path: Result<Path<(String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     // Checked again later; here so a key's 403 comes before a malformed ID's 404.
@@ -796,6 +830,7 @@ pub async fn references(
     if !access.sees(&state.pool, &c, id).await? {
         return Err(ApiError::NotFound);
     }
+    let (limit, page) = page_params(raw.as_deref())?;
     let mut refs =
         documents::references(&state.pool, id, &[DocCopy::Published, DocCopy::Draft]).await?;
     if !refs.is_empty() {
@@ -827,7 +862,17 @@ pub async fn references(
                         .is_some_and(|from| access.reads(&from, &r.path)))
         });
     }
-    Ok(Json(json!({ "docs": refs })))
+    // shortcut: paged after the read rules filter every link, so the database still reads
+    // them all; push the rules into the query if one document gathers too many.
+    let start = usize::try_from((page - 1).saturating_mul(limit)).unwrap_or(usize::MAX);
+    let more = refs.len() > start.saturating_add(limit as usize);
+    let docs: Vec<_> = refs.into_iter().skip(start).take(limit as usize).collect();
+    Ok(Json(json!({
+        "docs": docs,
+        "limit": limit,
+        "page": page,
+        "hasNextPage": more,
+    })))
 }
 
 #[cfg(test)]

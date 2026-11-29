@@ -1021,19 +1021,7 @@ pub(crate) fn require_file(c: &Collection, sent: bool) -> Result<(), ApiError> {
     }
 }
 
-/// The `filenameCompoundIndex` scope of `data`: those fields' values as JSON, or `""`.
-pub(crate) fn scope_of(u: &Upload, data: &Map<String, Value>) -> String {
-    u.filename_compound_index
-        .as_ref()
-        .map(|names| {
-            let values: Vec<&Value> = names
-                .iter()
-                .map(|n| data.get(n).unwrap_or(&Value::Null))
-                .collect();
-            json!(values).to_string()
-        })
-        .unwrap_or_default()
-}
+pub(crate) use tachyon_core::uploads::scope_of;
 
 /// The focal point `data` holds, the default where it holds none.
 pub(crate) fn focal_of(data: &Map<String, Value>) -> (f32, f32) {

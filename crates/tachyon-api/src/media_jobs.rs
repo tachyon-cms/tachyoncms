@@ -599,8 +599,17 @@ impl Write<'_> {
                 self.filename = file.filename;
                 continue;
             }
-            // The numbering lock after the rows, in the order `files` sets out. Taken since
-            // they were picked: stored again under free ones.
+            // The numbering lock after the rows, in the order `files` sets out, only tried: a
+            // restore holding it may lock these rows next.
+            if !files::try_numbering_lock_in(&mut tx, id)
+                .await
+                .map_err(retry)?
+            {
+                return Err(JobError::Defer(
+                    "a restore was numbering its files as a size was written".into(),
+                ));
+            }
+            // Taken since they were picked: stored again under free ones.
             if !files::names_taken_in(&mut tx, id, &names)
                 .await
                 .map_err(retry)?

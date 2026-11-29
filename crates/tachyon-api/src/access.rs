@@ -14,8 +14,9 @@ use axum::http::request::Parts;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use tachyon_core::access::{
-    Caller, Compiled, Rule, UNKNOWN_MARK, compile, field_answers, has_blocks, mark_unknown,
-    path_exists, readable_fields, readable_rows, strip_to, unwritable, visible_errors,
+    Caller, Compiled, Rule, UNKNOWN_MARK, all_rules, compile, field_answers, has_blocks,
+    mark_unknown, path_exists, profile_names, reached_fields, readable_fields, readable_rows,
+    reads_profile, strip_to, unwritable, visible_errors,
 };
 use tachyon_core::auth::{Action, Decision, Scope, decide, decide_anonymous, scopes_allow};
 use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
@@ -130,11 +131,14 @@ impl FromRequestParts<AppState> for Access {
                     .find(|(k, _)| *k == "collection" || *k == "slug")
                     .and_then(|(_, slug)| state.schemas.get(slug))
             });
-        let references = parts
+        let matched = parts
             .extensions
             .get::<MatchedPath>()
-            .is_some_and(|m| m.as_str().ends_with("/references"));
+            .map(MatchedPath::as_str);
+        let references = matched.is_some_and(|m| m.ends_with("/references"));
         let reach = match (references, &named) {
+            // The list of content types judges every collection's rules.
+            _ if matched == Some("/api/admin/collections") => Reach::EveryRule,
             (true, _) => Reach::Everything,
             (false, Some(c)) => Reach::From(c),
             (false, None) => Reach::Nothing,
@@ -247,7 +251,10 @@ pub(crate) fn refuse_fields(
             errors
                 .into_iter()
                 .map(|e| FieldError {
-                    path: e.path.replace(UNKNOWN_MARK, ""),
+                    path: match e.path.strip_suffix(UNKNOWN_MARK) {
+                        Some(p) => p.to_owned(),
+                        None => e.path,
+                    },
                     ..e
                 })
                 .collect(),
@@ -261,23 +268,22 @@ fn nothing() -> Filter {
     Filter::Any(Vec::new())
 }
 
-/// Whether `rule` reads a `$user` value other than `id` and `role`, which need the profile.
-fn uses_profile(rule: &Rule) -> bool {
-    fn value(v: &Value) -> bool {
-        match v {
-            Value::String(s) => s
-                .strip_prefix("$user.")
-                .is_some_and(|name| name != "id" && name != "role"),
-            Value::Array(items) => items.iter().any(value),
-            Value::Object(m) => m.values().any(value),
-            _ => false,
-        }
-    }
-    match rule {
-        Rule::And(rules) | Rule::Or(rules) => rules.iter().any(uses_profile),
-        Rule::Where(w) => w.values().any(value),
-        Rule::Bool(_) | Rule::Role(_) | Rule::SignedIn(_) => false,
-    }
+/// Every profile field some rule reads as `$user.<name>`, on any collection or global.
+pub(crate) fn profile_fields(schemas: &Schemas) -> Vec<String> {
+    let mut names: Vec<String> = schemas
+        .all()
+        .iter()
+        .flat_map(|c| all_rules(&c.schema))
+        .flat_map(|r| {
+            profile_names(&r)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Whether a rule the request can reach reads a profile field. Rules that don't match the
@@ -290,7 +296,7 @@ fn needs_profile(schemas: &Schemas, reach: &Reach) -> bool {
             [&a.read, &a.read_drafts]
                 .into_iter()
                 .flatten()
-                .any(uses_profile)
+                .any(reads_profile)
         })
     };
     let any_action = |c: &Collection| {
@@ -306,13 +312,18 @@ fn needs_profile(schemas: &Schemas, reach: &Reach) -> bool {
             ]
             .into_iter()
             .flatten()
-            .any(uses_profile)
+            .any(reads_profile)
         })
     };
     let start = match reach {
         Reach::Nothing => return false,
         Reach::Everything => return schemas.all().iter().any(|c| read(c)),
+        // Folders answer to the rules of the collections they hold: reading one, every
+        // collection's read rule (`folder_reads`); moving what's in one, theirs to change.
         Reach::EveryRule => return schemas.all().iter().any(|c| any_action(c)),
+        Reach::From(c) if c.schema.slug == FOLDERS => {
+            return schemas.all().iter().any(|c| any_action(c));
+        }
         Reach::From(c) => c,
     };
     if any_action(start) {
@@ -333,6 +344,9 @@ fn needs_profile(schemas: &Schemas, reach: &Reach) -> bool {
     while let Some(slug) = queue.pop() {
         if seen.contains(&slug) {
             continue;
+        }
+        if slug == FOLDERS {
+            return schemas.all().iter().any(|c| read(c));
         }
         let Some(c) = schemas.get(&slug) else {
             continue;
@@ -432,25 +446,38 @@ impl Access {
 
     /// `c` as the caller can read it.
     fn shape(&self, c: &Collection) -> Shape {
-        let mut visible = self.visible.lock().expect("never held across a panic");
-        visible
-            .entry((c.id, c.schema_version))
-            .or_insert_with(|| {
-                let caller = self.caller();
-                let fields = c.schema.data();
-                Shape {
-                    named: match readable_fields(fields, &caller) {
-                        Cow::Borrowed(_) => None,
-                        Cow::Owned(fields) => Some(Arc::new(c.schema.with_data(fields))),
-                    },
-                    rows: match readable_rows(fields, &caller) {
-                        Cow::Borrowed(_) => None,
-                        Cow::Owned(fields) => Some(Arc::new(fields)),
-                    },
-                    blocks: has_blocks(fields),
-                }
-            })
-            .clone()
+        let key = (c.id, c.schema_version);
+        let visible = || self.visible.lock().expect("never held across a panic");
+        if let Some(shape) = visible().get(&key) {
+            return shape.clone();
+        }
+        // Worked out unlocked: following a virtual field's links reads other collections.
+        let caller = self.caller();
+        let fields = c.schema.data();
+        let lookup = |slug: &str| {
+            self.schemas
+                .get(slug)
+                .filter(|t| t.schema.kind == CollectionKind::Collection)
+                .filter(|t| self.linked_of(t).is_some())
+                .map(|t| t.schema.0.clone())
+        };
+        let named = readable_fields(fields, &caller);
+        let named = match reached_fields(&named, &caller, &lookup) {
+            Some(reached) => Cow::Owned(reached),
+            None => named,
+        };
+        let shape = Shape {
+            named: match named {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(fields) => Some(Arc::new(c.schema.with_data(fields))),
+            },
+            rows: match readable_rows(fields, &caller) {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(fields) => Some(Arc::new(fields)),
+            },
+            blocks: has_blocks(fields),
+        };
+        visible().entry(key).or_insert(shape).clone()
     }
 
     /// `c` as filters and paths may name it, when some of it is hidden from the caller.
@@ -1499,6 +1526,21 @@ pub(crate) async fn report(
         }
         let gate = ["read", "create", "update"].map(|k| a[k] != false && !a[k].is_null());
         a["fields"] = field_map(c, &caller, gate);
+        if c.schema.slug == USERS && !users {
+            // What a rule trusts, editing their own profile won't change.
+            let fields = a["fields"].as_object_mut().expect("a map");
+            for name in crate::auth::users::rule_fields(access.schemas(), c, &caller) {
+                let Some(f) = fields.get_mut(&name) else {
+                    continue;
+                };
+                f["update"] = false.into();
+                if f.as_object()
+                    .is_some_and(|m| m.values().all(|v| v == false))
+                {
+                    fields.remove(&name);
+                }
+            }
+        }
         match c.schema.kind {
             CollectionKind::Global => globals.insert(c.schema.slug.clone(), a),
             _ => collections.insert(c.schema.slug.clone(), a),

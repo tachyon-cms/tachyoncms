@@ -403,6 +403,45 @@ pub fn check_rules(
     checker.fields(&schema.fields, "", "fields")
 }
 
+/// Every rule in the schema, on it or on a field at any depth.
+pub fn all_rules(schema: &CollectionSchema) -> Vec<Rule> {
+    // Saving refuses rules on layout fields, so the data fields hold every field rule.
+    fn from_fields(fields: &[Field], out: &mut Vec<Rule>) {
+        for f in fields {
+            if let Some(a) = &f.access {
+                out.extend(
+                    [&a.read, &a.create, &a.update]
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
+            }
+            for inner in inside(f) {
+                from_fields(inner, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(a) = &schema.access {
+        out.extend(
+            [
+                &a.read,
+                &a.create,
+                &a.update,
+                &a.delete,
+                &a.read_drafts,
+                &a.read_versions,
+                &a.publish,
+            ]
+            .into_iter()
+            .flatten()
+            .cloned(),
+        );
+    }
+    from_fields(&data_fields(&schema.fields), &mut out);
+    out
+}
+
 /// Every role the schema's rules name, on it or on a field at any depth.
 pub fn named_roles(schema: &CollectionSchema) -> BTreeSet<String> {
     fn from_rule(rule: &Rule, out: &mut BTreeSet<String>) {
@@ -412,37 +451,67 @@ pub fn named_roles(schema: &CollectionSchema) -> BTreeSet<String> {
             _ => {}
         }
     }
-    // Saving refuses rules on layout fields, so the data fields hold every field rule.
-    fn from_fields(fields: &[Field], out: &mut BTreeSet<String>) {
-        for f in fields {
-            if let Some(a) = &f.access {
-                [&a.read, &a.create, &a.update]
-                    .into_iter()
-                    .flatten()
-                    .for_each(|r| from_rule(r, out));
-            }
-            for inner in inside(f) {
-                from_fields(inner, out);
-            }
+    let mut out = BTreeSet::new();
+    all_rules(schema)
+        .iter()
+        .for_each(|r| from_rule(r, &mut out));
+    out
+}
+
+/// The profile fields `rule` compares with as `$user.<name>`: anything but `id` and
+/// `role`, which come with the caller.
+pub fn profile_names(rule: &Rule) -> Vec<&str> {
+    fn value<'v>(v: &'v Value, out: &mut Vec<&'v str>) {
+        match v {
+            Value::String(s) => out.extend(
+                s.strip_prefix("$user.")
+                    .filter(|name| *name != "id" && *name != "role"),
+            ),
+            Value::Array(items) => items.iter().for_each(|v| value(v, out)),
+            Value::Object(m) => m.values().for_each(|v| value(v, out)),
+            _ => {}
         }
     }
-    let mut out = BTreeSet::new();
-    if let Some(a) = &schema.access {
-        [
-            &a.read,
-            &a.create,
-            &a.update,
-            &a.delete,
-            &a.read_drafts,
-            &a.read_versions,
-            &a.publish,
-        ]
-        .into_iter()
-        .flatten()
-        .for_each(|r| from_rule(r, &mut out));
+    fn walk<'r>(rule: &'r Rule, out: &mut Vec<&'r str>) {
+        match rule {
+            Rule::And(rules) | Rule::Or(rules) => rules.iter().for_each(|r| walk(r, out)),
+            Rule::Where(w) => w.values().for_each(|v| value(v, out)),
+            Rule::Bool(_) | Rule::Role(_) | Rule::SignedIn(_) => {}
+        }
     }
-    from_fields(&data_fields(&schema.fields), &mut out);
+    let mut out = Vec::new();
+    walk(rule, &mut out);
     out
+}
+
+/// Whether `rule` compares with a profile field (`profile_names`).
+pub fn reads_profile(rule: &Rule) -> bool {
+    !profile_names(rule).is_empty()
+}
+
+/// Whether each of the schema's rules lets `mine` through at least as far as `theirs`:
+/// allowed wherever they're allowed, and where they get a filter, allowed or given the
+/// very same one. A rule reading the profile counts only when it lets `mine` in outright,
+/// since whoever holds the other role may hold other values. What can't be shown to be
+/// as far counts as not.
+pub fn lets_through_as_far(
+    schema: &CollectionSchema,
+    mine: &Caller,
+    theirs: &Caller,
+    lookup: Lookup,
+) -> bool {
+    let fields = schema.data();
+    all_rules(schema).iter().all(|rule| {
+        let my_answer = compile(rule, mine, fields, lookup);
+        if reads_profile(rule) {
+            return my_answer == Compiled::Allow;
+        }
+        match (compile(rule, theirs, fields, lookup), my_answer) {
+            (Compiled::Deny, _) | (_, Compiled::Allow) => true,
+            (Compiled::Filter(a), Compiled::Filter(b)) => a == b,
+            _ => false,
+        }
+    })
 }
 
 struct Checker<'a> {
@@ -647,20 +716,21 @@ impl Checker<'_> {
 
 /// Whether `f`'s rule for `action` lets the caller do it. A field with no rule for the
 /// action adds nothing to the collection's rule. Field rules are static, so they come to
-/// allow or deny; a filter (which saving refuses) counts as deny.
+/// allow or deny; a filter (which saving refuses) counts as deny. With no write rule, the
+/// read rule decides writes too: writing blind over what you can't see, and learning
+/// from the answer that it's there, are both refused.
 pub fn field_allows(f: &Field, action: Action, caller: &Caller) -> bool {
     let Some(a) = &f.access else {
         return true;
     };
     let rule = match action {
         // A field hidden from readers stays hidden in drafts and past versions.
-        Action::Read | Action::ReadDrafts | Action::ReadVersions => &a.read,
-        Action::Create => &a.create,
-        Action::Update | Action::UpdateGlobal => &a.update,
+        Action::Read | Action::ReadDrafts | Action::ReadVersions => a.read.as_ref(),
+        Action::Create => a.create.as_ref().or(a.read.as_ref()),
+        Action::Update | Action::UpdateGlobal => a.update.as_ref().or(a.read.as_ref()),
         Action::Delete | Action::Schemas | Action::Users | Action::Publish => return true,
     };
-    rule.as_ref()
-        .is_none_or(|r| compile(r, caller, &[], &|_| None) == Compiled::Allow)
+    rule.is_none_or(|r| compile(r, caller, &[], &|_| None) == Compiled::Allow)
 }
 
 /// The fields directly inside `f`: a group's or a list's, or each block type's (of a
@@ -812,6 +882,46 @@ pub fn readable_fields<'f>(fields: &'f [Field], caller: &Caller) -> Cow<'f, [Fie
     Cow::Owned(prune(fields, &[fields], caller))
 }
 
+/// `fields` (as `readable_fields` gives them) without each virtual field whose path the
+/// caller can't read to its end, through links too (`lookup`), as `shown_schema` leaves
+/// them out: naming one answers as for a field that isn't there. `None` when none goes.
+pub fn reached_fields(fields: &[Field], caller: &Caller, lookup: Lookup) -> Option<Vec<Field>> {
+    fn prune(
+        level: &[Field],
+        root: &[Field],
+        caller: &Caller,
+        lookup: Lookup,
+        dropped: &mut bool,
+    ) -> Vec<Field> {
+        let mut out = Vec::new();
+        for f in level {
+            if f.virtual_path
+                .as_deref()
+                .is_some_and(|p| !reaches(root, p, caller, lookup))
+            {
+                *dropped = true;
+                continue;
+            }
+            let mut f = f.clone();
+            match &mut f.kind {
+                FieldKind::Group { fields } | FieldKind::Array { fields, .. } => {
+                    *fields = prune(fields, root, caller, lookup, dropped)
+                }
+                kind => {
+                    for (_, fields) in kind.node_types_mut() {
+                        *fields = prune(fields, root, caller, lookup, dropped);
+                    }
+                }
+            }
+            out.push(f);
+        }
+        out
+    }
+    let mut dropped = false;
+    let out = prune(fields, fields, caller, lookup, &mut dropped);
+    dropped.then_some(out)
+}
+
 /// `fields` (data fields) as a document shows them to the caller: each block type keeps
 /// what its own rules let them read, since a row says which type it is. Borrows when
 /// nothing is hidden.
@@ -883,6 +993,19 @@ pub fn shown_schema(
     shown.access = None;
     shown.default_populate = None;
     shown.url = None;
+    if let Some(u) = &mut shown.upload {
+        // The filename index names fields, which may be hidden; the hosts a pasted URL may
+        // come from can be internal ones. Whether pasting is on is all the admin needs.
+        if let Some(names) = &mut u.filename_compound_index {
+            names.retain(|n| path_exists(&root, n));
+            if names.is_empty() {
+                u.filename_compound_index = None;
+            }
+        }
+        if matches!(u.paste_url, crate::uploads::PasteUrl::AllowList(_)) {
+            u.paste_url = crate::uploads::PasteUrl::On;
+        }
+    }
     shown
 }
 
@@ -1098,52 +1221,51 @@ pub const UNKNOWN_MARK: char = '\u{0}';
 
 /// Renames each key in `doc` (of data `fields`) naming a field the caller may neither read
 /// nor write with `action`, at any depth, by appending `UNKNOWN_MARK`: validation then
-/// reports it exactly as it does a key that names no field. Returns their paths as
-/// `unwritable` gives them, row indices and block types left out.
+/// reports it exactly as it does a key that names no field. A key sent already ending in
+/// the mark gets one more, so taking one off the end of each reported path gives back
+/// exactly what was sent: a renamed field and a key sent with its name plus the mark
+/// never meet.
 pub fn mark_unknown(
     fields: &[Field],
     doc: &mut Map<String, Value>,
     action: Action,
     caller: &Caller,
-) -> Vec<String> {
-    fn mark(
-        fields: &[Field],
-        doc: &mut Map<String, Value>,
-        action: Action,
-        caller: &Caller,
-        prefix: &str,
-        out: &mut Vec<String>,
-    ) {
+) {
+    fn mark(fields: &[Field], doc: &mut Map<String, Value>, action: Action, caller: &Caller) {
+        let mut sent: Vec<String> = doc
+            .keys()
+            .filter(|k| k.ends_with(UNKNOWN_MARK))
+            .cloned()
+            .collect();
+        // Longest first, so `a\0\0` moves on before `a\0` takes its place.
+        sent.sort_by_key(|k| std::cmp::Reverse(k.len()));
+        for k in sent {
+            let value = doc.remove(&k).expect("just listed");
+            doc.insert(format!("{k}{UNKNOWN_MARK}"), value);
+        }
         for f in fields {
-            let path = match prefix {
-                "" => f.name.clone(),
-                p => format!("{p}.{}", f.name),
-            };
             let Some(value) = doc.get_mut(&f.name) else {
                 continue;
             };
             if !field_allows(f, Action::Read, caller) && !field_allows(f, action, caller) {
                 let value = doc.remove(&f.name).expect("just found");
                 doc.insert(format!("{}{UNKNOWN_MARK}", f.name), value);
-                if !out.contains(&path) {
-                    out.push(path);
-                }
                 continue;
             }
             match (&f.kind, value) {
                 (FieldKind::Group { fields }, Value::Object(inner)) => {
-                    mark(fields, inner, action, caller, &path, out)
+                    mark(fields, inner, action, caller)
                 }
                 (FieldKind::Array { fields, .. }, Value::Array(rows)) => {
                     for row in rows.iter_mut().filter_map(Value::as_object_mut) {
-                        mark(fields, row, action, caller, &path, out);
+                        mark(fields, row, action, caller);
                     }
                 }
                 (FieldKind::Blocks { .. }, Value::Array(rows)) => {
                     for row in rows.iter_mut().filter_map(Value::as_object_mut) {
                         let slug = row.get("blockType").and_then(Value::as_str);
                         if let Some(b) = slug.and_then(|s| f.kind.block(s)) {
-                            mark(&b.fields, row, action, caller, &path, out);
+                            mark(&b.fields, row, action, caller);
                         }
                     }
                 }
@@ -1152,7 +1274,7 @@ pub fn mark_unknown(
                         if let (Some(node), Some(Value::Object(inner))) =
                             (f.kind.node_type(upload, key), attrs.get_mut("fields"))
                         {
-                            mark(node, inner, action, caller, &path, out);
+                            mark(node, inner, action, caller);
                         }
                     });
                 }
@@ -1160,9 +1282,7 @@ pub fn mark_unknown(
             }
         }
     }
-    let mut out = Vec::new();
-    mark(fields, doc, action, caller, "", &mut out);
-    out
+    mark(fields, doc, action, caller);
 }
 
 /// Walks `path` (dotted, as validation and references name fields) in `fields` (data
@@ -1810,14 +1930,15 @@ mod tests {
             "links": [{"label": "a"}, {"url": "u"}, {"url": "v"}], "inRow": "r"});
         assert_eq!(
             refused(input.clone(), Action::Create, &viewer),
-            ["secret"],
-            "only secret has a create rule"
+            ["secret", "seo.note", "links.url", "inRow"],
+            "with no create rule, the read rule decides"
         );
         assert_eq!(
             refused(input.clone(), Action::Update, &viewer),
-            ["seo.note", "links.url", "inRow"]
+            ["secret", "seo.note", "links.url", "inRow"]
         );
-        assert!(refused(input.clone(), Action::Update, &editor).is_empty());
+        // Nobody but an Admin reads `secret`, so nobody else writes it.
+        assert_eq!(refused(input.clone(), Action::Update, &editor), ["secret"]);
         assert!(refused(input, Action::Create, &admin).is_empty());
         // An update that would replace what the caller can't change.
         assert_eq!(
@@ -3196,5 +3317,80 @@ mod tests {
             assert!(field_allows(&f, action, &signed_in("editor")), "{action:?}");
         }
         assert!(field_allows(&f, Action::Publish, &author));
+    }
+
+    #[test]
+    fn a_role_is_covered_only_where_rules_let_yours_as_far() {
+        let s = schema(json!({"slug": "notes",
+            "access": {"update": {"or": [{"role": "viewer"}, {"role": "manager"}]},
+                       "read": {"or": [{"title": "open"}, {"role": "viewer"}]}},
+            "fields": [{"name": "title", "type": "text",
+                        "access": {"update": {"role": "viewer"}}}]}));
+        let far = |mine: &str, theirs: &str| {
+            lets_through_as_far(&s, &signed_in(mine), &signed_in(theirs), &lookup)
+        };
+        // `title`'s own rule lets viewers in and managers not.
+        assert!(!far("manager", "viewer"));
+        assert!(far("viewer", "manager"));
+        let open = schema(json!({"slug": "notes",
+            "access": {"read": {"or": [{"title": "open"}, {"role": ["viewer", "manager"]}]}},
+            "fields": [{"name": "title", "type": "text"}]}));
+        assert!(lets_through_as_far(
+            &open,
+            &signed_in("manager"),
+            &signed_in("viewer"),
+            &lookup
+        ));
+        // A filter for them and none for you is not as far.
+        assert!(!lets_through_as_far(
+            &open,
+            &signed_in("author"),
+            &signed_in("viewer"),
+            &lookup
+        ));
+        assert!(lets_through_as_far(
+            &open,
+            &signed_in("author"),
+            &signed_in("editor"),
+            &lookup
+        ));
+        // A rule reading the profile: shut to you, it isn't as far, though it's shut to
+        // them too without a profile to read.
+        let teams = schema(json!({"slug": "boards",
+            "access": {"read": {"and": [{"role": "viewer"}, {"team": "$user.team"}]}},
+            "fields": [{"name": "team", "type": "text"}]}));
+        assert!(!lets_through_as_far(
+            &teams,
+            &signed_in("manager"),
+            &signed_in("viewer"),
+            &lookup
+        ));
+        let anyone = schema(json!({"slug": "boards",
+            "access": {"read": {"or": [{"role": "manager"}, {"team": "$user.team"}]}},
+            "fields": [{"name": "team", "type": "text"}]}));
+        assert!(lets_through_as_far(
+            &anyone,
+            &signed_in("manager"),
+            &signed_in("viewer"),
+            &lookup
+        ));
+    }
+
+    #[test]
+    fn a_field_hidden_from_you_is_unwritable_too_unless_its_rule_says() {
+        let f: Field = serde_json::from_value(
+            json!({"name": "reviewNotes", "type": "text", "access": {"read": {"role": "editor"}}}),
+        )
+        .unwrap();
+        let author = signed_in("author");
+        for action in [Action::Create, Action::Update, Action::UpdateGlobal] {
+            assert!(!field_allows(&f, action, &author), "{action:?}");
+            assert!(field_allows(&f, action, &signed_in("editor")), "{action:?}");
+        }
+        let f: Field = serde_json::from_value(json!({"name": "reviewNotes", "type": "text",
+            "access": {"read": {"role": "editor"}, "update": {"role": "author"}}}))
+        .unwrap();
+        assert!(field_allows(&f, Action::Update, &author));
+        assert!(!field_allows(&f, Action::Create, &author));
     }
 }

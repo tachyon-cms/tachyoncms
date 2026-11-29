@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT f.id, coalesce(\n               (SELECT jsonb_object_agg(k, x.data->o) FROM unnest($3::text[], $4::text[]) u(k, o)),\n               '{}') AS \"data!: Json<Map<String, Value>>\"\n           FROM files f, LATERAL (SELECT coalesce(\n               (SELECT CASE WHEN d.draft_file = f.id THEN d.draft ELSE d.published END\n                FROM documents d\n                WHERE d.tenant_id = $1 AND (d.published_file = f.id OR d.draft_file = f.id)\n                ORDER BY d.id LIMIT 1),\n               (SELECT v.data FROM versions v WHERE v.tenant_id = $1 AND v.file_id = f.id\n                ORDER BY v.created_at DESC, v.id DESC LIMIT 1)) AS data) x\n           WHERE f.tenant_id = $1 AND f.collection_id = $2 AND f.state <> 'gone'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "data!: Json<Map<String, Value>>",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "2933b4693d1f264c89db7e7d09475c98bce6d2123faf757bd46e2a06e49672cc"
+}

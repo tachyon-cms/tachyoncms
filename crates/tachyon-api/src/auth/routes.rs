@@ -250,15 +250,21 @@ async fn login(
 
     let token = new_session_token();
     let user_agent = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-    auth::create_session(
+    match auth::create_session(
         &state.pool,
         account.user_id,
+        &account.password_hash,
         &token_hash(&token),
         &limits,
         user_agent,
         None,
     )
-    .await?;
+    .await
+    {
+        // The password changed after it was checked: the old one no longer signs in.
+        Err(tachyon_db::DbError::NotFound) => return Err(wrong()),
+        r => r?,
+    };
     let expires = OffsetDateTime::now_utc() + limits.absolute;
     let mut body = json!({
         "user": user_json(&state, account.user_id, &signed_in_as(&account.role)).await?,

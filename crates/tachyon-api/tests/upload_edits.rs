@@ -896,6 +896,94 @@ async fn field_rules_cover_what_a_new_file_sets(pool: PgPool) {
     assert_eq!(res.json["filename"], "b.png");
 }
 
+/// A restore writes the version's file back, so field rules on what that file sets judge
+/// it as they judge a replacement: a rule on `filename` stops a restore that renames the
+/// file, and lets one through that keeps the name.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn field_rules_cover_what_a_restore_sets(pool: PgPool) {
+    let d = dirs();
+    let admin = admin(&pool, &d).await;
+    let admins = json!({"role": "admin"});
+    collection(
+        &admin,
+        "named",
+        json!(true),
+        json!({
+            "versions": {"maxVersions": 10},
+            "fields": [
+                {"name": "filename", "type": "text", "access": {"update": admins}},
+                {"name": "alt", "type": "text"}
+            ]
+        }),
+    )
+    .await;
+    let image = png(fixtures::gradient(100, 80));
+    let doc = post(&admin, "named", &image, "a.png").await;
+    let id = doc["id"].as_str().unwrap();
+    let one = format!("/api/named/{id}");
+    let res = upload(&admin, "PATCH", &one, Some(&image), "b.png", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let file = held(&pool, &doc["id"]).await;
+    add_user(&pool, "ed@example.com", "editor").await;
+    let editor = signed_in(app(&pool, &d).await, "ed@example.com").await;
+    let versions = ok(&admin, "GET", &format!("/api/named/{id}/versions"), None).await;
+    let docs = versions["docs"].as_array().unwrap();
+    let restore = |v: &Value| {
+        let vid = v["id"].as_str().unwrap();
+        format!("/api/named/{id}/versions/{vid}/restore")
+    };
+    let (newest, oldest) = (restore(&docs[0]), restore(docs.last().unwrap()));
+
+    // The oldest holds `a.png`: restoring it renames the file, which the editor may not.
+    assert_problem(&send(&editor, "POST", &oldest, None).await, 403);
+    let got = ok(&admin, "GET", &one, None).await;
+    assert_eq!(got["filename"], "b.png");
+    assert_eq!(held(&pool, &doc["id"]).await, file, "the file stays");
+    // The newest keeps `b.png`, so the rule doesn't stop it.
+    ok(&editor, "PATCH", &one, Some(json!({"alt": "x"}))).await;
+    let got = ok(&editor, "POST", &newest, None).await;
+    assert_eq!(got["filename"], "b.png");
+    assert_eq!(got["alt"], Value::Null, "{got}");
+    // The Admin the rule allows restores the old name.
+    let got = ok(&admin, "POST", &oldest, None).await;
+    assert_eq!(got["filename"], "a.png");
+}
+
+/// A field the caller can't read is refused, beside a file, as a key naming no field is:
+/// the same answer, from the same check, before the file is looked at.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn hidden_keys_beside_a_file_answer_as_unknown_ones(pool: PgPool) {
+    let d = dirs();
+    let admin = admin(&pool, &d).await;
+    let admins = json!({"role": "admin"});
+    let hidden = json!({"read": admins, "create": admins, "update": admins});
+    collection(
+        &admin,
+        "pngs",
+        json!({"mimeTypes": ["image/png"]}),
+        json!({"fields": [{"name": "secret", "type": "text", "access": hidden}]}),
+    )
+    .await;
+    let doc = post(&admin, "pngs", &png(fixtures::gradient(10, 10)), "a.png").await;
+    let one = format!("/api/pngs/{}", doc["id"].as_str().unwrap());
+    add_user(&pool, "ed@example.com", "editor").await;
+    let editor = signed_in(app(&pool, &d).await, "ed@example.com").await;
+    let text = b"plain text, not a PNG".as_slice();
+    for (method, uri) in [("POST", "/api/pngs"), ("PATCH", one.as_str())] {
+        let secret = json!({"secret": "x"});
+        let a = upload(&editor, method, uri, Some(text), "a.txt", Some(&secret)).await;
+        let nope = json!({"nope": "x"});
+        let b = upload(&editor, method, uri, Some(text), "a.txt", Some(&nope)).await;
+        assert_problem(&a, 422);
+        let named = |r: &Res| {
+            let mut j = r.json.clone();
+            j.as_object_mut().unwrap().remove("requestId");
+            j.to_string().replace("secret", "nope")
+        };
+        assert_eq!((a.status, named(&a)), (b.status, named(&b)), "{method}");
+    }
+}
+
 /// A refusal of a focal value beside an edit is hidden like any other validation error at
 /// a field the caller can't read.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

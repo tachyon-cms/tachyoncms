@@ -490,10 +490,12 @@ pub(crate) fn fill_upload_urls(
     // Read as a draft, a document's file is the draft's, which may share its name with the
     // published one's: its urls ask for the draft's.
     let draft = access.drafts() && c.schema.drafts();
-    let link = |name: &str| -> Value {
-        let direct = key
-            .zip(storage)
-            .and_then(|(key, s)| s.public_url(&beside(key, name)));
+    // The original's object keeps its key when a restore renames it; a size's sits beside it.
+    let link = |name: &str, original: bool| -> Value {
+        let direct = key.zip(storage).and_then(|(key, s)| match original {
+            true => s.public_url(key),
+            false => s.public_url(&beside(key, name)),
+        });
         direct
             .or_else(|| {
                 route_url(
@@ -507,11 +509,11 @@ pub(crate) fn fill_upload_urls(
             .map_or(Value::Null, Value::String)
     };
     // A file's own `url`, from its `filename`; `null` while it has none.
-    let url_of = |entry: &Map<String, Value>| {
+    let url_of = |entry: &Map<String, Value>, original: bool| {
         entry
             .get("filename")
             .and_then(Value::as_str)
-            .map_or(Value::Null, link)
+            .map_or(Value::Null, |name| link(name, original))
     };
     if let Some(Value::Object(sizes)) = doc.get_mut("sizes") {
         for (size, entry) in sizes.iter_mut() {
@@ -519,14 +521,14 @@ pub(crate) fn fill_upload_urls(
                 continue;
             };
             if access.reads(c, &format!("sizes.{size}.url")) {
-                let url = url_of(entry);
+                let url = url_of(entry, false);
                 entry.insert("url".into(), url);
             }
             if let Some(Value::Object(formats)) = entry.get_mut("formats") {
                 for (format, f) in formats.iter_mut() {
                     let Value::Object(f) = f else { continue };
                     if access.reads(c, &format!("sizes.{size}.formats.{format}.url")) {
-                        let url = url_of(f);
+                        let url = url_of(f, false);
                         f.insert("url".into(), url);
                     }
                 }
@@ -535,7 +537,7 @@ pub(crate) fn fill_upload_urls(
     }
     // Hidden from the caller, the url can't come back as the thumbnail either.
     let url = match access.reads(c, "url") {
-        true => url_of(doc),
+        true => url_of(doc, true),
         false => Value::Null,
     };
     if access.reads(c, "thumbnailURL") {

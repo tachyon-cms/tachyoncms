@@ -10,24 +10,27 @@
 //!
 //! Lock order, for every transaction that takes the numbering lock of a collection and
 //! scope (`free_name`, `names_taken_in`): the documents' rows, then the files' rows, then
-//! the numbering locks in scope order. Rows written after a numbering lock are only those
-//! of the documents and files already held, the versions of those files, a new file's own
-//! row and the jobs queued; whoever else locks those versions (a size job) holds the
-//! document first, so waits before it. A trash or version restore (`renumber_in`) locks
-//! the document, then its files, then numbers; a size job
-//! locks the documents, versions and file (`lock_for_size_in`) before `names_taken_in`; a
-//! claim (`settle_in`) locks its pending file first; `issue` locks the pending files it
-//! may give up first; `reserve` locks no row. Document writes, deletes and folder moves
-//! take no numbering lock.
+//! the numbering locks in scope order. Rows written after a numbering lock are those of
+//! the documents and files already held, the versions of those files, a new file's own
+//! row and the jobs queued, with one exception: a trash or version restore (`renumber_in`)
+//! locks the document, then its files, then numbers, and then records a version whose
+//! prune drops older ones and locks their files (`release_in`), rows it didn't hold. Only a
+//! size job holds such a file's rows while it numbers: it locks the documents, versions and
+//! file (`lock_for_size_in`), then tries the numbering lock a few times over a moment,
+//! never queuing behind it (`try_numbering_lock_in`), and defers while it's held, before
+//! `names_taken_in`; a claim (`settle_in`) locks its pending file first; `issue` locks the
+//! pending files it may give up first; `reserve` locks no row. Document writes, deletes
+//! and folder moves take no numbering lock.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 use tachyon_core::uploads::{
-    numbered, numbered_bounds, numbers, rename_filenames, rename_sizes, size_names, unnumbered,
+    Upload, numbered, numbered_bounds, numbers, rename_filenames, rename_sizes, scope_of,
+    size_names, unnumbered,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -220,6 +223,31 @@ pub async fn names_taken_in(
     .await?
     .into_iter()
     .collect())
+}
+
+/// Takes the numbering lock `names_taken_in` takes for file `id` only if no one holds it,
+/// trying again a few times over a moment (another size job holds it that long); false
+/// when it's still held. Never queued behind the holder: for a write that already holds
+/// rows the holder may wait on, where a wait would let Postgres's deadlock check abort
+/// the holder.
+pub async fn try_numbering_lock_in(tx: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
+    for wait in [0, 10, 20, 40, 80] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        let got = sqlx::query_scalar!(
+            r#"SELECT pg_try_advisory_xact_lock(
+                          hashtextextended('files:' || collection_id || ':' || scope, 0)) AS "got!"
+               FROM files WHERE tenant_id = $1 AND id = $2"#,
+            DEFAULT_TENANT,
+            id,
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(true);
+        if got {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The first `n` at which each of `names`, `numbered` by it (as they are at 0), is free for
@@ -1328,7 +1356,6 @@ pub async fn abandon(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
 /// longer pending (its grace ran out and its cleanup ran meanwhile), its key is queued for
 /// deletion now, kept should a file serve it by then: the object may have landed after
 /// that cleanup looked.
-/// `key_in_use_in` matches an original's key by basename: don't rely on it after a trash-restore rename.
 pub async fn abandon_stored(pool: &PgPool, file: &FileRow) -> Result<bool, DbError> {
     if abandon(pool, file.id).await? {
         return Ok(true);
@@ -1409,9 +1436,10 @@ pub async fn on_unknown_storage(pool: &PgPool, storages: &[String]) -> Result<i6
     .await?)
 }
 
-/// Whether `key` on `storage` is still served: a file that isn't gone sits in the key's
-/// directory and lists its last part among its names, as a size remade under a name a
-/// cleanup was queued for does. The file is locked `FOR SHARE` until the caller's
+/// Whether `key` on `storage` is still served: a file that isn't gone is stored under it,
+/// as an original renamed by a restore still is, or sits in the key's directory and lists
+/// its last part among its names, as a size remade under a name a cleanup was queued for
+/// does. The file is locked `FOR SHARE` until the caller's
 /// transaction ends, so a size can't be written in (`lock_for_size_in`) between this
 /// answer and a delete it leads to; a size job whose object such a delete took finds it
 /// missing once committed and stores it again.
@@ -1423,8 +1451,8 @@ pub async fn key_in_use_in(
     let Some((dir, name)) = key.rsplit_once('/') else {
         return Ok(false);
     };
-    let names = sqlx::query_scalar!(
-        r#"SELECT names FROM files
+    let files = sqlx::query!(
+        r#"SELECT key, names FROM files
            WHERE tenant_id = $1 AND storage = $2 AND state <> 'gone'
              AND starts_with(key, $3 || '/') AND strpos(substr(key, length($3) + 2), '/') = 0
            ORDER BY id FOR SHARE"#,
@@ -1434,7 +1462,146 @@ pub async fn key_in_use_in(
     )
     .fetch_all(&mut *tx)
     .await?;
-    Ok(names.iter().any(|n| n.iter().any(|n| n == name)))
+    Ok(files
+        .iter()
+        .any(|f| f.key == key || f.names.iter().any(|n| n == name)))
+}
+
+/// `new`, when it changes `filenameCompoundIndex` from `old`'s.
+fn rescoped<'a>(old: Option<&Upload>, new: Option<&'a Upload>) -> Option<&'a Upload> {
+    let index = |u: Option<&Upload>| u.and_then(|u| u.filename_compound_index.clone());
+    new.filter(|_| index(old) != index(new))
+}
+
+/// The scope `new` gives each of `collection_id`'s files, by ID, from the document copy
+/// holding each, or else its newest version. `from` names, for each of the index's fields,
+/// the key its value is stored under. Only those values leave the database; `scope_of`
+/// formats them as an upload does.
+async fn scopes_in(
+    tx: &mut PgConnection,
+    collection_id: Uuid,
+    new: &Upload,
+    from: &[String],
+) -> Result<(Vec<Uuid>, Vec<String>), DbError> {
+    let fields = new.filename_compound_index.clone().unwrap_or_default();
+    let held = sqlx::query!(
+        r#"SELECT f.id, coalesce(
+               (SELECT jsonb_object_agg(k, x.data->o) FROM unnest($3::text[], $4::text[]) u(k, o)),
+               '{}') AS "data!: Json<Map<String, Value>>"
+           FROM files f, LATERAL (SELECT coalesce(
+               (SELECT CASE WHEN d.draft_file = f.id THEN d.draft ELSE d.published END
+                FROM documents d
+                WHERE d.tenant_id = $1 AND (d.published_file = f.id OR d.draft_file = f.id)
+                ORDER BY d.id LIMIT 1),
+               (SELECT v.data FROM versions v WHERE v.tenant_id = $1 AND v.file_id = f.id
+                ORDER BY v.created_at DESC, v.id DESC LIMIT 1)) AS data) x
+           WHERE f.tenant_id = $1 AND f.collection_id = $2 AND f.state <> 'gone'"#,
+        DEFAULT_TENANT,
+        collection_id,
+        &fields,
+        from,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let ids = held.iter().map(|f| f.id).collect();
+    let scopes = held.iter().map(|f| scope_of(new, &f.data)).collect();
+    Ok((ids, scopes))
+}
+
+/// The names (at most 10) two documents would serve were `collection_id`'s files `ids`
+/// given `scopes`, as `free_name` counts them: a document's own files may share their
+/// originals' or their sizes' names, not one's original and another's size. Scopes merged
+/// by a narrower index may hold one name twice. Renumbering then would move size
+/// objects, which a restore copies outside its transaction and a schema change can't, so
+/// the change is refused instead. A trashed or version-only file
+/// is numbered when it comes back, and a pending one when it's claimed.
+async fn clashes_in(
+    tx: &mut PgConnection,
+    collection_id: Uuid,
+    ids: &[Uuid],
+    scopes: &[String],
+) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"WITH served AS (
+               SELECT s.scope, d.id AS doc, f.id AS file, n = f.filename AS original, n
+               FROM unnest($3::uuid[], $4::text[]) AS s(id, scope)
+               JOIN files f ON f.tenant_id = $1 AND f.collection_id = $2 AND f.id = s.id
+                   AND f.state = 'live'
+               JOIN documents d ON d.tenant_id = $1 AND d.deleted_at IS NULL
+                   AND (d.published_file = f.id OR d.draft_file = f.id),
+               unnest(f.names || f.filename) n)
+           SELECT DISTINCT a.n AS "n!" FROM served a
+           JOIN served b ON b.scope = a.scope AND b.n = a.n AND b.file <> a.file
+               AND (b.doc <> a.doc OR b.original <> a.original)
+           ORDER BY 1 LIMIT 10"#,
+        DEFAULT_TENANT,
+        collection_id,
+        ids,
+        scopes,
+    )
+    .fetch_all(&mut *tx)
+    .await?)
+}
+
+/// The names (at most 10) documents of upload collection `collection_id` would share,
+/// were it changed from `old` to `new` with `renames`, for a preview: nothing is written.
+pub async fn name_clashes_in(
+    tx: &mut PgConnection,
+    collection_id: Uuid,
+    old: Option<&Upload>,
+    new: Option<&Upload>,
+    renames: &BTreeMap<String, String>,
+) -> Result<Vec<String>, DbError> {
+    let Some(new) = rescoped(old, new) else {
+        return Ok(Vec::new());
+    };
+    // Read before the change renames anything: a renamed field's value is under its old key.
+    let from: Vec<String> = new
+        .filename_compound_index
+        .iter()
+        .flatten()
+        .map(|f| {
+            renames
+                .iter()
+                .find(|(_, to)| *to == f)
+                .map_or_else(|| f.clone(), |(was, _)| was.clone())
+        })
+        .collect();
+    let (ids, scopes) = scopes_in(&mut *tx, collection_id, new, &from).await?;
+    clashes_in(&mut *tx, collection_id, &ids, &scopes).await
+}
+
+/// Inside the schema change that takes upload collection `collection_id` from `old` to
+/// `new`, its documents rewritten, scopes its files again when their
+/// `filenameCompoundIndex` changes: each is numbered against the files a new upload is.
+/// Returns the names two documents would then serve (`clashes_in`) instead, scoping
+/// nothing, for the caller to refuse the change over.
+pub async fn rescope_in(
+    tx: &mut PgConnection,
+    collection_id: Uuid,
+    old: Option<&Upload>,
+    new: Option<&Upload>,
+) -> Result<Vec<String>, DbError> {
+    let Some(new) = rescoped(old, new) else {
+        return Ok(Vec::new());
+    };
+    let fields = new.filename_compound_index.clone().unwrap_or_default();
+    let (ids, scopes) = scopes_in(&mut *tx, collection_id, new, &fields).await?;
+    let clashes = clashes_in(&mut *tx, collection_id, &ids, &scopes).await?;
+    if !clashes.is_empty() {
+        return Ok(clashes);
+    }
+    sqlx::query!(
+        r#"UPDATE files f SET scope = s.scope
+           FROM unnest($2::uuid[], $3::text[]) AS s(id, scope)
+           WHERE f.tenant_id = $1 AND f.id = s.id"#,
+        DEFAULT_TENANT,
+        &ids,
+        &scopes,
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(Vec::new())
 }
 
 /// The job that makes every live file's sizes in a collection again, after a schema change

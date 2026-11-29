@@ -283,7 +283,10 @@ async fn schemas_show_each_caller_only_what_they_can_read(pool: PgPool) {
             {"name": "layout", "type": "blocks", "blocks": [{"blockRef": "seo"}]}
         ]}),
         json!({"slug": "payroll", "access": editors, "fields": [{"name": "amount", "type": "number"}]}),
-        json!({"slug": "media", "upload": {"staticDir": "private/media"}, "fields": []}),
+        json!({"slug": "media", "upload": {"staticDir": "private/media",
+                "filenameCompoundIndex": ["tenant"],
+                "pasteURL": {"allowList": [{"hostname": "intranet.internal"}]}},
+               "fields": [{"name": "tenant", "type": "text", "access": {"read": {"role": "admin"}}}]}),
     ] {
         let res = send(
             &admin,
@@ -353,6 +356,12 @@ async fn schemas_show_each_caller_only_what_they_can_read(pool: PgPool) {
         assert!(names(&posts.json["schema"]).contains(&"secret".to_owned()));
         let media = get(app, key, "/api/admin/collections/media").await;
         assert_eq!(media.json["schema"]["upload"]["staticDir"], "private/media");
+        let upload = &media.json["schema"]["upload"];
+        assert_eq!(upload["filenameCompoundIndex"], json!(["tenant"]));
+        assert_eq!(
+            upload["pasteURL"]["allowList"][0]["hostname"],
+            "intranet.internal"
+        );
     }
 
     // Everyone else: what they can read, with no rules and no storage internals.
@@ -382,8 +391,22 @@ async fn schemas_show_each_caller_only_what_they_can_read(pool: PgPool) {
         let res = get(app, key, "/api/admin/collections").await;
         assert_eq!(listed(&res), slugs);
         let text = res.json.to_string();
-        for internal in ["\"access\"", "staticDir", "private/media", "\"storage\""] {
+        // Nor a hidden field named in the filename index, nor the hosts pasting may reach;
+        // only that pasting a URL is on.
+        for internal in [
+            "\"access\"",
+            "staticDir",
+            "private/media",
+            "\"storage\"",
+            "tenant",
+            "allowList",
+            "intranet",
+        ] {
             assert!(!text.contains(internal), "{internal}: {text}");
+        }
+        let media = get(app, key, "/api/admin/collections/media").await;
+        if media.status == 200 {
+            assert_eq!(media.json["schema"]["upload"]["pasteURL"], true);
         }
         let posts = get(app, key, "/api/admin/collections/posts").await;
         assert_eq!(posts.status, 200, "{}", posts.json);
@@ -606,4 +629,110 @@ async fn a_write_meeting_an_index_built_for_a_renamed_field_gets_the_unique_erro
         json!([{"path": "code", "message": "must be unique; another document already uses this value"}])
     );
     built.discard().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn unique_saves_at_once_leave_requests_a_connection(pool: PgPool) {
+    // Three connections and no workers: room for one save building an index, and requests.
+    let small = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let app = common::admin_app(small).await;
+    let slugs = ["a", "b", "c"];
+    let schema = |slug: &str, unique: bool| json!({"slug": slug, "fields": [{"name": "t", "type": "text", "unique": unique}]});
+    for slug in slugs {
+        let body = schema(slug, false).to_string();
+        let res = send(&app, "POST", "/api/admin/collections", Some(&body)).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    // A writer mid-transaction keeps every index build waiting, and its save with it.
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         SELECT gen_random_uuid(), $1, id, 'published', '{}' FROM collections
+         WHERE schema->>'slug' = 'a'",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let saves: Vec<_> = slugs
+        .iter()
+        .map(|slug| {
+            let (app, uri) = (app.clone(), format!("/api/admin/collections/{slug}"));
+            let body = json!({"schema": schema(slug, true)}).to_string();
+            tokio::spawn(async move { send(&app, "PUT", &uri, Some(&body)).await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+    for _ in 0..3 {
+        let res = send(&app, "GET", "/api/b", None).await;
+        assert_eq!(res.status, 200, "starved: {}", res.json);
+    }
+    writer.commit().await.unwrap();
+    let mut saved = 0;
+    for save in saves {
+        let res = save.await.unwrap();
+        if res.status == 200 {
+            saved += 1;
+        } else {
+            assert_problem(&res, 409);
+            assert_eq!(res.json["detail"], tachyon_db::indexes::BUSY);
+        }
+    }
+    assert!(saved >= 1, "one save at least had room");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_save_cut_short_keeps_its_room_until_its_work_ends(pool: PgPool) {
+    // Three connections and no workers: room for one save at a time.
+    let small = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let app = common::admin_app(small).await;
+    let schema = |slug: &str, unique: bool| json!({"slug": slug, "fields": [{"name": "t", "type": "text", "unique": unique}]});
+    for slug in ["a", "b"] {
+        let body = schema(slug, false).to_string();
+        let res = send(&app, "POST", "/api/admin/collections", Some(&body)).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    // A writer mid-transaction keeps the first save's index build waiting.
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         SELECT gen_random_uuid(), $1, id, 'published', '{}' FROM collections
+         WHERE schema->>'slug' = 'a'",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let put = |slug: &str| {
+        let body = json!({"schema": schema(slug, true)}).to_string();
+        let (app, uri) = (app.clone(), format!("/api/admin/collections/{slug}"));
+        async move { send(&app, "PUT", &uri, Some(&body)).await }
+    };
+    let cut = tokio::time::timeout(std::time::Duration::from_millis(500), put("a")).await;
+    assert!(cut.is_err(), "the first save should still be building");
+    // Its work goes on, so the second still finds no room.
+    let res = tokio::time::timeout(std::time::Duration::from_secs(10), put("b"))
+        .await
+        .expect("the second save took the first's room and waits on its build");
+    assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], tachyon_db::indexes::BUSY);
+    writer.commit().await.unwrap();
+    for _ in 0..200 {
+        let res = send(&app, "GET", "/api/admin/collections/a", None).await;
+        if res.json["schema"]["fields"][0]["unique"] == true {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the first save never finished");
 }

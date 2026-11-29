@@ -560,6 +560,195 @@ async fn schema_changes_keep_file_references(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_changed_compound_index_scopes_old_files_again(pool: PgPool) {
+    use tachyon_core::diff::Renames;
+    use tachyon_db::schema_change::apply;
+    let images = |upload: Value| -> CollectionSchema {
+        serde_json::from_value(json!({
+            "slug": "images", "upload": upload,
+            "fields": [{"name": "alt", "type": "text"}]
+        }))
+        .unwrap()
+    };
+    let c = collections::create(&pool, &images(json!({"filenameCompoundIndex": ["alt"]})))
+        .await
+        .unwrap();
+    let a = reserve(&pool, &c, "a.png", r#"["x"]"#, None).await.id;
+    let data = json!({"filename": "a.png", "alt": "x"});
+    let mut tx = pool.begin().await.unwrap();
+    documents::insert_in(
+        &mut tx,
+        c.id,
+        c.schema_version,
+        None,
+        DocCopy::Published,
+        &Prepared {
+            file: FileChange::Set(a),
+            ..Prepared::plain(data.as_object().unwrap().clone())
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let scope = async || -> String {
+        sqlx::query_scalar("SELECT scope FROM files WHERE id = $1")
+            .bind(a)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    // Without the index, every file shares one scope: a new upload is numbered against it.
+    apply(&pool, "images", &images(json!(true)), &Renames::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(scope().await, "");
+    let c = collections::get_by_slug(&pool, "images").await.unwrap();
+    assert_eq!(
+        reserve(&pool, &c, "a.png", "", None).await.filename,
+        "a-1.png"
+    );
+
+    // With it back, the file's scope is its document's values again.
+    let back = images(json!({"filenameCompoundIndex": ["alt"]}));
+    apply(&pool, "images", &back, &Renames::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(scope().await, r#"["x"]"#);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_compound_index_cant_merge_two_files_of_one_name(pool: PgPool) {
+    use tachyon_core::diff::Renames;
+    use tachyon_db::schema_change::{ChangeError, apply};
+    let images = |upload: Value| -> CollectionSchema {
+        serde_json::from_value(json!({
+            "slug": "images", "upload": upload,
+            "fields": [{"name": "alt", "type": "text"}, {"name": "tag", "type": "text"}]
+        }))
+        .unwrap()
+    };
+    let both = images(json!({"filenameCompoundIndex": ["alt", "tag"]}));
+    let c = collections::create(&pool, &both).await.unwrap();
+    let mut docs = Vec::new();
+    for (name, alt, tag) in [
+        ("a.png", "x", "1"),
+        ("a.png", "x", "2"),
+        ("b.png", "y", "1"),
+    ] {
+        let scope = json!([alt, tag]).to_string();
+        let f = reserve(&pool, &c, name, &scope, None).await.id;
+        let data = json!({"filename": name, "alt": alt, "tag": tag});
+        let mut tx = pool.begin().await.unwrap();
+        let doc = documents::insert_in(
+            &mut tx,
+            c.id,
+            c.schema_version,
+            None,
+            DocCopy::Published,
+            &Prepared {
+                file: FileChange::Set(f),
+                ..Prepared::plain(data.as_object().unwrap().clone())
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+        tx.commit().await.unwrap();
+        docs.push((doc, f));
+    }
+    let scopes = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT scope FROM files ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    let before = scopes().await;
+
+    // Narrowed or dropped, the index would leave two documents serving `a.png`.
+    let narrow = images(json!({"filenameCompoundIndex": ["alt"]}));
+    for to in [&narrow, &images(json!(true))] {
+        // The preview says so before anything is applied.
+        let p = tachyon_db::schema_change::preview(&pool, "images", to, &Renames::new())
+            .await
+            .unwrap();
+        assert_eq!(p.name_clashes, ["a.png"]);
+        let refused = apply(&pool, "images", to, &Renames::new(), true).await;
+        match refused {
+            // Its own kind of refusal: no retry would change the answer.
+            Err(ChangeError::NameClashes(names)) => assert_eq!(names, ["a.png"]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(scopes().await, before, "nothing changes");
+    }
+
+    // A trashed document's file is renumbered when it comes back, so it doesn't clash.
+    documents::delete(&pool, c.id, docs[1].0).await.unwrap();
+    apply(&pool, "images", &narrow, &Renames::new(), true)
+        .await
+        .unwrap();
+    let scope: String = sqlx::query_scalar("SELECT scope FROM files WHERE id = $1")
+        .bind(docs[0].1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(scope, r#"["x"]"#);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_compound_index_cant_merge_a_documents_original_with_its_own_size(pool: PgPool) {
+    use tachyon_core::diff::Renames;
+    let images = |upload: Value| -> CollectionSchema {
+        serde_json::from_value(json!({
+            "slug": "images", "upload": upload, "versions": {"drafts": true},
+            "fields": [{"name": "alt", "type": "text"}]
+        }))
+        .unwrap()
+    };
+    let c = collections::create(&pool, &images(json!({"filenameCompoundIndex": ["alt"]})))
+        .await
+        .unwrap();
+    // The published file has a size named as the draft's original, in another scope.
+    let a = reserve(&pool, &c, "a.png", r#"["x"]"#, None).await.id;
+    sqlx::query("UPDATE files SET names = ARRAY['a.png', 'b.png'] WHERE id = $1")
+        .bind(a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let data = json!({"filename": "a.png", "alt": "x"});
+    let mut tx = pool.begin().await.unwrap();
+    let doc = documents::insert_in(
+        &mut tx,
+        c.id,
+        c.schema_version,
+        None,
+        DocCopy::Draft,
+        &Prepared {
+            file: FileChange::Set(a),
+            ..Prepared::plain(data.as_object().unwrap().clone())
+        },
+        None,
+    )
+    .await
+    .unwrap()
+    .id;
+    tx.commit().await.unwrap();
+    publish(&pool, &c, doc).await;
+    let b = reserve(&pool, &c, "b.png", "[null]", Some(doc)).await;
+    assert_eq!(b.filename, "b.png");
+    set_draft_file(&pool, &c, doc, b.id).await;
+
+    // One scope, and the route would serve the draft's original for the published size.
+    let p =
+        tachyon_db::schema_change::preview(&pool, "images", &images(json!(true)), &Renames::new())
+            .await
+            .unwrap();
+    assert_eq!(p.name_clashes, ["b.png"]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn many_clashes_take_the_next_number(pool: PgPool) {
     let c = seed(&pool).await;
     for n in 0..50 {
@@ -754,6 +943,16 @@ async fn a_restored_file_is_renumbered_on_a_clash(pool: PgPool) {
         (f.filename.as_str(), f.names.clone()),
         ("a-1.png", vec!["a-1.png".to_owned()])
     );
+    // Its object stays under the old key, which a cleanup of that key must keep.
+    assert!(f.key.ends_with("/a.png"), "{}", f.key);
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        files::key_in_use_in(&mut tx, "default", &f.key)
+            .await
+            .unwrap(),
+        "the renamed original's object is still served"
+    );
+    drop(tx);
     let (published, draft): (Value, Value) =
         sqlx::query_as("SELECT published, draft FROM documents WHERE id = $1")
             .bind(doc)
