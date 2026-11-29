@@ -952,9 +952,9 @@ pub struct LinkReads<'a> {
 /// A link path with every list index as `0`, in SQL (see `path_shape`).
 const SHAPE: &str = r"regexp_replace(rel.field_path, '(^|\.)[0-9]+(?=\.|$)', '\10', 'g')";
 
-/// ` FROM … WHERE … ORDER BY …`: the links to document `to` from live documents, in
-/// `documents::references` order, that `read` lets the caller see and that aren't at
-/// or inside a `hidden` (collection slug, `path_shape`) pair.
+/// ` FROM … WHERE … ORDER BY …`: the links to document `to` from other live documents,
+/// newest linking document first, then by path and copy, that `read` lets the caller see
+/// and that aren't at or inside a `hidden` (collection slug, `path_shape`) pair.
 fn push_references(
     qb: &mut QueryBuilder<Postgres>,
     to: Uuid,
@@ -1043,12 +1043,13 @@ pub async fn reference_shapes(
     Ok(qb.build_query_as().fetch_all(db).await?)
 }
 
-/// A page of the links to document `to` from live documents, in `documents::references`
-/// order, keeping only what the caller may see: a link held in a published copy where
-/// `read.published` reads that document, in a draft where `read.drafts` does (as
-/// `get_many_readable` judges either), and never one at or inside a `hidden`
-/// (collection slug, `path_shape`) pair. The database pages, so a document with millions of links costs a
-/// page; `true` when another page follows.
+/// A page of the links to document `to` (see `push_references`), keeping only what the
+/// caller may see: a link held in a published copy where `read.published` reads that
+/// document, in a draft where `read.drafts` does (as `get_many_readable` judges either),
+/// and never one at or inside a `hidden` (collection slug, `path_shape`) pair. A rich
+/// text link's index in its path counts links the caller can't see too. The database
+/// pages, so a document with millions of links costs a page; `true` when another page
+/// follows.
 pub async fn references_readable(
     db: impl sqlx::PgExecutor<'_>,
     to: Uuid,

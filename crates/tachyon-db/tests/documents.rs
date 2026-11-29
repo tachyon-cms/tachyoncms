@@ -245,7 +245,13 @@ async fn linked_documents_cannot_be_deleted_until_unlinked(pool: PgPool) {
         Err(DbError::Referenced(1))
     ));
 
-    let refs = documents::references(&pool, ann.id, &[DocCopy::Published, DocCopy::Draft])
+    let published = std::collections::HashMap::from([(posts, Readable::published(None))]);
+    let drafts = std::collections::HashMap::new();
+    let read = query::LinkReads {
+        published: &published,
+        drafts: &drafts,
+    };
+    let (refs, _) = query::references_readable(&pool, ann.id, &read, &[], 10, 0)
         .await
         .unwrap();
     assert_eq!(refs.len(), 1);
