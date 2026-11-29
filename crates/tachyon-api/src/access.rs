@@ -1573,7 +1573,7 @@ pub(crate) async fn report(
         if c.schema.slug == USERS && !users {
             // What a rule trusts, editing their own profile won't change.
             let fields = a["fields"].as_object_mut().expect("a map");
-            for name in crate::auth::users::rule_fields(access.schemas(), c) {
+            for name in crate::auth::users::rule_fields(access.schemas(), c, &caller) {
                 let Some(f) = fields.get_mut(&name) else {
                     continue;
                 };

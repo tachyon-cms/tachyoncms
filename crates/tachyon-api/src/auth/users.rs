@@ -8,7 +8,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use serde_json::{Map, Value};
-use tachyon_core::access::{Caller, lets_through_as_far};
+use tachyon_core::access::{Caller, field_allows, lets_through_as_far};
 use tachyon_core::auth::{Abilities, Action, Decision, check_password};
 use tachyon_core::validate::Mode;
 use tachyon_core::{FieldError, is_email, merged, validate_document};
@@ -151,7 +151,7 @@ async fn guard_account(
     }
     let me = principal.require()?;
     let users = any_collection(state, auth::USERS)?;
-    let trusted = rule_fields(&state.schemas, &users);
+    let trusted = rule_fields(&state.schemas, &users, &caller_of(principal));
     if trusted.is_empty() || account.user_id == me.user_id {
         return Ok(());
     }
@@ -212,11 +212,13 @@ async fn may_assign(
     Ok(())
 }
 
-/// The profile fields an access rule reads as `$user.<name>` that have no update rule of
-/// their own: only an Admin sets them freely (`refuse_rule_fields`).
+/// The profile fields an access rule reads as `$user.<name>`, other than those whose own
+/// update rule lets `caller` change them (the schema author's choice): only an Admin sets
+/// them freely (`refuse_rule_fields`) or reaches accounts holding any value (`guard_account`).
 pub(crate) fn rule_fields(
     schemas: &crate::schemas::Schemas,
     users: &tachyon_db::collections::Collection,
+    caller: &Caller,
 ) -> Vec<String> {
     let read = crate::access::profile_fields(schemas);
     users
@@ -224,7 +226,10 @@ pub(crate) fn rule_fields(
         .data()
         .iter()
         .filter(|f| read.contains(&f.name))
-        .filter(|f| f.access.as_ref().is_none_or(|a| a.update.is_none()))
+        .filter(|f| {
+            let own_rule = f.access.as_ref().is_some_and(|a| a.update.is_some());
+            !own_rule || !field_allows(f, Action::Update, caller)
+        })
         .map(|f| f.name.clone())
         .collect()
 }
@@ -269,7 +274,7 @@ async fn refuse_rule_fields(
     if is_admin(principal) {
         return Ok(());
     }
-    let sent: Vec<String> = rule_fields(&state.schemas, users)
+    let sent: Vec<String> = rule_fields(&state.schemas, users, &caller_of(principal))
         .into_iter()
         .filter(|name| profile.get(name).is_some())
         .collect();

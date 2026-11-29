@@ -1051,3 +1051,16 @@ async fn an_empty_trusted_value_is_no_value(pool: PgPool) {
         assert_eq!(res.status, 200, "{body}: {}", res.json);
     }
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_trusted_field_with_its_own_rule_still_guards_its_account(pool: PgPool) {
+    // Viewers may set their own team; an Admin put Bob, a manager, on red.
+    let team = json!({"name": "team", "type": "text", "access": {"update": {"role": "viewer"}}});
+    let (admin, hal) = teams_with(&pool, json!({"team": "$user.team"}), team).await;
+    let bob = add_user(&pool, "bob@example.com", "manager").await;
+    let bob = format!("/api/users/{bob}");
+    let res = send(&admin, "PATCH", &bob, Some(r#"{"team": "red"}"#)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let reset = json!({"password": "a takeover passphrase"}).to_string();
+    assert_problem(&send(&hal, "PATCH", &bob, Some(&reset)).await, 403);
+}
