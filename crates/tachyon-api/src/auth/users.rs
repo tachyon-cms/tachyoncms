@@ -160,7 +160,7 @@ async fn may_assign(
 }
 
 /// The profile fields an access rule reads as `$user.<name>` that have no update rule of
-/// their own: only those who manage users change them.
+/// their own: only an Admin sets them freely (`refuse_rule_fields`).
 pub(crate) fn rule_fields(
     schemas: &crate::schemas::Schemas,
     users: &tachyon_db::collections::Collection,
@@ -176,17 +176,41 @@ pub(crate) fn rule_fields(
         .collect()
 }
 
-/// Refuses someone who doesn't manage users changing a profile field an access rule
-/// reads as `$user.<name>`: the rule trusts it. A field whose own update rule allows the
-/// caller (`refuse_fields` has checked it) is the schema author's choice to let them.
-fn refuse_rule_fields(
+/// Refuses someone who isn't an Admin setting a profile field an access rule reads as
+/// `$user.<name>` (the rule trusts it) to anything but what their own profile holds, or
+/// nothing: a team lead may add people to their own team, never to another. A field whose
+/// own update rule allows the caller (`refuse_fields` has checked it) is the schema
+/// author's choice to let them.
+async fn refuse_rule_fields(
     state: &AppState,
+    principal: &Principal,
     users: &tachyon_db::collections::Collection,
     profile: &Value,
 ) -> Result<(), ApiError> {
-    let names: Vec<String> = rule_fields(&state.schemas, users)
+    if is_admin(principal) {
+        return Ok(());
+    }
+    let sent: Vec<String> = rule_fields(&state.schemas, users)
         .into_iter()
         .filter(|name| profile.get(name).is_some())
+        .collect();
+    if sent.is_empty() {
+        return Ok(());
+    }
+    let me = principal.require()?;
+    let mine = match documents::get(&state.pool, users.id, me.user_id, DocCopy::Published).await {
+        Ok(doc) => doc.data.0,
+        Err(tachyon_db::DbError::NotFound) => Map::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let held = |name: &str, v: &Value| match (v, mine.get(name)) {
+        (Value::Null, _) => true,
+        (Value::Array(items), Some(Value::Array(own))) => items.iter().all(|i| own.contains(i)),
+        (v, own) => own == Some(v),
+    };
+    let names: Vec<String> = sent
+        .into_iter()
+        .filter(|name| !held(name, &profile[name]))
         .map(|name| format!("`{name}`"))
         .collect();
     if names.is_empty() {
@@ -354,6 +378,7 @@ pub(crate) async fn create(
             Some(&doc),
         ));
     }
+    refuse_rule_fields(&state, &principal, &users, &profile).await?;
     may_assign(&state, &principal, None, &role).await?;
     check_new_password(&state, "password", &password, &email).await?;
     let targets = link_targets(&state, &users).await?;
@@ -417,9 +442,7 @@ pub(crate) async fn update(
             Some(&stored),
             Mode::Full,
         )?;
-        if !admin {
-            refuse_rule_fields(&state, &users, &profile)?;
-        }
+        refuse_rule_fields(&state, &principal, &users, &profile).await?;
         Some(stored)
     } else {
         None
