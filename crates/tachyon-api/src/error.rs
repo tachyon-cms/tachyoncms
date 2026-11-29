@@ -52,6 +52,15 @@ pub enum ApiError {
     Internal(String),
 }
 
+/// `errors` as sent: at most `MAX_ERRORS` and a word that more were left out, whatever
+/// built them. Those hidden already were capped by what the caller sees; this caps the rest
+/// alike, and leaves an answer capped already as it was.
+fn capped(errors: Vec<tachyon_core::FieldError>) -> Vec<tachyon_core::FieldError> {
+    let mut out = tachyon_core::validate::Errors::all();
+    out.again(errors);
+    out.finish()
+}
+
 impl From<DbError> for ApiError {
     fn from(e: DbError) -> Self {
         match e {
@@ -160,7 +169,7 @@ impl ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Validation failed",
                 None,
-                Some(e),
+                Some(capped(e)),
             ),
             Self::Internal(cause) => {
                 tracing::error!(%cause, "internal error");
@@ -225,6 +234,43 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::*;
     use sqlx::PgPool;
+
+    #[tokio::test]
+    async fn a_long_list_of_errors_is_sent_capped() {
+        let e = |i: usize| tachyon_core::FieldError {
+            path: format!("links.{i}"),
+            message: "doesn't match any document in the related collection".into(),
+        };
+        let body = |errors| async {
+            let res = ApiError::Validation(errors).into_response();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["errors"].clone()
+        };
+        let got = body((0..3_000).map(e).collect()).await;
+        let max = tachyon_core::validate::MAX_ERRORS;
+        assert_eq!(got.as_array().unwrap().len(), max + 1);
+        assert_eq!(got[max - 1]["path"], format!("links.{}", max - 1));
+        assert_eq!(
+            got[max],
+            json!({"path": "", "message": "and more errors, not listed"})
+        );
+        // A short one, or one capped already, is sent as it is.
+        let short: Vec<_> = (0..3).map(e).collect();
+        assert_eq!(body(short.clone()).await, json!(short));
+        let mut capped = (0..3_000).map(e).collect::<Vec<_>>();
+        capped.truncate(max);
+        capped.push(tachyon_core::FieldError {
+            path: String::new(),
+            message: "and more errors, not listed".into(),
+        });
+        capped.push(tachyon_core::FieldError {
+            path: String::new(),
+            message: tachyon_core::validate::HIDDEN_ERRORS.into(),
+        });
+        assert_eq!(body(capped.clone()).await, json!(capped));
+    }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_deadlock_says_try_again(pool: PgPool) {
