@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH served AS (\n               SELECT s.scope, d.id AS doc, f.id AS file, n = f.filename AS original, n\n               FROM unnest($3::uuid[], $4::text[]) AS s(id, scope)\n               JOIN files f ON f.tenant_id = $1 AND f.collection_id = $2 AND f.id = s.id\n                   AND f.state = 'live'\n               JOIN documents d ON d.tenant_id = $1 AND d.deleted_at IS NULL\n                   AND (d.published_file = f.id OR d.draft_file = f.id),\n               unnest(f.names || f.filename) n)\n           SELECT DISTINCT a.n AS \"n!\" FROM served a\n           JOIN served b ON b.scope = a.scope AND b.n = a.n AND b.file <> a.file\n               AND (b.doc <> a.doc OR b.original <> a.original)\n           ORDER BY 1 LIMIT 10",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e51b396c564ca2921800e3f672d906b9cfcec1cee4374631ea62add16caf2c8b"
+}

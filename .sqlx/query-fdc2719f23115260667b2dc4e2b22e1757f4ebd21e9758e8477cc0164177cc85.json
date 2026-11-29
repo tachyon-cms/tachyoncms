@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT key, names FROM files\n           WHERE tenant_id = $1 AND storage = $2 AND state <> 'gone'\n             AND starts_with(key, $3 || '/') AND strpos(substr(key, length($3) + 2), '/') = 0\n           ORDER BY id FOR SHARE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "names",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "names"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "fdc2719f23115260667b2dc4e2b22e1757f4ebd21e9758e8477cc0164177cc85"
+}

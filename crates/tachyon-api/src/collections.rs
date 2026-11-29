@@ -473,6 +473,13 @@ fn change_error(e: ChangeError) -> ApiError {
             preview: json!(*p),
         },
         ChangeError::PendingDrafts(message) => ApiError::Conflict(message),
+        ChangeError::NameClashes(names) => {
+            let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+            ApiError::Conflict(format!(
+                "upload.filenameCompoundIndex: with this change, documents would share the file names {}; replace or delete the files that share each name first",
+                names.join(", ")
+            ))
+        }
         ChangeError::Db(e) => e.into(),
     }
 }
