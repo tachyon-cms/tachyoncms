@@ -618,22 +618,37 @@ impl Prebuilt {
     /// For a change whose commit failed, which may have committed all the same with only
     /// its answer lost: lets the locks go, keeping what was built, then reconciles each
     /// collection built for and sweeps orphans. Both go by what's stored, so the indexes
-    /// stay exactly if the change did.
+    /// stay exactly if the change did. A commit still under way on a server that hasn't
+    /// yet seen its connection go may land after that, so it's all done again once more
+    /// after `SETTLE_AGAIN`, which builds an index such a commit needs.
     pub async fn settle(mut self, pool: &PgPool) {
         let collections = std::mem::take(&mut self.collections);
         self.keep();
-        for id in collections {
-            match crate::indexes::reconcile_indexes(pool, id).await {
-                // A new collection whose create didn't commit: its indexes are orphans.
-                Ok(()) | Err(DbError::NotFound) => {}
-                Err(error) => {
-                    tracing::warn!(%error, collection = %id, "couldn't reconcile indexes after a failed commit");
-                }
+        reconcile_after_failed_commit(pool, &collections).await;
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(SETTLE_AGAIN).await;
+            reconcile_after_failed_commit(&pool, &collections).await;
+        });
+    }
+}
+
+/// How long after a failed commit `Prebuilt::settle` reconciles a second time: past the
+/// time a server takes to finish, or abort, a commit whose client has gone.
+const SETTLE_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn reconcile_after_failed_commit(pool: &PgPool, collections: &[Uuid]) {
+    for &id in collections {
+        match crate::indexes::reconcile_indexes(pool, id).await {
+            // A new collection whose create didn't commit: its indexes are orphans.
+            Ok(()) | Err(DbError::NotFound) => {}
+            Err(error) => {
+                tracing::warn!(%error, collection = %id, "couldn't reconcile indexes after a failed commit");
             }
         }
-        if let Err(error) = crate::indexes::drop_orphans(pool).await {
-            tracing::warn!(%error, "couldn't sweep orphaned indexes after a failed commit");
-        }
+    }
+    if let Err(error) = crate::indexes::drop_orphans(pool).await {
+        tracing::warn!(%error, "couldn't sweep orphaned indexes after a failed commit");
     }
 }
 
