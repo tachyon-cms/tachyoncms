@@ -45,6 +45,8 @@ pub(crate) const INLINE_ROWS: i64 = 2_000;
 /// The jobs a change and a preview too big for their request become.
 pub(crate) const SCHEMA_CHANGE: &str = "schema_change";
 pub(crate) const SCHEMA_PREVIEW: &str = "schema_preview";
+/// A new collection whose indexes take too long to build inside its request.
+pub(crate) const SCHEMA_CREATE: &str = "schema_create";
 
 fn to_json(c: &Collection) -> Value {
     json!({ "id": c.id, "schemaVersion": c.schema_version, "schema": c.schema.to_compact_json() })
@@ -157,6 +159,27 @@ pub fn check_upload(limits: &UploadLimits, schema: &CollectionSchema) -> Result<
     Ok(())
 }
 
+/// Runs a schema save, and the reconcile after it, on a task of its own holding `room`
+/// (see `Schemas::write`): a request cut short leaves both running, and the room taken,
+/// until they're done.
+async fn in_room<T: Send + 'static>(
+    room: tokio::sync::OwnedSemaphorePermit,
+    work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(async move {
+        let _room = room;
+        work.await
+    })
+    .await
+    .unwrap_or_else(|e| match e.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        // Only a runtime shutting down cancels it.
+        Err(_) => Err(ApiError::Internal(
+            "the schema change was stopped as the server shut down".into(),
+        )),
+    })
+}
+
 /// Logged here so the cause survives even if the reload after it fails too.
 fn log_index_failure(indexed: &Result<(), tachyon_db::DbError>, slug: &str) {
     if let Err(error) = indexed {
@@ -245,16 +268,62 @@ pub async fn create(
     State(state): State<AppState>,
     principal: Principal,
     body: Result<Json<Value>, JsonRejection>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+) -> Result<Response, ApiError> {
     authorize(&principal, Action::Schemas, "")?;
     let body = json_body(body)?;
     let schema = parse_schema(&body)?;
+    check_create(&state, &schema).await?;
+    let inline = schema_change::create_inline(&state.pool, &schema, state.inline_rows).await?;
+    let req = ChangeRequest {
+        schema: body,
+        renames: Renames::new(),
+        confirm: false,
+    };
+    let queued = queue(
+        &state,
+        &principal,
+        SCHEMA_CREATE,
+        &schema.slug,
+        &req,
+        inline,
+    )
+    .await?;
+    if let Some(queued) = queued {
+        return Ok(queued);
+    }
+    let room = state.schemas.write().await?;
+    let (pool, new) = (state.pool.clone(), schema.clone());
+    let (created, indexed) = in_room(room, async move {
+        let created = schema_change::create(&pool, &new)
+            .await
+            .map_err(change_error)?;
+        // The schema is saved either way, so serve it even if its indexes failed to build.
+        let indexed = reconcile_indexes(&pool, created.id).await;
+        Ok((created, indexed))
+    })
+    .await?;
+    log_index_failure(&indexed, &schema.slug);
+    state.schemas.reload(&state.pool).await?;
+    indexed?;
+    Ok((StatusCode::CREATED, Json(to_json(&created))).into_response())
+}
+
+/// What the create route checks before making `schema`, which its job checks again.
+async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(), ApiError> {
     if schema.slug == tachyon_db::auth::USERS {
         return Err(ApiError::Conflict(
             "users is built in; change its fields with PUT /api/admin/collections/users".into(),
         ));
     }
-    let world = saved(&state, &schema)?;
+    // The folders slug is the system's, which says so before saying it's taken.
+    tachyon_db::folders::check_folders_schema(schema, true).map_err(schema_error)?;
+    // Before any job is queued, which would build its indexes only to find the slug taken.
+    match collections::get_by_slug(&state.pool, &schema.slug).await {
+        Ok(_) => return Err(DbError::Conflict(format!("collection `{}`", schema.slug)).into()),
+        Err(DbError::NotFound) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let world = saved(state, schema)?;
     for target in world[0].relation_targets() {
         let ok = (target == schema.slug && schema.kind != CollectionKind::Block)
             || world
@@ -267,16 +336,7 @@ pub async fn create(
         }
     }
     check_virtuals(&world)?;
-    check_rules(&state, &world).await?;
-    let created = schema_change::create(&state.pool, &schema)
-        .await
-        .map_err(change_error)?;
-    // The schema is saved either way, so serve it even if its indexes failed to build.
-    let indexed = reconcile_indexes(&state.pool, created.id).await;
-    log_index_failure(&indexed, &schema.slug);
-    state.schemas.reload(&state.pool).await?;
-    indexed?;
-    Ok((StatusCode::CREATED, Json(to_json(&created))))
+    check_rules(state, &world).await
 }
 
 pub async fn get_one(
@@ -430,7 +490,8 @@ pub async fn preview(
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_dependents(&world)?;
     check_rules(&state, &world).await?;
-    if let Some(queued) = queue(&state, &principal, SCHEMA_PREVIEW, &slug, &req).await? {
+    let inline = schema_change::inline(&state.pool, &slug, None, state.inline_rows).await?;
+    if let Some(queued) = queue(&state, &principal, SCHEMA_PREVIEW, &slug, &req, inline).await? {
         return Ok(queued);
     }
     let p = schema_change::preview(&state.pool, &slug, &schema, &req.renames)
@@ -452,22 +513,35 @@ pub async fn update(
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_dependents(&world)?;
     check_rules(&state, &world).await?;
-    if let Some(queued) = queue(&state, &principal, SCHEMA_CHANGE, &slug, &req).await? {
+    let inline =
+        schema_change::inline(&state.pool, &slug, Some(&schema), state.inline_rows).await?;
+    if let Some(queued) = queue(&state, &principal, SCHEMA_CHANGE, &slug, &req, inline).await? {
         return Ok(queued);
     }
-    let (c, p) = schema_change::apply(&state.pool, &slug, &schema, &req.renames, req.confirm)
-        .await
-        .map_err(change_error)?;
-    let indexed = reconcile_indexes(&state.pool, c.id).await;
+    let room = state.schemas.write().await?;
+    let (pool, at, new, renames) = (
+        state.pool.clone(),
+        slug.clone(),
+        schema.clone(),
+        req.renames.clone(),
+    );
+    let (c, p, indexed) = in_room(room, async move {
+        let (c, p) = schema_change::apply(&pool, &at, &new, &renames, req.confirm)
+            .await
+            .map_err(change_error)?;
+        let indexed = reconcile_indexes(&pool, c.id).await;
+        Ok((c, p, indexed))
+    })
+    .await?;
     log_index_failure(&indexed, &slug);
     state.schemas.reload(&state.pool).await?;
     indexed?;
     Ok(Json(json!({ "collection": to_json(&c), "preview": p })).into_response())
 }
 
-/// Queues a change or preview too big to run inside its request (over
-/// `AppState::inline_rows`) as a `kind` job, and answers 202 with it; `None` when it's small
-/// enough to run here. A schema has one such job at a time. A second is a 409, never a
+/// Queues a change, preview or create too big to run inside its request (not `inline`, see
+/// `schema_change::inline`) as a `kind` job, and answers 202 with it; `None` when it's
+/// small enough to run here. A schema has one such job at a time. A second is a 409, never a
 /// replacement: dropping an admin's change unseen is worse than asking them to wait.
 async fn queue(
     state: &AppState,
@@ -475,9 +549,10 @@ async fn queue(
     kind: &str,
     slug: &str,
     req: &ChangeRequest,
+    inline: bool,
 ) -> Result<Option<Response>, ApiError> {
     let key = format!("schema:{slug}");
-    if schema_change::rows(&state.pool, slug).await? <= state.inline_rows {
+    if inline {
         // Small enough to run here, but not ahead of a change already waiting (Ruling P1-3).
         return match jobs::pending_key(&state.pool, &key).await? {
             Some(id) => Err(already_queued(slug, id)),
@@ -577,7 +652,9 @@ pub async fn job(
     let Path(id) = path.map_err(|_| ApiError::NotFound)?;
     let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
     match jobs::status(&state.pool, id).await? {
-        Some(s) if s.kind == SCHEMA_CHANGE || s.kind == SCHEMA_PREVIEW => Ok(Json(job_json(&s)?)),
+        Some(s) if [SCHEMA_CHANGE, SCHEMA_PREVIEW, SCHEMA_CREATE].contains(&s.kind.as_str()) => {
+            Ok(Json(job_json(&s)?))
+        }
         _ => Err(ApiError::NotFound),
     }
 }
@@ -646,7 +723,8 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         failed(job, e, retry)
     };
     let change = |e: ChangeError| {
-        let retry = matches!(e, ChangeError::Db(_));
+        // A slug taken meanwhile stays taken: running again would only rebuild the indexes.
+        let retry = matches!(e, ChangeError::Db(ref d) if !matches!(d, DbError::Conflict(_)));
         failed(job, change_error(e), retry)
     };
     let db = |e: DbError| failed(job, e.into(), true);
@@ -662,10 +740,15 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         })?;
     authorize(&principal, Action::Schemas, "").map_err(api)?;
     let schema = parse_schema(&req.schema).map_err(api)?;
-    let world = saved(state, &schema).map_err(api)?;
-    check_virtuals(&world).map_err(api)?;
-    check_dependents(&world).map_err(api)?;
-    check_rules(state, &world).await.map_err(api)?;
+    let creating = job.kind == SCHEMA_CREATE;
+    if creating {
+        check_create(state, &schema).await.map_err(api)?;
+    } else {
+        let world = saved(state, &schema).map_err(api)?;
+        check_virtuals(&world).map_err(api)?;
+        check_dependents(&world).map_err(api)?;
+        check_rules(state, &world).await.map_err(api)?;
+    }
 
     // A run that lost the job stops (see `crate::jobs`): the run that took it is the one
     // that counts, and this one couldn't complete anyway.
@@ -681,13 +764,14 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
                 slug,
                 schema: &schema,
                 renames: &req.renames,
-                new: false,
+                new: creating,
             };
             schema_change::prebuild(&state.pool, &[save])
                 .await
                 .map_err(db)?
         }
     };
+    let mut committing = false;
     let committed = async {
         let (mut tx, result, changed) = if job.kind == SCHEMA_PREVIEW {
             let p = schema_change::preview(&state.pool, slug, &schema, &req.renames)
@@ -698,6 +782,12 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
             }
             let tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
             (tx, json!(p), None)
+        } else if creating {
+            let mut tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
+            let c = schema_change::create_in(&mut tx, &schema, &built)
+                .await
+                .map_err(change)?;
+            (tx, to_json(&c), Some(c.id))
         } else {
             let mut tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
             let (c, p) = schema_change::apply_in(&mut tx, slug, &schema, &req.renames, req.confirm)
@@ -717,6 +807,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
             tx.rollback().await.map_err(|e| db(e.into()))?;
             return Ok(None);
         }
+        committing = true;
         tx.commit().await.map_err(|e| db(e.into()))?;
         Ok(Some(changed))
     }
@@ -729,6 +820,11 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         Ok(None) => {
             built.discard().await;
             return Ok(());
+        }
+        // It may have committed all the same, its answer lost with the connection.
+        Err(e) if committing => {
+            built.settle(&state.pool).await;
+            return Err(e);
         }
         Err(e) => {
             built.discard().await;

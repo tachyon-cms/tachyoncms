@@ -429,6 +429,136 @@ async fn a_shared_block_counts_the_documents_it_reaches(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_index_on_a_big_documents_table_is_built_on_a_worker(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "posts", 1).await;
+    collection(&app, "archive", 0).await;
+    // Every collection shares `documents`, so building any index scans all of these.
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         SELECT gen_random_uuid(), $1, id, 'published', '{}'
+         FROM collections, generate_series(1, $2) WHERE schema->>'slug' = 'archive'",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(ROWS as i32 * 50)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // `posts` is small, so a change building nothing still runs inline, and so does a
+    // preview of one building an index.
+    let res = call(&app, "PUT", "/api/admin/collections/posts", rename("posts")).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let unique = json!({"schema": {"slug": "posts", "fields": [
+        {"name": "headline", "type": "text", "unique": true}, {"name": "summary", "type": "textarea"}
+    ]}});
+    let res = call(
+        &app,
+        "POST",
+        "/api/admin/collections/posts/preview",
+        unique.clone(),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = call(&app, "PUT", "/api/admin/collections/posts", unique).await;
+    let (_, job) = queued(&res);
+    assert_eq!(job["kind"], "schema_change");
+}
+
+/// An `archive` collection holding more documents than an index build may scan inline.
+async fn big_documents_table(app: &Router, pool: &PgPool) {
+    collection(app, "archive", 0).await;
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         SELECT gen_random_uuid(), $1, id, 'published', '{}'
+         FROM collections, generate_series(1, $2) WHERE schema->>'slug' = 'archive'",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(ROWS as i32 * 50)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn creating_a_taken_slug_on_a_big_database_is_refused_at_once(pool: PgPool) {
+    let app = admin(&pool).await;
+    big_documents_table(&app, &pool).await;
+    let unique =
+        json!({"slug": "archive", "fields": [{"name": "path", "type": "text", "unique": true}]});
+    let res = call(&app, "POST", "/api/admin/collections", unique).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], "collection `archive` already exists");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_create_whose_slug_is_taken_meanwhile_fails_without_retrying(pool: PgPool) {
+    let app = admin(&pool).await;
+    big_documents_table(&app, &pool).await;
+    let unique =
+        json!({"slug": "pages", "fields": [{"name": "path", "type": "text", "unique": true}]});
+    let res = call(&app, "POST", "/api/admin/collections", unique).await;
+    let (location, _) = queued(&res);
+    let taken: tachyon_core::CollectionSchema =
+        serde_json::from_value(json!({"slug": "pages", "fields": []})).unwrap();
+    tachyon_db::collections::create(&pool, &taken)
+        .await
+        .unwrap();
+    let _worker = worker(&pool).await;
+    let done = finished(&app, &location).await;
+    assert_eq!(done["state"], "failed", "{done}");
+    assert_eq!(done["attempts"], 1, "{done}");
+    assert_eq!(done["result"]["status"], 409, "{done}");
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE indexname LIKE 'documents_uq_%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0, "the job's index was given back");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_collection_indexed_on_a_big_documents_table_is_made_on_a_worker(pool: PgPool) {
+    let app = admin(&pool).await;
+    big_documents_table(&app, &pool).await;
+    // Building no index, it's made here as ever.
+    let plain = json!({"slug": "notes", "fields": [{"name": "title", "type": "text"}]});
+    let res = call(&app, "POST", "/api/admin/collections", plain).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+
+    let unique =
+        json!({"slug": "pages", "fields": [{"name": "path", "type": "text", "unique": true}]});
+    let res = call(&app, "POST", "/api/admin/collections", unique.clone()).await;
+    let (location, job) = queued(&res);
+    assert_eq!(job["kind"], "schema_create");
+    let res = call(&app, "POST", "/api/admin/collections", unique).await;
+    assert_problem(&res, 409);
+    let missing = send(&app, "GET", "/api/admin/collections/pages", None).await;
+    assert_eq!(missing.status, 404, "nothing made yet");
+
+    let _worker = worker(&pool).await;
+    let done = finished(&app, &location).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["result"]["schema"]["slug"], "pages", "{done}");
+    assert_eq!(done["result"]["schemaVersion"], 1, "{done}");
+    let made = send(&app, "GET", "/api/admin/collections/pages", None).await;
+    assert_eq!(made.status, 200, "{}", made.json);
+    // This server hears of the new collection from the worker's, a moment later.
+    let mut made = 0;
+    for _ in 0..200 {
+        let res = call(&app, "POST", "/api/pages", json!({"path": "/a"})).await;
+        match res.status.as_u16() {
+            404 => tokio::time::sleep(Duration::from_millis(50)).await,
+            201 if made == 0 => made += 1,
+            _ => {
+                assert_problem(&res, 422);
+                return;
+            }
+        }
+    }
+    panic!("`path` isn't unique, or `pages` never reached this server");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn an_inline_change_waits_for_a_queued_one(pool: PgPool) {
     let app = admin(&pool).await;
     collection(&app, "posts", 3).await;

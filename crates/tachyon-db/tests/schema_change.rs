@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -8,6 +10,7 @@ use tachyon_db::DocCopy;
 use tachyon_db::collections;
 use tachyon_db::documents::{self, FileChange, Prepared, Relation};
 use tachyon_db::schema_change::{ChangeError, apply, preview};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 fn schema(v: Value) -> CollectionSchema {
@@ -995,4 +998,209 @@ async fn a_new_collection_is_unique_from_its_first_write(pool: PgPool) {
         matches!(err, tachyon_db::DbError::UniqueViolation(_)),
         "{err:?}"
     );
+}
+
+/// `pool`'s database through a proxy that, once `cut` is set, passes the next `COMMIT` on
+/// but never its answer, and hangs up: the change commits, and its caller sees it fail.
+async fn cutting_pool(pool: &PgPool, cut: Arc<AtomicBool>) -> PgPool {
+    let upstream = pool.connect_options();
+    let upstream = format!("{}:{}", upstream.get_host(), upstream.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let Ok(mut server) = tokio::net::TcpStream::connect(&upstream).await else {
+                continue;
+            };
+            let cut = cut.clone();
+            tokio::spawn(async move {
+                let (mut up, mut down) = ([0u8; 8192], [0u8; 8192]);
+                loop {
+                    tokio::select! {
+                        n = client.read(&mut up) => {
+                            let Ok(n @ 1..) = n else { return };
+                            if server.write_all(&up[..n]).await.is_err() {
+                                return;
+                            }
+                            let commit = up[..n].windows(7).any(|w| w == b"COMMIT\0");
+                            if commit && cut.swap(false, Ordering::SeqCst) {
+                                // Postgres has committed once it answers; the answer is lost.
+                                let _ = server.read(&mut down).await;
+                                return;
+                            }
+                        }
+                        n = server.read(&mut down) => {
+                            let Ok(n @ 1..) = n else { return };
+                            if client.write_all(&down[..n]).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .host("127.0.0.1")
+                .port(port),
+        )
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_whose_commit_answer_is_lost_keeps_its_indexes_if_it_committed(pool: PgPool) {
+    collections::create(&pool, &posts(json!([{"name": "title", "type": "text"}])))
+        .await
+        .unwrap();
+    let cut = Arc::new(AtomicBool::new(false));
+    let cutting = cutting_pool(&pool, cut.clone()).await;
+    let unique = posts(json!([{"name": "title", "type": "text", "unique": true}]));
+    cut.store(true, Ordering::SeqCst);
+    let result = apply(&cutting, "posts", &unique, &Renames::new(), true).await;
+    assert!(result.is_err(), "the commit's answer never came");
+    assert!(!cut.load(Ordering::SeqCst), "the commit went through");
+    let stored = collections::get_by_slug(&pool, "posts").await.unwrap();
+    assert!(stored.schema.data()[0].unique, "it committed all the same");
+    assert!(
+        settled(&pool).await,
+        "an index the schema doesn't have, or the reverse"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_whose_index_is_dropped_before_it_commits_is_refused(pool: PgPool) {
+    let field = |unique: bool| json!([{"name": "t", "type": "text", "unique": unique}]);
+    let make = |slug: &str, fields: Value| schema(json!({"slug": slug, "fields": fields}));
+    let a = collections::create(&pool, &make("a", field(false)))
+        .await
+        .unwrap()
+        .id;
+    let b = collections::create(&pool, &make("b", field(false)))
+        .await
+        .unwrap()
+        .id;
+    let doc = Prepared::plain(json!({"t": "x"}).as_object().unwrap().clone());
+    let held = documents::insert(&pool, b, 1, None, &doc).await.unwrap().id;
+    // Holds `b`'s rewrite up once `a`'s part is done: a row lock, which no index build waits
+    // for.
+    let mut locker = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1 FOR UPDATE")
+        .bind(held)
+        .execute(&mut *locker)
+        .await
+        .unwrap();
+    let (unique_a, renamed_b) = (
+        make("a", field(true)),
+        make("b", json!([{"name": "u", "type": "text"}])),
+    );
+    let change = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let renames: Renames = [("t".to_owned(), "u".to_owned())].into_iter().collect();
+            let none = Renames::new();
+            let saves = [
+                tachyon_db::schema_change::Save {
+                    slug: "a",
+                    schema: &unique_a,
+                    renames: &none,
+                    new: false,
+                },
+                tachyon_db::schema_change::Save {
+                    slug: "b",
+                    schema: &renamed_b,
+                    renames: &renames,
+                    new: false,
+                },
+            ];
+            tachyon_db::schema_change::apply_all(&pool, &saves, true).await
+        })
+    };
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+               AND wait_event_type = 'Lock' AND query LIKE 'UPDATE documents%')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // As another server's reconcile would once the change's session, and its locks, died.
+    let index: String = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes WHERE indexname LIKE 'documents_uq_%'
+           AND indexdef LIKE '%' || $1 || '%'",
+    )
+    .bind(a.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let dropping = {
+        let pool = pool.clone();
+        let sql = format!("DROP INDEX CONCURRENTLY \"{index}\"");
+        tokio::spawn(async move { sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await })
+    };
+    for _ in 0..200 {
+        let valid: Option<bool> = sqlx::query_scalar(
+            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+             WHERE c.relname = $1",
+        )
+        .bind(&index)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        if valid != Some(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    locker.commit().await.unwrap();
+    let result = change.await.unwrap();
+    dropping.await.unwrap().unwrap();
+    let err = result.expect_err("committed with its unique index gone");
+    assert!(
+        matches!(&err, ChangeError::Db(tachyon_db::DbError::Refused(m)) if m.contains("`a`")),
+        "{err:?}"
+    );
+    let stored = collections::get_by_slug(&pool, "a").await.unwrap();
+    assert!(!stored.schema.data()[0].unique, "the change rolled back");
+}
+
+/// Each part of the count `schema_change::inline` makes reads an index, so it stops at its
+/// limit however big the tables are.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn deciding_where_a_change_runs_counts_by_index(pool: PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(
+        r#"EXPLAIN SELECT (SELECT count(*) FROM (SELECT 1 FROM documents
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) AND deleted_at IS NULL
+                   LIMIT $3) d)
+                + (SELECT count(*) FROM (SELECT 1 FROM documents
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) AND deleted_at IS NOT NULL
+                   LIMIT $3) t)
+                + (SELECT count(*) FROM (SELECT 1 FROM versions
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) LIMIT $3) v)"#,
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(vec![Uuid::now_v7()])
+    .bind(2_001_i64)
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    let plan = plan.join("\n");
+    for index in ["documents_live", "documents_trash", "versions_collection"] {
+        assert!(plan.contains(index), "{plan}");
+    }
 }
