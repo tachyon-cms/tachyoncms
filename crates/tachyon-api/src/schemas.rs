@@ -19,7 +19,12 @@ pub struct Schemas {
     current: ArcSwap<Snapshot>,
     /// One reload at a time, so a slow one can't store an older read over a newer one.
     reloading: tokio::sync::Mutex<()>,
+    /// Room for this server's schema saves run inside a request (see `Schemas::write`).
+    writes: tokio::sync::Semaphore,
 }
+
+/// How long a schema save waits for room before it's turned away with `indexes::BUSY`.
+const WRITE_WAIT: Duration = Duration::from_secs(5);
 
 /// Collections and globals with their shared blocks expanded, so code past the cache never
 /// sees a reference. Shared blocks have no documents, so only `raw` holds them.
@@ -58,9 +63,28 @@ impl Schemas {
         let schemas = Self {
             current: ArcSwap::from_pointee(Snapshot::default()),
             reloading: tokio::sync::Mutex::new(()),
+            writes: tokio::sync::Semaphore::new(1),
         };
         schemas.reload(pool).await?;
         Ok(schemas)
+    }
+
+    /// Lets `pool_size` connections, less what `workers` job workers can hold (three each)
+    /// and one for requests, go to schema saves inside requests: two each, as one building
+    /// a unique index holds its index session and its transaction. One at least.
+    pub(crate) fn fit_writes(&self, pool_size: u32, workers: usize) {
+        let spare = (pool_size as usize).saturating_sub(3 * workers + 1);
+        self.writes.add_permits((spare / 2).saturating_sub(1));
+    }
+
+    /// Room for one schema save inside a request, held until it's done, so saves at once
+    /// can't take the connections requests need. Turned away with `indexes::BUSY` when none
+    /// frees up soon.
+    pub(crate) async fn write(&self) -> Result<tokio::sync::SemaphorePermit<'_>, DbError> {
+        match tokio::time::timeout(WRITE_WAIT, self.writes.acquire()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(DbError::Refused(tachyon_db::indexes::BUSY.into())),
+        }
     }
 
     // NOTE: reloads every schema on any change; reload per collection if there are thousands.

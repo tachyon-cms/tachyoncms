@@ -268,9 +268,11 @@ pub async fn create(
     }
     check_virtuals(&world)?;
     check_rules(&state, &world).await?;
+    let room = state.schemas.write().await?;
     let created = schema_change::create(&state.pool, &schema)
         .await
         .map_err(change_error)?;
+    drop(room);
     // The schema is saved either way, so serve it even if its indexes failed to build.
     let indexed = reconcile_indexes(&state.pool, created.id).await;
     log_index_failure(&indexed, &schema.slug);
@@ -456,9 +458,11 @@ pub async fn update(
     if let Some(queued) = queue(&state, &principal, SCHEMA_CHANGE, &slug, &req, built).await? {
         return Ok(queued);
     }
+    let room = state.schemas.write().await?;
     let (c, p) = schema_change::apply(&state.pool, &slug, &schema, &req.renames, req.confirm)
         .await
         .map_err(change_error)?;
+    drop(room);
     let indexed = reconcile_indexes(&state.pool, c.id).await;
     log_index_failure(&indexed, &slug);
     state.schemas.reload(&state.pool).await?;
