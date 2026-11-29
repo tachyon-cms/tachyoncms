@@ -1511,9 +1511,9 @@ async fn scopes_in(
 /// The names (at most 10) two documents would serve were `collection_id`'s files `ids`
 /// given `scopes`, as `free_name` counts them: a document's own files may share their
 /// originals' or their sizes' names, not one's original and another's size. Scopes merged
-/// by a narrower index may hold one name twice. Renumbering
-/// then would move size objects, which a restore copies outside its transaction and a
-/// schema change can't, so the change is refused instead. A trashed or version-only file
+/// by a narrower index may hold one name twice. Renumbering then would move size
+/// objects, which a restore copies outside its transaction and a schema change can't, so
+/// the change is refused instead. A trashed or version-only file
 /// is numbered when it comes back, and a pending one when it's claimed.
 async fn clashes_in(
     tx: &mut PgConnection,
