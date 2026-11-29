@@ -159,7 +159,6 @@ pub fn check_upload(limits: &UploadLimits, schema: &CollectionSchema) -> Result<
     Ok(())
 }
 
-/// Logged here so the cause survives even if the reload after it fails too.
 /// Runs a schema save, and the reconcile after it, on a task of its own holding `room`
 /// (see `Schemas::write`): a request cut short leaves both running, and the room taken,
 /// until they're done.
@@ -181,6 +180,7 @@ async fn in_room<T: Send + 'static>(
     })
 }
 
+/// Logged here so the cause survives even if the reload after it fails too.
 fn log_index_failure(indexed: &Result<(), tachyon_db::DbError>, slug: &str) {
     if let Err(error) = indexed {
         tracing::warn!(%error, collection = slug, "couldn't build indexes; startup will retry");
