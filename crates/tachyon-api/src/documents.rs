@@ -847,7 +847,9 @@ pub async fn references(
     // read every field, and see every link, so they can always tell what blocks a delete.
     let judge = |slug: &str, shape: &str| {
         let from = state.schemas.get(slug);
-        (!from.is_some_and(|from| access.reads(&from, shape))).then(|| shape.to_owned())
+        hidden_prefix(shape, |p| {
+            from.as_ref().is_some_and(|from| access.reads(from, p))
+        })
     };
     let judge: Option<&Judge> = match access.caller().admin {
         true => None,
@@ -863,32 +865,36 @@ pub async fn references(
     })))
 }
 
-/// What hides a link at a path shape (`query::path_shape`) of a collection, by slug: what
-/// to leave out for it, or `None` when the caller may read it.
+/// What hides a link at a path shape (`query::path_shape`) of a collection, by slug: the
+/// start of the shape to leave out, with all inside it, or `None` when the caller may
+/// read it.
 type Judge<'a> = dyn Fn(&str, &str) -> Option<String> + Sync + 'a;
 
-/// Adds to `hidden` what `judge` hides among `shapes`; whether it added any.
+/// Adds to `hidden` what `judge` hides among `shapes`; whether it hid any. One already in
+/// `hidden` counts too: the query should have left it out, so its answer isn't trusted.
 fn hide<'s>(
     hidden: &mut Vec<(String, String)>,
     judge: &Judge,
     shapes: impl IntoIterator<Item = (&'s str, &'s str)>,
 ) -> bool {
-    let before = hidden.len();
+    let mut hid = false;
     for (slug, shape) in shapes {
         if let Some(out) = judge(slug, shape) {
+            hid = true;
             let out = (slug.to_owned(), out);
             if !hidden.contains(&out) {
                 hidden.push(out);
             }
         }
     }
-    hidden.len() > before
+    hid
 }
 
 /// A page of the links to `id` the caller may see, read through one snapshot (`conn`) so
 /// what each step finds still holds for the next. With a `judge`, the path shapes up to
-/// the page's end it hides are found first and left out of the page; a field rule reads
-/// every row of a list alike, so that's a handful of rounds, not a pass over every link.
+/// the page's end it hides are found first and left out of the page. A field rule reads
+/// every row of a list alike, and hiding a field hides all inside it, so each round
+/// hides another field and it takes a few rounds, not a pass over every link.
 async fn visible_references(
     conn: &mut sqlx::PgConnection,
     id: Uuid,
@@ -901,7 +907,7 @@ async fn visible_references(
     let Some(judge) = judge else {
         return query::references_readable(conn, id, read, &hidden, limit, offset).await;
     };
-    loop {
+    for _ in 0..ROUNDS {
         let upto = offset.saturating_add(limit).saturating_add(1);
         let shapes = query::reference_shapes(&mut *conn, id, read, &hidden, upto).await?;
         let found = shapes.iter().map(|(s, p)| (s.as_str(), p.as_str()));
@@ -912,6 +918,33 @@ async fn visible_references(
             return Ok(page);
         }
     }
+    // Out of rounds: every link left, judged here, then paged.
+    let (all, _) = query::references_readable(&mut *conn, id, read, &hidden, i64::MAX, 0).await?;
+    let mut seen = all
+        .into_iter()
+        .filter(|r| judge(&r.collection, &query::path_shape(&r.path)).is_none());
+    let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+    let take = usize::try_from(limit).unwrap_or(usize::MAX);
+    let docs: Vec<_> = seen.by_ref().skip(skip).take(take).collect();
+    Ok((docs, seen.next().is_some()))
+}
+
+/// How many rounds a references page may take finding what to leave out before it judges
+/// every link instead. Each round hides another field the caller can't read, so it takes
+/// a schema with more such fields than this, all linking here, to run out.
+const ROUNDS: usize = 16;
+
+/// The shortest start of `shape` that `reads` refuses, which hides everything inside it
+/// too; `None` when `reads` allows the whole of it.
+fn hidden_prefix(shape: &str, reads: impl Fn(&str) -> bool) -> Option<String> {
+    if reads(shape) {
+        return None;
+    }
+    let ends = shape.match_indices('.').map(|(i, _)| i);
+    ends.chain([shape.len()])
+        .map(|end| &shape[..end])
+        .find(|start| !reads(start))
+        .map(str::to_owned)
 }
 
 /// The page under `hidden`, with every link judged again whatever the query left out:
@@ -1005,6 +1038,71 @@ mod tests {
             ["open"]
         );
         assert!(!more);
+    }
+
+    /// One hidden rich text field holds links at many depths, each a shape of its own;
+    /// hiding the field hides them all at once, so the rounds don't grow with them.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_hidden_field_hides_every_shape_inside_it(pool: sqlx::PgPool) {
+        let deep: Vec<String> = (1..=40)
+            .map(|depth| format!("body{}.attrs.doc.value", ".content.0".repeat(depth)))
+            .collect();
+        let mut paths: Vec<&str> = deep.iter().map(String::as_str).collect();
+        paths.push("open");
+        let (ann, published) = linked(&pool, &paths).await;
+        let drafts = HashMap::new();
+        let read = query::LinkReads {
+            published: &published,
+            drafts: &drafts,
+        };
+        let judged = std::sync::atomic::AtomicUsize::new(0);
+        let judge = |_: &str, shape: &str| {
+            judged.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            hidden_prefix(shape, |p| p != "body" && !p.starts_with("body."))
+        };
+        let mut tx = query::snapshot(&pool).await.unwrap();
+        let (docs, more) = visible_references(&mut tx, ann, &read, Some(&judge), 3, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            docs.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["open"]
+        );
+        assert!(!more);
+        let judged = judged.into_inner();
+        assert!(judged < 10, "judged {judged} shapes");
+    }
+
+    /// What's inside a hidden field is matched by a LIKE pattern; a `_` or `%` in its name
+    /// matches only itself.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_hidden_field_hides_only_what_its_name_says(pool: sqlx::PgPool) {
+        let (ann, published) = linked(&pool, &["a_b.x", "a%.x", "aXb.x", "aYZ.x"]).await;
+        let drafts = HashMap::new();
+        let read = query::LinkReads {
+            published: &published,
+            drafts: &drafts,
+        };
+        let judge = |_: &str, shape: &str| {
+            hidden_prefix(shape, |p| !p.starts_with("a_b") && !p.starts_with("a%"))
+        };
+        let mut tx = query::snapshot(&pool).await.unwrap();
+        let (docs, _) = visible_references(&mut tx, ann, &read, Some(&judge), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            docs.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["aXb.x", "aYZ.x"]
+        );
+    }
+
+    #[test]
+    fn a_hidden_prefix_is_the_shortest_start_refused() {
+        let reads = |p: &str| !p.starts_with("a.b");
+        assert_eq!(hidden_prefix("a.b.c.d", reads).as_deref(), Some("a.b"));
+        assert_eq!(hidden_prefix("a.bc", reads).as_deref(), Some("a.bc"));
+        assert_eq!(hidden_prefix("a.c", reads), None);
+        assert_eq!(hidden_prefix("gone", |_| false).as_deref(), Some("gone"));
     }
 
     /// A live limit lowered below the wait's cap still ends the wait, a second before it.
