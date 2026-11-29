@@ -1482,18 +1482,23 @@ pub async fn rescope_in(
     let Some(new) = new.filter(|_| index(old) != index(new)) else {
         return Ok(());
     };
+    // Only the index's fields leave the database; `scope_of` formats them as an upload does.
+    let fields = new.filename_compound_index.clone().unwrap_or_default();
     let held = sqlx::query!(
         r#"SELECT f.id, coalesce(
+               (SELECT jsonb_object_agg(k, x.data->k) FROM unnest($3::text[]) k),
+               '{}') AS "data!: Json<Map<String, Value>>"
+           FROM files f, LATERAL (SELECT coalesce(
                (SELECT CASE WHEN d.draft_file = f.id THEN d.draft ELSE d.published END
                 FROM documents d
                 WHERE d.tenant_id = $1 AND (d.published_file = f.id OR d.draft_file = f.id)
                 ORDER BY d.id LIMIT 1),
                (SELECT v.data FROM versions v WHERE v.tenant_id = $1 AND v.file_id = f.id
-                ORDER BY v.created_at DESC, v.id DESC LIMIT 1),
-               '{}') AS "data!: Json<Map<String, Value>>"
-           FROM files f WHERE f.tenant_id = $1 AND f.collection_id = $2 AND f.state <> 'gone'"#,
+                ORDER BY v.created_at DESC, v.id DESC LIMIT 1)) AS data) x
+           WHERE f.tenant_id = $1 AND f.collection_id = $2 AND f.state <> 'gone'"#,
         DEFAULT_TENANT,
         collection_id,
+        &fields,
     )
     .fetch_all(&mut *tx)
     .await?;
