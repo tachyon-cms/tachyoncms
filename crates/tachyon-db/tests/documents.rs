@@ -688,3 +688,60 @@ async fn references_page_without_reading_every_link(pool: PgPool) {
     assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), seen[3..]);
     assert!(!more);
 }
+
+/// The database's path shapes are `path_shape`'s, so what one hides the other does.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn path_shapes_agree_in_sql_and_rust(pool: PgPool) {
+    use std::collections::HashMap;
+    let posts = collection(&pool, "posts").await;
+    let authors = collection(&pool, "authors").await;
+    let ann = documents::insert(&pool, authors, 1, None, &Prepared::plain(data("Ann")))
+        .await
+        .unwrap();
+    let paths = [
+        "author",
+        "links.3.author",
+        "a.12.0",
+        "a.12b.3",
+        "x.007",
+        "a..1",
+        "b1.2c",
+        "r.10",
+        "body.content.0.content.11.attrs.doc.value",
+    ];
+    let relations = paths
+        .iter()
+        .map(|p| Relation {
+            path: (*p).into(),
+            at: (*p).into(),
+            field: (*p).into(),
+            collection_id: authors,
+            id: ann.id,
+        })
+        .collect();
+    let post = Prepared {
+        relations,
+        ..Prepared::plain(data("p"))
+    };
+    documents::insert(&pool, posts, 1, None, &post)
+        .await
+        .unwrap();
+    let published = HashMap::from([(posts, Readable::published(None))]);
+    let drafts = HashMap::new();
+    let read = query::LinkReads {
+        published: &published,
+        drafts: &drafts,
+    };
+    let mut sql: Vec<String> = query::reference_shapes(&pool, ann.id, &read, &[], 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, shape)| shape)
+        .collect();
+    sql.sort();
+    let mut rust: Vec<String> = paths.iter().map(|p| query::path_shape(p)).collect();
+    rust.sort();
+    rust.dedup();
+    assert_eq!(sql, rust);
+    assert!(rust.contains(&"links.0.author".to_owned()), "{rust:?}");
+}
