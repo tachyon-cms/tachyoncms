@@ -1471,7 +1471,7 @@ pub async fn key_in_use_in(
 /// Inside the schema change that takes upload collection `collection_id` from `old` to
 /// `new`, scopes its files again when their `filenameCompoundIndex` changes, from the
 /// document copy holding each, or else its newest version: each is numbered against the
-/// files a new upload is.
+/// files a new upload is. Refused when two documents would then serve one name.
 pub async fn rescope_in(
     tx: &mut PgConnection,
     collection_id: Uuid,
@@ -1514,6 +1514,32 @@ pub async fn rescope_in(
     )
     .execute(&mut *tx)
     .await?;
+    // Scopes merged by a narrower index may hold one name twice. Renumbering here would
+    // move size objects, which a restore copies outside its transaction and a schema
+    // change can't, so the change is refused instead. A trashed or version-only file is
+    // numbered when it comes back, and a pending one when it's claimed.
+    let clashing = sqlx::query_scalar!(
+        r#"WITH served AS (
+               SELECT f.scope, d.id AS doc, n FROM files f
+               JOIN documents d ON d.tenant_id = f.tenant_id AND d.deleted_at IS NULL
+                   AND (d.published_file = f.id OR d.draft_file = f.id),
+               unnest(f.names || f.filename) n
+               WHERE f.tenant_id = $1 AND f.collection_id = $2 AND f.state = 'live')
+           SELECT DISTINCT a.n AS "n!" FROM served a
+           JOIN served b ON b.scope = a.scope AND b.n = a.n AND b.doc <> a.doc
+           ORDER BY 1 LIMIT 10"#,
+        DEFAULT_TENANT,
+        collection_id,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    if !clashing.is_empty() {
+        let names: Vec<String> = clashing.iter().map(|n| format!("`{n}`")).collect();
+        return Err(DbError::Refused(format!(
+            "upload.filenameCompoundIndex: with this change, documents would share the file names {}; replace or delete the files that share each name first",
+            names.join(", ")
+        )));
+    }
     Ok(())
 }
 

@@ -947,6 +947,39 @@ async fn urls_are_filled_on_every_read(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn dropping_a_compound_index_cant_merge_two_names(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(
+        &app,
+        "scoped",
+        json!({"upload": {"filenameCompoundIndex": ["alt"]}}),
+    )
+    .await;
+    for alt in ["a", "b"] {
+        put(
+            &app,
+            "scoped",
+            &png(1, 1),
+            "x.png",
+            Some(json!({"alt": alt})),
+        )
+        .await;
+    }
+    let body = json!({"schema": {"slug": "scoped", "upload": true,
+                                 "fields": [{"name": "alt", "type": "text"}]}});
+    let res = send(
+        &app,
+        "PUT",
+        "/api/admin/collections/scoped",
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 409, "{}", res.json);
+    assert!(res.json.to_string().contains("`x.png`"), "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_renamed_originals_bucket_url_is_its_objects(pool: PgPool) {
     let d = dirs();
     let app = admin(&pool, &d).await;
