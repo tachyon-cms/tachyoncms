@@ -347,6 +347,30 @@ pub fn markdown_inputs(
     }
 }
 
+/// Whether `input` sends rich text as Markdown (or as anything else with a `format`)
+/// anywhere `markdown_inputs` looks, so a write without any can skip it.
+pub fn has_markdown(fields: &[Field], input: &Value) -> bool {
+    fn any(fields: &[Field], obj: &Map<String, Value>) -> bool {
+        fields.iter().any(|f| match (&f.kind, obj.get(&f.name)) {
+            (FieldKind::Group { fields }, Some(Value::Object(inner))) => any(fields, inner),
+            (
+                kind @ (FieldKind::Array { .. } | FieldKind::Blocks { .. }),
+                Some(Value::Array(rows)),
+            ) => rows.iter().any(|row| match row {
+                Value::Object(inner) => any(row_fields(kind, inner), inner),
+                _ => false,
+            }),
+            (FieldKind::RichText { .. }, Some(text @ Value::Object(_))) => {
+                text.get("format").is_some()
+            }
+            _ => false,
+        })
+    }
+    input
+        .as_object()
+        .is_some_and(|obj| any(&data_fields(fields), obj))
+}
+
 /// The document `validate_document` checks, before defaults: `existing` with `input`
 /// written over it. The row indices in its error paths count rows of this.
 pub fn merged(
@@ -1735,6 +1759,38 @@ mod tests {
         );
         let rows = vec![json!({"blockType": "hero"}); 5_000_000];
         assert_eq!(errs(&f, json!({"layout": rows})).len(), MAX_ERRORS + 1);
+    }
+
+    #[test]
+    fn markdown_is_found_wherever_it_would_be_converted() {
+        let f = fields(json!([
+            {"name": "body", "type": "richText"},
+            {"name": "seo", "type": "group", "fields": [{"name": "body", "type": "richText"}]},
+            {"name": "rows", "type": "array", "fields": [{"name": "body", "type": "richText"}]},
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "copy", "fields": [{"name": "body", "type": "richText"}]}]},
+            {"name": "note", "type": "json"}
+        ]));
+        let md = json!({"format": "markdown", "value": "# Hi"});
+        let doc = json!({"type": "doc", "content": []});
+        for input in [
+            json!({"body": md}),
+            json!({"seo": {"body": md}}),
+            json!({"rows": [{"body": doc}, {"body": md}]}),
+            json!({"layout": [{"blockType": "copy", "body": md}]}),
+            json!({"body": {"format": 0}}),
+        ] {
+            assert!(has_markdown(&f, &input), "{input}");
+        }
+        for input in [
+            json!({"body": doc, "seo": {"body": doc}, "rows": [{"body": doc}], "layout": [
+                {"blockType": "copy", "body": doc}]}),
+            json!({"note": md}),
+            json!({"layout": [{"blockType": "nope", "body": md}]}),
+            json!("not an object"),
+        ] {
+            assert!(!has_markdown(&f, &input), "{input}");
+        }
     }
 
     #[test]

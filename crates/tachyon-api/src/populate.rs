@@ -10,7 +10,7 @@ use sqlx::PgConnection;
 use tachyon_core::query::parse_filter_with;
 use tachyon_core::richtext::{self, RenderCtx};
 use tachyon_core::select::{Select, parse_select, project};
-use tachyon_core::validate::{Errors, markdown_inputs};
+use tachyon_core::validate::{Errors, has_markdown, markdown_inputs};
 use tachyon_core::virtuals::{self, VirtualField};
 use tachyon_core::{
     CollectionKind, FieldError, FieldKind, map_relations, merged, relations, rich_texts_mut,
@@ -130,6 +130,10 @@ pub(crate) async fn from_markdown(
         let doc = merged(fields, input, existing);
         access.hide(c, ApiError::Validation(e), Some(&doc))
     };
+    // Most writes send no Markdown, and needn't pay for a copy of the document.
+    if !has_markdown(fields, input) {
+        return Ok(());
+    }
     let doc = merged(fields, input, existing);
     let visible = |path: &str| access.shows_error(c, path, Some(&doc));
     let paths = markdown_inputs(fields, input, &visible).map_err(|e| hide(e, input))?;
