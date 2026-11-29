@@ -363,14 +363,14 @@ fn directive(type_name: &str, defs: Option<&[Field]>, node: &Value, ctx: &Render
 /// `s` inside a directive's double-quoted attribute.
 fn quoted(s: &str) -> String {
     // A line break would end the directive's line; Markdown input reads `\n` and `\r` back
-    // (W1-R25). `<`, `>` and `&` are escaped as Markdown escapes them, so a renderer that
-    // doesn't know directives shows them as text, not HTML.
+    // (W1-R25). What body text escapes is escaped too, so a renderer that doesn't know
+    // directives shows it as text, not HTML or a link.
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
-            '\\' | '"' | '<' | '>' | '&' => {
+            _ if c == '"' || ESCAPED.contains(c) => {
                 out.push('\\');
                 out.push(c);
             }
@@ -404,6 +404,10 @@ fn line_start(s: String) -> String {
     s
 }
 
+/// What `escape` and `quoted` write a backslash before. `!` too, or text ending in one
+/// would turn a link after it into an image.
+pub(super) const ESCAPED: &str = "\\`*_[]<>~|&!";
+
 /// Text that reads back as itself, not as Markdown. A line break is an entity, so it can't
 /// start a line that reads as structure (W1-R28).
 fn escape(s: &str) -> String {
@@ -411,8 +415,7 @@ fn escape(s: &str) -> String {
     for c in s.chars() {
         match c {
             '\n' | '\r' => out.push_str(line_break(c)),
-            // `!` too, or text ending in one would turn a link after it into an image.
-            _ if "\\`*_[]<>~|&!".contains(c) => {
+            _ if ESCAPED.contains(c) => {
                 out.push('\\');
                 out.push(c);
             }
