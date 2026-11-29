@@ -980,8 +980,8 @@ pub fn is_email(s: &str) -> bool {
                     | '\u{1d173}'..='\u{1d17a}'
                     | '\u{e0000}'..='\u{e007f}'
                     // Letters and marks that show as nothing: the combining grapheme
-                    // joiner, Hangul fillers, Khmer inherent vowels, Mongolian and other
-                    // variation selectors, and the blank Braille pattern.
+                    // joiner, Hangul and Khitan fillers, Khmer inherent vowels, Mongolian
+                    // and other variation selectors, and the blank Braille pattern.
                     | '\u{34f}'
                     | '\u{115f}'..='\u{1160}'
                     | '\u{17b4}'..='\u{17b5}'
@@ -990,6 +990,7 @@ pub fn is_email(s: &str) -> bool {
                     | '\u{3164}'
                     | '\u{fe00}'..='\u{fe0f}'
                     | '\u{ffa0}'
+                    | '\u{16fe4}'
                     | '\u{e0100}'..='\u{e01ef}'
                     | '<'
                     | '>'
@@ -1743,6 +1744,7 @@ mod tests {
             "ad\u{600}min@example.com",
             "ad\u{fff9}min@example.com",
             "ad\u{1d173}min@example.com",
+            "ad\u{16fe4}min@example.com",
         ] {
             assert_eq!(
                 errs(&f, json!({"email": bad})),
