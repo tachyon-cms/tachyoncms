@@ -403,6 +403,45 @@ pub fn check_rules(
     checker.fields(&schema.fields, "", "fields")
 }
 
+/// Every rule in the schema, on it or on a field at any depth.
+pub fn all_rules(schema: &CollectionSchema) -> Vec<Rule> {
+    // Saving refuses rules on layout fields, so the data fields hold every field rule.
+    fn from_fields(fields: &[Field], out: &mut Vec<Rule>) {
+        for f in fields {
+            if let Some(a) = &f.access {
+                out.extend(
+                    [&a.read, &a.create, &a.update]
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
+            }
+            for inner in inside(f) {
+                from_fields(inner, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(a) = &schema.access {
+        out.extend(
+            [
+                &a.read,
+                &a.create,
+                &a.update,
+                &a.delete,
+                &a.read_drafts,
+                &a.read_versions,
+                &a.publish,
+            ]
+            .into_iter()
+            .flatten()
+            .cloned(),
+        );
+    }
+    from_fields(&data_fields(&schema.fields), &mut out);
+    out
+}
+
 /// Every role the schema's rules name, on it or on a field at any depth.
 pub fn named_roles(schema: &CollectionSchema) -> BTreeSet<String> {
     fn from_rule(rule: &Rule, out: &mut BTreeSet<String>) {
@@ -412,37 +451,33 @@ pub fn named_roles(schema: &CollectionSchema) -> BTreeSet<String> {
             _ => {}
         }
     }
-    // Saving refuses rules on layout fields, so the data fields hold every field rule.
-    fn from_fields(fields: &[Field], out: &mut BTreeSet<String>) {
-        for f in fields {
-            if let Some(a) = &f.access {
-                [&a.read, &a.create, &a.update]
-                    .into_iter()
-                    .flatten()
-                    .for_each(|r| from_rule(r, out));
-            }
-            for inner in inside(f) {
-                from_fields(inner, out);
-            }
-        }
-    }
     let mut out = BTreeSet::new();
-    if let Some(a) = &schema.access {
-        [
-            &a.read,
-            &a.create,
-            &a.update,
-            &a.delete,
-            &a.read_drafts,
-            &a.read_versions,
-            &a.publish,
-        ]
-        .into_iter()
-        .flatten()
+    all_rules(schema)
+        .iter()
         .for_each(|r| from_rule(r, &mut out));
-    }
-    from_fields(&data_fields(&schema.fields), &mut out);
     out
+}
+
+/// Whether each of the schema's rules lets `mine` through at least as far as `theirs`:
+/// allowed wherever they're allowed, and where they get a filter, allowed or given the
+/// very same one. What can't be shown to be as far counts as not.
+pub fn lets_through_as_far(
+    schema: &CollectionSchema,
+    mine: &Caller,
+    theirs: &Caller,
+    lookup: Lookup,
+) -> bool {
+    all_rules(schema).iter().all(|rule| {
+        let fields = schema.data();
+        match (
+            compile(rule, theirs, fields, lookup),
+            compile(rule, mine, fields, lookup),
+        ) {
+            (Compiled::Deny, _) | (_, Compiled::Allow) => true,
+            (Compiled::Filter(a), Compiled::Filter(b)) => a == b,
+            _ => false,
+        }
+    })
 }
 
 struct Checker<'a> {
@@ -3248,6 +3283,43 @@ mod tests {
             assert!(field_allows(&f, action, &signed_in("editor")), "{action:?}");
         }
         assert!(field_allows(&f, Action::Publish, &author));
+    }
+
+    #[test]
+    fn a_role_is_covered_only_where_rules_let_yours_as_far() {
+        let s = schema(json!({"slug": "notes",
+            "access": {"update": {"or": [{"role": "viewer"}, {"role": "manager"}]},
+                       "read": {"or": [{"title": "open"}, {"role": "viewer"}]}},
+            "fields": [{"name": "title", "type": "text",
+                        "access": {"update": {"role": "viewer"}}}]}));
+        let far = |mine: &str, theirs: &str| {
+            lets_through_as_far(&s, &signed_in(mine), &signed_in(theirs), &lookup)
+        };
+        // `title`'s own rule lets viewers in and managers not.
+        assert!(!far("manager", "viewer"));
+        assert!(far("viewer", "manager"));
+        let open = schema(json!({"slug": "notes",
+            "access": {"read": {"or": [{"title": "open"}, {"role": ["viewer", "manager"]}]}},
+            "fields": [{"name": "title", "type": "text"}]}));
+        assert!(lets_through_as_far(
+            &open,
+            &signed_in("manager"),
+            &signed_in("viewer"),
+            &lookup
+        ));
+        // A filter for them and none for you is not as far.
+        assert!(!lets_through_as_far(
+            &open,
+            &signed_in("author"),
+            &signed_in("viewer"),
+            &lookup
+        ));
+        assert!(lets_through_as_far(
+            &open,
+            &signed_in("author"),
+            &signed_in("editor"),
+            &lookup
+        ));
     }
 
     #[test]

@@ -309,12 +309,6 @@ pub(crate) fn profile_fields(schemas: &Schemas) -> Vec<String> {
     names
 }
 
-/// Whether some collection's or global's rule compares with `$user.role`, which lets in
-/// whichever role a document names: then every role counts as one a rule names.
-pub(crate) fn rules_read_role(schemas: &Schemas) -> bool {
-    rule_user_names(schemas).iter().any(|n| n == "role")
-}
-
 /// Every `$user` name the collections' and globals' rules read.
 fn rule_user_names(schemas: &Schemas) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();

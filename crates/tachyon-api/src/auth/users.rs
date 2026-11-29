@@ -8,6 +8,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use serde_json::{Map, Value};
+use tachyon_core::access::{Caller, lets_through_as_far};
 use tachyon_core::auth::{Abilities, Action, Decision, check_password};
 use tachyon_core::validate::Mode;
 use tachyon_core::{FieldError, is_email, merged, validate_document};
@@ -75,7 +76,8 @@ fn is_admin(principal: &Principal) -> bool {
 
 /// Whether `role`, and every account holding it, is within the caller's reach: always for
 /// an Admin; for anyone else, when it isn't `admin`, they hold all it can do, and it's their
-/// own role or no access rule names it. Abilities don't show what such a rule opens.
+/// own role or every access rule lets their own role through at least as far. Abilities
+/// don't show what a rule naming a role (or reading `$user.role`) opens to it.
 async fn within_reach(
     state: &AppState,
     principal: &Principal,
@@ -94,9 +96,34 @@ async fn within_reach(
     if !me.abilities.covers(&abilities) {
         return Ok(false);
     }
-    Ok(role == me.role
-        || !(crate::access::rules_read_role(&state.schemas)
-            || auth::rules_naming(&state.pool, role).await?.is_some()))
+    if role == me.role {
+        return Ok(true);
+    }
+    // The caller as they are, and as if they held `role`: a rule reading `$user.role` sees
+    // each one's own.
+    let as_user = |role: &str| {
+        let mut u = Map::new();
+        u.insert("id".into(), me.user_id.to_string().into());
+        u.insert("role".into(), role.into());
+        u
+    };
+    let (my_user, their_user) = (as_user(&me.role), as_user(role));
+    let mine = Caller {
+        signed_in: true,
+        admin: false,
+        role: Some(&me.role),
+        user: Some(&my_user),
+    };
+    let theirs = Caller {
+        role: Some(role),
+        user: Some(&their_user),
+        ..mine
+    };
+    let lookup = |slug: &str| state.schemas.lookup(slug);
+    Ok(tachyon_db::collections::list(&state.pool)
+        .await?
+        .iter()
+        .all(|c| lets_through_as_far(&c.schema, &mine, &theirs, &lookup)))
 }
 
 /// An account out of the caller's reach (`within_reach`) is an Admin's to change or

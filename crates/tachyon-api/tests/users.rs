@@ -820,6 +820,74 @@ async fn a_user_manager_hands_out_only_the_team_they_are_on(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_ruled_role_is_in_reach_when_the_rule_lets_you_as_far(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    for (slug, users) in [("manager", true), ("helper", true), ("hr", false)] {
+        let role = json!({"slug": slug, "name": slug,
+                          "abilities": {"content": "read", "schemas": false, "users": users}});
+        let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    // Viewers and managers alike update notes; only `hr` reads files.
+    for schema in [
+        json!({"slug": "notes", "access": {"update": {"or": [{"role": "viewer"}, {"role": "manager"}]}},
+               "fields": [{"name": "title", "type": "text"}]}),
+        json!({"slug": "files", "access": {"read": {"role": "hr"}},
+               "fields": [{"name": "title", "type": "text"}]}),
+    ] {
+        let res = send(
+            &admin,
+            "POST",
+            "/api/admin/collections",
+            Some(&schema.to_string()),
+        )
+        .await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    let new = |email: &str, role: &str| {
+        json!({"email": email, "name": "N", "password": PASSWORD, "role": role}).to_string()
+    };
+    let max = app_as(&pool, "max@example.com", "manager").await;
+    let res = send(
+        &max,
+        "POST",
+        "/api/users",
+        Some(&new("v1@example.com", "viewer")),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let v1 = format!("/api/users/{}", res.json["id"].as_str().unwrap());
+    let res = send(&max, "PATCH", &v1, Some(r#"{"name": "Renamed"}"#)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_problem(
+        &send(
+            &max,
+            "POST",
+            "/api/users",
+            Some(&new("h1@example.com", "hr")),
+        )
+        .await,
+        403,
+    );
+    // A helper isn't let through as far as a viewer, so viewers are out of its reach.
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    assert_problem(
+        &send(
+            &hal,
+            "POST",
+            "/api/users",
+            Some(&new("v2@example.com", "viewer")),
+        )
+        .await,
+        403,
+    );
+    assert_problem(
+        &send(&hal, "PATCH", &v1, Some(r#"{"name": "X"}"#)).await,
+        403,
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_rule_reading_the_callers_role_names_every_role(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     for (slug, users) in [("helper", true), ("reader", false)] {
