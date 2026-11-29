@@ -315,6 +315,12 @@ async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(),
             "users is built in; change its fields with PUT /api/admin/collections/users".into(),
         ));
     }
+    // Before any job is queued, which would build its indexes only to find the slug taken.
+    match collections::get_by_slug(&state.pool, &schema.slug).await {
+        Ok(_) => return Err(DbError::Conflict(format!("collection `{}`", schema.slug)).into()),
+        Err(DbError::NotFound) => {}
+        Err(e) => return Err(e.into()),
+    }
     let world = saved(state, schema)?;
     for target in world[0].relation_targets() {
         let ok = (target == schema.slug && schema.kind != CollectionKind::Block)
@@ -715,7 +721,8 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         failed(job, e, retry)
     };
     let change = |e: ChangeError| {
-        let retry = matches!(e, ChangeError::Db(_));
+        // A slug taken meanwhile stays taken: running again would only rebuild the indexes.
+        let retry = matches!(e, ChangeError::Db(ref d) if !matches!(d, DbError::Conflict(_)));
         failed(job, change_error(e), retry)
     };
     let db = |e: DbError| failed(job, e.into(), true);
