@@ -251,7 +251,10 @@ pub(crate) fn refuse_fields(
             errors
                 .into_iter()
                 .map(|e| FieldError {
-                    path: e.path.replace(UNKNOWN_MARK, ""),
+                    path: match e.path.strip_suffix(UNKNOWN_MARK) {
+                        Some(p) => p.to_owned(),
+                        None => e.path,
+                    },
                     ..e
                 })
                 .collect(),

@@ -2168,6 +2168,70 @@ async fn unwritable_fields_are_refused_by_name(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_holding_nul_never_tells_a_hidden_field_apart(pool: PgPool) {
+    let s = staff(&pool).await;
+    let mine = id(&create(&s.author, "/api/posts", json!({"title": "A"})).await);
+    let mine = format!("/api/posts/{mine}");
+    let body = |res: Res| {
+        let mut json = res.json;
+        json.as_object_mut().unwrap().remove("requestId");
+        let text = json.to_string();
+        (
+            res.status,
+            text.replace("secret", "nope")
+                .replace("inner.x", "inner.nope")
+                .replace("1.url", "1.nope"),
+        )
+    };
+    let pairs = [
+        (
+            json!({"secret": 1, "zz\u{0}": 1}),
+            json!({"nope": 1, "zz\u{0}": 1}),
+        ),
+        (
+            json!({"secret": 1, "secret\u{0}": 1}),
+            json!({"nope": 1, "nope\u{0}": 1}),
+        ),
+        (
+            json!({"deep": {"inner": {"x": "v", "zz\u{0}": 1}}}),
+            json!({"deep": {"inner": {"nope": "v", "zz\u{0}": 1}}}),
+        ),
+        (
+            json!({"links": [{"label": "a"}, {"url": "u", "zz\u{0}": 1}]}),
+            json!({"links": [{"label": "a"}, {"nope": "u", "zz\u{0}": 1}]}),
+        ),
+        (
+            json!({"secret": 1, "zz\u{0}\u{0}": 1, "zz\u{0}": 1}),
+            json!({"nope": 1, "zz\u{0}\u{0}": 1, "zz\u{0}": 1}),
+        ),
+    ];
+    for (hidden, missing) in pairs {
+        for (method, uri) in [("POST", "/api/posts"), ("PATCH", mine.as_str())] {
+            let h = send(&s.author, method, uri, Some(&hidden.to_string())).await;
+            let m = send(&s.author, method, uri, Some(&missing.to_string())).await;
+            let (h, m) = (body(h), body(m));
+            // Replacing a list holding a field they can't change is a 403 either way.
+            assert!(
+                matches!(h.0.as_u16(), 403 | 422),
+                "{method} {hidden}: {}",
+                h.1
+            );
+            assert_eq!(h, m, "{method} {hidden}");
+        }
+    }
+    // Reported where it sits, row index and all, as any key naming no field is.
+    let sent = json!({"links": [{"label": "a"}, {"url": "u", "zz\u{0}": 1}]});
+    let res = send(&s.author, "POST", "/api/posts", Some(&sent.to_string())).await;
+    let paths: Vec<&str> = res.json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["path"].as_str())
+        .collect();
+    assert_eq!(paths, ["links.1.url", "links.1.zz\u{0}"], "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn writing_a_hidden_field_reads_like_writing_one_that_isnt_there(pool: PgPool) {
     let s = staff(&pool).await;
     let mine = id(&create(&s.author, "/api/posts", json!({"title": "A"})).await);
