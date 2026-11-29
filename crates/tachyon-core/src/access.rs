@@ -1437,23 +1437,18 @@ pub fn path_exists(fields: &[Field], path: &str) -> bool {
 /// a field they can't read: those become one entry with no path. Errors about the document
 /// as a whole, or a field that doesn't exist, are theirs to see. `doc` is the document
 /// validated (`validate::merged`), so a row index finds that row's block type; without it,
-/// every block type with the name must let them read it.
+/// every block type with the name must let them read it. Only what they see counts toward
+/// the cap, and an answer hidden already is told once that a hidden field needs fixing.
 pub fn visible_errors(
     fields: &[Field],
     errors: Vec<FieldError>,
     caller: &Caller,
     doc: Option<&Map<String, Value>>,
 ) -> Vec<FieldError> {
-    let (mut out, hidden): (Vec<_>, Vec<_>) = errors
-        .into_iter()
-        .partition(|e| error_visible(fields, &e.path, caller, doc));
-    if !hidden.is_empty() {
-        out.push(FieldError {
-            path: String::new(),
-            message: crate::validate::HIDDEN_ERRORS.into(),
-        });
-    }
-    out
+    let visible = |path: &str| error_visible(fields, path, caller, doc);
+    let mut out = crate::validate::Errors::new(&visible);
+    out.again(errors);
+    out.finish()
 }
 
 /// Whether `visible_errors` shows the caller an error at `path`, so validation can leave
@@ -3405,16 +3400,67 @@ mod tests {
         assert!(!field_allows(&f, Action::Create, &author));
     }
 
-    /// A schema whose `hidden` list and `links.url` the viewer can't read, and what
-    /// validating `input` tells the viewer, with how many paths were asked about.
-    fn seen_by_viewer(input: Value) -> (Vec<FieldError>, usize) {
-        let s = schema(json!({"slug": "posts", "fields": [
+    /// A schema whose `hidden` list and `links.url` the viewer can't read.
+    fn partly_hidden() -> CollectionSchema {
+        schema(json!({"slug": "posts", "fields": [
             {"name": "hidden", "type": "array", "access": {"read": false},
                 "fields": [{"name": "n", "type": "text"}]},
             {"name": "links", "type": "array", "fields": [
                 {"name": "url", "type": "text", "access": {"read": false}}]},
-            {"name": "tags", "type": "text", "hasMany": true}
-        ]}));
+            {"name": "tags", "type": "text", "hasMany": true},
+            {"name": "seo", "type": "group", "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "note", "type": "text", "access": {"read": false}}]}
+        ]}))
+    }
+
+    #[test]
+    fn hiding_an_answer_again_says_once_that_a_hidden_field_needs_fixing() {
+        let s = partly_hidden();
+        let viewer = signed_in("viewer");
+        let e = |path: &str| FieldError {
+            path: path.into(),
+            message: "expected text".into(),
+        };
+        // An answer validation already hid, with one more hidden error from elsewhere.
+        let answer = vec![e("tags.0"), hidden_notice(), e("hidden.0.n")];
+        assert_eq!(
+            visible_errors(s.data(), answer, &viewer, None),
+            [e("tags.0"), hidden_notice()]
+        );
+    }
+
+    #[test]
+    fn hiding_an_answer_again_caps_what_the_caller_sees() {
+        let s = partly_hidden();
+        let viewer = signed_in("viewer");
+        let e = |path: String| FieldError {
+            path,
+            message: "doesn't match any document in the related collection".into(),
+        };
+        // Thousands of hidden errors from a check that knew nothing of the caller.
+        let mut answer: Vec<_> = (0..3_000).map(|i| e(format!("links.{i}.url"))).collect();
+        answer.extend((0..2).map(|i| e(format!("tags.{i}"))));
+        let got = visible_errors(s.data(), answer, &viewer, None);
+        assert_eq!(
+            got,
+            [e("tags.0".into()), e("tags.1".into()), hidden_notice()]
+        );
+        let many: Vec<_> = (0..3_000).map(|i| e(format!("tags.{i}"))).collect();
+        let got = visible_errors(s.data(), many, &viewer, None);
+        assert_eq!(got.len(), crate::validate::MAX_ERRORS + 1);
+        assert_eq!(
+            got[crate::validate::MAX_ERRORS].message,
+            "and more errors, not listed"
+        );
+        // Hiding it once more changes nothing.
+        assert_eq!(visible_errors(s.data(), got.clone(), &viewer, None), got);
+    }
+
+    /// A schema whose `hidden` list and `links.url` the viewer can't read, and what
+    /// validating `input` tells the viewer, with how many paths were asked about.
+    fn seen_by_viewer(input: Value) -> (Vec<FieldError>, usize) {
+        let s = partly_hidden();
         let viewer = signed_in("viewer");
         let asked = std::sync::atomic::AtomicUsize::new(0);
         let visible = |path: &str, doc: &Map<String, Value>| {

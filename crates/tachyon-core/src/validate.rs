@@ -116,6 +116,19 @@ impl<'v> Errors<'v> {
         self.found
     }
 
+    /// `errors`, an answer already made, collected again: its `HIDDEN_ERRORS` entry stands
+    /// for what it left out, so it's told once, at the end, however often this runs.
+    pub fn again(&mut self, errors: Vec<FieldError>) {
+        for e in errors {
+            if e.path.is_empty() && e.message == HIDDEN_ERRORS {
+                self.found += 1;
+                self.hidden = true;
+            } else {
+                self.push(e);
+            }
+        }
+    }
+
     /// The ones the caller sees.
     pub fn iter(&self) -> std::slice::Iter<'_, FieldError> {
         self.shown.iter()
