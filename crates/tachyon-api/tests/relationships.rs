@@ -102,6 +102,24 @@ async fn links_must_point_at_live_documents_of_the_right_collection(pool: PgPool
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn many_missing_links_are_refused_with_a_short_list(pool: PgPool) {
+    let app = app(pool).await;
+    let related: Vec<String> = (0..3_000)
+        .map(|i| format!("0199d5c4-0000-7000-8000-{i:012x}"))
+        .collect();
+    let body = json!({"title": "t", "related": related}).to_string();
+    let res = send(&app, "POST", "/api/posts", Some(&body)).await;
+    assert_problem(&res, 422);
+    let errors = res.json["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1001);
+    assert_eq!(errors[0]["path"], "related.0");
+    assert_eq!(
+        errors[1000],
+        json!({"path": "", "message": "and more errors, not listed"})
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn linked_documents_are_protected_and_listed(pool: PgPool) {
     let app = app(pool).await;
     let ann = create(&app, "/api/authors", json!({"name": "Ann"})).await;
