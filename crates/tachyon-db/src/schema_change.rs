@@ -1174,19 +1174,32 @@ async fn run_in(
     }
     // Every unique index the change added, checked once more last: `prebuild`'s locks end
     // with its session, so if that died, another server's reconcile or sweep may have
-    // dropped one since, and the change mustn't commit without it.
-    let added = parts
+    // dropped one since, and the change mustn't commit without it. A drop that marks one
+    // invalid between this check and the commit still slips through: that window is a few
+    // statements long, and the next reconcile, which reads the committed schema, builds the
+    // index again.
+    let mut checks: Vec<(Uuid, &str, CollectionSchema, Vec<Wanted>)> = parts
         .iter()
-        .map(|p| (p.id, &p.slug, p.new.clone(), wanted_indexes(p.id, &p.old)));
-    let created = saves
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.new)
-        .map(|(i, s)| {
-            let expanded = lookup(s.slug).expect("a save is in the world");
-            (current[i].id, &s.schema.slug, expanded, Vec::new())
-        });
-    for (id, slug, schema, had) in added.chain(created) {
+        .map(|p| {
+            (
+                p.id,
+                p.slug.as_str(),
+                p.new.clone(),
+                wanted_indexes(p.id, &p.old),
+            )
+        })
+        .collect();
+    for (i, s) in saves.iter().enumerate().filter(|(_, s)| s.new) {
+        let Some(expanded) = lookup(s.slug) else {
+            return Err(DbError::Refused(format!(
+                "`{}` changed while it was being saved; save it again",
+                s.slug
+            ))
+            .into());
+        };
+        checks.push((current[i].id, s.slug, expanded, Vec::new()));
+    }
+    for (id, slug, schema, had) in checks {
         if !unique_missing(&mut *tx, id, &schema, &had)
             .await?
             .is_empty()
