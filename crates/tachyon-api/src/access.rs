@@ -130,11 +130,14 @@ impl FromRequestParts<AppState> for Access {
                     .find(|(k, _)| *k == "collection" || *k == "slug")
                     .and_then(|(_, slug)| state.schemas.get(slug))
             });
-        let references = parts
+        let matched = parts
             .extensions
             .get::<MatchedPath>()
-            .is_some_and(|m| m.as_str().ends_with("/references"));
+            .map(MatchedPath::as_str);
+        let references = matched.is_some_and(|m| m.ends_with("/references"));
         let reach = match (references, &named) {
+            // The list of content types judges every collection's rules.
+            _ if matched == Some("/api/admin/collections") => Reach::EveryRule,
             (true, _) => Reach::Everything,
             (false, Some(c)) => Reach::From(c),
             (false, None) => Reach::Nothing,
@@ -346,7 +349,12 @@ fn needs_profile(schemas: &Schemas, reach: &Reach) -> bool {
     let start = match reach {
         Reach::Nothing => return false,
         Reach::Everything => return schemas.all().iter().any(|c| read(c)),
+        // Folders answer to the rules of the collections they hold: reading one, every
+        // collection's read rule (`folder_reads`); moving what's in one, theirs to change.
         Reach::EveryRule => return schemas.all().iter().any(|c| any_action(c)),
+        Reach::From(c) if c.schema.slug == FOLDERS => {
+            return schemas.all().iter().any(|c| any_action(c));
+        }
         Reach::From(c) => c,
     };
     if any_action(start) {
@@ -367,6 +375,9 @@ fn needs_profile(schemas: &Schemas, reach: &Reach) -> bool {
     while let Some(slug) = queue.pop() {
         if seen.contains(&slug) {
             continue;
+        }
+        if slug == FOLDERS {
+            return schemas.all().iter().any(|c| read(c));
         }
         let Some(c) = schemas.get(&slug) else {
             continue;

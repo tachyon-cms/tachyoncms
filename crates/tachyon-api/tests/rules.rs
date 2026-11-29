@@ -4371,3 +4371,51 @@ async fn access_answers_cover_drafts_versions_and_publishing(pool: PgPool) {
         }
     }
 }
+
+/// A rule reading the caller's profile holds on routes that judge every collection's
+/// rules, not only one's: the list of content types, and folders.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn profile_rules_hold_on_routes_across_collections(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let users = json!({"schema": {"slug": "users", "fields": [
+        {"name": "name", "type": "text", "required": true},
+        {"name": "team", "type": "text"}
+    ]}});
+    let res = send(
+        &admin,
+        "PUT",
+        "/api/admin/collections/users",
+        Some(&users.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "boards", "folders": true, "access": {"read": {"team": "$user.team"}},
+               "fields": [{"name": "team", "type": "text"}]}),
+    )
+    .await;
+    create(
+        &admin,
+        "/api/folders",
+        json!({"name": "Red", "collections": ["boards"]}),
+    )
+    .await;
+    let rex = add_user(&pool, "rex@example.com", "viewer").await;
+    let res = patch(&admin, &format!("/api/users/{rex}"), json!({"team": "red"})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let rex = signed_in(visitor(&pool).await, "rex@example.com").await;
+    let res = get(&rex, "/api/admin/collections").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let slugs: Vec<&str> = res.json["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["schema"]["slug"].as_str())
+        .collect();
+    assert!(slugs.contains(&"boards"), "{slugs:?}");
+    let res = get(&rex, "/api/folders").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["docs"][0]["name"], "Red", "{}", res.json);
+}
