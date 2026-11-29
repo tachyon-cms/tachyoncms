@@ -15,7 +15,8 @@ use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use tachyon_core::access::{
     Caller, Compiled, Rule, UNKNOWN_MARK, compile, field_answers, has_blocks, mark_unknown,
-    path_exists, readable_fields, readable_rows, strip_to, unwritable, visible_errors,
+    path_exists, reached_fields, readable_fields, readable_rows, strip_to, unwritable,
+    visible_errors,
 };
 use tachyon_core::auth::{Action, Decision, Scope, decide, decide_anonymous, scopes_allow};
 use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
@@ -477,25 +478,38 @@ impl Access {
 
     /// `c` as the caller can read it.
     fn shape(&self, c: &Collection) -> Shape {
-        let mut visible = self.visible.lock().expect("never held across a panic");
-        visible
-            .entry((c.id, c.schema_version))
-            .or_insert_with(|| {
-                let caller = self.caller();
-                let fields = c.schema.data();
-                Shape {
-                    named: match readable_fields(fields, &caller) {
-                        Cow::Borrowed(_) => None,
-                        Cow::Owned(fields) => Some(Arc::new(c.schema.with_data(fields))),
-                    },
-                    rows: match readable_rows(fields, &caller) {
-                        Cow::Borrowed(_) => None,
-                        Cow::Owned(fields) => Some(Arc::new(fields)),
-                    },
-                    blocks: has_blocks(fields),
-                }
-            })
-            .clone()
+        let key = (c.id, c.schema_version);
+        let visible = || self.visible.lock().expect("never held across a panic");
+        if let Some(shape) = visible().get(&key) {
+            return shape.clone();
+        }
+        // Worked out unlocked: following a virtual field's links reads other collections.
+        let caller = self.caller();
+        let fields = c.schema.data();
+        let lookup = |slug: &str| {
+            self.schemas
+                .get(slug)
+                .filter(|t| t.schema.kind == CollectionKind::Collection)
+                .filter(|t| self.linked_of(t).is_some())
+                .map(|t| t.schema.0.clone())
+        };
+        let named = readable_fields(fields, &caller);
+        let named = match reached_fields(&named, &caller, &lookup) {
+            Some(reached) => Cow::Owned(reached),
+            None => named,
+        };
+        let shape = Shape {
+            named: match named {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(fields) => Some(Arc::new(c.schema.with_data(fields))),
+            },
+            rows: match readable_rows(fields, &caller) {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(fields) => Some(Arc::new(fields)),
+            },
+            blocks: has_blocks(fields),
+        };
+        visible().entry(key).or_insert(shape).clone()
     }
 
     /// `c` as filters and paths may name it, when some of it is hidden from the caller.

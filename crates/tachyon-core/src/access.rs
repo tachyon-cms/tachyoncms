@@ -813,6 +813,46 @@ pub fn readable_fields<'f>(fields: &'f [Field], caller: &Caller) -> Cow<'f, [Fie
     Cow::Owned(prune(fields, &[fields], caller))
 }
 
+/// `fields` (as `readable_fields` gives them) without each virtual field whose path the
+/// caller can't read to its end, through links too (`lookup`), as `shown_schema` leaves
+/// them out: naming one answers as for a field that isn't there. `None` when none goes.
+pub fn reached_fields(fields: &[Field], caller: &Caller, lookup: Lookup) -> Option<Vec<Field>> {
+    fn prune(
+        level: &[Field],
+        root: &[Field],
+        caller: &Caller,
+        lookup: Lookup,
+        dropped: &mut bool,
+    ) -> Vec<Field> {
+        let mut out = Vec::new();
+        for f in level {
+            if f.virtual_path
+                .as_deref()
+                .is_some_and(|p| !reaches(root, p, caller, lookup))
+            {
+                *dropped = true;
+                continue;
+            }
+            let mut f = f.clone();
+            match &mut f.kind {
+                FieldKind::Group { fields } | FieldKind::Array { fields, .. } => {
+                    *fields = prune(fields, root, caller, lookup, dropped)
+                }
+                kind => {
+                    for (_, fields) in kind.node_types_mut() {
+                        *fields = prune(fields, root, caller, lookup, dropped);
+                    }
+                }
+            }
+            out.push(f);
+        }
+        out
+    }
+    let mut dropped = false;
+    let out = prune(fields, fields, caller, lookup, &mut dropped);
+    dropped.then_some(out)
+}
+
 /// `fields` (data fields) as a document shows them to the caller: each block type keeps
 /// what its own rules let them read, since a row says which type it is. Borrows when
 /// nothing is hidden.

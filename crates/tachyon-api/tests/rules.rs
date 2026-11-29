@@ -1908,8 +1908,29 @@ async fn a_hidden_field_filters_like_one_that_isnt_there(pool: PgPool) {
             "/api/people?joins[posts][sort]=rank",
             "/api/people?joins[posts][sort]=nope",
         ),
+        // A virtual field whose source, through a link, is hidden.
+        (
+            "/api/posts?where[authorSalary][equals]=1",
+            "/api/posts?where[nope][equals]=1",
+        ),
+        ("/api/posts?sort=authorSalary", "/api/posts?sort=nope"),
+        (
+            "/api/posts?select[authorSalary]=true",
+            "/api/posts?select[nope]=true",
+        ),
+        (
+            "/api/posts?select[hiddenName]=true",
+            "/api/posts?select[nope]=true",
+        ),
     ];
-    let names = ["secret", "rank", "salary", "hiddenName", "nope"];
+    let names = [
+        "secret",
+        "rank",
+        "salary",
+        "authorSalary",
+        "hiddenName",
+        "nope",
+    ];
     same_answers(&s.viewer, &pairs, &names).await;
 }
 
@@ -2326,18 +2347,12 @@ async fn virtual_fields_dont_read_hidden_fields(pool: PgPool) {
             all
         ]
     );
-    // Asking for them by name changes nothing: the fields are readable, their sources aren't.
-    let picked = get(
-        &s.viewer,
-        &format!(
-            "/api/posts/{}?select[authorSalary]=true&select[hiddenName]=true",
-            s.p1
-        ),
-    )
-    .await;
-    assert_eq!(picked.status, 200, "{}", picked.json);
-    assert!(picked.json.get("authorSalary").is_none(), "{}", picked.json);
-    assert!(picked.json.get("hiddenName").is_none(), "{}", picked.json);
+    // Asking for them by name is asking for a field that isn't there.
+    for name in ["authorSalary", "hiddenName"] {
+        let url = format!("/api/posts/{}?select[{name}]=true", s.p1);
+        assert_problem(&get(&s.viewer, &url).await, 400);
+        assert_eq!(get(&s.editor, &url).await.status, 200, "{name}");
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
