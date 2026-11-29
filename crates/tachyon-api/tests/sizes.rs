@@ -1510,17 +1510,27 @@ async fn a_size_write_never_waits_on_a_held_numbering_lock(pool: PgPool) {
     .await
     .unwrap();
     gate.open.send_replace(true);
-    until("the job defers", async || {
-        sqlx::query_scalar::<_, i64>(
+    // Never queued behind it, even briefly: a wait could be where Postgres's deadlock
+    // check picks the restore to abort.
+    let started = Instant::now();
+    loop {
+        assert_eq!(lock_waiters(&pool).await, 0, "the job waits on the lock");
+        let deferred: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM jobs WHERE kind = 'image_sizes'
                AND (payload->>'deferred')::int >= 1",
         )
         .fetch_one(&pool)
         .await
-        .unwrap()
-            >= 1
-    })
-    .await;
+        .unwrap();
+        if deferred >= 1 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the job never defers"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     restore.commit().await.unwrap();
     until("the job is done", async || {
         jobs_in(&pool, "done").await == 1

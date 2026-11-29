@@ -16,11 +16,11 @@
 //! locks the document, then its files, then numbers, and then records a version whose
 //! prune drops older ones and locks their files (`release_in`), rows it didn't hold. Only a
 //! size job holds such a file's rows while it numbers: it locks the documents, versions and
-//! file (`lock_for_size_in`), then waits a moment at most for the numbering lock
-//! (`try_numbering_lock_in`), deferring when it's held longer, before `names_taken_in`; a
-//! claim (`settle_in`) locks its pending file first; `issue` locks the pending files it
-//! may give up first; `reserve` locks no row. Document writes, deletes and folder moves
-//! take no numbering lock.
+//! file (`lock_for_size_in`), then tries the numbering lock a few times over a moment,
+//! never queuing behind it (`try_numbering_lock_in`), and defers while it's held, before
+//! `names_taken_in`; a claim (`settle_in`) locks its pending file first; `issue` locks the
+//! pending files it may give up first; `reserve` locks no row. Document writes, deletes
+//! and folder moves take no numbering lock.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -225,30 +225,29 @@ pub async fn names_taken_in(
     .collect())
 }
 
-/// Takes the numbering lock `names_taken_in` takes for file `id`, waiting for it a moment
-/// at most (another size job holds it that long); false, `tx` then unusable, when it
-/// waited longer. For a write that already holds rows a numbering lock's holder may wait
-/// on: it gives way well before Postgres would look for a deadlock (`deadlock_timeout`).
+/// Takes the numbering lock `names_taken_in` takes for file `id` only if no one holds it,
+/// trying again a few times over a moment (another size job holds it that long); false
+/// when it's still held. Never queued behind the holder: for a write that already holds
+/// rows the holder may wait on, where a wait would let Postgres's deadlock check abort
+/// the holder.
 pub async fn try_numbering_lock_in(tx: &mut PgConnection, id: Uuid) -> Result<bool, DbError> {
-    sqlx::query("SET LOCAL lock_timeout = '200ms'")
-        .execute(&mut *tx)
-        .await?;
-    let got = sqlx::query!(
-        "SELECT pg_advisory_xact_lock(hashtextextended('files:' || collection_id || ':' || scope, 0))
-         FROM files WHERE tenant_id = $1 AND id = $2",
-        DEFAULT_TENANT,
-        id,
-    )
-    .execute(&mut *tx)
-    .await;
-    match got {
-        Err(e) if lock_taken(&e) => return Ok(false),
-        got => got?,
-    };
-    sqlx::query("SET LOCAL lock_timeout TO DEFAULT")
-        .execute(&mut *tx)
-        .await?;
-    Ok(true)
+    for wait in [0, 10, 20, 40, 80] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        let got = sqlx::query_scalar!(
+            r#"SELECT pg_try_advisory_xact_lock(
+                          hashtextextended('files:' || collection_id || ':' || scope, 0)) AS "got!"
+               FROM files WHERE tenant_id = $1 AND id = $2"#,
+            DEFAULT_TENANT,
+            id,
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(true);
+        if got {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The first `n` at which each of `names`, `numbered` by it (as they are at 0), is free for

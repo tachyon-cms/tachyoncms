@@ -599,8 +599,8 @@ impl Write<'_> {
                 self.filename = file.filename;
                 continue;
             }
-            // The numbering lock after the rows, in the order `files` sets out, waited on a
-            // moment at most: a restore holding it may lock these rows next.
+            // The numbering lock after the rows, in the order `files` sets out, only tried: a
+            // restore holding it may lock these rows next.
             if !files::try_numbering_lock_in(&mut tx, id)
                 .await
                 .map_err(retry)?
