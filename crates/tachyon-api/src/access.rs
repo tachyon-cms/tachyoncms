@@ -1558,6 +1558,21 @@ pub(crate) async fn report(
         }
         let gate = ["read", "create", "update"].map(|k| a[k] != false && !a[k].is_null());
         a["fields"] = field_map(c, &caller, gate);
+        if c.schema.slug == USERS && !users {
+            // What a rule trusts, editing their own profile won't change.
+            let fields = a["fields"].as_object_mut().expect("a map");
+            for name in crate::auth::users::rule_fields(access.schemas(), c) {
+                let Some(f) = fields.get_mut(&name) else {
+                    continue;
+                };
+                f["update"] = false.into();
+                if f.as_object()
+                    .is_some_and(|m| m.values().all(|v| v == false))
+                {
+                    fields.remove(&name);
+                }
+            }
+        }
         match c.schema.kind {
             CollectionKind::Global => globals.insert(c.schema.slug.clone(), a),
             _ => collections.insert(c.schema.slug.clone(), a),

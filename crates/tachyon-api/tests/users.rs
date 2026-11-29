@@ -696,6 +696,14 @@ async fn a_profile_field_a_rule_reads_is_for_user_managers_to_set(pool: PgPool) 
         .unwrap()
         .to_owned();
     let me = format!("/api/users/{me}");
+    // `/api/access` says so before anyone tries.
+    let fields = |res: common::Res| res.json["collections"]["users"]["fields"].clone();
+    let shown = fields(send(&viv, "GET", "/api/access", None).await);
+    assert_eq!(shown["team"]["update"], false, "{shown}");
+    assert_eq!(shown["nick"]["update"], true, "{shown}");
+    assert_eq!(shown["badge"]["update"], true, "{shown}");
+    let shown = fields(send(&admin, "GET", "/api/access", None).await);
+    assert_eq!(shown["team"]["update"], true, "{shown}");
     let res = send(&viv, "PATCH", &me, Some(r#"{"team": "red"}"#)).await;
     assert_problem(&res, 403);
     assert!(

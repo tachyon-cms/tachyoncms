@@ -137,6 +137,23 @@ async fn may_assign(
     Ok(())
 }
 
+/// The profile fields an access rule reads as `$user.<name>` that have no update rule of
+/// their own: only those who manage users change them.
+pub(crate) fn rule_fields(
+    schemas: &crate::schemas::Schemas,
+    users: &tachyon_db::collections::Collection,
+) -> Vec<String> {
+    let read = crate::access::profile_fields(schemas);
+    users
+        .schema
+        .data()
+        .iter()
+        .filter(|f| read.contains(&f.name))
+        .filter(|f| f.access.as_ref().is_none_or(|a| a.update.is_none()))
+        .map(|f| f.name.clone())
+        .collect()
+}
+
 /// Refuses someone who doesn't manage users changing a profile field an access rule
 /// reads as `$user.<name>`: the rule trusts it. A field whose own update rule allows the
 /// caller (`refuse_fields` has checked it) is the schema author's choice to let them.
@@ -145,14 +162,10 @@ fn refuse_rule_fields(
     users: &tachyon_db::collections::Collection,
     profile: &Value,
 ) -> Result<(), ApiError> {
-    let read = crate::access::profile_fields(&state.schemas);
-    let names: Vec<String> = users
-        .schema
-        .data()
-        .iter()
-        .filter(|f| profile.get(&f.name).is_some() && read.contains(&f.name))
-        .filter(|f| f.access.as_ref().is_none_or(|a| a.update.is_none()))
-        .map(|f| format!("`{}`", f.name))
+    let names: Vec<String> = rule_fields(&state.schemas, users)
+        .into_iter()
+        .filter(|name| profile.get(name).is_some())
+        .map(|name| format!("`{name}`"))
         .collect();
     if names.is_empty() {
         return Ok(());
