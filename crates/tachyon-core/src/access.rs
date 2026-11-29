@@ -458,21 +458,44 @@ pub fn named_roles(schema: &CollectionSchema) -> BTreeSet<String> {
     out
 }
 
+/// Whether `rule` compares with a `$user` value from the profile: anything but `id` and
+/// `role`, which come with the caller.
+pub fn reads_profile(rule: &Rule) -> bool {
+    fn value(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s
+                .strip_prefix("$user.")
+                .is_some_and(|name| name != "id" && name != "role"),
+            Value::Array(items) => items.iter().any(value),
+            Value::Object(m) => m.values().any(value),
+            _ => false,
+        }
+    }
+    match rule {
+        Rule::And(rules) | Rule::Or(rules) => rules.iter().any(reads_profile),
+        Rule::Where(w) => w.values().any(value),
+        Rule::Bool(_) | Rule::Role(_) | Rule::SignedIn(_) => false,
+    }
+}
+
 /// Whether each of the schema's rules lets `mine` through at least as far as `theirs`:
 /// allowed wherever they're allowed, and where they get a filter, allowed or given the
-/// very same one. What can't be shown to be as far counts as not.
+/// very same one. A rule reading the profile counts only when it lets `mine` in outright,
+/// since whoever holds the other role may hold other values. What can't be shown to be
+/// as far counts as not.
 pub fn lets_through_as_far(
     schema: &CollectionSchema,
     mine: &Caller,
     theirs: &Caller,
     lookup: Lookup,
 ) -> bool {
+    let fields = schema.data();
     all_rules(schema).iter().all(|rule| {
-        let fields = schema.data();
-        match (
-            compile(rule, theirs, fields, lookup),
-            compile(rule, mine, fields, lookup),
-        ) {
+        let my_answer = compile(rule, mine, fields, lookup);
+        if reads_profile(rule) {
+            return my_answer == Compiled::Allow;
+        }
+        match (compile(rule, theirs, fields, lookup), my_answer) {
             (Compiled::Deny, _) | (_, Compiled::Allow) => true,
             (Compiled::Filter(a), Compiled::Filter(b)) => a == b,
             _ => false,
@@ -3318,6 +3341,26 @@ mod tests {
             &open,
             &signed_in("author"),
             &signed_in("editor"),
+            &lookup
+        ));
+        // A rule reading the profile: shut to you, it isn't as far, though it's shut to
+        // them too without a profile to read.
+        let teams = schema(json!({"slug": "boards",
+            "access": {"read": {"and": [{"role": "viewer"}, {"team": "$user.team"}]}},
+            "fields": [{"name": "team", "type": "text"}]}));
+        assert!(!lets_through_as_far(
+            &teams,
+            &signed_in("manager"),
+            &signed_in("viewer"),
+            &lookup
+        ));
+        let anyone = schema(json!({"slug": "boards",
+            "access": {"read": {"or": [{"role": "manager"}, {"team": "$user.team"}]}},
+            "fields": [{"name": "team", "type": "text"}]}));
+        assert!(lets_through_as_far(
+            &anyone,
+            &signed_in("manager"),
+            &signed_in("viewer"),
             &lookup
         ));
     }

@@ -292,9 +292,7 @@ fn from_profile(name: &&str) -> bool {
 
 /// Whether `rule` reads a `$user` value other than `id` and `role`, which need the profile.
 fn uses_profile(rule: &Rule) -> bool {
-    let mut names = Vec::new();
-    user_names(rule, &mut names);
-    names.iter().any(from_profile)
+    tachyon_core::access::reads_profile(rule)
 }
 
 /// Every profile field a collection's or global's rule reads as `$user.<name>`. Field

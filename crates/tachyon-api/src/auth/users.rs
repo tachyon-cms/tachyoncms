@@ -99,10 +99,12 @@ async fn within_reach(
     if role == me.role {
         return Ok(true);
     }
-    // The caller as they are, and as if they held `role`: a rule reading `$user.role` sees
-    // each one's own.
+    // The caller as they are, profile and all, and as if they held `role`: a rule reading
+    // `$user.role` sees each one's own.
+    let users = any_collection(state, auth::USERS)?;
+    let profile = profile_of(state, users.id, me.user_id).await?;
     let as_user = |role: &str| {
-        let mut u = Map::new();
+        let mut u = profile.clone();
         u.insert("id".into(), me.user_id.to_string().into());
         u.insert("role".into(), role.into());
         u
@@ -120,8 +122,10 @@ async fn within_reach(
         ..mine
     };
     let lookup = |slug: &str| state.schemas.lookup(slug);
-    Ok(tachyon_db::collections::list(&state.pool)
-        .await?
+    // Collections and globals with their shared blocks filled in: every rule there is.
+    Ok(state
+        .schemas
+        .all()
         .iter()
         .all(|c| lets_through_as_far(&c.schema, &mine, &theirs, &lookup)))
 }
@@ -181,8 +185,8 @@ pub(crate) fn may_grant(
 }
 
 /// Refuses a caller who isn't an Admin giving `account` (`None` for a new one) `role`:
-/// one able to do more than theirs, any change to their own, or a role some access rule
-/// names, other than their own. Abilities don't show what such a rule lets the role reach.
+/// one able to do more than theirs, any change to their own, or one access rules let
+/// further than their own (`within_reach`).
 async fn may_assign(
     state: &AppState,
     principal: &Principal,
@@ -199,10 +203,10 @@ async fn may_assign(
             "Only an Admin can change your own role.".into(),
         ));
     }
-    // What `may_grant` lets through is out of reach only for a rule naming it.
+    // What `may_grant` lets through is out of reach only for a rule letting it further.
     if !within_reach(state, principal, role).await? {
         return Err(ApiError::Forbidden(
-            "Only an Admin can give out a role that access rules name.".into(),
+            "Only an Admin can give out a role access rules let further than yours.".into(),
         ));
     }
     Ok(())

@@ -790,11 +790,12 @@ async fn a_user_manager_hands_out_only_the_team_they_are_on(pool: PgPool) {
         "hal@example.com",
     )
     .await;
-    let vic = common::add_user(&pool, "vic@example.com", "viewer").await;
+    // Their own role: with a rule reading the profile, no other is within their reach.
+    let vic = common::add_user(&pool, "vic@example.com", "helper").await;
     let vic = format!("/api/users/{vic}");
     let new = |team: &str| {
         json!({"email": format!("{team}@example.com"), "name": "N", "password": PASSWORD,
-               "role": "viewer", "team": team})
+               "role": "helper", "team": team})
         .to_string()
     };
     let refused = [
@@ -991,6 +992,22 @@ async fn a_manager_cant_take_over_someone_on_another_team(pool: PgPool) {
     assert_eq!(res.status, 200, "{}", res.json);
     let res = send(&admin, "PATCH", &urls[0], Some(&reset)).await;
     assert_eq!(res.status, 200, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rule_reading_the_profile_keeps_a_role_out_of_reach(pool: PgPool) {
+    // Viewers on your team read boards; managers read none.
+    let (_, hal) = teams(
+        &pool,
+        json!({"and": [{"role": "viewer"}, {"team": "$user.team"}]}),
+    )
+    .await;
+    let new =
+        json!({"email": "v@example.com", "name": "V", "password": PASSWORD, "role": "viewer"});
+    assert_problem(
+        &send(&hal, "POST", "/api/users", Some(&new.to_string())).await,
+        403,
+    );
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
