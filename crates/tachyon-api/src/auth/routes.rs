@@ -209,21 +209,22 @@ pub(crate) async fn check_attempt(
     let turn = hasher.turn().await?;
     // Held across the count on purpose: nothing holds a connection or transaction while
     // it waits for a turn, so the two can't deadlock.
-    match auth::count_attempt(&state.pool, Some(account.user_id), &client.0, &limits).await? {
-        Attempt::Counted => {}
-        Attempt::Locked => {
-            hasher.dummy_in(turn).await;
-            return Ok(false);
-        }
-        Attempt::ClientLocked(wait) => return Err(client_locked(wait)),
-    }
+    let counted =
+        match auth::count_attempt(&state.pool, Some(account.user_id), &client.0, &limits).await? {
+            Attempt::Counted(counted) => counted,
+            Attempt::Locked => {
+                hasher.dummy_in(turn).await;
+                return Ok(false);
+            }
+            Attempt::ClientLocked(wait) => return Err(client_locked(wait)),
+        };
     if !hasher
         .verify_in(turn, password, &account.password_hash)
         .await
     {
         return Ok(false);
     }
-    auth::reset_failures(&state.pool, account.user_id, &client.0, &limits).await?;
+    auth::reset_failures(&state.pool, account.user_id, &client.0, &limits, counted).await?;
     Ok(true)
 }
 

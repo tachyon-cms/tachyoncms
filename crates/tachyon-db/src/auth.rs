@@ -328,8 +328,8 @@ pub async fn emails_and_roles(
 /// What counting a password attempt found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attempt {
-    /// Counted: check the password.
-    Counted,
+    /// Counted: check the password, and if it's right, hand this to `reset_failures`.
+    Counted(Counted),
     /// The account is locked, for this client or for everyone. Not to be checked, and
     /// counted only toward the client's total, as an unknown email is, so the client's
     /// 429 comes no sooner or later for an email that has an account.
@@ -337,6 +337,15 @@ pub enum Attempt {
     /// This client failed on too many accounts; it may try again after this many seconds.
     /// Neither counted nor to be checked.
     ClientLocked(u64),
+}
+
+/// Where a counted attempt landed: the window its client's and its account's totals were
+/// in, so taking it back never takes a failure from a later window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counted {
+    client_since: OffsetDateTime,
+    /// `None` for an unknown email, which has no account total.
+    account_since: Option<OffsetDateTime>,
 }
 
 /// The rows an attempt by `client` on `user_id` counts in, each with the failures that
@@ -399,7 +408,7 @@ pub async fn count_attempt(
     // Locked for the account: only the client's row, the first, is counted.
     let locked = found.iter().any(|r| r.locked);
     let n = if locked { 1 } else { rows.len() };
-    sqlx::query!(
+    let counted = sqlx::query!(
         r#"UPDATE login_failures AS f SET
              failures = CASE WHEN f.first_failure_at > now() - make_interval(secs => $4)
                              THEN f.failures + 1 ELSE 1 END,
@@ -409,21 +418,30 @@ pub async fn count_attempt(
                                             THEN f.failures + 1 ELSE 1 END) >= t.ceiling
                                  THEN now() + make_interval(secs => $5) ELSE f.locked_until END
            FROM unnest($1::uuid[], $2::text[], $3::int[]) AS t(user_id, client, ceiling)
-           WHERE f.user_id = t.user_id AND f.client = t.client"#,
+           WHERE f.user_id = t.user_id AND f.client = t.client
+           RETURNING f.user_id, f.client, f.first_failure_at"#,
         &users[..n],
         &clients[..n],
         &ceilings[..n],
         secs(limits.window),
         secs(limits.lockout),
     )
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(if locked {
-        Attempt::Locked
-    } else {
-        Attempt::Counted
-    })
+    if locked {
+        return Ok(Attempt::Locked);
+    }
+    let since = |user: Uuid, client: &str| {
+        counted
+            .iter()
+            .find(|r| r.user_id == user && r.client == client)
+            .map(|r| r.first_failure_at)
+    };
+    Ok(Attempt::Counted(Counted {
+        client_since: since(Uuid::nil(), client).expect("the client's row is counted"),
+        account_since: user_id.and_then(|id| since(id, "")),
+    }))
 }
 
 /// Deletes failure counts whose window and lock have both passed, at most
@@ -450,26 +468,31 @@ pub async fn delete_old_failures(pool: &PgPool, limits: &Limits) -> Result<u64, 
 /// After a right password: takes the attempt's count back off the client's and the
 /// account's totals, lifting a lock it set, and clears the account's failures from
 /// `client`. Only failures count toward the totals, so a busy office behind one address
-/// signing in all day is never locked out.
+/// signing in all day is never locked out. A total whose window has rolled over since
+/// `counted` is left alone: the attempt's count went with the old window.
 pub async fn reset_failures(
     pool: &PgPool,
     user_id: Uuid,
     client: &str,
     limits: &Limits,
+    counted: Counted,
 ) -> Result<(), DbError> {
     let [all, account, pair] = <[_; 3]>::try_from(failure_rows(Some(user_id), client, limits))
         .expect("three rows for an account");
+    let windows = [Some(counted.client_since), counted.account_since];
     // One row a statement, outside a transaction, so this never holds a row while it waits
     // for another.
-    for (user_id, client, ceiling) in [all, account] {
+    for ((user_id, client, ceiling), since) in [all, account].into_iter().zip(windows) {
+        let Some(since) = since else { continue };
         sqlx::query!(
             r#"UPDATE login_failures SET
                  failures = GREATEST(failures - 1, 0),
                  locked_until = CASE WHEN failures - 1 < $3 THEN NULL ELSE locked_until END
-               WHERE user_id = $1 AND client = $2"#,
+               WHERE user_id = $1 AND client = $2 AND first_failure_at = $4"#,
             user_id,
             client,
             ceiling,
+            since,
         )
         .execute(pool)
         .await?;

@@ -100,14 +100,16 @@ async fn failures_lock_after_five_in_the_window(pool: PgPool) {
         }
     };
     for _ in 0..5 {
-        assert_eq!(count(Some(id), "203.0.113.1").await, Counted);
+        assert!(matches!(count(Some(id), "203.0.113.1").await, Counted(_)));
     }
     // Locked for that client until the lock runs out, and only for it. The locked attempt
     // still counts toward the client's total, as an unknown email's would.
     assert_eq!(count(Some(id), "203.0.113.1").await, Locked);
-    assert_eq!(count(Some(id), "203.0.113.2").await, Counted);
+    let Counted(right) = count(Some(id), "203.0.113.2").await else {
+        panic!("not counted");
+    };
     // A right password clears the pair, and takes its own count back off the totals.
-    auth::reset_failures(&pool, id, "203.0.113.2", &limits())
+    auth::reset_failures(&pool, id, "203.0.113.2", &limits(), right)
         .await
         .unwrap();
     let rows: Vec<(Uuid, String, i32)> =
@@ -128,7 +130,10 @@ async fn failures_lock_after_five_in_the_window(pool: PgPool) {
     // Failures spread beyond the window start counting again.
     let other = account(&pool, "c@d.co", "editor").await;
     for _ in 0..4 {
-        assert_eq!(count(Some(other), "198.51.100.1").await, Counted);
+        assert!(matches!(
+            count(Some(other), "198.51.100.1").await,
+            Counted(_)
+        ));
     }
     sqlx::query(
         "UPDATE login_failures SET first_failure_at = now() - interval '16 minutes' WHERE user_id = $1",
@@ -137,8 +142,14 @@ async fn failures_lock_after_five_in_the_window(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(count(Some(other), "198.51.100.1").await, Counted);
-    assert_eq!(count(Some(other), "198.51.100.1").await, Counted);
+    assert!(matches!(
+        count(Some(other), "198.51.100.1").await,
+        Counted(_)
+    ));
+    assert!(matches!(
+        count(Some(other), "198.51.100.1").await,
+        Counted(_)
+    ));
 
     // A lock runs out on its own, and attempts count from one again.
     sqlx::query(
@@ -148,7 +159,7 @@ async fn failures_lock_after_five_in_the_window(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(count(Some(id), "203.0.113.1").await, Counted);
+    assert!(matches!(count(Some(id), "203.0.113.1").await, Counted(_)));
     let failures: i32 = sqlx::query_scalar(
         "SELECT failures FROM login_failures WHERE user_id = $1 AND client = '203.0.113.1'",
     )
@@ -167,7 +178,7 @@ async fn the_account_and_client_ceilings_lock_across_the_other(pool: PgPool) {
     for i in 0..50 {
         let client = format!("203.0.113.{i}");
         let got = auth::count_attempt(&pool, Some(id), &client, &limits()).await;
-        assert_eq!(got.unwrap(), Counted);
+        assert!(matches!(got.unwrap(), Counted(_)));
     }
     let fresh = auth::count_attempt(&pool, Some(id), "198.51.100.1", &limits()).await;
     assert_eq!(fresh.unwrap(), Locked);
@@ -175,7 +186,7 @@ async fn the_account_and_client_ceilings_lock_across_the_other(pool: PgPool) {
     // every account, saying when to come back; other clients carry on.
     for _ in 0..100 {
         let got = auth::count_attempt(&pool, None, "192.0.2.1", &limits()).await;
-        assert_eq!(got.unwrap(), Counted);
+        assert!(matches!(got.unwrap(), Counted(_)));
     }
     let other = account(&pool, "c@d.co", "editor").await;
     for user in [None, Some(other)] {
@@ -188,7 +199,7 @@ async fn the_account_and_client_ceilings_lock_across_the_other(pool: PgPool) {
         }
     }
     let elsewhere = auth::count_attempt(&pool, Some(other), "192.0.2.2", &limits()).await;
-    assert_eq!(elsewhere.unwrap(), Counted);
+    assert!(matches!(elsewhere.unwrap(), Counted(_)));
     // Nothing the client was locked out of was counted.
     let client: i32 =
         sqlx::query_scalar("SELECT failures FROM login_failures WHERE client = '192.0.2.1'")
@@ -196,6 +207,34 @@ async fn the_account_and_client_ceilings_lock_across_the_other(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(client, 100);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_right_password_takes_back_nothing_from_a_later_window(pool: PgPool) {
+    let id = account(&pool, "a@b.co", "editor").await;
+    let got = auth::count_attempt(&pool, Some(id), "203.0.113.1", &limits()).await;
+    let auth::Attempt::Counted(right) = got.unwrap() else {
+        panic!("not counted");
+    };
+    // While that password is checked, the window rolls over and a wrong one opens the next.
+    sqlx::query("UPDATE login_failures SET first_failure_at = now() - interval '16 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    auth::count_attempt(&pool, Some(id), "198.51.100.1", &limits())
+        .await
+        .unwrap();
+    auth::reset_failures(&pool, id, "203.0.113.1", &limits(), right)
+        .await
+        .unwrap();
+    let account: i32 = sqlx::query_scalar(
+        "SELECT failures FROM login_failures WHERE user_id = $1 AND client = ''",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(account, 1, "the wrong password still counts");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
