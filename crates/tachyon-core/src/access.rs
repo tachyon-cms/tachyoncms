@@ -3415,6 +3415,36 @@ mod tests {
     }
 
     #[test]
+    fn a_nul_beside_only_hidden_errors_is_named_for_what_the_caller_sent() {
+        // `seo.note` is hidden from the viewer, `seo.title` isn't. The NUL is theirs, so
+        // they're told of it, rather than having its absence say something is wrong in
+        // what they can't see; whoever sees the note is told only of the note.
+        let s = partly_hidden();
+        let input = json!({"seo": {"title": "a\u{0}b", "note": 5}});
+        let as_caller = |caller: &Caller| {
+            let visible = |path: &str, doc: &Map<String, Value>| {
+                error_visible(s.data(), path, caller, Some(doc))
+            };
+            let mode = crate::validate::Mode::Full;
+            crate::validate::validate_document_as(mode, s.data(), &input, None, &visible)
+                .unwrap_err()
+        };
+        let e = |path: &str, message: &str| FieldError {
+            path: path.into(),
+            message: message.into(),
+        };
+        assert_eq!(
+            as_caller(&signed_in("viewer")),
+            [e("seo", crate::validate::NUL), hidden_notice()]
+        );
+        let admin = Caller {
+            admin: true,
+            ..signed_in("admin")
+        };
+        assert_eq!(as_caller(&admin), [e("seo.note", "expected text")]);
+    }
+
+    #[test]
     fn hiding_an_answer_again_says_once_that_a_hidden_field_needs_fixing() {
         let s = partly_hidden();
         let viewer = signed_in("viewer");
