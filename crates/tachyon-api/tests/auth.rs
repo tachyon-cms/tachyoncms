@@ -790,6 +790,13 @@ async fn behind_a_trusted_proxy_the_client_is_the_hop_it_heard_from(pool: PgPool
     )
     .await;
     assert_eq!(res.status, 200, "{}", res.json);
+    // The session records the client's address, not the proxy's.
+    let sessions = as_cookie(&app, &cookie(&res), "GET", "/api/auth/sessions", None).await;
+    assert_eq!(
+        sessions.json["docs"][0]["ip"], "198.51.100.1",
+        "{}",
+        sessions.json
+    );
 }
 
 /// Logins on `email` from `peers`, all at once; how many came back 401 (not turned away

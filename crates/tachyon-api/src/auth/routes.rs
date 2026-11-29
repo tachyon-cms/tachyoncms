@@ -209,22 +209,28 @@ pub(crate) async fn check_attempt(
     let turn = hasher.turn().await?;
     // Held across the count on purpose: nothing holds a connection or transaction while
     // it waits for a turn, so the two can't deadlock.
-    let counted =
-        match auth::count_attempt(&state.pool, Some(account.user_id), &client.0, &limits).await? {
-            Attempt::Counted(counted) => counted,
-            Attempt::Locked => {
-                hasher.dummy_in(turn).await;
-                return Ok(false);
-            }
-            Attempt::ClientLocked(wait) => return Err(client_locked(wait)),
-        };
+    let counted = match auth::count_attempt(
+        &state.pool,
+        Some(account.user_id),
+        &client.key,
+        &limits,
+    )
+    .await?
+    {
+        Attempt::Counted(counted) => counted,
+        Attempt::Locked => {
+            hasher.dummy_in(turn).await;
+            return Ok(false);
+        }
+        Attempt::ClientLocked(wait) => return Err(client_locked(wait)),
+    };
     if !hasher
         .verify_in(turn, password, &account.password_hash)
         .await
     {
         return Ok(false);
     }
-    auth::reset_failures(&state.pool, account.user_id, &client.0, &limits, counted).await?;
+    auth::reset_failures(&state.pool, account.user_id, &client.key, &limits, counted).await?;
     Ok(true)
 }
 
@@ -257,7 +263,7 @@ async fn login(
         // The turn, the count (only the client's) and a check, as a known email costs.
         let turn = state.auth.hasher.turn().await?;
         if let Attempt::ClientLocked(wait) =
-            auth::count_attempt(&state.pool, None, &client.0, &limits).await?
+            auth::count_attempt(&state.pool, None, &client.key, &limits).await?
         {
             return Err(client_locked(wait));
         }
@@ -276,7 +282,7 @@ async fn login(
         &token_hash(&token),
         &limits,
         user_agent,
-        None,
+        Some(&client.ip.to_string()),
     )
     .await?;
     let expires = OffsetDateTime::now_utc() + limits.absolute;
@@ -439,7 +445,11 @@ mod tests {
             .unwrap()
             .unwrap();
         for _ in 0..2 {
-            let client = Client("203.0.113.1".into());
+            let ip: std::net::IpAddr = "203.0.113.1".parse().unwrap();
+            let client = Client {
+                key: ip.to_string(),
+                ip,
+            };
             let busy = check_attempt(&state, &account, &client, "a guess").await;
             assert!(matches!(busy, Err(ApiError::TooManyRequests { .. })));
         }

@@ -146,9 +146,13 @@ pub fn client_key(ip: IpAddr) -> String {
     }
 }
 
-/// The client a request counts against, by `client_key`. Served without connect info
-/// (as in tests), every request comes from `0.0.0.0`.
-pub(crate) struct Client(pub String);
+/// The client a request comes from, and its `client_key`. Served without connect info (as
+/// in tests), every request comes from `0.0.0.0`, which a server warns about once: every
+/// client would then share one limit.
+pub(crate) struct Client {
+    pub key: String,
+    pub ip: IpAddr,
+}
 
 impl FromRequestParts<AppState> for Client {
     type Rejection = std::convert::Infallible;
@@ -157,10 +161,18 @@ impl FromRequestParts<AppState> for Client {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let peer = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        let peer = match parts.extensions.get::<ConnectInfo<SocketAddr>>() {
+            Some(c) => c.0.ip(),
+            None => {
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        "served without connect info, so every client shares one wrong-password limit; serve with into_make_service_with_connect_info::<SocketAddr>()"
+                    );
+                });
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            }
+        };
         let config = &state.auth.config;
         let ip = client_ip(
             peer,
@@ -168,7 +180,10 @@ impl FromRequestParts<AppState> for Client {
             &config.trusted_proxies,
             config.client_ip_header,
         );
-        Ok(Self(client_key(ip)))
+        Ok(Self {
+            key: client_key(ip),
+            ip,
+        })
     }
 }
 
