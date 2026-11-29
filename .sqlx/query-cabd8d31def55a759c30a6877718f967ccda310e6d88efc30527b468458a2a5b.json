@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO login_failures AS f (user_id, client)\n           SELECT * FROM unnest($1::uuid[], $2::text[])\n           ON CONFLICT (user_id, client) DO UPDATE SET failures = f.failures\n           RETURNING f.user_id,\n                     COALESCE(f.locked_until > now(), false) AS \"locked!\",\n                     ceil(extract(epoch FROM f.locked_until - now()))::bigint AS wait",
+  "query": "INSERT INTO login_failures AS f (user_id, client)\n           SELECT user_id, client FROM unnest($1::uuid[], $2::text[])\n                  WITH ORDINALITY AS t(user_id, client, n)\n           ORDER BY n\n           ON CONFLICT (user_id, client) DO UPDATE SET failures = f.failures\n           RETURNING f.user_id,\n                     COALESCE(f.locked_until > now(), false) AS \"locked!\",\n                     ceil(extract(epoch FROM f.locked_until - now()))::bigint AS wait",
   "describe": {
     "columns": [
       {
@@ -39,5 +39,5 @@
       null
     ]
   },
-  "hash": "16c1b64b0b63ea836c611990c9dd3e974020cab0cba9702c690f1e238d4ec763"
+  "hash": "cabd8d31def55a759c30a6877718f967ccda310e6d88efc30527b468458a2a5b"
 }

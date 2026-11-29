@@ -330,8 +330,9 @@ pub async fn emails_and_roles(
 pub enum Attempt {
     /// Counted: check the password.
     Counted,
-    /// The account is locked, for this client or for everyone. Neither counted nor to be
-    /// checked.
+    /// The account is locked, for this client or for everyone. Not to be checked, and
+    /// counted only toward the client's total, as an unknown email is, so the client's
+    /// 429 comes no sooner or later for an email that has an account.
     Locked,
     /// This client failed on too many accounts; it may try again after this many seconds.
     /// Neither counted nor to be checked.
@@ -360,8 +361,9 @@ fn failure_rows(user_id: Option<Uuid>, client: &str, limits: &Limits) -> Vec<(Uu
 /// Within the window, `limits.attempts` failures lock the account for that client, ten
 /// times as many from every client lock it for everyone, and twenty times as many from one
 /// client on any accounts lock that client out, each until `limits.lockout` has passed. An
-/// unknown email (`None`) counts only toward the client's. The attempt that reaches a limit
-/// is still checked, and a right password takes its count back (`reset_failures`).
+/// unknown email (`None`) and an attempt on a locked account count only toward the
+/// client's. The attempt that reaches a limit is still checked, and a right password takes
+/// its count back (`reset_failures`).
 pub async fn count_attempt(
     pool: &PgPool,
     user_id: Option<Uuid>,
@@ -373,11 +375,14 @@ pub async fn count_attempt(
     let clients: Vec<String> = rows.iter().map(|r| r.1.clone()).collect();
     let ceilings: Vec<i32> = rows.iter().map(|r| r.2).collect();
     let mut tx = pool.begin().await?;
-    // Takes each row, made if it's new, so concurrent attempts queue on them and each sees
-    // the last's counts. A locked attempt rolls back, so it isn't counted anywhere.
+    // Takes each row in order, made if it's new, so concurrent attempts queue on them and
+    // each sees the last's counts. An attempt the client is locked out of rolls back, so
+    // it isn't counted anywhere.
     let found = sqlx::query!(
         r#"INSERT INTO login_failures AS f (user_id, client)
-           SELECT * FROM unnest($1::uuid[], $2::text[])
+           SELECT user_id, client FROM unnest($1::uuid[], $2::text[])
+                  WITH ORDINALITY AS t(user_id, client, n)
+           ORDER BY n
            ON CONFLICT (user_id, client) DO UPDATE SET failures = f.failures
            RETURNING f.user_id,
                      COALESCE(f.locked_until > now(), false) AS "locked!",
@@ -391,9 +396,9 @@ pub async fn count_attempt(
         let wait = row.wait.unwrap_or(1).max(1);
         return Ok(Attempt::ClientLocked(wait as u64));
     }
-    if found.iter().any(|r| r.locked) {
-        return Ok(Attempt::Locked);
-    }
+    // Locked for the account: only the client's row, the first, is counted.
+    let locked = found.iter().any(|r| r.locked);
+    let n = if locked { 1 } else { rows.len() };
     sqlx::query!(
         r#"UPDATE login_failures AS f SET
              failures = CASE WHEN f.first_failure_at > now() - make_interval(secs => $4)
@@ -405,16 +410,20 @@ pub async fn count_attempt(
                                  THEN now() + make_interval(secs => $5) ELSE f.locked_until END
            FROM unnest($1::uuid[], $2::text[], $3::int[]) AS t(user_id, client, ceiling)
            WHERE f.user_id = t.user_id AND f.client = t.client"#,
-        &users,
-        &clients,
-        &ceilings,
+        &users[..n],
+        &clients[..n],
+        &ceilings[..n],
         secs(limits.window),
         secs(limits.lockout),
     )
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Attempt::Counted)
+    Ok(if locked {
+        Attempt::Locked
+    } else {
+        Attempt::Counted
+    })
 }
 
 /// Deletes failure counts whose window and lock have both passed, at most

@@ -714,6 +714,31 @@ async fn one_address_failing_on_many_accounts_is_told_to_wait(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_locked_account_and_an_unknown_email_reach_the_429_together(pool: PgPool) {
+    let app = with_attempts(pool, 1).await;
+    setup(&app).await;
+    // How many wrong passwords on `email` from `ip` until the client is told to wait.
+    let until_429 = |ip: &'static str, email: &'static str| {
+        let app = app.clone();
+        async move {
+            for n in 1..=30 {
+                if login_from(&app, ip, None, email, WRONG).await.status == 429 {
+                    return n;
+                }
+            }
+            panic!("no 429 from {ip}");
+        }
+    };
+    // The account locks for 203.0.113.1 at its first wrong password; the attempts after
+    // it still count toward the client's ceiling, as an unknown email's do, so the 429
+    // says nothing about which emails have accounts.
+    let known = until_429("203.0.113.1", ADMIN).await;
+    let unknown = until_429("203.0.113.2", "nobody@example.com").await;
+    assert_eq!(known, unknown);
+    assert_eq!(known, 21);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_forwarded_for_from_an_untrusted_peer_is_ignored(pool: PgPool) {
     let app = tachyon_api::router(pool).await.unwrap();
     setup(&app).await;

@@ -102,8 +102,8 @@ async fn failures_lock_after_five_in_the_window(pool: PgPool) {
     for _ in 0..5 {
         assert_eq!(count(Some(id), "203.0.113.1").await, Counted);
     }
-    // Locked for that client, which takes no more attempts until the lock runs out, and
-    // only for it.
+    // Locked for that client until the lock runs out, and only for it. The locked attempt
+    // still counts toward the client's total, as an unknown email's would.
     assert_eq!(count(Some(id), "203.0.113.1").await, Locked);
     assert_eq!(count(Some(id), "203.0.113.2").await, Counted);
     // A right password clears the pair, and takes its own count back off the totals.
@@ -118,7 +118,7 @@ async fn failures_lock_after_five_in_the_window(pool: PgPool) {
     assert_eq!(
         rows,
         [
-            (Uuid::nil(), "203.0.113.1".into(), 5),
+            (Uuid::nil(), "203.0.113.1".into(), 6),
             (Uuid::nil(), "203.0.113.2".into(), 0),
             (id, "".into(), 5),
             (id, "203.0.113.1".into(), 5),
@@ -189,7 +189,7 @@ async fn the_account_and_client_ceilings_lock_across_the_other(pool: PgPool) {
     }
     let elsewhere = auth::count_attempt(&pool, Some(other), "192.0.2.2", &limits()).await;
     assert_eq!(elsewhere.unwrap(), Counted);
-    // Nothing locked was counted.
+    // Nothing the client was locked out of was counted.
     let client: i32 =
         sqlx::query_scalar("SELECT failures FROM login_failures WHERE client = '192.0.2.1'")
             .fetch_one(&pool)
