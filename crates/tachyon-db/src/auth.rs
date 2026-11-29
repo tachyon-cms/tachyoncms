@@ -403,10 +403,13 @@ pub async fn set_email(
     Ok(())
 }
 
-/// Starts a session that ends after `limits.absolute` at the latest. Returns its ID.
+/// Starts a session, only while the account's password is still `password_hash`, the one
+/// just checked: a change committed since then (which ends every session) wins, and
+/// `NotFound` says so. The account row is share-locked, so a change mid-way waits or is seen.
 pub async fn create_session(
     pool: &PgPool,
     user_id: Uuid,
+    password_hash: &str,
     token_hash: &[u8],
     limits: &Limits,
     user_agent: Option<&str>,
@@ -414,9 +417,11 @@ pub async fn create_session(
 ) -> Result<Uuid, DbError> {
     let id = Uuid::now_v7();
     let user_agent = user_agent.map(|ua| ua.chars().take(256).collect::<String>());
-    sqlx::query!(
+    let made = sqlx::query!(
         r#"INSERT INTO sessions (id, tenant_id, user_id, token_hash, expires_at, user_agent, ip)
-           VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5), $6, $7)"#,
+           SELECT $1, $2, user_id, $4, now() + make_interval(secs => $5), $6, $7
+           FROM accounts WHERE tenant_id = $2 AND user_id = $3 AND password_hash = $8
+           FOR SHARE"#,
         id,
         DEFAULT_TENANT,
         user_id,
@@ -424,9 +429,13 @@ pub async fn create_session(
         secs(limits.absolute),
         user_agent,
         ip,
+        password_hash,
     )
     .execute(pool)
     .await?;
+    if made.rows_affected() == 0 {
+        return Err(DbError::NotFound);
+    }
     Ok(id)
 }
 
@@ -594,6 +603,19 @@ pub(crate) async fn before_removing(conn: &mut PgConnection, id: Uuid) -> Result
 
 /// Changes a user's role, never leaving the install without an Admin. Run it in a
 /// transaction, so the check and the change hold together.
+/// The role of account `user_id`, its row locked until `conn`'s transaction ends, so the
+/// role judged is the one the transaction's changes land on.
+pub async fn role_locked(conn: &mut PgConnection, user_id: Uuid) -> Result<String, DbError> {
+    sqlx::query_scalar!(
+        "SELECT role FROM accounts WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE",
+        DEFAULT_TENANT,
+        user_id,
+    )
+    .fetch_optional(conn)
+    .await?
+    .ok_or(DbError::NotFound)
+}
+
 pub async fn set_role(conn: &mut PgConnection, user_id: Uuid, role: &str) -> Result<(), DbError> {
     guard_last_admin(&mut *conn, user_id, Some(role)).await?;
     let done = sqlx::query!(
@@ -705,6 +727,24 @@ pub(crate) async fn check_rule_roles(
     }
 }
 
+/// The slug of the first schema whose access rules name `role`, if any does.
+pub async fn rules_naming(
+    db: impl sqlx::PgExecutor<'_>,
+    role: &str,
+) -> Result<Option<String>, DbError> {
+    let schemas = sqlx::query_scalar!(
+        r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections
+           WHERE tenant_id = $1 ORDER BY slug"#,
+        DEFAULT_TENANT,
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(schemas
+        .into_iter()
+        .find(|s| tachyon_core::access::named_roles(s).contains(role))
+        .map(|s| s.0.slug))
+}
+
 /// Removes a custom role nobody has and no access rule names.
 pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
@@ -734,20 +774,9 @@ pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
             "Some users have the role `{slug}`. Give them another role first."
         )));
     }
-    let schemas = sqlx::query_scalar!(
-        r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections
-           WHERE tenant_id = $1 ORDER BY slug"#,
-        DEFAULT_TENANT,
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    if let Some(s) = schemas
-        .iter()
-        .find(|s| tachyon_core::access::named_roles(s).contains(slug))
-    {
+    if let Some(s) = rules_naming(&mut *tx, slug).await? {
         return Err(DbError::Refused(format!(
-            "access rules in {} name the role `{slug}`; change them first",
-            s.slug
+            "access rules in {s} name the role `{slug}`; change them first"
         )));
     }
     sqlx::query!(

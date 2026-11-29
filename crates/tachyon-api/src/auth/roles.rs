@@ -109,10 +109,13 @@ pub(crate) async fn update(
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
     let change: RoleChange = parse(body)?;
     check(&slug, &change.name)?;
-    super::users::may_grant(&principal, &slug, &change.abilities)?;
-    if auth::role_abilities(&state.pool, &slug).await?.is_none() {
+    // What the role can do now counts too: cutting it down would put everyone holding it
+    // within the caller's reach.
+    let Some(now) = auth::role_abilities(&state.pool, &slug).await? else {
         return Err(ApiError::NotFound);
-    }
+    };
+    super::users::may_grant(&principal, &slug, &now)?;
+    super::users::may_grant(&principal, &slug, &change.abilities)?;
     auth::role_upsert(&state.pool, &slug, change.name.trim(), &change.abilities).await?;
     Ok(Json(
         json!({"slug": slug, "name": change.name.trim(), "builtin": false, "abilities": change.abilities}),
@@ -126,6 +129,9 @@ pub(crate) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     authorize(&principal, Action::Users, "users")?;
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
+    if let Some(now) = auth::role_abilities(&state.pool, &slug).await? {
+        super::users::may_grant(&principal, &slug, &now)?;
+    }
     auth::role_delete(&state.pool, &slug).await?;
     Ok(StatusCode::NO_CONTENT)
 }
