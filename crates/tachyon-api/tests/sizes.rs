@@ -563,6 +563,21 @@ async fn a_restored_files_sizes_keep_serving(pool: PgPool) {
         assert_eq!(v["filename"], "a-1.png");
         assert_eq!(v["sizes"]["thumb"]["filename"], "a-1-50x25.png", "{v}");
     }
+    // Read through the API, a version saved before the rename links what's stored now.
+    let listed = ok(&app, "GET", &format!("/api/images/{id}/versions"), None).await;
+    let saved = listed["docs"].as_array().unwrap();
+    assert!(!saved.is_empty(), "{listed}");
+    for v in saved {
+        let vid = v["id"].as_str().unwrap();
+        let read = ok(
+            &app,
+            "GET",
+            &format!("/api/images/{id}/versions/{vid}"),
+            None,
+        )
+        .await;
+        serves(&app, &read["data"]["sizes"]["thumb"]).await;
+    }
     // The old names' objects are cleaned up once nothing serves them.
     let dir = d.root.join(file.key.rsplit_once('/').unwrap().0);
     until("the old objects are gone", async || {
