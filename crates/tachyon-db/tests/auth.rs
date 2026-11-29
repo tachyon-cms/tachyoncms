@@ -273,6 +273,47 @@ async fn the_sweep_deletes_counts_that_have_run_out(pool: PgPool) {
     assert_eq!(left, ["203.0.113.2", "", "203.0.113.2"]);
 }
 
+/// `n` counts from `n` clients, all run out.
+async fn old_failures(pool: &PgPool, n: i32) {
+    sqlx::query(
+        "INSERT INTO login_failures (user_id, client, failures, first_failure_at)
+         SELECT '00000000-0000-0000-0000-000000000000', 'c' || i, 1, now() - interval '1 hour'
+         FROM generate_series(1, $1) i",
+    )
+    .bind(n)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_sweep_keeps_up_with_more_than_one_batch(pool: PgPool) {
+    // Anyone can make these, from as many addresses as they have, so one run takes them all.
+    let n = auth::DEAD_SESSIONS_PER_RUN as i32 + 1;
+    old_failures(&pool, n).await;
+    let gone = auth::delete_old_failures(&pool, &limits()).await.unwrap();
+    assert_eq!(gone, n as u64);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_sweep_passes_over_a_count_an_attempt_holds(pool: PgPool) {
+    old_failures(&pool, 2).await;
+    // An attempt holding a row, as one does while it takes its others.
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM login_failures WHERE client = 'c1' FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let limits = limits();
+    let sweep = auth::delete_old_failures(&pool, &limits);
+    let gone = tokio::time::timeout(Duration::from_secs(5), sweep)
+        .await
+        .expect("the sweep waited on a held row")
+        .unwrap();
+    assert_eq!(gone, 1);
+    held.rollback().await.unwrap();
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn sessions_expire_idle_and_absolute(pool: PgPool) {
     let id = account(&pool, "a@b.co", "author").await;

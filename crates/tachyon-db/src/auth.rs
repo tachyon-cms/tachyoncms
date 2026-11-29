@@ -444,25 +444,36 @@ pub async fn count_attempt(
     }))
 }
 
-/// Deletes failure counts whose window and lock have both passed, at most
-/// `DEAD_SESSIONS_PER_RUN` a run. Returns how many went.
+/// Deletes failure counts whose window and lock have both passed, `DEAD_SESSIONS_PER_RUN`
+/// at a time until none are left: anyone can make them, from as many addresses as they
+/// have, so a run has to keep up. Returns how many went.
 pub async fn delete_old_failures(pool: &PgPool, limits: &Limits) -> Result<u64, DbError> {
-    // The condition again outside the limit, so a row counted again meanwhile stays.
-    let done = sqlx::query!(
-        r#"DELETE FROM login_failures
-           WHERE (user_id, client) IN (
-                   SELECT user_id, client FROM login_failures
-                   WHERE first_failure_at <= now() - make_interval(secs => $1)
-                     AND (locked_until IS NULL OR locked_until <= now())
-                   LIMIT $2)
-             AND first_failure_at <= now() - make_interval(secs => $1)
-             AND (locked_until IS NULL OR locked_until <= now())"#,
-        secs(limits.window),
-        DEAD_SESSIONS_PER_RUN,
-    )
-    .execute(pool)
-    .await?;
-    Ok(done.rows_affected())
+    let mut gone = 0;
+    loop {
+        // A row an attempt holds is passed over, never waited on: the attempt takes its
+        // rows in key order and this doesn't, so waiting could deadlock with it. The
+        // condition again outside the limit keeps a row counted again meanwhile.
+        let done = sqlx::query!(
+            r#"DELETE FROM login_failures
+               WHERE (user_id, client) IN (
+                       SELECT user_id, client FROM login_failures
+                       WHERE first_failure_at <= now() - make_interval(secs => $1)
+                         AND (locked_until IS NULL OR locked_until <= now())
+                       LIMIT $2
+                       FOR UPDATE SKIP LOCKED)
+                 AND first_failure_at <= now() - make_interval(secs => $1)
+                 AND (locked_until IS NULL OR locked_until <= now())"#,
+            secs(limits.window),
+            DEAD_SESSIONS_PER_RUN,
+        )
+        .execute(pool)
+        .await?
+        .rows_affected();
+        gone += done;
+        if done < DEAD_SESSIONS_PER_RUN as u64 {
+            return Ok(gone);
+        }
+    }
 }
 
 /// After a right password: takes the attempt's count back off the client's and the
