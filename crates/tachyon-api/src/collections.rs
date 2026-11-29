@@ -160,6 +160,27 @@ pub fn check_upload(limits: &UploadLimits, schema: &CollectionSchema) -> Result<
 }
 
 /// Logged here so the cause survives even if the reload after it fails too.
+/// Runs a schema save, and the reconcile after it, on a task of its own holding `room`
+/// (see `Schemas::write`): a request cut short leaves both running, and the room taken,
+/// until they're done.
+async fn in_room<T: Send + 'static>(
+    room: tokio::sync::OwnedSemaphorePermit,
+    work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(async move {
+        let _room = room;
+        work.await
+    })
+    .await
+    .unwrap_or_else(|e| match e.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        // Only a runtime shutting down cancels it.
+        Err(_) => Err(ApiError::Internal(
+            "the schema change was stopped as the server shut down".into(),
+        )),
+    })
+}
+
 fn log_index_failure(indexed: &Result<(), tachyon_db::DbError>, slug: &str) {
     if let Err(error) = indexed {
         tracing::warn!(%error, collection = slug, "couldn't build indexes; startup will retry");
@@ -271,12 +292,16 @@ pub async fn create(
         return Ok(queued);
     }
     let room = state.schemas.write().await?;
-    let created = schema_change::create(&state.pool, &schema)
-        .await
-        .map_err(change_error)?;
-    drop(room);
-    // The schema is saved either way, so serve it even if its indexes failed to build.
-    let indexed = reconcile_indexes(&state.pool, created.id).await;
+    let (pool, new) = (state.pool.clone(), schema.clone());
+    let (created, indexed) = in_room(room, async move {
+        let created = schema_change::create(&pool, &new)
+            .await
+            .map_err(change_error)?;
+        // The schema is saved either way, so serve it even if its indexes failed to build.
+        let indexed = reconcile_indexes(&pool, created.id).await;
+        Ok((created, indexed))
+    })
+    .await?;
     log_index_failure(&indexed, &schema.slug);
     state.schemas.reload(&state.pool).await?;
     indexed?;
@@ -486,11 +511,20 @@ pub async fn update(
         return Ok(queued);
     }
     let room = state.schemas.write().await?;
-    let (c, p) = schema_change::apply(&state.pool, &slug, &schema, &req.renames, req.confirm)
-        .await
-        .map_err(change_error)?;
-    drop(room);
-    let indexed = reconcile_indexes(&state.pool, c.id).await;
+    let (pool, at, new, renames) = (
+        state.pool.clone(),
+        slug.clone(),
+        schema.clone(),
+        req.renames.clone(),
+    );
+    let (c, p, indexed) = in_room(room, async move {
+        let (c, p) = schema_change::apply(&pool, &at, &new, &renames, req.confirm)
+            .await
+            .map_err(change_error)?;
+        let indexed = reconcile_indexes(&pool, c.id).await;
+        Ok((c, p, indexed))
+    })
+    .await?;
     log_index_failure(&indexed, &slug);
     state.schemas.reload(&state.pool).await?;
     indexed?;

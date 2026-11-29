@@ -20,7 +20,7 @@ pub struct Schemas {
     /// One reload at a time, so a slow one can't store an older read over a newer one.
     reloading: tokio::sync::Mutex<()>,
     /// Room for this server's schema saves run inside a request (see `Schemas::write`).
-    writes: tokio::sync::Semaphore,
+    writes: Arc<tokio::sync::Semaphore>,
 }
 
 /// How long a schema save waits for room before it's turned away with `indexes::BUSY`.
@@ -63,7 +63,7 @@ impl Schemas {
         let schemas = Self {
             current: ArcSwap::from_pointee(Snapshot::default()),
             reloading: tokio::sync::Mutex::new(()),
-            writes: tokio::sync::Semaphore::new(1),
+            writes: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         schemas.reload(pool).await?;
         Ok(schemas)
@@ -79,9 +79,9 @@ impl Schemas {
 
     /// Room for one schema save inside a request, held until it's done, so saves at once
     /// can't take the connections requests need. Turned away with `indexes::BUSY` when none
-    /// frees up soon.
-    pub(crate) async fn write(&self) -> Result<tokio::sync::SemaphorePermit<'_>, DbError> {
-        match tokio::time::timeout(WRITE_WAIT, self.writes.acquire()).await {
+    /// frees up soon. Owned, so the save's own task can hold it past its request.
+    pub(crate) async fn write(&self) -> Result<tokio::sync::OwnedSemaphorePermit, DbError> {
+        match tokio::time::timeout(WRITE_WAIT, self.writes.clone().acquire_owned()).await {
             Ok(Ok(permit)) => Ok(permit),
             _ => Err(DbError::Refused(tachyon_db::indexes::BUSY.into())),
         }

@@ -662,3 +662,54 @@ async fn unique_saves_at_once_leave_requests_a_connection(pool: PgPool) {
     }
     assert!(saved >= 1, "one save at least had room");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_save_cut_short_keeps_its_room_until_its_work_ends(pool: PgPool) {
+    // Three connections and no workers: room for one save at a time.
+    let small = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let app = common::admin_app(small).await;
+    let schema = |slug: &str, unique: bool| json!({"slug": slug, "fields": [{"name": "t", "type": "text", "unique": unique}]});
+    for slug in ["a", "b"] {
+        let body = schema(slug, false).to_string();
+        let res = send(&app, "POST", "/api/admin/collections", Some(&body)).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    // A writer mid-transaction keeps the first save's index build waiting.
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         SELECT gen_random_uuid(), $1, id, 'published', '{}' FROM collections
+         WHERE schema->>'slug' = 'a'",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let put = |slug: &str| {
+        let body = json!({"schema": schema(slug, true)}).to_string();
+        let (app, uri) = (app.clone(), format!("/api/admin/collections/{slug}"));
+        async move { send(&app, "PUT", &uri, Some(&body)).await }
+    };
+    let cut = tokio::time::timeout(std::time::Duration::from_millis(500), put("a")).await;
+    assert!(cut.is_err(), "the first save should still be building");
+    // Its work goes on, so the second still finds no room.
+    let res = tokio::time::timeout(std::time::Duration::from_secs(10), put("b"))
+        .await
+        .expect("the second save took the first's room and waits on its build");
+    assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], tachyon_db::indexes::BUSY);
+    writer.commit().await.unwrap();
+    for _ in 0..200 {
+        let res = send(&app, "GET", "/api/admin/collections/a", None).await;
+        if res.json["schema"]["fields"][0]["unique"] == true {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the first save never finished");
+}
