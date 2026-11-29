@@ -884,6 +884,19 @@ pub fn shown_schema(
     shown.access = None;
     shown.default_populate = None;
     shown.url = None;
+    if let Some(u) = &mut shown.upload {
+        // The filename index names fields, which may be hidden; the hosts a pasted URL may
+        // come from can be internal ones. Whether pasting is on is all the admin needs.
+        if let Some(names) = &mut u.filename_compound_index {
+            names.retain(|n| path_exists(&root, n));
+            if names.is_empty() {
+                u.filename_compound_index = None;
+            }
+        }
+        if matches!(u.paste_url, crate::uploads::PasteUrl::AllowList(_)) {
+            u.paste_url = crate::uploads::PasteUrl::On;
+        }
+    }
     shown
 }
 
