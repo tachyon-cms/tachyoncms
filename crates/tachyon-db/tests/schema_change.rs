@@ -1173,3 +1173,34 @@ async fn a_change_whose_index_is_dropped_before_it_commits_is_refused(pool: PgPo
     let stored = collections::get_by_slug(&pool, "a").await.unwrap();
     assert!(!stored.schema.data()[0].unique, "the change rolled back");
 }
+
+/// Each part of the count `schema_change::inline` makes reads an index, so it stops at its
+/// limit however big the tables are.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn deciding_where_a_change_runs_counts_by_index(pool: PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(
+        r#"EXPLAIN SELECT (SELECT count(*) FROM (SELECT 1 FROM documents
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) AND deleted_at IS NULL
+                   LIMIT $3) d)
+                + (SELECT count(*) FROM (SELECT 1 FROM documents
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) AND deleted_at IS NOT NULL
+                   LIMIT $3) t)
+                + (SELECT count(*) FROM (SELECT 1 FROM versions
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) LIMIT $3) v)"#,
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(vec![Uuid::now_v7()])
+    .bind(2_001_i64)
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    let plan = plan.join("\n");
+    for index in ["documents_live", "documents_trash", "versions_collection"] {
+        assert!(plan.contains(index), "{plan}");
+    }
+}

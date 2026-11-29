@@ -269,9 +269,14 @@ pub async fn inline(
         _ => vec![target],
     };
     let ids: Vec<Uuid> = reached.iter().map(|c| c.id).collect();
+    // Live and trashed documents apart, so each part reads its partial index.
     let rows = sqlx::query_scalar!(
         r#"SELECT (SELECT count(*) FROM (SELECT 1 FROM documents
-                   WHERE tenant_id = $1 AND collection_id = ANY($2) LIMIT $3) d)
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) AND deleted_at IS NULL
+                   LIMIT $3) d)
+                + (SELECT count(*) FROM (SELECT 1 FROM documents
+                   WHERE tenant_id = $1 AND collection_id = ANY($2) AND deleted_at IS NOT NULL
+                   LIMIT $3) t)
                 + (SELECT count(*) FROM (SELECT 1 FROM versions
                    WHERE tenant_id = $1 AND collection_id = ANY($2) LIMIT $3) v)
                 AS "rows!""#,
