@@ -1077,3 +1077,51 @@ async fn access_answers_writes_by_the_draft_they_change(pool: PgPool) {
     assert_eq!(admins["globals"]["settings"]["update"], t, "{admins}");
     ok(&admin, "PATCH", settings, Some(json!({"title": "x"}))).await;
 }
+
+/// A PATCH writes the draft and nothing else: `status` and `publishedAt` sent with it, as a
+/// read gives them or not, never publish or unpublish. That's what the publish routes do.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn patch_never_publishes_or_unpublishes(pool: PgPool) {
+    let admin = blog(&pool).await;
+    collection(
+        &admin,
+        json!({"slug": "settings", "kind": "global", "versions": {"drafts": true},
+               "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let post = id_of(&ok(&admin, "POST", "/api/posts", Some(json!({"title": "One"}))).await);
+    ok(
+        &admin,
+        "PATCH",
+        "/api/globals/settings",
+        Some(json!({"title": "One"})),
+    )
+    .await;
+    for (url, publish) in [
+        (
+            format!("/api/posts/{post}"),
+            format!("/api/posts/{post}/publish"),
+        ),
+        (
+            "/api/globals/settings".to_owned(),
+            "/api/globals/settings/publish".to_owned(),
+        ),
+    ] {
+        ok(&admin, "POST", &publish, None).await;
+        let published = ok(&anon, "GET", &url, None).await;
+        assert_eq!(published["title"], "One", "{url}: {published}");
+        assert_eq!(published["status"], "published", "{url}: {published}");
+        // The published read, edited and sent back as it is.
+        let mut read = published.clone();
+        read["title"] = json!("Two");
+        ok(&admin, "PATCH", &url, Some(read)).await;
+        assert_eq!(ok(&anon, "GET", &url, None).await, published, "{url}");
+        let draft = ok(&admin, "GET", &format!("{url}?draft=true"), None).await;
+        assert_eq!(draft["title"], "Two", "{url}: {draft}");
+        // Nor does saying it's a draft take it down.
+        let body = json!({"status": "draft", "publishedAt": null});
+        ok(&admin, "PATCH", &url, Some(body)).await;
+        assert_eq!(ok(&anon, "GET", &url, None).await, published, "{url}");
+    }
+}
