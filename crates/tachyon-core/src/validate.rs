@@ -237,10 +237,11 @@ pub fn validate_document_as(
 }
 
 /// `validate_document_as` for a restore writing `input`, a whole copy taken from stored data
-/// (a version, and `kept` for what the caller can't write), over nothing: rich text equal to
-/// `kept`'s at the same path keeps links its field no longer allows, as a write that doesn't
-/// send it would. What `input` holds isn't the caller's to choose, so the equality tells them
-/// nothing.
+/// (a version, and `kept` for what the caller can't write), over nothing. Rich text keeps
+/// links its field no longer allows where it equals `kept`'s at the same path, as a write
+/// that doesn't send it would, and wherever the caller can't read it: comparing a text they
+/// can't read with the current one would tell a caller who may write it but not read it
+/// which version the current text is. Everything else in it is judged as always.
 pub fn validate_restore_as(
     mode: Mode,
     fields: &[Field],
@@ -265,7 +266,7 @@ enum Spare<'a> {
     Nothing,
     /// What the write didn't send: the stored value, carried over unchanged.
     Unsent,
-    /// What's equal to this document's value at the same path.
+    /// What's equal to this document's value at the same path, or the caller can't read.
     Equal(&'a Map<String, Value>),
 }
 
@@ -319,7 +320,7 @@ fn check_document(
         match spare {
             Spare::Nothing => false,
             Spare::Unsent => value_at(input, path).is_none() && existing.is_some_and(equal),
-            Spare::Equal(kept) => equal(kept),
+            Spare::Equal(kept) => equal(kept) || !sees(path),
         }
     };
     let mut errors = Errors::new(&sees).carrying(&carried);

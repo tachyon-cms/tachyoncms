@@ -2346,3 +2346,84 @@ async fn links_a_field_no_longer_allows_stay_held(pool: PgPool) {
     assert_eq!(after.status, 422, "{}", after.json);
     assert_eq!(after.json["errors"], before.json["errors"]);
 }
+
+/// A caller who may write a text but not read it restores any version of it alike, whether
+/// it holds a link its field no longer allows or not, and whether it matches the current text
+/// or not: the answer says nothing about what they can't read.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn restoring_a_text_the_caller_cant_read_tells_nothing(pool: PgPool) {
+    let d = file_dirs();
+    let admin = with_files(&pool, &d, None).await;
+    let editors = json!({"role": "editor"});
+    let both_roles = json!({"role": ["editor", "viewer"]});
+    let open = json!({"create": both_roles, "update": both_roles, "read": both_roles,
+        "readVersions": both_roles, "readDrafts": both_roles});
+    let memos = |to: Value| {
+        json!({"slug": "memos", "versions": {"drafts": true}, "access": open, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "w", "type": "richText", "relationTo": to,
+             "access": {"read": editors, "create": both_roles, "update": both_roles}}
+        ]})
+    };
+    for schema in [
+        json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]}),
+        json!({"slug": "notes", "fields": [{"name": "title", "type": "text"}]}),
+        memos(json!(["posts", "notes"])),
+    ] {
+        create(&admin, "/api/admin/collections", schema).await;
+    }
+    let note = id(&create(&admin, "/api/notes", json!({"title": "N"})).await);
+    let line = |s: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": s}]});
+    let rel = json!({"type": "relationship", "attrs": {"relationTo": "notes", "value": note}});
+    // Twin A's two versions each hold the link; B's hold none.
+    let memo = |linked: bool| {
+        let (admin, rel) = (admin.clone(), rel.clone());
+        async move {
+            let w = |s: &str| match linked {
+                true => text(json!([line(s), rel.clone()])),
+                false => text(json!([line(s)])),
+            };
+            let made = create(&admin, "/api/memos", json!({"title": "a", "w": w("x")})).await;
+            let url = format!("/api/memos/{}", id(&made));
+            let res = patch(&admin, &url, json!({"w": w("y")})).await;
+            assert_eq!(res.status, 200, "{}", res.json);
+            url
+        }
+    };
+    let (a, b) = (memo(true).await, memo(false).await);
+    let url = "/api/admin/collections/memos";
+    let res = put(
+        &admin,
+        url,
+        json!({"schema": memos(json!(["posts"])), "confirm": true}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let viewer = with_files(&pool, &d, Some(("viewer@example.com", "viewer"))).await;
+    // Newest first: the current text's version, then the first.
+    let versions = |url: String| {
+        let viewer = viewer.clone();
+        async move {
+            let res = get(&viewer, &format!("{url}/versions")).await;
+            assert_eq!(res.status, 200, "{}", res.json);
+            let ids: Vec<String> = res.json["docs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| format!("{url}/versions/{}/restore", v["id"].as_str().unwrap()))
+                .collect();
+            (ids[0].clone(), ids.last().unwrap().clone())
+        }
+    };
+    let (va, vb) = (versions(a.clone()).await, versions(b.clone()).await);
+    for (ra, rb) in [(&va.1, &vb.1), (&va.0, &vb.0)] {
+        let (sa, sb) = (
+            send(&viewer, "POST", ra, None).await,
+            send(&viewer, "POST", rb, None).await,
+        );
+        assert_eq!(sa.status, sb.status, "{} / {}", sa.json, sb.json);
+        assert_eq!(sa.status, 200, "{}", sa.json);
+    }
+    let stored = get(&admin, &format!("{a}?draft=true&depth=0")).await;
+    assert_eq!(stored.json["w"], text(json!([line("y"), rel])));
+}

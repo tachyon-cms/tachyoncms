@@ -7,6 +7,7 @@ use axum::http::Request;
 use common::{Res, add_user, admin_app, assert_problem, send, send_with, signed_in};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tachyon_db::documents::MISSING_LINK;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -818,7 +819,8 @@ async fn a_global_refuses_its_schedule_with_a_403(pool: PgPool) {
 }
 
 /// A draft holding a link its field no longer allows, stored before the field narrowed, is
-/// scheduled and published as a publish now would publish it: the link stays.
+/// scheduled and published as a publish now would publish it: the link stays, and one to a
+/// document never published fails the job, as it would fail the publish.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_link_stored_before_its_field_narrowed_is_published_on_time(pool: PgPool) {
     let admin = blog(&pool).await;
@@ -849,6 +851,18 @@ async fn a_link_stored_before_its_field_narrowed_is_published_on_time(pool: PgPo
     ]});
     let page = ok(&admin, "POST", "/api/pages", Some(json!({ "body": body }))).await;
     let id = page["id"].as_str().unwrap().to_owned();
+    let unpublished = ok(&admin, "POST", "/api/authors", Some(json!({"name": "U"}))).await;
+    let linked = json!({"type": "doc", "content": [
+        {"type": "relationship", "attrs": {"relationTo": "authors", "value": unpublished["id"]}}
+    ]});
+    let page = ok(
+        &admin,
+        "POST",
+        "/api/pages",
+        Some(json!({ "body": linked })),
+    )
+    .await;
+    let early = page["id"].as_str().unwrap().to_owned();
     let narrowed = json!({"schema": pages(json!(["posts"])), "confirm": true});
     ok(
         &admin,
@@ -860,15 +874,23 @@ async fn a_link_stored_before_its_field_narrowed_is_published_on_time(pool: PgPo
     // Started now, so it runs the job under the narrowed field.
     let _worker = worker(&pool).await;
     let one = format!("/api/pages/{id}");
-    ok(
-        &admin,
-        "PUT",
-        &format!("{one}/schedule"),
-        Some(json!({"publishAt": at(1)})),
-    )
-    .await;
+    for page in [&id, &early] {
+        ok(
+            &admin,
+            "PUT",
+            &format!("/api/pages/{page}/schedule"),
+            Some(json!({"publishAt": at(1)})),
+        )
+        .await;
+    }
     run_due(&pool).await;
     assert_eq!(jobs(&pool, &id).await, [job("publish", "done")]);
+    let failed = jobs(&pool, &early).await;
+    assert_eq!(failed[0].1, "failed", "{failed:?}");
+    assert_eq!(
+        failed[0].2.as_deref(),
+        Some(format!("body.content.0.attrs.value: {MISSING_LINK}").as_str())
+    );
     let live = ok(&admin, "GET", &format!("{one}?depth=0"), None).await;
     assert_eq!(live["status"], "published");
     assert_eq!(live["body"], body);
