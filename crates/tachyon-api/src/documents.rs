@@ -5,7 +5,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tachyon_core::auth::Action;
@@ -16,7 +16,7 @@ use tachyon_core::{CollectionKind, FieldError, merged};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
-use tachyon_db::documents::{self, Document, FileChange};
+use tachyon_db::documents::{self, Document, FileChange, Reference};
 use tachyon_db::indexes::{IndexKind, index_name};
 use tachyon_db::jobs;
 use tachyon_db::query::{self, ListQuery, Readable, get_many_readable};
@@ -832,42 +832,32 @@ pub async fn references(
         return Err(ApiError::NotFound);
     }
     let (limit, page) = page_params(raw.as_deref())?;
-    let mut refs =
-        documents::references(&state.pool, id, &[DocCopy::Published, DocCopy::Draft]).await?;
-    if !refs.is_empty() {
-        let ids: Vec<Uuid> = refs.iter().map(|r| r.id).collect();
-        // Each link is seen only by who may read the copy holding it: a draft's, by who
-        // may read that draft.
-        let mut readable: HashSet<(Uuid, DocCopy)> = HashSet::new();
-        for drafts in [false, true] {
-            let mut read = access.readable_with_globals(drafts);
-            read.retain(|_, r| (r.copy == DocCopy::Draft) == drafts);
-            let copy = if drafts {
-                DocCopy::Draft
-            } else {
-                DocCopy::Published
-            };
-            for (_, doc) in get_many_readable(&state.pool, &ids, &read).await? {
-                readable.insert((doc.id, copy));
-            }
-        }
-        // A link held in a field the caller can't read isn't theirs to see either. Admins
-        // read every field, and see every link, so they can always tell what blocks a delete.
-        let admin = access.caller().admin;
-        refs.retain(|r| {
-            readable.contains(&(r.id, r.copy))
-                && (admin
-                    || state
-                        .schemas
-                        .get(&r.collection)
-                        .is_some_and(|from| access.reads(&from, &r.path)))
-        });
-    }
-    // shortcut: paged after the read rules filter every link, so the database still reads
-    // them all; push the rules into the query if one document gathers too many.
-    let start = usize::try_from((page - 1).saturating_mul(limit)).unwrap_or(usize::MAX);
-    let more = refs.len() > start.saturating_add(limit as usize);
-    let docs: Vec<_> = refs.into_iter().skip(start).take(limit as usize).collect();
+    // Each link is seen only by who may read the copy holding it: a draft's, by who may
+    // read that draft.
+    let [published, drafts] = [false, true].map(|drafts| {
+        let mut read = access.readable_with_globals(drafts);
+        read.retain(|_, r| (r.copy == DocCopy::Draft) == drafts);
+        read
+    });
+    let read = query::LinkReads {
+        published: &published,
+        drafts: &drafts,
+    };
+    let offset = (page - 1).saturating_mul(limit);
+    // A link held in a field the caller can't read isn't theirs to see either. Admins
+    // read every field, and see every link, so they can always tell what blocks a delete.
+    let judge = |slug: &str, shape: &str| {
+        let from = state.schemas.get(slug);
+        hidden_prefix(shape, |p| {
+            from.as_ref().is_some_and(|from| access.reads(from, p))
+        })
+    };
+    let judge: Option<&Judge> = match access.caller().admin {
+        true => None,
+        false => Some(&judge),
+    };
+    let mut tx = query::snapshot(&state.pool).await?;
+    let (docs, more) = visible_references(&mut tx, id, &read, judge, limit, offset).await?;
     Ok(Json(json!({
         "docs": docs,
         "limit": limit,
@@ -876,11 +866,370 @@ pub async fn references(
     })))
 }
 
+/// What hides a link at a path shape (`query::path_shape`) of a collection, by slug: the
+/// start of the shape to leave out, with all inside it, or `None` when the caller may
+/// read it.
+type Judge<'a> = dyn Fn(&str, &str) -> Option<String> + Sync + 'a;
+
+/// The most links a references scan reads at once.
+const BATCH: i64 = 500;
+
+/// A page of the links to `id` the caller may see, read through one snapshot (`conn`).
+/// With a `judge`, the links are scanned in order, in batches, each judged here; what it
+/// hides is left out of the batches after, so a hidden field costs its links once. The
+/// scan stops at the page's end: it reads the links up to there, a batch at a time.
+async fn visible_references(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    read: &query::LinkReads<'_>,
+    judge: Option<&Judge<'_>>,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<Reference>, bool), DbError> {
+    let mut hidden = Vec::new();
+    let Some(judge) = judge else {
+        return query::references_readable(conn, id, read, &hidden, limit, offset).await;
+    };
+    let end = offset.saturating_add(limit);
+    let (mut seen, mut docs, mut last) = (0, Vec::new(), None);
+    // From just what the page needs, doubling while links turn out hidden.
+    let mut batch = end.saturating_add(1).min(BATCH);
+    loop {
+        let rows =
+            query::references_after(&mut *conn, id, read, &hidden, last.as_ref(), batch).await?;
+        let done = (rows.len() as i64) < batch;
+        last = rows.last().cloned().or(last);
+        for r in rows {
+            if let Some(out) = judge(&r.collection, &query::path_shape(&r.path)) {
+                let out = (r.collection, out);
+                if !hidden.contains(&out) {
+                    hidden.push(out);
+                }
+                continue;
+            }
+            if seen == end {
+                return Ok((docs, true));
+            }
+            if seen >= offset {
+                docs.push(r);
+            }
+            seen += 1;
+        }
+        if done {
+            return Ok((docs, false));
+        }
+        batch = batch.saturating_mul(2).min(BATCH);
+    }
+}
+
+/// The shortest start of `shape` that `reads` refuses, which hides everything inside it
+/// too; `None` when `reads` allows the whole of it.
+fn hidden_prefix(shape: &str, reads: impl Fn(&str) -> bool) -> Option<String> {
+    if reads(shape) {
+        return None;
+    }
+    let ends = shape.match_indices('.').map(|(i, _)| i);
+    ends.chain([shape.len()])
+        .map(|end| &shape[..end])
+        .find(|start| !reads(start))
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+    use tachyon_db::documents::{Prepared, Relation};
     use tokio::time::Instant;
+
+    /// Ann, and a note linking to her at each of `paths`; how everyone reads both.
+    async fn linked(pool: &sqlx::PgPool, paths: &[&str]) -> (Uuid, HashMap<Uuid, Readable>) {
+        let mut read = HashMap::new();
+        let mut ids = Vec::new();
+        for slug in ["authors", "notes"] {
+            let schema = serde_json::from_value(json!({"slug": slug, "fields": []})).unwrap();
+            let c = tachyon_db::collections::create(pool, &schema)
+                .await
+                .unwrap();
+            read.insert(c.id, Readable::published(None));
+            ids.push(c.id);
+        }
+        let ann = documents::insert(pool, ids[0], 1, None, &Prepared::plain(Map::new()))
+            .await
+            .unwrap()
+            .id;
+        let relations = paths
+            .iter()
+            .map(|p| Relation {
+                path: (*p).into(),
+                at: (*p).into(),
+                field: (*p).into(),
+                collection_id: ids[0],
+                id: ann,
+            })
+            .collect();
+        let note = Prepared {
+            relations,
+            ..Prepared::plain(Map::new())
+        };
+        documents::insert(pool, ids[1], 1, None, &note)
+            .await
+            .unwrap();
+        (ann, read)
+    }
+
+    /// Every page of the links to `ann` at `limit`, through `judge`: each page but the last
+    /// is full and says another follows.
+    async fn every_page(
+        pool: &sqlx::PgPool,
+        ann: Uuid,
+        read: &query::LinkReads<'_>,
+        judge: Option<&Judge<'_>>,
+        limit: i64,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for page in 0.. {
+            let mut tx = query::snapshot(pool).await.unwrap();
+            let (docs, more) = visible_references(&mut tx, ann, read, judge, limit, page * limit)
+                .await
+                .unwrap();
+            out.extend(docs.iter().map(|r| r.path.clone()));
+            if !more {
+                assert!(docs.len() as i64 <= limit);
+                return out;
+            }
+            assert_eq!(docs.len() as i64, limit, "page {page} is short");
+        }
+        unreachable!()
+    }
+
+    /// Links in a hidden rich text node field sit at every depth, each its own hidden start;
+    /// paging past dozens of them, one link a page, stays exact.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn pages_stay_exact_past_hidden_links_at_every_depth(pool: sqlx::PgPool) {
+        let mut paths = Vec::new();
+        for i in 10..40 {
+            let depth = ".content.0".repeat(i % 7);
+            paths.push(format!("f{i}{depth}.attrs.fields.credit"));
+            if i % 3 == 0 {
+                paths.push(format!("f{i}.ok"));
+            }
+        }
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let (ann, published) = linked(&pool, &paths).await;
+        let drafts = HashMap::new();
+        let read = query::LinkReads {
+            published: &published,
+            drafts: &drafts,
+        };
+        let judge = |_: &str, shape: &str| hidden_prefix(shape, |p| !p.ends_with(".credit"));
+        let every = every_page(&pool, ann, &read, None, 100).await;
+        assert_eq!(every.len(), 40);
+        let readable: Vec<String> = every
+            .into_iter()
+            .filter(|p| !p.ends_with(".credit"))
+            .collect();
+        assert_eq!(readable.len(), 10);
+        for limit in [1, 2, 3, 7] {
+            assert_eq!(
+                every_page(&pool, ann, &read, Some(&judge), limit).await,
+                readable,
+                "{limit}"
+            );
+        }
+    }
+
+    /// The scan reads what the page needs, a batch at a time: a first page reads a couple of
+    /// links however many hidden ones follow, and a later one past them all is handed back
+    /// none of them once the first shows what hides them.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_scan_reads_in_bounded_batches(pool: sqlx::PgPool) {
+        let (ann, published) = linked(&pool, &["secret"]).await;
+        // Fifteen hundred more hidden links, older, and two readable ones, newer.
+        for (ids, path) in [
+            (
+                "('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))",
+                "secret",
+            ),
+            (
+                "('ffffffff-ffff-7fff-bfff-' || lpad(n::text, 12, '0'))",
+                "open",
+            ),
+        ] {
+            let count = if path == "open" { 2 } else { 1500 };
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "WITH made AS (
+                   INSERT INTO documents
+                   SELECT (jsonb_populate_record(d, jsonb_build_object('id', {ids}::uuid))).*
+                   FROM documents d, generate_series(1, $2) n
+                   WHERE d.id = (SELECT from_doc FROM relations WHERE to_doc = $1 LIMIT 1)
+                   RETURNING id, tenant_id)
+                 INSERT INTO relations (tenant_id, from_doc, field_path, to_doc, copy)
+                 SELECT tenant_id, id, '{path}', $1, 'published' FROM made"
+            )))
+            .bind(ann)
+            .bind(count)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("ANALYZE relations, documents")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let drafts = HashMap::new();
+        let read = query::LinkReads {
+            published: &published,
+            drafts: &drafts,
+        };
+        let judged = std::sync::atomic::AtomicUsize::new(0);
+        let judge = |_: &str, shape: &str| {
+            judged.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            hidden_prefix(shape, |p| p != "secret")
+        };
+        let mut tx = query::snapshot(&pool).await.unwrap();
+        let (docs, more) = visible_references(&mut tx, ann, &read, Some(&judge), 1, 0)
+            .await
+            .unwrap();
+        assert_eq!(docs.len(), 1);
+        assert!(more);
+        let (scanned, fetched): (i64, i64) = sqlx::query_as(
+            "SELECT seq_tup_read, idx_tup_fetch FROM pg_stat_xact_user_tables
+             WHERE relname = 'relations'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            fetched > 0 && scanned + fetched < 100,
+            "read {scanned} + {fetched} links"
+        );
+        assert_eq!(judged.swap(0, std::sync::atomic::Ordering::Relaxed), 2);
+
+        let (docs, more) = visible_references(&mut tx, ann, &read, Some(&judge), 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(docs.len(), 1);
+        assert!(!more);
+        let judged = judged.into_inner();
+        assert!(judged < 10, "judged {judged} links");
+    }
+
+    /// Each batch picks up where the last ended, so a deep page reads its links once,
+    /// not again from the top for every batch.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_deep_page_reads_each_link_once(pool: sqlx::PgPool) {
+        let (ann, published) = linked(&pool, &["open"]).await;
+        sqlx::query(
+            "WITH made AS (
+               INSERT INTO documents
+               SELECT (jsonb_populate_record(d, jsonb_build_object('id',
+                 ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid))).*
+               FROM documents d, generate_series(1, 3000) n
+               WHERE d.id = (SELECT from_doc FROM relations WHERE to_doc = $1 LIMIT 1)
+               RETURNING id, tenant_id)
+             INSERT INTO relations (tenant_id, from_doc, field_path, to_doc, copy)
+             SELECT tenant_id, id, 'open', $1, 'published' FROM made",
+        )
+        .bind(ann)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE relations, documents")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let drafts = HashMap::new();
+        let read = query::LinkReads {
+            published: &published,
+            drafts: &drafts,
+        };
+        let judge = |_: &str, _: &str| None;
+        let (offset, limit) = (2990, 1);
+        let mut tx = query::snapshot(&pool).await.unwrap();
+        let (docs, more) = visible_references(&mut tx, ann, &read, Some(&judge), limit, offset)
+            .await
+            .unwrap();
+        assert_eq!(docs.len(), 1);
+        assert!(more);
+        let (scanned, fetched): (i64, i64) = sqlx::query_as(
+            "SELECT seq_tup_read, idx_tup_fetch FROM pg_stat_xact_user_tables
+             WHERE relname = 'relations'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let end = (offset + limit) as f64;
+        assert!(
+            ((scanned + fetched) as f64) < 2.5 * end,
+            "read {scanned} + {fetched} links for a page ending at {end}"
+        );
+    }
+
+    /// One hidden rich text field holds links at many depths, each a shape of its own;
+    /// hiding the field hides them all at once, so the scan judges few of them.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_hidden_field_hides_every_shape_inside_it(pool: sqlx::PgPool) {
+        let deep: Vec<String> = (1..=40)
+            .map(|depth| format!("body{}.attrs.doc.value", ".content.0".repeat(depth)))
+            .collect();
+        let mut paths: Vec<&str> = deep.iter().map(String::as_str).collect();
+        paths.push("open");
+        let (ann, published) = linked(&pool, &paths).await;
+        let drafts = HashMap::new();
+        let read = query::LinkReads {
+            published: &published,
+            drafts: &drafts,
+        };
+        let judged = std::sync::atomic::AtomicUsize::new(0);
+        let judge = |_: &str, shape: &str| {
+            judged.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            hidden_prefix(shape, |p| p != "body" && !p.starts_with("body."))
+        };
+        let mut tx = query::snapshot(&pool).await.unwrap();
+        let (docs, more) = visible_references(&mut tx, ann, &read, Some(&judge), 3, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            docs.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["open"]
+        );
+        assert!(!more);
+        let judged = judged.into_inner();
+        assert!(judged < 10, "judged {judged} shapes");
+    }
+
+    /// What's inside a hidden field is matched by a LIKE pattern; a `_` or `%` in its name
+    /// matches only itself.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_hidden_field_hides_only_what_its_name_says(pool: sqlx::PgPool) {
+        let (ann, published) = linked(&pool, &["a_b.x", "a%.x", "aXb.x", "aYZ.x"]).await;
+        let drafts = HashMap::new();
+        let read = query::LinkReads {
+            published: &published,
+            drafts: &drafts,
+        };
+        let judge = |_: &str, shape: &str| {
+            hidden_prefix(shape, |p| !p.starts_with("a_b") && !p.starts_with("a%"))
+        };
+        let mut tx = query::snapshot(&pool).await.unwrap();
+        let (docs, _) = visible_references(&mut tx, ann, &read, Some(&judge), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            docs.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["aXb.x", "aYZ.x"]
+        );
+    }
+
+    #[test]
+    fn a_hidden_prefix_is_the_shortest_start_refused() {
+        let reads = |p: &str| !p.starts_with("a.b");
+        assert_eq!(hidden_prefix("a.b.c.d", reads).as_deref(), Some("a.b"));
+        assert_eq!(hidden_prefix("a.bc", reads).as_deref(), Some("a.bc"));
+        assert_eq!(hidden_prefix("a.c", reads), None);
+        assert_eq!(hidden_prefix("gone", |_| false).as_deref(), Some("gone"));
+    }
 
     /// A live limit lowered below the wait's cap still ends the wait, a second before it.
     #[tokio::test]

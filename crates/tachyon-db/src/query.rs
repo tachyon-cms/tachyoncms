@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
-use crate::documents::Document;
+use crate::documents::{Document, Reference};
 use crate::{DEFAULT_TENANT, DbError};
 
 pub struct ListQuery<'a> {
@@ -940,6 +940,185 @@ pub async fn get_many_readable(
     read: &HashMap<Uuid, Readable>,
 ) -> Result<Vec<(Uuid, Document)>, DbError> {
     get_many_matching(pool, ids, read, None).await
+}
+
+/// Who may see a link to a document: how they read it, published and draft (see
+/// `references_readable`).
+pub struct LinkReads<'a> {
+    pub published: &'a HashMap<Uuid, Readable>,
+    pub drafts: &'a HashMap<Uuid, Readable>,
+}
+
+/// A link path with every list index as `0`, in SQL (see `path_shape`).
+const SHAPE: &str = r"regexp_replace(rel.field_path, '(^|\.)[0-9]+(?=\.|$)', '\10', 'g')";
+
+/// ` FROM … WHERE … ORDER BY …`: the links to document `to` from other live documents,
+/// newest linking document first, then by path and copy, that `read` lets the caller see
+/// and that aren't at or inside a `hidden` (collection slug, `path_shape`) pair.
+fn push_references(
+    qb: &mut QueryBuilder<Postgres>,
+    to: Uuid,
+    read: &LinkReads<'_>,
+    hidden: &[(String, String)],
+    after: Option<&Reference>,
+) {
+    qb.push(
+        " FROM relations rel JOIN documents src ON src.id = rel.from_doc \
+         JOIN collections col ON col.id = src.collection_id WHERE src.tenant_id = ",
+    )
+    .push_bind(DEFAULT_TENANT)
+    .push(" AND rel.to_doc = ")
+    .push_bind(to)
+    .push(" AND rel.from_doc <> ")
+    .push_bind(to)
+    .push(" AND src.deleted_at IS NULL AND (FALSE");
+    for (copy, read) in [
+        (DocCopy::Published, read.published),
+        (DocCopy::Draft, read.drafts),
+    ] {
+        // Sorted, so the same maps always build the same SQL text.
+        let mut read: Vec<_> = read.iter().collect();
+        read.sort_unstable_by_key(|(id, _)| **id);
+        qb.push(format!(" OR (rel.copy = '{}' AND (FALSE", copy.as_str()));
+        for (collection_id, r) in read {
+            for (way, unless) in ways(r) {
+                qb.push(" OR (src.collection_id = ")
+                    .push_bind(*collection_id);
+                if let Some(first) = unless {
+                    push_unreadable(qb, "src.", 0, first);
+                }
+                push_readable(qb, "src.", 0, way);
+                qb.push(")");
+            }
+        }
+        qb.push("))");
+    }
+    qb.push(")");
+    if !hidden.is_empty() {
+        let (slugs, shapes): (Vec<String>, Vec<String>) = hidden.iter().cloned().unzip();
+        // What's inside each shape too, by a LIKE pattern with its metacharacters escaped.
+        let inside: Vec<String> = shapes
+            .iter()
+            .map(|s| format!("{}.%", escape_like(s)))
+            .collect();
+        qb.push(" AND NOT EXISTS (SELECT 1 FROM unnest(")
+            .push_bind(slugs)
+            .push("::text[], ")
+            .push_bind(shapes)
+            .push("::text[], ")
+            .push_bind(inside)
+            .push(format!(
+                "::text[]) AS h(slug, shape, inside) WHERE h.slug = col.slug \
+                 AND ({SHAPE} = h.shape OR {SHAPE} LIKE h.inside))"
+            ));
+    }
+    if let Some(r) = after {
+        // The `<=` says the same as the OR after it, but as an index bound, so a batch
+        // starts where the last ended rather than reading again from the top.
+        qb.push(" AND rel.from_doc <= ")
+            .push_bind(r.id)
+            .push(" AND (rel.from_doc < ")
+            .push_bind(r.id)
+            .push(" OR rel.from_doc = ")
+            .push_bind(r.id)
+            .push(" AND (rel.field_path, rel.copy) > (")
+            .push_bind(r.path.clone())
+            .push(", ")
+            .push_bind(r.copy.as_str())
+            .push("))");
+    }
+    // `from_doc` rather than `src.id`, so the `(to_doc, from_doc)` index gives the order.
+    qb.push(" ORDER BY rel.from_doc DESC, rel.field_path, rel.copy");
+}
+
+/// A read-only transaction whose every query sees one snapshot, so what an earlier query
+/// found still holds for a later one.
+pub async fn snapshot(pool: &PgPool) -> Result<sqlx::Transaction<'static, Postgres>, DbError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// A page of the links to document `to` (see `push_references`), keeping only what the
+/// caller may see: a link held in a published copy where `read.published` reads that
+/// document, in a draft where `read.drafts` does (as `get_many_readable` judges either),
+/// and never one at or inside a `hidden` (collection slug, `path_shape`) pair. A rich
+/// text link's index in its path counts links the caller can't see too. The database
+/// pages, so a document with millions of links costs a page; `true` when another page
+/// follows.
+pub async fn references_readable(
+    db: impl sqlx::PgExecutor<'_>,
+    to: Uuid,
+    read: &LinkReads<'_>,
+    hidden: &[(String, String)],
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<Reference>, bool), DbError> {
+    let mut qb = QueryBuilder::<Postgres>::new(REFERENCE);
+    push_references(&mut qb, to, read, hidden, None);
+    qb.push(" LIMIT ")
+        .push_bind(limit.saturating_add(1))
+        .push(" OFFSET ")
+        .push_bind(offset);
+    let mut refs = fetch_references(db, qb).await?;
+    let more = refs.len() as i64 > limit;
+    refs.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    Ok((refs, more))
+}
+
+/// Up to `limit` of the links `references_readable` lists, from just past `after` (from
+/// the first, without it): a scan's next batch.
+pub async fn references_after(
+    db: impl sqlx::PgExecutor<'_>,
+    to: Uuid,
+    read: &LinkReads<'_>,
+    hidden: &[(String, String)],
+    after: Option<&Reference>,
+    limit: i64,
+) -> Result<Vec<Reference>, DbError> {
+    let mut qb = QueryBuilder::<Postgres>::new(REFERENCE);
+    push_references(&mut qb, to, read, hidden, after);
+    qb.push(" LIMIT ").push_bind(limit);
+    fetch_references(db, qb).await
+}
+
+const REFERENCE: &str = "SELECT col.slug, rel.from_doc, rel.field_path, rel.copy";
+
+async fn fetch_references(
+    db: impl sqlx::PgExecutor<'_>,
+    mut qb: QueryBuilder<Postgres>,
+) -> Result<Vec<Reference>, DbError> {
+    let rows: Vec<(String, Uuid, String, String)> = qb.build_query_as().fetch_all(db).await?;
+    rows.into_iter()
+        .map(|(collection, id, path, copy)| {
+            Ok(Reference {
+                collection,
+                id,
+                path,
+                copy: DocCopy::parse(&copy).ok_or_else(|| {
+                    DbError::Sqlx(sqlx::Error::Decode(
+                        format!("unknown document copy `{copy}`").into(),
+                    ))
+                })?,
+            })
+        })
+        .collect()
+}
+
+/// A link path with every list index as `0` (`links.3.author` is `links.0.author`): what
+/// a field read rule judges, since it reads every row of a list alike.
+pub fn path_shape(path: &str) -> String {
+    path.split('.')
+        .map(
+            |s| match !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                true => "0",
+                false => s,
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// Locks the live documents with these IDs `FOR SHARE`, in ID order, until the
