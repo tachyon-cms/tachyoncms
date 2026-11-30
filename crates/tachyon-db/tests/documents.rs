@@ -232,6 +232,45 @@ async fn relations_must_point_at_live_documents_in_the_right_collection(pool: Pg
 }
 
 #[sqlx::test]
+async fn every_missing_link_is_named_for_the_caller_to_cap(pool: PgPool) {
+    // Which of them the caller may see is the API's to judge, so none is left out here.
+    let posts = collection(&pool, "posts").await;
+    let authors = collection(&pool, "authors").await;
+    let gone: Vec<(Uuid, Uuid)> = (0..1_500).map(|_| (authors, Uuid::now_v7())).collect();
+    let err = link(&pool, posts, "bad", &gone).await.unwrap_err();
+    let DbError::Validation(errors) = err else {
+        panic!("expected validation error, got {err:?}")
+    };
+    assert_eq!(errors.len(), 1_500);
+    assert_eq!(errors[1_499].path, "refs.1499");
+}
+
+#[sqlx::test]
+async fn checking_many_links_takes_time_linear_in_them(pool: PgPool) {
+    // Each link found once a row, and each one looked for among them: a scan of the found
+    // for every link took minutes here.
+    let posts = collection(&pool, "posts").await;
+    let authors = collection(&pool, "authors").await;
+    let ann = documents::insert(&pool, authors, 1, None, &Prepared::plain(data("Ann")))
+        .await
+        .unwrap();
+    let mut to: Vec<(Uuid, Uuid)> = vec![(authors, ann.id); 60_000];
+    to.extend((0..60_000).map(|_| (authors, Uuid::now_v7())));
+    let start = std::time::Instant::now();
+    let err = link(&pool, posts, "bad", &to).await.unwrap_err();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    let DbError::Validation(errors) = err else {
+        panic!("expected validation error, got {err:?}")
+    };
+    assert_eq!(errors.len(), 60_000);
+    assert_eq!(errors[0].path, "refs.60000");
+}
+
+#[sqlx::test]
 async fn linked_documents_cannot_be_deleted_until_unlinked(pool: PgPool) {
     let posts = collection(&pool, "posts").await;
     let authors = collection(&pool, "authors").await;

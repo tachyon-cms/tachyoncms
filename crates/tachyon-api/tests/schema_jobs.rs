@@ -637,3 +637,58 @@ async fn a_job_that_failed_without_an_answer_still_has_one(pool: PgPool) {
         );
     }
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_that_finds_many_dangling_links_keeps_a_short_error(pool: PgPool) {
+    let app = admin(&pool).await;
+    let fields = |title: &str| {
+        json!([{"name": title, "type": "text"},
+               {"name": "related", "type": "relationship", "relationTo": "posts", "hasMany": true}])
+    };
+    let schema = json!({"slug": "posts", "fields": fields("title")});
+    let res = call(&app, "POST", "/api/admin/collections", schema).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    for i in 0..3 {
+        let res = call(
+            &app,
+            "POST",
+            "/api/posts",
+            json!({"title": format!("P{i}")}),
+        )
+        .await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    // Links to thousands of documents that aren't there, stored behind the API's back.
+    let gone: Vec<String> = (0..5_000).map(|_| Uuid::now_v7().to_string()).collect();
+    sqlx::query(
+        "UPDATE documents SET published = published || $1
+         WHERE id = (SELECT id FROM documents WHERE published->>'title' = 'P0')",
+    )
+    .bind(json!({ "related": gone }))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let change = json!({"schema": {"slug": "posts", "fields": fields("headline")},
+                        "renames": {"title": "headline"}});
+    let res = call(&app, "PUT", "/api/admin/collections/posts", change).await;
+    let (_, job) = queued(&res);
+    let id = Uuid::parse_str(job["id"].as_str().unwrap()).unwrap();
+
+    let _worker = worker(&pool).await;
+    let mut kept = None;
+    for _ in 0..200 {
+        kept = sqlx::query_scalar::<_, Option<String>>("SELECT last_error FROM jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if kept.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kept = kept.expect("the change never failed");
+    // An entry a link would be hundreds of kilobytes; capped, it's what an answer holds.
+    assert!(kept.contains("and more errors, not listed"), "{kept}");
+    assert!(kept.len() < 150_000, "{} bytes kept", kept.len());
+}

@@ -2527,6 +2527,15 @@ async fn hidden_fields_stay_out_of_validation_errors(pool: PgPool) {
         res.json["errors"],
         json!([{"path": "title", "message": "expected text"}, generic])
     );
+    // Thousands of bad values they can't read leave the cap to what they can: no word of
+    // more errors left out.
+    corrupt(&pool, &mine, "links", json!(vec![json!({"url": 5}); 3_000])).await;
+    let res = patch(&s.author, &url, json!({"title": 5})).await;
+    assert_problem(&res, 422);
+    assert_eq!(
+        res.json["errors"],
+        json!([{"path": "title", "message": "expected text"}, generic])
+    );
 
     // Create: a required field the Author can't read, with no default.
     create(

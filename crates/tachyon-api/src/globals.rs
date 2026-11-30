@@ -9,7 +9,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, RawQuery, State};
 use serde_json::{Map, Value};
 use tachyon_core::auth::Action;
-use tachyon_core::{CollectionKind, defaults, merged, validate_document_in};
+use tachyon_core::{CollectionKind, defaults, merged};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
@@ -142,7 +142,8 @@ pub async fn update(
             Action::UpdateGlobal,
             Some(current.unwrap_or(&nothing)),
         )?;
-        validate_document_in(mode_for(copy), c.schema.data(), &patch, current)
+        access
+            .validate(&c, mode_for(copy), &patch, current)
             .map_err(ApiError::Validation)
             .and_then(|data| prepare(&targets, &c, data))
             .map_err(|e| access.hide(&c, e, Some(&merged(c.schema.data(), &patch, current))))
@@ -155,6 +156,7 @@ pub async fn update(
     let vouched = check_links(
         &state,
         &access,
+        &c,
         &apply(stored.as_ref())?,
         &before(stored.as_ref()),
     )
@@ -172,7 +174,7 @@ pub async fn update(
             guard.as_ref(),
             |current| {
                 let next = apply(Some(current))?;
-                vouched_links(&next, &before(Some(current)), &vouched)?;
+                vouched_links(&access, &c, &next, &before(Some(current)), &vouched)?;
                 Ok(next)
             },
         )
@@ -200,7 +202,7 @@ pub async fn update(
         }
         drop(tx);
         let next = apply(None)?;
-        vouched_links(&next, &Held::new(), &vouched)?;
+        vouched_links(&access, &c, &next, &Held::new(), &vouched)?;
         let mut tx = state.pool.begin().await.map_err(DbError::from)?;
         match documents::insert_in(&mut tx, c.id, c.schema_version, Some(c.id), copy, &next, by)
             .await

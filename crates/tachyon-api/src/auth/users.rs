@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use tachyon_core::access::{Caller, field_allows, lets_through_as_far};
 use tachyon_core::auth::{Abilities, Action, Decision, check_password};
 use tachyon_core::validate::Mode;
-use tachyon_core::{FieldError, is_email, merged, validate_document};
+use tachyon_core::{FieldError, is_email, merged};
 use tachyon_db::DocCopy;
 use tachyon_db::auth::{self, NewAccount};
 use tachyon_db::documents::{self, Actor};
@@ -21,7 +21,7 @@ use super::client::Client;
 use super::principal::Principal;
 use super::routes::{check_attempt, check_new_password, user_json};
 use super::{actor, authorize};
-use crate::access::{Access, Reach, caller_of, hide_errors, refuse_fields};
+use crate::access::{Access, Reach, caller_of, hide_errors, refuse_fields, validate_as};
 use crate::documents::{any_collection, json_body, unique_error};
 use crate::params::{Format, format_param};
 use crate::populate::{
@@ -509,7 +509,7 @@ pub(crate) async fn create(
         Err(e) => return Err(e),
         Ok(()) => {
             refuse_fields(&users, &profile, Action::Create, &caller, None, Mode::Full)?;
-            validate_document(users.schema.data(), &profile, None)
+            validate_as(&users, Mode::Full, &profile, None, &caller)
         }
     };
     if let Err(more) = &data {
@@ -683,7 +683,7 @@ pub(crate) async fn update(
                 Some(current),
                 Mode::Full,
             )?;
-            validate_document(users.schema.data(), patch, Some(current))
+            validate_as(users, Mode::Full, patch, Some(current), caller)
                 .map_err(ApiError::Validation)
                 .and_then(|data| prepare(&targets, users, data))
                 .map_err(|e| {
@@ -695,7 +695,7 @@ pub(crate) async fn update(
         // them, for an Admin editing someone else's).
         let access = Access::new(&state, principal.clone(), Reach::From(users)).await?;
         let next = apply(&stored)?;
-        let vouched = check_links(&state, &access, &next, &link_ids(users, &stored)).await?;
+        let vouched = check_links(&state, &access, users, &next, &link_ids(users, &stored)).await?;
         Some((apply, vouched, access))
     } else {
         None
@@ -725,7 +725,7 @@ pub(crate) async fn update(
             |current| {
                 filed_before = current.get("folder").cloned();
                 let next = apply(current)?;
-                vouched_links(&next, &link_ids(&users, current), vouched)?;
+                vouched_links(access, &users, &next, &link_ids(&users, current), vouched)?;
                 Ok(next)
             },
         )

@@ -1022,7 +1022,7 @@ pub(crate) async fn sync_relations(
     }
     let ids: Vec<Uuid> = relations.iter().map(|r| r.id).collect();
     let collections: Vec<Uuid> = relations.iter().map(|r| r.collection_id).collect();
-    let found: Vec<(Uuid, Uuid)> = sqlx::query!(
+    let found: std::collections::HashSet<(Uuid, Uuid)> = sqlx::query!(
         r#"SELECT d.id, d.collection_id FROM documents d
            JOIN unnest($1::uuid[], $2::uuid[]) AS t(id, collection_id)
              ON d.id = t.id AND d.collection_id = t.collection_id
@@ -1038,18 +1038,18 @@ pub(crate) async fn sync_relations(
     .map(|row| (row.id, row.collection_id))
     .collect();
     // Check the pair, not just the ID: a correct link elsewhere in the document must not
-    // vouch for a link that names the wrong collection for the same ID.
-    // NOTE: linear scan per link; fine for the few dozen links a document holds.
-    let mut missing: Vec<FieldError> = relations
+    // vouch for a link that names the wrong collection for the same ID. Looked up in a set:
+    // a document may hold as many links as its body has room for.
+    // Every one is named, no more than the links themselves: which the caller may see,
+    // and so what counts toward the cap, is the API's to judge (`visible_errors`).
+    let missing: Vec<FieldError> = relations
         .iter()
         .filter(|r| !found.contains(&(r.id, r.collection_id)))
         .map(|r| FieldError {
             path: r.at.clone(),
             message: MISSING_LINK.into(),
         })
-        .take(tachyon_core::validate::MAX_ERRORS + 1)
         .collect();
-    tachyon_core::validate::cap_errors(&mut missing);
     if !missing.is_empty() {
         return Err(DbError::Validation(missing));
     }
