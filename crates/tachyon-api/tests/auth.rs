@@ -776,6 +776,52 @@ async fn the_owner_signs_in_through_an_account_wide_lock_from_a_signed_in_client
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn only_the_accounts_own_live_sessions_pass_its_lock_for_everyone(pool: PgPool) {
+    let app = with_attempts(pool.clone(), 1).await;
+    let admin = setup(&app).await.json["id"].as_str().unwrap().to_owned();
+    common::add_user(&pool, "ed@example.com", "editor").await;
+    // Someone else signed in at one address; the owner idle too long at another, and
+    // signed in at a third.
+    let ed = login_from(&app, "198.51.100.30", None, "ed@example.com", PASSWORD).await;
+    assert_eq!(ed.status, 200, "{}", ed.json);
+    for ip in ["198.51.100.40", "198.51.100.50"] {
+        assert_eq!(
+            login_from(&app, ip, None, ADMIN, PASSWORD).await.status,
+            200
+        );
+    }
+    sqlx::query(
+        "UPDATE sessions SET last_seen_at = now() - interval '8 days' WHERE ip = '198.51.100.40'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Ten wrong from ten addresses lock the account for everyone.
+    for i in 0..10 {
+        login_from(&app, &format!("203.0.113.{i}"), None, ADMIN, WRONG).await;
+    }
+    for ip in ["198.51.100.30", "198.51.100.40"] {
+        let res = login_from(&app, ip, None, ADMIN, PASSWORD).await;
+        assert_problem(&res, 401);
+    }
+    // The owner's own wrong password at its signed-in address leaves the lock as it was.
+    let everyone = || {
+        sqlx::query_as::<_, (i32, Option<time::OffsetDateTime>)>(
+            "SELECT failures, locked_until FROM login_failures
+             WHERE user_id = $1::uuid AND client = ''",
+        )
+        .bind(&admin)
+        .fetch_one(&pool)
+    };
+    let before = everyone().await.unwrap();
+    assert_problem(
+        &login_from(&app, "198.51.100.50", None, ADMIN, WRONG).await,
+        401,
+    );
+    assert_eq!(everyone().await.unwrap(), before);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_forwarded_for_from_an_untrusted_peer_is_ignored(pool: PgPool) {
     let app = tachyon_api::router(pool).await.unwrap();
     setup(&app).await;
