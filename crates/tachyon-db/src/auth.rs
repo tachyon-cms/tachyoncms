@@ -404,7 +404,7 @@ pub async fn count_attempt(
                        WHERE s.user_id = f.user_id AND s.ip IS NOT NULL
                          AND s.expires_at > now()
                          AND s.last_seen_at > now() - make_interval(secs => $4)
-                         AND s.ip::inet <<= $3::text::cidr), false) AS "signed_in!""#,
+                         AND s.ip <<= $3::text::cidr), false) AS "signed_in!""#,
         &users,
         &clients,
         client,
@@ -596,7 +596,7 @@ pub async fn create_session(
     let user_agent = user_agent.map(|ua| ua.chars().take(256).collect::<String>());
     let made = sqlx::query!(
         r#"INSERT INTO sessions (id, tenant_id, user_id, token_hash, expires_at, user_agent, ip)
-           SELECT $1, $2, user_id, $4, now() + make_interval(secs => $5), $6, $7
+           SELECT $1, $2, user_id, $4, now() + make_interval(secs => $5), $6, $7::text::inet
            FROM accounts WHERE tenant_id = $2 AND user_id = $3 AND password_hash = $8
            FOR SHARE"#,
         id,
@@ -724,7 +724,7 @@ pub async fn list_sessions(
 ) -> Result<Vec<SessionInfo>, DbError> {
     Ok(sqlx::query_as!(
         SessionInfo,
-        r#"SELECT id, created_at, last_seen_at, expires_at, user_agent, ip
+        r#"SELECT id, created_at, last_seen_at, expires_at, user_agent, host(ip) AS ip
            FROM sessions WHERE user_id = $1 AND expires_at > now()
              AND last_seen_at > now() - make_interval(secs => $2)
            ORDER BY last_seen_at DESC"#,

@@ -256,3 +256,50 @@ async fn drafts_migration_upgrades_a_filled_database(pool: PgPool) {
         "{versions}"
     );
 }
+
+#[sqlx::test(migrations = false)]
+async fn session_addresses_become_inet_and_bad_ones_go(pool: PgPool) {
+    MIGRATOR.run_to(V0_2_0, &pool).await.unwrap();
+    seed(&pool).await;
+    let ips = [
+        Some("198.51.100.1"),
+        Some("2001:db8::1"),
+        Some("not an address"),
+        None,
+    ];
+    for (i, ip) in ips.into_iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO sessions (id, tenant_id, user_id, token_hash, expires_at, ip)
+             SELECT $1, tenant_id, user_id, $2, now() + interval '1 day', $3 FROM accounts",
+        )
+        .bind(Uuid::now_v7())
+        .bind(vec![i as u8])
+        .bind(ip)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    MIGRATOR.run(&pool).await.unwrap();
+    let after: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT host(ip::inet) FROM sessions ORDER BY token_hash")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        after,
+        [
+            Some("198.51.100.1".to_owned()),
+            Some("2001:db8::1".to_owned()),
+            None,
+            None
+        ]
+    );
+    let kind: String = sqlx::query_scalar(
+        "SELECT data_type FROM information_schema.columns
+         WHERE table_name = 'sessions' AND column_name = 'ip'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kind, "inet");
+}
