@@ -57,7 +57,7 @@ jobs:
             || { echo "Cargo.toml says $crate; bump it in a PR first" >&2; exit 1; }
           echo "version=$INPUT" >> "$GITHUB_OUTPUT"
       # A release never ships a lockfile with a known vulnerability, whenever it was found.
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deny
       - run: cargo deny check advisories
@@ -99,7 +99,7 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-auditable
       - name: Install musl
