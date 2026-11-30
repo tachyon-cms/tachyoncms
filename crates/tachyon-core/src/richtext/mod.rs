@@ -337,16 +337,18 @@ pub(crate) struct Budget {
     ids: HashSet<Uuid>,
     /// How strictly the fields of block nodes are checked.
     mode: crate::validate::Mode,
-    /// Whether the text is the stored one, carried over unchanged by a write that didn't
-    /// send it: a link the field no longer allows stays rather than failing every save.
-    carried: bool,
+    /// Where the field's own text is (`body`, `rows.0.copy`), for `Errors::carried`.
+    root: String,
+    /// Whether that text is spared links its field no longer allows (`Errors::carried`),
+    /// once a link has asked.
+    carried: Option<bool>,
 }
 
 impl Budget {
-    pub(crate) fn new(mode: crate::validate::Mode, carried: bool) -> Self {
+    pub(crate) fn new(mode: crate::validate::Mode, root: &str) -> Self {
         Self {
             mode,
-            carried,
+            root: root.to_owned(),
             ..Self::default()
         }
     }
@@ -395,6 +397,16 @@ impl Check<'_, '_, '_> {
             path,
             message: message.into(),
         });
+    }
+
+    /// Whether the text is the stored one, carried over unchanged: a link the field no longer
+    /// allows stays rather than failing every save. Asked only once a link doesn't fit, as
+    /// it compares the whole text.
+    fn carried(&mut self) -> bool {
+        let (errors, budget) = (&self.errors, &mut *self.budget);
+        *budget
+            .carried
+            .get_or_insert_with(|| errors.carried(&budget.root))
     }
 
     fn allows(&self, feature: Feature) -> bool {
@@ -633,7 +645,7 @@ impl Check<'_, '_, '_> {
         let refused = match link.get("relationTo").and_then(Value::as_str) {
             None => "is required".to_owned(),
             // Linked before the field's targets narrowed, and not written now.
-            Some(c) if self.budget.carried && !self.relation_to.iter().any(|r| r == c) => {
+            Some(c) if !self.relation_to.iter().any(|r| r == c) && self.carried() => {
                 return None;
             }
             Some(_) if self.relation_to.is_empty() => "this field can't link to documents".into(),
@@ -666,7 +678,7 @@ impl Check<'_, '_, '_> {
             return;
         };
         let Some(node) = kind.upload_node(to) else {
-            if self.budget.carried {
+            if self.carried() {
                 return;
             }
             let held = kind.upload_targets();

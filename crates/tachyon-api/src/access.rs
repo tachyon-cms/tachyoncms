@@ -20,7 +20,7 @@ use tachyon_core::access::{
 };
 use tachyon_core::auth::{Action, Decision, Scope, decide, decide_anonymous, scopes_allow};
 use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
-use tachyon_core::validate::{Mode, validate_document_as};
+use tachyon_core::validate::{Mode, validate_document_as, validate_restore_as};
 use tachyon_core::{CollectionKind, CollectionSchema, FOLDERS, Field, FieldError, merged};
 use tachyon_db::DbError;
 use tachyon_db::auth::USERS;
@@ -559,6 +559,21 @@ impl Access {
         existing: Option<&Map<String, Value>>,
     ) -> Result<Map<String, Value>, Vec<FieldError>> {
         validate_as(c, mode, input, existing, &self.caller())
+    }
+
+    /// `validate_restore_as` of `input`, a restore's whole copy, over `kept`, the copy it
+    /// replaces, for this caller (`validate_as`).
+    pub(crate) fn validate_restore(
+        &self,
+        c: &Collection,
+        mode: Mode,
+        input: &Value,
+        kept: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, Vec<FieldError>> {
+        let (fields, caller) = (c.schema.data(), self.caller());
+        let visible =
+            |path: &str, doc: &Map<String, Value>| error_visible(fields, path, &caller, Some(doc));
+        validate_restore_as(mode, fields, input, kept, &visible)
     }
 
     /// Whether the caller is shown an error at `path` of `c`'s document `doc`, as `hide`

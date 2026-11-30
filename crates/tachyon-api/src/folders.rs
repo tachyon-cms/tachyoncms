@@ -160,7 +160,7 @@ async fn move_one(
     tx: &mut PgConnection,
     access: &Access,
     dc: &Collection,
-    targets: &HashMap<String, Uuid>,
+    targets: &crate::populate::LinkTargets,
     item: &Content,
     to: Option<Uuid>,
 ) -> Result<(), ApiError> {

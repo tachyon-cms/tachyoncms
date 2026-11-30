@@ -235,7 +235,7 @@ impl Errors {
     }
 }
 
-type Targets = std::collections::HashMap<String, Uuid>;
+type Targets = crate::populate::LinkTargets;
 
 /// Trashed document `id` of `c`, each copy it has validated against the current schema
 /// (the draft as a draft save, the published copy in full) and ready to write, with

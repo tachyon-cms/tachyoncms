@@ -217,7 +217,7 @@ pub fn validate_document_in(
     input: &Value,
     existing: Option<&Map<String, Value>>,
 ) -> Result<Map<String, Value>, Vec<FieldError>> {
-    check_document(mode, fields, input, existing, &|_, _| true, false)
+    check_document(mode, fields, input, existing, &|_, _| true, Spare::Nothing)
 }
 
 /// `validate_document_in` for a write, by a caller who sees an error at a path of the
@@ -233,17 +233,50 @@ pub fn validate_document_as(
     existing: Option<&Map<String, Value>>,
     visible: &(dyn Fn(&str, &Map<String, Value>) -> bool + Sync),
 ) -> Result<Map<String, Value>, Vec<FieldError>> {
-    check_document(mode, fields, input, existing, visible, true)
+    check_document(mode, fields, input, existing, visible, Spare::Unsent)
 }
 
-/// `validate_document_as`; `carry` says whether what's carried over is spared.
+/// `validate_document_as` for a restore writing `input`, a whole copy taken from stored data
+/// (a version, and `kept` for what the caller can't write), over nothing: rich text equal to
+/// `kept`'s at the same path keeps links its field no longer allows, as a write that doesn't
+/// send it would. What `input` holds isn't the caller's to choose, so the equality tells them
+/// nothing.
+pub fn validate_restore_as(
+    mode: Mode,
+    fields: &[Field],
+    input: &Value,
+    kept: &Map<String, Value>,
+    visible: &(dyn Fn(&str, &Map<String, Value>) -> bool + Sync),
+) -> Result<Map<String, Value>, Vec<FieldError>> {
+    let nothing = Map::new();
+    check_document(
+        mode,
+        fields,
+        input,
+        Some(&nothing),
+        visible,
+        Spare::Equal(kept),
+    )
+}
+
+/// Which rich text a validation spares links its field no longer allows.
+#[derive(Clone, Copy)]
+enum Spare<'a> {
+    Nothing,
+    /// What the write didn't send: the stored value, carried over unchanged.
+    Unsent,
+    /// What's equal to this document's value at the same path.
+    Equal(&'a Map<String, Value>),
+}
+
+/// `validate_document_as`, sparing what `spare` says.
 fn check_document(
     mode: Mode,
     fields: &[Field],
     input: &Value,
     existing: Option<&Map<String, Value>>,
     visible: &(dyn Fn(&str, &Map<String, Value>) -> bool + Sync),
-    carry: bool,
+    spare: Spare,
 ) -> Result<Map<String, Value>, Vec<FieldError>> {
     let fields: &[Field] = &data_fields(fields);
     let Value::Object(input) = input else {
@@ -278,13 +311,16 @@ fn check_document(
     }
     let sees = |path: &str| visible(path, &doc);
     // A value the write didn't send is the stored one: groups merge key by key, anything
-    // else is replaced whole.
+    // else is replaced whole. Asked only of a text holding a link its field doesn't allow.
     let carried = |path: &str| {
-        carry
-            && existing.is_some_and(|e| {
-                value_at(input, path).is_none()
-                    && value_at(e, path).is_some_and(|v| value_at(&doc, path) == Some(v))
-            })
+        let equal = |to: &Map<String, Value>| {
+            value_at(to, path).is_some_and(|v| value_at(&doc, path) == Some(v))
+        };
+        match spare {
+            Spare::Nothing => false,
+            Spare::Unsent => value_at(input, path).is_none() && existing.is_some_and(equal),
+            Spare::Equal(kept) => equal(kept),
+        }
     };
     let mut errors = Errors::new(&sees).carrying(&carried);
     check_object(fields, &doc, &[], "", &mut errors, None, mode);
@@ -596,7 +632,7 @@ pub fn stored_paths(
 }
 
 /// The value at `path` (`body`, `rows.0.copy`) in `doc`, if it holds one.
-fn value_at<'v>(doc: &'v Map<String, Value>, path: &str) -> Option<&'v Value> {
+pub fn value_at<'v>(doc: &'v Map<String, Value>, path: &str) -> Option<&'v Value> {
     let mut keys = path.split('.');
     let mut v = doc.get(keys.next()?)?;
     for k in keys {
@@ -1167,7 +1203,7 @@ pub(crate) fn check_value(
                 text,
                 &f.kind,
                 path,
-                &mut crate::richtext::Budget::new(mode, errors.carried(path)),
+                &mut crate::richtext::Budget::new(mode, path),
                 errors,
             ),
         },

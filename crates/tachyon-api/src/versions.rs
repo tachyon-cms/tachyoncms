@@ -303,7 +303,6 @@ async fn restore_version(
     // As an update checks it: against the stored copy, then again against the locked one.
     let stored = documents::get(&state.pool, c.id, d.id, copy).await?.data.0;
     let targets = link_targets(state, c).await?;
-    let nothing = Map::new();
     let apply = |current: &Map<String, Value>| {
         // The version's file writes back what it sets, so the field rules judge what that
         // changes, as they judge a replacement's.
@@ -316,16 +315,12 @@ async fn restore_version(
             access.writes(c, &file, action, Some(current))?;
         }
         let next = restored(access, c, action, &data, current);
-        // Replaces the copy whole: what the version lacks, the copy loses.
+        // Replaces the copy whole: what the version lacks, the copy loses. Text it shares
+        // with the copy, unchanged, is carried over as a write that doesn't send it is.
         access
-            .validate(
-                c,
-                mode_for(copy),
-                &Value::Object(next.clone()),
-                Some(&nothing),
-            )
+            .validate_restore(c, mode_for(copy), &Value::Object(next.clone()), current)
             .map_err(ApiError::Validation)
-            .and_then(|data| prepare(&targets, c, data, None))
+            .and_then(|data| prepare(&targets, c, data, Some(current)))
             .map(|mut p| {
                 // The version's file comes back, so what describes it does too, as stored.
                 keep_server_set(c, &data, &mut p.data);

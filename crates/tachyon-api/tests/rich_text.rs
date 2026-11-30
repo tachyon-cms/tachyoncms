@@ -2192,3 +2192,157 @@ async fn links_a_field_no_longer_allows_stay_until_sent(pool: PgPool) {
         text(json!([line("l"), rel("notes", &note)]))
     );
 }
+
+/// A link stored before every field linking its collection narrowed past it stays held
+/// through the writes that only carry it over: it keeps its target from being deleted, a
+/// version restore keeping it answers as one that never held it, a trash restore brings it
+/// back, and a publish still checks it as before the narrowing.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn links_a_field_no_longer_allows_stay_held(pool: PgPool) {
+    let d = file_dirs();
+    let admin = with_files(&pool, &d, None).await;
+    let editors = json!({"role": "editor"});
+    let open = json!({"create": {"role": ["editor", "viewer"]}, "update": {"role": ["editor", "viewer"]},
+        "read": {"role": ["editor", "viewer"]}, "readVersions": {"role": ["editor", "viewer"]},
+        "readDrafts": {"role": ["editor", "viewer"]}});
+    let to = |wide: bool| match wide {
+        true => json!(["posts", "notes"]),
+        false => json!(["posts"]),
+    };
+    // `secret` is the editors' alone.
+    let memos = |wide: bool| {
+        json!({"slug": "memos", "versions": {"drafts": true}, "access": open, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "secret", "type": "richText", "relationTo": to(wide),
+             "access": {"read": editors, "create": editors, "update": editors}}
+        ]})
+    };
+    let logs = |wide: bool| {
+        json!({"slug": "logs", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "body", "type": "richText", "relationTo": to(wide)}
+        ]})
+    };
+    let cards = |wide: bool| {
+        json!({"slug": "cards", "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "body", "type": "richText", "relationTo": to(wide)}
+        ]})
+    };
+    for schema in [
+        json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]}),
+        json!({"slug": "notes", "versions": {"drafts": true}, "access": {"read": editors},
+               "fields": [{"name": "title", "type": "text"}]}),
+        memos(true),
+        logs(true),
+        cards(true),
+    ] {
+        create(&admin, "/api/admin/collections", schema).await;
+    }
+    let note = id(&create(&admin, "/api/notes", json!({"title": "N"})).await);
+    let line = |s: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": s}]});
+    let rel = |to: &str, id: &str| json!({"type": "relationship", "attrs": {"relationTo": to, "value": id}});
+    let held = text(json!([line("s"), rel("notes", &note)]));
+    let memo = |secret: Value| {
+        let admin = admin.clone();
+        async move {
+            let made = create(
+                &admin,
+                "/api/memos",
+                json!({"title": "a", "secret": secret}),
+            )
+            .await;
+            format!("/api/memos/{}", id(&made))
+        }
+    };
+    let a = memo(held.clone()).await;
+    let b = memo(text(json!([line("s")]))).await;
+    let made = create(
+        &admin,
+        "/api/logs",
+        json!({"body": text(json!([rel("notes", &note)]))}),
+    )
+    .await;
+    let log = format!("/api/logs/{}", id(&made));
+    let only = id(&create(&admin, "/api/notes", json!({"title": "O"})).await);
+    let res = send(&admin, "POST", &format!("/api/notes/{only}/publish"), None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let made = create(
+        &admin,
+        "/api/cards",
+        json!({"body": text(json!([rel("notes", &only)]))}),
+    )
+    .await;
+    let card = format!("/api/cards/{}", id(&made));
+    // The note was never published, so neither is a link to it.
+    let publish = |url: String| {
+        let admin = admin.clone();
+        async move { send(&admin, "POST", &format!("{url}/publish"), None).await }
+    };
+    let before = publish(log.clone()).await;
+    assert_eq!(before.status, 422, "{}", before.json);
+
+    for (slug, schema) in [
+        ("memos", memos(false)),
+        ("logs", logs(false)),
+        ("cards", cards(false)),
+    ] {
+        let url = format!("/api/admin/collections/{slug}");
+        let res = put(&admin, &url, json!({"schema": schema, "confirm": true})).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+    }
+    let viewer = with_files(&pool, &d, Some(("viewer@example.com", "viewer"))).await;
+    let secret = |url: String| {
+        let admin = admin.clone();
+        async move { get(&admin, &format!("{url}?draft=true&depth=0")).await.json["secret"].clone() }
+    };
+
+    // A write that carries it keeps it linked: its target can't be deleted from under it.
+    for m in [&a, &b] {
+        let res = patch_settled(&viewer, m, json!({"title": "b"})).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+    }
+    let res = patch_settled(&admin, &card, json!({"title": "t"})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = send(&admin, "DELETE", &format!("/api/notes/{only}"), None).await;
+    assert_eq!(res.status, 409, "{}", res.json);
+
+    // Restoring the first version keeps the text the viewer can't write, as it is now: the
+    // twins answer alike, and so does anyone restoring a version whose text is the same.
+    let oldest = |url: String| {
+        let viewer = viewer.clone();
+        async move {
+            let res = get(&viewer, &format!("{url}/versions")).await;
+            assert_eq!(res.status, 200, "{}", res.json);
+            let id = res.json["docs"].as_array().unwrap().last().unwrap()["id"].clone();
+            format!("{url}/versions/{}/restore", id.as_str().unwrap())
+        }
+    };
+    let (va, vb) = (oldest(a.clone()).await, oldest(b.clone()).await);
+    let (ra, rb) = (
+        send(&viewer, "POST", &va, None).await,
+        send(&viewer, "POST", &vb, None).await,
+    );
+    assert_eq!(
+        (ra.status.as_u16(), rb.status.as_u16()),
+        (200, 200),
+        "{}",
+        ra.json
+    );
+    let res = send(&admin, "POST", &va, None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(secret(a.clone()).await, held);
+
+    // Trashed and restored, it comes back.
+    let res = send(&admin, "DELETE", &a, None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let restore = a.replace("/api/memos/", "/api/memos/trash/") + "/restore";
+    let res = send(&admin, "POST", &restore, None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(secret(a).await, held);
+
+    // A publish checks it as it did before.
+    let after = publish(log).await;
+    assert_eq!(after.status, 422, "{}", after.json);
+    assert_eq!(after.json["errors"], before.json["errors"]);
+}
