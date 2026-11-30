@@ -489,12 +489,14 @@ pub async fn get(
 
 /// What a read gives beside the fields, taken out of `sent`, so a read written back unchanged
 /// saves. `id` must be `id`, the document's, and `createdAt` must be `created`, its creation
-/// time (`None` for a global never saved), compared as an ID and as a time to the millisecond,
-/// however they're written; anything else is a 422. `updatedAt`, `status` and `publishedAt`
-/// can change between a client's read and its write, so they're dropped, but only when they
-/// have the shape a read gives them: a 422 otherwise, so a PATCH that means to publish is told
-/// it doesn't. A field of `c` by one of those names is a field, unless `caller` may neither
-/// read nor change it: that one is answered as if it weren't there, so nothing says it is.
+/// time, compared as an ID and as a time to the millisecond, however they're written; anything
+/// else is a 422. `created` is `None` for a global: it's named by its slug, and comparing would
+/// tell a caller who can't read it when it was saved, so its `createdAt` is only checked for
+/// shape. `updatedAt`, `status` and `publishedAt` can change between a client's read and its
+/// write, so they're dropped, but only when they have the shape a read gives them: a 422
+/// otherwise, so a PATCH that means to publish is told it doesn't. A field of `c` by one of
+/// those names is a field, unless `caller` may neither read nor change it: that one is
+/// answered as if it weren't there, so nothing says it is.
 pub(crate) fn read_back(
     c: &Collection,
     sent: &mut Value,
@@ -522,16 +524,24 @@ pub(crate) fn read_back(
     let check = |k: &str, v: &Value| -> Option<String> {
         let ok = match k {
             "id" => v.as_str().and_then(|s| Uuid::try_parse(s).ok()) == Some(id),
-            "createdAt" => time(v).is_some_and(|t| Some(t) == created.and_then(ms)),
-            "status" => matches!(v.as_str(), Some("draft" | "published")),
+            "createdAt" => match created {
+                Some(created) => time(v).is_some_and(|t| Some(t) == ms(created)),
+                None => time(v).is_some(),
+            },
+            // Every status a document can hold (the `documents.status` check constraint).
+            "status" => matches!(v.as_str(), Some("draft" | "published" | "scheduled")),
             _ => v.is_null() || time(v).is_some(),
         };
+        let publish = match c.schema.kind {
+            CollectionKind::Global => format!("/api/globals/{}/publish", c.schema.slug),
+            _ => format!("/api/{}/{{id}}/publish", c.schema.slug),
+        };
         (!ok).then(|| match k {
-            "id" | "createdAt" => "set by the server".to_owned(),
+            "id" => "set by the server".to_owned(),
+            "createdAt" if created.is_some() => "set by the server".to_owned(),
             "status" => format!(
-                "expected draft or published, as a read gives it; PATCH doesn't change it, \
-                 publish with POST /api/{}/{{id}}/publish",
-                c.schema.slug
+                "expected draft, published or scheduled, as a read gives it; PATCH doesn't \
+                 change it, publish with POST {publish}"
             ),
             _ => date.to_owned(),
         })
@@ -1304,6 +1314,43 @@ mod tests {
         assert_eq!(hidden_prefix("a.bc", reads).as_deref(), Some("a.bc"));
         assert_eq!(hidden_prefix("a.c", reads), None);
         assert_eq!(hidden_prefix("gone", |_| false).as_deref(), Some("gone"));
+    }
+
+    fn schema(kind: &str) -> Collection {
+        let schema = serde_json::from_value(json!({"slug": "site", "kind": kind, "fields": []}))
+            .expect("a schema");
+        Collection {
+            id: Uuid::now_v7(),
+            schema: sqlx::types::Json(schema),
+            schema_version: 1,
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    /// Every status a document can hold reads back, and one it can't is told where publishing
+    /// is, by the collection's kind.
+    #[test]
+    fn read_back_takes_every_status_a_document_holds() {
+        let caller = Caller::default();
+        for kind in ["collection", "global"] {
+            let c = schema(kind);
+            for status in ["draft", "published", "scheduled"] {
+                let mut sent = json!({ "status": status });
+                read_back(&c, &mut sent, c.id, None, &caller).expect(status);
+                assert_eq!(sent, json!({}), "{kind}: {status}");
+            }
+            let mut sent = json!({"status": "live"});
+            let Err(ApiError::Validation(errors)) = read_back(&c, &mut sent, c.id, None, &caller)
+            else {
+                panic!("{kind}: live is not a status");
+            };
+            let route = match kind {
+                "global" => "/api/globals/site/publish",
+                _ => "/api/site/{id}/publish",
+            };
+            assert!(errors[0].message.ends_with(route), "{}", errors[0].message);
+        }
     }
 
     /// A live limit lowered below the wait's cap still ends the wait, a second before it.

@@ -888,7 +888,7 @@ async fn files_and_their_links_read_at_depth_save_back_unchanged(pool: PgPool) {
         assert_eq!(res.status, 200, "{key}: {value}: {}", res.json);
     }
     let date = "expected a date and time, as a read gives it";
-    let publish = "expected draft or published, as a read gives it; PATCH doesn't change it, publish with POST /api/pages/{id}/publish";
+    let publish = "expected draft, published or scheduled, as a read gives it; PATCH doesn't change it, publish with POST /api/pages/{id}/publish";
     for (key, value, message) in [
         (
             "id",

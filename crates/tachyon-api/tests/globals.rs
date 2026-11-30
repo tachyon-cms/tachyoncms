@@ -140,8 +140,8 @@ async fn a_global_read_at_depth_saves_back_unchanged(pool: PgPool) {
     assert_eq!(flat.json["home"], home);
 }
 
-/// A caller who may change a global but not read it learns nothing from its `id`: a global
-/// that was saved and one that never was answer the same.
+/// A caller who may change a global but not read it learns nothing from its `id` or
+/// `createdAt`: a global that was saved and one that never was answer the same.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_global_id_says_nothing_about_whether_it_was_saved(pool: PgPool) {
     let app = common::admin_app(pool.clone()).await;
@@ -168,22 +168,29 @@ async fn a_global_id_says_nothing_about_whether_it_was_saved(pool: PgPool) {
     )
     .await;
     assert_eq!(res.status, 200, "{}", res.json);
+    // g1's own creation time, which an admin reads; g2 has none.
+    let created = send(&app, "GET", "/api/globals/g1", None).await.json["createdAt"].clone();
+    assert!(created.is_string(), "{created}");
     let viewer = common::app_as(&pool, "viewer@example.com", "viewer").await;
-    let mut answers = Vec::new();
-    for (slug, id) in ["g1", "g2"].into_iter().zip(&ids) {
-        let body = json!({ "id": id }).to_string();
-        let res = send(
-            &viewer,
-            "PATCH",
-            &format!("/api/globals/{slug}"),
-            Some(&body),
-        )
-        .await;
-        answers.push((
-            res.status,
-            res.json["detail"].clone(),
-            res.json["errors"].clone(),
-        ));
+    for sent in [
+        ids.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
+        vec![json!({ "createdAt": created }); 2],
+    ] {
+        let mut answers = Vec::new();
+        for (slug, body) in ["g1", "g2"].into_iter().zip(&sent) {
+            let res = send(
+                &viewer,
+                "PATCH",
+                &format!("/api/globals/{slug}"),
+                Some(&body.to_string()),
+            )
+            .await;
+            answers.push((
+                res.status,
+                res.json["detail"].clone(),
+                res.json["errors"].clone(),
+            ));
+        }
+        assert_eq!(answers[0], answers[1], "{sent:?}: {answers:?}");
     }
-    assert_eq!(answers[0], answers[1], "{answers:?}");
 }

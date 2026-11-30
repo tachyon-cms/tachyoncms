@@ -126,20 +126,13 @@ pub async fn update(
     let by = who.map(|a| a.id);
     let mut patch = json_body(body)?;
     let stored = match documents::get(&state.pool, c.id, c.id, copy).await {
-        Ok(doc) => Some(doc),
+        Ok(doc) => Some(doc.data.0),
         Err(DbError::NotFound) => None,
         Err(e) => return Err(e.into()),
     };
-    // A global's ID is its collection's, saved or not: a hidden global and one never saved
-    // answer the same.
-    read_back(
-        &c,
-        &mut patch,
-        c.id,
-        stored.as_ref().map(|d| d.created_at),
-        &access.caller(),
-    )?;
-    let stored = stored.map(|doc| doc.data.0);
+    // A global's ID is its collection's, saved or not, and its `createdAt` isn't compared:
+    // a hidden global and one never saved answer the same.
+    read_back(&c, &mut patch, c.id, None, &access.caller())?;
     from_markdown(&state, &access, &c, &mut patch, stored.as_ref()).await?;
     let targets = link_targets(&state, &c).await?;
     // Which fields the patch writes depends on the block rows it replaces, so it's checked
