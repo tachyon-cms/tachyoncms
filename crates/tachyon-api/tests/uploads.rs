@@ -457,6 +457,20 @@ async fn the_old_part_name_still_works(pool: PgPool) {
     let res = send_body(&app, req, Body::from(body)).await;
     assert_eq!(res.status, 201, "{}", res.json);
     assert_eq!(res.json["alt"], "old", "{}", res.json);
+    // An update under the old name, with a new file.
+    let uri = format!("/api/files/{}", res.json["id"].as_str().unwrap());
+    let (_, body) = multipart(Some(b"again"), "b.txt", Some(&json!({"alt": "new"})));
+    let body = String::from_utf8(body)
+        .unwrap()
+        .replace("name=\"_data\"", "name=\"_payload\"");
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(&uri)
+        .header("content-type", &kind);
+    let res = send_body(&app, req, Body::from(body)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["alt"], "new", "{}", res.json);
+    assert_eq!(res.json["filename"], "b.txt", "{}", res.json);
     // Over the cap, under either name, is a 413 naming `_data`.
     let b = common::BOUNDARY;
     let big = format!("{{\"alt\": \"{}\"}}", "a".repeat(10 * 1024 * 1024));

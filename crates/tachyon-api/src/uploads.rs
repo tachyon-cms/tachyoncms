@@ -631,8 +631,13 @@ fn refused(e: multer::Error) -> ApiError {
             Some("file") => ApiError::BodyTooLarge(format!(
                 "the file is over this collection's limit of {limit} bytes"
             )),
-            // The only other part with a limit is `DATA`, under either of its names.
-            _ => ApiError::BodyTooLarge(format!("`{DATA}` is over its limit of {limit} bytes")),
+            name => ApiError::BodyTooLarge(format!(
+                "`{}` is over its limit of {limit} bytes",
+                match name {
+                    Some(OLD_DATA) => DATA,
+                    name => name.unwrap_or_default(),
+                }
+            )),
         },
         multer::Error::StreamSizeExceeded { limit } => {
             ApiError::BodyTooLarge(format!("the request body is over {limit} bytes"))
