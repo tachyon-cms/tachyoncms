@@ -9,12 +9,25 @@ listen = "127.0.0.1:3000"
 # Where browsers reach the admin and API. Required when listening beyond this machine.
 # public_url = "https://cms.example.com"
 
+# Behind a load balancer or reverse proxy, list its addresses so the client's own address
+# is read from client_ip_header; wrong passwords are counted against it. A request from
+# anywhere else is counted against its connecting address, whatever headers it sends.
+# Behind a proxy you haven't listed, every visitor arrives from the proxy's address and
+# shares one limit, so a hundred wrong passwords from anyone lock everyone out for a while.
+# trusted_proxies = ["10.0.0.0/8", "fd00::/8"]
+# client_ip_header = "x-forwarded-for"    # or forwarded, x-real-ip, cf-connecting-ip,
+#                                         # true-client-ip, fly-client-ip
+
 [auth]
 session_idle = "7d"         # signed out after this long without use
 session_absolute = "30d"    # and after this long whatever happens
-lockout_attempts = 5        # wrong passwords within the window...
+lockout_attempts = 5        # wrong passwords from one address within the window...
 lockout_window = "15m"      # keep it no longer than lockout_duration, or each wrong try after a lock locks again
-lockout_duration = "15m"    # ...lock the account for this long
+lockout_duration = "15m"    # ...lock the account for that address for this long; 10x as many
+                            # from all addresses lock it for everyone but addresses it has a live
+                            # session from, and 20x as many from one address on any accounts
+                            # turn that address away (429). An IPv6 /64, or a NAT shared by
+                            # many people, counts as one address
 argon2_memory_kib = 19456   # password hashing memory (OWASP baseline)
 breach_check = true         # refuse passwords known from data breaches
 allowed_origins = []        # other sites allowed to send cookie-signed changes

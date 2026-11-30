@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, created_at, last_seen_at, expires_at, user_agent, ip\n           FROM sessions WHERE user_id = $1 AND expires_at > now()\n             AND last_seen_at > now() - make_interval(secs => $2)\n           ORDER BY last_seen_at DESC",
+  "query": "SELECT id, created_at, last_seen_at, expires_at, user_agent, host(ip) AS ip\n           FROM sessions WHERE user_id = $1 AND expires_at > now()\n             AND last_seen_at > now() - make_interval(secs => $2)\n           ORDER BY last_seen_at DESC",
   "describe": {
     "columns": [
       {
@@ -62,12 +62,7 @@
         "ordinal": 5,
         "name": "ip",
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "sessions",
-            "name": "ip"
-          }
-        }
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -82,8 +77,8 @@
       false,
       false,
       true,
-      true
+      null
     ]
   },
-  "hash": "0dd83db87d781c3441c2873e7f0b0c5bc8b3400e5770020b85b4a8729552610f"
+  "hash": "3fe9c79b4efe5e06ee8083b608de459531693a732015339dd996119e28fdbf02"
 }

@@ -142,6 +142,8 @@ async fn main() -> anyhow::Result<()> {
             {
                 tracing::warn!("{warning}");
             }
+            // The peer's address, which wrong passwords are counted against.
+            let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
             axum::serve(listener, app)
                 .with_graceful_shutdown(shutdown())
                 .await?;

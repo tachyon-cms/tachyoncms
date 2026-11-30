@@ -17,6 +17,7 @@ use tachyon_db::auth::{self, NewAccount};
 use tachyon_db::documents::{self, Actor};
 use uuid::Uuid;
 
+use super::client::Client;
 use super::principal::Principal;
 use super::routes::{check_attempt, check_new_password, user_json};
 use super::{actor, authorize};
@@ -571,6 +572,7 @@ pub(crate) async fn create(
 pub(crate) async fn update(
     State(state): State<AppState>,
     principal: Principal,
+    client: Client,
     path: Result<Path<String>, PathRejection>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
@@ -632,7 +634,7 @@ pub(crate) async fn update(
             // Taking over an account starts with changing its email, so prove it's yours.
             let given = text(&account, "currentPassword")?;
             let confirmed = match given {
-                Some(p) => check_attempt(&state, &current, p).await?,
+                Some(p) => check_attempt(&state, &current, &client, p).await?,
                 None => false,
             };
             if !confirmed {
