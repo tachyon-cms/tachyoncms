@@ -26,7 +26,8 @@ lockout_window = "15m"      # keep it no longer than lockout_duration, or each w
 lockout_duration = "15m"    # ...lock the account for that address for this long; 10x as many
                             # from all addresses lock it for everyone but addresses it has a live
                             # session from, and 20x as many from one address on any accounts
-                            # turn that address away (429)
+                            # turn that address away (429). An IPv6 /64, or a NAT shared by
+                            # many people, counts as one address
 argon2_memory_kib = 19456   # password hashing memory (OWASP baseline)
 breach_check = true         # refuse passwords known from data breaches
 allowed_origins = []        # other sites allowed to send cookie-signed changes
