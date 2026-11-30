@@ -2527,6 +2527,15 @@ async fn hidden_fields_stay_out_of_validation_errors(pool: PgPool) {
         res.json["errors"],
         json!([{"path": "title", "message": "expected text"}, generic])
     );
+    // Thousands of bad values they can't read leave the cap to what they can: no word of
+    // more errors left out.
+    corrupt(&pool, &mine, "links", json!(vec![json!({"url": 5}); 3_000])).await;
+    let res = patch(&s.author, &url, json!({"title": 5})).await;
+    assert_problem(&res, 422);
+    assert_eq!(
+        res.json["errors"],
+        json!([{"path": "title", "message": "expected text"}, generic])
+    );
 
     // Create: a required field the Author can't read, with no default.
     create(
@@ -2605,6 +2614,143 @@ async fn admins_see_links_whatever_their_path(pool: PgPool) {
         ["author", "hiddenAuthor"]
     );
     assert_eq!(paths(get(&s.viewer, &url).await), ["author"]);
+}
+
+/// Every page of `url`'s references at `limit` a page, as (document, path): each page but
+/// the last is full and says another follows.
+async fn reference_pages(app: &Router, url: &str, limit: usize) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for page in 1.. {
+        let res = get(app, &format!("{url}?limit={limit}&page={page}")).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        let docs = res.json["docs"].as_array().unwrap();
+        out.extend(docs.iter().map(|r| {
+            let s = |k: &str| r[k].as_str().unwrap().to_owned();
+            (s("id"), s("path"))
+        }));
+        if res.json["hasNextPage"] == false {
+            assert!(docs.len() <= limit, "page {page}: {}", res.json);
+            return out;
+        }
+        assert_eq!(docs.len(), limit, "page {page} is short: {}", res.json);
+    }
+    unreachable!()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn references_page_exactly_past_documents_the_caller_cant_read(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "authors", "fields": [{"name": "name", "type": "text"}]}),
+    )
+    .await;
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "posts", "access": {"read": {"stage": "published"}}, "fields": [
+            {"name": "stage", "type": "select", "options": ["draft", "published"]},
+            {"name": "author", "type": "relationship", "relationTo": "authors"}
+        ]}),
+    )
+    .await;
+    let ann = id(&create(&admin, "/api/authors", json!({"name": "Ann"})).await);
+    let mut published = Vec::new();
+    for stage in [
+        "published",
+        "draft",
+        "draft",
+        "published",
+        "draft",
+        "published",
+    ]
+    .iter()
+    .cycle()
+    .take(13)
+    {
+        let post = create(&admin, "/api/posts", json!({"stage": stage, "author": ann})).await;
+        if *stage == "published" {
+            published.push(id(&post));
+        }
+    }
+    let url = format!("/api/authors/{ann}/references");
+    let every = reference_pages(&admin, &url, 100).await;
+    assert_eq!(every.len(), 13);
+    let readable: Vec<_> = every
+        .into_iter()
+        .filter(|(doc, _)| published.contains(doc))
+        .collect();
+    assert_eq!(readable.len(), 7);
+    let anon = visitor(&pool).await;
+    for limit in [1, 2, 4, 6, 10] {
+        assert_eq!(
+            reference_pages(&anon, &url, limit).await,
+            readable,
+            "{limit}"
+        );
+    }
+    let past = get(&anon, &format!("{url}?limit=4&page=3")).await;
+    assert_eq!(past.json["docs"], json!([]));
+    assert_eq!(past.json["hasNextPage"], false);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn references_page_exactly_past_fields_the_caller_cant_read(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ed = json!({"read": {"role": "editor"}});
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "people", "fields": [{"name": "name", "type": "text"}]}),
+    )
+    .await;
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "notes", "fields": [
+            {"name": "open", "type": "relationship", "relationTo": "people"},
+            {"name": "secret", "type": "relationship", "relationTo": "people", "access": ed},
+            {"name": "rows", "type": "array", "fields": [
+                {"name": "who", "type": "relationship", "relationTo": "people", "access": ed},
+                {"name": "ok", "type": "relationship", "relationTo": "people"}
+            ]}
+        ]}),
+    )
+    .await;
+    let ann = id(&create(&admin, "/api/people", json!({"name": "Ann"})).await);
+    let who = json!({"who": ann});
+    let ok = json!({"ok": ann});
+    for note in [
+        json!({"open": ann, "secret": ann}),
+        json!({"secret": ann}),
+        json!({"rows": [who, who, ok]}),
+        json!({"secret": ann, "rows": [who]}),
+        json!({"open": ann}),
+        json!({"rows": [ok, who]}),
+        json!({"secret": ann, "rows": [who, who]}),
+    ] {
+        create(&admin, "/api/notes", note).await;
+    }
+    let url = format!("/api/people/{ann}/references");
+    let every = reference_pages(&admin, &url, 100).await;
+    assert_eq!(every.len(), 14);
+    let editor = app_as(&pool, "eve@example.com", "editor").await;
+    assert_eq!(reference_pages(&editor, &url, 3).await, every);
+    let readable: Vec<_> = every
+        .into_iter()
+        .filter(|(_, path)| path == "open" || path.ends_with(".ok"))
+        .collect();
+    assert_eq!(readable.len(), 4);
+    add_user(&pool, "vic@example.com", "viewer").await;
+    let viewer = signed_in(visitor(&pool).await, "vic@example.com").await;
+    for limit in [1, 2, 3] {
+        assert_eq!(
+            reference_pages(&viewer, &url, limit).await,
+            readable,
+            "{limit}"
+        );
+    }
 }
 
 /// Whether a request went through (2xx) or was refused: 401, 403, or 404 for what the

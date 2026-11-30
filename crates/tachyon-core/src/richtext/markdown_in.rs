@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::{MAX_DEPTH, MAX_NODES};
 use crate::query::{ValueKind, value_kind};
 use crate::schema::{Field, FieldKind};
-use crate::validate::FieldError;
+use crate::validate::{Errors, FieldError};
 
 const HTML: &str = "raw HTML isn't allowed; the only tags are <u>…</u> and <br>";
 
@@ -53,11 +53,32 @@ fn options() -> Options {
 /// (`doc:posts/intro`, `::ref`) is left as `{"relationTo", "slug", "line"}` for the
 /// caller to find by what the writer may read; see `slug_refs_mut`.
 pub fn from_markdown(src: &str, kind: &FieldKind) -> Result<Value, Vec<FieldError>> {
+    let mut errors = Errors::all();
+    match from_markdown_at(src, kind, "", &mut errors) {
+        Some(doc) => Ok(doc),
+        None => Err(errors.finish()),
+    }
+}
+
+/// `from_markdown`, for the field at `at`: its errors go into `errors`, their paths under
+/// `at`, and `None` comes back if there are any.
+pub(crate) fn from_markdown_at(
+    src: &str,
+    kind: &FieldKind,
+    at: &str,
+    errors: &mut Errors,
+) -> Option<Value> {
+    let under = |path: &str| match path {
+        "" => at.to_owned(),
+        path if at.is_empty() => path.to_owned(),
+        path => format!("{at}.{path}"),
+    };
     if src.len() > MAX_BYTES {
-        return Err(vec![FieldError {
-            path: String::new(),
+        errors.push(FieldError {
+            path: at.to_owned(),
             message: format!("Markdown can be {MAX_BYTES} bytes at most"),
-        }]);
+        });
+        return None;
     }
     // A lone `\r` ends a line, as in CommonMark; as `\n`, lines are counted alike. One
     // byte for another, so offsets don't move.
@@ -69,12 +90,16 @@ pub fn from_markdown(src: &str, kind: &FieldKind) -> Result<Value, Vec<FieldErro
             c => c,
         })
         .collect();
-    let mut doc = Reader::new(&src, kind).read().map_err(|(line, message)| {
-        vec![FieldError {
-            path: String::new(),
-            message: format!("line {line}: {message}"),
-        }]
-    })?;
+    let mut doc = match Reader::new(&src, kind).read() {
+        Ok(doc) => doc,
+        Err((line, message)) => {
+            errors.push(FieldError {
+                path: at.to_owned(),
+                message: format!("line {line}: {message}"),
+            });
+            return None;
+        }
+    };
     // Nodes carry their line until here, where it's moved aside for the errors below.
     let mut lines = Vec::new();
     each_node_at(&mut doc, kind, "", &mut |path, node| {
@@ -84,8 +109,8 @@ pub fn from_markdown(src: &str, kind: &FieldKind) -> Result<Value, Vec<FieldErro
     });
     // Checked as though every slug named a document: whether one does is the caller's call.
     let mut check = doc.clone();
-    let mut nul = Vec::new();
-    slug_refs_mut(&mut check, kind, &mut |at, link| {
+    let before = errors.found();
+    slug_refs_mut(&mut check, kind, &mut |slug_at, link| {
         // Slugs are looked up before field rules run, and Postgres can't take U+0000
         // (W1-R43).
         if link
@@ -94,8 +119,8 @@ pub fn from_markdown(src: &str, kind: &FieldKind) -> Result<Value, Vec<FieldErro
             .is_some_and(|s| s.contains('\0'))
         {
             let line = link.get("line").and_then(Value::as_u64).unwrap_or(1);
-            nul.push(FieldError {
-                path: format!("{at}.slug"),
+            errors.push(FieldError {
+                path: under(&format!("{slug_at}.slug")),
                 message: format!("line {line}: {}", crate::validate::NUL),
             });
         }
@@ -103,28 +128,29 @@ pub fn from_markdown(src: &str, kind: &FieldKind) -> Result<Value, Vec<FieldErro
         link.remove("line");
         link.insert("value".into(), Uuid::nil().to_string().into());
     });
-    if !nul.is_empty() {
-        return Err(nul);
+    if errors.found() > before {
+        return None;
     }
     crate::validate::block_defaults(kind, &mut check);
-    super::validate(&check, kind, "").map_err(|errors| {
-        errors
-            .into_iter()
-            .map(|e| {
-                let path = e.path.trim_start_matches('.').to_owned();
-                let line = lines
-                    .iter()
-                    .filter(|(p, _)| path == *p || path.starts_with(&format!("{p}.")))
-                    .max_by_key(|(p, _)| p.len())
-                    .map_or(1, |(_, line)| *line);
-                FieldError {
-                    message: format!("line {line}: {}", e.message),
-                    path,
-                }
-            })
-            .collect::<Vec<_>>()
-    })?;
-    Ok(doc)
+    let mut found = errors.fresh();
+    super::validate_within(&check, kind, at, &mut super::Budget::default(), &mut found);
+    if found.is_empty() {
+        return Some(doc);
+    }
+    errors.absorb(found, |e| {
+        let path = e.path.strip_prefix(at).unwrap_or(&e.path);
+        let path = path.trim_start_matches('.');
+        let line = lines
+            .iter()
+            .filter(|(p, _)| path == *p || path.starts_with(&format!("{p}.")))
+            .max_by_key(|(p, _)| p.len())
+            .map_or(1, |(_, line)| *line);
+        FieldError {
+            message: format!("line {line}: {}", e.message),
+            path: under(path),
+        }
+    });
+    None
 }
 
 /// Calls `f` on each document `from_markdown`'s output names by slug, with where it sits
@@ -2980,7 +3006,7 @@ mod tests {
         let mut input =
             json!({"body": md("**hi**"), "layout": [{"blockType": "copy", "text": md("*x*")}]});
         assert_eq!(
-            markdown_inputs(&fields, &mut input)
+            markdown_inputs(&fields, &mut input, &|_| true)
                 .map(|done| done.into_iter().map(|(path, _)| path).collect::<Vec<_>>()),
             Ok(vec!["body".to_owned(), "layout.0.text".to_owned()])
         );
@@ -3000,7 +3026,8 @@ mod tests {
             )]))]))
         );
 
-        let refused = |mut input: Value| markdown_inputs(&fields, &mut input).unwrap_err();
+        let refused =
+            |mut input: Value| markdown_inputs(&fields, &mut input, &|_| true).unwrap_err();
         assert_eq!(
             refused(json!({"layout": [{"blockType": "copy", "text": md("ok\n\n<b>no</b>")}]})),
             vec![FieldError {
@@ -3054,7 +3081,7 @@ mod tests {
         );
         // Without the API to find it by, a document named by slug is refused.
         let mut input = json!({"body": md("[x](doc:posts/intro)")});
-        markdown_inputs(&fields, &mut input).unwrap();
+        markdown_inputs(&fields, &mut input, &|_| true).unwrap();
         assert_eq!(
             validate_document(&fields, &input, None).unwrap_err()[0].message,
             "names its document by slug; it must be saved with the document's ID"

@@ -1,5 +1,6 @@
 //! Signing in: passwords, sessions, API keys, and who is asking.
 
+pub mod client;
 mod keys;
 pub(crate) mod password;
 pub(crate) mod principal;
@@ -98,9 +99,15 @@ pub struct AuthConfig {
     pub allowed_origins: Vec<String>,
     pub session_idle: Duration,
     pub session_absolute: Duration,
+    /// Wrong passwords within `lockout_window` that lock an account for one client; ten
+    /// times as many lock it for everyone but clients with a live session on it, and twenty
+    /// times as many from one client on any accounts turn that client away with a 429.
     pub lockout_attempts: i32,
     pub lockout_window: Duration,
     pub lockout_duration: Duration,
+    /// Proxies whose `client_ip_header` is believed. A peer outside these is the client.
+    pub trusted_proxies: Vec<client::IpNet>,
+    pub client_ip_header: client::ClientIpHeader,
     /// Argon2id memory in KiB; time cost 2 and parallelism 1 are fixed.
     pub argon2_memory_kib: u32,
     /// Refuse passwords that appear in known breaches.
@@ -118,6 +125,8 @@ impl Default for AuthConfig {
             lockout_attempts: 5,
             lockout_window: Duration::from_secs(15 * 60),
             lockout_duration: Duration::from_secs(15 * 60),
+            trusted_proxies: Vec::new(),
+            client_ip_header: client::ClientIpHeader::default(),
             argon2_memory_kib: 19_456,
             // Off by default so tests and offline development never call out; the server's
             // configuration turns it on.

@@ -21,6 +21,18 @@ fn posts(fields: Value) -> CollectionSchema {
     schema(json!({"slug": "posts", "fields": fields}))
 }
 
+/// The paths of the links to document `id` from live documents, newest first.
+async fn link_paths(pool: &PgPool, id: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT r.field_path FROM relations r JOIN documents d ON d.id = r.from_doc
+         WHERE r.to_doc = $1 AND d.deleted_at IS NULL ORDER BY r.from_doc DESC, r.field_path",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
 struct Seed {
     posts: Uuid,
     post: Uuid,
@@ -148,10 +160,8 @@ async fn apply_carries_data_and_links_across(pool: PgPool) {
         Value::Object(doc.data.0),
         json!({"headline": "Hello", "writer": s.ann.to_string(), "summary": "S"})
     );
-    let refs = documents::references(&pool, s.ann, &[DocCopy::Published, DocCopy::Draft])
-        .await
-        .unwrap();
-    assert_eq!(refs[0].path, "writer");
+    let refs = link_paths(&pool, s.ann).await;
+    assert_eq!(refs[0], "writer");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -292,12 +302,7 @@ async fn retargeting_a_link_clears_it_after_confirmation(pool: PgPool) {
         .await
         .unwrap();
     assert!(doc.data.0.get("author").is_none());
-    assert!(
-        documents::references(&pool, s.ann, &[DocCopy::Published, DocCopy::Draft])
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(link_paths(&pool, s.ann).await.is_empty());
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -345,10 +350,7 @@ async fn one_target_to_several_wraps_existing_links(pool: PgPool) {
         json!({"relationTo": "authors", "value": s.ann.to_string()})
     );
     assert_eq!(
-        documents::references(&pool, s.ann, &[DocCopy::Published, DocCopy::Draft])
-            .await
-            .unwrap()[0]
-            .path,
+        link_paths(&pool, s.ann).await[0],
         "author",
         "the link stays protected"
     );
@@ -370,13 +372,7 @@ async fn turning_a_link_into_a_list_keeps_it_protected(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(doc.data.0["author"], json!([s.ann.to_string()]));
-    assert_eq!(
-        documents::references(&pool, s.ann, &[DocCopy::Published, DocCopy::Draft])
-            .await
-            .unwrap()[0]
-            .path,
-        "author.0"
-    );
+    assert_eq!(link_paths(&pool, s.ann).await[0], "author.0");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -456,12 +452,7 @@ async fn removing_a_link_field_drops_its_links(pool: PgPool) {
     apply(&pool, "posts", &new, &Renames::new(), true)
         .await
         .unwrap();
-    assert!(
-        documents::references(&pool, s.ann, &[DocCopy::Published, DocCopy::Draft])
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(link_paths(&pool, s.ann).await.is_empty());
     // Nothing is left to block deleting what it linked to.
     let authors = collections::get_by_slug(&pool, "authors").await.unwrap();
     documents::delete(&pool, authors.id, s.ann).await.unwrap();

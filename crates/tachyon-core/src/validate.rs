@@ -21,6 +21,9 @@ const MAX_UNKNOWN: usize = 100;
 pub const MAX_ERRORS: usize = 1000;
 const MORE_ERRORS: &str = "and more errors, not listed";
 
+/// What the caller is told in place of every error about a field they can't read.
+pub const HIDDEN_ERRORS: &str = "a field you can't see needs fixing; ask someone who can see it";
+
 /// `errors` cut to `MAX_ERRORS`, with one more saying the rest are left out, when there
 /// are more. Whoever builds them stops once past the cap, so the rest are never made. No
 /// path: one could name a field the caller can't read.
@@ -28,6 +31,126 @@ pub fn cap_errors(errors: &mut Vec<FieldError>) {
     if errors.len() > MAX_ERRORS {
         errors.truncate(MAX_ERRORS);
         errors.push(error(String::new(), MORE_ERRORS));
+    }
+}
+
+/// Errors as they're found, keeping only those whose path the caller can see (`visible`).
+/// One about a field they can't read is never kept and never counts toward `MAX_ERRORS`,
+/// so neither the cap nor where checking stops says how many there are; they all become
+/// `HIDDEN_ERRORS`.
+pub struct Errors<'v> {
+    visible: &'v (dyn Fn(&str) -> bool + Sync),
+    shown: Vec<FieldError>,
+    hidden: bool,
+    found: usize,
+}
+
+/// Anyone sees every error.
+fn anyone(_: &str) -> bool {
+    true
+}
+
+impl<'v> Errors<'v> {
+    pub fn new(visible: &'v (dyn Fn(&str) -> bool + Sync)) -> Self {
+        Self {
+            visible,
+            shown: Vec::new(),
+            hidden: false,
+            found: 0,
+        }
+    }
+
+    /// Errors anyone may see.
+    pub fn all() -> Errors<'static> {
+        Errors::new(&anyone)
+    }
+
+    /// None yet, seen as these are.
+    pub(crate) fn fresh(&self) -> Errors<'v> {
+        Errors::new(self.visible)
+    }
+
+    pub fn push(&mut self, e: FieldError) {
+        self.found += 1;
+        self.keep(e);
+    }
+
+    fn keep(&mut self, e: FieldError) {
+        if !(self.visible)(&e.path) {
+            self.hidden = true;
+        } else if self.shown.len() <= MAX_ERRORS {
+            // One past the cap is enough to say there were more.
+            self.shown.push(e);
+        }
+    }
+
+    /// `other`'s errors, each through `map` first.
+    pub(crate) fn absorb(&mut self, other: Errors, map: impl Fn(FieldError) -> FieldError) {
+        self.found += other.found;
+        self.hidden |= other.hidden;
+        for e in other.shown {
+            self.keep(map(e));
+        }
+    }
+
+    /// Whether checking the list at `path` can stop: once past the cap, or once something
+    /// in it was found (since `before`) when the caller can't see anything there, as more
+    /// would tell them nothing. `hidden` keeps whether they can't, once asked.
+    pub(crate) fn full(&self, path: &str, before: usize, hidden: &mut Option<bool>) -> bool {
+        self.len() > MAX_ERRORS
+            || self.found > before && *hidden.get_or_insert_with(|| !(self.visible)(path))
+    }
+
+    /// How many the caller sees so far: what the cap counts.
+    pub fn len(&self) -> usize {
+        self.shown.len()
+    }
+
+    /// Whether none was found, seen or not.
+    pub fn is_empty(&self) -> bool {
+        self.found == 0
+    }
+
+    /// How many were found, seen or not.
+    pub(crate) fn found(&self) -> usize {
+        self.found
+    }
+
+    /// `errors`, an answer already made, collected again: its `HIDDEN_ERRORS` entry stands
+    /// for what it left out, so it's told once, at the end, however often this runs.
+    pub fn again(&mut self, errors: Vec<FieldError>) {
+        for e in errors {
+            if e.path.is_empty() && e.message == HIDDEN_ERRORS {
+                self.found += 1;
+                self.hidden = true;
+            } else {
+                self.push(e);
+            }
+        }
+    }
+
+    /// The ones the caller sees.
+    pub fn iter(&self) -> std::slice::Iter<'_, FieldError> {
+        self.shown.iter()
+    }
+
+    /// What the caller is told: those they see, capped, then `HIDDEN_ERRORS` if any were
+    /// left out.
+    pub fn finish(self) -> Vec<FieldError> {
+        let mut out = self.shown;
+        cap_errors(&mut out);
+        if self.hidden {
+            out.push(error(String::new(), HIDDEN_ERRORS));
+        }
+        out
+    }
+}
+
+impl Extend<FieldError> for Errors<'_> {
+    fn extend<I: IntoIterator<Item = FieldError>>(&mut self, iter: I) {
+        for e in iter {
+            self.push(e);
+        }
     }
 }
 
@@ -74,6 +197,18 @@ pub fn validate_document_in(
     input: &Value,
     existing: Option<&Map<String, Value>>,
 ) -> Result<Map<String, Value>, Vec<FieldError>> {
+    validate_document_as(mode, fields, input, existing, &|_, _| true)
+}
+
+/// `validate_document_in`, for a caller who sees an error at a path of the document
+/// validated only when `visible` says so (`Errors`).
+pub fn validate_document_as(
+    mode: Mode,
+    fields: &[Field],
+    input: &Value,
+    existing: Option<&Map<String, Value>>,
+    visible: &(dyn Fn(&str, &Map<String, Value>) -> bool + Sync),
+) -> Result<Map<String, Value>, Vec<FieldError>> {
     let fields: &[Field] = &data_fields(fields);
     let Value::Object(input) = input else {
         return Err(vec![error(String::new(), "expected a JSON object")]);
@@ -104,7 +239,8 @@ pub fn validate_document_in(
             }
         }
     }
-    let mut errors = Vec::new();
+    let sees = |path: &str| visible(path, &doc);
+    let mut errors = Errors::new(&sees);
     check_object(fields, &doc, &[], "", &mut errors, None, mode);
     // Postgres jsonb can't store U+0000, so catch it here as a field error instead of a 500,
     // unless the field's own rules already named it.
@@ -125,9 +261,8 @@ pub fn validate_document_in(
         }
     }
     errors.extend(nul);
-    cap_errors(&mut errors);
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(errors.finish());
     }
     normalize(fields, &mut doc);
     Ok(doc)
@@ -137,17 +272,18 @@ pub fn validate_document_in(
 /// into its JSON form (`richtext::from_markdown`), in place, and returns where each was
 /// (`body`, `layout.0.copy`), with its field's kind. Documents they name by slug are still
 /// named so. Callers run it before field rules; `validate_document` refuses Markdown left
-/// unconverted.
+/// unconverted. The caller sees an error at a path only when `visible` says so (`Errors`).
 pub fn markdown_inputs(
     fields: &[Field],
     input: &mut Value,
+    visible: &(dyn Fn(&str) -> bool + Sync),
 ) -> Result<Vec<(String, FieldKind)>, Vec<FieldError>> {
     fn walk(
         fields: &[Field],
         obj: &mut Map<String, Value>,
         prefix: &str,
         done: &mut Vec<(String, FieldKind)>,
-        errors: &mut Vec<FieldError>,
+        errors: &mut Errors,
     ) {
         for f in fields {
             let Some(value) = obj.get_mut(&f.name) else {
@@ -162,8 +298,9 @@ pub fn markdown_inputs(
                     kind @ (FieldKind::Array { .. } | FieldKind::Blocks { .. }),
                     Value::Array(rows),
                 ) => {
+                    let (before, mut hidden) = (errors.found(), None);
                     for (i, row) in rows.iter_mut().enumerate() {
-                        if errors.len() > MAX_ERRORS {
+                        if errors.full(&path, before, &mut hidden) {
                             break;
                         }
                         if let Value::Object(inner) = row {
@@ -188,34 +325,50 @@ pub fn markdown_inputs(
                         ));
                         continue;
                     };
-                    match crate::richtext::from_markdown(src, &f.kind) {
-                        Ok(doc) => {
-                            *text = doc;
-                            done.push((path, f.kind.clone()));
-                        }
-                        Err(e) => errors.extend(e.into_iter().map(|e| FieldError {
-                            path: match e.path.as_str() {
-                                "" => path.clone(),
-                                at => join(&path, at),
-                            },
-                            message: e.message,
-                        })),
+                    if let Some(doc) =
+                        crate::richtext::from_markdown_at(src, &f.kind, &path, errors)
+                    {
+                        *text = doc;
+                        done.push((path, f.kind.clone()));
                     }
                 }
                 _ => {}
             }
         }
     }
-    let (mut done, mut errors) = (Vec::new(), Vec::new());
+    let (mut done, mut errors) = (Vec::new(), Errors::new(visible));
     if let Value::Object(obj) = input {
         walk(&data_fields(fields), obj, "", &mut done, &mut errors);
     }
-    cap_errors(&mut errors);
     if errors.is_empty() {
         Ok(done)
     } else {
-        Err(errors)
+        Err(errors.finish())
     }
+}
+
+/// Whether `input` sends rich text as Markdown (or as anything else with a `format`)
+/// anywhere `markdown_inputs` looks, so a write without any can skip it.
+pub fn has_markdown(fields: &[Field], input: &Value) -> bool {
+    fn any(fields: &[Field], obj: &Map<String, Value>) -> bool {
+        fields.iter().any(|f| match (&f.kind, obj.get(&f.name)) {
+            (FieldKind::Group { fields }, Some(Value::Object(inner))) => any(fields, inner),
+            (
+                kind @ (FieldKind::Array { .. } | FieldKind::Blocks { .. }),
+                Some(Value::Array(rows)),
+            ) => rows.iter().any(|row| match row {
+                Value::Object(inner) => any(row_fields(kind, inner), inner),
+                _ => false,
+            }),
+            (FieldKind::RichText { .. }, Some(text @ Value::Object(_))) => {
+                text.get("format").is_some()
+            }
+            _ => false,
+        })
+    }
+    input
+        .as_object()
+        .is_some_and(|obj| any(&data_fields(fields), obj))
 }
 
 /// The document `validate_document` checks, before defaults: `existing` with `input`
@@ -531,7 +684,7 @@ pub(crate) fn check_object(
     obj: &Map<String, Value>,
     own: &[&str],
     prefix: &str,
-    errors: &mut Vec<FieldError>,
+    errors: &mut Errors,
     mut within: Option<&mut crate::richtext::Budget>,
     mode: Mode,
 ) {
@@ -574,9 +727,9 @@ pub(crate) fn check_object(
             None | Some(Value::Null) => {}
             // Only a well-formed document can be told it's empty.
             Some(text) if required(f) && matches!(f.kind, FieldKind::RichText { .. }) => {
-                let before = errors.len();
+                let before = errors.found();
                 check_value(f, text, &path, errors, within.as_deref_mut(), mode);
-                if errors.len() == before && crate::richtext::is_empty(text) {
+                if errors.found() == before && crate::richtext::is_empty(text) {
                     errors.push(error(path, "is required"))
                 }
             }
@@ -610,7 +763,7 @@ pub(crate) fn check_value(
     f: &Field,
     v: &Value,
     path: &str,
-    errors: &mut Vec<FieldError>,
+    errors: &mut Errors,
     mut within: Option<&mut crate::richtext::Budget>,
     mode: Mode,
 ) {
@@ -636,8 +789,9 @@ pub(crate) fn check_value(
             };
             check_row_count(items.len(), *min_rows, *max_rows, path, errors);
             // `scalar_error` ignores `has_many`, so it checks one element.
+            let (before, mut hidden) = (errors.found(), None);
             for (i, item) in items.iter().enumerate() {
-                if errors.len() > MAX_ERRORS {
+                if errors.full(path, before, &mut hidden) {
                     break;
                 }
                 if let Some(message) = scalar_error(&f.kind, item) {
@@ -671,8 +825,9 @@ pub(crate) fn check_value(
             Value::Array(rows),
         ) => {
             check_row_count(rows.len(), *min_rows, *max_rows, path, errors);
+            let (before, mut hidden) = (errors.found(), None);
             for (i, row) in rows.iter().enumerate() {
-                if errors.len() > MAX_ERRORS {
+                if errors.full(path, before, &mut hidden) {
                     break;
                 }
                 let row_path = format!("{path}.{i}");
@@ -703,8 +858,9 @@ pub(crate) fn check_value(
             let mut seen = std::collections::HashSet::new();
             // The first row of an unknown type lists the types; the rest point to it.
             let mut listed: Option<String> = None;
+            let (before, mut hidden) = (errors.found(), None);
             for (i, row) in rows.iter().enumerate() {
-                if errors.len() > MAX_ERRORS {
+                if errors.full(path, before, &mut hidden) {
                     break;
                 }
                 let row_path = format!("{path}.{i}");
@@ -768,20 +924,16 @@ pub(crate) fn check_value(
                 "Markdown must be converted before validation",
             ));
         }
-        (FieldKind::RichText { .. }, text) => {
-            let checked = match within {
-                Some(budget) => crate::richtext::validate_within(text, &f.kind, path, budget),
-                None => crate::richtext::validate_within(
-                    text,
-                    &f.kind,
-                    path,
-                    &mut crate::richtext::Budget::new(mode),
-                ),
-            };
-            if let Err(e) = checked {
-                errors.extend(e);
-            }
-        }
+        (FieldKind::RichText { .. }, text) => match within {
+            Some(budget) => crate::richtext::validate_within(text, &f.kind, path, budget, errors),
+            None => crate::richtext::validate_within(
+                text,
+                &f.kind,
+                path,
+                &mut crate::richtext::Budget::new(mode),
+                errors,
+            ),
+        },
         _ => {
             if let Some(message) = scalar_error(&f.kind, v) {
                 errors.push(error(path.into(), &message));
@@ -1076,7 +1228,7 @@ fn check_row_count(
     min: Option<usize>,
     max: Option<usize>,
     path: &str,
-    errors: &mut Vec<FieldError>,
+    errors: &mut Errors,
 ) {
     if let Some(min) = min
         && len < min
@@ -1610,11 +1762,43 @@ mod tests {
     }
 
     #[test]
+    fn markdown_is_found_wherever_it_would_be_converted() {
+        let f = fields(json!([
+            {"name": "body", "type": "richText"},
+            {"name": "seo", "type": "group", "fields": [{"name": "body", "type": "richText"}]},
+            {"name": "rows", "type": "array", "fields": [{"name": "body", "type": "richText"}]},
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "copy", "fields": [{"name": "body", "type": "richText"}]}]},
+            {"name": "note", "type": "json"}
+        ]));
+        let md = json!({"format": "markdown", "value": "# Hi"});
+        let doc = json!({"type": "doc", "content": []});
+        for input in [
+            json!({"body": md}),
+            json!({"seo": {"body": md}}),
+            json!({"rows": [{"body": doc}, {"body": md}]}),
+            json!({"layout": [{"blockType": "copy", "body": md}]}),
+            json!({"body": {"format": 0}}),
+        ] {
+            assert!(has_markdown(&f, &input), "{input}");
+        }
+        for input in [
+            json!({"body": doc, "seo": {"body": doc}, "rows": [{"body": doc}], "layout": [
+                {"blockType": "copy", "body": doc}]}),
+            json!({"note": md}),
+            json!({"layout": [{"blockType": "nope", "body": md}]}),
+            json!("not an object"),
+        ] {
+            assert!(!has_markdown(&f, &input), "{input}");
+        }
+    }
+
+    #[test]
     fn many_bad_markdown_values_are_refused_with_a_short_list() {
         let f = fields(json!([{"name": "rows", "type": "array",
             "fields": [{"name": "body", "type": "richText"}]}]));
         let mut input = json!({"rows": vec![json!({"body": {"format": 0}}); 500_000]});
-        let got = markdown_inputs(&f, &mut input).unwrap_err();
+        let got = markdown_inputs(&f, &mut input, &|_| true).unwrap_err();
         assert_eq!(got.len(), MAX_ERRORS + 1);
         assert_eq!(got[0].path, "rows.0.body");
         assert_eq!(got[MAX_ERRORS], error(String::new(), MORE_ERRORS));

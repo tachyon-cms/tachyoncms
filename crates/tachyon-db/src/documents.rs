@@ -958,44 +958,6 @@ async fn check_guard(
     }
 }
 
-/// Live documents that link to `id`, once for each of `copies` holding the link. A rich
-/// text link's index in `path` (`layout.0.intro.1`) counts links the caller can't see too:
-/// a change that hides their bare IDs must renumber it.
-pub async fn references(
-    pool: &PgPool,
-    id: Uuid,
-    copies: &[DocCopy],
-) -> Result<Vec<Reference>, DbError> {
-    let copies: Vec<&str> = copies.iter().map(|c| c.as_str()).collect();
-    let rows = sqlx::query!(
-        r#"SELECT c.slug AS collection, d.id, r.field_path AS path, r.copy
-           FROM relations r
-           JOIN documents d ON d.id = r.from_doc
-           JOIN collections c ON c.id = d.collection_id
-           WHERE r.to_doc = $1 AND r.from_doc <> $1 AND d.deleted_at IS NULL
-             AND r.copy = ANY($2::text[])
-           ORDER BY d.id DESC, r.field_path, r.copy"#,
-        id,
-        &copies as &[&str],
-    )
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter()
-        .map(|r| {
-            Ok(Reference {
-                collection: r.collection,
-                id: r.id,
-                path: r.path,
-                copy: DocCopy::parse(&r.copy).ok_or_else(|| {
-                    DbError::Sqlx(sqlx::Error::Decode(
-                        format!("unknown document copy `{}`", r.copy).into(),
-                    ))
-                })?,
-            })
-        })
-        .collect()
-}
-
 /// What a link to no document (in its collection) is told.
 pub const MISSING_LINK: &str = "doesn't match any document in the related collection";
 
@@ -1022,7 +984,7 @@ pub(crate) async fn sync_relations(
     }
     let ids: Vec<Uuid> = relations.iter().map(|r| r.id).collect();
     let collections: Vec<Uuid> = relations.iter().map(|r| r.collection_id).collect();
-    let found: Vec<(Uuid, Uuid)> = sqlx::query!(
+    let found: std::collections::HashSet<(Uuid, Uuid)> = sqlx::query!(
         r#"SELECT d.id, d.collection_id FROM documents d
            JOIN unnest($1::uuid[], $2::uuid[]) AS t(id, collection_id)
              ON d.id = t.id AND d.collection_id = t.collection_id
@@ -1038,18 +1000,18 @@ pub(crate) async fn sync_relations(
     .map(|row| (row.id, row.collection_id))
     .collect();
     // Check the pair, not just the ID: a correct link elsewhere in the document must not
-    // vouch for a link that names the wrong collection for the same ID.
-    // NOTE: linear scan per link; fine for the few dozen links a document holds.
-    let mut missing: Vec<FieldError> = relations
+    // vouch for a link that names the wrong collection for the same ID. Looked up in a set:
+    // a document may hold as many links as its body has room for.
+    // Every one is named, no more than the links themselves: which the caller may see,
+    // and so what counts toward the cap, is the API's to judge (`visible_errors`).
+    let missing: Vec<FieldError> = relations
         .iter()
         .filter(|r| !found.contains(&(r.id, r.collection_id)))
         .map(|r| FieldError {
             path: r.at.clone(),
             message: MISSING_LINK.into(),
         })
-        .take(tachyon_core::validate::MAX_ERRORS + 1)
         .collect();
-    tachyon_core::validate::cap_errors(&mut missing);
     if !missing.is_empty() {
         return Err(DbError::Validation(missing));
     }
