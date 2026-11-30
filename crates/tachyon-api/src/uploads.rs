@@ -53,7 +53,7 @@ const HEADERS_MAX: usize = 16 * 1024;
 const CHUNK: usize = 16 * 1024;
 
 /// A create or update body: JSON, or a multipart body with a file. A multipart body without
-/// a `file` part is its `_payload` as JSON.
+/// a `file` part is its `_data` as JSON.
 pub(crate) enum UploadBody {
     Json(Value),
     Upload { payload: Value, file: Incoming },
@@ -352,9 +352,10 @@ pub(crate) struct Stored {
 impl UploadBody {
     /// Reads `req`'s body. JSON keeps its 10 MiB cap. A multipart body holds at most one
     /// `file` part, streamed to a spool file in `temp_dir` and refused one byte past
-    /// `file_limit` (no `file` part at all when `None`), and at most one `_payload` part of
-    /// JSON; any other part is a 400 naming it. A body cut off midway is a 400, and leaves no
-    /// spool file behind.
+    /// `file_limit` (no `file` part at all when `None`), and at most one `_data` part of
+    /// JSON; any other part is a 400 naming it. `_data`'s old name is read the same way, and
+    /// counts as the same part, so existing clients keep working. A body cut off midway is a
+    /// 400, and leaves no spool file behind.
     /// A URL in the body carries the request's time limit, for its fetch to lengthen.
     pub(crate) async fn read(
         req: Request,
@@ -393,9 +394,10 @@ impl UploadBody {
         }
         let boundary = multer::parse_boundary(kind)
             .map_err(|e| ApiError::BadRequest(format!("bad multipart content type: {e}")))?;
-        let mut allowed = vec!["_payload"];
+        let mut allowed = vec![DATA, OLD_DATA];
         let mut sizes = SizeLimit::new()
-            .for_field("_payload", JSON_LIMIT as u64)
+            .for_field(DATA, JSON_LIMIT as u64)
+            .for_field(OLD_DATA, JSON_LIMIT as u64)
             .whole_stream(
                 file_limit
                     .unwrap_or(0)
@@ -435,12 +437,12 @@ impl UploadBody {
             } else {
                 if payload.is_some() {
                     return Err(ApiError::BadRequest(
-                        "send one `_payload` part; this body has more".into(),
+                        "send one `_data` part; this body has more".into(),
                     ));
                 }
                 let bytes = part.bytes().await.map_err(refused)?;
                 let value: Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| ApiError::BadRequest(format!("`_payload` isn't JSON: {e}")))?;
+                    .map_err(|e| ApiError::BadRequest(format!("`_data` isn't JSON: {e}")))?;
                 payload = Some(value);
             }
         }
@@ -617,6 +619,11 @@ where
     }
 }
 
+/// The multipart part that carries an upload's other fields as JSON.
+const DATA: &str = "_data";
+/// `DATA`'s old name, still read so clients written against it keep working.
+const OLD_DATA: &str = "_payload";
+
 /// The multipart parser's refusal as the API's.
 fn refused(e: multer::Error) -> ApiError {
     match e {
@@ -624,19 +631,17 @@ fn refused(e: multer::Error) -> ApiError {
             Some("file") => ApiError::BodyTooLarge(format!(
                 "the file is over this collection's limit of {limit} bytes"
             )),
-            name => ApiError::BodyTooLarge(format!(
-                "`{}` is over its limit of {limit} bytes",
-                name.unwrap_or_default()
-            )),
+            // The only other part with a limit is `DATA`, under either of its names.
+            _ => ApiError::BodyTooLarge(format!("`{DATA}` is over its limit of {limit} bytes")),
         },
         multer::Error::StreamSizeExceeded { limit } => {
             ApiError::BodyTooLarge(format!("the request body is over {limit} bytes"))
         }
         multer::Error::UnknownField {
             field_name: Some(name),
-        } => ApiError::BadRequest(format!("unknown part `{name}`; send `file` and `_payload`")),
+        } => ApiError::BadRequest(format!("unknown part `{name}`; send `file` and `_data`")),
         multer::Error::UnknownField { field_name: None } => {
-            ApiError::BadRequest("a part has no name; send `file` and `_payload`".into())
+            ApiError::BadRequest("a part has no name; send `file` and `_data`".into())
         }
         multer::Error::StreamReadFailed(e) if e.is::<HeadersTooLong>() => {
             ApiError::BadRequest(e.to_string())
@@ -1657,7 +1662,7 @@ mod tests {
             ("a preamble, then a long header", [b"junk--x\r\nX: ".to_vec(), long()].concat()),
             ("a preamble and no boundary", long()),
             ("a second part's headers", [
-                b"--x\r\nContent-Disposition: form-data; name=\"_payload\"\r\n\r\n{}\r\n--x\r\nX: ".to_vec(),
+                b"--x\r\nContent-Disposition: form-data; name=\"_data\"\r\n\r\n{}\r\n--x\r\nX: ".to_vec(),
                 long(),
             ].concat()),
         ];
@@ -1669,7 +1674,7 @@ mod tests {
 
     /// A part whose header lines (`Name: value\r\n` each) take exactly `bytes`.
     fn headers_of(bytes: usize) -> Vec<u8> {
-        let disposition = "Content-Disposition: form-data; name=\"_payload\"\r\n";
+        let disposition = "Content-Disposition: form-data; name=\"_data\"\r\n";
         let pad = bytes - disposition.len() - "X-Pad: \r\n".len();
         let block = format!("{disposition}X-Pad: {}\r\n", "a".repeat(pad));
         assert_eq!(block.len(), bytes);
@@ -1699,7 +1704,7 @@ mod tests {
     async fn contents_dont_count() {
         let payload = format!("{{\"alt\": \"{}\"}}", "a".repeat(3 * HEADERS_MAX));
         let body = format!(
-            "--x\r\nContent-Disposition: form-data; name=\"_payload\"\r\n\r\n{payload}\r\n\
+            "--x\r\nContent-Disposition: form-data; name=\"_data\"\r\n\r\n{payload}\r\n\
              --x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nhi\r\n--x--\r\n"
         );
         assert_eq!(refusal(body.into_bytes()).await, None);

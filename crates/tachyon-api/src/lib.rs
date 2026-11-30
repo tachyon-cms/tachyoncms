@@ -819,12 +819,13 @@ mod tests {
         let app = layers(routes, limits, false);
         let json =
             |addr: std::net::SocketAddr| format!(r#"{{"file": {{"url": "http://{addr}/a.txt"}}}}"#);
-        let part = |addr| {
+        let named_part = |name: &str, addr| {
             format!(
-                "--x\r\nContent-Disposition: form-data; name=\"_payload\"\r\n\r\n{}\r\n--x--\r\n",
+                "--x\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{}\r\n--x--\r\n",
                 json(addr)
             )
         };
+        let part = |addr| named_part("_data", addr);
         let (kind, multipart) = ("application/json", "multipart/form-data; boundary=x");
         let ok = StatusCode::OK;
         let late = StatusCode::SERVICE_UNAVAILABLE;
@@ -833,6 +834,14 @@ mod tests {
             ("PATCH", "/api/on/1", kind, json(fast), ok),
             ("POST", "/api/on?wait=true", kind, json(fast), ok),
             ("POST", "/api/on", multipart, part(fast), ok),
+            // The old part name still pastes, for clients written against it.
+            (
+                "POST",
+                "/api/on",
+                multipart,
+                named_part("_payload", fast),
+                ok,
+            ),
             ("POST", "/api/work", kind, json(fast), ok),
             ("POST", "/api/long", kind, json(fast), late),
             ("POST", "/api/off", kind, json(fast), late),

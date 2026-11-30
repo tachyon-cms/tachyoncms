@@ -388,19 +388,29 @@ async fn stray_parts_are_refused(pool: PgPool) {
             "extra",
         ),
         (
-            {
-                let payload = format!(
-                    "--{b}\r\nContent-Disposition: form-data; name=\"_payload\"\r\n\r\n{{}}\r\n"
-                );
-                format!("{payload}{payload}--{b}--\r\n")
-            },
-            "one `_payload`",
-        ),
-        (
             format!("--{b}\r\nContent-Disposition: form-data\r\n\r\nhello\r\n--{b}--\r\n"),
             "has no name",
         ),
-    ] {
+    ]
+    .into_iter()
+    // Two JSON parts, under either name or both: the old part name is the same part.
+    .chain(
+        [
+            ("_data", "_data"),
+            ("_payload", "_payload"),
+            ("_data", "_payload"),
+            ("_payload", "_data"),
+        ]
+        .map(|(first, second)| {
+            let json = |name: &str| {
+                format!("--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{{}}\r\n")
+            };
+            (
+                format!("{}{}--{b}--\r\n", json(first), json(second)),
+                "one `_data`",
+            )
+        }),
+    ) {
         let req = Request::builder()
             .method("POST")
             .uri("/api/files")
@@ -412,16 +422,57 @@ async fn stray_parts_are_refused(pool: PgPool) {
     }
     assert!(files_in(&d.temp).is_empty());
     assert_eq!(file_rows(&pool).await, 0);
-    // A `_payload` that isn't JSON.
+    // A `_data` that isn't JSON, under either name.
     let (kind, _) = multipart(None, "", None);
-    let body = format!(
-        "--{b}\r\nContent-Disposition: form-data; name=\"_payload\"\r\n\r\n{{nope\r\n--{b}--\r\n"
-    );
+    for name in ["_data", "_payload"] {
+        let body = format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{{nope\r\n--{b}--\r\n"
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/files")
+            .header("content-type", &kind);
+        let res = send_body(&app, req, Body::from(body)).await;
+        assert_problem(&res, 400);
+        let detail = res.json["detail"].as_str().unwrap();
+        assert!(detail.contains("`_data` isn't JSON"), "{detail}");
+    }
+}
+
+/// The old part name still carries a document's fields beside a file, with the same cap as
+/// `_data`.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_old_part_name_still_works(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "files", json!({})).await;
+    let (kind, body) = multipart(Some(b"hello"), "a.txt", Some(&json!({"alt": "old"})));
+    let body = String::from_utf8(body)
+        .unwrap()
+        .replace("name=\"_data\"", "name=\"_payload\"");
     let req = Request::builder()
         .method("POST")
         .uri("/api/files")
-        .header("content-type", kind);
-    assert_problem(&send_body(&app, req, Body::from(body)).await, 400);
+        .header("content-type", &kind);
+    let res = send_body(&app, req, Body::from(body)).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["alt"], "old", "{}", res.json);
+    // Over the cap, under either name, is a 413 naming `_data`.
+    let b = common::BOUNDARY;
+    let big = format!("{{\"alt\": \"{}\"}}", "a".repeat(10 * 1024 * 1024));
+    for name in ["_data", "_payload"] {
+        let body = format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{big}\r\n--{b}--\r\n"
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/files")
+            .header("content-type", &kind);
+        let res = send_body(&app, req, Body::from(body)).await;
+        assert_problem(&res, 413);
+        let detail = res.json["detail"].as_str().unwrap();
+        assert!(detail.contains("`_data` is over"), "{detail}");
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

@@ -47,12 +47,14 @@ const BOUNDARIES: &[&str] = &[
 
 const NAMES: &[&str] = &[
     "file",
+    "_data",
     "_payload",
     "other",
     "fi\0le",
     "",
     "FILE",
     "_payload\0",
+    "_data\0",
 ];
 
 const FILENAMES: &[&str] = &[
@@ -75,8 +77,8 @@ const PAYLOADS: &[&str] = &[
 ];
 
 /// What a body that reads at all must give back: the first `file` part's bytes, and the
-/// first `_payload` part's JSON. Known only when the parts use the boundary the header
-/// names, and that boundary can't be mistaken for a longer one.
+/// first `_data` part's JSON, under either of its names. Known only when the parts use the
+/// boundary the header names, and that boundary can't be mistaken for a longer one.
 #[derive(Default)]
 struct Expected {
     known: bool,
@@ -114,7 +116,7 @@ fn body(r: &mut Rng) -> (String, Vec<u8>, Expected) {
         out.extend_from_slice(format!("--{used}\r\n").as_bytes());
         let name = match r.n(3) {
             0 => r.pick(NAMES),
-            _ => r.pick(&["file", "_payload"]),
+            _ => r.pick(&["file", "_data", "_payload"]),
         };
         let mut disposition = format!("Content-Disposition: form-data; name=\"{name}\"");
         if r.n(2) == 0 {
@@ -141,7 +143,7 @@ fn body(r: &mut Rng) -> (String, Vec<u8>, Expected) {
         }
         out.extend_from_slice(b"\r\n");
         let content = match (name, r.n(4)) {
-            ("_payload", 0..=2) => r.pick(PAYLOADS).as_bytes().to_vec(),
+            ("_data" | "_payload", 0..=2) => r.pick(PAYLOADS).as_bytes().to_vec(),
             // Over the cap now and then.
             _ => {
                 let len = r.n(LIMIT as usize + 1_200);
@@ -151,7 +153,7 @@ fn body(r: &mut Rng) -> (String, Vec<u8>, Expected) {
         match name {
             _ if unnamed => {}
             "file" if expected.file.is_none() => expected.file = Some(content.clone()),
-            "_payload" if expected.payload.is_none() => {
+            "_data" | "_payload" if expected.payload.is_none() => {
                 expected.payload = serde_json::from_slice(&content).ok();
             }
             _ => {}
