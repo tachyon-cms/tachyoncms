@@ -100,8 +100,8 @@ pub struct AuthConfig {
     pub session_idle: Duration,
     pub session_absolute: Duration,
     /// Wrong passwords within `lockout_window` that lock an account for one client; ten
-    /// times as many lock it for everyone, and twenty times as many from one client on any
-    /// accounts turn that client away with a 429.
+    /// times as many lock it for everyone but clients with a live session on it, and twenty
+    /// times as many from one client on any accounts turn that client away with a 429.
     pub lockout_attempts: i32,
     pub lockout_window: Duration,
     pub lockout_duration: Duration,

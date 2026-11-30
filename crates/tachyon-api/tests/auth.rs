@@ -739,6 +739,43 @@ async fn a_locked_account_and_an_unknown_email_reach_the_429_together(pool: PgPo
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_owner_signs_in_through_an_account_wide_lock_from_a_signed_in_client(pool: PgPool) {
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app).await;
+    // The owner is signed in at home (a /64), and on a network written as IPv4-mapped.
+    let home = login_from(&app, "2001:db8:aa:ff::7", None, ADMIN, PASSWORD).await;
+    assert_eq!(home.status, 200, "{}", home.json);
+    let mapped = login_from(&app, "::ffff:198.51.100.20", None, ADMIN, PASSWORD).await;
+    assert_eq!(mapped.status, 200, "{}", mapped.json);
+    // And was, until that session ran out, at another address.
+    login_from(&app, "198.51.100.9", None, ADMIN, PASSWORD).await;
+    sqlx::query("UPDATE sessions SET expires_at = now() WHERE ip = '198.51.100.9'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Five wrong passwords from each of ten /64s in one /48 lock the account for everyone.
+    for i in 1..=10 {
+        for _ in 0..5 {
+            login_from(&app, &format!("2001:db8:aa:{i}::1"), None, ADMIN, WRONG).await;
+        }
+    }
+    for fresh in ["2001:db8:bb::1", "198.51.100.9"] {
+        assert_problem(&login_from(&app, fresh, None, ADMIN, PASSWORD).await, 401);
+    }
+    // Clients with a live session are judged on their own failures alone.
+    for owner in ["2001:db8:aa:ff::8", "198.51.100.20"] {
+        let res = login_from(&app, owner, None, ADMIN, PASSWORD).await;
+        assert_eq!(res.status, 200, "{owner}: {}", res.json);
+    }
+    // Its own wrong passwords still lock it.
+    for _ in 0..5 {
+        login_from(&app, "2001:db8:aa:ff::8", None, ADMIN, WRONG).await;
+    }
+    let res = login_from(&app, "2001:db8:aa:ff::8", None, ADMIN, PASSWORD).await;
+    assert_problem(&res, 401);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_forwarded_for_from_an_untrusted_peer_is_ignored(pool: PgPool) {
     let app = tachyon_api::router(pool).await.unwrap();
     setup(&app).await;

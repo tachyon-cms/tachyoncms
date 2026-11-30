@@ -24,8 +24,9 @@ session_absolute = "30d"    # and after this long whatever happens
 lockout_attempts = 5        # wrong passwords from one address within the window...
 lockout_window = "15m"      # keep it no longer than lockout_duration, or each wrong try after a lock locks again
 lockout_duration = "15m"    # ...lock the account for that address for this long; 10x as many
-                            # from all addresses lock it for everyone, and 20x as many from one
-                            # address on any accounts turn that address away (429)
+                            # from all addresses lock it for everyone but addresses it has a live
+                            # session from, and 20x as many from one address on any accounts
+                            # turn that address away (429)
 argon2_memory_kib = 19456   # password hashing memory (OWASP baseline)
 breach_check = true         # refuse passwords known from data breaches
 allowed_origins = []        # other sites allowed to send cookie-signed changes

@@ -371,8 +371,9 @@ fn failure_rows(user_id: Option<Uuid>, client: &str, limits: &Limits) -> Vec<(Uu
 /// times as many from every client lock it for everyone, and twenty times as many from one
 /// client on any accounts lock that client out, each until `limits.lockout` has passed. An
 /// unknown email (`None`) and an attempt on a locked account count only toward the
-/// client's. The attempt that reaches a limit is still checked, and a right password takes
-/// its count back (`reset_failures`).
+/// client's. A client with a live session on the account (by its recorded address, matched
+/// as `client` is) isn't held back by the lock for everyone. The attempt that reaches a
+/// limit is still checked, and a right password takes its count back (`reset_failures`).
 pub async fn count_attempt(
     pool: &PgPool,
     user_id: Option<Uuid>,
@@ -393,11 +394,21 @@ pub async fn count_attempt(
                   WITH ORDINALITY AS t(user_id, client, n)
            ORDER BY n
            ON CONFLICT (user_id, client) DO UPDATE SET failures = f.failures
-           RETURNING f.user_id,
+           RETURNING f.user_id, f.client,
                      COALESCE(f.locked_until > now(), false) AS "locked!",
-                     ceil(extract(epoch FROM f.locked_until - now()))::bigint AS wait"#,
+                     ceil(extract(epoch FROM f.locked_until - now()))::bigint AS wait,
+                     -- Whether this client has a live session on the account: one it got
+                     -- with the right password, from the same address (or IPv6 /64).
+                     COALESCE(f.client = '' AND EXISTS (
+                       SELECT 1 FROM sessions s
+                       WHERE s.user_id = f.user_id AND s.ip IS NOT NULL
+                         AND s.expires_at > now()
+                         AND s.last_seen_at > now() - make_interval(secs => $4)
+                         AND s.ip::inet <<= $3::text::cidr), false) AS "signed_in!""#,
         &users,
         &clients,
+        client,
+        secs(limits.idle),
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -405,9 +416,24 @@ pub async fn count_attempt(
         let wait = row.wait.unwrap_or(1).max(1);
         return Ok(Attempt::ClientLocked(wait as u64));
     }
+    // The account locked for everyone doesn't hold back a client the owner is signed in
+    // from: that's how ten addresses would otherwise lock the owner out everywhere. Its
+    // own failures still lock it, and it isn't counted on the locked total.
+    let passed = |user: Uuid, client: &str| {
+        found
+            .iter()
+            .any(|r| r.user_id == user && r.client == client && r.locked && r.signed_in)
+    };
+    let locked = found
+        .iter()
+        .any(|r| r.locked && !passed(r.user_id, &r.client));
     // Locked for the account: only the client's row, the first, is counted.
-    let locked = found.iter().any(|r| r.locked);
-    let n = if locked { 1 } else { rows.len() };
+    let keep: Vec<usize> = (0..rows.len())
+        .filter(|&i| i == 0 || (!locked && !passed(users[i], &clients[i])))
+        .collect();
+    let users: Vec<Uuid> = keep.iter().map(|&i| users[i]).collect();
+    let ceilings: Vec<i32> = keep.iter().map(|&i| ceilings[i]).collect();
+    let clients: Vec<String> = keep.iter().map(|&i| clients[i].clone()).collect();
     let counted = sqlx::query!(
         r#"UPDATE login_failures AS f SET
              failures = CASE WHEN f.first_failure_at > now() - make_interval(secs => $4)
@@ -420,9 +446,9 @@ pub async fn count_attempt(
            FROM unnest($1::uuid[], $2::text[], $3::int[]) AS t(user_id, client, ceiling)
            WHERE f.user_id = t.user_id AND f.client = t.client
            RETURNING f.user_id, f.client, f.first_failure_at"#,
-        &users[..n],
-        &clients[..n],
-        &ceilings[..n],
+        &users,
+        &clients,
+        &ceilings,
         secs(limits.window),
         secs(limits.lockout),
     )

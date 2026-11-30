@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO login_failures AS f (user_id, client)\n           SELECT user_id, client FROM unnest($1::uuid[], $2::text[])\n                  WITH ORDINALITY AS t(user_id, client, n)\n           ORDER BY n\n           ON CONFLICT (user_id, client) DO UPDATE SET failures = f.failures\n           RETURNING f.user_id, f.client,\n                     COALESCE(f.locked_until > now(), false) AS \"locked!\",\n                     ceil(extract(epoch FROM f.locked_until - now()))::bigint AS wait,\n                     -- Whether this client has a live session on the account: one it got\n                     -- with the right password, from the same address (or IPv6 /64).\n                     COALESCE(f.client = '' AND EXISTS (\n                       SELECT 1 FROM sessions s\n                       WHERE s.user_id = f.user_id AND s.ip IS NOT NULL\n                         AND s.expires_at > now()\n                         AND s.last_seen_at > now() - make_interval(secs => $4)\n                         AND s.ip::inet <<= $3::text::cidr), false) AS \"signed_in!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "login_failures",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "client",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "login_failures",
+            "name": "client"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "locked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "wait",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "signed_in!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "b54add3240cf9507405a0d9ac51d3586e9c8410100eae3e275a8d2bee400802d"
+}
