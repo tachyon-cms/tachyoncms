@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::{
-    MAX_DEPTH, MAX_NODES, RenderCtx, UploadView, from_markdown, to_html, to_markdown, to_text,
-    validate,
+    MAX_DEPTH, MAX_NODES, RenderCtx, UploadView, from_markdown, restore_unseen, to_html,
+    to_markdown, to_text, validate,
 };
 use crate::schema::{Field, FieldKind};
 
@@ -296,4 +296,34 @@ fn markdown_input_scales_with_its_input() {
     guard("from_markdown", fit, |md| {
         assert!(from_markdown(md, &kind).is_ok());
     });
+}
+
+/// A Markdown write's restore looks for each hidden link's text near where it was, so a line
+/// of many hidden links sent back as one long line costs the links, not links times the line.
+#[test]
+fn hidden_links_go_back_without_scanning_the_whole_line() {
+    let kind = kind();
+    let hidden = json!([{"type": "link", "attrs": {"doc":
+        {"relationTo": "posts", "value": "0199d5c4-0000-7000-8000-0000000000a2"}}}]);
+    let n = 20_000;
+    let old = doc(vec![
+        json!({"type": "paragraph", "content": vec![text("q", hidden); n]}),
+    ]);
+    let line = "z".repeat(1 << 20);
+    let new = doc(vec![
+        json!({"type": "paragraph", "content": [text(&line, json!([]))]}),
+    ]);
+    let none = |_: &str, _: &Value| false;
+    let (took, steps) = measure(
+        &new,
+        &|new: &Value| {
+            let mut new = new.clone();
+            render(|ctx| restore_unseen(&old, &mut new, &kind, ctx, &none));
+        },
+        1,
+    );
+    eprintln!("restore_unseen on {n} hidden links: {took:?} (steps: {steps})");
+    // Three windows a link at most, each a few steps.
+    assert!(steps <= 12 * n, "{steps} steps for {n} links");
+    assert!(took < BOUND, "took {took:?}");
 }

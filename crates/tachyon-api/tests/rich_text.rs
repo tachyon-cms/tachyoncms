@@ -29,6 +29,24 @@ async fn patch(app: &Router, url: &str, body: Value) -> Res {
     send(app, "PATCH", url, Some(&body.to_string())).await
 }
 
+/// `patch`, once `app` has picked up a schema change another app made: until then the write
+/// is refused with a 409 saying the fields just changed, and changes nothing. Any other 409
+/// is returned as it is.
+async fn patch_settled(app: &Router, url: &str, body: Value) -> Res {
+    for _ in 0..200 {
+        let res = patch(app, url, body.clone()).await;
+        let stale = res.status == 409
+            && res.json["detail"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("This collection's fields just changed"));
+        if !stale {
+            return res;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("{url}: the schema change never reached this app");
+}
+
 async fn put(app: &Router, url: &str, body: Value) -> Res {
     send(app, "PUT", url, Some(&body.to_string())).await
 }
@@ -902,6 +920,28 @@ async fn doc_links_resolve_through_access(pool: PgPool) {
     )
     .await;
     assert_problem(&res, 403);
+
+    // A profile's Markdown write keeps what its writer can't read, as a document's does.
+    let draft = id(&create(&admin, "/api/posts", json!({"title": "D", "slug": "d"})).await);
+    let me = format!("/api/users/{}", id(&user));
+    let rel = json!({"type": "relationship", "attrs": {"relationTo": "posts", "value": draft}});
+    let bio = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "Hi"}]}, rel
+    ]});
+    let res = patch(&admin, &me, json!({ "bio": bio })).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let read = get(&ed, &format!("{me}?format=markdown")).await;
+    assert_eq!(read.json["bio"], "Hi", "{}", read.json);
+    let res = patch(
+        &ed,
+        &me,
+        json!({"bio": {"format": "markdown", "value": "Hello"}}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let saved = get(&admin, &me).await.json;
+    assert_eq!(saved["bio"]["content"][1], rel, "{saved}");
+    assert_eq!(saved["bio"]["content"][0]["content"][0]["text"], "Hello");
 }
 
 /// A link's target ID, whether the response populated it or not.
@@ -1476,4 +1516,506 @@ async fn upload_nodes_follow_draft_links(pool: PgPool) {
         }
     }
     create(&viewer, "/api/notes", nodes(&[&live])).await;
+}
+
+/// A field holding what a viewer can't read, and its twin without it, as `admin` stores them:
+/// the viewer's Markdown read of each is the same, and so is everything a Markdown write by
+/// them answers. What they couldn't see stays in the first (#325).
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn markdown_writes_keep_what_the_writer_cant_read(pool: PgPool) {
+    let d = file_dirs();
+    let admin = with_files(&pool, &d, None).await;
+    let editors = json!({"role": "editor"});
+    let open =
+        json!({"create": {"role": ["editor", "viewer"]}, "update": {"role": ["editor", "viewer"]}});
+    for schema in [
+        // A viewer reads published posts only, and none of the private files; editors read all.
+        json!({"slug": "posts", "access": {"read": {"or": [{"role": "editor"}, {"stage": "published"}]}}, "fields": [
+            {"name": "title", "type": "text"}, {"name": "slug", "type": "slug"},
+            {"name": "stage", "type": "text"}
+        ]}),
+        json!({"slug": "private", "upload": true, "access": {"read": editors}, "fields": []}),
+        json!({"slug": "vault", "upload": true, "access": {"read": editors}, "fields": []}),
+        json!({"slug": "pages", "access": open, "fields": [
+            {"name": "body", "type": "richText", "relationTo": ["posts", "private", "vault"],
+             "upload": {"collections": {"vault": {}, "private": {"fields": [
+                 {"name": "note", "type": "text", "access": {"update": editors}}
+             ]}}},
+             "blocks": [{"slug": "notice", "fields": [{"name": "label", "type": "text", "required": true}]}]}
+        ]}),
+        json!({"slug": "site", "kind": "global", "access": {"update": {"role": ["editor", "viewer"]}},
+            "fields": [{"name": "footer", "type": "richText", "relationTo": ["posts"]}]}),
+    ] {
+        create(&admin, "/api/admin/collections", schema).await;
+    }
+    let live = id(&create(
+        &admin,
+        "/api/posts",
+        json!({"title": "Live", "slug": "live", "stage": "published"}),
+    )
+    .await);
+    let draft = id(&create(
+        &admin,
+        "/api/posts",
+        json!({"title": "Draft", "slug": "draft"}),
+    )
+    .await);
+    let res = upload(
+        &admin,
+        "POST",
+        "/api/private",
+        Some(&png(4, 4)),
+        "p.png",
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let file = id(&res.json);
+    let res = upload(
+        &admin,
+        "POST",
+        "/api/vault",
+        Some(&png(4, 4)),
+        "q.png",
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let other = id(&res.json);
+
+    let p = |content: Value| json!({"type": "paragraph", "content": content});
+    let t = |s: &str| json!({"type": "text", "text": s});
+    let to = |s: &str, post: &str| {
+        json!({"type": "text", "text": s, "marks": [
+            {"type": "link", "attrs": {"doc": {"relationTo": "posts", "value": post}}}
+        ]})
+    };
+    let rel = |post: &str| json!({"type": "relationship", "attrs": {"relationTo": "posts", "value": post}});
+    let hidden_file = json!({"type": "upload", "attrs": {"relationTo": "private", "value": file, "fields": {"note": "N"}}});
+    // With: a link and a node to the draft and a private file, beside a link to what's live.
+    let with = text(json!([
+        p(json!([
+            t("Read "),
+            to("this", &live),
+            t(" and "),
+            to("that", &draft),
+            t(".")
+        ])),
+        rel(&draft),
+        p(json!([t("Teh end.")])),
+        hidden_file
+    ]));
+    let without = text(json!([
+        p(json!([t("Read "), to("this", &live), t(" and that.")])),
+        p(json!([t("Teh end.")]))
+    ]));
+    let a = format!(
+        "/api/pages/{}",
+        id(&create(&admin, "/api/pages", json!({"body": with})).await)
+    );
+    let b = format!(
+        "/api/pages/{}",
+        id(&create(&admin, "/api/pages", json!({"body": without})).await)
+    );
+    let viewer = with_files(&pool, &d, Some(("viewer@example.com", "viewer"))).await;
+
+    let markdown = |url: String| {
+        let viewer = viewer.clone();
+        async move {
+            let res = get(&viewer, &format!("{url}?format=markdown")).await;
+            assert_eq!(res.status, 200, "{}", res.json);
+            res.json["body"].as_str().unwrap().to_owned()
+        }
+    };
+    let seen = markdown(a.clone()).await;
+    assert_eq!(seen, markdown(b.clone()).await);
+    assert_eq!(seen, "Read [this](doc:posts/live) and that.\n\nTeh end.");
+
+    // Every Markdown write answers the same for both: a 422 at the same node, a field
+    // rule's 403, a slug it can't find, and a save.
+    let md = |s: &str| json!({"body": {"format": "markdown", "value": s}});
+    let answer = |res: Res| {
+        let mut json = res.json;
+        if let Some(o) = json.as_object_mut() {
+            o.remove("requestId");
+        }
+        (res.status, json)
+    };
+    for (body, status) in [
+        (md("Read.\n\n::notice"), 422),
+        // Named by ID, a file the viewer can't read is refused at the node, after the
+        // validated text: the same node either way.
+        (
+            md(&format!("Read.\n\nMore.\n\n![x](media:vault/{other})")),
+            422,
+        ),
+        (md("[x](doc:posts/draft)"), 422),
+        (
+            json!({"body": {"format": "markdown", "value": "x", "extra": 1}}),
+            422,
+        ),
+        (md("Read [this](doc:posts/live) and that.\n\nThe end."), 200),
+    ] {
+        let (ra, rb) = (
+            patch(&viewer, &a, body.clone()).await,
+            patch(&viewer, &b, body.clone()).await,
+        );
+        assert_eq!(ra.status, status, "{body}: {}", ra.json);
+        if status == 200 {
+            assert_eq!(markdown(a.clone()).await, markdown(b.clone()).await);
+        } else {
+            assert_eq!(answer(ra), answer(rb), "{body}");
+        }
+    }
+    // The typo is fixed in both; what the viewer couldn't see is still in the first.
+    let stored = |url: String| {
+        let admin = admin.clone();
+        async move { get(&admin, &format!("{url}?depth=0")).await.json["body"].clone() }
+    };
+    assert_eq!(
+        stored(a.clone()).await,
+        text(json!([
+            p(json!([
+                t("Read "),
+                to("this", &live),
+                t(" and "),
+                to("that", &draft),
+                t(".")
+            ])),
+            rel(&draft),
+            p(json!([t("The end.")])),
+            json!({"type": "upload", "attrs": {"relationTo": "private", "value": file, "fields": {"note": "N"}}})
+        ]))
+    );
+    assert_eq!(
+        stored(b.clone()).await,
+        text(json!([
+            p(json!([t("Read "), to("this", &live), t(" and that.")])),
+            p(json!([t("The end.")]))
+        ]))
+    );
+    assert_eq!(markdown(a.clone()).await, markdown(b.clone()).await);
+
+    // A global's text keeps them too.
+    let footer = text(json!([p(json!([t("Hi")])), rel(&draft)]));
+    let res = patch(&admin, "/api/globals/site", json!({ "footer": footer })).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = patch(
+        &viewer,
+        "/api/globals/site",
+        json!({"footer": {"format": "markdown", "value": "Hello"}}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let site = get(&admin, "/api/globals/site?depth=0").await.json;
+    assert_eq!(
+        site["footer"],
+        text(json!([p(json!([t("Hello")])), rel(&draft)]))
+    );
+
+    // Someone who reads everything gets what they sent, as before.
+    let editor = with_files(&pool, &d, Some(("editor@example.com", "editor"))).await;
+    let res = patch(&editor, &a, md("Only this.")).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(
+        stored(a.clone()).await,
+        text(json!([p(json!([t("Only this.")]))]))
+    );
+}
+
+/// The same twins, edited the ways the count of blocks alone got wrong: a row ID sent in
+/// upper case, a block added above, a list row deleted, and a schema narrowed since the hidden
+/// link was stored. Both answer alike, and only the first keeps what the viewer couldn't see.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn markdown_writes_keep_what_moved_or_went_out_of_the_schema(pool: PgPool) {
+    let d = file_dirs();
+    let admin = with_files(&pool, &d, None).await;
+    let editors = json!({"role": "editor"});
+    let open =
+        json!({"create": {"role": ["editor", "viewer"]}, "update": {"role": ["editor", "viewer"]}});
+    let guarded = json!({"collections": {"private": {"fields": [
+        {"name": "note", "type": "text", "access": {"update": editors}}
+    ]}}});
+    let pages = |body_to: Value| {
+        json!({"slug": "pages", "access": open, "fields": [
+            {"name": "body", "type": "richText", "relationTo": body_to},
+            {"name": "layout", "type": "blocks", "blocks": [{"slug": "sec", "fields": [
+                {"name": "copy", "type": "richText", "relationTo": ["posts", "private"], "upload": guarded}
+            ]}]},
+            {"name": "rows", "type": "array", "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "copy", "type": "richText", "relationTo": ["posts", "notes"]}
+            ]}
+        ]})
+    };
+    for schema in [
+        json!({"slug": "posts", "access": {"read": {"or": [{"role": "editor"}, {"stage": "published"}]}}, "fields": [
+            {"name": "title", "type": "text"}, {"name": "slug", "type": "slug"},
+            {"name": "stage", "type": "text"}
+        ]}),
+        json!({"slug": "private", "upload": true, "access": {"read": editors}, "fields": []}),
+        json!({"slug": "notes", "access": {"read": editors}, "fields": [{"name": "title", "type": "text"}]}),
+        pages(json!(["posts", "notes"])),
+    ] {
+        create(&admin, "/api/admin/collections", schema).await;
+    }
+    let live = id(&create(
+        &admin,
+        "/api/posts",
+        json!({"title": "Live", "slug": "live", "stage": "published"}),
+    )
+    .await);
+    let draft = id(&create(
+        &admin,
+        "/api/posts",
+        json!({"title": "Draft", "slug": "draft"}),
+    )
+    .await);
+    let note = id(&create(&admin, "/api/notes", json!({"title": "N"})).await);
+    let res = upload(
+        &admin,
+        "POST",
+        "/api/private",
+        Some(&png(4, 4)),
+        "p.png",
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let file = id(&res.json);
+
+    let p = |content: Value| json!({"type": "paragraph", "content": content});
+    let t = |s: &str| json!({"type": "text", "text": s});
+    let line = |s: &str| p(json!([t(s)]));
+    let to = |s: &str, post: &str| {
+        json!({"type": "text", "text": s, "marks": [
+            {"type": "link", "attrs": {"doc": {"relationTo": "posts", "value": post}}}
+        ]})
+    };
+    let rel = |to: &str, id: &str| json!({"type": "relationship", "attrs": {"relationTo": to, "value": id}});
+    let hidden_file = json!({"type": "upload", "attrs": {"relationTo": "private", "value": file, "fields": {"note": "N"}}});
+    let body = |hidden: bool| {
+        let mut nodes = vec![line("Intro.")];
+        match hidden {
+            true => nodes.extend([
+                p(json!([t("Read "), to("that", &draft), t(".")])),
+                rel("posts", &draft),
+                rel("notes", &note),
+            ]),
+            false => nodes.push(line("Read that.")),
+        }
+        nodes.push(line("End."));
+        text(Value::Array(nodes))
+    };
+    let page = |hidden: bool| {
+        let with = |nodes: Vec<Value>, more: Value| match hidden {
+            true => text(Value::Array(nodes.into_iter().chain([more]).collect())),
+            false => text(Value::Array(nodes)),
+        };
+        json!({
+            "body": body(hidden),
+            "layout": [{"blockType": "sec", "copy": with(vec![line("a"), rel("posts", &live)], hidden_file.clone())}],
+            "rows": [
+                {"title": "one", "copy": with(vec![line("x")], rel("posts", &draft))},
+                {"title": "two", "copy": with(vec![line("y")], rel("notes", &note))}
+            ]
+        })
+    };
+    let a = format!(
+        "/api/pages/{}",
+        id(&create(&admin, "/api/pages", page(true)).await)
+    );
+    let b = format!(
+        "/api/pages/{}",
+        id(&create(&admin, "/api/pages", page(false)).await)
+    );
+    let viewer = with_files(&pool, &d, Some(("viewer@example.com", "viewer"))).await;
+    let read = |url: String| {
+        let viewer = viewer.clone();
+        async move {
+            let res = get(&viewer, &format!("{url}?format=markdown")).await;
+            assert_eq!(res.status, 200, "{}", res.json);
+            res.json
+        }
+    };
+    // What the viewer's Markdown read shows: row IDs differ between the twins.
+    let shown = |json: &Value| json!([json["body"], json["layout"][0]["copy"], json["rows"]]);
+    let (ra, rb) = (read(a.clone()).await, read(b.clone()).await);
+    assert_eq!(shown(&ra), shown(&rb));
+    let stored = |url: String| {
+        let admin = admin.clone();
+        async move { get(&admin, &format!("{url}?depth=0")).await.json }
+    };
+    let md = |s: &str| json!({"format": "markdown", "value": s});
+    let both = |wa: Value, wb: Value| {
+        let (viewer, a, b) = (viewer.clone(), a.clone(), b.clone());
+        async move {
+            let (sa, sb) = (
+                patch_settled(&viewer, &a, wa).await,
+                patch_settled(&viewer, &b, wb).await,
+            );
+            assert_eq!(sa.status, 200, "{}", sa.json);
+            assert_eq!(sb.status, 200, "{}", sb.json);
+        }
+    };
+
+    // The section's row ID sent in upper case is the same row: the guarded hidden file is
+    // neither judged as written nor put back twice.
+    let section = |r: &Value| {
+        let row = &r["layout"][0];
+        json!({"layout": [{
+            "id": row["id"].as_str().unwrap().to_uppercase(),
+            "blockType": "sec",
+            "copy": md(row["copy"].as_str().unwrap())
+        }]})
+    };
+    both(section(&ra), section(&rb)).await;
+    assert_eq!(
+        stored(a.clone()).await["layout"][0]["copy"],
+        text(json!([line("a"), rel("posts", &live), hidden_file]))
+    );
+    assert_eq!(
+        stored(b.clone()).await["layout"][0]["copy"],
+        text(json!([line("a"), rel("posts", &live)]))
+    );
+
+    // A line added above everything: the link and the nodes stay with the block they followed.
+    let top =
+        |r: &Value| json!({"body": md(&format!("New top.\n\n{}", r["body"].as_str().unwrap()))});
+    both(top(&ra), top(&rb)).await;
+    let mut want = body(true);
+    want["content"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, line("New top."));
+    assert_eq!(stored(a.clone()).await["body"], want);
+    let (ra, rb) = (read(a.clone()).await, read(b.clone()).await);
+    assert_eq!(shown(&ra), shown(&rb));
+
+    // The first row deleted: the one left keeps its own hidden node, not the first row's.
+    let second = |r: &Value| json!({"rows": [{"title": "two", "copy": md(r["rows"][1]["copy"].as_str().unwrap())}]});
+    both(second(&ra), second(&rb)).await;
+    let rows = stored(a.clone()).await["rows"].clone();
+    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
+    assert_eq!(
+        rows[0]["copy"],
+        text(json!([line("y"), rel("notes", &note)]))
+    );
+    assert_eq!(
+        stored(b.clone()).await["rows"][0]["copy"],
+        text(json!([line("y")]))
+    );
+
+    // A row field the viewer may write but not read decides nothing: deleting a row with a
+    // right or a wrong guess at it leaves the row kept with its own hidden node either way.
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "lists", "access": open, "fields": [
+            {"name": "rows", "type": "array", "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "code", "type": "text",
+                 "access": {"read": editors, "update": {"role": ["editor", "viewer"]}}},
+                {"name": "copy", "type": "richText", "relationTo": ["posts", "notes"]}
+            ]}
+        ]}),
+    )
+    .await;
+    let list = || {
+        let admin = admin.clone();
+        let rows = json!([
+            {"title": "one", "code": "c1", "copy": text(json!([line("x"), rel("posts", &draft)]))},
+            {"title": "two", "code": "c2", "copy": text(json!([line("y"), rel("notes", &note)]))}
+        ]);
+        async move {
+            let made = create(&admin, "/api/lists", json!({ "rows": rows })).await;
+            format!("/api/lists/{}", id(&made))
+        }
+    };
+    let (right, wrong) = (list().await, list().await);
+    // The viewer's app learns of the new collection from a notice: wait for it.
+    for _ in 0..200 {
+        if get(&viewer, &right).await.status == 200 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let guess = |code: &str| json!({"rows": [{"title": "two", "code": code, "copy": md("y")}]});
+    let (sr, sw) = (
+        patch(&viewer, &right, guess("c2")).await,
+        patch(&viewer, &wrong, guess("nope")).await,
+    );
+    assert_eq!(sr.status, 200, "{}", sr.json);
+    assert_eq!(sw.status, 200, "{}", sw.json);
+    let kept = text(json!([line("y"), rel("notes", &note)]));
+    assert_eq!(stored(right).await["rows"][0]["copy"], kept);
+    assert_eq!(stored(wrong).await["rows"][0]["copy"], kept);
+
+    // Where a narrowed text was the only one linking to notes, the stale node no longer
+    // names a collection at all: the twins still answer alike.
+    let memos = |to: Value| {
+        json!({"slug": "memos", "access": open, "fields": [
+            {"name": "body", "type": "richText", "relationTo": to}
+        ]})
+    };
+    create(
+        &admin,
+        "/api/admin/collections",
+        memos(json!(["posts", "notes"])),
+    )
+    .await;
+    let memo = |content: Value| {
+        let admin = admin.clone();
+        async move {
+            let made = create(&admin, "/api/memos", json!({ "body": text(content) })).await;
+            format!("/api/memos/{}", id(&made))
+        }
+    };
+    let ma = memo(json!([line("m"), rel("notes", &note)])).await;
+    let mb = memo(json!([line("m")])).await;
+    let res = put(
+        &admin,
+        "/api/admin/collections/memos",
+        json!({"schema": memos(json!(["posts"])), "confirm": true}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let shows = |url: String| {
+        let viewer = viewer.clone();
+        async move { get(&viewer, &format!("{url}?format=markdown")).await.json["body"].clone() }
+    };
+    assert_eq!(shows(ma.clone()).await, shows(mb.clone()).await);
+    let (sa, sb) = (
+        patch_settled(&viewer, &ma, json!({"body": md("m!")})).await,
+        patch_settled(&viewer, &mb, json!({"body": md("m!")})).await,
+    );
+    assert_eq!(sa.status, 200, "{}", sa.json);
+    assert_eq!(sb.status, 200, "{}", sb.json);
+    assert_eq!(stored(ma).await["body"], text(json!([line("m!")])));
+    assert_eq!(stored(mb).await["body"], text(json!([line("m!")])));
+
+    // The body stops linking to notes: the stale hidden node is left out, as no node would
+    // be, and the write still saves rather than naming it.
+    let res = put(
+        &admin,
+        "/api/admin/collections/pages",
+        json!({"schema": pages(json!(["posts"])), "confirm": true}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let (ra, rb) = (read(a.clone()).await, read(b.clone()).await);
+    assert_eq!(shown(&ra), shown(&rb));
+    let end =
+        |r: &Value| json!({"body": md(&r["body"].as_str().unwrap().replace("End.", "The end."))});
+    both(end(&ra), end(&rb)).await;
+    assert_eq!(
+        stored(a.clone()).await["body"],
+        text(json!([
+            line("New top."),
+            line("Intro."),
+            p(json!([t("Read "), to("that", &draft), t(".")])),
+            rel("posts", &draft),
+            line("The end.")
+        ]))
+    );
 }

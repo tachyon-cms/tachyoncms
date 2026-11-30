@@ -17,12 +17,14 @@ mod markdown_out;
 #[cfg(test)]
 mod scaling;
 mod text;
+mod unseen;
 
 pub use html::to_html;
 pub(crate) use markdown_in::from_markdown_at;
 pub use markdown_in::{from_markdown, slug_refs_mut};
 pub use markdown_out::to_markdown;
 pub use text::to_text;
+pub use unseen::{Reads, restore_unseen, without_unseen};
 
 /// An upload node's file: `relationTo` and `value` from its attributes, as the context
 /// shows it, if it does.
@@ -38,6 +40,14 @@ pub(crate) fn step() {
 }
 #[cfg(not(test))]
 pub(crate) fn step() {}
+
+/// `n` steps at once, for a loop that does `n` units of work in one call.
+#[cfg(test)]
+pub(crate) fn steps(n: usize) {
+    scaling::STEPS.with(|s| s.set(s.get() + n));
+}
+#[cfg(not(test))]
+pub(crate) fn steps(_: usize) {}
 
 /// What the renderers need to know about the documents rich text links to. Each answer
 /// takes a link's collection and its `value`: the ID, or the document populated in its
