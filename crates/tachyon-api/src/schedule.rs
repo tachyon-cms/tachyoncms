@@ -15,7 +15,7 @@ use sqlx::PgConnection;
 use tachyon_core::FieldError;
 use tachyon_core::auth::Action;
 use tachyon_core::validate::Mode;
-use tachyon_core::validate_document_in;
+use tachyon_core::validate::validate_document_as;
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, FileChange, Prepared};
 use tachyon_db::jobs::{self, Job, NewJob};
@@ -198,7 +198,7 @@ async fn put_schedule(
                 access
                     .validate(c, Mode::Full, &json!({}), Some(&draft))
                     .map_err(ApiError::Validation)
-                    .and_then(|data| prepare(&targets, c, data))
+                    .and_then(|data| prepare(&targets, c, data, Some(&draft)))
                     .map_err(|e| access.hide(c, e, Some(&draft)))?;
                 let version =
                     record_version(&mut tx, d.id, c, DocCopy::Draft, &draft, access.user_id())
@@ -353,9 +353,12 @@ async fn snapshot(
     };
     let data = v.data.unwrap_or_default();
     let targets = link_targets(state, c).await.map_err(why)?;
-    let mut prepared = validate_document_in(Mode::Full, c.schema.data(), &json!({}), Some(&data))
+    // Published as a publish now would publish it: what the snapshot carries is spared.
+    let anyone = |_: &str, _: &serde_json::Map<String, Value>| true;
+    let fields = c.schema.data();
+    let mut prepared = validate_document_as(Mode::Full, fields, &json!({}), Some(&data), &anyone)
         .map_err(ApiError::Validation)
-        .and_then(|data| prepare(&targets, c, data))
+        .and_then(|prepared| prepare(&targets, c, prepared, Some(&data)))
         .map_err(why)?;
     // What's published is the snapshot, its stored file included.
     prepared.file = v.file_id.map_or(FileChange::Clear, FileChange::Set);

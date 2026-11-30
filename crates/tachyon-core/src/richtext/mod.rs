@@ -337,12 +337,16 @@ pub(crate) struct Budget {
     ids: HashSet<Uuid>,
     /// How strictly the fields of block nodes are checked.
     mode: crate::validate::Mode,
+    /// Whether the text is the stored one, carried over unchanged by a write that didn't
+    /// send it: a link the field no longer allows stays rather than failing every save.
+    carried: bool,
 }
 
 impl Budget {
-    pub(crate) fn new(mode: crate::validate::Mode) -> Self {
+    pub(crate) fn new(mode: crate::validate::Mode, carried: bool) -> Self {
         Self {
             mode,
+            carried,
             ..Self::default()
         }
     }
@@ -628,6 +632,10 @@ impl Check<'_, '_, '_> {
         let at = |k: &str| format!("{path}.{k}");
         let refused = match link.get("relationTo").and_then(Value::as_str) {
             None => "is required".to_owned(),
+            // Linked before the field's targets narrowed, and not written now.
+            Some(c) if self.budget.carried && !self.relation_to.iter().any(|r| r == c) => {
+                return None;
+            }
             Some(_) if self.relation_to.is_empty() => "this field can't link to documents".into(),
             Some(c) if !self.relation_to.iter().any(|r| r == c) => {
                 let allowed = self.relation_to.join(", ");
@@ -658,6 +666,9 @@ impl Check<'_, '_, '_> {
             return;
         };
         let Some(node) = kind.upload_node(to) else {
+            if self.budget.carried {
+                return;
+            }
             let held = kind.upload_targets();
             return self.fail(
                 at("relationTo"),

@@ -267,7 +267,7 @@ async fn stored_in(
         match access
             .validate(c, mode_for(copy), &json!({}), Some(&data))
             .map_err(ApiError::Validation)
-            .and_then(|valid| prepare(targets, c, valid))
+            .and_then(|valid| prepare(targets, c, valid, Some(&data)))
         {
             Ok(p) => {
                 let changed = p.data != data;

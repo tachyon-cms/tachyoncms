@@ -214,7 +214,7 @@ async fn move_one(
             access
                 .validate(dc, mode_for(item.copy), &patch, Some(current))
                 .map_err(ApiError::Validation)
-                .and_then(|data| prepare(targets, dc, data))
+                .and_then(|data| prepare(targets, dc, data, Some(current)))
                 .map_err(|e| {
                     let doc = merged(dc.schema.data(), &patch, Some(current));
                     access.hide(dc, e, Some(&doc))

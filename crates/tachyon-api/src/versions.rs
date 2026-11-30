@@ -118,7 +118,7 @@ async fn publish_doc(
     let prepared = access
         .validate(c, Mode::Full, &json!({}), Some(&draft))
         .map_err(ApiError::Validation)
-        .and_then(|data| prepare(&targets, c, data))
+        .and_then(|data| prepare(&targets, c, data, Some(&draft)))
         .map_err(|e| access.hide(c, e, Some(&draft)))?;
     published_links(&mut tx, state, access, c, &prepared)
         .await
@@ -325,7 +325,7 @@ async fn restore_version(
                 Some(&nothing),
             )
             .map_err(ApiError::Validation)
-            .and_then(|data| prepare(&targets, c, data))
+            .and_then(|data| prepare(&targets, c, data, None))
             .map(|mut p| {
                 // The version's file comes back, so what describes it does too, as stored.
                 keep_server_set(c, &data, &mut p.data);

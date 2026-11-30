@@ -56,26 +56,44 @@ pub(crate) async fn link_targets(
 }
 
 /// Pairs validated data with the links it holds, resolved to collection IDs from `targets`.
+/// `held` is the stored document the write carries links over from, if any: one of its links
+/// to a collection no field links to any more, carried over as it was, stays in `data`
+/// without being resolved, rather than refusing the write over something it didn't send.
 pub(crate) fn prepare(
     targets: &HashMap<String, Uuid>,
     c: &Collection,
     data: Map<String, Value>,
+    held: Option<&Map<String, Value>>,
 ) -> Result<Prepared, ApiError> {
     let mut errors = Vec::new();
     let mut found = Vec::new();
+    // Read only once a link has no target, which a document rarely holds.
+    let mut stored: Option<HashSet<(String, String, Uuid)>> = None;
     for r in relations(c.schema.data(), &data) {
-        match targets.get(&r.relation_to) {
-            Some(&collection_id) => found.push(Relation {
+        if let Some(&collection_id) = targets.get(&r.relation_to) {
+            found.push(Relation {
                 path: r.path,
                 at: r.at,
                 field: r.field,
                 collection_id,
                 id: r.id,
-            }),
-            None => errors.push(FieldError {
+            });
+            continue;
+        }
+        let stored = stored.get_or_insert_with(|| {
+            held.map(|h| relations(c.schema.data(), h))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| (s.field, s.relation_to, s.id))
+                .collect()
+        });
+        // shortcut: no relations row is kept for it, so its target can be deleted; it reads
+        // back as a link to a missing document. Resolve it if that ever matters.
+        if !stored.contains(&(r.field, r.relation_to.clone(), r.id)) {
+            errors.push(FieldError {
                 message: format!("links to `{}`, which isn't a collection", r.relation_to),
                 path: r.at,
-            }),
+            });
         }
     }
     if !errors.is_empty() {
@@ -829,11 +847,11 @@ pub(crate) fn prepare_kept(
     current: Option<&Map<String, Value>>,
 ) -> Result<(Prepared, Option<Prepared>), ApiError> {
     if unseen.texts.is_empty() {
-        return Ok((prepare(targets, c, data)?, None));
+        return Ok((prepare(targets, c, data, current)?, None));
     }
-    let own = prepare(targets, c, data.clone())?;
+    let own = prepare(targets, c, data.clone(), current)?;
     unseen.restore(c, current, &mut data);
-    Ok((prepare(targets, c, data)?, Some(own)))
+    Ok((prepare(targets, c, data, current)?, Some(own)))
 }
 
 /// The value at `path` (`body`, `layout.0.copy`) in `doc`.
@@ -1010,13 +1028,13 @@ mod tests {
 
         let targets = link_targets(&state, &a).await.unwrap();
         let data = json!({"to_b": id.to_string()});
-        let prepared = prepare(&targets, &a, data.as_object().unwrap().clone()).unwrap();
+        let prepared = prepare(&targets, &a, data.as_object().unwrap().clone(), None).unwrap();
         assert_eq!(prepared.relations.len(), 1);
         assert_eq!(prepared.relations[0].collection_id, b.id);
 
         let data = json!({"to_global": id.to_string()});
         let Err(ApiError::Validation(errors)) =
-            prepare(&targets, &a, data.as_object().unwrap().clone())
+            prepare(&targets, &a, data.as_object().unwrap().clone(), None)
         else {
             panic!("a link to a global must be refused");
         };

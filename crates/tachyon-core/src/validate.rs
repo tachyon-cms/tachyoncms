@@ -40,6 +40,9 @@ pub fn cap_errors(errors: &mut Vec<FieldError>) {
 /// `HIDDEN_ERRORS`.
 pub struct Errors<'v> {
     visible: &'v (dyn Fn(&str) -> bool + Sync),
+    /// Whether the value at a path came from the stored document unchanged, rather than
+    /// from the write: its links aren't judged against the field's targets again.
+    carried: &'v (dyn Fn(&str) -> bool + Sync),
     shown: Vec<FieldError>,
     hidden: bool,
     found: usize,
@@ -50,10 +53,16 @@ fn anyone(_: &str) -> bool {
     true
 }
 
+/// Nothing is carried over from a stored document.
+fn sent(_: &str) -> bool {
+    false
+}
+
 impl<'v> Errors<'v> {
     pub fn new(visible: &'v (dyn Fn(&str) -> bool + Sync)) -> Self {
         Self {
             visible,
+            carried: &sent,
             shown: Vec::new(),
             hidden: false,
             found: 0,
@@ -65,9 +74,20 @@ impl<'v> Errors<'v> {
         Errors::new(&anyone)
     }
 
+    /// These, where the value at a path for which `carried` holds is the stored one,
+    /// unchanged: the fields' targets may have narrowed since its links were written.
+    pub fn carrying(self, carried: &'v (dyn Fn(&str) -> bool + Sync)) -> Self {
+        Self { carried, ..self }
+    }
+
+    /// Whether the value at `path` is the stored one, carried over unchanged.
+    pub(crate) fn carried(&self, path: &str) -> bool {
+        (self.carried)(path)
+    }
+
     /// None yet, seen as these are.
     pub(crate) fn fresh(&self) -> Errors<'v> {
-        Errors::new(self.visible)
+        Errors::new(self.visible).carrying(self.carried)
     }
 
     pub fn push(&mut self, e: FieldError) {
@@ -197,17 +217,33 @@ pub fn validate_document_in(
     input: &Value,
     existing: Option<&Map<String, Value>>,
 ) -> Result<Map<String, Value>, Vec<FieldError>> {
-    validate_document_as(mode, fields, input, existing, &|_, _| true)
+    check_document(mode, fields, input, existing, &|_, _| true, false)
 }
 
-/// `validate_document_in`, for a caller who sees an error at a path of the document
-/// validated only when `visible` says so (`Errors`).
+/// `validate_document_in` for a write, by a caller who sees an error at a path of the
+/// document validated only when `visible` says so (`Errors`). Rich text the write carries
+/// over from `existing` without sending it keeps links its field no longer allows: they were
+/// stored before the field narrowed, and judging them again would refuse every save of the
+/// document over something the writer never touched, naming a collection they may not see.
+/// What the write sends is judged in full.
 pub fn validate_document_as(
     mode: Mode,
     fields: &[Field],
     input: &Value,
     existing: Option<&Map<String, Value>>,
     visible: &(dyn Fn(&str, &Map<String, Value>) -> bool + Sync),
+) -> Result<Map<String, Value>, Vec<FieldError>> {
+    check_document(mode, fields, input, existing, visible, true)
+}
+
+/// `validate_document_as`; `carry` says whether what's carried over is spared.
+fn check_document(
+    mode: Mode,
+    fields: &[Field],
+    input: &Value,
+    existing: Option<&Map<String, Value>>,
+    visible: &(dyn Fn(&str, &Map<String, Value>) -> bool + Sync),
+    carry: bool,
 ) -> Result<Map<String, Value>, Vec<FieldError>> {
     let fields: &[Field] = &data_fields(fields);
     let Value::Object(input) = input else {
@@ -241,7 +277,16 @@ pub fn validate_document_as(
         }
     }
     let sees = |path: &str| visible(path, &doc);
-    let mut errors = Errors::new(&sees);
+    // A value the write didn't send is the stored one: groups merge key by key, anything
+    // else is replaced whole.
+    let carried = |path: &str| {
+        carry
+            && existing.is_some_and(|e| {
+                value_at(input, path).is_none()
+                    && value_at(e, path).is_some_and(|v| value_at(&doc, path) == Some(v))
+            })
+    };
+    let mut errors = Errors::new(&sees).carrying(&carried);
     check_object(fields, &doc, &[], "", &mut errors, None, mode);
     // Postgres jsonb can't store U+0000, so catch it here as a field error instead of a 500,
     // unless the field's own rules already named it.
@@ -548,6 +593,19 @@ pub fn stored_paths(
             walk(&fields, &keys, sent, stored, "", "", shows, &mut memo)
         })
         .collect()
+}
+
+/// The value at `path` (`body`, `rows.0.copy`) in `doc`, if it holds one.
+fn value_at<'v>(doc: &'v Map<String, Value>, path: &str) -> Option<&'v Value> {
+    let mut keys = path.split('.');
+    let mut v = doc.get(keys.next()?)?;
+    for k in keys {
+        v = match (v, k.parse::<usize>()) {
+            (Value::Array(rows), Ok(i)) => rows.get(i)?,
+            _ => v.get(k)?,
+        };
+    }
+    Some(v)
 }
 
 /// The document `validate_document` checks, before defaults: `existing` with `input`
@@ -1109,7 +1167,7 @@ pub(crate) fn check_value(
                 text,
                 &f.kind,
                 path,
-                &mut crate::richtext::Budget::new(mode),
+                &mut crate::richtext::Budget::new(mode, errors.carried(path)),
                 errors,
             ),
         },
@@ -2397,6 +2455,58 @@ mod tests {
         assert_eq!(doc["author"], a, "unmatched IDs stay as they are");
         assert_eq!(doc["related"][1]["name"], "Bee");
         assert_eq!(doc["links"][1]["author"]["name"], "Bee");
+    }
+
+    #[test]
+    fn links_stored_before_a_field_narrowed_stay_until_sent() {
+        // `notes` was taken off every text after these links were stored.
+        let text = |name: &str| {
+            json!({"name": name, "type": "richText", "relationTo": ["posts", "media"],
+                   "upload": {"collections": {"media": {}}}})
+        };
+        let f = fields(json!([
+            {"name": "title", "type": "text"},
+            text("body"),
+            {"name": "meta", "type": "group", "fields": [text("body")]},
+            {"name": "rows", "type": "array", "fields": [text("copy")]}
+        ]));
+        let id = "0199d5c4-0000-7000-8000-00000000000a";
+        let stale = json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "see", "marks": [
+                {"type": "link", "attrs": {"doc": {"relationTo": "notes", "value": id}}}
+            ]}]},
+            {"type": "relationship", "attrs": {"relationTo": "notes", "value": id}},
+            {"type": "upload", "attrs": {"relationTo": "photos", "value": id}},
+            {"type": "upload", "attrs": {"relationTo": "posts", "value": id}}
+        ]});
+        let stored = json!({"title": "a", "body": stale, "meta": {"body": stale},
+                            "rows": [{"copy": stale}]});
+        let stored = stored.as_object().unwrap();
+        let write = |input: Value| {
+            validate_document_as(Mode::Full, &f, &input, Some(stored), &|_, _| true)
+                .map_err(|e| e.into_iter().map(|e| e.path).collect::<Vec<_>>())
+        };
+        // Carried over, at any depth a group merges to: kept as stored.
+        let saved = write(json!({"title": "b", "meta": {}})).unwrap();
+        assert_eq!(saved["body"], stale);
+        assert_eq!(saved["meta"]["body"], stale);
+        // Sent, even unchanged: judged as any write is, each node the field no longer takes.
+        let at = |node: &Value| {
+            let body = json!({"type": "doc", "content": [node]});
+            write(json!({"meta": {"body": body}})).unwrap_err()
+        };
+        let nodes = stale["content"].as_array().unwrap();
+        assert_eq!(
+            at(&nodes[0]),
+            ["meta.body.content.0.content.0.marks.0.attrs.doc.relationTo"]
+        );
+        assert_eq!(at(&nodes[1]), ["meta.body.content.0.attrs.relationTo"]);
+        assert_eq!(at(&nodes[2]), ["meta.body.content.0.attrs.relationTo"]);
+        assert_eq!(at(&nodes[3]), ["meta.body.content.0.attrs.relationTo"]);
+        assert!(write(json!({"body": stale})).is_err());
+        assert!(write(json!({"rows": [{"copy": stale}]})).is_err());
+        // Only a write is spared: what a schema change counts as invalid still is.
+        assert!(validate_document(&f, &json!({}), Some(stored)).is_err());
     }
 
     #[test]
