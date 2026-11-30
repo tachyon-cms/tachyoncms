@@ -15,12 +15,13 @@ use tachyon_core::auth::check_password;
 use tachyon_core::{FieldError, is_email};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
-use tachyon_db::auth::{self, NewAccount};
+use tachyon_db::auth::{self, Attempt, NewAccount};
 use tachyon_db::documents;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+use super::client::Client;
 use super::password::Breach;
 use super::principal::{Principal, SESSION_COOKIE};
 use super::{new_session_token, token_hash};
@@ -193,10 +194,12 @@ fn wrong() -> ApiError {
 
 /// Whether `password` is `account`'s, counted against its lockout like a login. False when
 /// it's wrong or the account is locked; a locked account isn't checked, but spends a
-/// check's time, so the answer takes as long either way.
+/// check's time, so the answer takes as long either way. A 429 when `client` failed on too
+/// many accounts.
 pub(crate) async fn check_attempt(
     state: &AppState,
     account: &auth::Account,
+    client: &Client,
     password: &str,
 ) -> Result<bool, ApiError> {
     let hasher = &state.auth.hasher;
@@ -206,18 +209,37 @@ pub(crate) async fn check_attempt(
     let turn = hasher.turn().await?;
     // Held across the count on purpose: nothing holds a connection or transaction while
     // it waits for a turn, so the two can't deadlock.
-    if !auth::count_attempt(&state.pool, account.user_id, &limits).await? {
-        hasher.dummy_in(turn).await;
-        return Ok(false);
-    }
+    let counted = match auth::count_attempt(
+        &state.pool,
+        Some(account.user_id),
+        &client.key,
+        &limits,
+    )
+    .await?
+    {
+        Attempt::Counted(counted) => counted,
+        Attempt::Locked => {
+            hasher.dummy_in(turn).await;
+            return Ok(false);
+        }
+        Attempt::ClientLocked(wait) => return Err(client_locked(wait)),
+    };
     if !hasher
         .verify_in(turn, password, &account.password_hash)
         .await
     {
         return Ok(false);
     }
-    auth::reset_failures(&state.pool, account.user_id).await?;
+    auth::reset_failures(&state.pool, account.user_id, &client.key, &limits, counted).await?;
     Ok(true)
+}
+
+/// The same whichever account was tried, so it tells nobody anything about accounts.
+fn client_locked(retry_after: u64) -> ApiError {
+    ApiError::TooManyRequests {
+        detail: "Too many wrong passwords from your network. Try again later.".into(),
+        retry_after,
+    }
 }
 
 fn session_cookie(token: &str, max_age: u64) -> HeaderValue {
@@ -229,6 +251,7 @@ fn session_cookie(token: &str, max_age: u64) -> HeaderValue {
 
 async fn login(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -237,28 +260,37 @@ async fn login(
     // Every refusal takes about the same time and says the same thing, so nobody can learn
     // which emails have accounts or which accounts are locked.
     let Some(account) = auth::account_by_email(&state.pool, req.email.trim()).await? else {
-        // The turn, the count's round trip (matching no account) and a check, as a known
-        // email costs.
+        // The turn, the count (only the client's) and a check, as a known email costs.
         let turn = state.auth.hasher.turn().await?;
-        auth::count_attempt(&state.pool, Uuid::nil(), &limits).await?;
+        if let Attempt::ClientLocked(wait) =
+            auth::count_attempt(&state.pool, None, &client.key, &limits).await?
+        {
+            return Err(client_locked(wait));
+        }
         state.auth.hasher.dummy_in(turn).await;
         return Err(wrong());
     };
-    if !check_attempt(&state, &account, &req.password).await? {
+    if !check_attempt(&state, &account, &client, &req.password).await? {
         return Err(wrong());
     }
 
     let token = new_session_token();
     let user_agent = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-    auth::create_session(
+    match auth::create_session(
         &state.pool,
         account.user_id,
+        &account.password_hash,
         &token_hash(&token),
         &limits,
         user_agent,
-        None,
+        Some(&client.ip.to_string()),
     )
-    .await?;
+    .await
+    {
+        // The password changed after it was checked: the old one no longer signs in.
+        Err(tachyon_db::DbError::NotFound) => return Err(wrong()),
+        r => r?,
+    };
     let expires = OffsetDateTime::now_utc() + limits.absolute;
     let mut body = json!({
         "user": user_json(&state, account.user_id, &signed_in_as(&account.role)).await?,
@@ -349,6 +381,7 @@ struct PasswordChange {
 async fn change_password(
     State(state): State<AppState>,
     principal: Principal,
+    client: Client,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let Principal::User {
@@ -366,7 +399,7 @@ async fn change_password(
     let account = auth::account(&state.pool, identity.user_id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    if !check_attempt(&state, &account, &req.current).await? {
+    if !check_attempt(&state, &account, &client, &req.current).await? {
         return Err(ApiError::Forbidden(
             "Your current password is wrong.".into(),
         ));
@@ -418,15 +451,18 @@ mod tests {
             .unwrap()
             .unwrap();
         for _ in 0..2 {
-            let busy = check_attempt(&state, &account, "a guess").await;
+            let ip: std::net::IpAddr = "203.0.113.1".parse().unwrap();
+            let client = Client {
+                key: ip.to_string(),
+                ip,
+            };
+            let busy = check_attempt(&state, &account, &client, "a guess").await;
             assert!(matches!(busy, Err(ApiError::TooManyRequests { .. })));
         }
-        let counted: i32 =
-            sqlx::query_scalar("SELECT failed_logins FROM accounts WHERE user_id = $1")
-                .bind(account.user_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let counted: i64 = sqlx::query_scalar("SELECT count(*) FROM login_failures")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(counted, 0);
     }
 }

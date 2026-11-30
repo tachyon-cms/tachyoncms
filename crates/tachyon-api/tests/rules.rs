@@ -1409,7 +1409,7 @@ async fn staff(pool: &PgPool) -> Staff {
             {"name": "related", "type": "relationship", "relationTo": "posts"},
             {"name": "meta", "type": "group", "fields": [
                 {"name": "topic", "type": "text"},
-                {"name": "note", "type": "text", "access": {"read": {"role": "editor"}, "update": {"role": "editor"}}}
+                {"name": "note", "type": "text", "access": {"read": {"role": "editor"}, "create": true, "update": {"role": "editor"}}}
             ]},
             {"name": "links", "type": "array", "fields": [
                 {"name": "label", "type": "text"},
@@ -1908,8 +1908,29 @@ async fn a_hidden_field_filters_like_one_that_isnt_there(pool: PgPool) {
             "/api/people?joins[posts][sort]=rank",
             "/api/people?joins[posts][sort]=nope",
         ),
+        // A virtual field whose source, through a link, is hidden.
+        (
+            "/api/posts?where[authorSalary][equals]=1",
+            "/api/posts?where[nope][equals]=1",
+        ),
+        ("/api/posts?sort=authorSalary", "/api/posts?sort=nope"),
+        (
+            "/api/posts?select[authorSalary]=true",
+            "/api/posts?select[nope]=true",
+        ),
+        (
+            "/api/posts?select[hiddenName]=true",
+            "/api/posts?select[nope]=true",
+        ),
     ];
-    let names = ["secret", "rank", "salary", "hiddenName", "nope"];
+    let names = [
+        "secret",
+        "rank",
+        "salary",
+        "authorSalary",
+        "hiddenName",
+        "nope",
+    ];
     same_answers(&s.viewer, &pairs, &names).await;
 }
 
@@ -2147,6 +2168,70 @@ async fn unwritable_fields_are_refused_by_name(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_holding_nul_never_tells_a_hidden_field_apart(pool: PgPool) {
+    let s = staff(&pool).await;
+    let mine = id(&create(&s.author, "/api/posts", json!({"title": "A"})).await);
+    let mine = format!("/api/posts/{mine}");
+    let body = |res: Res| {
+        let mut json = res.json;
+        json.as_object_mut().unwrap().remove("requestId");
+        let text = json.to_string();
+        (
+            res.status,
+            text.replace("secret", "nope")
+                .replace("inner.x", "inner.nope")
+                .replace("1.url", "1.nope"),
+        )
+    };
+    let pairs = [
+        (
+            json!({"secret": 1, "zz\u{0}": 1}),
+            json!({"nope": 1, "zz\u{0}": 1}),
+        ),
+        (
+            json!({"secret": 1, "secret\u{0}": 1}),
+            json!({"nope": 1, "nope\u{0}": 1}),
+        ),
+        (
+            json!({"deep": {"inner": {"x": "v", "zz\u{0}": 1}}}),
+            json!({"deep": {"inner": {"nope": "v", "zz\u{0}": 1}}}),
+        ),
+        (
+            json!({"links": [{"label": "a"}, {"url": "u", "zz\u{0}": 1}]}),
+            json!({"links": [{"label": "a"}, {"nope": "u", "zz\u{0}": 1}]}),
+        ),
+        (
+            json!({"secret": 1, "zz\u{0}\u{0}": 1, "zz\u{0}": 1}),
+            json!({"nope": 1, "zz\u{0}\u{0}": 1, "zz\u{0}": 1}),
+        ),
+    ];
+    for (hidden, missing) in pairs {
+        for (method, uri) in [("POST", "/api/posts"), ("PATCH", mine.as_str())] {
+            let h = send(&s.author, method, uri, Some(&hidden.to_string())).await;
+            let m = send(&s.author, method, uri, Some(&missing.to_string())).await;
+            let (h, m) = (body(h), body(m));
+            // Replacing a list holding a field they can't change is a 403 either way.
+            assert!(
+                matches!(h.0.as_u16(), 403 | 422),
+                "{method} {hidden}: {}",
+                h.1
+            );
+            assert_eq!(h, m, "{method} {hidden}");
+        }
+    }
+    // Reported where it sits, row index and all, as any key naming no field is.
+    let sent = json!({"links": [{"label": "a"}, {"url": "u", "zz\u{0}": 1}]});
+    let res = send(&s.author, "POST", "/api/posts", Some(&sent.to_string())).await;
+    let paths: Vec<&str> = res.json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["path"].as_str())
+        .collect();
+    assert_eq!(paths, ["links.1.url", "links.1.zz\u{0}"], "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn writing_a_hidden_field_reads_like_writing_one_that_isnt_there(pool: PgPool) {
     let s = staff(&pool).await;
     let mine = id(&create(&s.author, "/api/posts", json!({"title": "A"})).await);
@@ -2162,6 +2247,11 @@ async fn writing_a_hidden_field_reads_like_writing_one_that_isnt_there(pool: PgP
         (
             json!({"title": 5, "secret": "x"}),
             json!({"title": 5, "nope": "x"}),
+        ),
+        // Only a read rule: what you can't read, you can't write either.
+        (
+            json!({"title": 5, "rank": 1}),
+            json!({"title": 5, "nope": 1}),
         ),
         (
             json!({"links": [{"label": "a"}, {"url": "u"}]}),
@@ -2198,6 +2288,7 @@ async fn writing_a_hidden_field_reads_like_writing_one_that_isnt_there(pool: PgP
                 (
                     hs,
                     hb.replace("secret", "nope")
+                        .replace("rank", "nope")
                         .replace("1.url", "1.nope")
                         .replace("meta.note", "meta.nope")
                 ),
@@ -2320,18 +2411,12 @@ async fn virtual_fields_dont_read_hidden_fields(pool: PgPool) {
             all
         ]
     );
-    // Asking for them by name changes nothing: the fields are readable, their sources aren't.
-    let picked = get(
-        &s.viewer,
-        &format!(
-            "/api/posts/{}?select[authorSalary]=true&select[hiddenName]=true",
-            s.p1
-        ),
-    )
-    .await;
-    assert_eq!(picked.status, 200, "{}", picked.json);
-    assert!(picked.json.get("authorSalary").is_none(), "{}", picked.json);
-    assert!(picked.json.get("hiddenName").is_none(), "{}", picked.json);
+    // Asking for them by name is asking for a field that isn't there.
+    for name in ["authorSalary", "hiddenName"] {
+        let url = format!("/api/posts/{}?select[{name}]=true", s.p1);
+        assert_problem(&get(&s.viewer, &url).await, 400);
+        assert_eq!(get(&s.editor, &url).await.status, 200, "{name}");
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -2436,6 +2521,15 @@ async fn hidden_fields_stay_out_of_validation_errors(pool: PgPool) {
         "rank",
     );
     // What the caller can see is still named, beside the generic entry.
+    let res = patch(&s.author, &url, json!({"title": 5})).await;
+    assert_problem(&res, 422);
+    assert_eq!(
+        res.json["errors"],
+        json!([{"path": "title", "message": "expected text"}, generic])
+    );
+    // Thousands of bad values they can't read leave the cap to what they can: no word of
+    // more errors left out.
+    corrupt(&pool, &mine, "links", json!(vec![json!({"url": 5}); 3_000])).await;
     let res = patch(&s.author, &url, json!({"title": 5})).await;
     assert_problem(&res, 422);
     assert_eq!(
@@ -3317,7 +3411,7 @@ async fn access_answers_match_what_the_api_allows(pool: PgPool) {
             };
             let res = patch(app, "/api/globals/home", json!({ path: value })).await;
             let what = format!("{who}: home field {path} update");
-            agrees(&what, &f["update"], &[went_through(&res)]);
+            agrees(&what, &f["update"], &[wrote(&res)]);
         }
 
         // users: their own account, someone else's, a new one. A profile is read the way
@@ -4333,7 +4427,7 @@ async fn access_answers_cover_blocks(pool: PgPool) {
             {"name": "article", "type": "richText", "blocks": [
                 {"slug": "note", "fields": [
                     {"name": "text", "type": "text"},
-                    {"name": "secret", "type": "text", "access": {"read": editor}}
+                    {"name": "secret", "type": "text", "access": {"read": editor, "create": true, "update": true}}
                 ]}
             ]}
         ]}),
@@ -4501,4 +4595,52 @@ async fn access_answers_cover_drafts_versions_and_publishing(pool: PgPool) {
             }
         }
     }
+}
+
+/// A rule reading the caller's profile holds on routes that judge every collection's
+/// rules, not only one's: the list of content types, and folders.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn profile_rules_hold_on_routes_across_collections(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let users = json!({"schema": {"slug": "users", "fields": [
+        {"name": "name", "type": "text", "required": true},
+        {"name": "team", "type": "text"}
+    ]}});
+    let res = send(
+        &admin,
+        "PUT",
+        "/api/admin/collections/users",
+        Some(&users.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "boards", "folders": true, "access": {"read": {"team": "$user.team"}},
+               "fields": [{"name": "team", "type": "text"}]}),
+    )
+    .await;
+    create(
+        &admin,
+        "/api/folders",
+        json!({"name": "Red", "collections": ["boards"]}),
+    )
+    .await;
+    let rex = add_user(&pool, "rex@example.com", "viewer").await;
+    let res = patch(&admin, &format!("/api/users/{rex}"), json!({"team": "red"})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let rex = signed_in(visitor(&pool).await, "rex@example.com").await;
+    let res = get(&rex, "/api/admin/collections").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let slugs: Vec<&str> = res.json["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["schema"]["slug"].as_str())
+        .collect();
+    assert!(slugs.contains(&"boards"), "{slugs:?}");
+    let res = get(&rex, "/api/folders").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["docs"][0]["name"], "Red", "{}", res.json);
 }

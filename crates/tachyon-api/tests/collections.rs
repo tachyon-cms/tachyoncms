@@ -283,7 +283,10 @@ async fn schemas_show_each_caller_only_what_they_can_read(pool: PgPool) {
             {"name": "layout", "type": "blocks", "blocks": [{"blockRef": "seo"}]}
         ]}),
         json!({"slug": "payroll", "access": editors, "fields": [{"name": "amount", "type": "number"}]}),
-        json!({"slug": "media", "upload": {"staticDir": "private/media"}, "fields": []}),
+        json!({"slug": "media", "upload": {"staticDir": "private/media",
+                "filenameCompoundIndex": ["tenant"],
+                "pasteURL": {"allowList": [{"hostname": "intranet.internal"}]}},
+               "fields": [{"name": "tenant", "type": "text", "access": {"read": {"role": "admin"}}}]}),
     ] {
         let res = send(
             &admin,
@@ -353,6 +356,12 @@ async fn schemas_show_each_caller_only_what_they_can_read(pool: PgPool) {
         assert!(names(&posts.json["schema"]).contains(&"secret".to_owned()));
         let media = get(app, key, "/api/admin/collections/media").await;
         assert_eq!(media.json["schema"]["upload"]["staticDir"], "private/media");
+        let upload = &media.json["schema"]["upload"];
+        assert_eq!(upload["filenameCompoundIndex"], json!(["tenant"]));
+        assert_eq!(
+            upload["pasteURL"]["allowList"][0]["hostname"],
+            "intranet.internal"
+        );
     }
 
     // Everyone else: what they can read, with no rules and no storage internals.
@@ -382,8 +391,22 @@ async fn schemas_show_each_caller_only_what_they_can_read(pool: PgPool) {
         let res = get(app, key, "/api/admin/collections").await;
         assert_eq!(listed(&res), slugs);
         let text = res.json.to_string();
-        for internal in ["\"access\"", "staticDir", "private/media", "\"storage\""] {
+        // Nor a hidden field named in the filename index, nor the hosts pasting may reach;
+        // only that pasting a URL is on.
+        for internal in [
+            "\"access\"",
+            "staticDir",
+            "private/media",
+            "\"storage\"",
+            "tenant",
+            "allowList",
+            "intranet",
+        ] {
             assert!(!text.contains(internal), "{internal}: {text}");
+        }
+        let media = get(app, key, "/api/admin/collections/media").await;
+        if media.status == 200 {
+            assert_eq!(media.json["schema"]["upload"]["pasteURL"], true);
         }
         let posts = get(app, key, "/api/admin/collections/posts").await;
         assert_eq!(posts.status, 200, "{}", posts.json);

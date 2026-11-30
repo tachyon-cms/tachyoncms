@@ -403,6 +403,45 @@ pub fn check_rules(
     checker.fields(&schema.fields, "", "fields")
 }
 
+/// Every rule in the schema, on it or on a field at any depth.
+pub fn all_rules(schema: &CollectionSchema) -> Vec<Rule> {
+    // Saving refuses rules on layout fields, so the data fields hold every field rule.
+    fn from_fields(fields: &[Field], out: &mut Vec<Rule>) {
+        for f in fields {
+            if let Some(a) = &f.access {
+                out.extend(
+                    [&a.read, &a.create, &a.update]
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
+            }
+            for inner in inside(f) {
+                from_fields(inner, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(a) = &schema.access {
+        out.extend(
+            [
+                &a.read,
+                &a.create,
+                &a.update,
+                &a.delete,
+                &a.read_drafts,
+                &a.read_versions,
+                &a.publish,
+            ]
+            .into_iter()
+            .flatten()
+            .cloned(),
+        );
+    }
+    from_fields(&data_fields(&schema.fields), &mut out);
+    out
+}
+
 /// Every role the schema's rules name, on it or on a field at any depth.
 pub fn named_roles(schema: &CollectionSchema) -> BTreeSet<String> {
     fn from_rule(rule: &Rule, out: &mut BTreeSet<String>) {
@@ -412,37 +451,67 @@ pub fn named_roles(schema: &CollectionSchema) -> BTreeSet<String> {
             _ => {}
         }
     }
-    // Saving refuses rules on layout fields, so the data fields hold every field rule.
-    fn from_fields(fields: &[Field], out: &mut BTreeSet<String>) {
-        for f in fields {
-            if let Some(a) = &f.access {
-                [&a.read, &a.create, &a.update]
-                    .into_iter()
-                    .flatten()
-                    .for_each(|r| from_rule(r, out));
-            }
-            for inner in inside(f) {
-                from_fields(inner, out);
-            }
+    let mut out = BTreeSet::new();
+    all_rules(schema)
+        .iter()
+        .for_each(|r| from_rule(r, &mut out));
+    out
+}
+
+/// The profile fields `rule` compares with as `$user.<name>`: anything but `id` and
+/// `role`, which come with the caller.
+pub fn profile_names(rule: &Rule) -> Vec<&str> {
+    fn value<'v>(v: &'v Value, out: &mut Vec<&'v str>) {
+        match v {
+            Value::String(s) => out.extend(
+                s.strip_prefix("$user.")
+                    .filter(|name| *name != "id" && *name != "role"),
+            ),
+            Value::Array(items) => items.iter().for_each(|v| value(v, out)),
+            Value::Object(m) => m.values().for_each(|v| value(v, out)),
+            _ => {}
         }
     }
-    let mut out = BTreeSet::new();
-    if let Some(a) = &schema.access {
-        [
-            &a.read,
-            &a.create,
-            &a.update,
-            &a.delete,
-            &a.read_drafts,
-            &a.read_versions,
-            &a.publish,
-        ]
-        .into_iter()
-        .flatten()
-        .for_each(|r| from_rule(r, &mut out));
+    fn walk<'r>(rule: &'r Rule, out: &mut Vec<&'r str>) {
+        match rule {
+            Rule::And(rules) | Rule::Or(rules) => rules.iter().for_each(|r| walk(r, out)),
+            Rule::Where(w) => w.values().for_each(|v| value(v, out)),
+            Rule::Bool(_) | Rule::Role(_) | Rule::SignedIn(_) => {}
+        }
     }
-    from_fields(&data_fields(&schema.fields), &mut out);
+    let mut out = Vec::new();
+    walk(rule, &mut out);
     out
+}
+
+/// Whether `rule` compares with a profile field (`profile_names`).
+pub fn reads_profile(rule: &Rule) -> bool {
+    !profile_names(rule).is_empty()
+}
+
+/// Whether each of the schema's rules lets `mine` through at least as far as `theirs`:
+/// allowed wherever they're allowed, and where they get a filter, allowed or given the
+/// very same one. A rule reading the profile counts only when it lets `mine` in outright,
+/// since whoever holds the other role may hold other values. What can't be shown to be
+/// as far counts as not.
+pub fn lets_through_as_far(
+    schema: &CollectionSchema,
+    mine: &Caller,
+    theirs: &Caller,
+    lookup: Lookup,
+) -> bool {
+    let fields = schema.data();
+    all_rules(schema).iter().all(|rule| {
+        let my_answer = compile(rule, mine, fields, lookup);
+        if reads_profile(rule) {
+            return my_answer == Compiled::Allow;
+        }
+        match (compile(rule, theirs, fields, lookup), my_answer) {
+            (Compiled::Deny, _) | (_, Compiled::Allow) => true,
+            (Compiled::Filter(a), Compiled::Filter(b)) => a == b,
+            _ => false,
+        }
+    })
 }
 
 struct Checker<'a> {
@@ -647,20 +716,21 @@ impl Checker<'_> {
 
 /// Whether `f`'s rule for `action` lets the caller do it. A field with no rule for the
 /// action adds nothing to the collection's rule. Field rules are static, so they come to
-/// allow or deny; a filter (which saving refuses) counts as deny.
+/// allow or deny; a filter (which saving refuses) counts as deny. With no write rule, the
+/// read rule decides writes too: writing blind over what you can't see, and learning
+/// from the answer that it's there, are both refused.
 pub fn field_allows(f: &Field, action: Action, caller: &Caller) -> bool {
     let Some(a) = &f.access else {
         return true;
     };
     let rule = match action {
         // A field hidden from readers stays hidden in drafts and past versions.
-        Action::Read | Action::ReadDrafts | Action::ReadVersions => &a.read,
-        Action::Create => &a.create,
-        Action::Update | Action::UpdateGlobal => &a.update,
+        Action::Read | Action::ReadDrafts | Action::ReadVersions => a.read.as_ref(),
+        Action::Create => a.create.as_ref().or(a.read.as_ref()),
+        Action::Update | Action::UpdateGlobal => a.update.as_ref().or(a.read.as_ref()),
         Action::Delete | Action::Schemas | Action::Users | Action::Publish => return true,
     };
-    rule.as_ref()
-        .is_none_or(|r| compile(r, caller, &[], &|_| None) == Compiled::Allow)
+    rule.is_none_or(|r| compile(r, caller, &[], &|_| None) == Compiled::Allow)
 }
 
 /// The fields directly inside `f`: a group's or a list's, or each block type's (of a
@@ -812,6 +882,46 @@ pub fn readable_fields<'f>(fields: &'f [Field], caller: &Caller) -> Cow<'f, [Fie
     Cow::Owned(prune(fields, &[fields], caller))
 }
 
+/// `fields` (as `readable_fields` gives them) without each virtual field whose path the
+/// caller can't read to its end, through links too (`lookup`), as `shown_schema` leaves
+/// them out: naming one answers as for a field that isn't there. `None` when none goes.
+pub fn reached_fields(fields: &[Field], caller: &Caller, lookup: Lookup) -> Option<Vec<Field>> {
+    fn prune(
+        level: &[Field],
+        root: &[Field],
+        caller: &Caller,
+        lookup: Lookup,
+        dropped: &mut bool,
+    ) -> Vec<Field> {
+        let mut out = Vec::new();
+        for f in level {
+            if f.virtual_path
+                .as_deref()
+                .is_some_and(|p| !reaches(root, p, caller, lookup))
+            {
+                *dropped = true;
+                continue;
+            }
+            let mut f = f.clone();
+            match &mut f.kind {
+                FieldKind::Group { fields } | FieldKind::Array { fields, .. } => {
+                    *fields = prune(fields, root, caller, lookup, dropped)
+                }
+                kind => {
+                    for (_, fields) in kind.node_types_mut() {
+                        *fields = prune(fields, root, caller, lookup, dropped);
+                    }
+                }
+            }
+            out.push(f);
+        }
+        out
+    }
+    let mut dropped = false;
+    let out = prune(fields, fields, caller, lookup, &mut dropped);
+    dropped.then_some(out)
+}
+
 /// `fields` (data fields) as a document shows them to the caller: each block type keeps
 /// what its own rules let them read, since a row says which type it is. Borrows when
 /// nothing is hidden.
@@ -883,6 +993,19 @@ pub fn shown_schema(
     shown.access = None;
     shown.default_populate = None;
     shown.url = None;
+    if let Some(u) = &mut shown.upload {
+        // The filename index names fields, which may be hidden; the hosts a pasted URL may
+        // come from can be internal ones. Whether pasting is on is all the admin needs.
+        if let Some(names) = &mut u.filename_compound_index {
+            names.retain(|n| path_exists(&root, n));
+            if names.is_empty() {
+                u.filename_compound_index = None;
+            }
+        }
+        if matches!(u.paste_url, crate::uploads::PasteUrl::AllowList(_)) {
+            u.paste_url = crate::uploads::PasteUrl::On;
+        }
+    }
     shown
 }
 
@@ -1098,52 +1221,51 @@ pub const UNKNOWN_MARK: char = '\u{0}';
 
 /// Renames each key in `doc` (of data `fields`) naming a field the caller may neither read
 /// nor write with `action`, at any depth, by appending `UNKNOWN_MARK`: validation then
-/// reports it exactly as it does a key that names no field. Returns their paths as
-/// `unwritable` gives them, row indices and block types left out.
+/// reports it exactly as it does a key that names no field. A key sent already ending in
+/// the mark gets one more, so taking one off the end of each reported path gives back
+/// exactly what was sent: a renamed field and a key sent with its name plus the mark
+/// never meet.
 pub fn mark_unknown(
     fields: &[Field],
     doc: &mut Map<String, Value>,
     action: Action,
     caller: &Caller,
-) -> Vec<String> {
-    fn mark(
-        fields: &[Field],
-        doc: &mut Map<String, Value>,
-        action: Action,
-        caller: &Caller,
-        prefix: &str,
-        out: &mut Vec<String>,
-    ) {
+) {
+    fn mark(fields: &[Field], doc: &mut Map<String, Value>, action: Action, caller: &Caller) {
+        let mut sent: Vec<String> = doc
+            .keys()
+            .filter(|k| k.ends_with(UNKNOWN_MARK))
+            .cloned()
+            .collect();
+        // Longest first, so `a\0\0` moves on before `a\0` takes its place.
+        sent.sort_by_key(|k| std::cmp::Reverse(k.len()));
+        for k in sent {
+            let value = doc.remove(&k).expect("just listed");
+            doc.insert(format!("{k}{UNKNOWN_MARK}"), value);
+        }
         for f in fields {
-            let path = match prefix {
-                "" => f.name.clone(),
-                p => format!("{p}.{}", f.name),
-            };
             let Some(value) = doc.get_mut(&f.name) else {
                 continue;
             };
             if !field_allows(f, Action::Read, caller) && !field_allows(f, action, caller) {
                 let value = doc.remove(&f.name).expect("just found");
                 doc.insert(format!("{}{UNKNOWN_MARK}", f.name), value);
-                if !out.contains(&path) {
-                    out.push(path);
-                }
                 continue;
             }
             match (&f.kind, value) {
                 (FieldKind::Group { fields }, Value::Object(inner)) => {
-                    mark(fields, inner, action, caller, &path, out)
+                    mark(fields, inner, action, caller)
                 }
                 (FieldKind::Array { fields, .. }, Value::Array(rows)) => {
                     for row in rows.iter_mut().filter_map(Value::as_object_mut) {
-                        mark(fields, row, action, caller, &path, out);
+                        mark(fields, row, action, caller);
                     }
                 }
                 (FieldKind::Blocks { .. }, Value::Array(rows)) => {
                     for row in rows.iter_mut().filter_map(Value::as_object_mut) {
                         let slug = row.get("blockType").and_then(Value::as_str);
                         if let Some(b) = slug.and_then(|s| f.kind.block(s)) {
-                            mark(&b.fields, row, action, caller, &path, out);
+                            mark(&b.fields, row, action, caller);
                         }
                     }
                 }
@@ -1152,7 +1274,7 @@ pub fn mark_unknown(
                         if let (Some(node), Some(Value::Object(inner))) =
                             (f.kind.node_type(upload, key), attrs.get_mut("fields"))
                         {
-                            mark(node, inner, action, caller, &path, out);
+                            mark(node, inner, action, caller);
                         }
                     });
                 }
@@ -1160,9 +1282,7 @@ pub fn mark_unknown(
             }
         }
     }
-    let mut out = Vec::new();
-    mark(fields, doc, action, caller, "", &mut out);
-    out
+    mark(fields, doc, action, caller);
 }
 
 /// Walks `path` (dotted, as validation and references name fields) in `fields` (data
@@ -1317,23 +1437,29 @@ pub fn path_exists(fields: &[Field], path: &str) -> bool {
 /// a field they can't read: those become one entry with no path. Errors about the document
 /// as a whole, or a field that doesn't exist, are theirs to see. `doc` is the document
 /// validated (`validate::merged`), so a row index finds that row's block type; without it,
-/// every block type with the name must let them read it.
+/// every block type with the name must let them read it. Only what they see counts toward
+/// the cap, and an answer hidden already is told once that a hidden field needs fixing.
 pub fn visible_errors(
     fields: &[Field],
     errors: Vec<FieldError>,
     caller: &Caller,
     doc: Option<&Map<String, Value>>,
 ) -> Vec<FieldError> {
-    let (hidden, mut out): (Vec<_>, Vec<_>) = errors
-        .into_iter()
-        .partition(|e| walk_path(fields, &e.path, caller, doc) == Some(false));
-    if !hidden.is_empty() {
-        out.push(FieldError {
-            path: String::new(),
-            message: "a field you can't see needs fixing; ask someone who can see it".into(),
-        });
-    }
-    out
+    let visible = |path: &str| error_visible(fields, path, caller, doc);
+    let mut out = crate::validate::Errors::new(&visible);
+    out.again(errors);
+    out.finish()
+}
+
+/// Whether `visible_errors` shows the caller an error at `path`, so validation can leave
+/// out the rest as it finds them (`validate::Errors`).
+pub fn error_visible(
+    fields: &[Field],
+    path: &str,
+    caller: &Caller,
+    doc: Option<&Map<String, Value>>,
+) -> bool {
+    walk_path(fields, path, caller, doc) != Some(false)
 }
 
 /// The fields in `input` the caller may not write with `action` (create or update), by
@@ -1810,14 +1936,15 @@ mod tests {
             "links": [{"label": "a"}, {"url": "u"}, {"url": "v"}], "inRow": "r"});
         assert_eq!(
             refused(input.clone(), Action::Create, &viewer),
-            ["secret"],
-            "only secret has a create rule"
+            ["secret", "seo.note", "links.url", "inRow"],
+            "with no create rule, the read rule decides"
         );
         assert_eq!(
             refused(input.clone(), Action::Update, &viewer),
-            ["seo.note", "links.url", "inRow"]
+            ["secret", "seo.note", "links.url", "inRow"]
         );
-        assert!(refused(input.clone(), Action::Update, &editor).is_empty());
+        // Nobody but an Admin reads `secret`, so nobody else writes it.
+        assert_eq!(refused(input.clone(), Action::Update, &editor), ["secret"]);
         assert!(refused(input, Action::Create, &admin).is_empty());
         // An update that would replace what the caller can't change.
         assert_eq!(
@@ -3196,5 +3323,258 @@ mod tests {
             assert!(field_allows(&f, action, &signed_in("editor")), "{action:?}");
         }
         assert!(field_allows(&f, Action::Publish, &author));
+    }
+
+    #[test]
+    fn a_role_is_covered_only_where_rules_let_yours_as_far() {
+        let s = schema(json!({"slug": "notes",
+            "access": {"update": {"or": [{"role": "viewer"}, {"role": "manager"}]},
+                       "read": {"or": [{"title": "open"}, {"role": "viewer"}]}},
+            "fields": [{"name": "title", "type": "text",
+                        "access": {"update": {"role": "viewer"}}}]}));
+        let far = |mine: &str, theirs: &str| {
+            lets_through_as_far(&s, &signed_in(mine), &signed_in(theirs), &lookup)
+        };
+        // `title`'s own rule lets viewers in and managers not.
+        assert!(!far("manager", "viewer"));
+        assert!(far("viewer", "manager"));
+        let open = schema(json!({"slug": "notes",
+            "access": {"read": {"or": [{"title": "open"}, {"role": ["viewer", "manager"]}]}},
+            "fields": [{"name": "title", "type": "text"}]}));
+        assert!(lets_through_as_far(
+            &open,
+            &signed_in("manager"),
+            &signed_in("viewer"),
+            &lookup
+        ));
+        // A filter for them and none for you is not as far.
+        assert!(!lets_through_as_far(
+            &open,
+            &signed_in("author"),
+            &signed_in("viewer"),
+            &lookup
+        ));
+        assert!(lets_through_as_far(
+            &open,
+            &signed_in("author"),
+            &signed_in("editor"),
+            &lookup
+        ));
+        // A rule reading the profile: shut to you, it isn't as far, though it's shut to
+        // them too without a profile to read.
+        let teams = schema(json!({"slug": "boards",
+            "access": {"read": {"and": [{"role": "viewer"}, {"team": "$user.team"}]}},
+            "fields": [{"name": "team", "type": "text"}]}));
+        assert!(!lets_through_as_far(
+            &teams,
+            &signed_in("manager"),
+            &signed_in("viewer"),
+            &lookup
+        ));
+        let anyone = schema(json!({"slug": "boards",
+            "access": {"read": {"or": [{"role": "manager"}, {"team": "$user.team"}]}},
+            "fields": [{"name": "team", "type": "text"}]}));
+        assert!(lets_through_as_far(
+            &anyone,
+            &signed_in("manager"),
+            &signed_in("viewer"),
+            &lookup
+        ));
+    }
+
+    #[test]
+    fn a_field_hidden_from_you_is_unwritable_too_unless_its_rule_says() {
+        let f: Field = serde_json::from_value(
+            json!({"name": "reviewNotes", "type": "text", "access": {"read": {"role": "editor"}}}),
+        )
+        .unwrap();
+        let author = signed_in("author");
+        for action in [Action::Create, Action::Update, Action::UpdateGlobal] {
+            assert!(!field_allows(&f, action, &author), "{action:?}");
+            assert!(field_allows(&f, action, &signed_in("editor")), "{action:?}");
+        }
+        let f: Field = serde_json::from_value(json!({"name": "reviewNotes", "type": "text",
+            "access": {"read": {"role": "editor"}, "update": {"role": "author"}}}))
+        .unwrap();
+        assert!(field_allows(&f, Action::Update, &author));
+        assert!(!field_allows(&f, Action::Create, &author));
+    }
+
+    /// A schema whose `hidden` list and `links.url` the viewer can't read.
+    fn partly_hidden() -> CollectionSchema {
+        schema(json!({"slug": "posts", "fields": [
+            {"name": "hidden", "type": "array", "access": {"read": false},
+                "fields": [{"name": "n", "type": "text"}]},
+            {"name": "links", "type": "array", "fields": [
+                {"name": "url", "type": "text", "access": {"read": false}}]},
+            {"name": "tags", "type": "text", "hasMany": true},
+            {"name": "seo", "type": "group", "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "note", "type": "text", "access": {"read": false}}]}
+        ]}))
+    }
+
+    #[test]
+    fn a_nul_beside_only_hidden_errors_is_named_for_what_the_caller_sent() {
+        // `seo.note` is hidden from the viewer, `seo.title` isn't. The NUL is theirs, so
+        // they're told of it, rather than having its absence say something is wrong in
+        // what they can't see; whoever sees the note is told only of the note.
+        let s = partly_hidden();
+        let input = json!({"seo": {"title": "a\u{0}b", "note": 5}});
+        let as_caller = |caller: &Caller| {
+            let visible = |path: &str, doc: &Map<String, Value>| {
+                error_visible(s.data(), path, caller, Some(doc))
+            };
+            let mode = crate::validate::Mode::Full;
+            crate::validate::validate_document_as(mode, s.data(), &input, None, &visible)
+                .unwrap_err()
+        };
+        let e = |path: &str, message: &str| FieldError {
+            path: path.into(),
+            message: message.into(),
+        };
+        assert_eq!(
+            as_caller(&signed_in("viewer")),
+            [e("seo", crate::validate::NUL), hidden_notice()]
+        );
+        let admin = Caller {
+            admin: true,
+            ..signed_in("admin")
+        };
+        assert_eq!(as_caller(&admin), [e("seo.note", "expected text")]);
+    }
+
+    #[test]
+    fn hiding_an_answer_again_says_once_that_a_hidden_field_needs_fixing() {
+        let s = partly_hidden();
+        let viewer = signed_in("viewer");
+        let e = |path: &str| FieldError {
+            path: path.into(),
+            message: "expected text".into(),
+        };
+        // An answer validation already hid, with one more hidden error from elsewhere.
+        let answer = vec![e("tags.0"), hidden_notice(), e("hidden.0.n")];
+        assert_eq!(
+            visible_errors(s.data(), answer, &viewer, None),
+            [e("tags.0"), hidden_notice()]
+        );
+    }
+
+    #[test]
+    fn hiding_an_answer_again_caps_what_the_caller_sees() {
+        let s = partly_hidden();
+        let viewer = signed_in("viewer");
+        let e = |path: String| FieldError {
+            path,
+            message: "doesn't match any document in the related collection".into(),
+        };
+        // Thousands of hidden errors from a check that knew nothing of the caller.
+        let mut answer: Vec<_> = (0..3_000).map(|i| e(format!("links.{i}.url"))).collect();
+        answer.extend((0..2).map(|i| e(format!("tags.{i}"))));
+        let got = visible_errors(s.data(), answer, &viewer, None);
+        assert_eq!(
+            got,
+            [e("tags.0".into()), e("tags.1".into()), hidden_notice()]
+        );
+        let many: Vec<_> = (0..3_000).map(|i| e(format!("tags.{i}"))).collect();
+        let got = visible_errors(s.data(), many, &viewer, None);
+        assert_eq!(got.len(), crate::validate::MAX_ERRORS + 1);
+        assert_eq!(
+            got[crate::validate::MAX_ERRORS].message,
+            "and more errors, not listed"
+        );
+        // Hiding it once more changes nothing.
+        assert_eq!(visible_errors(s.data(), got.clone(), &viewer, None), got);
+    }
+
+    /// A schema whose `hidden` list and `links.url` the viewer can't read, and what
+    /// validating `input` tells the viewer, with how many paths were asked about.
+    fn seen_by_viewer(input: Value) -> (Vec<FieldError>, usize) {
+        let s = partly_hidden();
+        let viewer = signed_in("viewer");
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let visible = |path: &str, doc: &Map<String, Value>| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            error_visible(s.data(), path, &viewer, Some(doc))
+        };
+        let mode = crate::validate::Mode::Full;
+        let got = crate::validate::validate_document_as(mode, s.data(), &input, None, &visible);
+        (got.unwrap_err(), asked.into_inner())
+    }
+
+    fn hidden_notice() -> FieldError {
+        FieldError {
+            path: String::new(),
+            message: crate::validate::HIDDEN_ERRORS.into(),
+        }
+    }
+
+    #[test]
+    fn errors_on_hidden_fields_leave_the_cap_to_those_the_caller_sees() {
+        let (got, _) = seen_by_viewer(json!({
+            "hidden": vec![json!({"n": 1}); 5_000],
+            "links": vec![json!({"url": 1}); 5_000],
+            "tags": [1, 2, 3]
+        }));
+        let tag = |i: usize| FieldError {
+            path: format!("tags.{i}"),
+            message: "expected text".into(),
+        };
+        assert_eq!(got, [tag(0), tag(1), tag(2), hidden_notice()]);
+    }
+
+    #[test]
+    fn errors_the_caller_sees_are_still_capped() {
+        let (got, _) = seen_by_viewer(json!({
+            "hidden": vec![json!({"n": 1}); 5_000],
+            "tags": vec![json!(1); 5_000]
+        }));
+        let max = crate::validate::MAX_ERRORS;
+        assert_eq!(got.len(), max + 2);
+        assert_eq!(got[0].path, "tags.0");
+        assert_eq!(got[max - 1].path, "tags.999");
+        assert_eq!(got[max].path, "");
+        assert_eq!(got[max].message, "and more errors, not listed");
+        assert_eq!(got[max + 1], hidden_notice());
+    }
+
+    #[test]
+    fn bad_markdown_in_hidden_fields_leaves_the_cap_to_what_the_caller_sees() {
+        let s = schema(json!({"slug": "posts", "fields": [
+            {"name": "hidden", "type": "array", "access": {"read": false},
+                "fields": [{"name": "body", "type": "richText"}]},
+            {"name": "body", "type": "richText"}
+        ]}));
+        let viewer = signed_in("viewer");
+        let mut input = json!({"hidden": vec![json!({"body": {"format": 0}}); 5_000],
+            "body": {"format": 0}});
+        let doc = input.as_object().unwrap().clone();
+        let visible = |path: &str| error_visible(s.data(), path, &viewer, Some(&doc));
+        let got = crate::validate::markdown_inputs(s.data(), &mut input, &visible).unwrap_err();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].path, "body");
+        assert_eq!(got[1], hidden_notice());
+    }
+
+    #[test]
+    fn a_body_of_millions_of_hidden_errors_is_checked_in_linear_time() {
+        // About 10 MiB of bad rows, all on fields the viewer can't read, so nothing they see
+        // stops the check early. A list they can't see stops at its first error; one they
+        // can, whose rows hold a field they can't, asks once a row and once for the list.
+        // Steps are the growth check, and the time bound is loose enough for a loaded
+        // debug run.
+        for (input, most) in [
+            (json!({"hidden": vec![json!(1); 5_000_000]}), 2),
+            (
+                json!({"links": vec![json!({"url": 1}); 1_000_000]}),
+                1_000_001,
+            ),
+        ] {
+            let start = std::time::Instant::now();
+            let (got, asked) = seen_by_viewer(input);
+            assert!(start.elapsed() < std::time::Duration::from_secs(20));
+            assert!(asked <= most, "{asked} paths asked about");
+            assert_eq!(got, [hidden_notice()]);
+        }
     }
 }

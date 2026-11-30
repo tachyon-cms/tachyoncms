@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE login_failures SET\n                 failures = GREATEST(failures - 1, 0),\n                 locked_until = CASE WHEN failures - 1 < $3 THEN NULL ELSE locked_until END\n               WHERE user_id = $1 AND client = $2 AND first_failure_at = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5a683a821bb9d2749274e6866d165c221875251863ff94531ec5f6db3c3c546b"
+}

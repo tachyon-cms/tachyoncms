@@ -8,7 +8,7 @@ use sqlx::PgConnection;
 use tachyon_core::access::Compiled;
 use tachyon_core::auth::Action;
 use tachyon_core::query::Filter;
-use tachyon_core::{FOLDERS, FieldError, merged, validate_document_in};
+use tachyon_core::{FOLDERS, FieldError, merged};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::auth::USERS;
@@ -211,7 +211,8 @@ async fn move_one(
         guard.as_ref(),
         |current| {
             access.writes(dc, &patch, Action::Update, Some(current))?;
-            validate_document_in(mode_for(item.copy), dc.schema.data(), &patch, Some(current))
+            access
+                .validate(dc, mode_for(item.copy), &patch, Some(current))
                 .map_err(ApiError::Validation)
                 .and_then(|data| prepare(targets, dc, data))
                 .map_err(|e| {

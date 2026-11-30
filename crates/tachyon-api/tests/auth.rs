@@ -149,12 +149,17 @@ async fn wrong_password_unknown_email_and_lockout_look_the_same(pool: PgPool) {
     );
 }
 
+/// The account's failures from the address a request without connect info comes from.
 async fn failed_logins(pool: &PgPool, email: &str) -> i32 {
-    sqlx::query_scalar("SELECT failed_logins FROM accounts WHERE email = $1")
-        .bind(email)
-        .fetch_one(pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT coalesce(max(f.failures), 0) FROM login_failures f
+         JOIN accounts a ON a.user_id = f.user_id
+         WHERE a.email = $1 AND f.client = '0.0.0.0'",
+    )
+    .bind(email)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -571,4 +576,355 @@ async fn an_https_public_url_turns_on_hsts(pool: PgPool) {
     held.rollback().await.unwrap();
     assert_problem(&res, 503);
     assert_eq!(res.headers["strict-transport-security"], "max-age=31536000");
+}
+
+/// A login as if from `ip`, the socket's peer, with an `X-Forwarded-For` when given.
+async fn login_from(app: &Router, ip: &str, xff: Option<&str>, email: &str, password: &str) -> Res {
+    let peer = std::net::SocketAddr::new(ip.parse().unwrap(), 40_000);
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/api/auth/login")
+        .extension(axum::extract::ConnectInfo(peer));
+    if let Some(xff) = xff {
+        req = req.header("x-forwarded-for", xff);
+    }
+    let body = json!({"email": email, "password": password});
+    send_with(app, req, Some(&body.to_string())).await
+}
+
+/// The API with `lockout_attempts` set, so the ceilings (ten and twenty times it) are cheap
+/// to reach.
+async fn with_attempts(pool: PgPool, attempts: i32) -> Router {
+    let options = tachyon_api::Options {
+        auth: tachyon_api::auth::AuthConfig {
+            lockout_attempts: attempts,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    tachyon_api::router_with(pool, options).await.unwrap()
+}
+
+const ADMIN: &str = "admin@example.com";
+const WRONG: &str = "not the right password";
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_lockout_from_one_address_doesnt_lock_out_the_owner_elsewhere(pool: PgPool) {
+    let app = tachyon_api::router(pool).await.unwrap();
+    setup(&app).await;
+    for _ in 0..5 {
+        assert_problem(
+            &login_from(&app, "203.0.113.1", None, ADMIN, WRONG).await,
+            401,
+        );
+    }
+    assert_problem(
+        &login_from(&app, "203.0.113.1", None, ADMIN, PASSWORD).await,
+        401,
+    );
+    let elsewhere = login_from(&app, "198.51.100.7", None, ADMIN, PASSWORD).await;
+    assert_eq!(elsewhere.status, 200, "{}", elsewhere.json);
+    // The same address written as IPv4-mapped IPv6 is the same client.
+    assert_problem(
+        &login_from(&app, "::ffff:203.0.113.1", None, ADMIN, PASSWORD).await,
+        401,
+    );
+    // IPv6 counts by /64: another address in it is the same client, the next /64 isn't.
+    for i in 1..=5 {
+        login_from(&app, &format!("2001:db8:1:2::{i}"), None, ADMIN, WRONG).await;
+    }
+    assert_problem(
+        &login_from(&app, "2001:db8:1:2::99", None, ADMIN, PASSWORD).await,
+        401,
+    );
+    assert_eq!(
+        login_from(&app, "2001:db8:1:3::1", None, ADMIN, PASSWORD)
+            .await
+            .status,
+        200
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn wrong_passwords_from_many_addresses_lock_the_account_for_everyone(pool: PgPool) {
+    let app = with_attempts(pool, 1).await;
+    setup(&app).await;
+    // The ceiling is ten times lockout_attempts, across every address.
+    for i in 0..9 {
+        login_from(&app, &format!("203.0.113.{i}"), None, ADMIN, WRONG).await;
+    }
+    assert_eq!(
+        login_from(&app, "198.51.100.1", None, ADMIN, PASSWORD)
+            .await
+            .status,
+        200
+    );
+    for i in 10..20 {
+        login_from(&app, &format!("203.0.113.{i}"), None, ADMIN, WRONG).await;
+    }
+    let locked = login_from(&app, "198.51.100.2", None, ADMIN, PASSWORD).await;
+    assert_problem(&locked, 401);
+    assert_eq!(locked.json["detail"], "Email or password is wrong.");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn one_address_failing_on_many_accounts_is_told_to_wait(pool: PgPool) {
+    let app = with_attempts(pool, 1).await;
+    setup(&app).await;
+    let session = cookie(&login_from(&app, "198.51.100.1", None, ADMIN, PASSWORD).await);
+    // Twenty times lockout_attempts from one address, unknown emails counted too.
+    for i in 0..20 {
+        let res = login_from(
+            &app,
+            "203.0.113.5",
+            None,
+            &format!("u{i}@example.com"),
+            WRONG,
+        )
+        .await;
+        assert_problem(&res, 401);
+    }
+    for email in ["someone@example.com", ADMIN] {
+        let res = login_from(&app, "203.0.113.5", None, email, PASSWORD).await;
+        assert_problem(&res, 429);
+        let wait: u64 = res.headers["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=15 * 60).contains(&wait), "{wait}");
+    }
+    // A current password checked from that address is turned away the same way.
+    let peer = std::net::SocketAddr::new("203.0.113.5".parse().unwrap(), 1);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/auth/password")
+        .header("cookie", session)
+        .header("origin", ORIGIN)
+        .extension(axum::extract::ConnectInfo(peer));
+    let body = json!({"current": PASSWORD, "new": "another long passphrase"});
+    assert_problem(&send_with(&app, req, Some(&body.to_string())).await, 429);
+    // Other addresses aren't held up.
+    assert_eq!(
+        login_from(&app, "198.51.100.1", None, ADMIN, PASSWORD)
+            .await
+            .status,
+        200
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_locked_account_and_an_unknown_email_reach_the_429_together(pool: PgPool) {
+    let app = with_attempts(pool, 1).await;
+    setup(&app).await;
+    // How many wrong passwords on `email` from `ip` until the client is told to wait.
+    let until_429 = |ip: &'static str, email: &'static str| {
+        let app = app.clone();
+        async move {
+            for n in 1..=30 {
+                if login_from(&app, ip, None, email, WRONG).await.status == 429 {
+                    return n;
+                }
+            }
+            panic!("no 429 from {ip}");
+        }
+    };
+    // The account locks for 203.0.113.1 at its first wrong password; the attempts after
+    // it still count toward the client's ceiling, as an unknown email's do, so the 429
+    // says nothing about which emails have accounts.
+    let known = until_429("203.0.113.1", ADMIN).await;
+    let unknown = until_429("203.0.113.2", "nobody@example.com").await;
+    assert_eq!(known, unknown);
+    assert_eq!(known, 21);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_owner_signs_in_through_an_account_wide_lock_from_a_signed_in_client(pool: PgPool) {
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    setup(&app).await;
+    // The owner is signed in at home (a /64), and on a network written as IPv4-mapped.
+    let home = login_from(&app, "2001:db8:aa:ff::7", None, ADMIN, PASSWORD).await;
+    assert_eq!(home.status, 200, "{}", home.json);
+    let mapped = login_from(&app, "::ffff:198.51.100.20", None, ADMIN, PASSWORD).await;
+    assert_eq!(mapped.status, 200, "{}", mapped.json);
+    // And was, until that session ran out, at another address.
+    login_from(&app, "198.51.100.9", None, ADMIN, PASSWORD).await;
+    sqlx::query("UPDATE sessions SET expires_at = now() WHERE ip = '198.51.100.9'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Five wrong passwords from each of ten /64s in one /48 lock the account for everyone.
+    for i in 1..=10 {
+        for _ in 0..5 {
+            login_from(&app, &format!("2001:db8:aa:{i}::1"), None, ADMIN, WRONG).await;
+        }
+    }
+    for fresh in ["2001:db8:bb::1", "198.51.100.9"] {
+        assert_problem(&login_from(&app, fresh, None, ADMIN, PASSWORD).await, 401);
+    }
+    // Clients with a live session are judged on their own failures alone.
+    for owner in ["2001:db8:aa:ff::8", "198.51.100.20"] {
+        let res = login_from(&app, owner, None, ADMIN, PASSWORD).await;
+        assert_eq!(res.status, 200, "{owner}: {}", res.json);
+    }
+    // Its own wrong passwords still lock it.
+    for _ in 0..5 {
+        login_from(&app, "2001:db8:aa:ff::8", None, ADMIN, WRONG).await;
+    }
+    let res = login_from(&app, "2001:db8:aa:ff::8", None, ADMIN, PASSWORD).await;
+    assert_problem(&res, 401);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn only_the_accounts_own_live_sessions_pass_its_lock_for_everyone(pool: PgPool) {
+    let app = with_attempts(pool.clone(), 1).await;
+    let admin = setup(&app).await.json["id"].as_str().unwrap().to_owned();
+    common::add_user(&pool, "ed@example.com", "editor").await;
+    // Someone else signed in at one address; the owner idle too long at another, and
+    // signed in at a third.
+    let ed = login_from(&app, "198.51.100.30", None, "ed@example.com", PASSWORD).await;
+    assert_eq!(ed.status, 200, "{}", ed.json);
+    for ip in ["198.51.100.40", "198.51.100.50"] {
+        assert_eq!(
+            login_from(&app, ip, None, ADMIN, PASSWORD).await.status,
+            200
+        );
+    }
+    sqlx::query(
+        "UPDATE sessions SET last_seen_at = now() - interval '8 days' WHERE ip = '198.51.100.40'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Ten wrong from ten addresses lock the account for everyone.
+    for i in 0..10 {
+        login_from(&app, &format!("203.0.113.{i}"), None, ADMIN, WRONG).await;
+    }
+    for ip in ["198.51.100.30", "198.51.100.40"] {
+        let res = login_from(&app, ip, None, ADMIN, PASSWORD).await;
+        assert_problem(&res, 401);
+    }
+    // The owner's own wrong password at its signed-in address leaves the lock as it was.
+    let everyone = || {
+        sqlx::query_as::<_, (i32, Option<time::OffsetDateTime>)>(
+            "SELECT failures, locked_until FROM login_failures
+             WHERE user_id = $1::uuid AND client = ''",
+        )
+        .bind(&admin)
+        .fetch_one(&pool)
+    };
+    let before = everyone().await.unwrap();
+    assert_problem(
+        &login_from(&app, "198.51.100.50", None, ADMIN, WRONG).await,
+        401,
+    );
+    assert_eq!(everyone().await.unwrap(), before);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_forwarded_for_from_an_untrusted_peer_is_ignored(pool: PgPool) {
+    let app = tachyon_api::router(pool).await.unwrap();
+    setup(&app).await;
+    for i in 0..5 {
+        let spoof = format!("198.51.100.{i}");
+        login_from(&app, "203.0.113.1", Some(&spoof), ADMIN, WRONG).await;
+    }
+    let res = login_from(&app, "203.0.113.1", Some("198.51.100.200"), ADMIN, PASSWORD).await;
+    assert_problem(&res, 401);
+    assert_eq!(
+        login_from(&app, "203.0.113.2", None, ADMIN, PASSWORD)
+            .await
+            .status,
+        200
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn behind_a_trusted_proxy_the_client_is_the_hop_it_heard_from(pool: PgPool) {
+    let options = tachyon_api::Options {
+        auth: tachyon_api::auth::AuthConfig {
+            trusted_proxies: vec!["10.0.0.0/8".parse().unwrap()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let app = tachyon_api::router_with(pool, options).await.unwrap();
+    setup(&app).await;
+    // Whatever the client wrote on the left, the proxy appended the address it heard from.
+    for _ in 0..5 {
+        let xff = Some("6.6.6.6, 203.0.113.9");
+        login_from(&app, "10.0.0.1", xff, ADMIN, WRONG).await;
+    }
+    for (peer, xff) in [
+        ("10.0.0.2", Some("203.0.113.9")),
+        ("10.0.0.1", Some("198.51.100.1, 203.0.113.9, 10.0.0.3")),
+        ("203.0.113.9", None),
+    ] {
+        let res = login_from(&app, peer, xff, ADMIN, PASSWORD).await;
+        assert_problem(&res, 401);
+    }
+    // 203.0.113.9 spoofed on the left is just a claim; the client is 198.51.100.1.
+    let res = login_from(
+        &app,
+        "10.0.0.1",
+        Some("203.0.113.9, 198.51.100.1"),
+        ADMIN,
+        PASSWORD,
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // The session records the client's address, not the proxy's.
+    let sessions = as_cookie(&app, &cookie(&res), "GET", "/api/auth/sessions", None).await;
+    assert_eq!(
+        sessions.json["docs"][0]["ip"], "198.51.100.1",
+        "{}",
+        sessions.json
+    );
+}
+
+/// Logins on `email` from `peers`, all at once; how many came back 401 (not turned away
+/// with a 429, whether busy or for the client's failures).
+async fn all_at_once(app: &Router, peers: &[String], emails: &[String]) -> usize {
+    let tries = peers.iter().zip(emails).map(|(peer, email)| {
+        let app = app.clone();
+        async move { login_from(&app, peer, None, email, WRONG).await }
+    });
+    let mut refused = 0;
+    for res in futures_util::future::join_all(tries).await {
+        if res.status == 429 {
+            assert_problem(&res, 429);
+        } else {
+            assert_problem(&res, 401);
+            refused += 1;
+        }
+    }
+    refused
+}
+
+async fn failures(pool: &PgPool, user_id: &str, client: &str) -> i32 {
+    sqlx::query_scalar(
+        "SELECT coalesce(max(failures), 0) FROM login_failures
+         WHERE user_id = $1::uuid AND client = $2",
+    )
+    .bind(user_id)
+    .bind(client)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn parallel_logins_get_no_more_checks_than_the_ceilings_allow(pool: PgPool) {
+    let app = with_attempts(pool.clone(), 1).await;
+    let admin = setup(&app).await.json["id"].as_str().unwrap().to_owned();
+    // On one account from thirty addresses: at most ten counted, the ceiling.
+    let peers: Vec<String> = (0..30).map(|i| format!("203.0.113.{i}")).collect();
+    let refused = all_at_once(&app, &peers, &vec![ADMIN.to_owned(); 30]).await;
+    assert_eq!(failures(&pool, &admin, "").await, refused.min(10) as i32);
+    // From one address on forty unknown emails: each counted one a 401, at most twenty.
+    let nil = "00000000-0000-0000-0000-000000000000";
+    let emails: Vec<String> = (0..40).map(|i| format!("u{i}@example.com")).collect();
+    let refused = all_at_once(&app, &vec!["192.0.2.1".to_owned(); 40], &emails).await;
+    assert!(refused <= 20, "{refused}");
+    assert_eq!(failures(&pool, nil, "192.0.2.1").await, refused as i32);
 }

@@ -95,8 +95,6 @@ pub struct Account {
     pub email: String,
     pub role: String,
     pub password_hash: String,
-    /// Too many recent failed logins.
-    pub locked: bool,
 }
 
 /// Who a session or key belongs to, and what their role lets them do.
@@ -287,8 +285,7 @@ pub async fn create_account_with(
 pub async fn account_by_email(pool: &PgPool, email: &str) -> Result<Option<Account>, DbError> {
     Ok(sqlx::query_as!(
         Account,
-        r#"SELECT a.user_id, a.email, a.role, a.password_hash,
-                  (a.locked_until IS NOT NULL AND a.locked_until > now()) AS "locked!"
+        r#"SELECT a.user_id, a.email, a.role, a.password_hash
            FROM accounts a JOIN documents d ON d.id = a.user_id
            WHERE a.tenant_id = $1 AND lower(a.email) = lower($2) AND d.deleted_at IS NULL"#,
         DEFAULT_TENANT,
@@ -301,8 +298,7 @@ pub async fn account_by_email(pool: &PgPool, email: &str) -> Result<Option<Accou
 pub async fn account(pool: &PgPool, user_id: Uuid) -> Result<Option<Account>, DbError> {
     Ok(sqlx::query_as!(
         Account,
-        r#"SELECT a.user_id, a.email, a.role, a.password_hash,
-                  (a.locked_until IS NOT NULL AND a.locked_until > now()) AS "locked!"
+        r#"SELECT a.user_id, a.email, a.role, a.password_hash
            FROM accounts a JOIN documents d ON d.id = a.user_id
            WHERE a.tenant_id = $1 AND a.user_id = $2 AND d.deleted_at IS NULL"#,
         DEFAULT_TENANT,
@@ -329,38 +325,219 @@ pub async fn emails_and_roles(
     .collect())
 }
 
-/// Counts a password attempt before it's checked, so parallel tries can't all get a check
-/// in before the first failure lands. Enough within the window lock the account until
-/// `limits.lockout` has passed; the attempt that reaches the limit is still checked, and a
-/// right password clears the count (`reset_failures`). False while the account is locked:
-/// that attempt is neither counted nor to be checked.
-pub async fn count_attempt(pool: &PgPool, user_id: Uuid, limits: &Limits) -> Result<bool, DbError> {
-    // One statement, so concurrent attempts queue on the row and each sees the last's count.
-    Ok(sqlx::query_scalar!(
-        r#"UPDATE accounts SET
-             failed_logins = CASE WHEN first_failure_at > now() - make_interval(secs => $2)
-                                  THEN failed_logins + 1 ELSE 1 END,
-             first_failure_at = CASE WHEN first_failure_at > now() - make_interval(secs => $2)
-                                     THEN first_failure_at ELSE now() END,
-             locked_until = CASE WHEN (CASE WHEN first_failure_at > now() - make_interval(secs => $2)
-                                            THEN failed_logins + 1 ELSE 1 END) >= $3
-                                 THEN now() + make_interval(secs => $4) ELSE locked_until END
-           WHERE user_id = $1 AND (locked_until IS NULL OR locked_until <= now())
-           RETURNING user_id"#,
-        user_id,
-        secs(limits.window),
-        limits.attempts,
-        secs(limits.lockout),
-    )
-    .fetch_optional(pool)
-    .await?
-    .is_some())
+/// What counting a password attempt found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attempt {
+    /// Counted: check the password, and if it's right, hand this to `reset_failures`.
+    Counted(Counted),
+    /// The account is locked, for this client or for everyone. Not to be checked, and
+    /// counted only toward the client's total, as an unknown email is, so the client's
+    /// 429 comes no sooner or later for an email that has an account.
+    Locked,
+    /// This client failed on too many accounts; it may try again after this many seconds.
+    /// Neither counted nor to be checked.
+    ClientLocked(u64),
 }
 
-pub async fn reset_failures(pool: &PgPool, user_id: Uuid) -> Result<(), DbError> {
+/// Where a counted attempt landed: the window its client's and its account's totals were
+/// in, so taking it back never takes a failure from a later window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counted {
+    client_since: OffsetDateTime,
+    /// `None` for an unknown email, which has no account total.
+    account_since: Option<OffsetDateTime>,
+}
+
+/// The rows an attempt by `client` on `user_id` counts in, each with the failures that
+/// lock it: the client on every account (nil user), the account from every client (empty
+/// client), then the account from this client. Every attempt takes them in this order,
+/// which is also their primary key's, so two attempts can't deadlock.
+fn failure_rows(user_id: Option<Uuid>, client: &str, limits: &Limits) -> Vec<(Uuid, String, i32)> {
+    let mut rows = vec![(
+        Uuid::nil(),
+        client.to_owned(),
+        limits.attempts.saturating_mul(20),
+    )];
+    if let Some(id) = user_id {
+        rows.push((id, String::new(), limits.attempts.saturating_mul(10)));
+        rows.push((id, client.to_owned(), limits.attempts));
+    }
+    rows
+}
+
+/// Counts a password attempt by `client` (an IPv4 address or IPv6 /64, never empty) before
+/// it's checked, so parallel tries can't all get a check in before the first failure lands.
+/// Within the window, `limits.attempts` failures lock the account for that client, ten
+/// times as many from every client lock it for everyone, and twenty times as many from one
+/// client on any accounts lock that client out, each until `limits.lockout` has passed. An
+/// unknown email (`None`) and an attempt on a locked account count only toward the
+/// client's. A client with a live session on the account (by its recorded address, matched
+/// as `client` is) isn't held back by the lock for everyone. The attempt that reaches a
+/// limit is still checked, and a right password takes its count back (`reset_failures`).
+pub async fn count_attempt(
+    pool: &PgPool,
+    user_id: Option<Uuid>,
+    client: &str,
+    limits: &Limits,
+) -> Result<Attempt, DbError> {
+    let rows = failure_rows(user_id, client, limits);
+    let users: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
+    let clients: Vec<String> = rows.iter().map(|r| r.1.clone()).collect();
+    let ceilings: Vec<i32> = rows.iter().map(|r| r.2).collect();
+    let mut tx = pool.begin().await?;
+    // Takes each row in order, made if it's new, so concurrent attempts queue on them and
+    // each sees the last's counts. An attempt the client is locked out of rolls back, so
+    // it isn't counted anywhere.
+    let found = sqlx::query!(
+        r#"INSERT INTO login_failures AS f (user_id, client)
+           SELECT user_id, client FROM unnest($1::uuid[], $2::text[])
+                  WITH ORDINALITY AS t(user_id, client, n)
+           ORDER BY n
+           ON CONFLICT (user_id, client) DO UPDATE SET failures = f.failures
+           RETURNING f.user_id, f.client,
+                     COALESCE(f.locked_until > now(), false) AS "locked!",
+                     ceil(extract(epoch FROM f.locked_until - now()))::bigint AS wait,
+                     -- Whether this client has a live session on the account: one it got
+                     -- with the right password, from the same address (or IPv6 /64).
+                     COALESCE(f.client = '' AND EXISTS (
+                       SELECT 1 FROM sessions s
+                       WHERE s.user_id = f.user_id AND s.ip IS NOT NULL
+                         AND s.expires_at > now()
+                         AND s.last_seen_at > now() - make_interval(secs => $4)
+                         AND s.ip <<= $3::text::cidr), false) AS "signed_in!""#,
+        &users,
+        &clients,
+        client,
+        secs(limits.idle),
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    if let Some(row) = found.iter().find(|r| r.locked && r.user_id.is_nil()) {
+        let wait = row.wait.unwrap_or(1).max(1);
+        return Ok(Attempt::ClientLocked(wait as u64));
+    }
+    // The account locked for everyone doesn't hold back a client the owner is signed in
+    // from: that's how ten addresses would otherwise lock the owner out everywhere. Its
+    // own failures still lock it, and it isn't counted on the locked total.
+    let passed = |user: Uuid, client: &str| {
+        found
+            .iter()
+            .any(|r| r.user_id == user && r.client == client && r.locked && r.signed_in)
+    };
+    let locked = found
+        .iter()
+        .any(|r| r.locked && !passed(r.user_id, &r.client));
+    // Locked for the account: only the client's row, the first, is counted.
+    let keep: Vec<usize> = (0..rows.len())
+        .filter(|&i| i == 0 || (!locked && !passed(users[i], &clients[i])))
+        .collect();
+    let users: Vec<Uuid> = keep.iter().map(|&i| users[i]).collect();
+    let ceilings: Vec<i32> = keep.iter().map(|&i| ceilings[i]).collect();
+    let clients: Vec<String> = keep.iter().map(|&i| clients[i].clone()).collect();
+    let counted = sqlx::query!(
+        r#"UPDATE login_failures AS f SET
+             failures = CASE WHEN f.first_failure_at > now() - make_interval(secs => $4)
+                             THEN f.failures + 1 ELSE 1 END,
+             first_failure_at = CASE WHEN f.first_failure_at > now() - make_interval(secs => $4)
+                                     THEN f.first_failure_at ELSE now() END,
+             locked_until = CASE WHEN (CASE WHEN f.first_failure_at > now() - make_interval(secs => $4)
+                                            THEN f.failures + 1 ELSE 1 END) >= t.ceiling
+                                 THEN now() + make_interval(secs => $5) ELSE f.locked_until END
+           FROM unnest($1::uuid[], $2::text[], $3::int[]) AS t(user_id, client, ceiling)
+           WHERE f.user_id = t.user_id AND f.client = t.client
+           RETURNING f.user_id, f.client, f.first_failure_at"#,
+        &users,
+        &clients,
+        &ceilings,
+        secs(limits.window),
+        secs(limits.lockout),
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if locked {
+        return Ok(Attempt::Locked);
+    }
+    let since = |user: Uuid, client: &str| {
+        counted
+            .iter()
+            .find(|r| r.user_id == user && r.client == client)
+            .map(|r| r.first_failure_at)
+    };
+    Ok(Attempt::Counted(Counted {
+        client_since: since(Uuid::nil(), client).expect("the client's row is counted"),
+        account_since: user_id.and_then(|id| since(id, "")),
+    }))
+}
+
+/// Deletes failure counts whose window and lock have both passed, `DEAD_SESSIONS_PER_RUN`
+/// at a time until none are left: anyone can make them, from as many addresses as they
+/// have, so a run has to keep up. Returns how many went.
+pub async fn delete_old_failures(pool: &PgPool, limits: &Limits) -> Result<u64, DbError> {
+    let mut gone = 0;
+    loop {
+        // A row an attempt holds is passed over, never waited on: the attempt takes its
+        // rows in key order and this doesn't, so waiting could deadlock with it. The
+        // condition again outside the limit keeps a row counted again meanwhile.
+        let done = sqlx::query!(
+            r#"DELETE FROM login_failures
+               WHERE (user_id, client) IN (
+                       SELECT user_id, client FROM login_failures
+                       WHERE first_failure_at <= now() - make_interval(secs => $1)
+                         AND (locked_until IS NULL OR locked_until <= now())
+                       LIMIT $2
+                       FOR UPDATE SKIP LOCKED)
+                 AND first_failure_at <= now() - make_interval(secs => $1)
+                 AND (locked_until IS NULL OR locked_until <= now())"#,
+            secs(limits.window),
+            DEAD_SESSIONS_PER_RUN,
+        )
+        .execute(pool)
+        .await?
+        .rows_affected();
+        gone += done;
+        if done < DEAD_SESSIONS_PER_RUN as u64 {
+            return Ok(gone);
+        }
+    }
+}
+
+/// After a right password: takes the attempt's count back off the client's and the
+/// account's totals, lifting a lock it set, and clears the account's failures from
+/// `client`. Only failures count toward the totals, so a busy office behind one address
+/// signing in all day is never locked out. A total whose window has rolled over since
+/// `counted` is left alone: the attempt's count went with the old window.
+pub async fn reset_failures(
+    pool: &PgPool,
+    user_id: Uuid,
+    client: &str,
+    limits: &Limits,
+    counted: Counted,
+) -> Result<(), DbError> {
+    let [all, account, pair] = <[_; 3]>::try_from(failure_rows(Some(user_id), client, limits))
+        .expect("three rows for an account");
+    let windows = [Some(counted.client_since), counted.account_since];
+    // One row a statement, outside a transaction, so this never holds a row while it waits
+    // for another.
+    for ((user_id, client, ceiling), since) in [all, account].into_iter().zip(windows) {
+        let Some(since) = since else { continue };
+        sqlx::query!(
+            r#"UPDATE login_failures SET
+                 failures = GREATEST(failures - 1, 0),
+                 locked_until = CASE WHEN failures - 1 < $3 THEN NULL ELSE locked_until END
+               WHERE user_id = $1 AND client = $2 AND first_failure_at = $4"#,
+            user_id,
+            client,
+            ceiling,
+            since,
+        )
+        .execute(pool)
+        .await?;
+    }
     sqlx::query!(
-        "UPDATE accounts SET failed_logins = 0, first_failure_at = NULL, locked_until = NULL WHERE user_id = $1",
-        user_id,
+        "DELETE FROM login_failures WHERE user_id = $1 AND client = $2",
+        pair.0,
+        pair.1,
     )
     .execute(pool)
     .await?;
@@ -403,10 +580,13 @@ pub async fn set_email(
     Ok(())
 }
 
-/// Starts a session that ends after `limits.absolute` at the latest. Returns its ID.
+/// Starts a session, only while the account's password is still `password_hash`, the one
+/// just checked: a change committed since then (which ends every session) wins, and
+/// `NotFound` says so. The account row is share-locked, so a change mid-way waits or is seen.
 pub async fn create_session(
     pool: &PgPool,
     user_id: Uuid,
+    password_hash: &str,
     token_hash: &[u8],
     limits: &Limits,
     user_agent: Option<&str>,
@@ -414,9 +594,11 @@ pub async fn create_session(
 ) -> Result<Uuid, DbError> {
     let id = Uuid::now_v7();
     let user_agent = user_agent.map(|ua| ua.chars().take(256).collect::<String>());
-    sqlx::query!(
+    let made = sqlx::query!(
         r#"INSERT INTO sessions (id, tenant_id, user_id, token_hash, expires_at, user_agent, ip)
-           VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5), $6, $7)"#,
+           SELECT $1, $2, user_id, $4, now() + make_interval(secs => $5), $6, $7::text::inet
+           FROM accounts WHERE tenant_id = $2 AND user_id = $3 AND password_hash = $8
+           FOR SHARE"#,
         id,
         DEFAULT_TENANT,
         user_id,
@@ -424,9 +606,13 @@ pub async fn create_session(
         secs(limits.absolute),
         user_agent,
         ip,
+        password_hash,
     )
     .execute(pool)
     .await?;
+    if made.rows_affected() == 0 {
+        return Err(DbError::NotFound);
+    }
     Ok(id)
 }
 
@@ -538,7 +724,7 @@ pub async fn list_sessions(
 ) -> Result<Vec<SessionInfo>, DbError> {
     Ok(sqlx::query_as!(
         SessionInfo,
-        r#"SELECT id, created_at, last_seen_at, expires_at, user_agent, ip
+        r#"SELECT id, created_at, last_seen_at, expires_at, user_agent, host(ip) AS ip
            FROM sessions WHERE user_id = $1 AND expires_at > now()
              AND last_seen_at > now() - make_interval(secs => $2)
            ORDER BY last_seen_at DESC"#,
@@ -594,6 +780,19 @@ pub(crate) async fn before_removing(conn: &mut PgConnection, id: Uuid) -> Result
 
 /// Changes a user's role, never leaving the install without an Admin. Run it in a
 /// transaction, so the check and the change hold together.
+/// The role of account `user_id`, its row locked until `conn`'s transaction ends, so the
+/// role judged is the one the transaction's changes land on.
+pub async fn role_locked(conn: &mut PgConnection, user_id: Uuid) -> Result<String, DbError> {
+    sqlx::query_scalar!(
+        "SELECT role FROM accounts WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE",
+        DEFAULT_TENANT,
+        user_id,
+    )
+    .fetch_optional(conn)
+    .await?
+    .ok_or(DbError::NotFound)
+}
+
 pub async fn set_role(conn: &mut PgConnection, user_id: Uuid, role: &str) -> Result<(), DbError> {
     guard_last_admin(&mut *conn, user_id, Some(role)).await?;
     let done = sqlx::query!(
@@ -705,6 +904,24 @@ pub(crate) async fn check_rule_roles(
     }
 }
 
+/// The slug of the first schema whose access rules name `role`, if any does.
+pub async fn rules_naming(
+    db: impl sqlx::PgExecutor<'_>,
+    role: &str,
+) -> Result<Option<String>, DbError> {
+    let schemas = sqlx::query_scalar!(
+        r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections
+           WHERE tenant_id = $1 ORDER BY slug"#,
+        DEFAULT_TENANT,
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(schemas
+        .into_iter()
+        .find(|s| tachyon_core::access::named_roles(s).contains(role))
+        .map(|s| s.0.slug))
+}
+
 /// Removes a custom role nobody has and no access rule names.
 pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
@@ -734,20 +951,9 @@ pub async fn role_delete(pool: &PgPool, slug: &str) -> Result<(), DbError> {
             "Some users have the role `{slug}`. Give them another role first."
         )));
     }
-    let schemas = sqlx::query_scalar!(
-        r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections
-           WHERE tenant_id = $1 ORDER BY slug"#,
-        DEFAULT_TENANT,
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    if let Some(s) = schemas
-        .iter()
-        .find(|s| tachyon_core::access::named_roles(s).contains(slug))
-    {
+    if let Some(s) = rules_naming(&mut *tx, slug).await? {
         return Err(DbError::Refused(format!(
-            "access rules in {} name the role `{slug}`; change them first",
-            s.slug
+            "access rules in {s} name the role `{slug}`; change them first"
         )));
     }
     sqlx::query!(
