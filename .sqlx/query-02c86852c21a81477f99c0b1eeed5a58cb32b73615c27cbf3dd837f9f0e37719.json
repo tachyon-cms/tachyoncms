@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM login_failures\n               WHERE (user_id, client) IN (\n                       SELECT user_id, client FROM login_failures\n                       WHERE first_failure_at <= now() - make_interval(secs => $1)\n                         AND (locked_until IS NULL OR locked_until <= now())\n                       LIMIT $2\n                       FOR UPDATE SKIP LOCKED)\n                 AND first_failure_at <= now() - make_interval(secs => $1)\n                 AND (locked_until IS NULL OR locked_until <= now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Float8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "02c86852c21a81477f99c0b1eeed5a58cb32b73615c27cbf3dd837f9f0e37719"
+}

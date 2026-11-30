@@ -8,11 +8,11 @@ use axum::Json;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
 use serde_json::{Map, Value, json};
+use tachyon_core::CollectionKind;
 use tachyon_core::auth::Action;
 use tachyon_core::history::diff_documents;
 use tachyon_core::uploads::SERVER_SET;
 use tachyon_core::validate::Mode;
-use tachyon_core::{CollectionKind, validate_document_in};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
@@ -115,7 +115,8 @@ async fn publish_doc(
         guard.owner,
     )
     .await?;
-    let prepared = validate_document_in(Mode::Full, c.schema.data(), &json!({}), Some(&draft))
+    let prepared = access
+        .validate(c, Mode::Full, &json!({}), Some(&draft))
         .map_err(ApiError::Validation)
         .and_then(|data| prepare(&targets, c, data))
         .map_err(|e| access.hide(c, e, Some(&draft)))?;
@@ -316,22 +317,23 @@ async fn restore_version(
         }
         let next = restored(access, c, action, &data, current);
         // Replaces the copy whole: what the version lacks, the copy loses.
-        validate_document_in(
-            mode_for(copy),
-            c.schema.data(),
-            &Value::Object(next.clone()),
-            Some(&nothing),
-        )
-        .map_err(ApiError::Validation)
-        .and_then(|data| prepare(&targets, c, data))
-        .map(|mut p| {
-            // The version's file comes back, so what describes it does too, as stored.
-            keep_server_set(c, &data, &mut p.data);
-            Prepared { file, ..p }
-        })
-        .map_err(|e| access.hide(c, e, Some(&next)))
+        access
+            .validate(
+                c,
+                mode_for(copy),
+                &Value::Object(next.clone()),
+                Some(&nothing),
+            )
+            .map_err(ApiError::Validation)
+            .and_then(|data| prepare(&targets, c, data))
+            .map(|mut p| {
+                // The version's file comes back, so what describes it does too, as stored.
+                keep_server_set(c, &data, &mut p.data);
+                Prepared { file, ..p }
+            })
+            .map_err(|e| access.hide(c, e, Some(&next)))
     };
-    let vouched = check_links(state, access, &apply(&stored)?, &link_ids(c, &stored)).await?;
+    let vouched = check_links(state, access, c, &apply(&stored)?, &link_ids(c, &stored)).await?;
     let actor = access.actor(action, c);
     // The version's file comes back under a free name, as a trash restore's does: a write
     // that renames its sizes is rolled back, their objects copied with nothing locked, and
@@ -349,7 +351,7 @@ async fn restore_version(
             guard.as_ref(),
             |current| {
                 let next = apply(current)?;
-                vouched_links(&next, &link_ids(c, current), &vouched)?;
+                vouched_links(access, c, &next, &link_ids(c, current), &vouched)?;
                 Ok(next)
             },
         )

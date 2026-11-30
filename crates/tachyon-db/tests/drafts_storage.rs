@@ -24,6 +24,24 @@ fn fields(relation_to: Value) -> Value {
     ])
 }
 
+/// The links to `id` from posts held in `copies`, as references show them to someone who
+/// may read every post in those copies.
+async fn refs(pool: &PgPool, s: &Seed, id: Uuid, copies: &[DocCopy]) -> Vec<documents::Reference> {
+    let map = |copy| match copies.contains(&copy) {
+        true => HashMap::from([(s.posts, readable(copy, None))]),
+        false => HashMap::new(),
+    };
+    let (published, drafts) = (map(DocCopy::Published), map(DocCopy::Draft));
+    let read = query::LinkReads {
+        published: &published,
+        drafts: &drafts,
+    };
+    query::references_readable(pool, id, &read, &[], 100, 0)
+        .await
+        .unwrap()
+        .0
+}
+
 struct Seed {
     authors: Uuid,
     posts: Uuid,
@@ -168,9 +186,7 @@ async fn relations_are_kept_per_copy(pool: PgPool) {
             ("published".into(), "author".into(), s.ann)
         ]
     );
-    let refs = documents::references(&pool, s.ann, &[DocCopy::Published, DocCopy::Draft])
-        .await
-        .unwrap();
+    let refs = refs(&pool, &s, s.ann, &[DocCopy::Published, DocCopy::Draft]).await;
     let seen: Vec<(Uuid, &str, DocCopy)> = refs
         .iter()
         .map(|r| (r.id, r.path.as_str(), r.copy))
@@ -824,17 +840,16 @@ async fn draft_reads_follow_draft_links(pool: PgPool) {
         refs.iter().map(|r| (r.id, r.copy)).collect()
     };
     assert_eq!(
-        seen(documents::references(&pool, s.ann, &both).await.unwrap()),
+        seen(refs(&pool, &s, s.ann, &both).await),
         vec![(a, DocCopy::Draft)]
     );
     assert_eq!(
-        seen(documents::references(&pool, s.bob, &both).await.unwrap()),
+        seen(refs(&pool, &s, s.bob, &both).await),
         vec![(a, DocCopy::Published)]
     );
     assert!(
-        documents::references(&pool, s.ann, &[DocCopy::Published])
+        refs(&pool, &s, s.ann, &[DocCopy::Published])
             .await
-            .unwrap()
             .is_empty()
     );
     // Delete protection still counts the draft's link.

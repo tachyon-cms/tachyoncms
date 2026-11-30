@@ -89,54 +89,229 @@ async fn accounts_are_unique_by_lowercased_email(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn failures_lock_after_five_in_the_window(pool: PgPool) {
+    use auth::Attempt::{Counted, Locked};
     let id = account(&pool, "a@b.co", "editor").await;
-    for _ in 0..4 {
-        assert!(auth::count_attempt(&pool, id, &limits()).await.unwrap());
+    let count = |user: Option<Uuid>, client: &'static str| {
+        let pool = pool.clone();
+        async move {
+            auth::count_attempt(&pool, user, client, &limits())
+                .await
+                .unwrap()
+        }
+    };
+    for _ in 0..5 {
+        assert!(matches!(count(Some(id), "203.0.113.1").await, Counted(_)));
     }
-    assert!(!auth::account(&pool, id).await.unwrap().unwrap().locked);
-    assert!(auth::count_attempt(&pool, id, &limits()).await.unwrap());
-    assert!(auth::account(&pool, id).await.unwrap().unwrap().locked);
-    // A locked account takes no more attempts until the lock runs out.
-    assert!(!auth::count_attempt(&pool, id, &limits()).await.unwrap());
+    // Locked for that client until the lock runs out, and only for it. The locked attempt
+    // still counts toward the client's total, as an unknown email's would.
+    assert_eq!(count(Some(id), "203.0.113.1").await, Locked);
+    let Counted(right) = count(Some(id), "203.0.113.2").await else {
+        panic!("not counted");
+    };
+    // A right password clears the pair, and takes its own count back off the totals.
+    auth::reset_failures(&pool, id, "203.0.113.2", &limits(), right)
+        .await
+        .unwrap();
+    let rows: Vec<(Uuid, String, i32)> =
+        sqlx::query_as("SELECT user_id, client, failures FROM login_failures ORDER BY 1, 2")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (Uuid::nil(), "203.0.113.1".into(), 6),
+            (Uuid::nil(), "203.0.113.2".into(), 0),
+            (id, "".into(), 5),
+            (id, "203.0.113.1".into(), 5),
+        ]
+    );
 
     // Failures spread beyond the window start counting again.
     let other = account(&pool, "c@d.co", "editor").await;
     for _ in 0..4 {
-        assert!(auth::count_attempt(&pool, other, &limits()).await.unwrap());
+        assert!(matches!(
+            count(Some(other), "198.51.100.1").await,
+            Counted(_)
+        ));
     }
     sqlx::query(
-        "UPDATE accounts SET first_failure_at = now() - interval '16 minutes' WHERE user_id = $1",
+        "UPDATE login_failures SET first_failure_at = now() - interval '16 minutes' WHERE user_id = $1",
     )
     .bind(other)
     .execute(&pool)
     .await
     .unwrap();
-    assert!(auth::count_attempt(&pool, other, &limits()).await.unwrap());
-    assert!(!auth::account(&pool, other).await.unwrap().unwrap().locked);
-
-    auth::reset_failures(&pool, id).await.unwrap();
-    sqlx::query(
-        "UPDATE accounts SET locked_until = now() - interval '1 second' WHERE user_id = $1",
-    )
-    .bind(id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert!(!auth::account(&pool, id).await.unwrap().unwrap().locked);
+    assert!(matches!(
+        count(Some(other), "198.51.100.1").await,
+        Counted(_)
+    ));
+    assert!(matches!(
+        count(Some(other), "198.51.100.1").await,
+        Counted(_)
+    ));
 
     // A lock runs out on its own, and attempts count from one again.
-    for _ in 0..5 {
-        auth::count_attempt(&pool, id, &limits()).await.unwrap();
-    }
     sqlx::query(
-        "UPDATE accounts SET first_failure_at = now() - interval '16 minutes', locked_until = now() WHERE user_id = $1",
+        "UPDATE login_failures SET first_failure_at = now() - interval '16 minutes', locked_until = now() WHERE user_id = $1",
     )
     .bind(id)
     .execute(&pool)
     .await
     .unwrap();
-    assert!(auth::count_attempt(&pool, id, &limits()).await.unwrap());
-    assert!(!auth::account(&pool, id).await.unwrap().unwrap().locked);
+    assert!(matches!(count(Some(id), "203.0.113.1").await, Counted(_)));
+    let failures: i32 = sqlx::query_scalar(
+        "SELECT failures FROM login_failures WHERE user_id = $1 AND client = '203.0.113.1'",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(failures, 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_account_and_client_ceilings_lock_across_the_other(pool: PgPool) {
+    use auth::Attempt::{ClientLocked, Counted, Locked};
+    let id = account(&pool, "a@b.co", "editor").await;
+    // Fifty from fifty addresses lock the account for everyone, a new address included.
+    for i in 0..50 {
+        let client = format!("203.0.113.{i}");
+        let got = auth::count_attempt(&pool, Some(id), &client, &limits()).await;
+        assert!(matches!(got.unwrap(), Counted(_)));
+    }
+    let fresh = auth::count_attempt(&pool, Some(id), "198.51.100.1", &limits()).await;
+    assert_eq!(fresh.unwrap(), Locked);
+    // A hundred from one address, unknown emails counted too, turn that client away on
+    // every account, saying when to come back; other clients carry on.
+    for _ in 0..100 {
+        let got = auth::count_attempt(&pool, None, "192.0.2.1", &limits()).await;
+        assert!(matches!(got.unwrap(), Counted(_)));
+    }
+    let other = account(&pool, "c@d.co", "editor").await;
+    for user in [None, Some(other)] {
+        match auth::count_attempt(&pool, user, "192.0.2.1", &limits())
+            .await
+            .unwrap()
+        {
+            ClientLocked(wait) => assert!((899..=900).contains(&wait), "{wait}"),
+            got => panic!("{got:?}"),
+        }
+    }
+    let elsewhere = auth::count_attempt(&pool, Some(other), "192.0.2.2", &limits()).await;
+    assert!(matches!(elsewhere.unwrap(), Counted(_)));
+    // Nothing the client was locked out of was counted.
+    let client: i32 =
+        sqlx::query_scalar("SELECT failures FROM login_failures WHERE client = '192.0.2.1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(client, 100);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_right_password_takes_back_nothing_from_a_later_window(pool: PgPool) {
+    let id = account(&pool, "a@b.co", "editor").await;
+    let got = auth::count_attempt(&pool, Some(id), "203.0.113.1", &limits()).await;
+    let auth::Attempt::Counted(right) = got.unwrap() else {
+        panic!("not counted");
+    };
+    // While that password is checked, the window rolls over and a wrong one opens the next.
+    sqlx::query("UPDATE login_failures SET first_failure_at = now() - interval '16 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    auth::count_attempt(&pool, Some(id), "198.51.100.1", &limits())
+        .await
+        .unwrap();
+    auth::reset_failures(&pool, id, "203.0.113.1", &limits(), right)
+        .await
+        .unwrap();
+    let account: i32 = sqlx::query_scalar(
+        "SELECT failures FROM login_failures WHERE user_id = $1 AND client = ''",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(account, 1, "the wrong password still counts");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_sweep_deletes_counts_that_have_run_out(pool: PgPool) {
+    let id = account(&pool, "a@b.co", "editor").await;
+    for client in ["203.0.113.1", "203.0.113.2"] {
+        auth::count_attempt(&pool, Some(id), client, &limits())
+            .await
+            .unwrap();
+    }
+    // The pair's window passed and nothing locked: gone. A lock still running: kept.
+    sqlx::query(
+        "UPDATE login_failures SET first_failure_at = now() - interval '16 minutes'
+         WHERE client = '203.0.113.1'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE login_failures SET first_failure_at = now() - interval '16 minutes',
+         locked_until = now() + interval '1 minute' WHERE client = '203.0.113.2' AND user_id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        auth::delete_old_failures(&pool, &limits()).await.unwrap(),
+        2
+    );
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT client FROM login_failures ORDER BY user_id, client")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, ["203.0.113.2", "", "203.0.113.2"]);
+}
+
+/// `n` counts from `n` clients, all run out.
+async fn old_failures(pool: &PgPool, n: i32) {
+    sqlx::query(
+        "INSERT INTO login_failures (user_id, client, failures, first_failure_at)
+         SELECT '00000000-0000-0000-0000-000000000000', 'c' || i, 1, now() - interval '1 hour'
+         FROM generate_series(1, $1) i",
+    )
+    .bind(n)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_sweep_keeps_up_with_more_than_one_batch(pool: PgPool) {
+    // Anyone can make these, from as many addresses as they have, so one run takes them all.
+    let n = auth::DEAD_SESSIONS_PER_RUN as i32 + 1;
+    old_failures(&pool, n).await;
+    let gone = auth::delete_old_failures(&pool, &limits()).await.unwrap();
+    assert_eq!(gone, n as u64);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_sweep_passes_over_a_count_an_attempt_holds(pool: PgPool) {
+    old_failures(&pool, 2).await;
+    // An attempt holding a row, as one does while it takes its others.
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM login_failures WHERE client = 'c1' FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let limits = limits();
+    let sweep = auth::delete_old_failures(&pool, &limits);
+    let gone = tokio::time::timeout(Duration::from_secs(5), sweep)
+        .await
+        .expect("the sweep waited on a held row")
+        .unwrap();
+    assert_eq!(gone, 1);
+    held.rollback().await.unwrap();
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

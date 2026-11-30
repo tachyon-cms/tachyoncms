@@ -232,6 +232,45 @@ async fn relations_must_point_at_live_documents_in_the_right_collection(pool: Pg
 }
 
 #[sqlx::test]
+async fn every_missing_link_is_named_for_the_caller_to_cap(pool: PgPool) {
+    // Which of them the caller may see is the API's to judge, so none is left out here.
+    let posts = collection(&pool, "posts").await;
+    let authors = collection(&pool, "authors").await;
+    let gone: Vec<(Uuid, Uuid)> = (0..1_500).map(|_| (authors, Uuid::now_v7())).collect();
+    let err = link(&pool, posts, "bad", &gone).await.unwrap_err();
+    let DbError::Validation(errors) = err else {
+        panic!("expected validation error, got {err:?}")
+    };
+    assert_eq!(errors.len(), 1_500);
+    assert_eq!(errors[1_499].path, "refs.1499");
+}
+
+#[sqlx::test]
+async fn checking_many_links_takes_time_linear_in_them(pool: PgPool) {
+    // Each link found once a row, and each one looked for among them: a scan of the found
+    // for every link took minutes here.
+    let posts = collection(&pool, "posts").await;
+    let authors = collection(&pool, "authors").await;
+    let ann = documents::insert(&pool, authors, 1, None, &Prepared::plain(data("Ann")))
+        .await
+        .unwrap();
+    let mut to: Vec<(Uuid, Uuid)> = vec![(authors, ann.id); 60_000];
+    to.extend((0..60_000).map(|_| (authors, Uuid::now_v7())));
+    let start = std::time::Instant::now();
+    let err = link(&pool, posts, "bad", &to).await.unwrap_err();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    let DbError::Validation(errors) = err else {
+        panic!("expected validation error, got {err:?}")
+    };
+    assert_eq!(errors.len(), 60_000);
+    assert_eq!(errors[0].path, "refs.60000");
+}
+
+#[sqlx::test]
 async fn linked_documents_cannot_be_deleted_until_unlinked(pool: PgPool) {
     let posts = collection(&pool, "posts").await;
     let authors = collection(&pool, "authors").await;
@@ -245,7 +284,13 @@ async fn linked_documents_cannot_be_deleted_until_unlinked(pool: PgPool) {
         Err(DbError::Referenced(1))
     ));
 
-    let refs = documents::references(&pool, ann.id, &[DocCopy::Published, DocCopy::Draft])
+    let published = std::collections::HashMap::from([(posts, Readable::published(None))]);
+    let drafts = std::collections::HashMap::new();
+    let read = query::LinkReads {
+        published: &published,
+        drafts: &drafts,
+    };
+    let (refs, _) = query::references_readable(&pool, ann.id, &read, &[], 10, 0)
         .await
         .unwrap();
     assert_eq!(refs.len(), 1);
@@ -598,5 +643,164 @@ async fn write_guards_are_checked_in_the_transaction(pool: PgPool) {
             .unwrap();
         assert_eq!(stored.data.0["title"], "b");
         assert_eq!(stored.data.0["author"], "thief");
+    }
+}
+
+/// A page of references reads about a page of links, however many the caller can't see:
+/// the read rules are in the query, so the database stops at the page.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn references_page_without_reading_every_link(pool: PgPool) {
+    use std::collections::HashMap;
+    let posts = collection(&pool, "posts").await;
+    let authors = collection(&pool, "authors").await;
+    let ann = documents::insert(&pool, authors, 1, None, &Prepared::plain(data("Ann")))
+        .await
+        .unwrap();
+    // Thousands of links from posts the caller can't read, all older than the ones they can.
+    let hidden = link(&pool, posts, "secret", &[(authors, ann.id)])
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO documents SELECT (jsonb_populate_record(d, jsonb_build_object('id',
+           ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid))).*
+         FROM documents d, generate_series(1, 5000) n WHERE d.id = $1",
+    )
+    .bind(hidden.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO relations (tenant_id, from_doc, field_path, to_doc, copy)
+         SELECT tenant_id, id, 'refs.0', $1, 'published' FROM documents
+         WHERE id < '00000001-0000-0000-0000-000000000000'",
+    )
+    .bind(ann.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        seen.push(
+            link(&pool, posts, "open", &[(authors, ann.id)])
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    seen.reverse();
+    sqlx::query("ANALYZE relations, documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let published = HashMap::from([(
+        posts,
+        Readable::published(Some(filter("where[title][equals]=open"))),
+    )]);
+    let drafts = HashMap::new();
+    let read = query::LinkReads {
+        published: &published,
+        drafts: &drafts,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    // A scan's batches go from where the last one ended.
+    let first = query::references_after(&mut *tx, ann.id, &read, &[], None, 2)
+        .await
+        .unwrap();
+    let next = query::references_after(&mut *tx, ann.id, &read, &[], first.last(), 2)
+        .await
+        .unwrap();
+    let batches: Vec<_> = first.iter().chain(&next).map(|r| r.id).collect();
+    assert_eq!(batches, seen[..4]);
+    let (page, more) = query::references_readable(&mut *tx, ann.id, &read, &[], 3, 0)
+        .await
+        .unwrap();
+    assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), seen[..3]);
+    assert!(more);
+    // What this transaction has read of `relations` so far.
+    let (scanned, fetched): (i64, i64) = sqlx::query_as(
+        "SELECT seq_tup_read, idx_tup_fetch FROM pg_stat_xact_user_tables
+         WHERE relname = 'relations'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(
+        fetched > 0 && scanned + fetched < 100,
+        "read {scanned} + {fetched} links"
+    );
+    drop(tx);
+
+    // The last page, past the links it can't see, is exact.
+    let (page, more) = query::references_readable(&pool, ann.id, &read, &[], 3, 3)
+        .await
+        .unwrap();
+    assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), seen[3..]);
+    assert!(!more);
+}
+
+/// The database's path shapes are `path_shape`'s, so what one hides the other does.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn path_shapes_agree_in_sql_and_rust(pool: PgPool) {
+    use std::collections::HashMap;
+    let posts = collection(&pool, "posts").await;
+    let authors = collection(&pool, "authors").await;
+    let ann = documents::insert(&pool, authors, 1, None, &Prepared::plain(data("Ann")))
+        .await
+        .unwrap();
+    let paths = [
+        "author",
+        "links.3.author",
+        "a.12.0",
+        "a.12b.3",
+        "x.007",
+        "a..1",
+        "b1.2c",
+        "r.10",
+        "body.content.0.content.11.attrs.doc.value",
+    ];
+    let relations = paths
+        .iter()
+        .map(|p| Relation {
+            path: (*p).into(),
+            at: (*p).into(),
+            field: (*p).into(),
+            collection_id: authors,
+            id: ann.id,
+        })
+        .collect();
+    let post = Prepared {
+        relations,
+        ..Prepared::plain(data("p"))
+    };
+    documents::insert(&pool, posts, 1, None, &post)
+        .await
+        .unwrap();
+    let published = HashMap::from([(posts, Readable::published(None))]);
+    let drafts = HashMap::new();
+    let read = query::LinkReads {
+        published: &published,
+        drafts: &drafts,
+    };
+    assert_eq!(query::path_shape("links.3.author"), "links.0.author");
+    // Hiding each path's shape in SQL leaves out exactly the paths Rust gives that shape.
+    for path in paths {
+        let shape = query::path_shape(path);
+        let hidden = [("posts".to_owned(), shape.clone())];
+        let (refs, _) = query::references_readable(&pool, ann.id, &read, &hidden, 100, 0)
+            .await
+            .unwrap();
+        let mut left: Vec<&str> = refs.iter().map(|r| r.path.as_str()).collect();
+        left.sort_unstable();
+        let mut kept: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|p| {
+                let s = query::path_shape(p);
+                s != shape && !s.starts_with(&format!("{shape}."))
+            })
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(left, kept, "hiding {shape}");
     }
 }
