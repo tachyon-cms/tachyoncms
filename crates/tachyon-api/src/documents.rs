@@ -897,8 +897,8 @@ async fn visible_references(
         let rows =
             query::references_after(&mut *conn, id, read, &hidden, last.as_ref(), batch).await?;
         let done = (rows.len() as i64) < batch;
+        last = rows.last().cloned().or(last);
         for r in rows {
-            last = Some(r.clone());
             if let Some(out) = judge(&r.collection, &query::path_shape(&r.path)) {
                 let out = (r.collection, out);
                 if !hidden.contains(&out) {
