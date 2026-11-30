@@ -302,3 +302,59 @@ async fn oversized_bodies_get_413_problem_json(pool: PgPool) {
     let res = send(&app, "POST", "/api/posts", Some(&big)).await;
     assert_problem(&res, 413);
 }
+
+/// A field named as a read's built-in that the caller can't see is answered as if it weren't
+/// there: as the built-in a read gives back, so nothing says the field exists.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_field_named_like_a_built_in_answers_as_the_built_in(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let everyone = json!({"role": ["admin", "viewer"]});
+    let ed = json!({"read": {"role": "editor"}, "update": {"role": "editor"}});
+    let mut urls = Vec::new();
+    for (slug, extra) in [
+        ("plain", None),
+        (
+            "hiding",
+            Some(json!({"name": "publishedAt", "type": "date", "access": ed})),
+        ),
+    ] {
+        let mut fields = vec![json!({"name": "title", "type": "text"})];
+        fields.extend(extra);
+        let schema = json!({"slug": slug, "access": {"update": everyone}, "fields": fields});
+        let res = send(
+            &app,
+            "POST",
+            "/api/admin/collections",
+            Some(&schema.to_string()),
+        )
+        .await;
+        assert_eq!(res.status, 201, "{}", res.json);
+        let doc = send(
+            &app,
+            "POST",
+            &format!("/api/{slug}"),
+            Some(r#"{"title": "T"}"#),
+        )
+        .await;
+        assert_eq!(doc.status, 201, "{}", doc.json);
+        urls.push(format!("/api/{slug}/{}", doc.json["id"].as_str().unwrap()));
+    }
+    let viewer = common::app_as(&pool, "viewer@example.com", "viewer").await;
+    for sent in [
+        json!("2026-01-01T00:00:00Z"),
+        json!(null),
+        json!("garbage"),
+        json!(5),
+    ] {
+        let body = json!({"title": "U", "publishedAt": sent}).to_string();
+        let mut answers = Vec::new();
+        for url in &urls {
+            let res = send(&viewer, "PATCH", url, Some(&body)).await;
+            answers.push((res.status, res.json["errors"].clone()));
+        }
+        assert_eq!(answers[0], answers[1], "{sent}: {answers:?}");
+    }
+    // Nothing was written to the hidden field.
+    let read = send(&app, "GET", &urls[1], None).await.json;
+    assert_eq!(read["publishedAt"], json!(null), "{read}");
+}

@@ -10,11 +10,12 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use tachyon_core::access::{Caller, field_allows};
 use tachyon_core::auth::Action;
 use tachyon_core::query::ValueKind;
 use tachyon_core::select::{Select, project};
 use tachyon_core::validate::Mode;
-use tachyon_core::{CollectionKind, FieldError, merged};
+use tachyon_core::{CollectionKind, Field, FieldError, merged};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
@@ -492,17 +493,22 @@ pub async fn get(
 /// however they're written; anything else is a 422. `updatedAt`, `status` and `publishedAt`
 /// can change between a client's read and its write, so they're dropped, but only when they
 /// have the shape a read gives them: a 422 otherwise, so a PATCH that means to publish is told
-/// it doesn't. A field of `c` by one of those names is a field.
+/// it doesn't. A field of `c` by one of those names is a field, unless `caller` may neither
+/// read nor change it: that one is answered as if it weren't there, so nothing says it is.
 pub(crate) fn read_back(
     c: &Collection,
     sent: &mut Value,
     id: Uuid,
     created: Option<OffsetDateTime>,
+    caller: &Caller,
 ) -> Result<(), ApiError> {
     let Value::Object(fields) = sent else {
         return Ok(());
     };
-    let built_in = |k: &&str| c.schema.data().iter().all(|f| f.name != *k);
+    let hidden = |f: &Field| {
+        !field_allows(f, Action::Read, caller) && !field_allows(f, Action::Update, caller)
+    };
+    let built_in = |k: &&str| c.schema.data().iter().all(|f| f.name != *k || hidden(f));
     let time = |v: &Value| {
         let t = OffsetDateTime::parse(v.as_str()?, &Rfc3339).ok()?;
         t.replace_nanosecond(t.nanosecond() / 1_000_000 * 1_000_000)
@@ -627,7 +633,7 @@ pub async fn update(
     // against the stored document, then again against the locked one. `write_guard` has
     // seen the caller may read this copy of it.
     let stored = documents::get(&state.pool, c.id, id, copy).await?;
-    read_back(&c, &mut sent, id, Some(stored.created_at))?;
+    read_back(&c, &mut sent, id, Some(stored.created_at), &access.caller())?;
     let stored = stored.data.0;
     paused(id).await;
     // Server-set fields are only compared, here and again against the locked document, and
