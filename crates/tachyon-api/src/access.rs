@@ -14,16 +14,14 @@ use axum::http::request::Parts;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use tachyon_core::access::{
-    Caller, Compiled, Rule, UNKNOWN_MARK, all_rules, compile, field_answers, has_blocks,
-    mark_unknown, path_exists, profile_names, reached_fields, readable_fields, readable_rows,
-    reads_profile, strip_to, unwritable, visible_errors,
+    Caller, Compiled, Rule, UNKNOWN_MARK, all_rules, compile, error_visible, field_answers,
+    has_blocks, mark_unknown, path_exists, profile_names, reached_fields, readable_fields,
+    readable_rows, reads_profile, strip_to, unwritable, visible_errors,
 };
 use tachyon_core::auth::{Action, Decision, Scope, decide, decide_anonymous, scopes_allow};
 use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
-use tachyon_core::validate::Mode;
-use tachyon_core::{
-    CollectionKind, CollectionSchema, FOLDERS, Field, FieldError, merged, validate_document_in,
-};
+use tachyon_core::validate::{Mode, validate_document_as};
+use tachyon_core::{CollectionKind, CollectionSchema, FOLDERS, Field, FieldError, merged};
 use tachyon_db::DbError;
 use tachyon_db::auth::USERS;
 use tachyon_db::collections::Collection;
@@ -189,6 +187,22 @@ pub(crate) fn hide_errors(
     }
 }
 
+/// `validate_document_in` of `input` over `existing` for `c`, as `caller` is told it: errors
+/// about fields they can't read are left out as they're found, so only those they see
+/// count toward the cap (`validate::Errors`).
+pub(crate) fn validate_as(
+    c: &Collection,
+    mode: Mode,
+    input: &Value,
+    existing: Option<&Map<String, Value>>,
+    caller: &Caller,
+) -> Result<Map<String, Value>, Vec<FieldError>> {
+    let fields = c.schema.data();
+    let visible =
+        |path: &str, doc: &Map<String, Value>| error_visible(fields, path, caller, Some(doc));
+    validate_document_as(mode, fields, input, existing, &visible)
+}
+
 /// Refuses a write of `input` naming fields `caller` may not write with `action`, over
 /// `existing` (the stored document) when it's known: a 403 naming those they can read. One
 /// they can't read either is answered as validation answers a key naming no field, the same
@@ -236,7 +250,7 @@ pub(crate) fn refuse_fields(
         )));
     }
     let marked = Value::Object(marked);
-    let errors = validate_document_in(mode, data, &marked, existing)
+    let errors = validate_as(c, mode, &marked, existing, caller)
         .err()
         .unwrap_or_default();
     if errors.is_empty() {
@@ -534,6 +548,28 @@ impl Access {
         doc: Option<&Map<String, Value>>,
     ) -> ApiError {
         hide_errors(c, e, &self.caller(), doc)
+    }
+
+    /// `validate_as`, for this caller.
+    pub(crate) fn validate(
+        &self,
+        c: &Collection,
+        mode: Mode,
+        input: &Value,
+        existing: Option<&Map<String, Value>>,
+    ) -> Result<Map<String, Value>, Vec<FieldError>> {
+        validate_as(c, mode, input, existing, &self.caller())
+    }
+
+    /// Whether the caller is shown an error at `path` of `c`'s document `doc`, as `hide`
+    /// shows it.
+    pub(crate) fn shows_error(
+        &self,
+        c: &Collection,
+        path: &str,
+        doc: Option<&Map<String, Value>>,
+    ) -> bool {
+        error_visible(c.schema.data(), path, &self.caller(), doc)
     }
 
     /// A 403 naming each field in `input` the caller may not write with `action`, over

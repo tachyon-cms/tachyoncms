@@ -680,6 +680,11 @@ fn fault(e: &ApiError) -> bool {
 /// else ends the job with what the route would have answered: its status and problem,
 /// without a request ID, there being no request.
 fn failed(job: &Job, e: ApiError, retry: bool) -> JobError {
+    // Logged and kept: as long as the answer, at most.
+    let e = match e {
+        ApiError::Validation(errors) => ApiError::Validation(crate::error::capped(errors)),
+        e => e,
+    };
     let error = format!("{e:?}");
     if retry && job.attempts < job.max_attempts {
         return JobError::Retry(error);

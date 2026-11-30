@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use tachyon_core::auth::Action;
 use tachyon_core::query::Readable;
-use tachyon_core::validate_document_in;
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Prepared, copy_errors};
 use tachyon_db::query::{self, ListQuery};
@@ -119,7 +118,7 @@ pub async fn restore(
     let mut vouched = Vouched::new();
     let mut errors = Errors::default();
     for (copy, p, _) in &stored {
-        match check_links(&state, &access, p, &Held::new()).await {
+        match check_links(&state, &access, &c, p, &Held::new()).await {
             Ok(v) => vouched.extend(v),
             Err(e) => errors.add(&c, *copy, e)?,
         }
@@ -142,7 +141,7 @@ pub async fn restore(
         }
         let locked = stored_in(&mut tx, &access, &c, &read, &targets, id, true).await?;
         for (copy, p, _) in &locked {
-            if let Err(e) = vouched_links(p, &Held::new(), &vouched) {
+            if let Err(e) = vouched_links(&access, &c, p, &Held::new(), &vouched) {
                 errors.add(&c, *copy, e)?;
             } else if let Err(e) = filtered_links(
                 &mut tx,
@@ -265,7 +264,8 @@ async fn stored_in(
     let mut errors = Errors::default();
     for (copy, data) in [(DocCopy::Draft, draft), (DocCopy::Published, published)] {
         let Some(data) = data else { continue };
-        match validate_document_in(mode_for(copy), c.schema.data(), &json!({}), Some(&data))
+        match access
+            .validate(c, mode_for(copy), &json!({}), Some(&data))
             .map_err(ApiError::Validation)
             .and_then(|valid| prepare(targets, c, valid))
         {
