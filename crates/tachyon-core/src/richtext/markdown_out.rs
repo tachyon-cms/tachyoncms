@@ -474,17 +474,46 @@ fn destination(s: &str) -> String {
     out
 }
 
-/// The most bytes Markdown writes for `s` through `escape`, `quoted` or `destination`,
-/// without writing it: a line break is an entity, and each character any of them escapes
-/// takes a backslash.
+/// How many bytes `escape` writes for `s`, without writing it: an upload node's alt text.
 pub fn markdown_len(s: &str) -> usize {
     s.chars()
         .map(|c| match c {
             '\n' | '\r' => line_break(c).len(),
-            _ if c == '"' || ESCAPED.contains(c) || "()".contains(c) => 2,
+            _ if ESCAPED.contains(c) => 2,
             _ => c.len_utf8(),
         })
         .sum()
+}
+
+/// The most bytes Markdown writes for slug `s`, without writing it: the larger of `quoted`,
+/// in a relationship node, and a document link's `destination` as a table cell writes it,
+/// after `line_ends`, which writes spaces and tabs before a `&#10;` or `&#13;` as entities.
+pub fn markdown_slug_len(s: &str) -> usize {
+    let quoted: usize = s
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' => 2,
+            _ if c == '"' || ESCAPED.contains(c) => 2,
+            _ => c.len_utf8(),
+        })
+        .sum();
+    // The run of spaces and tabs not yet written: its bytes, and its bytes as entities.
+    let (mut linked, mut run, mut as_entities) = (0, 0, 0);
+    for (i, c) in s.char_indices() {
+        if matches!(c, ' ' | '\t' | '\u{b}' | '\u{c}') {
+            run += 1;
+            as_entities += entity(c).len();
+            continue;
+        }
+        let ends = s[i..].starts_with("&#10;") || s[i..].starts_with("&#13;");
+        linked += if ends { as_entities } else { run };
+        (run, as_entities) = (0, 0);
+        linked += match c {
+            '\\' | '(' | ')' | '|' => 2,
+            _ => c.len_utf8(),
+        };
+    }
+    quoted.max(linked + run)
 }
 
 /// Where inline text sits, which decides how a hard break is written.
@@ -573,15 +602,21 @@ fn marked_line(nodes: &[Value], ctx: &RenderCtx, cell: bool) -> String {
         let all = node.get("marks").and_then(Value::as_array);
         let is_code = all.is_some_and(|m| m.iter().any(|m| m["type"] == "code"));
         // The marks Markdown can write, code apart: it's always innermost.
+        // A link's destination is worked out once, kept as `dest`: a document link's slug is
+        // charged to the answer's budget each time it's asked for.
         let marks: Vec<Value> = all
             .into_iter()
             .flatten()
-            .filter(|m| match m["type"].as_str() {
-                Some("bold" | "italic" | "strike" | "underline") => true,
-                Some("link") => link_destination(m, ctx).is_some(),
-                _ => false,
+            .filter_map(|m| match m["type"].as_str() {
+                Some("bold" | "italic" | "strike" | "underline") => Some(m.clone()),
+                Some("link") => {
+                    let dest = link_destination(m, ctx)?;
+                    let mut m = m.clone();
+                    m["dest"] = dest.into();
+                    Some(m)
+                }
+                _ => None,
             })
-            .cloned()
             .collect();
         match texts.last_mut() {
             Some((text, m, code)) if *m == marks && *code == is_code => text.push_str(raw),
@@ -597,7 +632,7 @@ fn marked_line(nodes: &[Value], ctx: &RenderCtx, cell: bool) -> String {
         let piece = match mark["type"].as_str() {
             Some("underline") => Piece::Text("</u>".into()),
             Some("link") => {
-                let dest = destination(&link_destination(&mark, ctx).unwrap_or_default());
+                let dest = destination(mark["dest"].as_str().unwrap_or_default());
                 let dest = if cell { dest.replace('|', "\\|") } else { dest };
                 // A line starting `[` whose code holds `]:` would read as a link reference
                 // definition, whatever title followed, so it starts with an empty `<u></u>`
@@ -896,14 +931,49 @@ mod tests {
     }
 
     #[test]
-    fn markdown_len_bounds_every_escaper() {
-        let all = format!("{ESCAPED}\"()\n\ré plain");
-        for s in ["", "plain", "\n\n", &all] {
-            for written in [escape(s), quoted(s), destination(s)] {
-                assert!(written.len() <= markdown_len(s), "{s:?}: {written:?}");
-            }
+    fn markdown_lens_are_what_is_written() {
+        let all = format!("{ESCAPED}\"()\n\ré plain \t");
+        let samples = [
+            "",
+            "plain",
+            "\n\n",
+            &all,
+            "a  &#10;b \t&#13;",
+            "  &#10;",
+            " \u{b}\u{c}",
+            "&#10; end ",
+        ];
+        for s in samples {
+            assert_eq!(markdown_len(s), escape(s).len(), "{s:?}");
+            let linked = line_ends(&destination(s).replace('|', "\\|"), false);
+            let most = quoted(s).len().max(linked.len());
+            assert_eq!(markdown_slug_len(s), most, "{s:?}: {linked:?}");
         }
-        assert_eq!(markdown_len("\n"), escape("\n").len());
+        // Alt text leaves `"`, `(` and `)` alone; a slug has `"` or the brackets escaped, not both.
+        assert_eq!(markdown_len("\"()"), 3);
+        assert_eq!(markdown_slug_len("\"()"), 5);
+    }
+
+    #[test]
+    fn a_document_link_asks_for_its_slug_once() {
+        let asked = std::cell::Cell::new(0);
+        let none = |_: &str, _: &Value| None;
+        let slug = |_: &str, _: &Value| {
+            asked.set(asked.get() + 1);
+            Some("hello".to_owned())
+        };
+        let ctx = RenderCtx {
+            link_url: &none,
+            title: &none,
+            slug: &slug,
+            upload: &media_file,
+        };
+        let link = json!({"type": "link", "attrs": {"doc": {"relationTo": "posts", "value": P1}}});
+        let d = doc(json!([para(
+            json!([{"type": "text", "text": "hi", "marks": [link]}])
+        )]));
+        assert_eq!(to_markdown(&d, &plain(), &ctx), "[hi](doc:posts/hello)");
+        assert_eq!(asked.get(), 1);
     }
 
     #[test]

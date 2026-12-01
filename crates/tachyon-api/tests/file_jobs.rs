@@ -37,6 +37,19 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 /// Local storage whose deletes fail while `fails` is above 0, counting down.
+/// Takes one from `n` unless it's 0, and says whether it did. A compare-and-swap loop, as
+/// `try_update` is too new to rely on with no `rust-version` pinned.
+fn take_one(n: &AtomicUsize) -> bool {
+    let mut now = n.load(Ordering::SeqCst);
+    while let Some(less) = now.checked_sub(1) {
+        match n.compare_exchange(now, less, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(seen) => now = seen,
+        }
+    }
+    false
+}
+
 #[derive(Debug)]
 struct Flaky {
     inner: LocalFileSystem,
@@ -80,10 +93,7 @@ impl ObjectStore for Flaky {
         &self,
         locations: BoxStream<'static, object_store::Result<Key>>,
     ) -> BoxStream<'static, object_store::Result<Key>> {
-        let failing = self
-            .fails
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
+        let failing = take_one(&self.fails);
         if failing {
             return futures_util::stream::once(async {
                 Err(object_store::Error::Generic {
@@ -163,10 +173,7 @@ impl ObjectStore for Shifting {
         if options.head {
             let mut got = self.inner.get_opts(location, options).await?;
             got.meta.e_tag = (!self.no_etag).then(|| self.tag());
-            let changing = self
-                .changes
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok();
+            let changing = take_one(&self.changes);
             if changing {
                 self.tag.fetch_add(1, Ordering::SeqCst);
             }

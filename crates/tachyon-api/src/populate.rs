@@ -921,11 +921,15 @@ fn with_ctx<R>(
         fits(written(&url)).then_some(url)
     };
     let title = |to: &str, v: &Value| shown(open(to, v).and_then(|(c, d)| c.schema.title_of(d)));
-    let slug = |to: &str, v: &Value| shown(open(to, v).and_then(|(c, d)| c.schema.slug_of(d)));
+    // Only Markdown writes a slug, in a relationship node or a document link.
+    let slug = |to: &str, v: &Value| {
+        let s = open(to, v).and_then(|(c, d)| c.schema.slug_of(d))?;
+        fits(richtext::markdown_slug_len(s)).then(|| s.to_owned())
+    };
     let upload = |to: &str, v: &Value| {
         let (_, d) = open(to, v).filter(|(c, _)| c.schema.upload.is_some())?;
         let format = budget.map_or(Format::Json, |(_, f)| f);
-        fits(upload_size(d, format, &written)).then(|| richtext::upload_view(d))?
+        fits(upload_size(d, format, &written)).then(|| written_view(d, format))?
     };
     let reads = |to: &str, v: &Value| target(to, v).is_some();
     let ctx = RenderCtx {
@@ -935,6 +939,32 @@ fn with_ctx<R>(
         upload: &upload,
     };
     f(&ctx, &reads)
+}
+
+/// What `format` writes of upload document `doc`, copied: `richtext::upload_view` for HTML,
+/// only the alt text for Markdown, and the alt text or, without one, the filename for plain
+/// text. `None` without a URL, as `upload_view` gives.
+fn written_view(doc: &Map<String, Value>, format: Format) -> Option<richtext::UploadView> {
+    if matches!(format, Format::Html | Format::Json) {
+        return richtext::upload_view(doc);
+    }
+    doc.get("url")?.as_str()?;
+    let text = |k: &str| doc.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let alt = text("alt").map(str::to_owned);
+    let filename = match (format, &alt) {
+        (Format::Text, None) => text("filename").unwrap_or_default().to_owned(),
+        _ => String::new(),
+    };
+    Some(richtext::UploadView {
+        url: String::new(),
+        width: None,
+        height: None,
+        alt,
+        mime_type: String::new(),
+        filename,
+        srcset: Vec::new(),
+        sources: Vec::new(),
+    })
 }
 
 /// The most `format` writes of upload document `doc` for one node, `written` measuring
@@ -1244,7 +1274,8 @@ mod tests {
         let quotes = titled(&mut targets, &"\"".repeat(10));
         for (format, left) in [
             (Format::Html, 0),
-            (Format::Markdown, 40),
+            // Markdown escapes no `"` outside a directive's attribute.
+            (Format::Markdown, 50),
             (Format::Text, 50),
         ] {
             let budget = Budget::new();
@@ -1269,6 +1300,56 @@ mod tests {
         assert_eq!(sizes(Format::Html), 3 * (url.len() + 4) + 7);
         let html = upload_size(doc, Format::Html, &richtext::html_len);
         assert_eq!(html, 3 * (url.len() + 4) + "a&amp;b.png".len());
+
+        // And copies only that.
+        let view = |format| written_view(doc, format).unwrap();
+        assert_eq!(view(Format::Html), richtext::upload_view(doc).unwrap());
+        assert_eq!(view(Format::Text).filename, "a&b.png");
+        for format in [Format::Markdown, Format::Text] {
+            let v = view(format);
+            assert!(v.url.is_empty() && v.srcset.is_empty() && v.sources.is_empty());
+        }
+        assert_eq!(view(Format::Markdown).filename, "");
+        let mut alt = doc.clone();
+        alt.insert("alt".into(), json!("cat"));
+        assert_eq!(written_view(&alt, Format::Text).unwrap().filename, "");
+        assert_eq!(
+            written_view(&alt, Format::Markdown).unwrap().alt.as_deref(),
+            Some("cat")
+        );
+        alt.remove("url");
+        assert_eq!(written_view(&alt, Format::Markdown), None);
+    }
+
+    #[test]
+    fn markdown_charges_a_slug_once_as_written() {
+        let mut targets = Targets::new();
+        let c = Collection {
+            id: Uuid::now_v7(),
+            schema: sqlx::types::Json(schema(json!({"slug": "posts", "fields": [
+                {"name": "slug", "type": "slug"}
+            ]}))),
+            schema_version: 1,
+            created_at: time::OffsetDateTime::now_utc(),
+            updated_at: time::OffsetDateTime::now_utc(),
+            builtin: false,
+        };
+        let id = Uuid::now_v7();
+        let doc = json!({"slug": "a(b)"}).as_object().unwrap().clone();
+        targets.insert(id, (Arc::new(c), doc));
+        let link = json!({"type": "link", "attrs": {"doc": {"relationTo": "posts", "value": id}}});
+        let body = json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": "x", "marks": [link]}
+        ]}]});
+        let budget = Budget::new();
+        let field: tachyon_core::schema::Field =
+            serde_json::from_value(json!({"name": "body", "type": "richText"})).unwrap();
+        let out = with_ctx(&targets, Some((&budget, Format::Markdown)), |ctx, _| {
+            richtext::to_markdown(&body, &field.kind, ctx)
+        });
+        assert_eq!(out, "[x](doc:posts/a\\(b\\))");
+        // `a\(b\)`, charged once.
+        assert_eq!(MAX_POPULATED - budget.left.load(Ordering::Relaxed), 6);
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

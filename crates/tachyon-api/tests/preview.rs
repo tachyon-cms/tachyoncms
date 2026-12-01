@@ -1932,8 +1932,10 @@ async fn an_uploads_built_ins_come_from_storage(pool: PgPool) {
         .execute(&mut *hold)
         .await
         .unwrap();
+    // The row stays held until the preview has answered, so one that locked it would wait
+    // forever: only that hang runs out this long, not a slow machine.
     let res = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(60),
         call(&admin, "POST", &uri, Some(data)),
     )
     .await
