@@ -474,6 +474,19 @@ fn destination(s: &str) -> String {
     out
 }
 
+/// The most bytes Markdown writes for `s` through `escape`, `quoted` or `destination`,
+/// without writing it: a line break is an entity, and each character any of them escapes
+/// takes a backslash.
+pub fn markdown_len(s: &str) -> usize {
+    s.chars()
+        .map(|c| match c {
+            '\n' | '\r' => line_break(c).len(),
+            _ if c == '"' || ESCAPED.contains(c) || "()".contains(c) => 2,
+            _ => c.len_utf8(),
+        })
+        .sum()
+}
+
 /// Where inline text sits, which decides how a hard break is written.
 #[derive(Clone, Copy, PartialEq)]
 enum Where {
@@ -880,6 +893,17 @@ mod tests {
             slug: &slug,
             upload: &media_file,
         })
+    }
+
+    #[test]
+    fn markdown_len_bounds_every_escaper() {
+        let all = format!("{ESCAPED}\"()\n\ré plain");
+        for s in ["", "plain", "\n\n", &all] {
+            for written in [escape(s), quoted(s), destination(s)] {
+                assert!(written.len() <= markdown_len(s), "{s:?}: {written:?}");
+            }
+        }
+        assert_eq!(markdown_len("\n"), escape("\n").len());
     }
 
     #[test]

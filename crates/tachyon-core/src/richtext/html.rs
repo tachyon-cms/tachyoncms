@@ -21,20 +21,35 @@ pub fn to_html(doc: &Value, ctx: &RenderCtx) -> String {
     out
 }
 
+/// What `esc` writes in place of `c`, if anything.
+fn entity(c: char) -> Option<&'static str> {
+    match c {
+        '&' => Some("&amp;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        '"' => Some("&quot;"),
+        '\'' => Some("&#39;"),
+        _ => None,
+    }
+}
+
 /// `s` safe to put in text or a quoted attribute.
 fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
+        match entity(c) {
+            Some(e) => out.push_str(e),
+            None => out.push(c),
         }
     }
     out
+}
+
+/// How many bytes HTML writes for `s`, escaped, without writing it.
+pub fn html_len(s: &str) -> usize {
+    s.chars()
+        .map(|c| entity(c).map_or(c.len_utf8(), str::len))
+        .sum()
 }
 
 /// `fieldName` as `data-field-name`; `None` for a name that isn't plain letters, digits
@@ -383,6 +398,19 @@ mod tests {
             rest = &rest[close + 1..];
         }
         assert!(!rest.contains('>'), "a raw > in text: {html}");
+    }
+
+    #[test]
+    fn html_len_is_what_esc_writes() {
+        for s in [
+            "",
+            "plain",
+            "&<>\"'",
+            "é \"quoted\" & <b>",
+            &"\"".repeat(1000),
+        ] {
+            assert_eq!(html_len(s), esc(s).len(), "{s}");
+        }
     }
 
     #[test]

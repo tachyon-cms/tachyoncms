@@ -275,7 +275,14 @@ pub(crate) async fn respond(
             Ok(docs.await?.remove(0))
         }
     };
-    Ok(Json(or_smaller(answer, depth, value.clone()).await?))
+    // As stored, its own file URLs filled: they come from its own fields, not copied in.
+    let saved = async {
+        let mut items = [(value.clone(), c.clone())];
+        crate::files::fill_urls(state, access, &mut items).await?;
+        let [(saved, _)] = items;
+        Ok(saved)
+    };
+    Ok(Json(or_smaller(answer, depth, saved).await?))
 }
 
 pub async fn create(

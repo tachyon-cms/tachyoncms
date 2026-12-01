@@ -19,10 +19,10 @@ mod scaling;
 mod text;
 mod unseen;
 
-pub use html::to_html;
+pub use html::{html_len, to_html};
 pub(crate) use markdown_in::from_markdown_at;
 pub use markdown_in::{from_markdown, slug_refs_mut};
-pub use markdown_out::to_markdown;
+pub use markdown_out::{markdown_len, to_markdown};
 pub use text::to_text;
 pub use unseen::{Reads, restore_unseen, without_unseen};
 

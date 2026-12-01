@@ -742,15 +742,20 @@ impl Budget {
 
     /// Takes `bytes` before they're copied in, or refuses with the 400, taking nothing.
     pub(crate) fn charge(&self, bytes: usize) -> Result<(), ApiError> {
-        self.left
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(bytes)
-            })
-            .map(drop)
-            .map_err(|_| {
-                self.refused.store(true, Ordering::Relaxed);
-                ApiError::BadRequest(TOO_BIG.into())
-            })
+        // A compare-and-swap loop: `try_update` is too new to rely on with no `rust-version`
+        // pinned, and `fetch_update`, its old name, is deprecated on the newest.
+        let mut left = self.left.load(Ordering::Relaxed);
+        while let Some(rest) = left.checked_sub(bytes) {
+            match self
+                .left
+                .compare_exchange_weak(left, rest, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(now) => left = now,
+            }
+        }
+        self.refused.store(true, Ordering::Relaxed);
+        Err(ApiError::BadRequest(TOO_BIG.into()))
     }
 
     /// The 400 if any `charge` was refused.
@@ -762,12 +767,13 @@ impl Budget {
     }
 }
 
-/// `answer` built with a budget of its own, or when that's over `MAX_POPULATED`, `fallback`,
-/// then `saved`: a write is saved already, so its answer shrinks rather than refuse.
+/// `answer(depth)` built with a budget of its own, or when that's over `MAX_POPULATED`,
+/// `answer(0)`, then `saved`: a write is saved already, so its answer shrinks rather than
+/// refuse.
 pub(crate) async fn or_smaller<F: Future<Output = Result<Value, ApiError>>>(
     answer: impl Fn(u8) -> F,
     depth: u8,
-    saved: Value,
+    saved: impl Future<Output = Result<Value, ApiError>>,
 ) -> Result<Value, ApiError> {
     let depths: &[u8] = if depth > 0 { &[depth, 0] } else { &[0] };
     for &depth in depths {
@@ -776,7 +782,7 @@ pub(crate) async fn or_smaller<F: Future<Output = Result<Value, ApiError>>>(
             done => return done,
         }
     }
-    Ok(saved)
+    saved.await
 }
 
 /// `value`'s size as JSON, without building the JSON.
@@ -840,11 +846,14 @@ async fn render(
         true => Targets::new(),
         false => targets(state, access, &ids).await?,
     };
-    with_ctx(&targets, Some(budget), |ctx, _| {
-        for (v, c, _) in items.iter_mut() {
+    with_ctx(&targets, Some((budget, format)), |ctx, _| {
+        // Past a refusal the answer is a 400, so nothing more is rendered.
+        for (v, c, _) in items.iter_mut().take_while(|_| budget.check().is_ok()) {
             if let Some(doc) = v.as_object_mut() {
                 rich_texts_mut(c.schema.data(), doc, &mut |_, kind, text| {
-                    *text = Value::String(to_string(text, kind, ctx))
+                    if budget.check().is_ok() {
+                        *text = Value::String(to_string(text, kind, ctx));
+                    }
                 });
             }
         }
@@ -882,40 +891,41 @@ async fn targets(state: &AppState, access: &Access, ids: &[Uuid]) -> Result<Targ
 
 /// Calls `f` with how rich text shows what it links to, from `targets`, and whether the
 /// caller reads a link's target: a document they read, in the collection the link names.
-/// Each node repeats its target's text, so each is charged to `budget`, when there is one,
-/// before it's written; once one is refused the rest show nothing, and `budget.check()`
-/// gives the 400.
+/// Each node repeats its target's text, so with a budget, each is charged what `format`
+/// writes of it before it's copied. Once one is refused, every later node shows nothing
+/// and copies nothing, and `budget.check()` gives the 400.
 fn with_ctx<R>(
     targets: &Targets,
-    budget: Option<&Budget>,
+    budget: Option<(&Budget, Format)>,
     f: impl FnOnce(&RenderCtx, Reads) -> R,
 ) -> R {
     let target = |to: &str, value: &Value| {
         let (c, doc) = targets.get(&Uuid::try_parse(value.as_str()?).ok()?)?;
         (c.schema.slug == to).then_some((c, doc))
     };
-    let charged = |shown: Option<String>| {
-        let bytes = shown.as_ref().map_or(0, String::len);
-        shown.filter(|_| budget.is_none_or(|b| b.charge(bytes).is_ok()))
+    // A target, unless the budget has refused already.
+    let open = |to: &str, value: &Value| {
+        let refused = budget.is_some_and(|(b, _)| b.refused.load(Ordering::Relaxed));
+        target(to, value).filter(|_| !refused)
     };
-    let link_url =
-        |to: &str, v: &Value| charged(target(to, v).and_then(|(c, d)| c.schema.link_url(d)));
-    let title =
-        |to: &str, v: &Value| charged(target(to, v).and_then(|(c, d)| c.schema.title_of(d)));
-    let slug = |to: &str, v: &Value| charged(target(to, v).and_then(|(c, d)| c.schema.slug_of(d)));
+    let fits = |bytes: usize| budget.is_none_or(|(b, _)| b.charge(bytes).is_ok());
+    let written = |s: &str| match budget {
+        Some((_, Format::Html)) => richtext::html_len(s),
+        Some((_, Format::Markdown)) => richtext::markdown_len(s),
+        _ => s.len(),
+    };
+    let shown = |s: Option<&str>| s.filter(|s| fits(written(s))).map(str::to_owned);
+    // Built, not copied, so it's measured once built: one URL past the budget at most.
+    let link_url = |to: &str, v: &Value| {
+        let url = open(to, v).and_then(|(c, d)| c.schema.link_url(d))?;
+        fits(written(&url)).then_some(url)
+    };
+    let title = |to: &str, v: &Value| shown(open(to, v).and_then(|(c, d)| c.schema.title_of(d)));
+    let slug = |to: &str, v: &Value| shown(open(to, v).and_then(|(c, d)| c.schema.slug_of(d)));
     let upload = |to: &str, v: &Value| {
-        let view = target(to, v)
-            .filter(|(c, _)| c.schema.upload.is_some())
-            .and_then(|(_, d)| richtext::upload_view(d))?;
-        let urls = |set: &[(String, u32)]| set.iter().map(|(url, _)| url.len()).sum::<usize>();
-        let bytes = view.url.len()
-            + view.filename.len()
-            + view.alt.as_ref().map_or(0, String::len)
-            + urls(&view.srcset)
-            + view.sources.iter().map(|(_, set)| urls(set)).sum::<usize>();
-        budget
-            .is_none_or(|b| b.charge(bytes).is_ok())
-            .then_some(view)
+        let (_, d) = open(to, v).filter(|(c, _)| c.schema.upload.is_some())?;
+        let format = budget.map_or(Format::Json, |(_, f)| f);
+        fits(upload_size(d, format, &written)).then(|| richtext::upload_view(d))?
     };
     let reads = |to: &str, v: &Value| target(to, v).is_some();
     let ctx = RenderCtx {
@@ -925,6 +935,40 @@ fn with_ctx<R>(
         upload: &upload,
     };
     f(&ctx, &reads)
+}
+
+/// The most `format` writes of upload document `doc` for one node, `written` measuring
+/// each text as it's escaped, read in place before any of it is copied. Markdown writes
+/// only the alt text; plain text the alt text, or the filename without one.
+fn upload_size(doc: &Map<String, Value>, format: Format, written: &dyn Fn(&str) -> usize) -> usize {
+    let text = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("");
+    match format {
+        Format::Json => 0,
+        Format::Markdown => written(text("alt")),
+        Format::Text => match text("alt") {
+            "" => text("filename").len(),
+            alt => alt.len(),
+        },
+        Format::Html => {
+            // Each URL, the file's and every size's in every type, is written three times
+            // at most: as the `src`, in its `srcset` and in an AVIF `<source>`.
+            let sizes = doc
+                .get("sizes")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(Map::values);
+            let made = sizes.flat_map(|size| {
+                let formats = size.get("formats").and_then(Value::as_object);
+                std::iter::once(size).chain(formats.into_iter().flat_map(Map::values))
+            });
+            let urls: usize = std::iter::once(doc.get("url"))
+                .chain(made.map(|m| m.get("url")))
+                .filter_map(|u| u?.as_str())
+                .map(written)
+                .sum();
+            3 * urls + written(text("filename")) + written(text("alt"))
+        }
+    }
 }
 
 /// What a Markdown write's caller can't read of the rich text it replaces. Their Markdown
@@ -1157,6 +1201,74 @@ mod tests {
 
     fn schema(v: Value) -> CollectionSchema {
         serde_json::from_value(v).unwrap()
+    }
+
+    /// A target with title `name`, in `titled`.
+    fn titled(targets: &mut Targets, name: &str) -> Value {
+        let c = Collection {
+            id: Uuid::now_v7(),
+            schema: sqlx::types::Json(schema(
+                json!({"slug": "titled", "fields": [{"name": "name", "type": "text"}]}),
+            )),
+            schema_version: 1,
+            created_at: time::OffsetDateTime::now_utc(),
+            updated_at: time::OffsetDateTime::now_utc(),
+            builtin: false,
+        };
+        let id = Uuid::now_v7();
+        let doc = json!({"name": name}).as_object().unwrap().clone();
+        targets.insert(id, (Arc::new(c), doc));
+        json!(id.to_string())
+    }
+
+    #[test]
+    fn a_refused_render_charges_and_shows_nothing_more() {
+        let mut targets = Targets::new();
+        let big = titled(&mut targets, &"x".repeat(100));
+        let small = titled(&mut targets, "ab");
+        let budget = Budget::new();
+        budget.charge(MAX_POPULATED - 10).unwrap();
+        with_ctx(&targets, Some((&budget, Format::Html)), |ctx, _| {
+            assert_eq!((ctx.title)("titled", &small).as_deref(), Some("ab"));
+            assert_eq!((ctx.title)("titled", &big), None);
+            // 8 bytes left would fit it, but the answer is a 400 now: nothing more is taken.
+            assert_eq!((ctx.title)("titled", &small), None);
+        });
+        assert_eq!(budget.left.load(Ordering::Relaxed), 8);
+        assert!(budget.check().is_err());
+    }
+
+    #[test]
+    fn html_charges_a_title_as_escaped() {
+        let mut targets = Targets::new();
+        let quotes = titled(&mut targets, &"\"".repeat(10));
+        for (format, left) in [
+            (Format::Html, 0),
+            (Format::Markdown, 40),
+            (Format::Text, 50),
+        ] {
+            let budget = Budget::new();
+            budget.charge(MAX_POPULATED - 60).unwrap();
+            with_ctx(&targets, Some((&budget, format)), |ctx, _| {
+                assert!((ctx.title)("titled", &quotes).is_some());
+            });
+            assert_eq!(budget.left.load(Ordering::Relaxed), left);
+        }
+    }
+
+    #[test]
+    fn each_format_charges_an_upload_for_what_it_writes() {
+        let url = "/f/".to_owned() + &"u".repeat(1000);
+        let doc = json!({"url": url, "filename": "a&b.png", "alt": "",
+                         "sizes": {"thumb": {"url": "/t", "formats": {"webp": {"url": "/w"}}}}});
+        let doc = doc.as_object().unwrap();
+        let sizes = |format| upload_size(doc, format, &str::len);
+        assert_eq!(sizes(Format::Markdown), 0);
+        assert_eq!(sizes(Format::Text), "a&b.png".len());
+        assert_eq!(sizes(Format::Json), 0);
+        assert_eq!(sizes(Format::Html), 3 * (url.len() + 4) + 7);
+        let html = upload_size(doc, Format::Html, &richtext::html_len);
+        assert_eq!(html, 3 * (url.len() + 4) + "a&amp;b.png".len());
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

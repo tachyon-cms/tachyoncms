@@ -63,7 +63,9 @@ pub(crate) async fn respond(
             Ok(docs.await?.remove(0))
         }
     };
-    Ok(Json(or_smaller(answer, depth, value.clone()).await?))
+    Ok(Json(
+        or_smaller(answer, depth, async { Ok(value.clone()) }).await?,
+    ))
 }
 
 /// A global's read rule judges its stored document, in the copy read. One that hasn't been

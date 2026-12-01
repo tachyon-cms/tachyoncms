@@ -1547,6 +1547,35 @@ async fn rich_text_charges_what_it_shows_of_its_links(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn rich_text_charges_html_for_its_escaping(pool: PgPool) {
+    let admin = live(&pool).await;
+    for schema in [
+        json!({"slug": "titled", "fields": [{"name": "name", "type": "text"}]}),
+        json!({"slug": "essays", "fields": [{"name": "body", "type": "richText",
+                                             "relationTo": ["titled"]}]}),
+    ] {
+        ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    }
+    let quotes = "\"".repeat(1_000_000);
+    let titled = ok(&admin, "POST", "/api/titled", Some(json!({"name": quotes}))).await;
+    // 6 nodes showing a 1 MB title: 6 MB as written, but each `"` is `&quot;` in HTML,
+    // 36 MB.
+    let node = json!({"type": "relationship",
+                      "attrs": {"relationTo": "titled", "value": titled["id"]}});
+    let body = json!({"type": "doc", "content": vec![node; 6]});
+    let essay = ok(&admin, "POST", "/api/essays", Some(json!({"body": body}))).await;
+    let get = format!("/api/essays/{}", essay["id"].as_str().unwrap());
+    too_big(&call(&admin, "GET", &format!("{get}?format=html"), None).await);
+    // JSON copies the 1 MB title six times, as `\"`: 12 MB, under the budget.
+    let got = ok(&admin, "GET", &format!("{get}?depth=1"), None).await;
+    assert_eq!(
+        got["body"]["content"][5]["attrs"]["value"]["name"],
+        quotes.as_str()
+    );
+    ok(&admin, "GET", &format!("{get}?format=markdown"), None).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn live_preview_drops_every_bad_key_at_once(pool: PgPool) {
     let admin = live(&pool).await;
     let mut fields = vec![json!({"name": "title", "type": "text"})];
