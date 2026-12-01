@@ -1478,10 +1478,43 @@ impl FieldKind {
     }
 }
 
+/// The default that names whoever creates the document, filled in by the server.
+pub const CALLER_DEFAULT: &str = "$user.id";
+
 impl Field {
     pub fn is_unique(&self) -> bool {
         self.unique || matches!(self.kind, FieldKind::Slug { .. })
     }
+
+    /// Whether the server fills this field with whoever creates the document.
+    pub fn defaults_to_caller(&self) -> bool {
+        self.default.as_ref().and_then(Value::as_str) == Some(CALLER_DEFAULT)
+    }
+}
+
+/// Why `f`, whose default is `$user.id`, can't take it; `top_level` says where it sits.
+fn check_caller_default(f: &Field, top_level: bool) -> Result<(), String> {
+    let one_user = matches!(
+        &f.kind,
+        FieldKind::Relationship { relation_to: RelationTo::One(to), has_many: false, .. }
+            if to == "users"
+    );
+    if !one_user || !top_level {
+        return Err(format!(
+            "default: `{CALLER_DEFAULT}` names whoever creates the document, so it fits only a top-level relationship to users holding one user"
+        ));
+    }
+    // Without both, the client could name someone else, on create or later.
+    if !f
+        .access
+        .as_ref()
+        .is_some_and(|a| a.create.is_some() && a.update.is_some())
+    {
+        return Err(format!(
+            "default: `{CALLER_DEFAULT}` needs access.create and access.update on the field, saying who else may set it (false: only Admins)"
+        ));
+    }
+    Ok(())
 }
 
 impl CollectionSchema {
@@ -1980,6 +2013,17 @@ impl CollectionSchema {
             _ => data,
         };
         check_fields(data, Level::Top, data, "", false, &[])?;
+        // Neither is created through the content API, which is what fills it.
+        if (self.kind == CollectionKind::Global || self.slug == "users")
+            && let Some(f) = data.iter().find(|f| f.defaults_to_caller())
+        {
+            return Err(SchemaError::InvalidField {
+                field: f.name.clone(),
+                message: format!(
+                    "default: `{CALLER_DEFAULT}` names whoever creates the document, so it fits only a collection's own documents, not a global's or a user's"
+                ),
+            });
+        }
         if self.kind == CollectionKind::Global
             && let Some(j) = self.join_fields().first()
         {
@@ -2960,7 +3004,9 @@ fn check_fields(
             check_virtual(f, path, root, in_list).map_err(invalid)?;
         }
         check_admin(&f.admin, root, &[join(prefix, &f.name)], false, within).map_err(invalid)?;
-        if let Some(default) = &f.default {
+        if f.defaults_to_caller() {
+            check_caller_default(f, top_level).map_err(invalid)?;
+        } else if let Some(default) = &f.default {
             let mut errors = crate::validate::Errors::all();
             crate::validate::check_value(
                 f,
