@@ -258,15 +258,52 @@ async fn folder_cycles_are_refused(pool: PgPool) {
 async fn folders_slug_is_the_systems(pool: PgPool) {
     let d = dir();
     let app = admin(&pool, &d).await;
-    let res = call(
+    // In use, by a folder or a collection filing into them, the slug stays theirs.
+    let mine = json!({"slug": "folders", "fields": [{"name": "name", "type": "text"}]});
+    let top = folder(&app, "Top", None, &[]).await;
+    let res = call(&app, "POST", "/api/admin/collections", mine.clone()).await;
+    assert_problem(&res, 409);
+    assert!(
+        res.json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("in use (1 folder)"),
+        "{}",
+        res.json
+    );
+    ok(&app, "DELETE", &format!("/api/folders/{top}"), Value::Null).await;
+    // Trashed, it's still a folder.
+    let res = call(&app, "POST", "/api/admin/collections", mine.clone()).await;
+    assert_problem(&res, 409);
+    ok(
         &app,
-        "POST",
-        "/api/admin/collections",
-        json!({"slug": "folders", "fields": [{"name": "name", "type": "text"}]}),
+        "DELETE",
+        &format!("/api/folders/trash/{top}"),
+        Value::Null,
     )
     .await;
-    assert_problem(&res, 422);
-    assert_eq!(error_path(&res), "slug", "{}", res.json);
+    schema(
+        &app,
+        json!({"slug": "posts", "folders": true, "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let res = call(&app, "POST", "/api/admin/collections", mine).await;
+    assert_problem(&res, 409);
+    assert!(
+        res.json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("in use (folders on in posts)"),
+        "{}",
+        res.json
+    );
+    assert!(
+        ok(&app, "GET", "/api/admin/collections/folders", Value::Null).await["schema"]["fields"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 3
+    );
 
     // Its own fields stay; others can be added.
     let stored =
@@ -366,6 +403,54 @@ async fn folders_slug_is_the_systems(pool: PgPool) {
     )
     .await;
     assert_problem(&res, 422);
+}
+
+/// Whether the stored `folders` is the system's.
+async fn builtin(pool: &PgPool) -> bool {
+    sqlx::query_scalar("SELECT builtin FROM collections WHERE slug = 'folders'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn unused_folders_give_way_to_your_own(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    assert!(builtin(&pool).await);
+    // A schema of your own, kept from before folders were built in, can be stood up again.
+    let mine = json!({"slug": "folders", "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "colour", "type": "text"}
+    ]});
+    ok(&app, "POST", "/api/admin/collections", mine.clone()).await;
+    assert!(!builtin(&pool).await);
+    let stored = ok(&app, "GET", "/api/admin/collections/folders", Value::Null).await;
+    assert_eq!(stored["schema"]["fields"], mine["fields"]);
+    // From then on it's like any collection of yours, and folders stay off.
+    let res = call(&app, "POST", "/api/admin/collections", mine).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], "collection `folders` already exists");
+    let res = call(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        json!({"slug": "posts", "folders": true, "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    assert_problem(&res, 409);
+    assert!(
+        res.json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Leave folders off"),
+        "{}",
+        res.json
+    );
+    // Restarting doesn't take it back.
+    let again = signed_in(router(&pool, &d).await, ADMIN).await;
+    assert!(!builtin(&pool).await);
+    ok(&again, "POST", "/api/folders", json!({"title": "Mine"})).await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

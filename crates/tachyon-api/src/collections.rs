@@ -77,12 +77,27 @@ fn parse_schema(value: &Value) -> Result<CollectionSchema, ApiError> {
 /// Every schema as it would be with `schema` saved (see `Schemas::with_saved`), after
 /// checking `schema` with its shared blocks in place, since a select or condition may
 /// reach into one. Unknown keys were refused first: a typo such as `nmae` should be named,
-/// not reported as a bad name.
-fn saved(state: &AppState, schema: &CollectionSchema) -> Result<Vec<CollectionSchema>, ApiError> {
-    let builtin = state
-        .schemas
-        .get(&schema.slug)
-        .is_some_and(|c| c.is_folders());
+/// not reported as a bad name. `new` when `schema` is to be created.
+fn saved(
+    state: &AppState,
+    schema: &CollectionSchema,
+    new: bool,
+) -> Result<Vec<CollectionSchema>, ApiError> {
+    // Folders can't be on while the slug is taken by a collection or global of the owner's.
+    if schema.folders
+        && state
+            .schemas
+            .get(tachyon_db::folders::FOLDERS)
+            .is_some_and(|c| !c.is_folders())
+    {
+        return Err(ApiError::Conflict(tachyon_db::folders::TAKEN.into()));
+    }
+    // A new `folders` is the owner's own (see `tachyon_db::folders::give_way_in`).
+    let builtin = !new
+        && state
+            .schemas
+            .get(&schema.slug)
+            .is_some_and(|c| c.is_folders());
     // Slug and block rules first, so a bad slug isn't reported as a missing reference.
     if schema.block_refs().is_empty() {
         schema.check_as(builtin).map_err(schema_error)?;
@@ -319,15 +334,16 @@ async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(),
             "users is built in; change its fields with PUT /api/admin/collections/users".into(),
         ));
     }
-    // The folders slug is the system's, which says so before saying it's taken.
-    tachyon_db::folders::check_folders_schema(schema, true).map_err(schema_error)?;
     // Before any job is queued, which would build its indexes only to find the slug taken.
+    // Unused built-in folders give way to a `folders` of the owner's own, which the change
+    // decides under its lock.
     match collections::get_by_slug(&state.pool, &schema.slug).await {
+        Ok(c) if c.is_folders() => {}
         Ok(_) => return Err(DbError::Conflict(format!("collection `{}`", schema.slug)).into()),
         Err(DbError::NotFound) => {}
         Err(e) => return Err(e.into()),
     }
-    let world = saved(state, schema)?;
+    let world = saved(state, schema, true)?;
     for target in world[0].relation_targets() {
         let ok = (target == schema.slug && schema.kind != CollectionKind::Block)
             || world
@@ -496,7 +512,7 @@ pub async fn preview(
 ) -> Result<Response, ApiError> {
     authorize(&principal, Action::Schemas, "")?;
     let (slug, req, schema) = change_request(path, body)?;
-    let world = saved(&state, &schema)?;
+    let world = saved(&state, &schema, false)?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_dependents(&world)?;
@@ -519,7 +535,7 @@ pub async fn update(
 ) -> Result<Response, ApiError> {
     authorize(&principal, Action::Schemas, "")?;
     let (slug, req, schema) = change_request(path, body)?;
-    let world = saved(&state, &schema)?;
+    let world = saved(&state, &schema, false)?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_dependents(&world)?;
@@ -760,7 +776,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
     if creating {
         check_create(state, &schema).await.map_err(api)?;
     } else {
-        let world = saved(state, &schema).map_err(api)?;
+        let world = saved(state, &schema, false).map_err(api)?;
         check_virtuals(&world).map_err(api)?;
         check_dependents(&world).map_err(api)?;
         check_rules(state, &world).await.map_err(api)?;

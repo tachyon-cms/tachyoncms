@@ -343,6 +343,12 @@ async fn an_upgrade_leaves_a_users_own_folders_collection_alone(pool: PgPool) {
     let inner = json!({"title": "Inner", "colour": "blue", "folder": top.to_string()});
     let inner = insert_doc(&pool, folders, inner, false).await;
     link(&pool, inner, "folder", top).await;
+    // Made a while before the upgrade: the migration allows a minute's clock slack.
+    sqlx::query("UPDATE collections SET created_at = now() - interval '1 day' WHERE id = $1")
+        .bind(folders)
+        .execute(&pool)
+        .await
+        .unwrap();
     MIGRATOR.run(&pool).await.unwrap();
     let before = row(&pool, "folders").await;
     assert!(
@@ -461,6 +467,91 @@ async fn an_upgrade_leaves_a_users_own_folders_collection_alone(pool: PgPool) {
         json!({"slug": "notes", "folders": true, "fields": [{"name": "title", "type": "text"}]});
     let res = call(&admin, "POST", "/api/admin/collections", Some(notes)).await;
     common::assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], tachyon_db::folders::TAKEN);
+    // On itself too.
+    let fields = json!([
+        {"name": "title", "type": "text"},
+        {"name": "colour", "type": "text"},
+        {"name": "folder", "type": "relationship", "relationTo": "folders"},
+        {"name": "size", "type": "number"},
+        {"name": "collections", "type": "select", "multiple": true, "options": ["a", "b"]}
+    ]);
+    let filed = json!({"schema": {"slug": "folders", "folders": true, "fields": fields}});
+    let res = call(&admin, "PUT", "/api/admin/collections/folders", Some(filed)).await;
+    common::assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], tachyon_db::folders::TAKEN);
+    // Making it again is a duplicate, as for any slug.
+    let again = json!({"slug": "folders", "fields": [{"name": "title", "type": "text"}]});
+    let res = call(&admin, "POST", "/api/admin/collections", Some(again)).await;
+    common::assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], "collection `folders` already exists");
+
+    // An empty `collections` is stored as sent, not as none.
+    let schema = json!({"schema": {"slug": "folders", "access": {"read": {"colour": "red"}},
+                                   "fields": fields}});
+    ok(
+        &admin,
+        "PUT",
+        "/api/admin/collections/folders",
+        Some(schema),
+    )
+    .await;
+    let body = json!({"title": "Loop", "colour": "red", "collections": []});
+    let looped = ok(&admin, "POST", "/api/folders", Some(body)).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let stored: Value =
+        sqlx::query_scalar("SELECT published -> 'collections' FROM documents WHERE id = $1")
+            .bind(Uuid::parse_str(&looped).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, json!([]));
+    // A document may link to itself, with no folder tree to keep, and goes to the trash
+    // and back like any other.
+    let one = format!("/api/folders/{looped}");
+    ok(&admin, "PATCH", &one, Some(json!({"folder": looped}))).await;
+    ok(
+        &admin,
+        "PATCH",
+        &one,
+        Some(json!({"folder": top.to_string()})),
+    )
+    .await;
+    ok(&admin, "DELETE", &one, None).await;
+    ok(
+        &admin,
+        "POST",
+        &format!("/api/folders/trash/{looped}/restore"),
+        None,
+    )
+    .await;
+    let back = ok(&admin, "GET", &format!("{one}?depth=0"), None).await;
+    assert_eq!(back["folder"], json!(top.to_string()), "{back}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_global_called_folders_keeps_the_slug(pool: PgPool) {
+    // v0.2.0 let a global take the slug as well.
+    sqlx::query(
+        "INSERT INTO collections (id, tenant_id, slug, kind, schema)
+         VALUES ($1, $2, 'folders', 'global', $3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(DEFAULT_TENANT)
+    .bind(
+        json!({"slug": "folders", "kind": "global", "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let admin = common::admin_app(pool.clone()).await;
+    let notes =
+        json!({"slug": "notes", "folders": true, "fields": [{"name": "title", "type": "text"}]});
+    let res = call(&admin, "POST", "/api/admin/collections", Some(notes)).await;
+    common::assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], tachyon_db::folders::TAKEN);
 }
 
 #[sqlx::test(migrations = false)]
@@ -472,6 +563,15 @@ async fn an_upgrade_keeps_the_built_in_folders(pool: PgPool) {
         serde_json::to_value(tachyon_db::folders::system_schema(Vec::new())).unwrap(),
     )
     .await;
+    // Even with the clock stepped back a little between the migration and the server.
+    sqlx::query(
+        "UPDATE collections SET created_at =
+           (SELECT installed_on FROM _sqlx_migrations WHERE version = 20261110000000)
+           - interval '30 seconds'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     MIGRATOR.run(&pool).await.unwrap();
     assert!(row(&pool, "folders").await.2);
     let found = tachyon_db::folders::ensure_folders_collection(&pool)

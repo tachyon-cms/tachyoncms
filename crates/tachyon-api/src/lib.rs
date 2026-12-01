@@ -173,8 +173,9 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .is_none()
     {
         tracing::warn!(
-            "built-in folders are off: the slug `folders` is taken by your own collection, \
-             made before folders were built in, which keeps working as it always has"
+            "built-in folders are off: the slug `folders` is taken by a collection the system \
+             didn't make, which is left as it is and works like any other. To have built-in \
+             folders, that collection's slug must be free; until then, leave folders off"
         );
     }
     let schemas = Arc::new(Schemas::load(&pool).await?);

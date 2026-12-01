@@ -25,7 +25,8 @@ pub const RESERVED_SLUGS: &[&str] = &[
 ];
 
 /// The slug of the system collection folders live in. Not reserved: it's made at startup,
-/// and a schema can't create another (`tachyon_db::folders::check_folders_schema`).
+/// and gives way to a collection of the owner's own only while unused
+/// (`tachyon_db::folders::give_way_in`).
 pub const FOLDERS: &str = "folders";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -91,20 +91,66 @@ pub(crate) async fn ensure_in(conn: &mut PgConnection) -> Result<bool, DbError> 
     Ok(found.unwrap_or(true))
 }
 
-/// The folders collection is the system's: a schema can't create one (`new`), and a change
-/// to the built-in one (callers skip a `folders` its owner made before) keeps its `name`, `folder` and `collections` as they are made. It keeps no versions,
+/// Makes way for a new `folders` of the owner's own, inside a schema change: an unused
+/// built-in one (no folders, trashed or not, and no collection with folders on) is removed,
+/// leaving built-in folders off as after an upgrade that found the slug taken. One in use
+/// is refused, saying why, and the owner's own is a duplicate like any other.
+pub(crate) async fn give_way_in(conn: &mut PgConnection) -> Result<(), DbError> {
+    let Some(found) = sqlx::query!(
+        "SELECT id, builtin FROM collections WHERE tenant_id = $1 AND slug = $2 FOR UPDATE",
+        DEFAULT_TENANT,
+        FOLDERS,
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(());
+    };
+    if !found.builtin {
+        return Err(DbError::Conflict(format!("collection `{FOLDERS}`")));
+    }
+    let held = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM documents WHERE collection_id = $1"#,
+        found.id,
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let filing = sqlx::query_scalar!(
+        r#"SELECT slug FROM collections
+           WHERE tenant_id = $1 AND (schema -> 'folders') = 'true'::jsonb ORDER BY slug"#,
+        DEFAULT_TENANT,
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    if held > 0 || !filing.is_empty() {
+        let mut uses = Vec::new();
+        if held > 0 {
+            uses.push(match held {
+                1 => "1 folder".to_owned(),
+                n => format!("{n} folders"),
+            });
+        }
+        if !filing.is_empty() {
+            uses.push(format!("folders on in {}", filing.join(", ")));
+        }
+        return Err(DbError::Refused(format!(
+            "the built-in folders are in use ({}), so the slug `{FOLDERS}` can't be given to \
+             a collection of your own. Use another slug",
+            uses.join("; ")
+        )));
+    }
+    sqlx::query!("DELETE FROM collections WHERE id = $1", found.id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// A change to the built-in folders collection (callers skip a `folders` its owner made)
+/// keeps its `name`, `folder` and `collections` as they are made. It keeps no versions,
 /// since restoring one could put a folder inside itself.
-pub fn check_folders_schema(schema: &CollectionSchema, new: bool) -> Result<(), SchemaError> {
+pub fn check_folders_schema(schema: &CollectionSchema) -> Result<(), SchemaError> {
     if schema.slug != FOLDERS {
         return Ok(());
-    }
-    if new {
-        return Err(SchemaError::At {
-            path: "slug".into(),
-            message:
-                "folders is built in; change its fields with PUT /api/admin/collections/folders"
-                    .into(),
-        });
     }
     if schema.versions.is_some() {
         return Err(SchemaError::InvalidOption(

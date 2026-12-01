@@ -836,18 +836,27 @@ async fn run_in(
         // stays true until then: no other schema, shared block or role changes meanwhile.
         crate::auth::lock_rule_roles(&mut *tx).await?;
     }
+    // A new `folders` is its owner's own, for which an unused built-in one gives way.
+    let owns_folders = saves
+        .iter()
+        .any(|s| s.new && s.slug == crate::folders::FOLDERS);
+    if owns_folders {
+        crate::folders::give_way_in(&mut *tx).await?;
+    }
     // Folders are made when a server starts; a change using them may come first, as a
     // schema file applied to a new database can. A preview rolls it back with the rest.
     if saves
         .iter()
-        .any(|s| s.schema.folders || s.slug == crate::folders::FOLDERS)
+        .any(|s| s.schema.folders || (s.slug == crate::folders::FOLDERS && !s.new))
     {
-        let built_in = crate::folders::ensure_in(&mut *tx).await?;
+        let built_in = !owns_folders && crate::folders::ensure_in(&mut *tx).await?;
         if let Some(s) = saves.iter().find(|s| s.schema.folders && !built_in) {
-            return Err(own(
-                s.slug,
-                SchemaError::Referenced(crate::folders::TAKEN.into()),
-            ));
+            // A conflict however many saves there are, so not through `own`.
+            let taken = crate::folders::TAKEN;
+            return Err(ChangeError::Invalid(SchemaError::Referenced(match named {
+                true => format!("{}: {taken}", s.slug),
+                false => taken.into(),
+            })));
         }
     }
     let stored = sqlx::query_as!(
@@ -881,10 +890,10 @@ async fn run_in(
             }
         });
     }
-    // A `folders` its owner made before folders were built in is theirs to change.
+    // A `folders` its owner made is theirs to change.
     for (s, c) in saves.iter().zip(&current) {
-        if s.new || c.builtin {
-            crate::folders::check_folders_schema(s.schema, s.new).map_err(|e| own(s.slug, e))?;
+        if c.builtin {
+            crate::folders::check_folders_schema(s.schema).map_err(|e| own(s.slug, e))?;
         }
     }
     let saved = |slug: &str| saves.iter().position(|s| s.slug == slug);
