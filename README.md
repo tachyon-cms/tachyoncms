@@ -58,7 +58,7 @@ docker run -d --name tachyon-db --network tachyon \
 docker run --rm --network tachyon -p 127.0.0.1:3000:3000 \
   -e TACHYON_DATABASE_URL=postgres://tachyon:tachyon@tachyon-db:5432/tachyon \
   -e TACHYON_PUBLIC_URL=http://localhost:3000 \
-  ghcr.io/tachyon-cms/tachyoncms:v0.2.0
+  ghcr.io/tachyon-cms/tachyoncms:v0.3.0
 ```
 
 ### From a release
@@ -66,8 +66,8 @@ docker run --rm --network tachyon -p 127.0.0.1:3000:3000 \
 Download the archive for your platform from the [latest release](https://github.com/tachyon-cms/tachyoncms/releases). There are Linux builds (x86_64 and arm64, static) and macOS builds (Intel and Apple silicon). Then point it at a Postgres database:
 
 ```bash
-tar xzf tachyon_0.2.0_*.tar.gz
-TACHYON_DATABASE_URL=postgres://user:pass@localhost:5432/tachyon ./tachyon_0.2.0_*/tachyon serve
+tar xzf tachyon_0.3.0_*.tar.gz
+TACHYON_DATABASE_URL=postgres://user:pass@localhost:5432/tachyon ./tachyon_0.3.0_*/tachyon serve
 ```
 
 The release notes show how to check a download's signature with cosign.
@@ -538,7 +538,7 @@ cargo run -p tachyon -- schema apply schema.json --rename posts:title=headline
 
 ## Roadmap
 
-Done: content types, validation and REST CRUD; filters, sorting, relationships and globals; sign-in, sessions, API keys and access rules; rich text and blocks. v0.2.0 ships all of it as signed binaries and a Docker image. Drafts, versions, scheduled publishing, the trash and the media library are done too, and come in the next release.
+Done: content types, validation and REST CRUD; filters, sorting, relationships and globals; sign-in, sessions, API keys and access rules; rich text and blocks; drafts, versions, scheduled publishing and the trash; uploads, image sizes and the media library. v0.3.0 ships all of it as signed binaries and a Docker image.
 
 Next, in this order, with no dates:
 

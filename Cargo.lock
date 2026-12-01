@@ -3277,7 +3277,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -3339,7 +3339,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pulldown-cmark",
  "serde",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-db"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3368,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-media"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "avif-decode",
