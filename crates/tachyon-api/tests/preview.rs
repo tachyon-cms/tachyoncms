@@ -981,3 +981,56 @@ async fn live_preview_gets_a_populate_token_and_rotates_it(pool: PgPool) {
         403,
     );
 }
+
+/// Asks `app` for document `id`'s preview while `delete` runs in a transaction that
+/// commits only once the ask waits on its row lock: what's deleted is gone between the
+/// ask's own checks, which read before the delete, and its token's insert, which can't.
+async fn mint_racing(pool: &PgPool, app: &Router, id: &str, delete: &'static str) -> Res {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(delete).execute(&mut *tx).await.unwrap();
+    let (app, uri) = (app.clone(), format!("/api/pages/{id}/preview"));
+    let ask = tokio::spawn(async move { call(&app, "POST", &uri, None).await });
+    // Only a real hang runs out this long.
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the preview never waited on the delete");
+    tx.commit().await.unwrap();
+    ask.await.unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_preview_asked_for_as_its_session_or_collection_goes_is_refused(pool: PgPool) {
+    let admin = tokened(&pool).await;
+    let page = ok(&admin, "POST", "/api/pages", Some(json!({"path": "a"}))).await;
+    let id = page["id"].as_str().unwrap().to_owned();
+
+    // Signed out after the ask was signed in: the 401 an ended session gets.
+    let res = mint_racing(&pool, &admin, &id, "DELETE FROM sessions").await;
+    assert_problem(&res, 401);
+    assert_eq!(res.json["detail"], "This session has ended. Sign in again.");
+    assert_eq!(count_tokens(&pool, "read").await, 0);
+
+    // The collection deleted after the ask found it: a 404, as it now is.
+    let admin = app(&pool, ADMIN).await;
+    let res = mint_racing(
+        &pool,
+        &admin,
+        &id,
+        "DELETE FROM collections WHERE slug = 'pages'",
+    )
+    .await;
+    assert_problem(&res, 404);
+    assert_eq!(count_tokens(&pool, "read").await, 0);
+}
