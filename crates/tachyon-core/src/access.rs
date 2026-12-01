@@ -45,6 +45,17 @@ impl Rule {
             _ => false,
         }
     }
+
+    /// Whether the rule lets in everyone signed in (or everyone signed out) without asking
+    /// who they are: `true`, `{"signedIn": …}`, or an `or` holding one. Only these static
+    /// shapes; roles and filters narrow who passes.
+    pub fn admits_anyone(&self) -> bool {
+        match self {
+            Rule::Bool(true) | Rule::SignedIn(_) => true,
+            Rule::Or(rules) => rules.iter().any(Rule::admits_anyone),
+            _ => false,
+        }
+    }
 }
 
 impl TryFrom<Value> for Rule {

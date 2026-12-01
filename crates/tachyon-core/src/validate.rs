@@ -830,7 +830,7 @@ pub(crate) fn apply_defaults(fields: &[Field], obj: &mut Map<String, Value>) {
     }
 }
 
-/// Fills each field whose default is `$user.id` that a create's `input` leaves empty with
+/// Fills each field whose default is `$user.id` that a create's `input` doesn't send with
 /// `user`, whoever creates the document. With nobody signed in they stay empty.
 pub fn fill_caller(fields: &[Field], input: &mut Value, user: Option<Uuid>) {
     let (Value::Object(obj), Some(user)) = (input, user) else {
@@ -840,7 +840,8 @@ pub fn fill_caller(fields: &[Field], input: &mut Value, user: Option<Uuid>) {
         .iter()
         .filter(|f| f.defaults_to_caller())
     {
-        if obj.get(&f.name).is_none_or(Value::is_null) {
+        // A `null` sent by someone allowed to write the field means nobody, and stays so.
+        if !obj.contains_key(&f.name) {
             obj.insert(f.name.clone(), Value::String(user.to_string()));
         }
     }

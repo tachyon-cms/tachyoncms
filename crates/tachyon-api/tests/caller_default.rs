@@ -3,10 +3,19 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use axum::Router;
-use common::{Res, add_user, admin_app, assert_problem, send, signed_in, with_key};
+use common::{
+    ADMIN, PASSWORD, Res, add_user, admin_app, assert_problem, png, send, signed_in, upload,
+    with_key,
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tachyon_api::{Options, UploadsConfig};
+use tachyon_media::fixtures;
+use tachyon_media::storage::{StorageConfig, Storages};
 
 async fn call(app: &Router, method: &str, uri: &str, body: Value) -> Res {
     send(app, method, uri, Some(&body.to_string())).await
@@ -81,13 +90,14 @@ async fn a_create_names_whoever_makes_it(pool: PgPool) {
     let (ann, ann_id) = user(&pool, "ann@example.com", "author").await;
     let (bob, bob_id) = user(&pool, "bob@example.com", "author").await;
 
-    // Sent nothing, Ann is the author: by session, and by a key she made.
+    // Sent nothing, Ann is the author: by session, and by a key she made that can write
+    // notes and nothing else, users not even read.
     let note = create(&ann, "/api/notes", json!({"title": "mine"})).await;
     assert_eq!(author(&note), Some(ann_id.clone()), "{note}");
     let made = create(
         &ann,
         "/api/auth/keys",
-        json!({"name": "k", "scopes": ["*:write"]}),
+        json!({"name": "k", "scopes": ["notes:write"]}),
     )
     .await;
     let visitor = tachyon_api::router(pool.clone()).await.unwrap();
@@ -142,6 +152,20 @@ async fn a_create_names_whoever_makes_it(pool: PgPool) {
     assert_eq!(author(&theirs), Some(bob_id.clone()), "{theirs}");
     let own = create(&admin, "/api/notes", json!({"title": "admin's"})).await;
     assert_eq!(author(&own), Some(admin_id), "{own}");
+    // A `null` from someone who may write it means nobody, and is kept.
+    let nobody = create(
+        &admin,
+        "/api/notes",
+        json!({"title": "unsigned", "author": null}),
+    )
+    .await;
+    assert_eq!(author(&nobody), None, "{nobody}");
+
+    // `/api/access` tells Ann she can neither set nor change it.
+    let access = get(&ann, "/api/access").await;
+    let field = &access["collections"]["notes"]["fields"]["author"];
+    assert_eq!(field["create"], false, "{access}");
+    assert_eq!(field["update"], false, "{access}");
 
     // Nobody signed in, nobody named: the field stays empty.
     let anon = create(&visitor, "/api/notes", json!({"title": "anon"})).await;
@@ -230,6 +254,13 @@ async fn the_default_fits_only_where_it_means_something(pool: PgPool) {
     let fits = "default: `$user.id` names whoever creates the document, so it fits only a top-level relationship to users holding one user";
     let unguarded = "default: `$user.id` needs access.create and access.update on the field, saying who else may set it (false: only Admins)";
     let kind = "default: `$user.id` names whoever creates the document, so it fits only a collection's own documents, not a global's or a user's";
+    let list = "default: `$user.id` needs \"relationTo\": \"users\", the string, not a list: a list stores which collection each link is in";
+    let anyone = |action: &str| {
+        format!(
+            "default: `$user.id` can't stand with access.{action} letting in anyone signed in or out, who could then name someone else; name roles, or false for only Admins"
+        )
+    };
+    let (any_create, any_update) = (anyone("create"), anyone("update"));
     let with = |f: Value| json!([{"name": "title", "type": "text"}, f]);
     let rel = |extra: Value| {
         let mut f = json!({"name": "author", "type": "relationship", "relationTo": "users",
@@ -253,9 +284,46 @@ async fn the_default_fits_only_where_it_means_something(pool: PgPool) {
             with(json!({"name": "meta", "type": "group", "fields": [rel(json!({}))]})),
             fits,
         ),
+        // A named tab is a group too.
+        (
+            with(
+                json!({"type": "tabs", "tabs": [{"name": "meta", "label": "Meta", "fields": [rel(json!({}))]}]}),
+            ),
+            fits,
+        ),
+        (with(rel(json!({"relationTo": ["users"]}))), list),
         (with(rel(json!({"access": null}))), unguarded),
         (with(rel(json!({"access": {"create": false}}))), unguarded),
         (with(rel(json!({"access": {"update": false}}))), unguarded),
+        (
+            with(rel(json!({"access": {"create": true, "update": false}}))),
+            any_create.as_str(),
+        ),
+        (
+            with(rel(
+                json!({"access": {"create": false, "update": {"signedIn": true}}}),
+            )),
+            any_update.as_str(),
+        ),
+        (
+            with(rel(
+                json!({"access": {"create": {"or": [{"role": "editor"}, {"signedIn": true}]}, "update": false}}),
+            )),
+            any_create.as_str(),
+        ),
+        (
+            with(rel(
+                json!({"access": {"create": {"signedIn": false}, "update": false}}),
+            )),
+            any_create.as_str(),
+        ),
+        // Relationships take no filterOptions, so nothing can refuse the caller's own ID.
+        (
+            with(rel(
+                json!({"filterOptions": {"role": {"equals": "author"}}}),
+            )),
+            "filterOptions",
+        ),
     ] {
         let res = call(
             &admin,
@@ -268,7 +336,7 @@ async fn the_default_fits_only_where_it_means_something(pool: PgPool) {
         assert!(
             res.json["errors"][0]["message"]
                 .as_str()
-                .is_some_and(|m| m.ends_with(message)),
+                .is_some_and(|m| m.contains(message)),
             "{fields}: {}",
             res.json
         );
@@ -325,4 +393,176 @@ async fn the_default_fits_only_where_it_means_something(pool: PgPool) {
         saved["schema"]["fields"][1]["default"], "$user.id",
         "{saved}"
     );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_field_rule_decides_who_else_may_name_someone(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let mut field = author_field();
+    field["access"] = json!({"create": {"role": "editor"}, "update": {"role": "editor"}});
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "memos", "fields": [{"name": "title", "type": "text"}, field]}),
+    )
+    .await;
+    let (ed, ed_id) = user(&pool, "ed@example.com", "editor").await;
+    let (ann, ann_id) = user(&pool, "ann@example.com", "author").await;
+
+    let theirs = create(&ed, "/api/memos", json!({"title": "t", "author": ann_id})).await;
+    assert_eq!(author(&theirs), Some(ann_id.clone()), "{theirs}");
+    let own = create(&ed, "/api/memos", json!({"title": "o"})).await;
+    assert_eq!(author(&own), Some(ed_id.clone()), "{own}");
+    let res = call(
+        &ann,
+        "POST",
+        "/api/memos",
+        json!({"title": "p", "author": ed_id}),
+    )
+    .await;
+    assert_problem(&res, 403);
+    let mine = create(&ann, "/api/memos", json!({"title": "m"})).await;
+    assert_eq!(author(&mine), Some(ann_id), "{mine}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn rows_collapsibles_and_unnamed_tabs_are_top_level(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let named = |name: &str| {
+        let mut f = author_field();
+        f["name"] = name.into();
+        f
+    };
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "wrapped", "fields": [
+            {"type": "row", "fields": [named("a1")]},
+            {"type": "collapsible", "label": "More", "fields": [named("a2")]},
+            {"type": "tabs", "tabs": [{"label": "Tab", "fields": [named("a3")]}]}
+        ]}),
+    )
+    .await;
+    let (ann, ann_id) = user(&pool, "ann@example.com", "author").await;
+    let doc = create(&ann, "/api/wrapped", json!({})).await;
+    for name in ["a1", "a2", "a3"] {
+        assert_eq!(doc[name]["id"], json!(ann_id), "{name}: {doc}");
+    }
+}
+
+/// Before `$user.id` meant anything, it was a literal default like any other string. A
+/// schema stored then, never saved again, keeps storing the string.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stored_literal_default_keeps_its_meaning(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "legacy", "fields": [
+            {"name": "owner", "type": "text", "maxLength": 10},
+            {"name": "pick", "type": "select", "options": ["$user.id", "x"]}
+        ]}),
+    )
+    .await;
+    // Straight into the stored schema, past the checks a save would run now.
+    sqlx::query(
+        "UPDATE collections SET schema = jsonb_set(jsonb_set(schema, \
+         '{fields,0,default}', '\"$user.id\"'), '{fields,1,default}', '\"$user.id\"') \
+         WHERE slug = 'legacy'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (ann, _) = user(&pool, "ann@example.com", "author").await;
+    let doc = create(&ann, "/api/legacy", json!({})).await;
+    assert_eq!(doc["owner"], "$user.id", "{doc}");
+    assert_eq!(doc["pick"], "$user.id", "{doc}");
+}
+
+/// The API with a local store for files, set up with its Admin, and the directory that
+/// holds the store.
+async fn with_files(pool: &PgPool) -> (Router, tempfile::TempDir) {
+    let base = tempfile::Builder::new()
+        .prefix("tachyon-caller-")
+        .tempdir()
+        .unwrap();
+    let (temp, root) = (base.path().join("spool"), base.path().join("store"));
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let storages = Storages::open(&BTreeMap::from([(
+        "default".into(),
+        StorageConfig::local(&root),
+    )]))
+    .unwrap();
+    let options = Options {
+        uploads: UploadsConfig {
+            temp_dir: temp,
+            storages: Arc::new(storages),
+            ..UploadsConfig::default()
+        },
+        ..Options::default()
+    };
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "setup: {}", res.json);
+    (app, base)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn uploads_name_whoever_makes_them(pool: PgPool) {
+    let (app, _dir) = with_files(&pool).await;
+    let admin = signed_in(app.clone(), ADMIN).await;
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "media", "upload": {"skipSafeFetch": true},
+               "fields": [{"name": "alt", "type": "text"}, author_field()]}),
+    )
+    .await;
+    let ann_id = add_user(&pool, "ann@example.com", "author")
+        .await
+        .to_string();
+    let ann = signed_in(app, "ann@example.com").await;
+    let image = png(3, 2);
+
+    // A multipart upload, its fields in `_data`.
+    let res = upload(
+        &ann,
+        "POST",
+        "/api/media",
+        Some(&image),
+        "a.png",
+        Some(&json!({"alt": "x"})),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(author(&res.json), Some(ann_id.clone()), "{}", res.json);
+    let res = upload(
+        &ann,
+        "POST",
+        "/api/media",
+        Some(&image),
+        "b.png",
+        Some(&json!({"alt": "x", "author": ann_id})),
+    )
+    .await;
+    assert_problem(&res, 403);
+
+    // A pasted URL.
+    let served = image.clone();
+    let addr = fixtures::serve(move |_| {
+        let head = format!("Content-Length: {}", served.len());
+        vec![fixtures::response("200 OK", &[&head], &served)]
+    })
+    .await;
+    let pasted = create(
+        &ann,
+        "/api/media",
+        json!({"alt": "p", "file": {"url": format!("http://{addr}/cat.png")}}),
+    )
+    .await;
+    assert_eq!(author(&pasted), Some(ann_id), "{pasted}");
 }

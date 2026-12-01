@@ -1486,33 +1486,56 @@ impl Field {
         self.unique || matches!(self.kind, FieldKind::Slug { .. })
     }
 
-    /// Whether the server fills this field with whoever creates the document.
+    /// Whether the server fills this field with whoever creates the document: a
+    /// relationship to one user whose default is `$user.id`. Only that shape, so a schema
+    /// stored before the option, with the string as some other field's literal default,
+    /// keeps storing the string.
     pub fn defaults_to_caller(&self) -> bool {
         self.default.as_ref().and_then(Value::as_str) == Some(CALLER_DEFAULT)
+            && matches!(
+                &self.kind,
+                FieldKind::Relationship { relation_to: RelationTo::One(to), has_many: false, .. }
+                    if to == "users"
+            )
     }
 }
 
-/// Why `f`, whose default is `$user.id`, can't take it; `top_level` says where it sits.
+/// Why `f`, whose default is the string `$user.id`, can't take it; `top_level` says where
+/// it sits.
 fn check_caller_default(f: &Field, top_level: bool) -> Result<(), String> {
-    let one_user = matches!(
-        &f.kind,
-        FieldKind::Relationship { relation_to: RelationTo::One(to), has_many: false, .. }
-            if to == "users"
-    );
-    if !one_user || !top_level {
+    if let FieldKind::Relationship {
+        relation_to: RelationTo::Many(to),
+        has_many: false,
+        ..
+    } = &f.kind
+        && to.len() == 1
+        && to[0] == "users"
+    {
+        return Err(format!(
+            "default: `{CALLER_DEFAULT}` needs \"relationTo\": \"users\", the string, not a list: a list stores which collection each link is in"
+        ));
+    }
+    if !f.defaults_to_caller() || !top_level {
         return Err(format!(
             "default: `{CALLER_DEFAULT}` names whoever creates the document, so it fits only a top-level relationship to users holding one user"
         ));
     }
     // Without both, the client could name someone else, on create or later.
-    if !f
+    let Some((Some(create), Some(update))) = f
         .access
         .as_ref()
-        .is_some_and(|a| a.create.is_some() && a.update.is_some())
-    {
+        .map(|a| (a.create.as_ref(), a.update.as_ref()))
+    else {
         return Err(format!(
             "default: `{CALLER_DEFAULT}` needs access.create and access.update on the field, saying who else may set it (false: only Admins)"
         ));
+    };
+    for (action, rule) in [("create", create), ("update", update)] {
+        if rule.admits_anyone() {
+            return Err(format!(
+                "default: `{CALLER_DEFAULT}` can't stand with access.{action} letting in anyone signed in or out, who could then name someone else; name roles, or false for only Admins"
+            ));
+        }
     }
     Ok(())
 }
@@ -3004,7 +3027,7 @@ fn check_fields(
             check_virtual(f, path, root, in_list).map_err(invalid)?;
         }
         check_admin(&f.admin, root, &[join(prefix, &f.name)], false, within).map_err(invalid)?;
-        if f.defaults_to_caller() {
+        if f.default.as_ref().and_then(Value::as_str) == Some(CALLER_DEFAULT) {
             check_caller_default(f, top_level).map_err(invalid)?;
         } else if let Some(default) = &f.default {
             let mut errors = crate::validate::Errors::all();
