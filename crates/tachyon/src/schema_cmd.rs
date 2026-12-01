@@ -64,8 +64,9 @@ fn parse_bundle(text: &str) -> anyhow::Result<Vec<CollectionSchema>> {
             schema
                 .reject_unknown_options(item)
                 .with_context(|| slug.to_owned())?;
-            // One naming shared blocks is checked once they're in place, in `run`.
-            if schema.block_refs().is_empty() {
+            // One naming shared blocks is checked once they're in place, in `run`, and the
+            // folders once it's known whether they're the system's.
+            if schema.block_refs().is_empty() && schema.slug != FOLDERS {
                 schema.check().with_context(|| slug.to_owned())?;
             }
             Ok(schema)
@@ -157,14 +158,37 @@ pub async fn run(
     apply: Option<bool>,
 ) -> anyhow::Result<String> {
     let wanted = parse_bundle(text)?;
-    let mut existing: Vec<CollectionSchema> = collections::list(pool)
-        .await?
+    let stored = collections::list(pool).await?;
+    let built_in = stored.iter().find(|c| c.is_folders());
+    // The file's `folders` is the owner's own, for which unused built-in folders give way,
+    // only when it has no top-level `folder` or `collections` at all. Otherwise it's a change
+    // to the built-in one, so a mistake in it is reported, not taken as a wish to replace them.
+    let own_in_file = wanted.iter().any(|s| {
+        s.slug == FOLDERS
+            && !["folder", "collections"]
+                .iter()
+                .all(|n| s.fields.iter().any(|f| f.name == *n))
+    });
+    let replaces = own_in_file && built_in.is_some();
+    // No folders stored yet: the file's own takes the slug before built-in folders are made.
+    let claims = own_in_file && !stored.iter().any(|c| c.schema.slug == FOLDERS);
+    // A `folders` its owner made, in the database or in the file, is theirs to change.
+    let own_folders = own_in_file
+        || stored
+            .iter()
+            .any(|c| c.schema.slug == FOLDERS && !c.builtin);
+    if own_folders && wanted.iter().any(|s| s.folders) {
+        anyhow::bail!(tachyon_db::folders::TAKEN);
+    }
+    let mut existing: Vec<CollectionSchema> = stored
         .into_iter()
+        .filter(|c| !(replaces && c.is_folders()))
         .map(|c| c.schema.0)
         .collect();
     // The folders are the system's, made when a server starts. A file using them may come
     // first: the change makes them, and until then they're checked as they'll be made.
-    let makes_folders = wanted.iter().any(|s| s.folders || s.slug == FOLDERS)
+    let makes_folders = !own_folders
+        && wanted.iter().any(|s| s.folders || s.slug == FOLDERS)
         && !existing.iter().any(|c| c.slug == FOLDERS);
     if makes_folders {
         existing.push(system_schema(listable(existing.iter().chain(&wanted))));
@@ -206,7 +230,8 @@ pub async fn run(
     let mut world = Vec::new();
     for s in &wanted {
         let expanded = s.expand(raw).with_context(|| s.slug.clone())?;
-        expanded.check().with_context(|| s.slug.clone())?;
+        let builtin = s.slug == FOLDERS && !own_folders;
+        expanded.check_as(builtin).with_context(|| s.slug.clone())?;
         world.push(expanded);
     }
     for other in &existing {
@@ -236,7 +261,10 @@ pub async fn run(
         // change's own check.
         if wanted.iter().any(|w| w.slug == s.slug) {
             check_users_schema(s)
-                .and_then(|()| check_folders_schema(s, is_new(&s.slug)))
+                .and_then(|()| match own_folders && s.slug == FOLDERS {
+                    true => Ok(()),
+                    false => check_folders_schema(s),
+                })
                 .and_then(|()| works(s))
                 .with_context(|| s.slug.clone())?;
         } else {
@@ -288,6 +316,16 @@ pub async fn run(
     if makes_folders {
         report.push(format!("+ create {FOLDERS} (built in, for folders)"));
     }
+    if replaces {
+        report.push(format!(
+            "- remove the unused built-in {FOLDERS} for yours, which can't be undone; role rules naming {FOLDERS} then apply to yours"
+        ));
+    }
+    if claims {
+        report.push(format!(
+            "- {FOLDERS} is yours, so built-in folders stay off, which can't be undone"
+        ));
+    }
     for c in &existing {
         if !wanted.iter().any(|s| s.slug == c.slug) && !(makes_folders && c.slug == FOLDERS) {
             report.push(format!("  {} isn't in the file; left as it is", c.slug));
@@ -299,7 +337,13 @@ pub async fn run(
     if outcomes.iter().any(|o| !o.preview.duplicates.is_empty()) {
         bail!("{report}\n\nSome unique fields have duplicate values. Fix those documents first.");
     }
-    if !yes && outcomes.iter().any(|o| o.preview.needs_confirmation) {
+    let confirm = outcomes.iter().any(|o| o.preview.needs_confirmation);
+    if !yes && (replaces || claims) && !confirm {
+        bail!(
+            "{report}\n\nTaking {FOLDERS} for your own, with built-in folders off for good, needs confirmation. Re-run with --yes."
+        );
+    }
+    if !yes && (replaces || claims || confirm) {
         let scope = outcomes
             .iter()
             .map(|o| o.preview.confirmation_scope())
@@ -403,6 +447,175 @@ mod tests {
             .await
             .unwrap();
         assert!(out.contains("= folders unchanged"), "{out}");
+    }
+
+    /// A `folders` of your own: changed freely, never with folders on beside it.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_file_keeps_your_own_folders(pool: PgPool) {
+        let mine = |fields: Value| json!({"slug": FOLDERS, "fields": fields});
+        // Made before folders were built in.
+        collections::create(
+            &pool,
+            &serde_json::from_value(mine(json!([
+            {"name": "title", "type": "text"}])))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let file = json!({"collections": [mine(json!([
+            {"name": "title", "type": "text"}, {"name": "colour", "type": "text"}]))]})
+        .to_string();
+        let plan = run(&pool, &limits(), &file, &BTreeMap::new(), None)
+            .await
+            .unwrap();
+        assert!(
+            plan.contains("folders") && !plan.contains("built in"),
+            "{plan}"
+        );
+        run(&pool, &limits(), &file, &BTreeMap::new(), Some(false))
+            .await
+            .unwrap();
+        let stored = collections::get_by_slug(&pool, FOLDERS).await.unwrap();
+        assert!(!stored.builtin);
+        assert_eq!(stored.schema.fields.len(), 2);
+        let filed = json!({"collections": [{"slug": "posts", "folders": true, "fields": [
+            {"name": "title", "type": "text"}]}]})
+        .to_string();
+        for apply in [None, Some(false)] {
+            let err = run(&pool, &limits(), &filed, &BTreeMap::new(), apply)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), tachyon_db::folders::TAKEN);
+        }
+        // Several saves at once get the same conflict, naming the one at fault.
+        let notes: CollectionSchema = serde_json::from_value(json!({"slug": "notes",
+            "folders": true, "fields": [{"name": "title", "type": "text"}]}))
+        .unwrap();
+        let tags: CollectionSchema = serde_json::from_value(json!({"slug": "tags",
+            "fields": [{"name": "title", "type": "text"}]}))
+        .unwrap();
+        let none = Renames::new();
+        let save = |s: &'static str, schema| Save {
+            slug: s,
+            schema,
+            renames: &none,
+            new: true,
+        };
+        let saves = [save("tags", &tags), save("notes", &notes)];
+        match schema_change::preview_all(&pool, &saves).await {
+            Err(ChangeError::Invalid(tachyon_core::SchemaError::Referenced(m))) => {
+                assert_eq!(m, format!("notes: {}", tachyon_db::folders::TAKEN));
+            }
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+    }
+
+    /// Unused built-in folders give way to a file's `folders` of your own: one without the
+    /// fields built-in folders are made with. In use, they don't.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_file_stands_up_your_own_folders(pool: PgPool) {
+        let built = tachyon_db::folders::ensure_folders_collection(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        let file = json!({"collections": [{"slug": FOLDERS, "fields": [
+            {"name": "title", "type": "text"}]}]})
+        .to_string();
+        // A change to the built-in ones with a mistake in it is that mistake, used or not.
+        let mut versioned = serde_json::to_value(&built.schema.0).unwrap();
+        versioned["versions"] = json!(true);
+        let versioned = json!({"collections": [versioned]}).to_string();
+        let (lim, none) = (limits(), BTreeMap::new());
+        let mistake = |apply| run(&pool, &lim, &versioned, &none, apply);
+        let said = format!("{:#}", mistake(Some(true)).await.unwrap_err());
+        assert!(
+            said.contains("versions: folders can't have versions"),
+            "{said}"
+        );
+        // In use: a folder is filed.
+        sqlx::query(
+            "INSERT INTO documents (id, tenant_id, collection_id, status, published, published_at)
+             VALUES (gen_random_uuid(), $1, $2, 'published', '{\"name\": \"Top\"}', now())",
+        )
+        .bind(tachyon_db::DEFAULT_TENANT)
+        .bind(built.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let said = format!("{:#}", mistake(Some(true)).await.unwrap_err());
+        assert!(
+            said.contains("versions: folders can't have versions"),
+            "{said}"
+        );
+        let err = run(&pool, &limits(), &file, &BTreeMap::new(), Some(true))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("in use (1 folder)"), "{err:#}");
+        sqlx::query("DELETE FROM documents")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let plan = run(&pool, &limits(), &file, &BTreeMap::new(), None)
+            .await
+            .unwrap();
+        assert!(plan.contains("+ create folders"), "{plan}");
+        assert!(plan.contains("can't be undone"), "{plan}");
+        assert!(plan.contains("role rules naming folders"), "{plan}");
+        // Removing them is for `--yes` only.
+        let err = run(&pool, &limits(), &file, &BTreeMap::new(), Some(false))
+            .await
+            .unwrap_err();
+        let said = format!("{err:#}");
+        assert!(said.contains("Taking folders for your own"), "{said}");
+        assert!(said.contains("Re-run with --yes"), "{said}");
+        assert!(
+            collections::get_by_slug(&pool, FOLDERS)
+                .await
+                .unwrap()
+                .builtin
+        );
+        run(&pool, &limits(), &file, &BTreeMap::new(), Some(true))
+            .await
+            .unwrap();
+        let stored = collections::get_by_slug(&pool, FOLDERS).await.unwrap();
+        assert!(!stored.builtin);
+        assert_eq!(stored.schema.fields.len(), 1);
+    }
+
+    /// On a database no server has started yet, a file's `folders` of your own takes the slug
+    /// before built-in folders are made, which keeps them off: that too needs `--yes`.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_file_claims_folders_before_any_server(pool: PgPool) {
+        let file = json!({"collections": [{"slug": FOLDERS, "fields": [
+            {"name": "title", "type": "text"}]}]})
+        .to_string();
+        let plan = run(&pool, &limits(), &file, &BTreeMap::new(), None)
+            .await
+            .unwrap();
+        assert!(plan.contains("built-in folders stay off"), "{plan}");
+        let said = format!(
+            "{:#}",
+            run(&pool, &limits(), &file, &BTreeMap::new(), Some(false))
+                .await
+                .unwrap_err()
+        );
+        assert!(said.contains("Taking folders for your own"), "{said}");
+        assert!(collections::list(&pool).await.unwrap().is_empty());
+        run(&pool, &limits(), &file, &BTreeMap::new(), Some(true))
+            .await
+            .unwrap();
+        assert!(
+            !collections::get_by_slug(&pool, FOLDERS)
+                .await
+                .unwrap()
+                .builtin
+        );
+        assert!(
+            tachyon_db::folders::ensure_folders_collection(&pool)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

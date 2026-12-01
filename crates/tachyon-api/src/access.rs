@@ -21,7 +21,7 @@ use tachyon_core::access::{
 use tachyon_core::auth::{Action, Decision, Scope, decide, decide_anonymous, scopes_allow};
 use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
 use tachyon_core::validate::{Mode, validate_document_as, validate_restore_as};
-use tachyon_core::{CollectionKind, CollectionSchema, FOLDERS, Field, FieldError, merged};
+use tachyon_core::{CollectionKind, CollectionSchema, Field, FieldError, merged};
 use tachyon_db::DbError;
 use tachyon_db::auth::USERS;
 use tachyon_db::collections::Collection;
@@ -335,7 +335,7 @@ fn needs_profile(schemas: &Schemas, reach: &Reach) -> bool {
         // Folders answer to the rules of the collections they hold: reading one, every
         // collection's read rule (`folder_reads`); moving what's in one, theirs to change.
         Reach::EveryRule => return schemas.all().iter().any(|c| any_action(c)),
-        Reach::From(c) if c.schema.slug == FOLDERS => {
+        Reach::From(c) if c.is_folders() => {
             return schemas.all().iter().any(|c| any_action(c));
         }
         Reach::From(c) => c,
@@ -359,12 +359,12 @@ fn needs_profile(schemas: &Schemas, reach: &Reach) -> bool {
         if seen.contains(&slug) {
             continue;
         }
-        if slug == FOLDERS {
-            return schemas.all().iter().any(|c| read(c));
-        }
         let Some(c) = schemas.get(&slug) else {
             continue;
         };
+        if c.is_folders() {
+            return schemas.all().iter().any(|c| read(c));
+        }
         if read(&c) {
             return true;
         }
@@ -681,7 +681,7 @@ impl Access {
             None if self.by_role_in(action, slug, scoped) == Decision::Deny => Compiled::Deny,
             None => Compiled::Allow,
         };
-        match (slug == FOLDERS && action == Action::Read, own) {
+        match (c.is_folders() && action == Action::Read, own) {
             (true, Compiled::Allow) => self.folder_reads(c, scoped),
             (true, Compiled::Filter(f)) => match self.folder_reads(c, scoped) {
                 Compiled::Allow => Compiled::Filter(f),

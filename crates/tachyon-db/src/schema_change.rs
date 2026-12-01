@@ -827,7 +827,6 @@ async fn run_in(
             ));
         }
         crate::auth::check_users_schema(s.schema).map_err(|e| own(s.slug, e))?;
-        crate::folders::check_folders_schema(s.schema, s.new).map_err(|e| own(s.slug, e))?;
     }
     // A change scans and rewrites every document it reaches, and builds unique indexes. It
     // takes the Schemas ability, and one too big for a request runs on a job worker.
@@ -837,17 +836,32 @@ async fn run_in(
         // stays true until then: no other schema, shared block or role changes meanwhile.
         crate::auth::lock_rule_roles(&mut *tx).await?;
     }
+    // A new `folders` is its owner's own, for which an unused built-in one gives way.
+    let owns_folders = saves
+        .iter()
+        .any(|s| s.new && s.slug == crate::folders::FOLDERS);
+    if owns_folders {
+        crate::folders::give_way_in(&mut *tx).await?;
+    }
     // Folders are made when a server starts; a change using them may come first, as a
     // schema file applied to a new database can. A preview rolls it back with the rest.
     if saves
         .iter()
-        .any(|s| s.schema.folders || s.slug == crate::folders::FOLDERS)
+        .any(|s| s.schema.folders || (s.slug == crate::folders::FOLDERS && !s.new))
     {
-        crate::folders::ensure_in(&mut *tx).await?;
+        let built_in = !owns_folders && crate::folders::ensure_in(&mut *tx).await?;
+        if let Some(s) = saves.iter().find(|s| s.schema.folders && !built_in) {
+            // A conflict however many saves there are, so not through `own`.
+            let taken = crate::folders::TAKEN;
+            return Err(ChangeError::Invalid(SchemaError::Referenced(match named {
+                true => format!("{}: {taken}", s.slug),
+                false => taken.into(),
+            })));
+        }
     }
     let stored = sqlx::query_as!(
         Collection,
-        r#"SELECT id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at
+        r#"SELECT id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at, builtin
            FROM collections WHERE tenant_id = $1 ORDER BY slug"#,
         DEFAULT_TENANT,
     )
@@ -871,9 +885,16 @@ async fn run_in(
                     schema_version: 1,
                     created_at: now,
                     updated_at: now,
+                    builtin: false,
                 }
             }
         });
+    }
+    // A `folders` its owner made is theirs to change.
+    for (s, c) in saves.iter().zip(&current) {
+        if c.builtin {
+            crate::folders::check_folders_schema(s.schema).map_err(|e| own(s.slug, e))?;
+        }
     }
     let saved = |slug: &str| saves.iter().position(|s| s.slug == slug);
     let before = |slug: &str| stored.iter().map(|c| &c.schema.0).find(|c| c.slug == slug);
@@ -955,7 +976,8 @@ async fn run_in(
             None => breaks(slug, e),
         };
         if saved(slug).is_some() || reaches(placed).is_some() {
-            schema.check().map_err(fail)?;
+            let builtin = stored.iter().any(|c| c.schema.slug == slug && c.builtin);
+            schema.check_as(builtin).map_err(fail)?;
             let own_target = |t: &str| t == slug && schema.kind != CollectionKind::Block;
             if let Some(t) = schema
                 .relation_targets()
@@ -1121,7 +1143,7 @@ async fn run_in(
     }
     // New ones first, so links into them are kept.
     for (i, s) in saves.iter().enumerate().filter(|(_, s)| s.new) {
-        current[i] = crate::collections::insert(&mut *tx, current[i].id, s.schema).await?;
+        current[i] = crate::collections::insert(&mut *tx, current[i].id, s.schema, false).await?;
         // Unique from its first write: another server can take one before the reconcile
         // after commit. `prebuild` made the indexes; one missing means a shared block it
         // uses changed in between, or the change wasn't prebuilt.
@@ -1195,7 +1217,7 @@ async fn run_in(
             r#"UPDATE collections
                SET schema = $2, schema_version = schema_version + 1, updated_at = now()
                WHERE id = $1
-               RETURNING id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at"#,
+               RETURNING id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at, builtin"#,
             current[i].id,
             Json(s.schema) as _,
         )
