@@ -5,6 +5,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -1598,6 +1599,109 @@ async fn paste_url_refuses_private_targets(pool: PgPool) {
     assert_eq!(at_url(&res), "the server answered 404");
     assert!(!res.json.to_string().contains("secret"), "{}", res.json);
     assert_eq!(file_rows(&pool).await, 1);
+    assert!(files_in(&d.temp).is_empty());
+}
+
+/// The answer `res` gives, without what differs between any two requests.
+fn answer(res: &Res) -> (u16, Value) {
+    let mut json = res.json.clone();
+    if let Some(o) = json.as_object_mut() {
+        o.remove("requestId");
+    }
+    (res.status.as_u16(), json)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_doomed_paste_never_fetches(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(
+        &app,
+        "images",
+        json!({"upload": {"skipSafeFetch": true}, "fields": [
+            {"name": "alt", "type": "text"},
+            {"name": "title", "type": "text", "required": true},
+            {"name": "count", "type": "number"},
+            {"name": "ref", "type": "relationship", "relationTo": "images"},
+            {"name": "secret", "type": "text",
+             "access": {"create": {"role": "admin"}, "update": {"role": "admin"}}}
+        ]}),
+    )
+    .await;
+    let image = png(1, 1);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (counted, served) = (hits.clone(), image.clone());
+    let addr = fixtures::serve(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let length = format!("Content-Length: {}", served.len());
+        vec![fixtures::response("200 OK", &[&length], &served)]
+    })
+    .await;
+    let url = format!("http://{addr}/cat.png");
+    let fetches = || hits.load(Ordering::SeqCst);
+    let editor = as_role(&pool, &d, "editor@example.com", "editor").await;
+    let viewer = as_role(&pool, &d, "viewer@example.com", "viewer").await;
+    let title = json!({"title": "t"});
+    let doc = upload(
+        &app,
+        "POST",
+        "/api/images",
+        Some(&image),
+        "cat.png",
+        Some(&title),
+    )
+    .await;
+    assert_eq!(doc.status, 201, "{}", doc.json);
+    let at = format!("/api/images/{}", doc.json["id"].as_str().unwrap());
+    let missing = Uuid::new_v4().to_string();
+    let titled = |extra: Value| {
+        let mut v = title.clone();
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v
+    };
+    for (who, method, uri, payload) in [
+        (&app, "POST", "/api/images", titled(json!({"nope": 1}))),
+        (
+            &editor,
+            "POST",
+            "/api/images",
+            titled(json!({"secret": "x"})),
+        ),
+        (&app, "POST", "/api/images", titled(json!({"ref": missing}))),
+        (&app, "POST", "/api/images", json!({"alt": "x"})),
+        (&viewer, "POST", "/api/images", titled(json!({}))),
+        (
+            &app,
+            "POST",
+            "/api/images",
+            titled(json!({"count": "many"})),
+        ),
+        (&app, "PATCH", at.as_str(), json!({"nope": 1})),
+        (&editor, "PATCH", at.as_str(), json!({"secret": "x"})),
+        (&app, "PATCH", at.as_str(), json!({"ref": missing})),
+        (&app, "PATCH", at.as_str(), json!({"title": null})),
+        (&app, "PATCH", at.as_str(), json!({"count": "many"})),
+    ] {
+        // What a file sent in the body is told: checked as it always was.
+        let sent = upload(who, method, uri, Some(&image), "cat.png", Some(&payload)).await;
+        assert!(sent.status.is_client_error(), "{payload}: {}", sent.json);
+        let mut with_url = payload.clone();
+        with_url["file"] = json!({"url": url});
+        let res = call(who, method, uri, Some(with_url.clone())).await;
+        assert_eq!(answer(&res), answer(&sent), "{method} {payload}");
+        let res = upload(who, method, uri, None, "", Some(&with_url)).await;
+        assert_eq!(answer(&res), answer(&sent), "{method} {payload} in `_data`");
+        assert_eq!(fetches(), 0, "{method} {payload} fetched its file");
+    }
+    // A paste that passes every check fetches its file once.
+    let res = call(&app, "POST", "/api/images", Some(titled(pasted(&url, "x")))).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(fetches(), 1);
+    let res = call(&app, "PATCH", &at, Some(pasted(&url, "y"))).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(fetches(), 2);
     assert!(files_in(&d.temp).is_empty());
 }
 
