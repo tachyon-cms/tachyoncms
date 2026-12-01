@@ -2050,9 +2050,16 @@ mod tests {
             assert_eq!(got.len(), MAX_ERRORS + 1, "{key}");
             assert_eq!(got[MAX_ERRORS], e("", MORE_ERRORS), "{key}");
         }
+        // 10 MiB holds about 500,000 rows of `{"blockType":"nope"},`. The body is built
+        // without json!, which would copy every row: 5,000,000 rows copied took 14 GB.
+        let layout = |row: Value| {
+            Value::Object(Map::from_iter([(
+                "layout".to_string(),
+                Value::Array(vec![row; 500_000]),
+            )]))
+        };
         // Each bad row of a block list says what's wrong; only the first lists the types.
-        let rows = vec![json!({"blockType": "nope"}); 5_000_000];
-        let got = errs(&f, json!({"layout": rows}));
+        let got = errs(&f, layout(json!({"blockType": "nope"})));
         assert_eq!(got.len(), MAX_ERRORS + 1);
         assert_eq!(
             got[0],
@@ -2065,8 +2072,10 @@ mod tests {
                 "expected one of the types listed for layout.0"
             )
         );
-        let rows = vec![json!({"blockType": "hero"}); 5_000_000];
-        assert_eq!(errs(&f, json!({"layout": rows})).len(), MAX_ERRORS + 1);
+        assert_eq!(
+            errs(&f, layout(json!({"blockType": "hero"}))).len(),
+            MAX_ERRORS + 1
+        );
     }
 
     #[test]
@@ -2105,7 +2114,9 @@ mod tests {
     fn many_bad_markdown_values_are_refused_with_a_short_list() {
         let f = fields(json!([{"name": "rows", "type": "array",
             "fields": [{"name": "body", "type": "richText"}]}]));
-        let mut input = json!({"rows": vec![json!({"body": {"format": 0}}); 500_000]});
+        // Not json!({"rows": vec![..]}), which would copy every row.
+        let rows = Value::Array(vec![json!({"body": {"format": 0}}); 500_000]);
+        let mut input = Value::Object(Map::from_iter([("rows".to_string(), rows)]));
         let got = markdown_inputs(&f, &mut input, &|_| true).unwrap_err();
         assert_eq!(got.len(), MAX_ERRORS + 1);
         assert_eq!(got[0].path, "rows.0.body");
