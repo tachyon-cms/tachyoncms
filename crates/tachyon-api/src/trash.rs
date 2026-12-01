@@ -235,7 +235,7 @@ impl Errors {
     }
 }
 
-type Targets = std::collections::HashMap<String, Uuid>;
+type Targets = crate::populate::LinkTargets;
 
 /// Trashed document `id` of `c`, each copy it has validated against the current schema
 /// (the draft as a draft save, the published copy in full) and ready to write, with
@@ -267,7 +267,7 @@ async fn stored_in(
         match access
             .validate(c, mode_for(copy), &json!({}), Some(&data))
             .map_err(ApiError::Validation)
-            .and_then(|valid| prepare(targets, c, valid))
+            .and_then(|valid| prepare(targets, c, valid, Some(&data)))
         {
             Ok(p) => {
                 let changed = p.data != data;

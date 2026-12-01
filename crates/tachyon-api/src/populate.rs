@@ -11,7 +11,7 @@ use sqlx::PgConnection;
 use tachyon_core::query::parse_filter_with;
 use tachyon_core::richtext::{self, Reads, RenderCtx};
 use tachyon_core::select::{Select, parse_select, project};
-use tachyon_core::validate::{Errors, has_markdown, markdown_inputs, stored_paths};
+use tachyon_core::validate::{Errors, has_markdown, markdown_inputs, stored_paths, value_at};
 use tachyon_core::virtuals::{self, VirtualField};
 use tachyon_core::{
     CollectionKind, FieldError, FieldKind, map_relations, merged, relations, rich_texts_mut,
@@ -28,13 +28,22 @@ use crate::{ApiError, AppState};
 
 type Populated<'a> = Pin<Box<dyn Future<Output = Result<Vec<Value>, ApiError>> + Send + 'a>>;
 
+/// What a collection's links resolve to, for `prepare`.
+pub(crate) struct LinkTargets {
+    /// The collection IDs its relationship fields may link to, by slug.
+    ids: HashMap<String, Uuid>,
+    /// Every collection loaded, for a link stored before its field narrowed past the
+    /// collection it names.
+    schemas: Arc<crate::schemas::Schemas>,
+}
+
 /// The collection IDs a collection's relationship fields may link to, by slug. Reads the
 /// database when the cache hasn't caught up (another server may have just created the
 /// target). Globals and unknown slugs are left out, so `prepare` refuses links to them.
 pub(crate) async fn link_targets(
     state: &AppState,
     c: &Collection,
-) -> Result<HashMap<String, Uuid>, ApiError> {
+) -> Result<LinkTargets, ApiError> {
     let mut out = HashMap::new();
     for slug in c.schema.relation_targets() {
         let found = if slug == c.schema.slug {
@@ -52,30 +61,60 @@ pub(crate) async fn link_targets(
             out.insert(slug.to_owned(), id);
         }
     }
-    Ok(out)
+    Ok(LinkTargets {
+        ids: out,
+        schemas: state.schemas.clone(),
+    })
 }
 
 /// Pairs validated data with the links it holds, resolved to collection IDs from `targets`.
+/// `held` is the stored document the write carries links over from, if any: one of its links
+/// to a collection no field links to any more, carried over as it was, is resolved as it was
+/// stored, so it keeps holding its target and is checked as any link is where every link is
+/// (a publish). Only one whose collection is gone stays unresolved.
 pub(crate) fn prepare(
-    targets: &HashMap<String, Uuid>,
+    targets: &LinkTargets,
     c: &Collection,
     data: Map<String, Value>,
+    held: Option<&Map<String, Value>>,
 ) -> Result<Prepared, ApiError> {
     let mut errors = Vec::new();
     let mut found = Vec::new();
+    // Read only once a link has no target, which a document rarely holds.
+    let mut stored: Option<HashSet<(String, String, Uuid)>> = None;
     for r in relations(c.schema.data(), &data) {
-        match targets.get(&r.relation_to) {
-            Some(&collection_id) => found.push(Relation {
+        let resolved = match targets.ids.get(&r.relation_to) {
+            Some(&id) => Some(id),
+            None => {
+                let stored = stored.get_or_insert_with(|| {
+                    held.map(|h| relations(c.schema.data(), h))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|s| (s.field, s.relation_to, s.id))
+                        .collect()
+                });
+                if !stored.contains(&(r.field.clone(), r.relation_to.clone(), r.id)) {
+                    errors.push(FieldError {
+                        message: format!("links to `{}`, which isn't a collection", r.relation_to),
+                        path: r.at,
+                    });
+                    continue;
+                }
+                targets
+                    .schemas
+                    .get(&r.relation_to)
+                    .filter(|t| t.schema.kind == CollectionKind::Collection)
+                    .map(|t| t.id)
+            }
+        };
+        if let Some(collection_id) = resolved {
+            found.push(Relation {
                 path: r.path,
                 at: r.at,
                 field: r.field,
                 collection_id,
                 id: r.id,
-            }),
-            None => errors.push(FieldError {
-                message: format!("links to `{}`, which isn't a collection", r.relation_to),
-                path: r.at,
-            }),
+            });
         }
     }
     if !errors.is_empty() {
@@ -822,31 +861,18 @@ impl Unseen {
 /// write's own links without it. Links are checked (`check_links`, `vouched_links`) as the
 /// second, so a refused one is named at the same path whatever the stored text held.
 pub(crate) fn prepare_kept(
-    targets: &HashMap<String, Uuid>,
+    targets: &LinkTargets,
     c: &Collection,
     mut data: Map<String, Value>,
     unseen: &Unseen,
     current: Option<&Map<String, Value>>,
 ) -> Result<(Prepared, Option<Prepared>), ApiError> {
     if unseen.texts.is_empty() {
-        return Ok((prepare(targets, c, data)?, None));
+        return Ok((prepare(targets, c, data, current)?, None));
     }
-    let own = prepare(targets, c, data.clone())?;
+    let own = prepare(targets, c, data.clone(), current)?;
     unseen.restore(c, current, &mut data);
-    Ok((prepare(targets, c, data)?, Some(own)))
-}
-
-/// The value at `path` (`body`, `layout.0.copy`) in `doc`.
-fn value_at<'v>(doc: &'v Map<String, Value>, path: &str) -> Option<&'v Value> {
-    let mut keys = path.split('.');
-    let mut v = doc.get(keys.next()?)?;
-    for k in keys {
-        v = match (v, k.parse::<usize>()) {
-            (Value::Array(rows), Ok(i)) => rows.get(i)?,
-            _ => v.get(k)?,
-        };
-    }
-    Some(v)
+    Ok((prepare(targets, c, data, current)?, Some(own)))
 }
 
 fn value_at_mut<'v>(doc: &'v mut Map<String, Value>, path: &str) -> Option<&'v mut Value> {
@@ -1010,13 +1036,13 @@ mod tests {
 
         let targets = link_targets(&state, &a).await.unwrap();
         let data = json!({"to_b": id.to_string()});
-        let prepared = prepare(&targets, &a, data.as_object().unwrap().clone()).unwrap();
+        let prepared = prepare(&targets, &a, data.as_object().unwrap().clone(), None).unwrap();
         assert_eq!(prepared.relations.len(), 1);
         assert_eq!(prepared.relations[0].collection_id, b.id);
 
         let data = json!({"to_global": id.to_string()});
         let Err(ApiError::Validation(errors)) =
-            prepare(&targets, &a, data.as_object().unwrap().clone())
+            prepare(&targets, &a, data.as_object().unwrap().clone(), None)
         else {
             panic!("a link to a global must be refused");
         };

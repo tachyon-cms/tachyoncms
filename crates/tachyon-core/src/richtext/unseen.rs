@@ -17,8 +17,8 @@
 //! block node isn't there with the same block type, the node goes with it, as everything
 //! inside a removed block node does. A link goes back on its text, the run nearest where it
 //! was in the paragraph matched; if that text was rewritten, the link goes with it.
-//! A node or link to a collection the field no longer links to is left out: it couldn't be
-//! saved, and leaving it out answers as no node would.
+//! A node or link to a collection the field no longer links to goes back too: it was
+//! stored before the field narrowed, and a write that only carries it over is still saved.
 
 use serde_json::{Value, json};
 
@@ -60,22 +60,6 @@ pub fn without_unseen(text: &mut Value, reads: Reads) {
 /// A relationship or upload node whose document the writer can't read.
 fn unseen(node: &Value, reads: Reads) -> bool {
     matches!(kind(node), "relationship" | "upload") && !read(node.get("attrs"), reads)
-}
-
-/// Whether a field of kind `k` still links to `link`'s collection, and holds its files when
-/// `upload`: a node stored before its schema narrowed isn't put back.
-fn allowed(k: &FieldKind, link: Option<&Value>, upload: bool) -> bool {
-    let (FieldKind::RichText { relation_to, .. }, Some(to)) =
-        (k, link.and_then(|l| l.get("relationTo")?.as_str()))
-    else {
-        return false;
-    };
-    relation_to.iter().any(|r| r == to) && (!upload || k.upload_node(to).is_some())
-}
-
-/// `unseen`, and put back: still allowed in a field of kind `k`.
-fn kept(node: &Value, k: &FieldKind, reads: Reads) -> bool {
-    unseen(node, reads) && allowed(k, node.get("attrs"), kind(node) == "upload")
 }
 
 /// Whether `link`, `{relationTo, value}`, goes to a document the writer reads.
@@ -130,11 +114,9 @@ fn container(
     let mut seen: Vec<(&Value, Vec<Value>)> = Vec::new();
     for child in children(old) {
         if unseen(child, reads) {
-            if kept(child, k, reads) {
-                match seen.last_mut() {
-                    Some((_, after)) => after.push(child.clone()),
-                    None => first.push(child.clone()),
-                }
+            match seen.last_mut() {
+                Some((_, after)) => after.push(child.clone()),
+                None => first.push(child.clone()),
             }
             continue;
         }
@@ -157,7 +139,7 @@ fn container(
             .filter(|t| own && same(child, t));
         let lost = match twin {
             Some(twin) if !cell => descend(child, twin, k, ctx, reads),
-            _ => unseen_inside(child, k, reads),
+            _ => unseen_inside(child, reads),
         };
         let at = (j + 1).min(len);
         match blocks {
@@ -178,7 +160,7 @@ fn container(
             .and_then(|c| c.first_mut())
             .filter(|p| kind(p) == "paragraph")
         {
-            links(&line, first, k, reads);
+            links(&line, first, reads);
         }
     }
     // A node the writer linked again by ID is in `new` already: each copy they sent stands
@@ -330,7 +312,7 @@ fn descend(
 ) -> Vec<Value> {
     match kind(old) {
         "paragraph" | "heading" => {
-            links(&children(old).iter().collect::<Vec<_>>(), new, k, reads);
+            links(&children(old).iter().collect::<Vec<_>>(), new, reads);
             Vec::new()
         }
         "block" | "upload" => {
@@ -343,13 +325,12 @@ fn descend(
 
 /// The nodes the writer can't read anywhere inside `node` that are put back, block nodes'
 /// own text aside.
-fn unseen_inside(node: &Value, k: &FieldKind, reads: Reads) -> Vec<Value> {
+fn unseen_inside(node: &Value, reads: Reads) -> Vec<Value> {
     let mut out = Vec::new();
     for child in children(node) {
         match unseen(child, reads) {
-            true if kept(child, k, reads) => out.push(child.clone()),
-            true => {}
-            false => out.extend(unseen_inside(child, k, reads)),
+            true => out.push(child.clone()),
+            false => out.extend(unseen_inside(child, reads)),
         }
     }
     out
@@ -416,7 +397,7 @@ const LINK_WINDOW: usize = 1024;
 /// `LINK_WINDOW` of where it was, then of where the line's change in length moved it, then
 /// just after the link before it. Text found in none of those counts as rewritten, and the
 /// link goes with it, so the search costs the same whatever the line holds.
-fn links(old: &[&Value], new: &mut Value, k: &FieldKind, reads: Reads) {
+fn links(old: &[&Value], new: &mut Value, reads: Reads) {
     // Each link to put back: where its text starts in the line, the text, the mark.
     let mut runs = Vec::new();
     let mut at = 0;
@@ -425,7 +406,7 @@ fn links(old: &[&Value], new: &mut Value, k: &FieldKind, reads: Reads) {
         let hidden = marks(n).iter().find(|m| {
             is_link_mark(m)
                 && m.pointer("/attrs/doc")
-                    .is_some_and(|d| !read(Some(d), reads) && allowed(k, Some(d), false))
+                    .is_some_and(|d| !read(Some(d), reads))
         });
         if let Some(mark) = hidden.filter(|_| !text.is_empty()) {
             runs.push((at, text.to_owned(), mark.clone()));
@@ -840,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn what_the_field_no_longer_links_to_is_left_out() {
+    fn what_the_field_no_longer_links_to_goes_back() {
         let narrowed: Field = serde_json::from_value(json!({"name": "body", "type": "richText",
             "relationTo": ["authors"]}))
         .unwrap();
@@ -857,7 +838,7 @@ mod tests {
             restore_unseen(&old, &mut new, &narrowed.kind, ctx, reads);
             out = new;
         });
-        assert_eq!(out, doc(json!([p("a"), p("x")])));
+        assert_eq!(out, old, "a writer who never saw it doesn't delete it");
     }
 
     #[test]
