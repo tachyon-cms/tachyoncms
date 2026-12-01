@@ -967,7 +967,8 @@ async fn run_in(
             None => breaks(slug, e),
         };
         if saved(slug).is_some() || reaches(placed).is_some() {
-            schema.check().map_err(fail)?;
+            let builtin = stored.iter().any(|c| c.schema.slug == slug && c.builtin);
+            schema.check_as(builtin).map_err(fail)?;
             let own_target = |t: &str| t == slug && schema.kind != CollectionKind::Block;
             if let Some(t) = schema
                 .relation_targets()

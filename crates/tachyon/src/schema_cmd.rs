@@ -64,8 +64,9 @@ fn parse_bundle(text: &str) -> anyhow::Result<Vec<CollectionSchema>> {
             schema
                 .reject_unknown_options(item)
                 .with_context(|| slug.to_owned())?;
-            // One naming shared blocks is checked once they're in place, in `run`.
-            if schema.block_refs().is_empty() {
+            // One naming shared blocks is checked once they're in place, in `run`, and the
+            // folders once it's known whether they're the system's.
+            if schema.block_refs().is_empty() && schema.slug != FOLDERS {
                 schema.check().with_context(|| slug.to_owned())?;
             }
             Ok(schema)
@@ -210,7 +211,8 @@ pub async fn run(
     let mut world = Vec::new();
     for s in &wanted {
         let expanded = s.expand(raw).with_context(|| s.slug.clone())?;
-        expanded.check().with_context(|| s.slug.clone())?;
+        let builtin = s.slug == FOLDERS && !own_folders;
+        expanded.check_as(builtin).with_context(|| s.slug.clone())?;
         world.push(expanded);
     }
     for other in &existing {

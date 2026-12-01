@@ -387,9 +387,42 @@ async fn an_upgrade_leaves_a_users_own_folders_collection_alone(pool: PgPool) {
     )
     .await;
     assert!(!row(&pool, "folders").await.2);
+    // And it's checked as any other collection is: a select needs options, whatever the
+    // slug or the field's name.
+    let empty = |slug: &str| {
+        json!({"schema": {"slug": slug, "access": {"read": {"colour": "red"}}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "colour", "type": "text"},
+            {"name": "folder", "type": "relationship", "relationTo": "folders"},
+            {"name": "size", "type": "number"},
+            {"name": "collections", "type": "select", "multiple": true, "options": []}
+        ]}})
+    };
+    let theirs = call(
+        &admin,
+        "PUT",
+        "/api/admin/collections/folders",
+        Some(empty("folders")),
+    )
+    .await;
+    common::assert_problem(&theirs, 422);
+    let mut other = empty("posts");
+    other["schema"].as_object_mut().unwrap().remove("access");
+    other["schema"]["fields"][2]["relationTo"] = json!("posts");
+    let res = call(&admin, "PUT", "/api/admin/collections/posts", Some(other)).await;
+    common::assert_problem(&res, 422);
+    assert_eq!(theirs.json["errors"], res.json["errors"]);
 
     // Deleting one is refused while another links to it, as for any document: nothing
-    // inside is moved out to make way.
+    // inside is moved out to make way, however it's asked.
+    let res = call(
+        &admin,
+        "DELETE",
+        &format!("/api/folders/{top}?moveContentsTo=root"),
+        None,
+    )
+    .await;
+    common::assert_problem(&res, 400);
     let res = call(&admin, "DELETE", &format!("/api/folders/{top}"), None).await;
     common::assert_problem(&res, 409);
     assert!(

@@ -79,12 +79,16 @@ fn parse_schema(value: &Value) -> Result<CollectionSchema, ApiError> {
 /// reach into one. Unknown keys were refused first: a typo such as `nmae` should be named,
 /// not reported as a bad name.
 fn saved(state: &AppState, schema: &CollectionSchema) -> Result<Vec<CollectionSchema>, ApiError> {
+    let builtin = state
+        .schemas
+        .get(&schema.slug)
+        .is_some_and(|c| c.is_folders());
     // Slug and block rules first, so a bad slug isn't reported as a missing reference.
     if schema.block_refs().is_empty() {
-        schema.check().map_err(schema_error)?;
+        schema.check_as(builtin).map_err(schema_error)?;
     }
     let world = state.schemas.with_saved(schema).map_err(schema_error)?;
-    world[0].check().map_err(schema_error)?;
+    world[0].check_as(builtin).map_err(schema_error)?;
     check_upload(&state.media.limits(), schema).map_err(|e| ApiError::Validation(vec![e]))?;
     Ok(world)
 }

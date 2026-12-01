@@ -1903,6 +1903,12 @@ impl CollectionSchema {
 
     /// Checks the schema is usable before it's stored.
     pub fn check(&self) -> Result<(), SchemaError> {
+        self.check_as(false)
+    }
+
+    /// `check`, for the system's own folders collection when `builtin`: not for one of
+    /// the same slug its owner made before folders were built in.
+    pub fn check_as(&self, builtin: bool) -> Result<(), SchemaError> {
         // Reserved first: `upload-instructions` isn't a valid slug either, but reserved says why.
         if RESERVED_SLUGS.contains(&self.slug.as_str()) {
             return Err(SchemaError::ReservedSlug(self.slug.clone()));
@@ -1957,7 +1963,7 @@ impl CollectionSchema {
         let listed;
         let data = match data
             .iter()
-            .position(|f| self.slug == FOLDERS && f.name == "collections")
+            .position(|f| builtin && self.slug == FOLDERS && f.name == "collections")
         {
             Some(i) if matches!(&data[i].kind, FieldKind::Select { options, .. } if options.is_empty()) =>
             {
@@ -5422,7 +5428,9 @@ mod tests {
         let system = schema(json!({"slug": FOLDERS, "fields": [
             {"name": "name", "type": "text"},
             {"name": "collections", "type": "select", "options": [], "multiple": true}]}));
-        assert_eq!(system.check(), Ok(()));
+        assert_eq!(system.check_as(true), Ok(()));
+        // One its owner made before folders were built in is checked like any other.
+        assert!(system.check().is_err());
         let other = schema(json!({"slug": "posts", "fields": [
             {"name": "collections", "type": "select", "options": [], "multiple": true}]}));
         assert!(other.check().is_err());
