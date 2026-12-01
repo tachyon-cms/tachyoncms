@@ -47,12 +47,14 @@ const BOUNDARIES: &[&str] = &[
 
 const NAMES: &[&str] = &[
     "file",
+    "_data",
     "_payload",
     "other",
     "fi\0le",
     "",
     "FILE",
     "_payload\0",
+    "_data\0",
 ];
 
 const FILENAMES: &[&str] = &[
@@ -75,13 +77,15 @@ const PAYLOADS: &[&str] = &[
 ];
 
 /// What a body that reads at all must give back: the first `file` part's bytes, and the
-/// first `_payload` part's JSON. Known only when the parts use the boundary the header
-/// names, and that boundary can't be mistaken for a longer one.
+/// first `_data` part's JSON, under either of its names. Known only when the parts use the
+/// boundary the header names, and that boundary can't be mistaken for a longer one. A body
+/// with more than one named JSON part, under either name, never reads.
 #[derive(Default)]
 struct Expected {
     known: bool,
     file: Option<Vec<u8>>,
     payload: Option<Value>,
+    json_parts: usize,
 }
 
 /// One random body, the content type it's sent with, and what reading it must give.
@@ -114,7 +118,7 @@ fn body(r: &mut Rng) -> (String, Vec<u8>, Expected) {
         out.extend_from_slice(format!("--{used}\r\n").as_bytes());
         let name = match r.n(3) {
             0 => r.pick(NAMES),
-            _ => r.pick(&["file", "_payload"]),
+            _ => r.pick(&["file", "_data", "_payload"]),
         };
         let mut disposition = format!("Content-Disposition: form-data; name=\"{name}\"");
         if r.n(2) == 0 {
@@ -141,17 +145,20 @@ fn body(r: &mut Rng) -> (String, Vec<u8>, Expected) {
         }
         out.extend_from_slice(b"\r\n");
         let content = match (name, r.n(4)) {
-            ("_payload", 0..=2) => r.pick(PAYLOADS).as_bytes().to_vec(),
+            ("_data" | "_payload", 0..=2) => r.pick(PAYLOADS).as_bytes().to_vec(),
             // Over the cap now and then.
             _ => {
                 let len = r.n(LIMIT as usize + 1_200);
                 r.bytes(len)
             }
         };
+        if !unnamed && matches!(name, "_data" | "_payload") {
+            expected.json_parts += 1;
+        }
         match name {
             _ if unnamed => {}
             "file" if expected.file.is_none() => expected.file = Some(content.clone()),
-            "_payload" if expected.payload.is_none() => {
+            "_data" | "_payload" if expected.payload.is_none() => {
                 expected.payload = serde_json::from_slice(&content).ok();
             }
             _ => {}
@@ -197,7 +204,7 @@ async fn multipart_fuzz() {
     std::fs::create_dir_all(&temp).unwrap();
     let mut r = Rng(0x7AC4_1E55_0B0D_1E5D);
     let started = std::time::Instant::now();
-    let (mut json, mut files, mut bad, mut big) = (0, 0, 0, 0);
+    let (mut json, mut files, mut bad, mut big, mut twice) = (0, 0, 0, 0, 0);
     for case in 0..5_000 {
         let (kind, bytes, expected) = body(&mut r);
         let multipart = kind.starts_with("multipart");
@@ -208,7 +215,14 @@ async fn multipart_fuzz() {
             .body(chunked(&mut r, bytes))
             .unwrap();
         let payload = || expected.payload.clone().unwrap_or_else(|| json!({}));
-        match UploadBody::read(req, Some(LIMIT), &temp).await {
+        let read = UploadBody::read(req, Some(LIMIT), &temp).await;
+        if read.is_ok() && expected.known {
+            assert!(
+                expected.json_parts < 2,
+                "case {case}: a second JSON part was read"
+            );
+        }
+        match read {
             Ok(UploadBody::Json(v)) => {
                 json += 1;
                 if multipart && expected.known {
@@ -236,7 +250,14 @@ async fn multipart_fuzz() {
                 assert!(!s.name.is_empty() && !s.name.contains(['/', '\\', '\0']));
             }
             Err(e) => {
-                let (status, _) = e.problem();
+                let (status, problem) = e.problem();
+                if problem["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("send one `_data` part"))
+                {
+                    twice += 1;
+                    assert!(expected.json_parts >= 2, "case {case}");
+                }
                 match status {
                     StatusCode::BAD_REQUEST => bad += 1,
                     StatusCode::PAYLOAD_TOO_LARGE => big += 1,
@@ -250,7 +271,14 @@ async fn multipart_fuzz() {
     let took = started.elapsed();
     assert!(took.as_secs() < 10, "the fuzz took {took:?}");
     // Every outcome is reached often enough to mean something.
-    for (what, n) in [("json", json), ("file", files), ("400", bad), ("413", big)] {
+    let outcomes = [
+        ("json", json),
+        ("file", files),
+        ("400", bad),
+        ("413", big),
+        ("two JSON parts", twice),
+    ];
+    for (what, n) in outcomes {
         assert!(n >= 50, "only {n} cases came out {what}");
     }
     std::fs::remove_dir(&temp).unwrap();

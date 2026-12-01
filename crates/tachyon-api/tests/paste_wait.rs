@@ -76,7 +76,7 @@ async fn a_pasted_waits_end_before_the_request_does(pool: PgPool) {
     let res = call(&app, "POST", "/api/images?wait=true", pasted(&url, "x")).await;
     assert_eq!(res.status, 201, "{}", res.json);
     assert_eq!(res.json["sizes"], json!({"t": null}), "made so far");
-    // A multipart body with only `_payload` comes in with the upload limit, and ends the same.
+    // A multipart body with only `_data` comes in with the upload limit, and ends the same.
     let payload = pasted(&url, "m");
     let res = upload(
         &app,

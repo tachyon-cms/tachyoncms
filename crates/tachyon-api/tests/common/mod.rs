@@ -154,7 +154,7 @@ pub fn with_key(app: Router, key: &str) -> Router {
 pub const BOUNDARY: &str = "tachyon-test-boundary";
 
 /// A `multipart/form-data` body and its content type: `file` (its bytes, sent as
-/// `image/png` whatever they are, under `name`) and `_payload` (JSON), each when given.
+/// `image/png` whatever they are, under `name`) and `_data` (JSON), each when given.
 pub fn multipart(file: Option<&[u8]>, name: &str, payload: Option<&Value>) -> (String, Vec<u8>) {
     let mut body = Vec::new();
     if let Some(bytes) = file {
@@ -170,7 +170,7 @@ pub fn multipart(file: Option<&[u8]>, name: &str, payload: Option<&Value>) -> (S
     if let Some(payload) = payload {
         body.extend_from_slice(
             format!(
-                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"_payload\"\r\n\r\n{payload}\r\n"
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"_data\"\r\n\r\n{payload}\r\n"
             )
             .as_bytes(),
         );

@@ -129,7 +129,7 @@ pub(crate) fn parse_id(id: &str) -> Result<Uuid, ApiError> {
     id.parse().map_err(|_| ApiError::NotFound)
 }
 
-/// The most a JSON body, or a `_payload`, may hold.
+/// The most a JSON body, or a multipart upload's `_data`, may hold.
 pub(crate) const JSON_LIMIT: usize = 10 * 1024 * 1024;
 
 pub(crate) fn json_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, ApiError> {

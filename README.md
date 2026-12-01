@@ -466,7 +466,7 @@ curl -X POST localhost:3000/api/admin/collections \
 curl -X POST localhost:3000/api/media \
   -H "authorization: Bearer $TOKEN" \
   -F file=@harbour.jpg \
-  -F '_payload={"alt": "Boats in the harbour at dawn"}'
+  -F '_data={"alt": "Boats in the harbour at dawn"}'
 ```
 
 You get the document straight back, with `filename`, `mimeType`, `filesize`, `width`, `height`, a `url` and a `blurhash` for a blurred placeholder. What you don't get yet is `sizes`. Each one reads `null` until a job worker has made it, a second or so later, as a JPEG with AVIF and WebP copies beside it. Resizing a big photo five ways in three formats takes longer than a save should, so we answer first. Need them in the response? Add `?wait=true`.
