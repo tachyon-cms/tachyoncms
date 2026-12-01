@@ -5,7 +5,8 @@ CREATE TABLE preview_tokens (
     tenant_id     uuid NOT NULL REFERENCES tenants (id),
     session_id    uuid NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
     user_id       uuid NOT NULL,
-    -- `read`: one GET of the document; `populate`: live preview of it.
+    -- `read`: GETs of the document, with `draft` and `depth`, for 5 minutes; `populate`:
+    -- live preview of it.
     scope         text NOT NULL CHECK (scope IN ('read', 'populate')),
     -- Globals are collections of kind global, and their document's ID is the collection's.
     collection_id uuid NOT NULL REFERENCES collections (id) ON DELETE CASCADE,
@@ -17,7 +18,9 @@ CREATE TABLE preview_tokens (
     created_at    timestamptz NOT NULL DEFAULT now()
 );
 
--- The session cascade, revoking a user's tokens, and the sweep each find theirs by index.
+-- The session and collection cascades, revoking a user's tokens, and the sweep each find
+-- theirs by index.
 CREATE INDEX preview_tokens_session ON preview_tokens (session_id);
 CREATE INDEX preview_tokens_user ON preview_tokens (user_id);
 CREATE INDEX preview_tokens_expires ON preview_tokens (expires_at);
+CREATE INDEX preview_tokens_collection ON preview_tokens (collection_id);

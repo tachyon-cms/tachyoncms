@@ -142,13 +142,39 @@ pub struct KeyRow {
     pub scopes: Vec<String>,
 }
 
-/// What a preview token reaches: `scope` (`read` or `populate`) on one document. A
-/// global's `document_id` is its collection's ID.
+/// What a preview token reaches: `scope` on one document. A global's `document_id` is its
+/// collection's ID.
 #[derive(Debug, Clone)]
 pub struct PreviewToken {
-    pub scope: String,
+    pub scope: PreviewScope,
     pub collection_id: Uuid,
     pub document_id: Uuid,
+}
+
+/// A preview token's kind: `read`, the site's GETs of the document; `populate`, live
+/// preview of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewScope {
+    Read,
+    Populate,
+}
+
+impl PreviewScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Populate => "populate",
+        }
+    }
+
+    /// The scope stored as `s`; none for any other, which the token then can't be used as.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "read" => Some(Self::Read),
+            "populate" => Some(Self::Populate),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -740,17 +766,25 @@ pub async fn delete_dead_sessions(pool: &PgPool, limits: &Limits) -> Result<u64,
     Ok(done.rows_affected())
 }
 
-/// Deletes preview tokens past their end, at most `DEAD_SESSIONS_PER_RUN` of them. Returns
-/// how many went.
+/// Deletes preview tokens past their end, `DEAD_SESSIONS_PER_RUN` at a time until none
+/// are left, since minting them is cheap enough to outpace one batch an hour. Returns how
+/// many went.
 pub async fn delete_expired_preview_tokens(pool: &PgPool) -> Result<u64, DbError> {
-    let done = sqlx::query!(
-        r#"DELETE FROM preview_tokens WHERE id IN (
-             SELECT id FROM preview_tokens WHERE expires_at <= now() LIMIT $1)"#,
-        DEAD_SESSIONS_PER_RUN,
-    )
-    .execute(pool)
-    .await?;
-    Ok(done.rows_affected())
+    let mut gone = 0;
+    loop {
+        let done = sqlx::query!(
+            r#"DELETE FROM preview_tokens WHERE id IN (
+                 SELECT id FROM preview_tokens WHERE expires_at <= now() LIMIT $1)"#,
+            DEAD_SESSIONS_PER_RUN,
+        )
+        .execute(pool)
+        .await?
+        .rows_affected();
+        gone += done;
+        if done < DEAD_SESSIONS_PER_RUN as u64 {
+            return Ok(gone);
+        }
+    }
 }
 
 /// A user's sessions that still work: not past their end, and not idle too long.
@@ -1115,14 +1149,15 @@ pub async fn api_key_by_id(
     Ok(Some((key, identity)))
 }
 
-/// Mints a preview token for session `session_id` of `user_id`, lasting `ttl`. Returns
-/// when it ends.
+/// Mints a preview token for session `session_id` of `user_id`, lasting `ttl`, and
+/// deletes the session's expired ones, so a session holds no more than it can use.
+/// Returns when it ends.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_preview_token(
     pool: &PgPool,
     session_id: Uuid,
     user_id: Uuid,
-    scope: &str,
+    scope: PreviewScope,
     collection_id: Uuid,
     document_id: Uuid,
     prefix: &str,
@@ -1130,7 +1165,9 @@ pub async fn create_preview_token(
     ttl: Duration,
 ) -> Result<OffsetDateTime, DbError> {
     sqlx::query_scalar!(
-        r#"INSERT INTO preview_tokens
+        r#"WITH expired AS (
+             DELETE FROM preview_tokens WHERE session_id = $3 AND expires_at <= now())
+           INSERT INTO preview_tokens
              (id, tenant_id, session_id, user_id, scope, collection_id, document_id, prefix,
               token_hash, expires_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10))
@@ -1139,7 +1176,7 @@ pub async fn create_preview_token(
         DEFAULT_TENANT,
         session_id,
         user_id,
-        scope,
+        scope.as_str(),
         collection_id,
         document_id,
         prefix,
@@ -1179,8 +1216,12 @@ pub async fn preview_token_by_prefix(
     else {
         return Ok(None);
     };
+    // A scope this build doesn't know grants nothing.
+    let Some(scope) = PreviewScope::parse(&row.scope) else {
+        return Ok(None);
+    };
     let token = PreviewToken {
-        scope: row.scope,
+        scope,
         collection_id: row.collection_id,
         document_id: row.document_id,
     };

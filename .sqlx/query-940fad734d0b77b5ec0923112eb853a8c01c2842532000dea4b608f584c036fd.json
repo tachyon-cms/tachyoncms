@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM preview_tokens WHERE id IN (\n                 SELECT id FROM preview_tokens WHERE expires_at <= now() LIMIT $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "940fad734d0b77b5ec0923112eb853a8c01c2842532000dea4b608f584c036fd"
+}

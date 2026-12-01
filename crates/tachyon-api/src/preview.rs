@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tachyon_core::auth::Action;
 use tachyon_core::{Breakpoint, CollectionKind, LivePreview};
-use tachyon_db::auth;
+use tachyon_db::auth::{self, PreviewScope};
 use tachyon_db::collections::Collection;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -102,13 +102,13 @@ fn ask(body: &[u8]) -> Result<Ask, ApiError> {
 async fn mint(
     state: &AppState,
     (user, session): (Uuid, Uuid),
-    scope: &str,
+    scope: PreviewScope,
     c: &Collection,
     id: Uuid,
 ) -> Result<(String, String), ApiError> {
     let ttl = match scope {
-        "read" => READ_TTL,
-        _ => POPULATE_TTL,
+        PreviewScope::Read => READ_TTL,
+        PreviewScope::Populate => POPULATE_TTL,
     };
     // A prefix collision is very unlikely (36^8), but a fresh draw is cheaper than a 500.
     for _ in 0..3 {
@@ -207,7 +207,7 @@ async fn answer(
         .and_then(|l| l.url.as_deref())
         .and_then(|t| fill(t, None));
     let token = match live_url {
-        Some(_) => Some(mint(state, caller, "populate", c, id).await?),
+        Some(_) => Some(mint(state, caller, PreviewScope::Populate, c, id).await?),
         None => None,
     };
     let body = if rotate {
@@ -216,7 +216,7 @@ async fn answer(
         let preview = match admin.and_then(|a| a.preview.as_ref()) {
             // Filled with a stand-in first, so no token is minted for a URL that isn't.
             Some(p) if p.url.contains("{token}") && fill(&p.url, Some("tcp")).is_some() => {
-                let (t, _) = mint(state, caller, "read", c, id).await?;
+                let (t, _) = mint(state, caller, PreviewScope::Read, c, id).await?;
                 fill(&p.url, Some(&t))
             }
             Some(p) => fill(&p.url, None),

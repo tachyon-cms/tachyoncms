@@ -3,7 +3,7 @@ use std::time::Duration;
 use sqlx::PgPool;
 use tachyon_core::auth::{Abilities, Content};
 use tachyon_db::DbError;
-use tachyon_db::auth::{self, Limits, NewAccount};
+use tachyon_db::auth::{self, Limits, NewAccount, PreviewScope};
 use uuid::Uuid;
 
 fn limits() -> Limits {
@@ -421,10 +421,26 @@ async fn preview_tokens_are_swept_once_expired_and_go_with_keys(pool: PgPool) {
         .await
         .unwrap();
     let ttl = Duration::from_secs(300);
-    for prefix in ["live", "dead"] {
-        auth::create_preview_token(&pool, s, id, "read", users.id, id, prefix, b"h", ttl)
+    let mint = |prefix: &'static str| {
+        let pool = pool.clone();
+        async move {
+            auth::create_preview_token(
+                &pool,
+                s,
+                id,
+                PreviewScope::Read,
+                users.id,
+                id,
+                prefix,
+                b"h",
+                ttl,
+            )
             .await
-            .unwrap();
+            .unwrap()
+        }
+    };
+    for prefix in ["live", "dead"] {
+        mint(prefix).await;
     }
     let found = |prefix: &'static str| {
         let pool = pool.clone();
@@ -444,9 +460,37 @@ async fn preview_tokens_are_swept_once_expired_and_go_with_keys(pool: PgPool) {
     assert!(!found("dead").await);
     assert_eq!(auth::delete_expired_preview_tokens(&pool).await.unwrap(), 1);
     assert!(found("live").await);
+    // Minting one clears its session's expired ones without waiting for the sweep.
+    sqlx::query(
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE prefix = 'live'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    mint("next").await;
+    let left: Vec<String> = sqlx::query_scalar("SELECT prefix FROM preview_tokens")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, ["next"]);
+    // A scope this build doesn't know grants nothing.
+    sqlx::query("ALTER TABLE preview_tokens DROP CONSTRAINT preview_tokens_scope_check")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE preview_tokens SET scope = 'reed'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!found("next").await);
+    sqlx::query("UPDATE preview_tokens SET scope = 'read'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(found("next").await);
     // Wherever a user's keys are revoked (a new password, a reset, a delete), so are these.
     auth::revoke_api_keys(&pool, id).await.unwrap();
-    assert!(!found("live").await);
+    assert!(!found("next").await);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

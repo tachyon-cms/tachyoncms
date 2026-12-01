@@ -989,6 +989,12 @@ impl Access {
             .collect()
     }
 
+    /// Whether the caller is a preview token, which reads its one document and nothing
+    /// that links to it.
+    pub(crate) fn is_preview(&self) -> bool {
+        matches!(self.principal, Principal::Preview { .. })
+    }
+
     /// Whether the caller is an Admin whose credential no key scope narrows: a session, or
     /// a key with the `admin` scope. Only they may see everything, such as how many
     /// documents link to one.

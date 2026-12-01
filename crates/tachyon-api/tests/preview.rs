@@ -511,7 +511,8 @@ async fn admin_app_again(pool: &PgPool) -> Router {
 }
 
 /// `site`, plus `pages` (drafts, a preview URL with `{token}`, a live preview, a link to
-/// `posts`) and the `banner` global (drafts, a preview URL with `{token}`).
+/// `posts`, a `parent` page and its `children` joined) and the `banner` global (drafts, a
+/// preview URL with `{token}`).
 async fn tokened(pool: &PgPool) -> Router {
     let admin = site(pool).await;
     for schema in [
@@ -519,7 +520,10 @@ async fn tokened(pool: &PgPool) -> Router {
                "admin": {"preview": {"url": "/preview?path={path}&token={token}"},
                          "livePreview": {"url": "/{path}"}},
                "fields": [{"name": "path", "type": "text"}, {"name": "title", "type": "text"},
-                          {"name": "post", "type": "relationship", "relationTo": "posts"}]}),
+                          {"name": "post", "type": "relationship", "relationTo": "posts"},
+                          {"name": "parent", "type": "relationship", "relationTo": "pages"},
+                          {"name": "children", "type": "join", "collection": "pages",
+                           "on": "parent"}]}),
         json!({"slug": "banner", "kind": "global", "versions": {"drafts": true},
                "admin": {"preview": {"url": "/b?token={token}"}},
                "fields": [{"name": "headline", "type": "text"}]}),
@@ -562,7 +566,13 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
     )
     .await;
     let id = page["id"].as_str().unwrap().to_owned();
-    let other = ok(&admin, "POST", "/api/pages", Some(json!({"path": "b"}))).await;
+    let other = ok(
+        &admin,
+        "POST",
+        "/api/pages",
+        Some(json!({"path": "b", "parent": id})),
+    )
+    .await;
     let other = other["id"].as_str().unwrap().to_owned();
 
     let res = call(&admin, "POST", &format!("/api/pages/{id}/preview"), None).await;
@@ -583,6 +593,27 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
     assert_eq!(deep["post"]["path"], "p");
     let res = call(&t, "GET", &format!("{one}?draft=true"), None).await;
     assert_eq!(res.headers["cache-control"], "no-store");
+
+    // No joins: the pages that link to this one are theirs to read, not the token's.
+    let mine = ok(&admin, "GET", &format!("{one}?draft=true"), None).await;
+    assert_eq!(mine["children"]["docs"][0]["id"], other.as_str(), "{mine}");
+    assert!(
+        res.json.get("children").is_none_or(Value::is_null),
+        "{}",
+        res.json
+    );
+
+    // Only the ID as it was minted, on the route as it's spelled.
+    let res = call(&t, "GET", &format!("{one}/?draft=true"), None).await;
+    assert_eq!(res.status, 404, "{}", res.json);
+    for spelt in [
+        id.to_uppercase(),
+        format!("%7B{id}%7D"),
+        format!("urn:uuid:{id}"),
+    ] {
+        let res = call(&t, "GET", &format!("/api/pages/{spelt}?draft=true"), None).await;
+        assert_problem(&res, 403);
+    }
 
     // Every other parameter is refused, the shaping ones first.
     for query in [
@@ -633,6 +664,25 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
         let res = send(&t, method, &uri, body).await;
         assert_eq!(res.status, 403, "{method} {uri}: {}", res.json);
     }
+
+    // Where there are no drafts, it reads what's published.
+    let leaflets = json!({"slug": "leaflets", "admin": {"preview": {"url": "/l?token={token}"}},
+                          "fields": [{"name": "title", "type": "text"}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(leaflets)).await;
+    let leaflet = ok(
+        &admin,
+        "POST",
+        "/api/leaflets",
+        Some(json!({"title": "Out"})),
+    )
+    .await;
+    let leaflet = format!("/api/leaflets/{}", leaflet["id"].as_str().unwrap());
+    let lt = bearer(
+        &pool,
+        &read_token(&admin, &format!("{leaflet}/preview")).await,
+    )
+    .await;
+    assert_eq!(ok(&lt, "GET", &leaflet, None).await["title"], "Out");
 
     // The issuer's rights as they are now: an Editor's token stops reading the draft the
     // moment they can't.
@@ -695,6 +745,8 @@ async fn a_global_read_token_reads_only_that_global(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_preview_token_ends_with_its_time_and_its_session(pool: PgPool) {
     let admin = tokened(&pool).await;
+    // Added now, while their password is still the Admin's.
+    let ed = add_user(&pool, "ed@example.com", "editor").await;
     let page = ok(&admin, "POST", "/api/pages", Some(json!({"path": "a"}))).await;
     let id = page["id"].as_str().unwrap().to_owned();
     let mint = format!("/api/pages/{id}/preview");
@@ -807,6 +859,20 @@ async fn a_preview_token_ends_with_its_time_and_its_session(pool: PgPool) {
     assert_problem(&call(&t, "GET", &read, None).await, 401);
     assert_eq!(count_tokens(&pool, "read").await, 0);
 
+    // A new email ends the tokens of every other session, and deleting the account
+    // ends the rest.
+    let here = app(&pool, "ed@example.com").await;
+    let there = app(&pool, "ed@example.com").await;
+    let theirs = bearer(&pool, &read_token(&there, &mint).await).await;
+    let mine = bearer(&pool, &read_token(&here, &mint).await).await;
+    let body = json!({"email": "ed2@example.com", "currentPassword": PASSWORD});
+    ok(&here, "PATCH", &format!("/api/users/{ed}"), Some(body)).await;
+    assert_problem(&call(&theirs, "GET", &read, None).await, 401);
+    ok(&mine, "GET", &read, None).await;
+    let res = call(&admin, "DELETE", &format!("/api/users/{ed}"), None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    assert_problem(&call(&mine, "GET", &read, None).await, 401);
+
     // Signing out ends the session's tokens with it.
     let t = bearer(&pool, &read_token(&admin, &mint).await).await;
     ok(&t, "GET", &read, None).await;
@@ -873,6 +939,15 @@ async fn live_preview_gets_a_populate_token_and_rotates_it(pool: PgPool) {
     assert_eq!(res.json, json!({"livePreview": null}));
     let after = count_tokens(&pool, "read").await + count_tokens(&pool, "populate").await;
     assert_eq!(before, after);
+
+    // Breakpoints but no URL is still nothing to rotate.
+    let post = ok(&admin, "POST", "/api/posts", Some(json!({}))).await;
+    let uri = format!("/api/posts/{}/preview", post["id"].as_str().unwrap());
+    let full = preview(&call(&admin, "POST", &uri, None).await);
+    assert_eq!(full["livePreview"]["url"], Value::Null, "{full}");
+    assert!(full["livePreview"]["breakpoints"][0].is_object(), "{full}");
+    let res = call(&admin, "POST", &uri, Some(json!({"rotate": true}))).await;
+    assert_eq!(res.json, json!({"livePreview": null}));
 
     // An API key can't rotate one either.
     let key = ok(

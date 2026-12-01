@@ -10,11 +10,10 @@ use subtle::ConstantTimeEq;
 use tachyon_core::CollectionKind;
 use tachyon_core::auth::{Scope, parse_scopes};
 use tachyon_core::query::parse_query;
-use tachyon_db::auth::{self, Identity, PreviewToken};
+use tachyon_db::auth::{self, Identity, PreviewScope, PreviewToken};
 use uuid::Uuid;
 
 use super::token_hash;
-use crate::documents::parse_id;
 use crate::{ApiError, AppState};
 
 /// The session cookie. `__Host-` makes browsers insist on `Secure`, `Path=/` and no `Domain`.
@@ -167,7 +166,11 @@ pub(crate) fn preview_refused() -> ApiError {
 /// `GET` its own document or global with `draft` and `depth` and no other parameter. A
 /// `populate` token reaches nothing here.
 async fn preview_allows(state: &AppState, token: &PreviewToken, parts: &mut Parts) -> bool {
-    if token.scope != "read" || parts.method != Method::GET {
+    match token.scope {
+        PreviewScope::Read => {}
+        PreviewScope::Populate => return false,
+    }
+    if parts.method != Method::GET {
         return false;
     }
     let (kind, slug_param) = match parts
@@ -186,19 +189,17 @@ async fn preview_allows(state: &AppState, token: &PreviewToken, parts: &mut Part
     let Some(c) = param(slug_param).and_then(|slug| state.schemas.get(slug)) else {
         return false;
     };
-    let id = match kind {
-        CollectionKind::Global => Some(c.id),
-        _ => param("id").and_then(|id| parse_id(id).ok()),
+    // Only the ID as it was minted: no other spelling of it is a way in.
+    let id_ok = match kind {
+        CollectionKind::Global => c.id == token.document_id,
+        _ => param("id").is_some_and(|id| *id == token.document_id.to_string()),
     };
     // Read as the route reads them, so an encoded name can't slip past.
     let params_ok = parse_query(parts.uri.query().unwrap_or_default()).is_ok_and(|q| {
         q.iter()
             .all(|(k, v)| (k == "draft" || k == "depth") && v.is_string())
     });
-    c.schema.kind == kind
-        && c.id == token.collection_id
-        && id == Some(token.document_id)
-        && params_ok
+    c.schema.kind == kind && c.id == token.collection_id && id_ok && params_ok
 }
 
 /// Whether `Origin` is the configured public URL or one of the allowed origins.
