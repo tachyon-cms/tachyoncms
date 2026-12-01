@@ -1384,6 +1384,168 @@ async fn an_answer_populates_at_most_32_mib(pool: PgPool) {
     assert_eq!(got["fs"][199]["body"].as_str().unwrap().len(), 40_000);
 }
 
+/// A 400 for an answer over 32 MiB, checked without reading what it would have held.
+fn too_big(res: &Res) {
+    assert_eq!(res.status, 400, "{} bytes", res.json.to_string().len());
+    let detail = res.json["detail"].as_str().unwrap();
+    assert!(detail.contains("32 MiB"), "{detail}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn join_fields_share_one_answers_32_mib(pool: PgPool) {
+    let admin = live(&pool).await;
+    let joins: Vec<Value> = (1..=4)
+        .map(|n| {
+            json!({"name": format!("j{n}"), "type": "join", "collection": "items",
+                        "on": format!("c{n}")})
+        })
+        .collect();
+    let mut item_fields: Vec<Value> = (1..=4)
+        .map(|n| json!({"name": format!("c{n}"), "type": "relationship", "relationTo": "cats"}))
+        .collect();
+    item_fields.push(json!({"name": "body", "type": "text"}));
+    for schema in [
+        json!({"slug": "cats", "fields": [{"name": "name", "type": "text"}]}),
+        json!({"slug": "items", "fields": item_fields}),
+    ] {
+        ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    }
+    let mut cats = json!({"slug": "cats", "fields": [{"name": "name", "type": "text"}]});
+    cats["fields"].as_array_mut().unwrap().extend(joins);
+    ok(
+        &admin,
+        "PUT",
+        "/api/admin/collections/cats",
+        Some(json!({"schema": cats})),
+    )
+    .await;
+    let body = "x".repeat(1_000_000);
+    let cat = ok(&admin, "POST", "/api/cats", Some(json!({"name": "a"}))).await;
+    let cat_id = cat["id"].as_str().unwrap();
+    // Ten 1 MB items, each in all four joins: 10 MB a join field, under 32 MiB alone,
+    // 40 MB together.
+    for _ in 0..10 {
+        let item = json!({"c1": cat_id, "c2": cat_id, "c3": cat_id, "c4": cat_id,
+                          "body": body});
+        ok(&admin, "POST", "/api/items", Some(item)).await;
+    }
+    let get = format!("/api/cats/{cat_id}");
+    too_big(&call(&admin, "GET", &format!("{get}?depth=1"), None).await);
+    too_big(&call(&admin, "GET", "/api/cats?depth=1", None).await);
+
+    // One full join field and three trimmed ones fit, as do all four at depth 0.
+    let trimmed = "joins[j2][limit]=1&joins[j3][limit]=1&joins[j4][limit]=1";
+    let got = ok(&admin, "GET", &format!("{get}?depth=1&{trimmed}"), None).await;
+    assert_eq!(got["j1"]["docs"][9]["body"], body.as_str());
+    let got = ok(&admin, "GET", &format!("{get}?depth=0"), None).await;
+    assert!(got["j4"]["docs"][9].is_string(), "{}", got["j4"]);
+
+    // A write is saved either way; its answer is a `depth=0` read's: joins as IDs.
+    let res = call(&admin, "PATCH", &get, Some(json!({"name": "b"}))).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["name"], "b");
+    for j in ["j1", "j2", "j3", "j4"] {
+        let docs = res.json[j]["docs"].as_array().unwrap();
+        assert_eq!(docs.len(), 10);
+        assert!(docs.iter().all(Value::is_string), "{j}: {}", res.json[j]);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn virtual_fields_are_refused_before_they_are_copied(pool: PgPool) {
+    let admin = live(&pool).await;
+    for schema in [
+        json!({"slug": "people", "fields": [{"name": "name", "type": "text"},
+                                            {"name": "bio", "type": "text"}]}),
+        json!({"slug": "jots", "admin": {"livePreview": {"url": "/n"}},
+               "fields": [{"name": "title", "type": "text"},
+                          {"name": "people", "type": "relationship", "relationTo": "people",
+                           "hasMany": true},
+                          {"name": "names", "type": "text", "virtual": "people.name"},
+                          {"name": "bios", "type": "text", "virtual": "people.bio"}]}),
+    ] {
+        ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    }
+    let big = ok(
+        &admin,
+        "POST",
+        "/api/people",
+        Some(json!({"name": "big", "bio": "x".repeat(1_000_000)})),
+    )
+    .await;
+    let small = ok(
+        &admin,
+        "POST",
+        "/api/people",
+        Some(json!({"name": "small", "bio": "b"})),
+    )
+    .await;
+    let note = ok(&admin, "POST", "/api/jots", Some(json!({"title": "t"}))).await;
+    let uri = format!("/api/jots/{}/live-preview", note["id"].as_str().unwrap());
+    let refs = |p: &Value, n: usize| vec![p["id"].clone(); n];
+
+    // 1,000 references to a 1 MB bio would copy 1 GB at depth 0: refused before it's built.
+    let sent = json!({"data": {"people": refs(&big, 1000)}, "depth": 0});
+    too_big(&call(&admin, "POST", &uri, Some(sent)).await);
+    // The same references to a small one answer, every name and bio filled.
+    let sent = json!({"data": {"people": refs(&small, 1000)}, "depth": 0});
+    let got = ok(&admin, "POST", &uri, Some(sent)).await;
+    assert_eq!(got["names"].as_array().unwrap().len(), 1000);
+    assert_eq!(got["bios"][999], "b");
+
+    // Stored, the same: a read at depth 0 is a 400, unless `select` leaves the bios out.
+    // The write is saved, and its answer is the document as stored, without the virtual
+    // fields that are over.
+    let res = call(
+        &admin,
+        "POST",
+        "/api/jots",
+        Some(json!({"title": "s", "people": refs(&big, 100)})),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["people"][99], big["id"]);
+    assert!(res.json.get("bios").is_none() && res.json.get("names").is_none());
+    let get = format!("/api/jots/{}", res.json["id"].as_str().unwrap());
+    too_big(&call(&admin, "GET", &format!("{get}?depth=0"), None).await);
+    let got = ok(
+        &admin,
+        "GET",
+        &format!("{get}?depth=0&select[names]=true"),
+        None,
+    )
+    .await;
+    assert_eq!(got["names"][99], "big");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn rich_text_charges_what_it_shows_of_its_links(pool: PgPool) {
+    let admin = live(&pool).await;
+    for schema in [
+        json!({"slug": "titled", "fields": [{"name": "name", "type": "text"}]}),
+        json!({"slug": "essays", "fields": [{"name": "body", "type": "richText",
+                                             "relationTo": ["titled"]}]}),
+    ] {
+        ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    }
+    let titled = ok(
+        &admin,
+        "POST",
+        "/api/titled",
+        Some(json!({"name": "x".repeat(100_000)})),
+    )
+    .await;
+    // 400 nodes, each showing the 100 KB title: 40 MB of HTML from an 80 KB document.
+    let node = json!({"type": "relationship",
+                      "attrs": {"relationTo": "titled", "value": titled["id"]}});
+    let body = json!({"type": "doc", "content": vec![node; 400]});
+    let essay = ok(&admin, "POST", "/api/essays", Some(json!({"body": body}))).await;
+    let get = format!("/api/essays/{}", essay["id"].as_str().unwrap());
+    too_big(&call(&admin, "GET", &format!("{get}?format=html"), None).await);
+    let got = ok(&admin, "GET", &format!("{get}?depth=0"), None).await;
+    assert_eq!(got["body"]["content"].as_array().unwrap().len(), 400);
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn live_preview_drops_every_bad_key_at_once(pool: PgPool) {
     let admin = live(&pool).await;

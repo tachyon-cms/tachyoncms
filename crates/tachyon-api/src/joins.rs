@@ -14,7 +14,9 @@ use uuid::Uuid;
 
 use crate::access::{Access, both};
 use crate::params::{Format, JoinRequest, Joins};
-use crate::populate::{Shapes, child_shape, fill_virtuals_each, populate, to_value};
+use crate::populate::{
+    Budget, Shapes, child_shape, fill_virtuals_each, json_size, populate, to_value,
+};
 use crate::{ApiError, AppState};
 
 #[cfg(test)]
@@ -110,7 +112,8 @@ const MAX_JOINED: i64 = 1000;
 /// Fills every join field `select` keeps, on documents of one or more collections: one
 /// query per join field for the whole batch. Joined documents are populated objects,
 /// shaped by `populate`/`defaultPopulate`, their own links filled to `depth - 1`; at depth 0
-/// they're IDs. Each field loads at most `MAX_JOINED` documents in all.
+/// they're IDs. Each field loads at most `MAX_JOINED` documents in all. Every joined document,
+/// and what's copied into it, is charged to `budget`, the answer's, before it goes in.
 // Each argument is a separate part of the read's shape, passed straight through to populate.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fill_joins(
@@ -122,6 +125,7 @@ pub(crate) async fn fill_joins(
     depth: u8,
     shapes: &Shapes,
     format: Format,
+    budget: &Budget,
 ) -> Result<(), ApiError> {
     let Joins::On(requests) = joins else {
         return Ok(());
@@ -195,6 +199,7 @@ pub(crate) async fn fill_joins(
                     } else {
                         let mut value = to_value(doc)?;
                         access.strip(&plan.target, &mut value);
+                        budget.charge(json_size(&value))?;
                         value
                     });
                 }
@@ -208,13 +213,13 @@ pub(crate) async fn fill_joins(
                     .map(|v| (v, plan.target.clone()))
                     .collect();
                 let selects = vec![shape.as_ref(); pairs.len()];
-                fill_virtuals_each(state, access, &mut pairs, &selects).await?;
+                fill_virtuals_each(state, access, &mut pairs, &selects, budget).await?;
                 for (v, _) in &mut pairs {
                     if let (Some(s), Value::Object(doc)) = (&shape, v) {
                         project(s, doc);
                     }
                 }
-                populate(state, access, pairs, depth - 1, shapes, format).await?
+                populate(state, access, pairs, depth - 1, shapes, format, budget).await?
             };
             let mut by_owner: HashMap<usize, Vec<Value>> = HashMap::new();
             for (owner, v) in owners.into_iter().zip(values) {

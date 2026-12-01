@@ -20,8 +20,8 @@ use crate::access::Access;
 use crate::documents::{json_body, mode_for, read_back, record, shaped, unique_error};
 use crate::params::{Format, autosave_param, read_params};
 use crate::populate::{
-    Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown, link_ids,
-    link_targets, populate, prepare_kept, to_value, vouched_links,
+    Budget, Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown,
+    link_ids, link_targets, or_smaller, populate, prepare_kept, to_value, vouched_links,
 };
 use crate::{ApiError, AppState};
 
@@ -51,15 +51,19 @@ pub(crate) async fn respond(
     }
     let mut value = to_value(doc)?;
     access.strip(&c, &mut value);
-    let mut items = vec![(value, c)];
-    fill_virtuals(state, access, &mut items, None).await?;
-    let kept = items[0].0.clone();
-    match populate(state, access, items, depth, &Shapes::new(), Format::Json).await {
-        Ok(mut docs) => Ok(Json(docs.remove(0))),
-        // Saved already: an answer too big to populate keeps its links as IDs.
-        Err(ApiError::BadRequest(d)) if d == crate::populate::TOO_BIG => Ok(Json(kept)),
-        Err(e) => Err(e),
-    }
+    // Saved already: an answer over the budget comes back as a `depth=0` read shows it,
+    // links as IDs, or failing that (its virtual fields alone are over) as stored.
+    let answer = |depth| {
+        let mut items = vec![(value.clone(), c.clone())];
+        async move {
+            let budget = Budget::new();
+            fill_virtuals(state, access, &mut items, None, &budget).await?;
+            let shapes = Shapes::new();
+            let docs = populate(state, access, items, depth, &shapes, Format::Json, &budget);
+            Ok(docs.await?.remove(0))
+        }
+    };
+    Ok(Json(or_smaller(answer, depth, value.clone()).await?))
 }
 
 /// A global's read rule judges its stored document, in the copy read. One that hasn't been
@@ -101,7 +105,8 @@ pub async fn get(
     let mut value = read(&state, &access, &c).await?;
     access.strip(&c, &mut value);
     let mut items = vec![(value, c)];
-    fill_virtuals(&state, &access, &mut items, p.select.as_ref()).await?;
+    let budget = Budget::new();
+    fill_virtuals(&state, &access, &mut items, p.select.as_ref(), &budget).await?;
     let (value, c) = items.remove(0);
     let value = shaped(value, p.select.as_ref());
     Ok(Json(
@@ -112,6 +117,7 @@ pub async fn get(
             p.depth,
             &p.populate,
             p.format,
+            &budget,
         )
         .await?
         .remove(0),

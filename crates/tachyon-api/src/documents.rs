@@ -35,8 +35,8 @@ use crate::params::{
     read_params, update_params,
 };
 use crate::populate::{
-    Held, Sent, Shapes, TOO_BIG, check_links, fill_virtuals, filtered_links, from_markdown,
-    link_ids, link_targets, populate, prepare, prepare_kept, to_value, vouched_links,
+    Budget, Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown,
+    link_ids, link_targets, or_smaller, populate, prepare, prepare_kept, to_value, vouched_links,
 };
 use crate::uploads::{
     UploadBody, edit_of, edited, file_limit, file_writes, focal_moved, focal_of, or_give_up,
@@ -193,7 +193,8 @@ pub(crate) async fn list_in(
             Ok((v, c.clone()))
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
-    fill_virtuals(state, access, &mut docs, p.select.as_ref()).await?;
+    let budget = Budget::new();
+    fill_virtuals(state, access, &mut docs, p.select.as_ref(), &budget).await?;
     fill_joins(
         state,
         access,
@@ -203,13 +204,14 @@ pub(crate) async fn list_in(
         p.depth,
         &p.populate,
         p.format,
+        &budget,
     )
     .await?;
     let docs = docs
         .into_iter()
         .map(|(v, c)| (shaped(v, p.select.as_ref()), c))
         .collect();
-    let docs = populate(state, access, docs, p.depth, &p.populate, p.format).await?;
+    let docs = populate(state, access, docs, p.depth, &p.populate, p.format, &budget).await?;
     let mut body = json!({ "docs": docs, "limit": p.limit });
     if p.after.is_none() {
         body["page"] = page.into();
@@ -248,29 +250,32 @@ pub(crate) async fn respond(
     }
     let mut value = to_value(doc)?;
     access.strip(&c, &mut value);
-    let mut items = vec![(value, c)];
-    fill_virtuals(state, access, &mut items, None).await?;
-    let kept = items[0].0.clone();
-    let populated = async move {
-        fill_joins(
-            state,
-            access,
-            &mut items,
-            None,
-            &Joins::all(),
-            depth,
-            &Shapes::new(),
-            Format::Json,
-        )
-        .await?;
-        populate(state, access, items, depth, &Shapes::new(), Format::Json).await
+    // Saved already: an answer over the budget comes back as a `depth=0` read shows it,
+    // links and join fields as IDs, or failing that (its virtual fields alone are over)
+    // as stored.
+    let answer = |depth| {
+        let mut items = vec![(value.clone(), c.clone())];
+        async move {
+            let budget = Budget::new();
+            fill_virtuals(state, access, &mut items, None, &budget).await?;
+            fill_joins(
+                state,
+                access,
+                &mut items,
+                None,
+                &Joins::all(),
+                depth,
+                &Shapes::new(),
+                Format::Json,
+                &budget,
+            )
+            .await?;
+            let shapes = Shapes::new();
+            let docs = populate(state, access, items, depth, &shapes, Format::Json, &budget);
+            Ok(docs.await?.remove(0))
+        }
     };
-    match populated.await {
-        Ok(mut docs) => Ok(Json(docs.remove(0))),
-        // Saved already: an answer too big to populate keeps its links as IDs.
-        Err(ApiError::BadRequest(d)) if d == TOO_BIG => Ok(Json(kept)),
-        Err(e) => Err(e),
-    }
+    Ok(Json(or_smaller(answer, depth, value.clone()).await?))
 }
 
 pub async fn create(
@@ -493,7 +498,8 @@ pub(crate) async fn read_shaped(
     let mut value = to_value(doc)?;
     access.strip(&c, &mut value);
     let mut items = vec![(value, c)];
-    fill_virtuals(state, access, &mut items, p.select.as_ref()).await?;
+    let budget = Budget::new();
+    fill_virtuals(state, access, &mut items, p.select.as_ref(), &budget).await?;
     fill_joins(
         state,
         access,
@@ -503,6 +509,7 @@ pub(crate) async fn read_shaped(
         p.depth,
         &p.populate,
         p.format,
+        &budget,
     )
     .await?;
     let (value, c) = items.remove(0);
@@ -514,6 +521,7 @@ pub(crate) async fn read_shaped(
         p.depth,
         &p.populate,
         p.format,
+        &budget,
     )
     .await?
     .remove(0))

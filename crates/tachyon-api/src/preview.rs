@@ -36,7 +36,7 @@ use crate::documents::{collection, json_body, parse_id};
 use crate::joins::fill_joins;
 use crate::params::{DEFAULT_DEPTH, Format, Joins, MAX_DEPTH, no_params};
 use crate::populate::{
-    Sent, Shapes, check_links, fill_virtuals, filtered_links_with, link_ids, link_targets,
+    Budget, Sent, Shapes, check_links, fill_virtuals, filtered_links_with, link_ids, link_targets,
     populate, prepare, to_value,
 };
 use crate::schemas::Schemas;
@@ -496,7 +496,8 @@ async fn read_through(
 ) -> Result<Json<Value>, ApiError> {
     access.strip(&c, &mut value);
     let mut items = vec![(value, c)];
-    fill_virtuals(state, access, &mut items, None).await?;
+    let budget = Budget::new();
+    fill_virtuals(state, access, &mut items, None, &budget).await?;
     // A preview token's answer fills no joins, as its read's doesn't: they'd show
     // documents beyond its one.
     let joins = match joins && !access.is_preview() {
@@ -512,13 +513,12 @@ async fn read_through(
         depth,
         &Shapes::new(),
         Format::Json,
+        &budget,
     )
     .await?;
-    Ok(Json(
-        populate(state, access, items, depth, &Shapes::new(), Format::Json)
-            .await?
-            .remove(0),
-    ))
+    let shapes = Shapes::new();
+    let docs = populate(state, access, items, depth, &shapes, Format::Json, &budget);
+    Ok(Json(docs.await?.remove(0)))
 }
 
 /// `POST /api/{collection}/{id}/live-preview`: the document as the site would show it

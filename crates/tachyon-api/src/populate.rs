@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
@@ -599,15 +599,17 @@ pub(crate) fn to_value(doc: &Document) -> Result<Value, ApiError> {
 }
 
 /// Fills each document's virtual fields (those `select` keeps) with one query for all of them.
-/// A linked document the caller can't read gives no value.
+/// A linked document the caller can't read gives no value. Each value copied in is charged
+/// to `budget` first.
 pub(crate) async fn fill_virtuals(
     state: &AppState,
     access: &Access,
     items: &mut [(Value, Arc<Collection>)],
     select: Option<&Select>,
+    budget: &Budget,
 ) -> Result<(), ApiError> {
     let selects = vec![select; items.len()];
-    fill_virtuals_each(state, access, items, &selects).await
+    fill_virtuals_each(state, access, items, &selects, budget).await
 }
 
 /// `fill_virtuals` where each document has its own `select`, still in one query.
@@ -616,6 +618,7 @@ pub(crate) async fn fill_virtuals_each(
     access: &Access,
     items: &mut [(Value, Arc<Collection>)],
     selects: &[Option<&Select>],
+    budget: &Budget,
 ) -> Result<(), ApiError> {
     crate::files::fill_urls(state, access, items).await?;
     let wanted: Vec<Vec<VirtualField>> = items
@@ -658,7 +661,14 @@ pub(crate) async fn fill_virtuals_each(
     for ((value, _), wanted) in items.iter_mut().zip(&wanted) {
         if let Some(doc) = value.as_object_mut() {
             for v in wanted {
-                virtuals::fill(v, doc, |id| linked.get(&id).cloned());
+                // A hasMany link copies the value once per reference: 1,000 references to a
+                // 1 MB field would be 1 GB, so each copy is charged before any is made.
+                let values = virtuals::read(v, doc, |id| linked.get(&id));
+                for value in &values {
+                    budget.charge(json_size(value))?;
+                }
+                let values = values.into_iter().cloned().collect();
+                virtuals::fill(v, doc, values);
             }
         }
     }
@@ -688,7 +698,8 @@ pub(crate) fn child_shape(c: &Collection, shapes: &Shapes) -> Option<Select> {
 }
 
 /// A link to a document the caller can't read stays an ID. Rich text in every document,
-/// populated ones included, comes back as `format` asks.
+/// populated ones included, comes back as `format` asks. What it copies in is charged to
+/// `budget`.
 pub(crate) fn populate<'a>(
     state: &'a AppState,
     access: &'a Access,
@@ -696,25 +707,80 @@ pub(crate) fn populate<'a>(
     depth: u8,
     shapes: &'a Shapes,
     format: Format,
+    budget: &'a Budget,
 ) -> Populated<'a> {
     let items = docs.into_iter().map(|(v, c)| (v, c, depth)).collect();
-    Box::pin(async move {
-        let budget = AtomicUsize::new(MAX_POPULATED);
-        populate_each(state, access, items, shapes, format, &budget).await
-    })
+    populate_each(state, access, items, shapes, format, budget)
 }
 
-/// The most JSON, in bytes, one `populate` may copy in. Each link takes its own copy of
-/// what it points at, so 1,000 links to a 200 KB document would be 200 MB, and the
-/// copying is synchronous: the time limit can't stop it.
+/// The most JSON, in bytes, one answer may copy in from other documents: populated links,
+/// joined documents, virtual values and what rich text shows of what it links to. Each
+/// link takes its own copy of what it points at, so 1,000 links to a 200 KB document would
+/// be 200 MB, and the copying is synchronous: the time limit can't stop it.
 const MAX_POPULATED: usize = 32 * 1024 * 1024;
 
 /// The 400 for an answer over `MAX_POPULATED`.
-pub(crate) const TOO_BIG: &str = "the answer would be over 32 MiB with its links populated; \
-     ask for a lower `depth`, or fewer fields with `select` or `populate`";
+pub(crate) const TOO_BIG: &str = "the answer would be over 32 MiB with its links, joins and \
+     virtual fields filled in; ask for a lower `depth`, fewer fields with `select` or \
+     `populate`, or `joins=false`";
+
+/// What one answer has left to copy in, of `MAX_POPULATED`. Made once per request and
+/// handed to everything that copies into its answer, so no path gets a budget of its own.
+pub(crate) struct Budget {
+    left: AtomicUsize,
+    /// Set by a refused `charge`, for copies made where an error can't be returned.
+    refused: AtomicBool,
+}
+
+impl Budget {
+    pub(crate) fn new() -> Self {
+        Budget {
+            left: AtomicUsize::new(MAX_POPULATED),
+            refused: AtomicBool::new(false),
+        }
+    }
+
+    /// Takes `bytes` before they're copied in, or refuses with the 400, taking nothing.
+    pub(crate) fn charge(&self, bytes: usize) -> Result<(), ApiError> {
+        self.left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .map(drop)
+            .map_err(|_| {
+                self.refused.store(true, Ordering::Relaxed);
+                ApiError::BadRequest(TOO_BIG.into())
+            })
+    }
+
+    /// The 400 if any `charge` was refused.
+    fn check(&self) -> Result<(), ApiError> {
+        match self.refused.load(Ordering::Relaxed) {
+            true => Err(ApiError::BadRequest(TOO_BIG.into())),
+            false => Ok(()),
+        }
+    }
+}
+
+/// `answer` built with a budget of its own, or when that's over `MAX_POPULATED`, `fallback`,
+/// then `saved`: a write is saved already, so its answer shrinks rather than refuse.
+pub(crate) async fn or_smaller<F: Future<Output = Result<Value, ApiError>>>(
+    answer: impl Fn(u8) -> F,
+    depth: u8,
+    saved: Value,
+) -> Result<Value, ApiError> {
+    let depths: &[u8] = if depth > 0 { &[depth, 0] } else { &[0] };
+    for &depth in depths {
+        match answer(depth).await {
+            Err(ApiError::BadRequest(d)) if d == TOO_BIG => continue,
+            done => return done,
+        }
+    }
+    Ok(saved)
+}
 
 /// `value`'s size as JSON, without building the JSON.
-fn json_size(value: &Value) -> usize {
+pub(crate) fn json_size(value: &Value) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -743,6 +809,7 @@ async fn render(
     access: &Access,
     items: &mut [(Value, Arc<Collection>, u8)],
     format: Format,
+    budget: &Budget,
 ) -> Result<(), ApiError> {
     let to_string: fn(&Value, &FieldKind, &RenderCtx) -> String = match format {
         Format::Json => return Ok(()),
@@ -773,7 +840,7 @@ async fn render(
         true => Targets::new(),
         false => targets(state, access, &ids).await?,
     };
-    with_ctx(&targets, |ctx, _| {
+    with_ctx(&targets, Some(budget), |ctx, _| {
         for (v, c, _) in items.iter_mut() {
             if let Some(doc) = v.as_object_mut() {
                 rich_texts_mut(c.schema.data(), doc, &mut |_, kind, text| {
@@ -782,7 +849,7 @@ async fn render(
             }
         }
     });
-    Ok(())
+    budget.check()
 }
 
 /// What rich text links to, as the caller reads it: each document they read, by ID, with
@@ -815,18 +882,40 @@ async fn targets(state: &AppState, access: &Access, ids: &[Uuid]) -> Result<Targ
 
 /// Calls `f` with how rich text shows what it links to, from `targets`, and whether the
 /// caller reads a link's target: a document they read, in the collection the link names.
-fn with_ctx<R>(targets: &Targets, f: impl FnOnce(&RenderCtx, Reads) -> R) -> R {
+/// Each node repeats its target's text, so each is charged to `budget`, when there is one,
+/// before it's written; once one is refused the rest show nothing, and `budget.check()`
+/// gives the 400.
+fn with_ctx<R>(
+    targets: &Targets,
+    budget: Option<&Budget>,
+    f: impl FnOnce(&RenderCtx, Reads) -> R,
+) -> R {
     let target = |to: &str, value: &Value| {
         let (c, doc) = targets.get(&Uuid::try_parse(value.as_str()?).ok()?)?;
         (c.schema.slug == to).then_some((c, doc))
     };
-    let link_url = |to: &str, v: &Value| target(to, v).and_then(|(c, d)| c.schema.link_url(d));
-    let title = |to: &str, v: &Value| target(to, v).and_then(|(c, d)| c.schema.title_of(d));
-    let slug = |to: &str, v: &Value| target(to, v).and_then(|(c, d)| c.schema.slug_of(d));
+    let charged = |shown: Option<String>| {
+        let bytes = shown.as_ref().map_or(0, String::len);
+        shown.filter(|_| budget.is_none_or(|b| b.charge(bytes).is_ok()))
+    };
+    let link_url =
+        |to: &str, v: &Value| charged(target(to, v).and_then(|(c, d)| c.schema.link_url(d)));
+    let title =
+        |to: &str, v: &Value| charged(target(to, v).and_then(|(c, d)| c.schema.title_of(d)));
+    let slug = |to: &str, v: &Value| charged(target(to, v).and_then(|(c, d)| c.schema.slug_of(d)));
     let upload = |to: &str, v: &Value| {
-        target(to, v)
+        let view = target(to, v)
             .filter(|(c, _)| c.schema.upload.is_some())
-            .and_then(|(_, d)| richtext::upload_view(d))
+            .and_then(|(_, d)| richtext::upload_view(d))?;
+        let urls = |set: &[(String, u32)]| set.iter().map(|(url, _)| url.len()).sum::<usize>();
+        let bytes = view.url.len()
+            + view.filename.len()
+            + view.alt.as_ref().map_or(0, String::len)
+            + urls(&view.srcset)
+            + view.sources.iter().map(|(_, set)| urls(set)).sum::<usize>();
+        budget
+            .is_none_or(|b| b.charge(bytes).is_ok())
+            .then_some(view)
     };
     let reads = |to: &str, v: &Value| target(to, v).is_some();
     let ctx = RenderCtx {
@@ -877,7 +966,7 @@ impl Unseen {
         }
         let mut out = stored.clone();
         let at = self.stored_at(c, stored);
-        with_ctx(&self.targets, |_, reads| {
+        with_ctx(&self.targets, None, |_, reads| {
             for at in at.iter().flatten() {
                 if let Some(text) = value_at_mut(&mut out, at) {
                     richtext::without_unseen(text, reads);
@@ -899,7 +988,7 @@ impl Unseen {
             return;
         };
         let at = self.stored_at(c, stored);
-        with_ctx(&self.targets, |ctx, reads| {
+        with_ctx(&self.targets, None, |ctx, reads| {
             for ((path, kind), at) in self.texts.iter().zip(&at) {
                 let Some(old) = at.as_deref().and_then(|at| value_at(stored, at)) else {
                     continue;
@@ -953,10 +1042,10 @@ fn populate_each<'a>(
     mut items: Vec<(Value, Arc<Collection>, u8)>,
     shapes: &'a Shapes,
     format: Format,
-    budget: &'a AtomicUsize,
+    budget: &'a Budget,
 ) -> Populated<'a> {
     Box::pin(async move {
-        render(state, access, &mut items, format).await?;
+        render(state, access, &mut items, format, budget).await?;
         // For each document: the link at each path, and how deep to populate it.
         let wanted: Vec<HashMap<String, (Uuid, u8)>> = items
             .iter()
@@ -1018,7 +1107,7 @@ fn populate_each<'a>(
             depths.push(remaining);
         }
         let refs: Vec<Option<&Select>> = shapes_of.iter().map(Option::as_ref).collect();
-        fill_virtuals_each(state, access, &mut pairs, &refs).await?;
+        fill_virtuals_each(state, access, &mut pairs, &refs, budget).await?;
         let children: Vec<(Value, Arc<Collection>, u8)> = pairs
             .into_iter()
             .zip(shapes_of)
@@ -1040,11 +1129,7 @@ fn populate_each<'a>(
             .flat_map(HashMap::values)
             .filter_map(|key| sizes.get(key))
             .sum();
-        let left = budget.load(Ordering::Relaxed);
-        if copied > left {
-            return Err(ApiError::BadRequest(TOO_BIG.into()));
-        }
-        budget.store(left - copied, Ordering::Relaxed);
+        budget.charge(copied)?;
 
         Ok(items
             .into_iter()
