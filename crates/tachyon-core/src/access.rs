@@ -3558,23 +3558,46 @@ mod tests {
 
     #[test]
     fn a_body_of_millions_of_hidden_errors_is_checked_in_linear_time() {
-        // About 10 MiB of bad rows, all on fields the viewer can't read, so nothing they see
-        // stops the check early. A list they can't see stops at its first error; one they
+        // Up to about 5 MiB of bad rows, all on fields the viewer can't read, so nothing they
+        // see stops the check early. A list they can't see stops at its first error; one they
         // can, whose rows hold a field they can't, asks once a row and once for the list.
-        // Steps are the growth check, and the time bound is loose enough for a loaded
-        // debug run.
-        for (input, most) in [
-            (json!({"hidden": vec![json!(1); 5_000_000]}), 2),
+        // Steps are one growth check. Time is the other: eight times the rows may take at
+        // most 24 times as long, where quadratic work takes 64. The fastest of three runs
+        // at each size is compared, so a busy machine can't make the answer. The larger runs
+        // are given three times the bound in all, so quadratic work fails rather than hangs.
+        type Case = (fn(usize) -> Value, usize, fn(usize) -> usize);
+        let cases: [Case; 2] = [
+            (|n| json!({"hidden": vec![json!(1); n]}), 2_500_000, |_| 2),
             (
-                json!({"links": vec![json!({"url": 1}); 1_000_000]}),
-                1_000_001,
+                |n| json!({"links": vec![json!({"url": 1}); n]}),
+                500_000,
+                |n| n + 1,
             ),
-        ] {
-            let start = std::time::Instant::now();
-            let (got, asked) = seen_by_viewer(input);
-            assert!(start.elapsed() < std::time::Duration::from_secs(20));
-            assert!(asked <= most, "{asked} paths asked about");
-            assert_eq!(got, [hidden_notice()]);
+        ];
+        for (input, rows, most) in cases {
+            let fastest = move |n: usize| {
+                (0..3)
+                    .map(|_| {
+                        let input = input(n);
+                        let start = std::time::Instant::now();
+                        let (got, asked) = seen_by_viewer(input);
+                        let took = start.elapsed();
+                        assert!(asked <= most(n), "{asked} paths asked about");
+                        assert_eq!(got, [hidden_notice()]);
+                        took
+                    })
+                    .min()
+                    .unwrap()
+            };
+            let small = fastest(rows / 8);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(fastest(rows)));
+            let large = rx.recv_timeout(small * 24 * 3);
+            assert!(
+                large.is_ok_and(|large| large < small * 24),
+                "{small:?} for {} rows, {large:?} for {rows}",
+                rows / 8
+            );
         }
     }
 }
