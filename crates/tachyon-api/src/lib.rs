@@ -252,6 +252,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .route("/api/globals/{slug}/diff", get(versions::diff_global))
         .route("/api/globals/{slug}/preview", post(preview::global))
         .route(
+            "/api/globals/{slug}/live-preview",
+            post(preview::live_global),
+        )
+        .route(
             "/api/globals/{slug}/schedule",
             put(schedule::put_global)
                 .get(schedule::get_global)
@@ -301,6 +305,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .route("/api/{collection}/{id}/diff", get(versions::diff))
         .route("/api/{collection}/{id}/preview", post(preview::document))
         .route(
+            "/api/{collection}/{id}/live-preview",
+            post(preview::live_document),
+        )
+        .route(
             "/api/{collection}/{id}/schedule",
             put(schedule::put)
                 .get(schedule::get)
@@ -335,7 +343,11 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     jobs::spawn_workers(state.clone(), &options.jobs);
     // Over https, browsers keep to https from then on.
     let hsts = state.auth.config.public_url.starts_with("https://");
-    Ok(layers(routes, limits, hsts).with_state(state))
+    let site = preview::site_origin(&state.live_preview);
+    // Outermost, so every answer on its routes carries it, a time limit's or panic's too.
+    let app = layers(routes, limits, hsts)
+        .layer(axum::middleware::from_fn_with_state(site, preview::cors));
+    Ok(app.with_state(state))
 }
 
 /// How long a request may take: `uploads` for one that may carry a file or waits for its

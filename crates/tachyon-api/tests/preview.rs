@@ -542,9 +542,16 @@ async fn read_token(app: &Router, uri: &str) -> String {
     url.split_once("token=").unwrap().1.to_owned()
 }
 
-/// The API signed out, sending `token` as its bearer.
+/// The API (with `config`) signed out, sending `token` as its bearer.
 async fn bearer(pool: &PgPool, token: &str) -> Router {
-    with_key(tachyon_api::router(pool.clone()).await.unwrap(), token)
+    let options = Options {
+        live_preview: config(),
+        ..Options::default()
+    };
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    with_key(app, token)
 }
 
 async fn count_tokens(pool: &PgPool, scope: &str) -> i64 {
@@ -1033,4 +1040,496 @@ async fn a_preview_asked_for_as_its_session_or_collection_goes_is_refused(pool: 
     .await;
     assert_problem(&res, 404);
     assert_eq!(count_tokens(&pool, "read").await, 0);
+}
+
+/// The site's origin, as a browser sends it from a page there.
+const SITE_ORIGIN: &str = "https://site.example";
+
+/// `tokened`, plus `vault` (only Admins read it) and `articles` (drafts, a live preview
+/// URL, and a field of each kind live preview parses: text, number, rich text, links to
+/// `posts` and `vault`, one only Admins may change and one only Admins may read).
+async fn live(pool: &PgPool) -> Router {
+    let admin = tokened(pool).await;
+    for schema in [
+        json!({"slug": "vault", "access": {"read": {"role": ["admin"]}},
+               "fields": [{"name": "code", "type": "text"}]}),
+        json!({"slug": "articles", "versions": {"drafts": true},
+               "admin": {"livePreview": {"url": "/a/{title}"}},
+               "fields": [{"name": "title", "type": "text"},
+                          {"name": "count", "type": "number"},
+                          {"name": "body", "type": "richText"},
+                          {"name": "post", "type": "relationship", "relationTo": "posts"},
+                          {"name": "vault", "type": "relationship", "relationTo": "vault"},
+                          {"name": "locked", "type": "text",
+                           "access": {"update": {"role": ["admin"]}}},
+                          {"name": "secret", "type": "text",
+                           "access": {"read": {"role": ["admin"]}}}]}),
+    ] {
+        ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    }
+    admin
+}
+
+fn text(s: &str) -> Value {
+    json!({"type": "doc", "content": [{"type": "paragraph",
+                                       "content": [{"type": "text", "text": s}]}]})
+}
+
+/// Every stored row a live preview could touch, as one fingerprint.
+async fn stored(pool: &PgPool) -> String {
+    sqlx::query_scalar(
+        "SELECT concat_ws('|',
+           (SELECT md5(coalesce(string_agg(d::text, ',' ORDER BY d::text), '')) FROM documents d),
+           (SELECT md5(coalesce(string_agg(v::text, ',' ORDER BY v::text), '')) FROM versions v),
+           (SELECT md5(coalesce(string_agg(j::text, ',' ORDER BY j::text), '')) FROM jobs j))",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The `populate` token `mint` answers with.
+async fn populate_token(app: &Router, mint: &str) -> String {
+    let answer = call(app, "POST", mint, None).await.json;
+    answer["livePreview"]["token"].as_str().unwrap().to_owned()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn live_preview_shows_unsaved_data_over_the_draft(pool: PgPool) {
+    let admin = live(&pool).await;
+    let post = ok(&admin, "POST", "/api/posts", Some(json!({"path": "p"}))).await;
+    let post_id = post["id"].as_str().unwrap().to_owned();
+    let article = ok(
+        &admin,
+        "POST",
+        "/api/articles",
+        Some(
+            json!({"title": "Stored", "count": 1, "body": text("stored"), "post": post_id,
+                    "locked": "kept", "secret": "s"}),
+        ),
+    )
+    .await;
+    let id = article["id"].as_str().unwrap().to_owned();
+    let uri = format!("/api/articles/{id}/live-preview");
+    let before = stored(&pool).await;
+
+    // What's sent replaces the draft's field; what isn't keeps it; depth populates.
+    let res = call(
+        &admin,
+        "POST",
+        &uri,
+        Some(json!({"data": {"title": "Typed", "body": text("typed")}, "depth": 1})),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.headers["cache-control"], "no-store");
+    let got = res.json;
+    assert_eq!(got["title"], "Typed");
+    assert_eq!(got["body"], text("typed"));
+    assert_eq!(got["count"], 1);
+    assert_eq!(got["post"]["path"], "p", "{got}");
+    assert_eq!(got["status"], "draft");
+    // Depth 1 when not asked; 0 leaves the ID.
+    let got = ok(&admin, "POST", &uri, Some(json!({"data": {}}))).await;
+    assert_eq!(got["post"]["path"], "p", "{got}");
+    let got = ok(&admin, "POST", &uri, Some(json!({"data": {}, "depth": 0}))).await;
+    assert_eq!(got["post"], post_id.as_str());
+
+    // Built-ins come from storage; unknown keys, join values and wrong types are
+    // dropped, not coerced, and the stored value stays; `null` clears.
+    let got = ok(
+        &admin,
+        "POST",
+        &uri,
+        Some(json!({"data": {
+            "id": post_id, "createdAt": "2000-01-01T00:00:00Z",
+            "updatedAt": "2000-01-01T00:00:00Z", "status": "published",
+            "nope": 1, "count": "2", "title": 7, "post": "not-an-id",
+            "body": {"type": "doc", "content": [{"type": "bogus"}]},
+            "locked": null,
+        }})),
+    )
+    .await;
+    assert_eq!(got["id"], id.as_str());
+    assert_eq!(got["createdAt"], article["createdAt"]);
+    assert_eq!(got["updatedAt"], article["updatedAt"]);
+    assert_eq!(got["status"], "draft");
+    assert!(got.get("nope").is_none(), "{got}");
+    assert_eq!(got["count"], 1);
+    assert_eq!(got["title"], "Stored");
+    assert_eq!(got["post"]["path"], "p", "{got}");
+    assert_eq!(got["body"], text("stored"));
+    assert!(got.get("locked").is_none_or(Value::is_null), "{got}");
+
+    // Nothing is written: no document, version or job.
+    assert_eq!(stored(&pool).await, before);
+    let draft = ok(
+        &admin,
+        "GET",
+        &format!("/api/articles/{id}?draft=true"),
+        None,
+    )
+    .await;
+    assert_eq!(draft["title"], "Stored");
+
+    // The body is checked strictly; `data` leniently.
+    for body in [
+        json!({"data": {}, "depth": 6}),
+        json!({"data": {}, "depth": "1"}),
+        json!({"data": {}, "depth": -1}),
+        json!({"data": []}),
+        json!({"depth": 1}),
+        json!({"data": {}, "select": {"title": true}}),
+    ] {
+        assert_problem(&call(&admin, "POST", &uri, Some(body)).await, 400);
+    }
+    let res = call(
+        &admin,
+        "POST",
+        &format!("{uri}?depth=1"),
+        Some(json!({"data": {}})),
+    )
+    .await;
+    assert_problem(&res, 400);
+    // Over the write size limit.
+    let big = json!({"data": {"title": "x".repeat(11 * 1024 * 1024)}});
+    assert_problem(&call(&admin, "POST", &uri, Some(big)).await, 413);
+    // No such document: a 404.
+    let missing = format!("/api/articles/{}/live-preview", uuid::Uuid::now_v7());
+    let res = call(&admin, "POST", &missing, Some(json!({"data": {}}))).await;
+    assert_problem(&res, 404);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn live_preview_keeps_to_the_callers_rules(pool: PgPool) {
+    let admin = live(&pool).await;
+    let vault = ok(&admin, "POST", "/api/vault", Some(json!({"code": "1234"}))).await;
+    let vault_id = vault["id"].as_str().unwrap().to_owned();
+    let article = ok(
+        &admin,
+        "POST",
+        "/api/articles",
+        Some(json!({"title": "A", "locked": "kept", "secret": "s"})),
+    )
+    .await;
+    let id = article["id"].as_str().unwrap().to_owned();
+    let uri = format!("/api/articles/{id}/live-preview");
+    add_user(&pool, "editor@example.com", "editor").await;
+    let editor = app(&pool, "editor@example.com").await;
+
+    // A field they can't read stays hidden, even sent; one they can't change keeps its
+    // stored value; a link to what they can't read stays an ID.
+    let data = json!({"data": {"secret": "sent", "locked": "changed", "vault": vault_id},
+                      "depth": 2});
+    let got = ok(&editor, "POST", &uri, Some(data.clone())).await;
+    assert!(got.get("secret").is_none(), "{got}");
+    assert_eq!(got["locked"], "kept");
+    assert_eq!(got["vault"], vault_id.as_str());
+    // The Admin may do all three.
+    let got = ok(&admin, "POST", &uri, Some(data)).await;
+    assert_eq!(got["secret"], "sent");
+    assert_eq!(got["locked"], "changed");
+    assert_eq!(got["vault"]["code"], "1234", "{got}");
+
+    // Only those who may read the draft: a Viewer can't; a key or nobody can't call it.
+    add_user(&pool, "viewer@example.com", "viewer").await;
+    let viewer = app(&pool, "viewer@example.com").await;
+    let body = Some(json!({"data": {}}));
+    assert_problem(&call(&viewer, "POST", &uri, body.clone()).await, 403);
+    let key = ok(
+        &admin,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "site", "scopes": ["admin"]})),
+    )
+    .await["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let keyed = bearer(&pool, &key).await;
+    assert_problem(&call(&keyed, "POST", &uri, body.clone()).await, 403);
+    let nobody = tachyon_api::router(pool.clone()).await.unwrap();
+    assert_problem(&call(&nobody, "POST", &uri, body).await, 401);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_populate_token_reaches_only_its_live_preview(pool: PgPool) {
+    let admin = live(&pool).await;
+    let page = ok(&admin, "POST", "/api/pages", Some(json!({"path": "a"}))).await;
+    let id = page["id"].as_str().unwrap().to_owned();
+    let child = ok(
+        &admin,
+        "POST",
+        "/api/pages",
+        Some(json!({"path": "b", "parent": id})),
+    )
+    .await;
+    let other = child["id"].as_str().unwrap().to_owned();
+    let token = populate_token(&admin, &format!("/api/pages/{id}/preview")).await;
+    let t = bearer(&pool, &token).await;
+    let uri = format!("/api/pages/{id}/live-preview");
+
+    let res = call(&t, "POST", &uri, Some(json!({"data": {"title": "Typed"}}))).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["title"], "Typed");
+    assert_eq!(res.headers["cache-control"], "no-store");
+    // No joins for a token, as for a read token; the Admin gets them.
+    assert!(
+        res.json.get("children").is_none_or(Value::is_null),
+        "{}",
+        res.json
+    );
+    let mine = ok(&admin, "POST", &uri, Some(json!({"data": {}}))).await;
+    assert_eq!(mine["children"]["docs"][0]["id"], other.as_str(), "{mine}");
+
+    // Nothing else: not another document's, not a read, not with a parameter.
+    for (method, uri) in [
+        ("POST", format!("/api/pages/{other}/live-preview")),
+        (
+            "POST",
+            format!("/api/pages/{}/live-preview", id.to_uppercase()),
+        ),
+        ("POST", format!("{uri}?depth=1")),
+        ("POST", "/api/globals/home/live-preview".into()),
+        ("GET", format!("/api/pages/{id}?draft=true")),
+        ("PATCH", format!("/api/pages/{id}")),
+        ("POST", format!("/api/pages/{id}/preview")),
+        ("OPTIONS", uri.clone()),
+    ] {
+        let res = send(&t, method, &uri, Some(r#"{"data": {}}"#)).await;
+        assert_eq!(res.status, 403, "{method} {uri}: {}", res.json);
+    }
+    // A read token can't populate.
+    let read = read_token(&admin, &format!("/api/pages/{id}/preview")).await;
+    let read = bearer(&pool, &read).await;
+    assert_problem(
+        &call(&read, "POST", &uri, Some(json!({"data": {}}))).await,
+        403,
+    );
+
+    // A global's, through its own route.
+    ok(
+        &admin,
+        "PATCH",
+        "/api/globals/home",
+        Some(json!({"headline": "Hi"})),
+    )
+    .await;
+    let token = populate_token(&admin, "/api/globals/home/preview").await;
+    let t = bearer(&pool, &token).await;
+    let got = ok(
+        &t,
+        "POST",
+        "/api/globals/home/live-preview",
+        Some(json!({"data": {"headline": "Typed", "nope": 1}})),
+    )
+    .await;
+    assert_eq!(got["headline"], "Typed");
+    assert!(got.get("nope").is_none(), "{got}");
+    let res = call(&t, "POST", &uri, Some(json!({"data": {}}))).await;
+    assert_problem(&res, 403);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn live_preview_answers_the_site_across_origins(pool: PgPool) {
+    let admin = live(&pool).await;
+    let page = ok(&admin, "POST", "/api/pages", Some(json!({"path": "a"}))).await;
+    let id = page["id"].as_str().unwrap().to_owned();
+    let token = populate_token(&admin, &format!("/api/pages/{id}/preview")).await;
+    let uri = format!("/api/pages/{id}/live-preview");
+    let options = Options {
+        live_preview: config(),
+        ..Options::default()
+    };
+    let anon = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let from = |origin: &str, method: &str, uri: &str, auth: Option<&str>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("origin", origin);
+        if method == "OPTIONS" {
+            req = req.header("access-control-request-method", "POST").header(
+                "access-control-request-headers",
+                "authorization, content-type",
+            );
+        }
+        if let Some(t) = auth {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        req
+    };
+    let acao = |res: &Res| {
+        res.headers
+            .get("access-control-allow-origin")
+            .map(|v| v.to_str().unwrap().to_owned())
+    };
+    let varies = |res: &Res| {
+        res.headers
+            .get_all("vary")
+            .iter()
+            .any(|v| v.to_str().unwrap().to_ascii_lowercase().contains("origin"))
+    };
+
+    // The site's preflight is answered.
+    let res = send_with(&anon, from(SITE_ORIGIN, "OPTIONS", &uri, None), None).await;
+    assert!(res.status.is_success(), "{}", res.status);
+    assert_eq!(acao(&res).as_deref(), Some(SITE_ORIGIN));
+    assert_eq!(res.headers["access-control-allow-methods"], "POST");
+    assert_eq!(
+        res.headers["access-control-allow-headers"],
+        "authorization, content-type"
+    );
+    assert_eq!(res.headers["access-control-max-age"], "600");
+    assert!(varies(&res));
+    assert!(
+        res.headers
+            .get("access-control-allow-credentials")
+            .is_none()
+    );
+    // Its POST, and its errors, carry the origin; never credentials.
+    let body = Some(r#"{"data": {"path": "b"}}"#);
+    let res = send_with(&anon, from(SITE_ORIGIN, "POST", &uri, Some(&token)), body).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["path"], "b");
+    assert_eq!(acao(&res).as_deref(), Some(SITE_ORIGIN));
+    assert!(varies(&res));
+    assert!(
+        res.headers
+            .get("access-control-allow-credentials")
+            .is_none()
+    );
+    for auth in [Some("tcp_nope_x"), None] {
+        let res = send_with(&anon, from(SITE_ORIGIN, "POST", &uri, auth), body).await;
+        assert_problem(&res, 401);
+        assert_eq!(acao(&res).as_deref(), Some(SITE_ORIGIN));
+        assert!(varies(&res));
+    }
+    let global = "/api/globals/home/live-preview";
+    let res = send_with(&anon, from(SITE_ORIGIN, "OPTIONS", global, None), None).await;
+    assert_eq!(acao(&res).as_deref(), Some(SITE_ORIGIN));
+
+    // Another origin gets nothing it could use, though the answer still varies by it.
+    for origin in [
+        "https://evil.example",
+        "https://site.example:444",
+        "http://site.example",
+        "null",
+    ] {
+        let res = send_with(&anon, from(origin, "OPTIONS", &uri, None), None).await;
+        assert_eq!(acao(&res), None, "{origin}");
+        assert!(res.headers.get("access-control-allow-methods").is_none());
+        assert!(varies(&res));
+        let res = send_with(&anon, from(origin, "POST", &uri, Some(&token)), body).await;
+        assert_eq!(acao(&res), None, "{origin}");
+        assert!(varies(&res));
+    }
+    // No other route answers across origins, the site's included.
+    for (method, uri) in [
+        ("OPTIONS", format!("/api/pages/{id}")),
+        ("GET", format!("/api/pages/{id}")),
+        ("POST", format!("/api/pages/{id}/preview")),
+    ] {
+        let res = send_with(&anon, from(SITE_ORIGIN, method, &uri, None), None).await;
+        assert_eq!(acao(&res), None, "{method} {uri}");
+        assert!(res.headers.get("access-control-allow-methods").is_none());
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn live_preview_without_a_site_is_refused_after_access(pool: PgPool) {
+    let admin = live(&pool).await;
+    let page = ok(&admin, "POST", "/api/pages", Some(json!({"path": "a"}))).await;
+    let id = page["id"].as_str().unwrap().to_owned();
+    let bare = admin_app_again(&pool).await;
+    let body = Some(json!({"data": {}}));
+    let missing = format!("/api/pages/{}/live-preview", uuid::Uuid::now_v7());
+    assert_problem(&call(&bare, "POST", &missing, body.clone()).await, 404);
+    let uri = format!("/api/pages/{id}/live-preview");
+    let res = call(&bare, "POST", &uri, body.clone()).await;
+    assert_problem(&res, 409);
+    assert!(res.headers.get("access-control-allow-origin").is_none());
+    let res = call(
+        &bare,
+        "POST",
+        "/api/globals/home/live-preview",
+        body.clone(),
+    )
+    .await;
+    assert_problem(&res, 409);
+    // Nobody signed in is told so first.
+    let nobody = tachyon_api::router(pool.clone()).await.unwrap();
+    assert_problem(&call(&nobody, "POST", &missing, body).await, 401);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_uploads_built_ins_come_from_storage(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let storages = tachyon_media::storage::Storages::open(&std::collections::BTreeMap::from([(
+        "default".into(),
+        tachyon_media::storage::StorageConfig::local(dir.path()),
+    )]))
+    .unwrap();
+    let options = Options {
+        live_preview: config(),
+        uploads: tachyon_api::UploadsConfig {
+            temp_dir: dir.path().to_owned(),
+            storages: std::sync::Arc::new(storages),
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    let setup = tachyon_api::router_with(pool.clone(), options.clone())
+        .await
+        .unwrap();
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let res = send(&setup, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let admin = signed_in(setup, ADMIN).await;
+    let schema = json!({"slug": "media", "versions": {"drafts": true},
+                        "upload": {"focalPoint": true,
+                                   "imageSizes": [{"name": "thumb", "width": 2}]},
+                        "fields": [{"name": "alt", "type": "text"}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    let res = common::upload(
+        &admin,
+        "POST",
+        "/api/media",
+        Some(&common::png(4, 4)),
+        "a.png",
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let id = res.json["id"].as_str().unwrap().to_owned();
+    let draft = ok(&admin, "GET", &format!("/api/media/{id}?draft=true"), None).await;
+    let got = ok(
+        &admin,
+        "POST",
+        &format!("/api/media/{id}/live-preview"),
+        Some(json!({"data": {
+            "alt": "typed", "filename": "b.png", "mimeType": "text/html", "filesize": 1,
+            "width": 9, "height": 9, "focalX": 1, "focalY": 1, "url": "https://evil.example/x",
+            "thumbnailURL": "https://evil.example/t", "blurhash": "x",
+            "sizes": {"thumb": {"url": "https://evil.example/s", "width": 1}},
+        }})),
+    )
+    .await;
+    assert_eq!(got["alt"], "typed");
+    for k in [
+        "filename",
+        "mimeType",
+        "filesize",
+        "width",
+        "height",
+        "focalX",
+        "focalY",
+        "url",
+        "thumbnailURL",
+        "blurhash",
+        "sizes",
+    ] {
+        assert_eq!(got[k], draft[k], "{k}: {got}");
+    }
 }
