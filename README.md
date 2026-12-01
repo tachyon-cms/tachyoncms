@@ -452,6 +452,42 @@ API keys have a third kind of scope. `posts:read` reads what's published and not
 
 `GET /api/access` answers `readDrafts` and `publish` for each collection and global with drafts, and `readVersions` for each with versions, as `true`, `false` or `"conditional"`, like every other answer there. Its `update` and `delete` follow the draft rule too. Where you can't read the drafts, they're `false`. Where a `readDrafts` rule lets only some through, or you may read only your own, they're `"conditional"`.
 
+#### Live preview
+
+> On main, not in a release yet. This is the server half; the admin's preview pane and the front-end packages come later.
+
+A draft is only half reviewed until you've seen it on the page. Tell the schema where a document lives on your site, and the server will hand the admin a link to it:
+
+```json
+"admin": {
+  "preview": {"url": "/preview/{slug}"},
+  "livePreview": {
+    "url": "/{slug}",
+    "breakpoints": [{"name": "mobile", "label": "Mobile", "width": 375, "height": 667}]
+  }
+}
+```
+
+Templates are paths, never full addresses. The site they open on comes from the server's config, so one schema works in development, staging and production:
+
+```toml
+[live_preview]
+site_url = "https://www.example.com"   # a path is kept: https://example.com/site works too
+```
+
+One `site_url` serves every collection on a server. `[live_preview]` can also hold a default `url` and `breakpoints` for the `collections` and `globals` it lists, and a schema's own `livePreview` wins key by key.
+
+A placeholder is `{id}`, `{collection}`, `{locale}` (empty until localization arrives) or a top-level text or slug field, percent-encoded as one segment, so `about/team` becomes `about%2Fteam`. A template must start with `/` and close every `{`; anything else is refused when you save the schema. `{token}` is refused for now too, until preview tokens land.
+
+`POST /api/posts/{id}/preview` (or `/api/globals/{slug}/preview`) answers with the filled URLs, from the draft:
+
+```json
+{"preview": "https://www.example.com/preview/hello",
+ "livePreview": {"url": "https://www.example.com/hello", "breakpoints": [...]}}
+```
+
+A URL whose placeholder has no value is `null`, and so is a default naming a field this collection doesn't have. Only someone signed in may ask, and only for a draft they can read (what's published, in a collection without drafts). An API key gets a 403. Without a `site_url` it's a 409.
+
 #### Also changed since v0.2.0
 
 `POST`, `PATCH` and `DELETE` on documents now refuse query parameters they don't take, with a 400 that names the parameter. v0.2.0 ignored them, so a client that sends extra ones will start getting errors. And a write that collides with another one in the database (a deadlock or a serialization failure) is a 409 that asks you to try again; nothing was saved, so retrying is safe.

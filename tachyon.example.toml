@@ -44,6 +44,15 @@ timeout = "10m"                 # how long one upload request may take; under 1h
 decodes = 2                     # images decoding at once, each up to max_pixels in memory; 1 to 64
 job_decodes = 1                 # of those, the most size jobs take; under decodes (1 when decodes = 1)
 
+# Where previews open: a schema's admin.preview.url and admin.livePreview.url are paths
+# on this site. One site per server. Without site_url, previews are refused.
+# [live_preview]
+# site_url = "https://www.example.com"   # or http://localhost:4321; a path is kept
+# url = "/{slug}"                        # live preview defaults for what's listed below;
+# breakpoints = [{ name = "mobile", label = "Mobile", width = 375, height = 667 }]
+# collections = ["posts", "pages"]       # a schema's own livePreview wins key by key
+# globals = ["home"]
+
 # Where files go. A collection picks one with upload.storage; `default` is used otherwise,
 # and is ./uploads on this machine unless you set it here.
 # [storage.default]

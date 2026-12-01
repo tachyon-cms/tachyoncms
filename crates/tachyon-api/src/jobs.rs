@@ -350,6 +350,7 @@ mod tests {
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
             inline_rows: crate::collections::INLINE_ROWS,
             media: Default::default(),
+            live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
         };
         let job = jobs::claim(&pool, lease).await.unwrap().unwrap();
@@ -390,6 +391,7 @@ mod tests {
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
             inline_rows: crate::collections::INLINE_ROWS,
             media: Default::default(),
+            live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
         };
         let job = jobs::claim(&pool, lease).await.unwrap().unwrap();
@@ -427,6 +429,7 @@ mod tests {
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
             inline_rows: crate::collections::INLINE_ROWS,
             media: Default::default(),
+            live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
         };
         let job = jobs::claim(&pool, lease).await.unwrap().unwrap();
@@ -457,6 +460,7 @@ mod tests {
             auth: std::sync::Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
             inline_rows: crate::collections::INLINE_ROWS,
             media: Default::default(),
+            live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
         };
         let job = jobs::claim(&pool, LEASE).await.unwrap().unwrap();

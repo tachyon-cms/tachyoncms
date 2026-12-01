@@ -10,7 +10,7 @@ use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
 use tachyon_api::auth::AuthConfig;
 use tachyon_api::auth::client::{ClientIpHeader, IpNet};
-use tachyon_api::{JobsConfig, UploadLimits, UploadsConfig};
+use tachyon_api::{JobsConfig, LivePreviewConfig, UploadLimits, UploadsConfig};
 use tachyon_db::files::PENDING_GRACE;
 use tachyon_media::storage::{Adapter, SignedDownloads, StorageConfig, Storages, credential_var};
 
@@ -43,6 +43,9 @@ pub struct Config {
     /// `[storage.<name>]`; `default` is local `./uploads` unless set here.
     #[serde(default)]
     pub storage: BTreeMap<String, StorageSettings>,
+    /// `[live_preview]` (or `TACHYON_LIVE_PREVIEW__*` in the environment).
+    #[serde(default)]
+    pub live_preview: LivePreviewConfig,
 }
 
 /// `[auth]` in the config file (or `TACHYON_AUTH__*` in the environment).
@@ -865,6 +868,35 @@ impl Config {
         })
     }
 
+    /// `[live_preview]`, checked: `site_url` a web address with no query or fragment, and
+    /// the defaults as a schema's would be. The default `url` may name any field: one a
+    /// collection lacks gives that collection no URL.
+    pub fn live_preview_config(&self) -> Result<LivePreviewConfig, String> {
+        let lp = &self.live_preview;
+        if let Some(site) = &lp.site_url {
+            let ok = web_url(site).is_some_and(|u| {
+                u.username().is_empty()
+                    && u.password().is_none()
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+            });
+            if !ok {
+                return Err(format!(
+                    "live_preview.site_url: `{site}` must be a web address with no query, like https://www.example.com"
+                ));
+            }
+        }
+        if let Some(url) = &lp.url {
+            tachyon_core::check_preview_url(url, |_| true)
+                .map_err(|m| format!("live_preview.url: {m}"))?;
+        }
+        if let Some(b) = &lp.breakpoints {
+            tachyon_core::check_breakpoints(b)
+                .map_err(|m| format!("live_preview.breakpoints: {m}"))?;
+        }
+        Ok(lp.clone())
+    }
+
     /// Defaults, then the TOML file, then `TACHYON_*` environment variables. With no
     /// `--config`, `tachyon.toml` is read if it exists; a file named with `--config` must exist.
     // figment's own error type; this runs once at startup.
@@ -1012,6 +1044,64 @@ mod tests {
                 .check_serve()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn live_preview_settings_are_checked() {
+        let lp = load(
+            "[live_preview]\nsite_url = \"https://www.example.com/site\"\nurl = \"/{anything}\"\n\
+             collections = [\"posts\"]\n\
+             breakpoints = [{ name = \"mobile\", label = \"Mobile\", width = 375, height = 667 }]",
+        )
+        .live_preview_config()
+        .unwrap();
+        assert_eq!(lp.site_url.as_deref(), Some("https://www.example.com/site"));
+        assert_eq!(lp.collections, ["posts"]);
+        assert_eq!(lp.breakpoints.unwrap()[0].width, 375);
+        assert!(load("").live_preview_config().unwrap().site_url.is_none());
+        for (toml, message) in [
+            (
+                "site_url = \"www.example.com\"",
+                "live_preview.site_url: `www.example.com` must be a web address with no query, like https://www.example.com",
+            ),
+            (
+                "site_url = \"https://example.com/?a=1\"",
+                "live_preview.site_url: `https://example.com/?a=1` must be a web address with no query, like https://www.example.com",
+            ),
+            (
+                "url = \"https://evil.example/{slug}\"",
+                "live_preview.url: must be a path starting with /, such as /blog/{slug}",
+            ),
+            (
+                "url = \"/p/{token}\"",
+                "live_preview.url: `{token}` isn't available yet",
+            ),
+            (
+                "breakpoints = []",
+                "live_preview.breakpoints: give 1 to 20 breakpoints",
+            ),
+        ] {
+            let config = load(&format!("[live_preview]\n{toml}"));
+            assert_eq!(config.live_preview_config().unwrap_err(), message, "{toml}");
+        }
+        // Set from the environment like any other.
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            jail.set_env("TACHYON_LIVE_PREVIEW__SITE_URL", "http://localhost:4321");
+            let config = Config::load(None)?;
+            assert_eq!(
+                config.live_preview.site_url.as_deref(),
+                Some("http://localhost:4321")
+            );
+            Ok(())
+        });
+        // An unknown key is an error, as in every section.
+        Jail::expect_with(|jail| {
+            jail.create_file("tachyon.toml", "[live_preview]\nsite = \"x\"")?;
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            assert!(Config::load(None).is_err());
+            Ok(())
+        });
     }
 
     #[test]
@@ -1217,7 +1307,7 @@ mod tests {
             let err = Config::load(None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, auth, jobs, uploads, storage"
+                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, auth, jobs, uploads, storage, live_preview"
             );
             // A variable that isn't a setting, such as one for another tool, is left alone.
             jail.create_file(

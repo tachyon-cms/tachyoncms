@@ -58,6 +58,9 @@ pub struct CollectionSchema {
     /// Documents can be filed in folders.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub folders: bool,
+    /// Where the admin previews a document on the site; see `CollectionAdmin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<CollectionAdmin>,
     /// `data()`'s answer, worked out on first use. Schemas are built once and read many
     /// times; change `fields` only on a schema whose `data()` hasn't been asked for.
     #[serde(skip)]
@@ -77,6 +80,7 @@ impl PartialEq for CollectionSchema {
             &self.versions,
             &self.upload,
             self.folders,
+            &self.admin,
         ) == (
             &other.slug,
             other.kind,
@@ -88,8 +92,102 @@ impl PartialEq for CollectionSchema {
             &other.versions,
             &other.upload,
             other.folders,
+            &other.admin,
         )
     }
+}
+
+/// `admin` on a collection or global: where the admin shows a document on the site. Each
+/// `url` is a path such as `/blog/{slug}`, joined to `[live_preview] site_url` from the
+/// server's config, so one schema serves every environment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionAdmin {
+    /// The page a "Preview" button opens.
+    #[serde(default)]
+    pub preview: Option<Preview>,
+    /// The page shown beside the editor as it changes, at each breakpoint's size.
+    #[serde(default)]
+    pub live_preview: Option<LivePreview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Preview {
+    pub url: String,
+}
+
+/// Either key may be left to `[live_preview]`'s defaults, which the schema's win over.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LivePreview {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub breakpoints: Option<Vec<Breakpoint>>,
+}
+
+/// A size the live preview can be shown at, in pixels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Breakpoint {
+    pub name: String,
+    pub label: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Placeholders every preview template takes, besides its fields'.
+const PREVIEW_PLACEHOLDERS: &[&str] = &["id", "collection", "locale"];
+
+/// Checks a preview template: a path (`/...`) whose every `{` closes on a placeholder
+/// `field` accepts or one of `PREVIEW_PLACEHOLDERS`. `{token}` comes with preview tokens.
+pub fn check_preview_url(template: &str, field: impl Fn(&str) -> bool) -> Result<(), String> {
+    let mut wrong = None;
+    let filled = fill_url(template, |name| {
+        let known = PREVIEW_PLACEHOLDERS.contains(&name) || (name != "token" && field(name));
+        if wrong.is_none() && !known {
+            wrong = Some(name.to_owned());
+        }
+        Some("x".into())
+    });
+    if filled.is_none() {
+        return Err("a `{` is never closed".into());
+    }
+    match wrong.as_deref() {
+        Some("token") => return Err("`{token}` isn't available yet".into()),
+        Some(name) => {
+            return Err(format!(
+                "`{{{name}}}` must be {{id}}, {{collection}}, {{locale}} or a top-level text or slug field"
+            ));
+        }
+        None => {}
+    }
+    // Joined to the site URL, so it's a path on that site: never `//host`.
+    if !template.starts_with('/') || template.starts_with("//") {
+        return Err("must be a path starting with /, such as /blog/{slug}".into());
+    }
+    Ok(())
+}
+
+/// Checks live preview breakpoints: 1 to 20, names unique, sizes 1 to 10000.
+pub fn check_breakpoints(breakpoints: &[Breakpoint]) -> Result<(), String> {
+    if !(1..=20).contains(&breakpoints.len()) {
+        return Err("give 1 to 20 breakpoints".into());
+    }
+    for (i, b) in breakpoints.iter().enumerate() {
+        if b.name.is_empty() || b.label.is_empty() {
+            return Err(format!("breakpoint {i} needs a name and a label"));
+        }
+        if breakpoints[..i].iter().any(|o| o.name == b.name) {
+            return Err(format!("`{}` names more than one breakpoint", b.name));
+        }
+        if !(1..=10_000).contains(&b.width) || !(1..=10_000).contains(&b.height) {
+            return Err(format!(
+                "`{}`: width and height are 1 to 10000 pixels",
+                b.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The `folder` field `folders: true` adds: a link to one folder.
@@ -1616,6 +1714,7 @@ impl CollectionSchema {
             versions: self.versions.clone(),
             upload: self.upload.clone(),
             folders: self.folders,
+            admin: self.admin.clone(),
             data: OnceLock::new(),
         }
     }
@@ -2054,6 +2153,11 @@ impl CollectionSchema {
             return Err(SchemaError::ReservedFieldName(f.name.clone()));
         }
         if self.kind == CollectionKind::Block {
+            if self.admin.is_some() {
+                return Err(SchemaError::InvalidOption(
+                    "admin: a shared block has no documents to preview".into(),
+                ));
+            }
             if self.versions.is_some() {
                 return Err(SchemaError::InvalidOption(
                     "versions: a shared block has no documents, so it has no versions".into(),
@@ -2132,6 +2236,9 @@ impl CollectionSchema {
         }
         if let Some(url) = &self.url {
             self.check_url(url)?;
+        }
+        if let Some(admin) = &self.admin {
+            self.check_admin(admin)?;
         }
         if let Some(Drafts { autosave: Some(a) }) =
             self.versions.as_ref().and_then(|v| v.drafts.as_ref())
@@ -2225,6 +2332,45 @@ impl CollectionSchema {
             return bad("must start with http://, https://, / or #".into());
         }
         Ok(())
+    }
+
+    fn check_admin(&self, admin: &CollectionAdmin) -> Result<(), SchemaError> {
+        let bad = |path: &str, m: String| SchemaError::InvalidOption(format!("{path}: {m}"));
+        let field = |name: &str| self.url_field(name).is_some();
+        if let Some(p) = &admin.preview {
+            check_preview_url(&p.url, field).map_err(|m| bad("admin.preview.url", m))?;
+        }
+        if let Some(l) = &admin.live_preview {
+            if let Some(url) = &l.url {
+                check_preview_url(url, field).map_err(|m| bad("admin.livePreview.url", m))?;
+            }
+            if let Some(b) = &l.breakpoints {
+                check_breakpoints(b).map_err(|m| bad("admin.livePreview.breakpoints", m))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `template`, a preview URL path, filled for document `id` from `doc`: `{id}`,
+    /// `{collection}` (this slug), `{locale}` (empty until localization) or a stored
+    /// top-level text or slug field, percent-encoded. `None` when a placeholder has no
+    /// value, as a field this collection lacks or the caller can't read has none.
+    pub fn preview_path(
+        &self,
+        template: &str,
+        id: &str,
+        doc: &Map<String, Value>,
+    ) -> Option<String> {
+        fill_url(template, |name| match name {
+            "id" => Some(percent_encode(id)),
+            "collection" => Some(percent_encode(&self.slug)),
+            "locale" => Some(String::new()),
+            _ => {
+                self.url_field(name)?;
+                let value = doc.get(name)?.as_str().filter(|v| !v.is_empty())?;
+                Some(percent_encode(value))
+            }
+        })
     }
 
     /// The stored top-level text or slug field `name`, which a `url` placeholder may name.
@@ -2377,8 +2523,9 @@ impl CollectionSchema {
             None => Value::Bool(false),
         };
         known["folders"] = Value::Bool(self.folders);
+        known["admin"] = serde_json::to_value(&self.admin).expect("admin always serializes");
         unknown_key(input, &known, "")?;
-        for option in ["versions", "upload"] {
+        for option in ["versions", "upload", "admin"] {
             if let Some(v) = input.get(option) {
                 unknown_deep(v, &known[option], option)?;
             }
@@ -4558,6 +4705,146 @@ mod tests {
         );
         let plain = schema(json!({"slug": "authors", "fields": []}));
         assert!(plain.to_compact_json().get("defaultPopulate").is_none());
+    }
+
+    #[test]
+    fn preview_templates_are_checked_and_filled() {
+        let bp = json!([{"name": "mobile", "label": "Mobile", "width": 375, "height": 667}]);
+        let with = |admin: Value| {
+            json!({"slug": "posts", "admin": admin, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug", "from": "title"},
+                {"name": "n", "type": "number"}
+            ]})
+        };
+        let input = with(
+            json!({"preview": {"url": "/p/{slug}?c={collection}&l={locale}"},
+                                "livePreview": {"url": "/{id}", "breakpoints": bp}}),
+        );
+        let posts = schema(input.clone());
+        assert_eq!(posts.check(), Ok(()));
+        assert_eq!(posts.reject_unknown_options(&input), Ok(()));
+        // Admin is compared, or a change to it would save as no change.
+        assert_ne!(posts, schema(with(json!({"preview": {"url": "/other"}}))));
+        assert_eq!(posts, schema(input.clone()));
+
+        let doc = |v: Value| v.as_object().unwrap().clone();
+        let d = doc(json!({"slug": "a/b", "title": "T"}));
+        let preview = &posts.admin.as_ref().unwrap().preview.as_ref().unwrap().url;
+        assert_eq!(
+            posts.preview_path(preview, "1", &d).as_deref(),
+            Some("/p/a%2Fb?c=posts&l=")
+        );
+        assert_eq!(
+            posts.preview_path("/{id}", "x y", &d).as_deref(),
+            Some("/x%20y")
+        );
+        // No value, or a field this collection lacks (a server-wide default may name
+        // one), gives no URL.
+        assert_eq!(posts.preview_path(preview, "1", &doc(json!({}))), None);
+        assert_eq!(posts.preview_path("/{nope}", "1", &d), None);
+        assert_eq!(posts.preview_path("/{n}", "1", &doc(json!({"n": 1}))), None);
+
+        let bad = |admin: Value| schema(with(admin)).check().unwrap_err().to_string();
+        let lp = |url: &str| json!({"livePreview": {"url": url}});
+        for (admin, message) in [
+            (
+                json!({"preview": {"url": "/p/{token}"}}),
+                "admin.preview.url: `{token}` isn't available yet",
+            ),
+            (
+                lp("/p/{nope}"),
+                "admin.livePreview.url: `{nope}` must be {id}, {collection}, {locale} or a top-level text or slug field",
+            ),
+            (
+                lp("/p/{n}"),
+                "admin.livePreview.url: `{n}` must be {id}, {collection}, {locale} or a top-level text or slug field",
+            ),
+            (
+                lp("/p/{slug"),
+                "admin.livePreview.url: a `{` is never closed",
+            ),
+            (
+                lp("https://evil.example/{slug}"),
+                "admin.livePreview.url: must be a path starting with /, such as /blog/{slug}",
+            ),
+            (
+                lp("//evil.example"),
+                "admin.livePreview.url: must be a path starting with /, such as /blog/{slug}",
+            ),
+            (
+                lp("{slug}"),
+                "admin.livePreview.url: must be a path starting with /, such as /blog/{slug}",
+            ),
+            (
+                json!({"livePreview": {"breakpoints": []}}),
+                "admin.livePreview.breakpoints: give 1 to 20 breakpoints",
+            ),
+            (
+                json!({"livePreview": {"breakpoints": vec![bp[0].clone(); 21]}}),
+                "admin.livePreview.breakpoints: give 1 to 20 breakpoints",
+            ),
+            (
+                json!({"livePreview": {"breakpoints": [bp[0], bp[0]]}}),
+                "admin.livePreview.breakpoints: `mobile` names more than one breakpoint",
+            ),
+            (
+                json!({"livePreview": {"breakpoints": [{"name": "m", "label": "M", "width": 0, "height": 1}]}}),
+                "admin.livePreview.breakpoints: `m`: width and height are 1 to 10000 pixels",
+            ),
+            (
+                json!({"livePreview": {"breakpoints": [{"name": "m", "label": "M", "width": 1, "height": 10_001}]}}),
+                "admin.livePreview.breakpoints: `m`: width and height are 1 to 10000 pixels",
+            ),
+            (
+                json!({"livePreview": {"breakpoints": [{"name": "m", "label": "", "width": 1, "height": 1}]}}),
+                "admin.livePreview.breakpoints: breakpoint 0 needs a name and a label",
+            ),
+        ] {
+            assert_eq!(bad(admin.clone()), message, "{admin}");
+        }
+        // 20 breakpoints and the size limits are fine.
+        let twenty: Vec<Value> = (0..20)
+            .map(|i| json!({"name": format!("b{i}"), "label": "B", "width": 10_000, "height": 1}))
+            .collect();
+        assert_eq!(
+            schema(with(json!({"livePreview": {"breakpoints": twenty}}))).check(),
+            Ok(())
+        );
+
+        // Unknown keys are refused at every depth of admin.
+        for (admin, message) in [
+            (json!({"previews": {}}), "admin: unknown option `previews`"),
+            (
+                json!({"preview": {"url": "/", "x": 1}}),
+                "admin.preview: unknown option `x`",
+            ),
+            (
+                json!({"livePreview": {"url": "/", "zoom": 1}}),
+                "admin.livePreview: unknown option `zoom`",
+            ),
+        ] {
+            let input = with(admin);
+            let s = schema(input.clone());
+            assert_eq!(
+                s.reject_unknown_options(&input).unwrap_err().to_string(),
+                message
+            );
+        }
+        let input = with(json!({"livePreview": {"breakpoints": [
+            {"name": "m", "label": "M", "width": 1, "height": 1, "x": 1}
+        ]}}));
+        assert!(serde_json::from_value::<CollectionSchema>(input).is_err());
+        // A shared block has nothing to preview; a global does.
+        let block = schema(json!({"slug": "hero", "kind": "block", "admin": {}, "fields": []}));
+        assert_eq!(
+            block.check().unwrap_err().to_string(),
+            "admin: a shared block has no documents to preview"
+        );
+        let global = schema(json!({"slug": "footer", "kind": "global",
+            "admin": {"livePreview": {"url": "/{collection}/{title}"}},
+            "fields": [{"name": "title", "type": "text"}]}));
+        assert_eq!(global.check(), Ok(()));
     }
 
     #[test]

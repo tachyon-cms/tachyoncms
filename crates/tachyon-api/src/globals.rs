@@ -63,17 +63,13 @@ pub(crate) async fn respond(
 /// A global's read rule judges its stored document, in the copy read. One that hasn't been
 /// saved yet (or, with drafts, published) shows its defaults, unless the rule is a filter:
 /// there's nothing yet for it to match.
-pub async fn get(
-    State(state): State<AppState>,
-    access: Access,
-    path: Result<Path<String>, PathRejection>,
-    RawQuery(raw): RawQuery,
-) -> Result<Json<Value>, ApiError> {
-    let c = global(&state, path)?;
-    access.permit(Action::Read, &c)?;
-    let p = read_params(raw.as_deref(), &c, &access)?;
-    let read = access.readable_of(&c).ok_or_else(|| access.refuse())?;
-    let mut value = match (&read.filter, read.owner) {
+pub(crate) async fn read(
+    state: &AppState,
+    access: &Access,
+    c: &Collection,
+) -> Result<Value, ApiError> {
+    let read = access.readable_of(c).ok_or_else(|| access.refuse())?;
+    Ok(match (&read.filter, read.owner) {
         (None, None) => match documents::get(&state.pool, c.id, c.id, read.copy).await {
             Ok(doc) => to_value(&doc)?,
             Err(DbError::NotFound) => Value::Object(defaults(c.schema.data())),
@@ -87,7 +83,20 @@ pub async fn get(
                 .ok_or(ApiError::NotFound)?;
             to_value(&doc)?
         }
-    };
+    })
+}
+
+/// `GET /api/globals/{slug}`, read as `read` says.
+pub async fn get(
+    State(state): State<AppState>,
+    access: Access,
+    path: Result<Path<String>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let c = global(&state, path)?;
+    access.permit(Action::Read, &c)?;
+    let p = read_params(raw.as_deref(), &c, &access)?;
+    let mut value = read(&state, &access, &c).await?;
     access.strip(&c, &mut value);
     let mut items = vec![(value, c)];
     fill_virtuals(&state, &access, &mut items, p.select.as_ref()).await?;

@@ -987,7 +987,7 @@ pub fn readable_schema(schema: &CollectionSchema, caller: &Caller) -> Collection
 /// Access rules go, which would say what's hidden and from whom; so do a link's targets
 /// they can't read (the link itself when none is left), a join of a collection or through
 /// a field they can't read, and a virtual field reaching anything they can't. A join's
-/// `where` and `defaultSort`, a link's `filterOptions`, `defaultPopulate` and `url`
+/// `where` and `defaultSort`, a link's `filterOptions`, `defaultPopulate`, `url` and `admin`
 /// always go, being filters and templates that may name anything; a slug's `from` and a
 /// condition go unless what they name is readable.
 pub fn shown_schema(
@@ -1007,6 +1007,7 @@ pub fn shown_schema(
     shown.access = None;
     shown.default_populate = None;
     shown.url = None;
+    shown.admin = None;
     if let Some(u) = &mut shown.upload {
         // The filename index names fields, which may be hidden; the hosts a pasted URL may
         // come from can be internal ones. Whether pasting is on is all the admin needs.
