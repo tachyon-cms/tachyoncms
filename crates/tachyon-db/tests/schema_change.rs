@@ -1195,3 +1195,73 @@ async fn deciding_where_a_change_runs_counts_by_index(pool: PgPool) {
         assert!(plan.contains(index), "{plan}");
     }
 }
+
+/// Renaming a target's field and the filter naming it, in one change of two schemas: the
+/// stored targets still hold the old name, and the filter is run as they name it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_filter_follows_its_targets_renames_in_the_same_change(pool: PgPool) {
+    use tachyon_db::schema_change::{Save, apply_all, preview_all};
+    let tags =
+        |name: &str| schema(json!({"slug": "tags", "fields": [{"name": name, "type": "text"}]}));
+    let posts_with = |name: &str| {
+        posts(
+            json!([{"name": "tag", "type": "relationship", "relationTo": "tags",
+                      "filterOptions": {name: {"equals": "live"}}}]),
+        )
+    };
+    let tags_id = collections::create(&pool, &tags("state")).await.unwrap().id;
+    let posts_id = collections::create(&pool, &posts_with("state"))
+        .await
+        .unwrap()
+        .id;
+    for state in ["live", "off"] {
+        let data = json!({"state": state}).as_object().unwrap().clone();
+        let tag = documents::insert(&pool, tags_id, 1, None, &Prepared::plain(data))
+            .await
+            .unwrap()
+            .id;
+        let data = json!({"tag": tag.to_string()}).as_object().unwrap().clone();
+        let relations = vec![Relation {
+            path: "tag".into(),
+            at: "tag".into(),
+            field: "tag".into(),
+            collection_id: tags_id,
+            id: tag,
+        }];
+        let prepared = Prepared {
+            data,
+            relations,
+            file: FileChange::Keep,
+        };
+        documents::insert(&pool, posts_id, 1, None, &prepared)
+            .await
+            .unwrap();
+    }
+    let (new_tags, new_posts) = (tags("phase"), posts_with("phase"));
+    let renames: Renames = [("state".to_owned(), "phase".to_owned())].into();
+    let none = Renames::new();
+    let saves = [
+        Save {
+            slug: "tags",
+            schema: &new_tags,
+            renames: &renames,
+            new: false,
+        },
+        Save {
+            slug: "posts",
+            schema: &new_posts,
+            renames: &none,
+            new: false,
+        },
+    ];
+    let out = preview_all(&pool, &saves).await.unwrap();
+    let posts = &out[1].preview;
+    // Only the post linking the `off` tag; the `live` one fits under its new name.
+    assert_eq!((posts.documents, posts.invalid), (2, 1), "{posts:?}");
+    assert_eq!(posts.examples[0].errors[0].path, "tag");
+    assert!(matches!(
+        apply_all(&pool, &saves, false).await,
+        Err(ChangeError::NeedsConfirmation(_))
+    ));
+    apply_all(&pool, &saves, true).await.unwrap();
+}

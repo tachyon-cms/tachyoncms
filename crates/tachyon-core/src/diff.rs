@@ -600,6 +600,43 @@ pub fn migrate_document(
     doc
 }
 
+/// `path`, a field path in the new schema, as the stored documents still name it before
+/// `renames` are applied: `meta.headline` is `seo.title` after `seo → meta` and
+/// `seo.title → headline`.
+pub fn old_path(renames: &Renames, path: &str) -> String {
+    let mut old = String::new();
+    for segment in path.split('.') {
+        let from = renames.iter().find_map(|(from, to)| {
+            let (parent, name) = from.rsplit_once('.').unwrap_or(("", from.as_str()));
+            (parent == old && to == segment).then_some(name)
+        });
+        old = join(&old, from.unwrap_or(segment));
+    }
+    old
+}
+
+/// A `where` written for the new schema, with its field paths as stored documents still
+/// name them before `renames` (`old_path`), so it can run on them.
+pub fn filter_before_renames(renames: &Renames, filter: &Map<String, Value>) -> Map<String, Value> {
+    let group = |v: &Value| match v {
+        Value::Object(m) => Value::Object(filter_before_renames(renames, m)),
+        other => other.clone(),
+    };
+    filter
+        .iter()
+        .map(|(key, value)| match (key.as_str(), value) {
+            ("and" | "or", Value::Array(items)) => {
+                (key.clone(), Value::Array(items.iter().map(group).collect()))
+            }
+            ("and" | "or", Value::Object(m)) => (
+                key.clone(),
+                Value::Object(m.iter().map(|(k, v)| (k.clone(), group(v))).collect()),
+            ),
+            _ => (old_path(renames, key), value.clone()),
+        })
+        .collect()
+}
+
 fn depth(path: &str) -> usize {
     if path.is_empty() {
         0
@@ -922,6 +959,21 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&d.changes[0]).unwrap(),
             json!({"type": "renamed", "from": "title", "to": "headline"})
+        );
+    }
+
+    #[test]
+    fn a_filter_reads_through_renames_to_the_stored_names() {
+        let r = renames(&[("seo", "meta"), ("seo.title", "headline"), ("body", "text")]);
+        assert_eq!(old_path(&r, "meta.headline"), "seo.title");
+        assert_eq!(old_path(&r, "meta.other"), "seo.other");
+        assert_eq!(old_path(&r, "author.name"), "author.name");
+        let filter = json!({"text": {"exists": true}, "or": [{"meta.headline": {"equals": "x"}}],
+                            "and": {"0": {"untouched": {"equals": 1}}}});
+        assert_eq!(
+            Value::Object(filter_before_renames(&r, filter.as_object().unwrap())),
+            json!({"body": {"exists": true}, "or": [{"seo.title": {"equals": "x"}}],
+                   "and": {"0": {"untouched": {"equals": 1}}}})
         );
     }
 

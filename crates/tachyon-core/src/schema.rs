@@ -270,7 +270,7 @@ fn object_or_none<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-/// An upload field's `filterOptions`: an object of conditions, or nothing.
+/// A relationship or upload field's `filterOptions`: an object of conditions, or nothing.
 fn filter_or_none<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Map<String, Value>>, D::Error> {
@@ -278,7 +278,7 @@ fn filter_or_none<'de, D: serde::Deserializer<'de>>(
         Value::Null => Ok(None),
         Value::Object(o) => Ok(Some(o)),
         _ => Err(serde::de::Error::custom(
-            "filterOptions must be an object like {\"mimeType\": {\"like\": \"image\"}}",
+            "filterOptions must be an object of conditions, like {\"category\": {\"equals\": \"news\"}}",
         )),
     }
 }
@@ -410,6 +410,13 @@ pub enum FieldKind {
         relation_to: RelationTo,
         #[serde(default)]
         has_many: bool,
+        #[serde(default)]
+        min_rows: Option<usize>,
+        #[serde(default)]
+        max_rows: Option<usize>,
+        /// A `where` each linked document must match, checked at write.
+        #[serde(default, deserialize_with = "filter_or_none")]
+        filter_options: Option<Map<String, Value>>,
         /// Populate through this field at most this deep, whatever `depth` asks for.
         #[serde(default)]
         max_depth: Option<u8>,
@@ -535,7 +542,7 @@ impl SelectOption {
 }
 
 /// Refuses `changed` holding no files while upload fields in `others` point at it,
-/// naming them. Its own fields are left to `check_upload_targets`.
+/// naming them. Its own fields are left to `check_link_targets`.
 pub fn check_upload_referrers<'a>(
     changed: &CollectionSchema,
     others: impl IntoIterator<Item = &'a CollectionSchema>,
@@ -566,6 +573,10 @@ pub fn check_upload_referrers<'a>(
 pub struct Link<'a> {
     pub relation_to: &'a RelationTo,
     pub has_many: bool,
+    pub min_rows: Option<usize>,
+    pub max_rows: Option<usize>,
+    /// A `where` each linked document must match, checked at write.
+    pub filter_options: Option<&'a Map<String, Value>>,
     pub max_depth: Option<u8>,
 }
 
@@ -1323,16 +1334,25 @@ impl FieldKind {
             Self::Relationship {
                 relation_to,
                 has_many,
+                min_rows,
+                max_rows,
+                filter_options,
                 max_depth,
             }
             | Self::Upload {
                 relation_to,
                 has_many,
+                min_rows,
+                max_rows,
+                filter_options,
                 max_depth,
                 ..
             } => Some(Link {
                 relation_to,
                 has_many: *has_many,
+                min_rows: *min_rows,
+                max_rows: *max_rows,
+                filter_options: filter_options.as_ref(),
                 max_depth: *max_depth,
             }),
             _ => None,
@@ -1886,19 +1906,37 @@ impl CollectionSchema {
     /// Every upload field, and every rich text field with upload nodes, with its data path
     /// (through groups, lists, block types and upload nodes, as `body.@media`).
     pub fn upload_links(&self) -> Vec<(String, &Field)> {
-        fn walk<'a>(fields: &'a [Field], prefix: &str, out: &mut Vec<(String, &'a Field)>) {
+        self.fields_where(&|k| !k.upload_targets().is_empty())
+    }
+
+    /// Every relationship or upload field's `filterOptions`, with the field's data path.
+    pub fn link_filters(&self) -> Vec<(String, &Map<String, Value>)> {
+        self.fields_where(&|k| k.link().is_some_and(|l| l.filter_options.is_some()))
+            .into_iter()
+            .filter_map(|(path, f)| Some((path, f.kind.link()?.filter_options?)))
+            .collect()
+    }
+
+    /// Every field `keep` takes, with its data path, walked as `upload_links` walks.
+    fn fields_where(&self, keep: &dyn Fn(&FieldKind) -> bool) -> Vec<(String, &Field)> {
+        fn walk<'a>(
+            fields: &'a [Field],
+            prefix: &str,
+            keep: &dyn Fn(&FieldKind) -> bool,
+            out: &mut Vec<(String, &'a Field)>,
+        ) {
             for f in fields {
                 let path = join(prefix, &f.name);
-                if !f.kind.upload_targets().is_empty() {
+                if keep(&f.kind) {
                     out.push((path.clone(), f));
                 }
                 match &f.kind {
                     FieldKind::Group { fields } | FieldKind::Array { fields, .. } => {
-                        walk(fields, &path, out)
+                        walk(fields, &path, keep, out)
                     }
                     FieldKind::Blocks { blocks, .. } | FieldKind::RichText { blocks, .. } => {
                         for b in blocks.iter().filter_map(BlockSource::def) {
-                            walk(&b.fields, &join(&path, &b.slug), out);
+                            walk(&b.fields, &join(&path, &b.slug), keep, out);
                         }
                     }
                     _ => {}
@@ -1908,31 +1946,43 @@ impl CollectionSchema {
                 } = &f.kind
                 {
                     for (slug, node) in &u.collections {
-                        walk(&node.fields, &join(&path, &upload_node_key(slug)), out);
+                        walk(
+                            &node.fields,
+                            &join(&path, &upload_node_key(slug)),
+                            keep,
+                            out,
+                        );
                     }
                 }
             }
         }
         let mut out = Vec::new();
-        walk(self.data(), "", &mut out);
+        walk(self.data(), "", keep, &mut out);
         out
     }
 
-    /// Checks every upload field's targets hold files, and its `filterOptions` fit each
-    /// one. `lookup` finds other collections; a target it can't find is left to the check
-    /// that every target exists.
-    pub fn check_upload_targets<S: Borrow<CollectionSchema>>(
+    /// Checks every upload field's targets hold files, and every relationship or upload
+    /// field's `filterOptions` fit each of its targets. `lookup` finds other collections;
+    /// a target it can't find is left to the check that every target exists.
+    pub fn check_link_targets<S: Borrow<CollectionSchema>>(
         &self,
         lookup: impl Fn(&str) -> Option<S>,
     ) -> Result<(), SchemaError> {
-        for (path, f) in self.upload_links() {
-            let (option, what, filter_options) = match &f.kind {
-                FieldKind::Upload { filter_options, .. } => {
-                    ("relationTo", "an upload field links", filter_options)
-                }
-                _ => ("upload.collections", "upload nodes link", &None),
+        let checked = |k: &FieldKind| {
+            !k.upload_targets().is_empty() || k.link().is_some_and(|l| l.filter_options.is_some())
+        };
+        for (path, f) in self.fields_where(&checked) {
+            let (option, what) = match &f.kind {
+                FieldKind::Upload { .. } => ("relationTo", "an upload field links"),
+                _ => ("upload.collections", "upload nodes link"),
             };
-            for slug in f.kind.upload_targets() {
+            let filter_options = f.kind.link().and_then(|l| l.filter_options);
+            let uploads = f.kind.upload_targets();
+            let targets = f
+                .kind
+                .link()
+                .map_or(uploads.clone(), |l| l.relation_to.targets());
+            for slug in targets {
                 let found = if slug == self.slug {
                     None
                 } else {
@@ -1943,7 +1993,7 @@ impl CollectionSchema {
                     None if slug == self.slug => self,
                     None => continue,
                 };
-                if target.upload.is_none() {
+                if target.upload.is_none() && uploads.contains(&slug) {
                     return Err(SchemaError::At {
                         path: format!("fields.{path}.{option}"),
                         message: format!(
@@ -2855,15 +2905,12 @@ fn check_fields(
                     "from must name a top-level text field, not `{source}`"
                 )));
             }
-            FieldKind::Upload {
-                has_many,
-                min_rows,
-                max_rows,
-                ..
-            } if (min_rows.is_some() || max_rows.is_some())
-                && (!has_many || min_rows > max_rows && max_rows.is_some()) =>
+            kind if kind.link().is_some_and(|l| {
+                (l.min_rows.is_some() || l.max_rows.is_some())
+                    && (!l.has_many || l.min_rows > l.max_rows && l.max_rows.is_some())
+            }) =>
             {
-                return Err(invalid(if *has_many {
+                return Err(invalid(if kind.link().is_some_and(|l| l.has_many) {
                     "minRows is greater than maxRows".into()
                 } else {
                     "minRows and maxRows only apply with hasMany".into()
@@ -3424,13 +3471,13 @@ mod tests {
         let plain = schema(json!({"slug": "docs", "fields": []}));
         let world = [media.clone(), docs.clone()];
         assert_eq!(
-            pages.check_upload_targets(|s: &str| world.iter().find(|c| c.slug == s)),
+            pages.check_link_targets(|s: &str| world.iter().find(|c| c.slug == s)),
             Ok(())
         );
         let world = [media.clone(), plain.clone()];
         assert_eq!(
             pages
-                .check_upload_targets(|s: &str| world.iter().find(|c| c.slug == s))
+                .check_link_targets(|s: &str| world.iter().find(|c| c.slug == s))
                 .unwrap_err()
                 .to_string(),
             SchemaError::At {
@@ -3831,6 +3878,9 @@ mod tests {
             FieldKind::Relationship {
                 relation_to: RelationTo::One("authors".into()),
                 has_many: false,
+                min_rows: None,
+                max_rows: None,
+                filter_options: None,
                 max_depth: None,
             }
         );
@@ -4044,6 +4094,15 @@ mod tests {
             (
                 json!({"name": "t", "type": "number", "minRows": 2}),
                 "minRows and maxRows only apply with hasMany",
+            ),
+            (
+                json!({"name": "t", "type": "relationship", "relationTo": "posts", "maxRows": 2}),
+                "minRows and maxRows only apply with hasMany",
+            ),
+            (
+                json!({"name": "t", "type": "relationship", "relationTo": ["posts", "pages"],
+                       "hasMany": true, "minRows": 3, "maxRows": 2}),
+                "minRows is greater than maxRows",
             ),
         ] {
             let s = schema(json!({"slug": "posts", "fields": [field]}));
@@ -4853,7 +4912,7 @@ mod tests {
         let e = serde_json::from_value::<CollectionSchema>(raw.clone()).unwrap_err();
         assert_eq!(
             explain_parse_error(&raw, &e),
-            "field `c`: filterOptions must be an object like {\"mimeType\": {\"like\": \"image\"}}"
+            "field `c`: filterOptions must be an object of conditions, like {\"category\": {\"equals\": \"news\"}}"
         );
     }
 
@@ -4885,14 +4944,14 @@ mod tests {
         let tags = schema(json!({"slug": "tags", "fields": []}));
         let lookup = |slug: &str| [&media, &tags].into_iter().find(|s| s.slug == slug);
         let with = |field: Value| schema(json!({"slug": "posts", "fields": [field]}));
-        let at = |s: CollectionSchema| match s.check_upload_targets(lookup) {
+        let at = |s: CollectionSchema| match s.check_link_targets(lookup) {
             Err(SchemaError::At { path, message }) => (path, message),
             other => panic!("{other:?}"),
         };
         assert_eq!(
             with(json!({"name": "c", "type": "upload", "relationTo": "media",
                         "filterOptions": {"mimeType": {"like": "image"}}}))
-            .check_upload_targets(lookup),
+            .check_link_targets(lookup),
             Ok(())
         );
         let (path, message) = at(with(
@@ -4909,7 +4968,54 @@ mod tests {
         let own = schema(json!({"slug": "media", "upload": true, "fields": [
             {"name": "poster", "type": "upload", "relationTo": "media"}
         ]}));
-        assert_eq!(own.check_upload_targets(lookup), Ok(()));
+        assert_eq!(own.check_link_targets(lookup), Ok(()));
+    }
+
+    #[test]
+    fn relationship_filter_options_fit_every_target() {
+        let tags = schema(json!({"slug": "tags", "fields": [{"name": "name", "type": "text"}]}));
+        let pages = schema(json!({"slug": "pages", "fields": []}));
+        let lookup = |slug: &str| [&tags, &pages].into_iter().find(|s| s.slug == slug);
+        let with = |to: Value, filter: Value| {
+            schema(
+                json!({"slug": "posts", "fields": [{"name": "l", "type": "relationship",
+                "relationTo": to, "hasMany": true, "minRows": 1, "maxRows": 2,
+                "filterOptions": filter}]}),
+            )
+        };
+        let fits = with(json!("tags"), json!({"name": {"like": "a"}}));
+        assert_eq!(fits.check(), Ok(()));
+        // No files needed: only an upload field's targets must hold them.
+        assert_eq!(fits.check_link_targets(lookup), Ok(()));
+        // Checked against each target of a polymorphic link.
+        let s = with(json!(["tags", "pages"]), json!({"name": {"like": "a"}}));
+        assert_eq!(
+            s.check_link_targets(lookup),
+            Err(SchemaError::At {
+                path: "fields.l.filterOptions".into(),
+                message: "in pages: where[name][like]: unknown field `name`".into(),
+            })
+        );
+        let wire = serde_json::to_value(&fits).unwrap();
+        assert_eq!(
+            wire["fields"][0]["filterOptions"],
+            json!({"name": {"like": "a"}})
+        );
+        assert_eq!(
+            (
+                wire["fields"][0]["minRows"].clone(),
+                wire["fields"][0]["maxRows"].clone()
+            ),
+            (json!(1), json!(2))
+        );
+        assert_eq!(schema(wire), fits);
+        let bad: Result<CollectionSchema, _> = serde_json::from_value(json!({"slug": "posts",
+            "fields": [{"name": "l", "type": "relationship", "relationTo": "tags", "filterOptions": 1}]}));
+        assert!(
+            bad.unwrap_err()
+                .to_string()
+                .contains("filterOptions must be an object of conditions, like {\"category\"")
+        );
     }
 
     #[test]

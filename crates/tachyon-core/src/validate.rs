@@ -1092,7 +1092,13 @@ pub(crate) fn check_value(
             }
         }
         (
-            FieldKind::Upload {
+            FieldKind::Relationship {
+                has_many: true,
+                min_rows,
+                max_rows,
+                ..
+            }
+            | FieldKind::Upload {
                 has_many: true,
                 min_rows,
                 max_rows,
@@ -1577,7 +1583,7 @@ pub struct RelationRef {
     pub id: Uuid,
     /// The field's `maxDepth`, if it caps population.
     pub max_depth: Option<u8>,
-    /// The upload field's `filterOptions`: a `where` the linked document must match.
+    /// The field's `filterOptions`: a `where` the linked document must match.
     pub filter_options: Option<Map<String, Value>>,
 }
 
@@ -1605,10 +1611,7 @@ pub fn relations(fields: &[Field], doc: &Map<String, Value>) -> Vec<RelationRef>
             let named = join(at, &f.name);
             let field = join(key, &f.name);
             let max_depth = f.kind.link().and_then(|l| l.max_depth);
-            let filter_options = match &f.kind {
-                FieldKind::Upload { filter_options, .. } => filter_options.as_ref(),
-                _ => None,
-            };
+            let filter_options = f.kind.link().and_then(|l| l.filter_options);
             // A link at `path` as stored for `relation_to`, if it is one.
             let found = |path: String, at: String, relation_to: &RelationTo, link: &Value| {
                 let (slug, id) = match (relation_to, link) {
