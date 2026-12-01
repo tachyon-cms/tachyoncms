@@ -1500,9 +1500,20 @@ impl Field {
     }
 }
 
+/// Why a `$user.id` field can't take `filterOptions`.
+const CALLER_FILTER: &str = "default: `$user.id` can't take filterOptions: the server fills in whoever creates the document, so a filter is never checked against what's sent and could refuse the creator";
+
+/// Whether `field`, a field's JSON as given or as serialized, sets `filterOptions`.
+fn has_filter(field: &Value) -> bool {
+    field.get("filterOptions").is_some_and(|v| !v.is_null())
+}
+
 /// Why `f`, whose default is the string `$user.id`, can't take it; `top_level` says where
 /// it sits.
 fn check_caller_default(f: &Field, top_level: bool) -> Result<(), String> {
+    if has_filter(&serde_json::to_value(f).expect("fields always serialize")) {
+        return Err(CALLER_FILTER.into());
+    }
     if let FieldKind::Relationship {
         relation_to: RelationTo::Many(to),
         has_many: false,
@@ -2378,6 +2389,13 @@ fn unknown_in_fields(
         } else {
             f.name.clone()
         };
+        // Named for what it is, not as an unknown option, wherever the field type drops it.
+        if raw.get("default").and_then(Value::as_str) == Some(CALLER_DEFAULT) && has_filter(raw) {
+            return Err(SchemaError::InvalidField {
+                field: label,
+                message: CALLER_FILTER.into(),
+            });
+        }
         let known = serde_json::to_value(f).expect("fields always serialize");
         unknown_key(raw, &known, &label)?;
         // Nested objects that parsing could also drop keys from: admin, its condition
@@ -3055,6 +3073,29 @@ mod tests {
 
     fn schema(v: Value) -> CollectionSchema {
         serde_json::from_value(v).expect("schema JSON should parse")
+    }
+
+    /// A field type that holds `filterOptions` can't pair it with `$user.id`, whichever
+    /// kind of link it is.
+    #[test]
+    fn a_caller_default_refuses_filter_options() {
+        let f: Field = serde_json::from_value(json!({
+            "name": "author", "type": "upload", "relationTo": "media", "default": "$user.id",
+            "filterOptions": {"mimeType": {"like": "image"}}
+        }))
+        .unwrap();
+        assert_eq!(check_caller_default(&f, true), Err(CALLER_FILTER.into()));
+        let raw = json!({"slug": "notes", "fields": [{
+            "name": "author", "type": "relationship", "relationTo": "users",
+            "default": "$user.id", "filterOptions": {"role": {"equals": "author"}}
+        }]});
+        assert_eq!(
+            schema(raw.clone()).reject_unknown_options(&raw),
+            Err(SchemaError::InvalidField {
+                field: "author".into(),
+                message: CALLER_FILTER.into()
+            })
+        );
     }
 
     #[test]

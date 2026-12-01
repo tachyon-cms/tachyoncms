@@ -261,6 +261,7 @@ async fn the_default_fits_only_where_it_means_something(pool: PgPool) {
         )
     };
     let (any_create, any_update) = (anyone("create"), anyone("update"));
+    let filter = "field `author`: default: `$user.id` can't take filterOptions: the server fills in whoever creates the document, so a filter is never checked against what's sent and could refuse the creator";
     let with = |f: Value| json!([{"name": "title", "type": "text"}, f]);
     let rel = |extra: Value| {
         let mut f = json!({"name": "author", "type": "relationship", "relationTo": "users",
@@ -329,12 +330,12 @@ async fn the_default_fits_only_where_it_means_something(pool: PgPool) {
             )),
             any_update.as_str(),
         ),
-        // Relationships take no filterOptions, so nothing can refuse the caller's own ID.
+        // The server fills the value, so a filter could only refuse the creator.
         (
             with(rel(
                 json!({"filterOptions": {"role": {"equals": "author"}}}),
             )),
-            "filterOptions",
+            filter,
         ),
     ] {
         let res = call(
