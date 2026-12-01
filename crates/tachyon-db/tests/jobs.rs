@@ -25,8 +25,13 @@ fn job(run_at: OffsetDateTime, key: Option<&str>) -> NewJob<'static> {
     }
 }
 
-fn now() -> OffsetDateTime {
-    OffsetDateTime::now_utc()
+/// The database's time, which decides whether a job is due: the host's clock can be ahead
+/// of it, and a job due by the host's then isn't claimed.
+async fn now(pool: &PgPool) -> OffsetDateTime {
+    sqlx::query_scalar("SELECT now()")
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 async fn add(pool: &PgPool, new: &NewJob<'_>) -> Uuid {
@@ -81,7 +86,7 @@ async fn enqueue_replaces_pending_by_key(pool: PgPool) {
         ..job(run_at, Some(key))
     };
 
-    let later = now() + time::Duration::hours(1);
+    let later = now(&pool).await + time::Duration::hours(1);
     let first = add(&pool, &about(later, "publish:a")).await;
     let other = add(&pool, &about(later, "unpublish:a")).await;
     let second = add(&pool, &about(later, "publish:a")).await;
@@ -101,7 +106,7 @@ async fn enqueue_replaces_pending_by_key(pool: PgPool) {
     assert_eq!(state(&pool, b).await.0, "queued");
 
     // Replacing a running job cancels it, so its run can't complete.
-    let running = add(&pool, &job(now(), Some("k"))).await;
+    let running = add(&pool, &job(now(&pool).await, Some("k"))).await;
     let claimed = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
     assert_eq!(claimed.id, running);
     let replacement = add(&pool, &job(later, Some("k"))).await;
@@ -135,14 +140,22 @@ async fn enqueue_replaces_pending_by_key(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn claim_skips_locked_and_future(pool: PgPool) {
-    add(&pool, &job(now() + time::Duration::minutes(5), None)).await;
+    add(
+        &pool,
+        &job(now(&pool).await + time::Duration::minutes(5), None),
+    )
+    .await;
     assert!(
         jobs::claim(&pool, LEASE).await.unwrap().is_none(),
         "a job in the future waits"
     );
 
     // A row another worker is claiming is skipped, not waited for.
-    let due = add(&pool, &job(now() - time::Duration::seconds(1), None)).await;
+    let due = add(
+        &pool,
+        &job(now(&pool).await - time::Duration::seconds(1), None),
+    )
+    .await;
     let mut other = pool.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE")
         .bind(due)
@@ -165,14 +178,14 @@ async fn claim_skips_locked_and_future(pool: PgPool) {
     );
 
     // Concurrent claims never share a job.
-    let one = add(&pool, &job(now(), None)).await;
-    let two = add(&pool, &job(now(), None)).await;
+    let one = add(&pool, &job(now(&pool).await, None)).await;
+    let two = add(&pool, &job(now(&pool).await, None)).await;
     let (a, b) = tokio::join!(jobs::claim(&pool, LEASE), jobs::claim(&pool, LEASE));
     let mut got = [a.unwrap().unwrap().id, b.unwrap().unwrap().id];
     got.sort();
     assert_eq!(got, [one, two]);
 
-    let last = add(&pool, &job(now(), None)).await;
+    let last = add(&pool, &job(now(&pool).await, None)).await;
     let claims = claims_at_once(&pool, 4).await;
     let ids: Vec<Uuid> = claims.into_iter().flatten().map(|j| j.id).collect();
     assert_eq!(ids, [last], "one claim wins, the others get nothing");
@@ -197,7 +210,7 @@ async fn job_runs_once_across_workers(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let id = add(&pool, &job(now(), Some("publish:x"))).await;
+    let id = add(&pool, &job(now(&pool).await, Some("publish:x"))).await;
 
     // Worker A claims, then stalls past its lease; worker B takes the job over.
     let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
@@ -244,7 +257,7 @@ async fn job_runs_once_across_workers(pool: PgPool) {
     assert!(jobs::claim(&pool, LEASE).await.unwrap().is_none());
 
     // A stale run that completes first still loses to the takeover.
-    let id = add(&pool, &job(now(), None)).await;
+    let id = add(&pool, &job(now(&pool).await, None)).await;
     let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
     expire(&pool, id).await;
     let b = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
@@ -254,7 +267,7 @@ async fn job_runs_once_across_workers(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn failures_retry_then_fail(pool: PgPool) {
-    let id = add(&pool, &job(now(), None)).await;
+    let id = add(&pool, &job(now(&pool).await, None)).await;
     let mut delays = Vec::new();
     for attempt in 1..=5 {
         let j = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
@@ -287,7 +300,7 @@ async fn failures_retry_then_fail(pool: PgPool) {
     assert!(jobs::claim(&pool, LEASE).await.unwrap().is_none());
 
     // A permanent failure doesn't retry.
-    let id = add(&pool, &job(now(), None)).await;
+    let id = add(&pool, &job(now(&pool).await, None)).await;
     let j = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
     jobs::fail(&pool, &j, "user deleted", false).await.unwrap();
     assert_eq!(
@@ -305,7 +318,7 @@ async fn failures_retry_then_fail(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_job_that_keeps_losing_its_lease_fails(pool: PgPool) {
-    let id = add(&pool, &job(now(), None)).await;
+    let id = add(&pool, &job(now(&pool).await, None)).await;
     for attempt in 1..=5 {
         let j = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
         assert_eq!(j.attempts, attempt);
@@ -329,7 +342,11 @@ async fn a_job_that_keeps_losing_its_lease_fails(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_locked_last_attempt_never_stalls_the_queue(pool: PgPool) {
     // A last-attempt run that holds its row (complete_in first) and outlives its lease.
-    let stuck = add(&pool, &job(now() - time::Duration::minutes(1), None)).await;
+    let stuck = add(
+        &pool,
+        &job(now(&pool).await - time::Duration::minutes(1), None),
+    )
+    .await;
     sqlx::query("UPDATE jobs SET max_attempts = 1 WHERE id = $1")
         .bind(stuck)
         .execute(&pool)
@@ -341,7 +358,7 @@ async fn a_locked_last_attempt_never_stalls_the_queue(pool: PgPool) {
     let mut holder = pool.begin().await.unwrap();
     assert!(jobs::complete_in(&mut holder, &run).await.unwrap());
 
-    let other = add(&pool, &job(now(), None)).await;
+    let other = add(&pool, &job(now(&pool).await, None)).await;
     let got = tokio::time::timeout(Duration::from_secs(5), jobs::claim(&pool, LEASE))
         .await
         .expect("claim waited on the locked last attempt")
@@ -355,7 +372,7 @@ async fn a_locked_last_attempt_never_stalls_the_queue(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn completing_first_blocks_a_takeover_until_the_run_ends(pool: PgPool) {
     for commit in [false, true] {
-        let id = add(&pool, &job(now(), None)).await;
+        let id = add(&pool, &job(now(&pool).await, None)).await;
         let a = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
         expire(&pool, id).await;
         let mut tx = pool.begin().await.unwrap();
@@ -386,7 +403,7 @@ async fn completing_first_blocks_a_takeover_until_the_run_ends(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn cancelling_a_run_ends_its_lease(pool: PgPool) {
-    add(&pool, &job(now(), Some("k"))).await;
+    add(&pool, &job(now(&pool).await, Some("k"))).await;
     let run = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
     assert!(jobs::heartbeat(&pool, &run, LEASE).await.unwrap());
     assert!(
@@ -399,7 +416,7 @@ async fn cancelling_a_run_ends_its_lease(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn concurrent_enqueues_on_one_key_leave_one(pool: PgPool) {
-    let later = now() + time::Duration::hours(1);
+    let later = now(&pool).await + time::Duration::hours(1);
     let mut first = pool.begin().await.unwrap();
     let a = jobs::enqueue(&mut first, &job(later, Some("k")))
         .await
@@ -460,14 +477,14 @@ async fn dedupe_keys_belong_to_a_tenant(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    let ours = add(&pool, &job(now(), Some("k"))).await;
+    let ours = add(&pool, &job(now(&pool).await, Some("k"))).await;
     assert_eq!(state(&pool, theirs).await.0, "queued", "left alone");
     assert_eq!(state(&pool, ours).await.0, "queued");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn finished_at_is_when_the_run_ended(pool: PgPool) {
-    let id = add(&pool, &job(now(), None)).await;
+    let id = add(&pool, &job(now(&pool).await, None)).await;
     let run = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
     let mut tx = pool.begin().await.unwrap();
     let started: OffsetDateTime = sqlx::query_scalar("SELECT now()")
@@ -493,7 +510,7 @@ async fn finished_at_is_when_the_run_ended(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn finished_jobs_are_swept_after_30_days(pool: PgPool) {
-    let later = now() + time::Duration::days(1);
+    let later = now(&pool).await + time::Duration::days(1);
     let mut ids = Vec::new();
     for (state, days) in [
         ("done", 31),
@@ -537,7 +554,7 @@ async fn the_default_attempts_match_the_column(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(default, jobs::DEFAULT_ATTEMPTS.to_string());
-    let id = add(&pool, &job(now(), None)).await;
+    let id = add(&pool, &job(now(&pool).await, None)).await;
     let max: i32 = sqlx::query_scalar("SELECT max_attempts FROM jobs WHERE id = $1")
         .bind(id)
         .fetch_one(&pool)
@@ -552,7 +569,7 @@ async fn backoff_stops_growing_at_an_hour(pool: PgPool) {
         &pool,
         &NewJob {
             max_attempts: Some(i32::MAX),
-            ..job(now(), None)
+            ..job(now(&pool).await, None)
         },
     )
     .await;
