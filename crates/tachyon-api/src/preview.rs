@@ -36,8 +36,8 @@ use crate::documents::{collection, json_body, parse_id};
 use crate::joins::fill_joins;
 use crate::params::{DEFAULT_DEPTH, Format, Joins, MAX_DEPTH, no_params};
 use crate::populate::{
-    Sent, Shapes, check_links, fill_virtuals, filtered_links, link_ids, link_targets, populate,
-    prepare, to_value,
+    Sent, Shapes, check_links, fill_virtuals, filtered_links_with, link_ids, link_targets,
+    populate, prepare, to_value,
 };
 use crate::schemas::Schemas;
 use crate::{ApiError, AppState};
@@ -456,11 +456,10 @@ async fn overlay(
     let before = link_ids(c, doc);
     let vouched = check_links(state, access, c, &prepared, &before).await;
     let mut errors = refused(vouched.map(|_| ()))?;
-    // Its `FOR SHARE` lock lasts only its own statement, outside a transaction.
     let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
     let data = &prepared.data;
     errors.extend(refused(
-        filtered_links(
+        filtered_links_with(
             &mut conn,
             state,
             access,
@@ -468,6 +467,7 @@ async fn overlay(
             data,
             Sent::All,
             access.linked(),
+            false,
         )
         .await,
     )?);

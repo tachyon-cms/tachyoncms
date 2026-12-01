@@ -1719,6 +1719,34 @@ async fn an_uploads_built_ins_come_from_storage(pool: PgPool) {
     )
     .await;
     ok(&admin, "POST", &publish, None).await;
-    let got = ok(&admin, "POST", &uri, Some(data)).await;
+    let got = ok(&admin, "POST", &uri, Some(data.clone())).await;
     assert_eq!(got["pic"]["id"], id.as_str(), "{got}");
+
+    // Checking `filterOptions` locks nothing: the linked row's `xmax` stays as it was, and
+    // a writer holding that row doesn't hold up the preview.
+    let doc_id: uuid::Uuid = id.parse().unwrap();
+    let xmax = async || -> String {
+        sqlx::query_scalar("SELECT string_agg(xmax::text, ',') FROM documents WHERE id = $1")
+            .bind(doc_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = xmax().await;
+    ok(&admin, "POST", &uri, Some(data.clone())).await;
+    assert_eq!(xmax().await, before);
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM documents WHERE id = $1 FOR UPDATE")
+        .bind(doc_id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        call(&admin, "POST", &uri, Some(data)),
+    )
+    .await
+    .expect("the preview doesn't wait on the writer");
+    assert_eq!(res.json["pic"]["id"], id.as_str(), "{}", res.json);
+    hold.rollback().await.unwrap();
 }

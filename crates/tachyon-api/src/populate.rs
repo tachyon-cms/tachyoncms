@@ -419,6 +419,23 @@ pub(crate) async fn filtered_links(
     sent: Sent<'_>,
     read: &HashMap<Uuid, Readable>,
 ) -> Result<(), ApiError> {
+    filtered_links_with(conn, state, access, c, data, sent, read, true).await
+}
+
+/// `filtered_links`, locking only when `lock`. A read, which writes nothing, passes false:
+/// outside a transaction the lock holds nothing, and would only wait on, and deadlock with,
+/// writers, lock rows the caller can't read, and write each row's `xmax`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn filtered_links_with(
+    conn: &mut PgConnection,
+    state: &AppState,
+    access: &Access,
+    c: &Collection,
+    data: &Map<String, Value>,
+    sent: Sent<'_>,
+    read: &HashMap<Uuid, Readable>,
+    lock: bool,
+) -> Result<(), ApiError> {
     struct Group {
         filter: Map<String, Value>,
         collection: Uuid,
@@ -460,7 +477,7 @@ pub(crate) async fn filtered_links(
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    if !ids.is_empty() {
+    if lock && !ids.is_empty() {
         query::lock_shared(conn, &ids).await?;
     }
     // Any existing user may be linked, as `check_links` explains, so a link to one is
