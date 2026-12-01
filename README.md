@@ -502,7 +502,24 @@ That's the whole of it: a `GET` of that document (or that global), at the ID it 
 
 Mind `depth`, though. It fills in what the document links to, drafts included, and it reads them with your rights, not the site's, so a field only you may see comes back too. Leave it out and you get the default depth. A link can leak, so pass `depth=0` on that check read unless you need the linked documents. And the file URLs in a populated answer are a 403 for the token, so fetch draft files with your server's `read:drafts` key instead.
 
-`livePreview.token` is a second kind, for live preview's own route, which isn't here yet; until it is, it reads nothing at all. It lasts ten minutes. Send `{"rotate": true}` as the body and the answer is just a fresh one, `{"livePreview": {"token": "tcp_...", "expiresAt": "..."}}`, with no new read token minted. Each token is `null` when there's no URL to use it with, and so is the rotate answer's `livePreview`: `{"livePreview": null}`.
+`livePreview.token` is a second kind, for live preview's own route, below. It reaches nothing else, and it lasts ten minutes. Send `{"rotate": true}` as the body and the answer is just a fresh one, `{"livePreview": {"token": "tcp_...", "expiresAt": "..."}}`, with no new read token minted. Each token is `null` when there's no URL to use it with, and so is the rotate answer's `livePreview`: `{"livePreview": null}`.
+
+What makes live preview live is that your site redraws as you type, before you've saved anything. So it sends the form's unsaved values, and gets back the document as it would read after a save:
+
+```bash
+curl -X POST localhost:3000/api/posts/0196f0b2-.../live-preview \
+  -H "authorization: Bearer tcp_..." \
+  -H 'content-type: application/json' \
+  -d '{"data": {"title": "Not saved yet", "author": "0196f0b3-..."}, "depth": 1}'
+```
+
+(`/api/globals/{slug}/live-preview` for a global.) Each top-level field in `data` replaces the draft's, a `null` clears it, and anything you leave out keeps what's stored. Nothing is saved: no draft, no version, no job. The answer is read the way `GET ?draft=true` reads it, populated to `depth` (0 to 5, default 1) with the rights of whoever minted the token, so a field you can't read stays hidden even if `data` sends it, and a link to a document you can't read stays an ID. Join fields come back unfilled for a token, as they do for a read token.
+
+`data` is read leniently, since half-typed forms are the normal case here. A key that names no field is dropped, and so is a value of the wrong type (never converted: `"2"` for a number is dropped, not read as 2), a link that isn't a document ID, rich text a save would refuse, and a field you aren't allowed to change. Each dropped field keeps its stored value. The server's own fields always come from storage: `id`, `createdAt`, `updatedAt`, `status`, and on uploads the file's `filename`, `mimeType`, `filesize`, `width`, `height`, `sizes`, `url`s and focal point. The body itself is checked strictly: `data` must be an object, `depth` a whole number, no other key, no query parameters, and no more than 10 MiB, as for any write.
+
+The caller is the `populate` token for this document, or someone signed in who may read its draft. An API key gets a 403, and the token gets a 403 anywhere else. Without a `site_url` it's a 409, after the 404 for a document you can't read.
+
+Your site calls this from the browser, so these two routes, and only these, answer CORS for the origin of `site_url`. A preflight from there gets `Access-Control-Allow-Methods: POST`, `Access-Control-Allow-Headers: authorization, content-type` and `Access-Control-Max-Age: 600`, and every answer to it carries `Access-Control-Allow-Origin`, errors included, so your page can read a 401 and wait for the next token. There's never `Access-Control-Allow-Credentials`: the token is the credential, and cookies don't ride along. Any other origin gets no CORS headers at all. A populate token can read whatever its minter can, so it travels by `postMessage`, never in a URL.
 
 A token belongs to the session that asked for it. Sign out, end that session, leave it idle too long, change your password or have your account deleted, and its tokens stop working. They read with your rights as they are at that moment, too, so losing `readDrafts` stops them at once. Only a hash of each one is stored.
 
