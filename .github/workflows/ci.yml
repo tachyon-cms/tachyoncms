@@ -113,14 +113,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # rav1d, the AVIF decoder, assembles its x86 kernels with nasm.
       - run: sudo apt-get update && sudo apt-get install -y nasm
-      - name: Start MinIO, Azurite and fake-gcs-server
+      - name: Start RustFS, Azurite and fake-gcs-server
         run: |
-          # MinIO's own images are no longer published; Bitnami's frozen build makes the
-          # bucket itself.
-          docker run -d --name minio -p 9000:9000 \
-            -e MINIO_ROOT_USER=tachyon -e MINIO_ROOT_PASSWORD=tachyon-secret \
-            -e MINIO_DEFAULT_BUCKETS=tachyon \
-            bitnamilegacy/minio@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20 # 2025.7.23-debian-12-r5
+          # MinIO's images are no longer published and its repository is archived. RustFS
+          # checks a presigned URL's signed headers as MinIO did.
+          docker run -d --name s3 -p 9000:9000 \
+            -e RUSTFS_ACCESS_KEY=tachyon -e RUSTFS_SECRET_KEY=tachyon-secret \
+            rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c # 1.0.7
           docker run -d --name azurite -p 10000:10000 \
             mcr.microsoft.com/azure-storage/azurite@sha256:0a47e12e3693483cef5c71f35468b91d751611f172d2f97414e9c69113b106d9 \
             azurite-blob --blobHost 0.0.0.0 --loose --skipApiVersionCheck # 3.34.0
@@ -132,21 +131,13 @@ jobs:
       - name: Wait for them, and make a bucket in each
         run: |
           # `curl -f` for the two with a health answer; Azurite's root answers 400 when up.
-          up() { for _ in $(seq 1 60); do curl "$1" -o /dev/null "$2" && return 0; sleep 1; done; docker ps -a; docker logs minio; return 1; }
-          up -fsS http://127.0.0.1:9000/minio/health/live
+          up() { for _ in $(seq 1 60); do curl "$1" -o /dev/null "$2" && return 0; sleep 1; done; docker ps -a; docker logs s3; return 1; }
+          up -fsS http://127.0.0.1:9000/health
           up -sS http://127.0.0.1:10000/devstoreaccount1
           up -fsS http://127.0.0.1:4443/storage/v1/b
-          up -fsS http://127.0.0.1:9000/minio/health/ready
-          # Bitnami's entrypoint makes the bucket on a first start, then starts the server
-          # again: wait until the bucket itself answers (403, unsigned) three times running.
-          seen=0
-          for _ in $(seq 1 120); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/tachyon || true)
-            if [ "$code" = 403 ]; then seen=$((seen + 1)); else seen=0; fi
-            [ "$seen" -ge 3 ] && break
-            sleep 1
-          done
-          [ "$seen" -ge 3 ] || { docker logs minio; exit 1; }
+          # With the runner's own AWS CLI, so there's nothing more to install.
+          AWS_ACCESS_KEY_ID=tachyon AWS_SECRET_ACCESS_KEY=tachyon-secret AWS_DEFAULT_REGION=us-east-1 \
+            aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://tachyon
           az storage container create --name tachyon --connection-string \
             "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=$TACHYON_STORAGE__AZTEST__ACCESS_KEY;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;"
           curl -fsS -X POST -H 'content-type: application/json' -d '{"name": "tachyon"}' \
