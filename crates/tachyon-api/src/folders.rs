@@ -8,7 +8,7 @@ use sqlx::PgConnection;
 use tachyon_core::access::Compiled;
 use tachyon_core::auth::Action;
 use tachyon_core::query::Filter;
-use tachyon_core::{FOLDERS, FieldError, merged};
+use tachyon_core::{FieldError, merged};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::auth::USERS;
@@ -24,13 +24,13 @@ use crate::{ApiError, AppState};
 
 /// Whether a write of `body` to `c` may move a folder, so must be checked under the lock.
 pub(crate) fn moves(c: &Collection, body: &Value) -> bool {
-    c.schema.slug == FOLDERS && body.get("folder").is_some()
+    c.is_folders() && body.get("folder").is_some()
 }
 
 /// An empty `collections` is stored as none: both mean any collection with folders, and
 /// the read filter can only tell a missing value apart.
 pub(crate) fn normalise(c: &Collection, body: &mut Value) {
-    if c.schema.slug == FOLDERS && body.get("collections") == Some(&json!([])) {
+    if c.is_folders() && body.get("collections") == Some(&json!([])) {
         body["collections"] = Value::Null;
     }
 }
@@ -65,7 +65,7 @@ pub(crate) async fn check_filed(
     after: Option<&Value>,
 ) -> Result<(), ApiError> {
     let after = after.filter(|v| !v.is_null());
-    if !c.schema.folders || c.schema.slug == FOLDERS || after.is_none() || before == after {
+    if !c.schema.folders || c.is_folders() || after.is_none() || before == after {
         return Ok(());
     }
     Ok(folders::check_filed_in(tx, id, copy).await?)
@@ -99,7 +99,7 @@ pub(crate) async fn delete_moving(
     // What each collection with a `folder` may link to, worked out before the lock.
     let mut targets = HashMap::new();
     for dc in state.schemas.all() {
-        if dc.schema.folders || dc.schema.slug == FOLDERS {
+        if dc.schema.folders || dc.is_folders() {
             targets.insert(dc.id, link_targets(state, &dc).await?);
         }
     }
@@ -223,7 +223,7 @@ async fn move_one(
     )
     .await?;
     // A folder takes what's inside it along, which must still fit; a move is a filing.
-    if dc.schema.slug == FOLDERS {
+    if dc.is_folders() {
         check_place(tx, item.id).await?;
     }
     check_filed(tx, dc, item.id, item.copy, None, doc.data.0.get("folder")).await

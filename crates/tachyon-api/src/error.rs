@@ -91,6 +91,13 @@ impl From<DbError> for ApiError {
             {
                 Self::Conflict(TRY_AGAIN.into())
             }
+            // A write into a collection that went after this server last loaded it, before
+            // its reload: missing, as for any collection it doesn't know.
+            DbError::Sqlx(sqlx::Error::Database(e))
+                if e.constraint() == Some("documents_collection_fkey") =>
+            {
+                Self::NotFound
+            }
             DbError::Sqlx(e) => Self::Internal(e.to_string()),
         }
     }
@@ -288,6 +295,31 @@ mod tests {
         assert!(matches!(
             ApiError::from(DbError::from(e)),
             ApiError::Conflict(d) if d.contains("try again")
+        ));
+    }
+
+    /// A document written into a collection that's gone is a 404, however it's found out:
+    /// by the write's lock on the collection, or by the key on the row itself.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_write_into_a_gone_collection_is_missing(pool: PgPool) {
+        let gone = uuid::Uuid::now_v7();
+        let doc = tachyon_db::documents::Prepared::plain(serde_json::Map::new());
+        let e = tachyon_db::documents::insert_as(&pool, gone, 1, None, &doc, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(ApiError::from(e), ApiError::NotFound));
+        let e = sqlx::query(
+            "INSERT INTO documents (id, tenant_id, collection_id, status) VALUES ($1, $2, $3, 'draft')",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(tachyon_db::DEFAULT_TENANT)
+        .bind(gone)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            ApiError::from(DbError::from(e)),
+            ApiError::NotFound
         ));
     }
 }

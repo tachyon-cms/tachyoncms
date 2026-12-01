@@ -15,9 +15,29 @@ pub struct Collection {
     pub schema_version: i32,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
+    /// Made by the system for itself: only the folders, so far. A collection its owner
+    /// made under the same slug before the system needed it is never builtin.
+    pub builtin: bool,
+}
+
+impl Collection {
+    /// Whether this is the system's folders collection, not one of the same slug its owner
+    /// made before folders were built in.
+    pub fn is_folders(&self) -> bool {
+        self.builtin && self.schema.slug == tachyon_core::FOLDERS
+    }
 }
 
 pub async fn create(pool: &PgPool, schema: &CollectionSchema) -> Result<Collection, DbError> {
+    create_as(pool, schema, false).await
+}
+
+/// `create`, the collection marked `builtin` or not.
+pub(crate) async fn create_as(
+    pool: &PgPool,
+    schema: &CollectionSchema,
+    builtin: bool,
+) -> Result<Collection, DbError> {
     let mut tx = pool.begin().await?;
     // R42's lock, held to commit like every schema save, so a shared block this one names
     // can't change or go before it's stored.
@@ -38,7 +58,7 @@ pub async fn create(pool: &PgPool, schema: &CollectionSchema) -> Result<Collecti
             "blockRef `{missing}` doesn't match a shared block"
         )));
     }
-    let created = insert(&mut tx, Uuid::now_v7(), schema).await?;
+    let created = insert(&mut tx, Uuid::now_v7(), schema, builtin).await?;
     // Delivered to every listening server when the transaction commits.
     sqlx::query!("SELECT pg_notify('tachyon_schema', $1)", schema.slug)
         .execute(&mut *tx)
@@ -52,17 +72,19 @@ pub(crate) async fn insert(
     conn: &mut PgConnection,
     id: Uuid,
     schema: &CollectionSchema,
+    builtin: bool,
 ) -> Result<Collection, DbError> {
     sqlx::query_as!(
         Collection,
-        r#"INSERT INTO collections (id, tenant_id, slug, kind, schema)
-           VALUES ($1, $2, $3, $4, $5)
-           RETURNING id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at"#,
+        r#"INSERT INTO collections (id, tenant_id, slug, kind, schema, builtin)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at, builtin"#,
         id,
         DEFAULT_TENANT,
         schema.slug,
         schema.kind.as_str(),
         Json(schema) as _,
+        builtin,
     )
     .fetch_one(conn)
     .await
@@ -77,7 +99,7 @@ pub(crate) async fn insert(
 pub async fn get_by_slug(pool: &PgPool, slug: &str) -> Result<Collection, DbError> {
     sqlx::query_as!(
         Collection,
-        r#"SELECT id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at
+        r#"SELECT id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at, builtin
            FROM collections WHERE tenant_id = $1 AND slug = $2"#,
         DEFAULT_TENANT,
         slug,
@@ -90,7 +112,7 @@ pub async fn get_by_slug(pool: &PgPool, slug: &str) -> Result<Collection, DbErro
 pub async fn list(pool: &PgPool) -> Result<Vec<Collection>, DbError> {
     Ok(sqlx::query_as!(
         Collection,
-        r#"SELECT id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at
+        r#"SELECT id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at, builtin
            FROM collections WHERE tenant_id = $1 ORDER BY slug"#,
         DEFAULT_TENANT,
     )

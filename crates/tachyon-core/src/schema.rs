@@ -25,7 +25,8 @@ pub const RESERVED_SLUGS: &[&str] = &[
 ];
 
 /// The slug of the system collection folders live in. Not reserved: it's made at startup,
-/// and a schema can't create another (`tachyon_db::folders::check_folders_schema`).
+/// and gives way to a collection of the owner's own only while unused
+/// (`tachyon_db::folders::give_way_in`).
 pub const FOLDERS: &str = "folders";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -485,7 +486,8 @@ pub enum FieldKind {
     Row {
         fields: Vec<Field>,
     },
-    /// A titled section the editor can fold away (titled by the field's `label`). No effect on data.
+    /// A titled section the editor can fold away (titled by the field's `label`). No effect
+    /// on data.
     Collapsible {
         #[serde(default)]
         initially_collapsed: bool,
@@ -498,7 +500,8 @@ pub enum FieldKind {
     },
 }
 
-/// A choice in a `select` or `radio`: a bare value, or a label shown to editors plus the stored value.
+/// A choice in a `select` or `radio`: a bare value, or a label shown to editors plus the
+/// stored value.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum SelectOption {
@@ -1903,6 +1906,12 @@ impl CollectionSchema {
 
     /// Checks the schema is usable before it's stored.
     pub fn check(&self) -> Result<(), SchemaError> {
+        self.check_as(false)
+    }
+
+    /// `check`, for the system's own folders collection when `builtin`: not for one of
+    /// the same slug its owner made before folders were built in.
+    pub fn check_as(&self, builtin: bool) -> Result<(), SchemaError> {
         // Reserved first: `upload-instructions` isn't a valid slug either, but reserved says why.
         if RESERVED_SLUGS.contains(&self.slug.as_str()) {
             return Err(SchemaError::ReservedSlug(self.slug.clone()));
@@ -1957,7 +1966,7 @@ impl CollectionSchema {
         let listed;
         let data = match data
             .iter()
-            .position(|f| self.slug == FOLDERS && f.name == "collections")
+            .position(|f| builtin && self.slug == FOLDERS && f.name == "collections")
         {
             Some(i) if matches!(&data[i].kind, FieldKind::Select { options, .. } if options.is_empty()) =>
             {
@@ -5422,7 +5431,9 @@ mod tests {
         let system = schema(json!({"slug": FOLDERS, "fields": [
             {"name": "name", "type": "text"},
             {"name": "collections", "type": "select", "options": [], "multiple": true}]}));
-        assert_eq!(system.check(), Ok(()));
+        assert_eq!(system.check_as(true), Ok(()));
+        // One its owner made before folders were built in is checked like any other.
+        assert!(system.check().is_err());
         let other = schema(json!({"slug": "posts", "fields": [
             {"name": "collections", "type": "select", "options": [], "multiple": true}]}));
         assert!(other.check().is_err());

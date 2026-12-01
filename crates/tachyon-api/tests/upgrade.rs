@@ -38,7 +38,7 @@ async fn snapshot(pool: &PgPool) -> Value {
     for table in TABLES {
         let rows: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT coalesce(jsonb_agg(to_jsonb(t) - 'copy' - 'published_updated_at' - 'published_file' - 'draft_file'
-                 - 'failed_logins' - 'first_failure_at' - 'locked_until' ORDER BY to_jsonb(t)::text), '[]')
+                 - 'failed_logins' - 'first_failure_at' - 'locked_until' - 'builtin' ORDER BY to_jsonb(t)::text), '[]')
              FROM {table} t"
         )))
         .fetch_one(pool)
@@ -302,4 +302,305 @@ async fn session_addresses_become_inet_and_bad_ones_go(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(kind, "inet");
+}
+
+/// A collection's stored row: its schema, its version and whether the system made it.
+async fn row(pool: &PgPool, slug: &str) -> (Value, i32, bool) {
+    sqlx::query_as("SELECT schema, schema_version, builtin FROM collections WHERE slug = $1")
+        .bind(slug)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_upgrade_leaves_a_users_own_folders_collection_alone(pool: PgPool) {
+    MIGRATOR.run_to(V0_2_0, &pool).await.unwrap();
+    seed(&pool).await;
+    // v0.2.0 let anyone make a collection called folders, nesting through its own `folder`.
+    let folders = insert_collection(
+        &pool,
+        json!({"slug": "folders", "access": {"read": {"colour": "red"}}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "colour", "type": "text"},
+            {"name": "folder", "type": "relationship", "relationTo": "folders"}
+        ]}),
+    )
+    .await;
+    insert_collection(
+        &pool,
+        json!({"slug": "secrets", "access": {"read": {"role": "editor"}},
+               "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let top = insert_doc(
+        &pool,
+        folders,
+        json!({"title": "Top", "colour": "red"}),
+        false,
+    )
+    .await;
+    let inner = json!({"title": "Inner", "colour": "blue", "folder": top.to_string()});
+    let inner = insert_doc(&pool, folders, inner, false).await;
+    link(&pool, inner, "folder", top).await;
+    // Made a while before the upgrade: the migration allows a minute's clock slack.
+    sqlx::query("UPDATE collections SET created_at = now() - interval '1 day' WHERE id = $1")
+        .bind(folders)
+        .execute(&pool)
+        .await
+        .unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    let before = row(&pool, "folders").await;
+    assert!(
+        !before.2,
+        "a folders collection made in v0.2.0 is its owner's"
+    );
+
+    // Starting up doesn't take it over.
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    assert_eq!(row(&pool, "folders").await, before);
+    let admin = signed_in(app, ADMIN).await;
+
+    // Its read rule applies as it always has, with nothing of folders' added.
+    common::add_user(&pool, "viewer@example.com", "viewer").await;
+    let viewer = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "viewer@example.com",
+    )
+    .await;
+    let seen = ok(&viewer, "GET", "/api/folders", None).await;
+    let seen: Vec<&Value> = seen["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| &d["id"])
+        .collect();
+    assert_eq!(seen, [&json!(top.to_string())]);
+
+    // Its schema is its owner's to change.
+    ok(
+        &admin,
+        "PUT",
+        "/api/admin/collections/folders",
+        Some(
+            json!({"schema": {"slug": "folders", "access": {"read": {"colour": "red"}}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "colour", "type": "text"},
+                {"name": "folder", "type": "relationship", "relationTo": "folders"},
+                {"name": "size", "type": "number"}
+            ]}}),
+        ),
+    )
+    .await;
+    assert!(!row(&pool, "folders").await.2);
+    // And it's checked as any other collection is: a select needs options, whatever the
+    // slug or the field's name.
+    let empty = |slug: &str| {
+        json!({"schema": {"slug": slug, "access": {"read": {"colour": "red"}}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "colour", "type": "text"},
+            {"name": "folder", "type": "relationship", "relationTo": "folders"},
+            {"name": "size", "type": "number"},
+            {"name": "collections", "type": "select", "multiple": true, "options": []}
+        ]}})
+    };
+    let theirs = call(
+        &admin,
+        "PUT",
+        "/api/admin/collections/folders",
+        Some(empty("folders")),
+    )
+    .await;
+    common::assert_problem(&theirs, 422);
+    let mut other = empty("posts");
+    other["schema"].as_object_mut().unwrap().remove("access");
+    other["schema"]["fields"][2]["relationTo"] = json!("posts");
+    let res = call(&admin, "PUT", "/api/admin/collections/posts", Some(other)).await;
+    common::assert_problem(&res, 422);
+    assert_eq!(theirs.json["errors"], res.json["errors"]);
+
+    // Deleting one is refused while another links to it, as for any document: nothing
+    // inside is moved out to make way, however it's asked.
+    let res = call(
+        &admin,
+        "DELETE",
+        &format!("/api/folders/{top}?moveContentsTo=root"),
+        None,
+    )
+    .await;
+    common::assert_problem(&res, 400);
+    let res = call(&admin, "DELETE", &format!("/api/folders/{top}"), None).await;
+    common::assert_problem(&res, 409);
+    assert!(
+        res.json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("links to this one"),
+        "{}",
+        res.json
+    );
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT published ->> 'folder' FROM documents WHERE id = $1")
+            .bind(inner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, Some(top.to_string()));
+
+    // Folders can't be turned on while the slug is taken, and saying so names it.
+    let posts = json!({"slug": "posts", "folders": true, "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "author", "type": "relationship", "relationTo": "authors"}
+    ]});
+    let res = call(
+        &admin,
+        "PUT",
+        "/api/admin/collections/posts",
+        Some(json!({"schema": posts})),
+    )
+    .await;
+    common::assert_problem(&res, 409);
+    let said = res.json.to_string();
+    assert!(said.contains("`folders` collection already uses"), "{said}");
+    assert!(said.contains("Leave folders off"), "{said}");
+    let notes =
+        json!({"slug": "notes", "folders": true, "fields": [{"name": "title", "type": "text"}]});
+    let res = call(&admin, "POST", "/api/admin/collections", Some(notes)).await;
+    common::assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], tachyon_db::folders::TAKEN);
+    // On itself too.
+    let fields = json!([
+        {"name": "title", "type": "text"},
+        {"name": "colour", "type": "text"},
+        {"name": "folder", "type": "relationship", "relationTo": "folders"},
+        {"name": "size", "type": "number"},
+        {"name": "collections", "type": "select", "multiple": true, "options": ["a", "b"]}
+    ]);
+    let filed = json!({"schema": {"slug": "folders", "folders": true, "fields": fields}});
+    let res = call(&admin, "PUT", "/api/admin/collections/folders", Some(filed)).await;
+    common::assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], tachyon_db::folders::TAKEN);
+    // Making it again is a duplicate, as for any slug.
+    let again = json!({"slug": "folders", "fields": [{"name": "title", "type": "text"}]});
+    let res = call(&admin, "POST", "/api/admin/collections", Some(again)).await;
+    common::assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], "collection `folders` already exists");
+
+    // An empty `collections` is stored as sent, not as none.
+    let schema = json!({"schema": {"slug": "folders", "access": {"read": {"colour": "red"}},
+                                   "fields": fields}});
+    ok(
+        &admin,
+        "PUT",
+        "/api/admin/collections/folders",
+        Some(schema),
+    )
+    .await;
+    let body = json!({"title": "Loop", "colour": "red", "collections": []});
+    let looped = ok(&admin, "POST", "/api/folders", Some(body)).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let stored: Value =
+        sqlx::query_scalar("SELECT published -> 'collections' FROM documents WHERE id = $1")
+            .bind(Uuid::parse_str(&looped).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, json!([]));
+    // A document may link to itself, with no folder tree to keep, and goes to the trash
+    // and back like any other.
+    let one = format!("/api/folders/{looped}");
+    ok(&admin, "PATCH", &one, Some(json!({"folder": looped}))).await;
+    ok(
+        &admin,
+        "PATCH",
+        &one,
+        Some(json!({"folder": top.to_string()})),
+    )
+    .await;
+    ok(&admin, "DELETE", &one, None).await;
+    ok(
+        &admin,
+        "POST",
+        &format!("/api/folders/trash/{looped}/restore"),
+        None,
+    )
+    .await;
+    let back = ok(&admin, "GET", &format!("{one}?depth=0"), None).await;
+    assert_eq!(back["folder"], json!(top.to_string()), "{back}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_global_called_folders_keeps_the_slug(pool: PgPool) {
+    // v0.2.0 let a global take the slug as well.
+    sqlx::query(
+        "INSERT INTO collections (id, tenant_id, slug, kind, schema)
+         VALUES ($1, $2, 'folders', 'global', $3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(DEFAULT_TENANT)
+    .bind(
+        json!({"slug": "folders", "kind": "global", "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let admin = common::admin_app(pool.clone()).await;
+    let notes =
+        json!({"slug": "notes", "folders": true, "fields": [{"name": "title", "type": "text"}]});
+    let res = call(&admin, "POST", "/api/admin/collections", Some(notes)).await;
+    common::assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], tachyon_db::folders::TAKEN);
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_upgrade_keeps_the_built_in_folders(pool: PgPool) {
+    MIGRATOR.run_to(20261128000500, &pool).await.unwrap();
+    // As a server since the files migration made it.
+    insert_collection(
+        &pool,
+        serde_json::to_value(tachyon_db::folders::system_schema(Vec::new())).unwrap(),
+    )
+    .await;
+    // Even with the clock stepped back a little between the migration and the server.
+    sqlx::query(
+        "UPDATE collections SET created_at =
+           (SELECT installed_on FROM _sqlx_migrations WHERE version = 20261110000000)
+           - interval '30 seconds'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    assert!(row(&pool, "folders").await.2);
+    let found = tachyon_db::folders::ensure_folders_collection(&pool)
+        .await
+        .unwrap();
+    assert!(found.is_some_and(|c| c.is_folders()));
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_folders_made_just_before_the_upgrade_stays_yours(pool: PgPool) {
+    MIGRATOR.run_to(V0_2_0, &pool).await.unwrap();
+    // A scripted deploy: v0.2.0 makes it, and the upgrade follows within the minute.
+    insert_collection(
+        &pool,
+        json!({"slug": "folders", "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "folder", "type": "relationship", "relationTo": "folders"}
+        ]}),
+    )
+    .await;
+    MIGRATOR.run_to(20261128000500, &pool).await.unwrap();
+    sqlx::query(
+        "UPDATE collections SET created_at =
+           (SELECT installed_on FROM _sqlx_migrations WHERE version = 20261110000000)
+           - interval '30 seconds'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    assert!(!row(&pool, "folders").await.2);
 }

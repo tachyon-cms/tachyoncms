@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE collections\n           SET schema = $2, schema_version = schema_version + 1, updated_at = now()\n           WHERE id = $1\n           RETURNING id, schema AS \"schema: Json<CollectionSchema>\", schema_version, created_at, updated_at",
+  "query": "SELECT id, schema AS \"schema: Json<CollectionSchema>\", schema_version, created_at, updated_at, builtin\n           FROM collections WHERE tenant_id = $1 AND slug = $2",
   "describe": {
     "columns": [
       {
@@ -57,12 +57,23 @@
             "name": "updated_at"
           }
         }
+      },
+      {
+        "ordinal": 5,
+        "name": "builtin",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "collections",
+            "name": "builtin"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
-        "Jsonb"
+        "Text"
       ]
     },
     "nullable": [
@@ -70,8 +81,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "ed037ce4e600eda7cbd170c5b0e23c579f147995944141c25a88017e95ea33d6"
+  "hash": "eea6903aca9485795566811016de8a2399439de01f485914b7c51141271dbeda"
 }

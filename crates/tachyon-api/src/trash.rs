@@ -135,7 +135,7 @@ pub async fn restore(
         let mut tx = state.pool.begin().await.map_err(DbError::from)?;
         // A folder comes back where it was, which must still fit: those above may have
         // moved down meanwhile. The tree lock comes before any row's.
-        let folder = c.schema.slug == tachyon_core::FOLDERS;
+        let folder = c.is_folders();
         if folder {
             crate::folders::lock(&mut tx).await?;
         }

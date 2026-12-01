@@ -1,16 +1,16 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id FROM collections WHERE tenant_id = $1 AND slug = $2",
+  "query": "SELECT builtin FROM collections WHERE tenant_id = $1 AND slug = $2",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id",
-        "type_info": "Uuid",
+        "name": "builtin",
+        "type_info": "Bool",
         "origin": {
           "Table": {
             "table": "collections",
-            "name": "id"
+            "name": "builtin"
           }
         }
       }
@@ -25,5 +25,5 @@
       false
     ]
   },
-  "hash": "425966a03dd83def3e2d43a35f2ff9574921c75b986a79ba5bd2f6a071a29ed4"
+  "hash": "009d6fa2a1503d1c5e8f419b223fa8b9a554ccf6110e852b6410968a2bf45595"
 }
