@@ -2349,6 +2349,10 @@ impl CollectionSchema {
         if !page || !crate::richtext::safe_href(&filled) {
             return bad("must start with http://, https://, / or #".into());
         }
+        // Every link would be dropped at read time; say so now instead.
+        if has_dot_segment(&filled) {
+            return bad("can't have `.` or `..` segments".into());
+        }
         Ok(())
     }
 
@@ -5062,6 +5066,31 @@ mod tests {
                 "collection",
                 "url: `{authorName}` is virtual; a url needs a stored text or slug field",
             ),
+            (
+                "/blog/../{slug}",
+                "collection",
+                "url: can't have `.` or `..` segments",
+            ),
+            (
+                "/./x/{slug}",
+                "collection",
+                "url: can't have `.` or `..` segments",
+            ),
+            (
+                "/a/%2E/{slug}",
+                "collection",
+                "url: can't have `.` or `..` segments",
+            ),
+            (
+                "https://h/../{slug}",
+                "collection",
+                "url: can't have `.` or `..` segments",
+            ),
+            (
+                "https://../{slug}",
+                "collection",
+                "url: can't have `.` or `..` segments",
+            ),
         ] {
             let s = schema(
                 json!({"slug": "posts", "kind": kind, "url": url, "fields": [
@@ -5072,6 +5101,20 @@ mod tests {
                 ]}),
             );
             assert_eq!(s.check().unwrap_err().to_string(), message, "{url}");
+        }
+        // Dots in a query, a fragment or next to a placeholder never move the path.
+        for url in [
+            "/blog/{slug}",
+            "/...",
+            "/blog?p=..",
+            "#..",
+            "/a?x=../{slug}",
+            "#../{slug}",
+            "/{slug}..",
+        ] {
+            let s = schema(json!({"slug": "posts", "url": url,
+                "fields": [{"name": "slug", "type": "slug"}]}));
+            assert_eq!(s.check(), Ok(()), "{url}");
         }
     }
 
@@ -5105,6 +5148,18 @@ mod tests {
                     "{title}"
                 );
             }
+        }
+        // Only the path counts: a query or fragment keeps its link, a bare `..` host doesn't.
+        let posts = |url: &str| {
+            schema(json!({"slug": "posts", "url": url,
+                "fields": [{"name": "title", "type": "text"}]}))
+        };
+        for (url, out) in [
+            ("/blog?p={title}", Some("/blog?p=..")),
+            ("#{title}", Some("#..")),
+            ("https://{title}/x", None),
+        ] {
+            assert_eq!(posts(url).link_url(&doc("..")).as_deref(), out, "{url}");
         }
     }
 
