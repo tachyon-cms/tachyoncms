@@ -761,13 +761,16 @@ pub fn decodes_peak() -> usize {
     PEAK.load(Ordering::Relaxed)
 }
 
-/// A `DECODES` permit, counted while the blocking work holding it runs. It's moved into
+/// A `decodes` permit, counted while the blocking work holding it runs. It's moved into
 /// that work, so a request dropped meanwhile can't give it back early.
 pub(crate) struct Decoding(#[allow(dead_code)] SemaphorePermit<'static>);
 
 impl Decoding {
     pub(crate) async fn permit() -> SemaphorePermit<'static> {
-        decodes().acquire().await.expect("DECODES is never closed")
+        decodes()
+            .acquire()
+            .await
+            .expect("the decodes semaphore is never closed")
     }
 
     /// Called first thing in the blocking work.
@@ -827,7 +830,7 @@ fn type_allowed(u: &Upload, mime: &str, name: &str) -> Result<(), ApiError> {
 /// Checks what `spool` is, by its bytes alone, against what `u` takes: a 415 saying what
 /// it looked like. Then makes it what's stored: an image's size is read from its headers
 /// and refused past the pixel cap before anything is decoded, then it's decoded behind
-/// `DECODES` and stripped and transformed as `u` says; an SVG is sanitised. The spool file
+/// `decodes` and stripped and transformed as `u` says; an SVG is sanitised. The spool file
 /// is replaced by the result.
 pub(crate) async fn check_and_process(
     state: &AppState,
@@ -892,7 +895,7 @@ pub(crate) async fn check_and_process(
 }
 
 /// The image in `spool` made into what's stored by `work`: read from its headers and held
-/// to the pixel cap before anything is decoded, then decoded behind `DECODES`. The result
+/// to the pixel cap before anything is decoded, then decoded behind a `decodes` permit. The result
 /// replaces the spool file, whose length it takes. `refused` says what an image error
 /// answers.
 async fn processed(
@@ -1266,7 +1269,7 @@ pub(crate) fn focal_moved(
 }
 
 /// The new file `e` makes from the image copy `copy` of document `id` holds: cropped from
-/// the stored original (fetched, then cut behind `DECODES` like any upload), or for a new
+/// the stored original (fetched, then cut behind a `decodes` permit like any upload), or for a new
 /// focal point alone a copy of it made inside storage. `None` for a plain focal edit of a
 /// document with no image; a 422 at `uploadEdits` for an edit of one.
 pub(crate) async fn edited(
@@ -1717,7 +1720,6 @@ mod tests {
         vec![b'a'; HEADERS_MAX + 3 * CHUNK]
     }
 
-    /// Each way the parser can be kept buffering before a part begins is cut off at the budget.
     #[test]
     fn decode_permits_are_clamped_like_the_config() {
         assert_eq!(clamped(2, 1), (2, 1));
@@ -1740,6 +1742,7 @@ mod tests {
         );
     }
 
+    /// Each way the parser can be kept buffering before a part begins is cut off at the budget.
     #[tokio::test]
     async fn every_header_block_is_bounded() {
         let headers = format!("{HEADERS_MAX} bytes");

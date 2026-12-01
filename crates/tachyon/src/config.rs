@@ -833,8 +833,12 @@ impl Config {
         // leave uploads waiting on them; with a single decode, they take turns.
         let most_jobs = (u.decodes - 1).max(1);
         if !(1..=most_jobs).contains(&u.job_decodes) {
+            let range = match most_jobs {
+                1 => "1".to_owned(),
+                n => format!("1 to {n}"),
+            };
             return Err(format!(
-                "uploads.job_decodes is {}; with decodes = {} it has to be 1 to {most_jobs}, so uploads keep a decode of their own",
+                "uploads.job_decodes is {}; with decodes = {} it has to be {range}, so uploads keep a decode of their own",
                 u.job_decodes, u.decodes
             ));
         }
@@ -1590,17 +1594,17 @@ mod tests {
             (
                 2,
                 0,
-                "uploads.job_decodes is 0; with decodes = 2 it has to be 1 to 1, so uploads keep a decode of their own",
+                "uploads.job_decodes is 0; with decodes = 2 it has to be 1, so uploads keep a decode of their own",
             ),
             (
                 2,
                 2,
-                "uploads.job_decodes is 2; with decodes = 2 it has to be 1 to 1, so uploads keep a decode of their own",
+                "uploads.job_decodes is 2; with decodes = 2 it has to be 1, so uploads keep a decode of their own",
             ),
             (
                 1,
                 2,
-                "uploads.job_decodes is 2; with decodes = 1 it has to be 1 to 1, so uploads keep a decode of their own",
+                "uploads.job_decodes is 2; with decodes = 1 it has to be 1, so uploads keep a decode of their own",
             ),
             (
                 8,

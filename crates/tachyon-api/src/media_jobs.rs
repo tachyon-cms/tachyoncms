@@ -414,7 +414,7 @@ fn file_of(job: &Job) -> Result<Uuid, JobError> {
         .ok_or_else(|| JobError::Permanent("the payload names no file".into()))
 }
 
-/// An original decoded for its sizes, holding a `DECODES` permit for as long as any of
+/// An original decoded for its sizes, holding a `decodes` permit for as long as any of
 /// its sizes is being made from it, a blocking task's included. The job drops it once
 /// they're all made, before it stores any.
 struct Opened {
@@ -433,7 +433,7 @@ async fn open(
     let job = crate::uploads::job_decodes()
         .acquire()
         .await
-        .expect("JOB_DECODES is never closed");
+        .expect("the job_decodes semaphore is never closed");
     let permit = Decoding::permit().await;
     let path = path.to_owned();
     let opened = tokio::task::spawn_blocking(move || {
