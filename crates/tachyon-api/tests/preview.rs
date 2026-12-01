@@ -66,7 +66,7 @@ async fn site(pool: &PgPool) -> Router {
         json!({"slug": "bare", "fields": [{"name": "title", "type": "text"}]}),
         json!({"slug": "hidden", "fields": [{"name": "path", "type": "text"}]}),
         json!({"slug": "home", "kind": "global", "versions": {"drafts": true},
-               "admin": {"livePreview": {"url": "/{collection}/{headline}"}},
+               "admin": {"livePreview": {"url": "/{collection}/{headline}?id={id}"}},
                "fields": [{"name": "headline", "type": "text"}]}),
     ] {
         ok(&setup, "POST", "/api/admin/collections", Some(schema)).await;
@@ -166,12 +166,30 @@ async fn previews_are_filled_from_the_draft(pool: PgPool) {
         Some(json!({"headline": "Hi"})),
     )
     .await;
+    // A global's `{id}` is its collection's.
+    let home = ok(&admin, "GET", "/api/admin/collections/home", None).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let res = call(&admin, "POST", "/api/globals/home/preview", None).await;
     assert_eq!(
         *preview(&res),
-        json!({"preview": null, "livePreview": {"url": format!("{SITE}/home/Hi"),
+        json!({"preview": null, "livePreview": {"url": format!("{SITE}/home/Hi?id={home}"),
                                                   "breakpoints": [bp("desktop", 1440)]}})
     );
+
+    // A value that would fill as a `..` segment, climbing out of the site's path, gives
+    // no URL, as a value that's missing does.
+    let dots = ok(&admin, "POST", "/api/posts", Some(json!({"path": ".."}))).await;
+    let res = call(
+        &admin,
+        "POST",
+        &format!("/api/posts/{}/preview", dots["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(preview(&res)["preview"], Value::Null);
+    assert_eq!(preview(&res)["livePreview"]["url"], Value::Null);
 
     // Missing or malformed is a 404.
     for uri in [
@@ -268,7 +286,7 @@ async fn only_users_who_can_read_the_draft_may_preview(pool: PgPool) {
         404,
     );
 
-    // No site to preview on: 409, once the caller is let in.
+    // No site to preview on: 409, once the caller is let in and the document is found.
     let unset = app_with(&pool, ADMIN, LivePreviewConfig::default()).await;
     for u in [uri.as_str(), "/api/globals/home/preview"] {
         let res = call(&unset, "POST", u, None).await;
@@ -277,6 +295,20 @@ async fn only_users_who_can_read_the_draft_may_preview(pool: PgPool) {
             res.json["detail"],
             "Set [live_preview] site_url to preview."
         );
+    }
+    assert_problem(
+        &call(
+            &unset,
+            "POST",
+            "/api/posts/00000000-0000-0000-0000-000000000000/preview",
+            None,
+        )
+        .await,
+        404,
+    );
+    let viewer = app_with(&pool, "viewer@example.com", LivePreviewConfig::default()).await;
+    for u in [uri.as_str(), "/api/globals/home/preview"] {
+        assert_problem(&call(&viewer, "POST", u, None).await, 403);
     }
 }
 

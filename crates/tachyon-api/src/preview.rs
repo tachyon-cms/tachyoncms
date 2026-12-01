@@ -148,12 +148,12 @@ pub async fn document(
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     let id = parse_id(&id)?;
     let c = collection(&state, &slug)?;
-    let site = site_url(&state)?;
     drafts(&access, &c)?;
     let doc = access.read_one(&state.pool, &c, id).await?;
     let mut value = to_value(&doc)?;
     access.strip(&c, &mut value);
     let doc = value.as_object().cloned().unwrap_or_default();
+    let site = site_url(&state)?;
     Ok(answer(&state, site, &c, &id.to_string(), &doc))
 }
 
@@ -169,10 +169,10 @@ pub async fn global(
     no_params(raw.as_deref())?;
     let c = crate::globals::global(&state, path)?;
     access.permit(Action::Read, &c)?;
-    let site = site_url(&state)?;
     drafts(&access, &c)?;
     let mut value = crate::globals::read(&state, &access, &c).await?;
     access.strip(&c, &mut value);
     let doc = value.as_object().cloned().unwrap_or_default();
+    let site = site_url(&state)?;
     Ok(answer(&state, site, &c, &c.id.to_string(), &doc))
 }

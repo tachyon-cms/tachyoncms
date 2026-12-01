@@ -168,27 +168,22 @@ pub fn check_preview_url(template: &str, field: impl Fn(&str) -> bool) -> Result
     if !crate::richtext::safe_href(template) {
         return Err("can't hold spaces, control characters or `\\`".into());
     }
-    // `..` would climb out of the site's own path; browsers read `%2e` as `.` too, and
-    // `{locale}` fills empty for now.
-    let path = template.split(['?', '#']).next().unwrap_or_default();
-    let path = path.replace("{locale}", "");
-    if path
-        .split('/')
-        .map(|seg| seg.to_ascii_lowercase().replace("%2e", "."))
-        .any(|seg| seg == "." || seg == "..")
-    {
+    // `..` would climb out of the site's own path; `{locale}` fills empty for now.
+    if has_dot_segment(&template.replace("{locale}", "")) {
         return Err("can't have `.` or `..` segments".into());
     }
     Ok(())
 }
 
-/// `value` as one path segment: percent-encoded, and `.` or `..` encoded too, so it can
-/// never be read as a dot segment.
-fn segment(value: &str) -> String {
-    match value {
-        "." | ".." => "%2E".repeat(value.len()),
-        _ => percent_encode(value),
-    }
+/// Whether `url`'s path has a `.` or `..` segment; browsers read `%2e` as `.` too, in
+/// either case.
+fn has_dot_segment(url: &str) -> bool {
+    url.split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .map(|seg| seg.to_ascii_lowercase().replace("%2e", "."))
+        .any(|seg| seg == "." || seg == "..")
 }
 
 /// Checks live preview breakpoints: 1 to 20, names unique, sizes 1 to 10000.
@@ -2395,7 +2390,8 @@ impl CollectionSchema {
     /// `template`, a preview URL path, filled for document `id` from `doc`: `{id}`,
     /// `{collection}` (this slug), `{locale}` (empty until localization) or a stored
     /// top-level text or slug field, percent-encoded. `None` when a placeholder has no
-    /// value, as a field this collection lacks or the caller can't read has none.
+    /// value, as a field this collection lacks or the caller can't read has none, or when
+    /// the filled path has a `.` or `..` segment, which would climb out of the site's path.
     pub fn preview_path(
         &self,
         template: &str,
@@ -2403,15 +2399,16 @@ impl CollectionSchema {
         doc: &Map<String, Value>,
     ) -> Option<String> {
         fill_url(template, |name| match name {
-            "id" => Some(segment(id)),
-            "collection" => Some(segment(&self.slug)),
+            "id" => Some(percent_encode(id)),
+            "collection" => Some(percent_encode(&self.slug)),
             "locale" => Some(String::new()),
             _ => {
                 self.url_field(name)?;
                 let value = doc.get(name)?.as_str().filter(|v| !v.is_empty())?;
-                Some(segment(value))
+                Some(percent_encode(value))
             }
         })
+        .filter(|path| !has_dot_segment(path))
     }
 
     /// The stored top-level text or slug field `name`, which a `url` placeholder may name.
@@ -4797,6 +4794,32 @@ mod tests {
         assert_eq!(posts.preview_path(preview, "1", &doc(json!({}))), None);
         assert_eq!(posts.preview_path("/{nope}", "1", &d), None);
         assert_eq!(posts.preview_path("/{n}", "1", &doc(json!({"n": 1}))), None);
+        // A value next to a dot, or to another placeholder, fills as it is...
+        let d = doc(json!({"slug": "a", "title": "b"}));
+        for (template, filled) in [
+            ("/p/{slug}.html", "/p/a.html"),
+            ("/p/.{slug}", "/p/.a"),
+            ("/{slug}{title}", "/ab"),
+            ("/p/%2e{slug}", "/p/%2ea"),
+        ] {
+            assert_eq!(
+                posts.preview_path(template, "1", &d).as_deref(),
+                Some(filled)
+            );
+        }
+        // ...but never as a `.` or `..` segment, which would climb out of the site's path.
+        let dots = doc(json!({"slug": ".", "title": "."}));
+        for (template, d) in [
+            ("/p/{slug}", &dots),
+            ("/p/{slug}.", &dots),
+            ("/p/.{slug}", &dots),
+            ("/{slug}{title}", &dots),
+            ("/p/%2e{slug}", &dots),
+            ("/p/%2{slug}", &doc(json!({"slug": "e."}))),
+            ("/p/{slug}/x", &doc(json!({"slug": ".."}))),
+        ] {
+            assert_eq!(posts.preview_path(template, "1", d), None, "{template}");
+        }
 
         let bad = |admin: Value| schema(with(admin)).check().unwrap_err().to_string();
         let lp = |url: &str| json!({"livePreview": {"url": url}});
@@ -4868,13 +4891,14 @@ mod tests {
         // A dot inside a segment, or after `?`, is just a character.
         let fine = schema(with(lp("/a.b/..c?u=../x")));
         assert_eq!(fine.check(), Ok(()));
-        // A value of `.` or `..` can't become a dot segment either.
-        for (v, out) in [(".", "/p/%2E"), ("..", "/p/%2E%2E"), ("...", "/p/...")] {
+        // A value of `.` or `..` can't become a dot segment either: encoded as `%2E`, a
+        // browser still reads it as one, so there's no URL. `...` is just a name.
+        for (v, out) in [(".", None), ("..", None), ("...", Some("/p/..."))] {
             assert_eq!(
                 posts
                     .preview_path("/p/{slug}", "1", &doc(json!({"slug": v})))
                     .as_deref(),
-                Some(out)
+                out
             );
         }
 
