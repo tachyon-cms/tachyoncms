@@ -14,7 +14,7 @@ use tachyon_core::access::{Caller, field_allows};
 use tachyon_core::auth::Action;
 use tachyon_core::query::ValueKind;
 use tachyon_core::select::{Select, project};
-use tachyon_core::validate::Mode;
+use tachyon_core::validate::{Mode, fill_caller};
 use tachyon_core::{CollectionKind, Field, FieldError, merged};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
@@ -297,6 +297,8 @@ pub async fn create(
     require_file(&c, file.is_some())?;
     from_markdown(&state, &access, &c, &mut body, None).await?;
     access.writes(&c, &body, Action::Create, None)?;
+    // Only once the client's own fields pass, so a `$user.id` field is never theirs to send.
+    fill_caller(c.schema.data(), &mut body, access.user_id());
     if file.is_some() {
         unknown_first(&access, &c, &body, None)?;
     }

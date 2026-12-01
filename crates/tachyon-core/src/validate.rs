@@ -801,7 +801,8 @@ pub(crate) fn apply_defaults(fields: &[Field], obj: &mut Map<String, Value>) {
                 }
                 obj.insert(f.name.clone(), group);
             }
-            (_, None) if f.default.is_some() => {
+            // `$user.id` is filled by the server on create (`fill_caller`), never as is.
+            (_, None) if f.default.is_some() && !f.defaults_to_caller() => {
                 obj.insert(f.name.clone(), f.default.clone().unwrap_or_default());
             }
             (FieldKind::Group { fields }, None) => {
@@ -825,6 +826,23 @@ pub(crate) fn apply_defaults(fields: &[Field], obj: &mut Map<String, Value>) {
             }
             (kind @ FieldKind::RichText { .. }, Some(text)) => block_defaults(kind, text),
             _ => {}
+        }
+    }
+}
+
+/// Fills each field whose default is `$user.id` that a create's `input` doesn't send with
+/// `user`, whoever creates the document. With nobody signed in they stay empty.
+pub fn fill_caller(fields: &[Field], input: &mut Value, user: Option<Uuid>) {
+    let (Value::Object(obj), Some(user)) = (input, user) else {
+        return;
+    };
+    for f in data_fields(fields)
+        .iter()
+        .filter(|f| f.defaults_to_caller())
+    {
+        // A `null` sent by someone allowed to write the field means nobody, and stays so.
+        if !obj.contains_key(&f.name) {
+            obj.insert(f.name.clone(), Value::String(user.to_string()));
         }
     }
 }
