@@ -89,6 +89,7 @@ fn changes(p: &Preview) -> String {
             Change::LayoutChanged => "rearrange fields in the admin".to_owned(),
             Change::CollectionOptionsChanged => "update collection options".to_owned(),
             Change::AdminChanged => "update where the admin previews documents".to_owned(),
+            Change::UrlChanged => "update where links to documents go".to_owned(),
             Change::VersionsChanged { .. } => "update versions and drafts".to_owned(),
             Change::VirtualRemoved { path } => format!("remove {path} (it stored nothing)"),
             Change::UploadChanged { removed: true, .. } => {
