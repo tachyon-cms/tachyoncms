@@ -9,8 +9,8 @@
 
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use axum::Json;
@@ -702,9 +702,69 @@ pub(crate) fn file_limit(state: &AppState, c: &Collection) -> Option<u64> {
     Some(u.filesize_limit.unwrap_or(state.media.max_file_size))
 }
 
-/// Images decoding at once, each holding up to `[uploads] max_pixels` in memory.
-/// shortcut: fixed count; make it an [uploads] key when a big server needs more
-pub(crate) static DECODES: Semaphore = Semaphore::const_new(2);
+/// The decode permits, per process as the memory they guard is: set by the first router
+/// built (`size_decodes`), else the defaults.
+static PERMITS: OnceLock<Permits> = OnceLock::new();
+/// Set once a router asked for permits other than the ones already set.
+static PERMITS_DIFFER: AtomicBool = AtomicBool::new(false);
+
+struct Permits {
+    /// Images decoding at once, each holding up to `[uploads] max_pixels` in memory:
+    /// `[uploads] decodes`.
+    decodes: Semaphore,
+    /// Size jobs decoding at once, taken before a `decodes` permit, so requests keep at
+    /// least one of those unless there's only one: `[uploads] job_decodes`.
+    jobs: Semaphore,
+    sizes: (usize, usize),
+}
+
+impl Permits {
+    fn new(decodes: usize, job_decodes: usize) -> Self {
+        let sizes = clamped(decodes, job_decodes);
+        Self {
+            decodes: Semaphore::new(sizes.0),
+            jobs: Semaphore::new(sizes.1),
+            sizes,
+        }
+    }
+}
+
+/// `decodes` and `job_decodes` held to what the config loader allows, so a hand-built
+/// `UploadsConfig` can't hang every decode (0) or leave uploads none of their own.
+fn clamped(decodes: usize, job_decodes: usize) -> (usize, usize) {
+    let decodes = decodes.max(1);
+    (decodes, job_decodes.clamp(1, (decodes - 1).max(1)))
+}
+
+/// Sizes the decode permits from `u`, unless a router built earlier in this process
+/// already has; asking for others then is logged once.
+pub(crate) fn size_decodes(u: &crate::UploadsConfig) {
+    let set = PERMITS.get_or_init(|| Permits::new(u.decodes, u.job_decodes));
+    let asked = clamped(u.decodes, u.job_decodes);
+    if set.sizes != asked && !PERMITS_DIFFER.swap(true, Ordering::Relaxed) {
+        tracing::warn!(set = ?set.sizes, ?asked, "decode permits are per process and already set; keeping (decodes, job_decodes) as they are");
+    }
+}
+
+fn permits() -> &'static Permits {
+    PERMITS.get_or_init(|| {
+        Permits::new(
+            crate::UploadsConfig::DECODES,
+            crate::UploadsConfig::JOB_DECODES,
+        )
+    })
+}
+
+/// Request decodes' permits.
+pub(crate) fn decodes() -> &'static Semaphore {
+    &permits().decodes
+}
+
+/// Size jobs' permits, taken before a `decodes` one.
+pub(crate) fn job_decodes() -> &'static Semaphore {
+    &permits().jobs
+}
+
 /// Decodes running now, and the most there have been.
 static BUSY: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -715,13 +775,16 @@ pub fn decodes_peak() -> usize {
     PEAK.load(Ordering::Relaxed)
 }
 
-/// A `DECODES` permit, counted while the blocking work holding it runs. It's moved into
+/// A `decodes` permit, counted while the blocking work holding it runs. It's moved into
 /// that work, so a request dropped meanwhile can't give it back early.
 pub(crate) struct Decoding(#[allow(dead_code)] SemaphorePermit<'static>);
 
 impl Decoding {
     pub(crate) async fn permit() -> SemaphorePermit<'static> {
-        DECODES.acquire().await.expect("DECODES is never closed")
+        decodes()
+            .acquire()
+            .await
+            .expect("the decodes semaphore is never closed")
     }
 
     /// Called first thing in the blocking work.
@@ -781,7 +844,7 @@ fn type_allowed(u: &Upload, mime: &str, name: &str) -> Result<(), ApiError> {
 /// Checks what `spool` is, by its bytes alone, against what `u` takes: a 415 saying what
 /// it looked like. Then makes it what's stored: an image's size is read from its headers
 /// and refused past the pixel cap before anything is decoded, then it's decoded behind
-/// `DECODES` and stripped and transformed as `u` says; an SVG is sanitised. The spool file
+/// `decodes` and stripped and transformed as `u` says; an SVG is sanitised. The spool file
 /// is replaced by the result.
 pub(crate) async fn check_and_process(
     state: &AppState,
@@ -846,7 +909,7 @@ pub(crate) async fn check_and_process(
 }
 
 /// The image in `spool` made into what's stored by `work`: read from its headers and held
-/// to the pixel cap before anything is decoded, then decoded behind `DECODES`. The result
+/// to the pixel cap before anything is decoded, then decoded behind a `decodes` permit. The result
 /// replaces the spool file, whose length it takes. `refused` says what an image error
 /// answers.
 async fn processed(
@@ -1220,7 +1283,7 @@ pub(crate) fn focal_moved(
 }
 
 /// The new file `e` makes from the image copy `copy` of document `id` holds: cropped from
-/// the stored original (fetched, then cut behind `DECODES` like any upload), or for a new
+/// the stored original (fetched, then cut behind a `decodes` permit like any upload), or for a new
 /// focal point alone a copy of it made inside storage. `None` for a plain focal edit of a
 /// document with no image; a 422 at `uploadEdits` for an edit of one.
 pub(crate) async fn edited(
@@ -1671,6 +1734,28 @@ mod tests {
         vec![b'a'; HEADERS_MAX + 3 * CHUNK]
     }
 
+    #[test]
+    fn decode_permits_are_clamped_like_the_config() {
+        assert_eq!(clamped(2, 1), (2, 1));
+        assert_eq!(clamped(0, 0), (1, 1), "no decode would hang every upload");
+        assert_eq!(clamped(1, 5), (1, 1));
+        assert_eq!(clamped(2, 2), (2, 1), "uploads keep one");
+        assert_eq!(clamped(8, 0), (8, 1));
+        assert_eq!(clamped(8, 9), (8, 7));
+        assert_eq!(clamped(64, 63), (64, 63));
+        // What's asked reaches the semaphores.
+        let p = Permits::new(8, 3);
+        assert_eq!(
+            (p.decodes.available_permits(), p.jobs.available_permits()),
+            (8, 3)
+        );
+        let p = Permits::new(3, 3);
+        assert_eq!(
+            (p.decodes.available_permits(), p.jobs.available_permits()),
+            (3, 2)
+        );
+    }
+
     /// Each way the parser can be kept buffering before a part begins is cut off at the budget.
     #[tokio::test]
     async fn every_header_block_is_bounded() {
@@ -1755,7 +1840,7 @@ mod tests {
         // Refused by its probe: past the signature, nothing a PNG needs.
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\0junk";
         let u = Upload::default();
-        let held = DECODES.acquire_many(2).await.unwrap();
+        let held = decodes().acquire_many(2).await.unwrap();
         for (name, bytes) in [("a.svg", &svg[..]), ("a.png", &png[..])] {
             let work = check_and_process(&state, &u, spool(name, bytes));
             let waited = tokio::time::timeout(std::time::Duration::from_millis(300), work).await;

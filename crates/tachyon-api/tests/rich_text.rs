@@ -709,7 +709,7 @@ async fn a_single_user_read_takes_format(pool: PgPool) {
     assert_eq!(res.json["bio"], "<p><a href=\"/blog/hello\">see</a></p>");
     assert_eq!(res.json["email"], "ed@example.com");
     assert_eq!(get(&admin, &url).await.json["bio"]["type"], "doc");
-    for bad in ["format=xml", "depth=1", "select[name]=true"] {
+    for bad in ["format=xml", "nope=1"] {
         assert_problem(&get(&admin, &format!("{url}?{bad}")).await, 400);
     }
 }
@@ -939,7 +939,7 @@ async fn doc_links_resolve_through_access(pool: PgPool) {
     )
     .await;
     assert_eq!(res.status, 200, "{}", res.json);
-    let saved = get(&admin, &me).await.json;
+    let saved = get(&admin, &format!("{me}?depth=0")).await.json;
     assert_eq!(saved["bio"]["content"][1], rel, "{saved}");
     assert_eq!(saved["bio"]["content"][0]["content"][0]["text"], "Hello");
 }
@@ -1974,6 +1974,13 @@ async fn markdown_writes_keep_what_moved_or_went_out_of_the_schema(pool: PgPool)
     };
     let ma = memo(json!([line("m"), rel("notes", &note)])).await;
     let mb = memo(json!([line("m")])).await;
+    // As with lists above, the viewer's app learns of memos from a notice: wait for it.
+    for _ in 0..200 {
+        if get(&viewer, &mb).await.status == 200 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     let res = put(
         &admin,
         "/api/admin/collections/memos",

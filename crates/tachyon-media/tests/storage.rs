@@ -241,11 +241,11 @@ async fn a_prefix_goes_before_every_key() {
     );
 }
 
-/// Against MinIO: `TACHYON_TEST_S3_ENDPOINT=http://127.0.0.1:9000`, a bucket named by
+/// Against an S3-compatible store (CI runs RustFS): `TACHYON_TEST_S3_ENDPOINT=http://127.0.0.1:9000`, a bucket named by
 /// `TACHYON_TEST_S3_BUCKET` (default `tachyon`), credentials in
 /// `TACHYON_STORAGE__S3TEST__ACCESS_KEY_ID` and `..._SECRET_ACCESS_KEY`.
 #[tokio::test]
-#[ignore = "needs TACHYON_TEST_S3_ENDPOINT (MinIO)"]
+#[ignore = "needs TACHYON_TEST_S3_ENDPOINT (an S3-compatible store)"]
 async fn s3_round_trip() {
     let endpoint = std::env::var("TACHYON_TEST_S3_ENDPOINT").expect("TACHYON_TEST_S3_ENDPOINT");
     let c = StorageConfig {

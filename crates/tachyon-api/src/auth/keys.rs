@@ -89,7 +89,7 @@ pub(crate) async fn create(
     let scopes = parse_scopes(&req.scopes).map_err(|m| field("scopes", m))?;
     if scopes.contains(&Scope::Admin) && !me.abilities.users {
         return Err(ApiError::Forbidden(
-            "Only an Admin can make a key with the admin scope.".into(),
+            "Only a role that can manage users can make a key with the admin scope.".into(),
         ));
     }
     if req

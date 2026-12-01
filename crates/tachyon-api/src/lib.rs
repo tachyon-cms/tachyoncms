@@ -71,6 +71,10 @@ pub struct UploadsConfig {
     pub temp_dir: PathBuf,
     /// How long an upload request may take.
     pub timeout: Duration,
+    /// Images decoding at once in this process, each holding up to `max_pixels`.
+    pub decodes: usize,
+    /// Of those, the most a size job may hold; under `decodes` unless that's 1.
+    pub job_decodes: usize,
     pub storages: Arc<Storages>,
 }
 
@@ -83,6 +87,9 @@ pub struct UploadLimits {
 }
 
 impl UploadsConfig {
+    pub const DECODES: usize = 2;
+    pub const JOB_DECODES: usize = 1;
+
     pub fn limits(&self) -> UploadLimits {
         UploadLimits {
             storages: self
@@ -104,6 +111,8 @@ impl Default for UploadsConfig {
             max_pixels: 50_000_000,
             temp_dir: std::env::temp_dir(),
             timeout: Duration::from_secs(600),
+            decodes: Self::DECODES,
+            job_decodes: Self::JOB_DECODES,
             storages: Arc::default(),
         }
     }
@@ -153,6 +162,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .check_signing()
         .await
         .map_err(StartError::Config)?;
+    uploads::size_decodes(&options.uploads);
     // A process killed mid-upload leaves its spools behind: none is live this much later.
     let (spools, age) = (
         options.uploads.temp_dir.clone(),
