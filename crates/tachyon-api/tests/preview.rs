@@ -1081,7 +1081,13 @@ async fn stored(pool: &PgPool) -> String {
         "SELECT concat_ws('|',
            (SELECT md5(coalesce(string_agg(d::text, ',' ORDER BY d::text), '')) FROM documents d),
            (SELECT md5(coalesce(string_agg(v::text, ',' ORDER BY v::text), '')) FROM versions v),
-           (SELECT md5(coalesce(string_agg(j::text, ',' ORDER BY j::text), '')) FROM jobs j))",
+           (SELECT md5(coalesce(string_agg(j::text, ',' ORDER BY j::text), '')) FROM jobs j),
+           (SELECT md5(coalesce(string_agg(r::text, ',' ORDER BY r::text), '')) FROM relations r),
+           (SELECT md5(coalesce(string_agg(f::text, ',' ORDER BY f::text), '')) FROM files f),
+           (SELECT md5(coalesce(string_agg(t::text, ',' ORDER BY t::text), ''))
+              FROM preview_tokens t),
+           (SELECT md5(coalesce(string_agg(s.last_seen_at::text, ',' ORDER BY s.id), ''))
+              FROM sessions s))",
     )
     .fetch_one(pool)
     .await
@@ -1161,7 +1167,7 @@ async fn live_preview_shows_unsaved_data_over_the_draft(pool: PgPool) {
     assert_eq!(got["body"], text("stored"));
     assert!(got.get("locked").is_none_or(Value::is_null), "{got}");
 
-    // Nothing is written: no document, version or job.
+    // Nothing is written: no document, version, job, link, file, token or session.
     assert_eq!(stored(&pool).await, before);
     let draft = ok(
         &admin,
@@ -1218,18 +1224,26 @@ async fn live_preview_keeps_to_the_callers_rules(pool: PgPool) {
     let editor = app(&pool, "editor@example.com").await;
 
     // A field they can't read stays hidden, even sent; one they can't change keeps its
-    // stored value; a link to what they can't read stays an ID.
+    // stored value; so does one linking to what they can't read, as a save refuses it.
     let data = json!({"data": {"secret": "sent", "locked": "changed", "vault": vault_id},
                       "depth": 2});
     let got = ok(&editor, "POST", &uri, Some(data.clone())).await;
     assert!(got.get("secret").is_none(), "{got}");
     assert_eq!(got["locked"], "kept");
-    assert_eq!(got["vault"], vault_id.as_str());
+    assert!(got.get("vault").is_none_or(Value::is_null), "{got}");
     // The Admin may do all three.
     let got = ok(&admin, "POST", &uri, Some(data)).await;
     assert_eq!(got["secret"], "sent");
     assert_eq!(got["locked"], "changed");
     assert_eq!(got["vault"]["code"], "1234", "{got}");
+    // A link to another collection's document keeps the stored value, as a save refuses
+    // it, the document's own ID included.
+    for wrong in [&vault_id, &id] {
+        let data = json!({"data": {"post": wrong, "title": "B"}});
+        let got = ok(&admin, "POST", &uri, Some(data)).await;
+        assert_eq!(got["title"], "B");
+        assert!(got.get("post").is_none_or(Value::is_null), "{got}");
+    }
 
     // Only those who may read the draft: a Viewer can't; a key or nobody can't call it.
     add_user(&pool, "viewer@example.com", "viewer").await;
@@ -1253,6 +1267,86 @@ async fn live_preview_keeps_to_the_callers_rules(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn live_preview_adds_at_most_a_thousand_links(pool: PgPool) {
+    let admin = live(&pool).await;
+    let schema = json!({"slug": "lists", "fields": [
+        {"name": "a", "type": "relationship", "relationTo": "posts", "hasMany": true},
+        {"name": "b", "type": "relationship", "relationTo": "posts", "hasMany": true}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    let post = ok(&admin, "POST", "/api/posts", Some(json!({"path": "p"}))).await;
+    let post_id = post["id"].as_str().unwrap().to_owned();
+    ok(
+        &admin,
+        "POST",
+        &format!("/api/posts/{post_id}/publish"),
+        None,
+    )
+    .await;
+    let list = ok(
+        &admin,
+        "POST",
+        "/api/lists",
+        Some(json!({"a": [post_id], "b": [post_id]})),
+    )
+    .await;
+    let uri = format!("/api/lists/{}/live-preview", list["id"].as_str().unwrap());
+    let ids = |n: usize| vec![post_id.clone(); n];
+
+    // Each link populates its own copy, so `data` adds no more than 1,000: a key that
+    // would take it past keeps its stored value.
+    let got = ok(
+        &admin,
+        "POST",
+        &uri,
+        Some(json!({"data": {"a": ids(1000)}})),
+    )
+    .await;
+    assert_eq!(got["a"].as_array().unwrap().len(), 1000);
+    assert_eq!(got["a"][999]["path"], "p", "{got}");
+    let got = ok(
+        &admin,
+        "POST",
+        &uri,
+        Some(json!({"data": {"a": ids(1001)}})),
+    )
+    .await;
+    assert_eq!(got["a"].as_array().unwrap().len(), 1);
+    // Counted across keys.
+    let data = json!({"data": {"a": ids(600), "b": ids(600)}, "depth": 0});
+    let got = ok(&admin, "POST", &uri, Some(data)).await;
+    assert_eq!(got["a"].as_array().unwrap().len(), 600);
+    assert_eq!(got["b"], json!([post_id]));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn live_preview_drops_every_bad_key_at_once(pool: PgPool) {
+    let admin = live(&pool).await;
+    let mut fields = vec![json!({"name": "title", "type": "text"})];
+    for i in 0..20 {
+        fields.push(json!({"name": format!("rows{i}"), "type": "array",
+                           "fields": [{"name": "x", "type": "number"}]}));
+    }
+    let schema = json!({"slug": "wide", "fields": fields});
+    ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    let doc = ok(&admin, "POST", "/api/wide", Some(json!({"title": "A"}))).await;
+    let uri = format!("/api/wide/{}/live-preview", doc["id"].as_str().unwrap());
+
+    // Each key over the error cap on its own; each is judged alone, so all are dropped
+    // and the good key still shows.
+    let mut data = serde_json::Map::new();
+    data.insert("title".into(), json!("Typed"));
+    for i in 0..20 {
+        data.insert(format!("rows{i}"), json!(vec![json!({"x": "bad"}); 1001]));
+    }
+    let got = ok(&admin, "POST", &uri, Some(json!({"data": data}))).await;
+    assert_eq!(got["title"], "Typed");
+    for i in 0..20 {
+        let rows = &got[format!("rows{i}")];
+        assert!(rows.as_array().is_none_or(Vec::is_empty), "{rows}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_populate_token_reaches_only_its_live_preview(pool: PgPool) {
     let admin = live(&pool).await;
     let page = ok(&admin, "POST", "/api/pages", Some(json!({"path": "a"}))).await;
@@ -1269,8 +1363,10 @@ async fn a_populate_token_reaches_only_its_live_preview(pool: PgPool) {
     let t = bearer(&pool, &token).await;
     let uri = format!("/api/pages/{id}/live-preview");
 
+    let before = stored(&pool).await;
     let res = call(&t, "POST", &uri, Some(json!({"data": {"title": "Typed"}}))).await;
     assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(stored(&pool).await, before);
     assert_eq!(res.json["title"], "Typed");
     assert_eq!(res.headers["cache-control"], "no-store");
     // No joins for a token, as for a read token; the Admin gets them.
@@ -1382,6 +1478,8 @@ async fn live_preview_answers_the_site_across_origins(pool: PgPool) {
         "authorization, content-type"
     );
     assert_eq!(res.headers["access-control-max-age"], "600");
+    assert_eq!(res.headers["x-content-type-options"], "nosniff");
+    assert!(res.headers.contains_key("x-request-id"));
     assert!(varies(&res));
     assert!(
         res.headers
@@ -1532,4 +1630,29 @@ async fn an_uploads_built_ins_come_from_storage(pool: PgPool) {
     ] {
         assert_eq!(got[k], draft[k], "{k}: {got}");
     }
+    // A link a field's `filterOptions` doesn't match keeps the stored value, as a save
+    // refuses it.
+    let schema = json!({"slug": "cards", "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "pic", "type": "upload", "relationTo": "media",
+         "filterOptions": {"alt": {"equals": "ok"}}}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    let card = ok(&admin, "POST", "/api/cards", Some(json!({"title": "c"}))).await;
+    let uri = format!("/api/cards/{}/live-preview", card["id"].as_str().unwrap());
+    let publish = format!("/api/media/{id}/publish");
+    ok(&admin, "POST", &publish, None).await;
+    let data = json!({"data": {"pic": id, "title": "d"}});
+    let got = ok(&admin, "POST", &uri, Some(data.clone())).await;
+    assert_eq!(got["title"], "d");
+    assert!(got.get("pic").is_none_or(Value::is_null), "{got}");
+    ok(
+        &admin,
+        "PATCH",
+        &format!("/api/media/{id}"),
+        Some(json!({"alt": "ok"})),
+    )
+    .await;
+    ok(&admin, "POST", &publish, None).await;
+    let got = ok(&admin, "POST", &uri, Some(data)).await;
+    assert_eq!(got["pic"]["id"], id.as_str(), "{got}");
 }

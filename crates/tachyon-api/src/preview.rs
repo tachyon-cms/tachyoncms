@@ -17,11 +17,12 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tachyon_core::access::{Caller, unwritable};
+use tachyon_core::access::unwritable;
 use tachyon_core::auth::Action;
 use tachyon_core::uploads::SERVER_SET;
 use tachyon_core::validate::{Mode, validate_document_as};
 use tachyon_core::{Breakpoint, CollectionKind, LivePreview};
+use tachyon_db::DbError;
 use tachyon_db::auth::{self, PreviewScope};
 use tachyon_db::collections::Collection;
 use time::format_description::well_known::Rfc3339;
@@ -34,7 +35,10 @@ use crate::auth::token_hash;
 use crate::documents::{collection, json_body, parse_id};
 use crate::joins::fill_joins;
 use crate::params::{DEFAULT_DEPTH, Format, Joins, MAX_DEPTH, no_params};
-use crate::populate::{Shapes, fill_virtuals, populate, to_value};
+use crate::populate::{
+    Sent, Shapes, check_links, fill_virtuals, filtered_links, link_ids, link_targets, populate,
+    prepare, to_value,
+};
 use crate::schemas::Schemas;
 use crate::{ApiError, AppState};
 
@@ -336,6 +340,8 @@ pub(crate) async fn cors(
     }
     let allowed = site.filter(|s| req.headers().get(ORIGIN) == Some(s));
     let mut response = match &allowed {
+        // `Access-Control-Request-Method` isn't checked: the answer grants only POST, and a
+        // refusal would show in the browser as a CORS failure, not as what went wrong.
         Some(_) if req.method() == Method::OPTIONS => {
             let mut response = StatusCode::NO_CONTENT.into_response();
             let headers = response.headers_mut();
@@ -386,17 +392,24 @@ fn live_caller(principal: &Principal) -> Result<(), ApiError> {
     }
 }
 
+/// The most links a live preview's `data` may add. Each one populates its own copy of what
+/// it links to, so a few thousand to one big document would make an answer of gigabytes.
+const MAX_LINKS: usize = 1000;
+
 /// `data` over `doc`, the copy read, field by field at the top level, as far as it holds
 /// up. A key stays when it names a field `c` stores, other than an upload's server-set
 /// fields and focal point; the caller may change that field (a save would refuse it
-/// otherwise); and the write validator takes its value as sent. Anything else is dropped,
-/// never coerced, and the stored value stays. `null` clears, as in a write.
-fn overlay(
+/// otherwise); the write validator takes its value as sent; its links are ones a save
+/// would take; and the links kept so far, with its own, are no more than `MAX_LINKS`.
+/// Anything else is dropped, never coerced, and the stored value stays. `null` clears, as
+/// in a write.
+async fn overlay(
+    state: &AppState,
+    access: &Access,
     c: &Collection,
-    caller: &Caller,
     mut sent: Map<String, Value>,
     doc: &mut Map<String, Value>,
-) {
+) -> Result<(), ApiError> {
     let fields = c.schema.data();
     let upload_built_in = |k: &str| {
         c.schema.upload.is_some() && (SERVER_SET.contains(&k) || k == "focalX" || k == "focalY")
@@ -406,39 +419,68 @@ fn overlay(
         CollectionKind::Global => Action::UpdateGlobal,
         _ => Action::Update,
     };
-    for path in unwritable(fields, &sent, action, caller, Some(doc)) {
+    for path in unwritable(fields, &sent, action, &access.caller(), Some(doc)) {
         sent.remove(path.split('.').next().unwrap_or_default());
     }
-    // Judged alone, over nothing, so every error names a key sent. Each round drops at
-    // least one key, or gives up on all of them.
+    // Each key judged alone, over nothing, so its errors are its own and the cost is
+    // linear in what's sent.
     let nothing = Map::new();
-    let mut data = Value::Object(sent);
-    let checked = loop {
-        match validate_document_as(Mode::Draft, fields, &data, Some(&nothing), &|_, _| true) {
-            Ok(checked) => break checked,
-            Err(errors) => {
-                let Value::Object(sent) = &mut data else {
-                    unreachable!("built as an object")
-                };
-                let before = sent.len();
-                for e in &errors {
-                    sent.remove(e.path.split('.').next().unwrap_or_default());
-                }
-                if sent.len() == before {
-                    sent.clear();
-                }
-            }
+    let targets = link_targets(state, c).await?;
+    let (mut keys, mut next, mut links) = (Vec::new(), Map::new(), 0);
+    for (k, v) in sent {
+        let one = Value::Object(Map::from_iter([(k.clone(), v)]));
+        let Ok(mut checked) =
+            validate_document_as(Mode::Draft, fields, &one, Some(&nothing), &|_, _| true)
+        else {
+            continue;
+        };
+        let one = Map::from_iter(checked.remove(&k).map(|v| (k.clone(), v)));
+        let Ok(p) = prepare(&targets, c, one, Some(doc)) else {
+            continue;
+        };
+        if links + p.relations.len() > MAX_LINKS {
+            continue;
         }
+        links += p.relations.len();
+        next.extend(p.data);
+        keys.push(k);
+    }
+    // The links as a save judges them: to a document the caller may read, in the
+    // collection the field names, matching its `filterOptions`. Each key with one that
+    // isn't is dropped. With no more than `MAX_LINKS`, every error is listed.
+    let prepared = prepare(&targets, c, next, Some(doc))?;
+    let refused = |r: Result<(), ApiError>| match r {
+        Err(ApiError::Validation(errors)) => Ok(errors),
+        r => r.map(|_| Vec::new()),
     };
-    let Value::Object(sent) = data else {
-        unreachable!("built as an object")
-    };
-    for (k, _) in sent {
-        match checked.get(&k) {
+    let before = link_ids(c, doc);
+    let vouched = check_links(state, access, c, &prepared, &before).await;
+    let mut errors = refused(vouched.map(|_| ()))?;
+    // Its `FOR SHARE` lock lasts only its own statement, outside a transaction.
+    let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
+    let data = &prepared.data;
+    errors.extend(refused(
+        filtered_links(
+            &mut conn,
+            state,
+            access,
+            c,
+            data,
+            Sent::All,
+            access.linked(),
+        )
+        .await,
+    )?);
+    for e in errors {
+        keys.retain(|k| *k != e.path.split('.').next().unwrap_or_default());
+    }
+    for k in keys {
+        match prepared.data.get(&k) {
             Some(v) => doc.insert(k, v.clone()),
             None => doc.remove(&k),
         };
     }
+    Ok(())
 }
 
 /// `value`, the stored copy with the unsaved data over it, through the read pipeline: the
@@ -500,7 +542,7 @@ pub async fn live_document(
     site_url(&state)?;
     let mut value = to_value(&doc)?;
     if let Value::Object(doc) = &mut value {
-        overlay(&c, &access.caller(), data, doc);
+        overlay(&state, &access, &c, data, doc).await?;
     }
     read_through(&state, &access, c, value, depth, true).await
 }
@@ -524,7 +566,7 @@ pub async fn live_global(
     let mut value = crate::globals::read(&state, &access, &c).await?;
     site_url(&state)?;
     if let Value::Object(doc) = &mut value {
-        overlay(&c, &access.caller(), data, doc);
+        overlay(&state, &access, &c, data, doc).await?;
     }
     read_through(&state, &access, c, value, depth, false).await
 }
