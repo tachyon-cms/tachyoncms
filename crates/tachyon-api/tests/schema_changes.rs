@@ -72,6 +72,21 @@ async fn renames_carry_data_across(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_url_is_its_own_change(pool: PgPool) {
+    let (app, _) = app(pool).await;
+    let body = json!({"schema": {"slug": "posts", "url": "/blog/{title}", "fields": [
+        {"name": "title", "type": "text"}, {"name": "summary", "type": "textarea"}
+    ]}});
+    let path = "/api/admin/collections/posts";
+    let res = send(&app, "PUT", path, Some(&body.to_string())).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(
+        res.json["preview"]["diff"]["changes"],
+        json!([{"type": "urlChanged"}])
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn destructive_changes_need_confirmation(pool: PgPool) {
     let (app, url) = app(pool).await;
     let fields = json!([{"name": "title", "type": "text"}]);

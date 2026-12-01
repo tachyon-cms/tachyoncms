@@ -48,6 +48,8 @@ pub enum Change {
     CollectionOptionsChanged,
     /// Where the admin previews documents (`admin`) changed; stored data is untouched.
     AdminChanged,
+    /// Where a document lives on the site (`url`) changed; stored data is untouched.
+    UrlChanged,
     /// `versions` changed: drafts off or on, and how many versions each document keeps
     /// (0 when versions are off, as well as when every one is kept; see `versioned`).
     VersionsChanged {
@@ -175,6 +177,9 @@ pub fn diff(
     }
     if old.admin != new.admin {
         changes.push(Change::AdminChanged);
+    }
+    if old.url != new.url {
+        changes.push(Change::UrlChanged);
     }
     if old.versions != new.versions {
         let max = |s: &CollectionSchema| s.versions.as_ref().map_or(0, |v| v.max_versions);
@@ -1285,6 +1290,21 @@ mod tests {
         let d = diff(&old, &new, &Renames::new()).unwrap();
         assert_eq!(d.changes, vec![Change::AdminChanged]);
         assert!(!d.is_destructive());
+    }
+
+    #[test]
+    fn changing_only_url_is_its_own_change() {
+        let title = json!({"name": "title", "type": "text"});
+        let old = schema(json!({"slug": "posts", "fields": [title]}));
+        let new = schema(json!({"slug": "posts", "url": "/{title}", "fields": [title]}));
+        let d = diff(&old, &new, &Renames::new()).unwrap();
+        assert_eq!(d.changes, vec![Change::UrlChanged]);
+        assert!(!d.is_destructive());
+        // Moved into a row as well, it's both.
+        let moved = schema(json!({"slug": "posts", "url": "/{title}",
+            "fields": [{"type": "row", "fields": [title]}]}));
+        let d = diff(&old, &moved, &Renames::new()).unwrap();
+        assert_eq!(d.changes, vec![Change::LayoutChanged, Change::UrlChanged]);
     }
 
     #[test]
