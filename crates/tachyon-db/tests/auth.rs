@@ -414,6 +414,42 @@ async fn sessions_expire_idle_and_absolute(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn preview_tokens_are_swept_once_expired_and_go_with_keys(pool: PgPool) {
+    let id = account(&pool, "ada@example.com", "admin").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    let ttl = Duration::from_secs(300);
+    for prefix in ["live", "dead"] {
+        auth::create_preview_token(&pool, s, id, "read", users.id, id, prefix, b"h", ttl)
+            .await
+            .unwrap();
+    }
+    let found = |prefix: &'static str| {
+        let pool = pool.clone();
+        async move {
+            auth::preview_token_by_prefix(&pool, prefix, &limits())
+                .await
+                .unwrap()
+                .is_some()
+        }
+    };
+    sqlx::query(
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE prefix = 'dead'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(!found("dead").await);
+    assert_eq!(auth::delete_expired_preview_tokens(&pool).await.unwrap(), 1);
+    assert!(found("live").await);
+    // Wherever a user's keys are revoked (a new password, a reset, a delete), so are these.
+    auth::revoke_api_keys(&pool, id).await.unwrap();
+    assert!(!found("live").await);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_session_sweep_finds_ended_sessions_by_index(pool: PgPool) {
     let mut conn = pool.acquire().await.unwrap();
     sqlx::query("SET enable_seqscan = off")

@@ -1,17 +1,20 @@
-//! Who is asking: an API key, a session (bearer or cookie), or nobody.
+//! Who is asking: an API key, a session (bearer or cookie), a preview token, or nobody.
 
-use axum::extract::{FromRequestParts, Request, State};
+use axum::extract::{FromRequestParts, MatchedPath, RawPathParams, Request, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, ORIGIN};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use subtle::ConstantTimeEq;
+use tachyon_core::CollectionKind;
 use tachyon_core::auth::{Scope, parse_scopes};
-use tachyon_db::auth::{self, Identity};
+use tachyon_core::query::parse_query;
+use tachyon_db::auth::{self, Identity, PreviewToken};
 use uuid::Uuid;
 
 use super::token_hash;
+use crate::documents::parse_id;
 use crate::{ApiError, AppState};
 
 /// The session cookie. `__Host-` makes browsers insist on `Secure`, `Path=/` and no `Domain`.
@@ -33,13 +36,21 @@ pub(crate) enum Principal {
         key: Uuid,
         scopes: Vec<Scope>,
     },
+    /// A preview token, reaching one document with its minter's rights as they are now.
+    /// `resolve` lets it through only to what its scope allows.
+    Preview {
+        identity: Identity,
+        token: PreviewToken,
+    },
 }
 
 impl Principal {
     pub(crate) fn identity(&self) -> Option<&Identity> {
         match self {
             Self::Anonymous => None,
-            Self::User { identity, .. } | Self::Key { identity, .. } => Some(identity),
+            Self::User { identity, .. }
+            | Self::Key { identity, .. }
+            | Self::Preview { identity, .. } => Some(identity),
         }
     }
 
@@ -55,6 +66,7 @@ impl Principal {
             Self::Key { .. } => Err(ApiError::Forbidden(
                 "This API key can't do that; it needs the admin scope.".into(),
             )),
+            Self::Preview { .. } => Err(preview_refused()),
             Self::Anonymous => Err(ApiError::Unauthorized("Sign in first.".into())),
         }
     }
@@ -127,6 +139,13 @@ pub(crate) async fn resolve(
     {
         return ApiError::Forbidden("This request came from another site.".into()).into_response();
     }
+    if let Principal::Preview { token, .. } = &p {
+        let (mut parts, body) = req.into_parts();
+        if !preview_allows(state, token, &mut parts).await {
+            return preview_refused().into_response();
+        }
+        req = Request::from_parts(parts, body);
+    }
     let signed_in = p.identity().is_some();
     req.extensions_mut().insert(p);
     let mut response = next.run(req).await;
@@ -138,6 +157,48 @@ pub(crate) async fn resolve(
             .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
+}
+
+pub(crate) fn preview_refused() -> ApiError {
+    ApiError::Forbidden("A preview token can't do that.".into())
+}
+
+/// Whether a preview token may make this request, deny by default: a `read` token may
+/// `GET` its own document or global with `draft` and `depth` and no other parameter. A
+/// `populate` token reaches nothing here.
+async fn preview_allows(state: &AppState, token: &PreviewToken, parts: &mut Parts) -> bool {
+    if token.scope != "read" || parts.method != Method::GET {
+        return false;
+    }
+    let (kind, slug_param) = match parts
+        .extensions
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+    {
+        Some("/api/{collection}/{id}") => (CollectionKind::Collection, "collection"),
+        Some("/api/globals/{slug}") => (CollectionKind::Global, "slug"),
+        _ => return false,
+    };
+    let Ok(params) = RawPathParams::from_request_parts(parts, state).await else {
+        return false;
+    };
+    let param = |name: &str| params.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
+    let Some(c) = param(slug_param).and_then(|slug| state.schemas.get(slug)) else {
+        return false;
+    };
+    let id = match kind {
+        CollectionKind::Global => Some(c.id),
+        _ => param("id").and_then(|id| parse_id(id).ok()),
+    };
+    // Read as the route reads them, so an encoded name can't slip past.
+    let params_ok = parse_query(parts.uri.query().unwrap_or_default()).is_ok_and(|q| {
+        q.iter()
+            .all(|(k, v)| (k == "draft" || k == "depth") && v.is_string())
+    });
+    c.schema.kind == kind
+        && c.id == token.collection_id
+        && id == Some(token.document_id)
+        && params_ok
 }
 
 /// Whether `Origin` is the configured public URL or one of the allowed origins.
@@ -184,6 +245,9 @@ async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, A
             .ok_or_else(malformed)?;
         if let Some(rest) = token.strip_prefix("tcy_") {
             return key(state, rest).await;
+        }
+        if let Some(rest) = token.strip_prefix("tcp_") {
+            return preview_token(state, rest, &limits).await;
         }
         if token.starts_with("tcs_") {
             let (session, identity) =
@@ -236,6 +300,24 @@ async fn key(state: &AppState, rest: &str) -> Result<Principal, ApiError> {
         key: row.id,
         scopes,
     })
+}
+
+/// `tcp_<prefix>_<secret>`, checked as a key is. Using one never keeps its session alive.
+async fn preview_token(
+    state: &AppState,
+    rest: &str,
+    limits: &auth::Limits,
+) -> Result<Principal, ApiError> {
+    let refused =
+        || ApiError::Unauthorized("This preview token isn't valid, or has expired.".into());
+    let (prefix, secret) = rest.split_once('_').ok_or_else(refused)?;
+    let (token, hash, identity) = auth::preview_token_by_prefix(&state.pool, prefix, limits)
+        .await?
+        .ok_or_else(refused)?;
+    if !bool::from(token_hash(secret).as_slice().ct_eq(&hash)) {
+        return Err(refused());
+    }
+    Ok(Principal::Preview { identity, token })
 }
 
 fn session_cookie(headers: &HeaderMap) -> Option<String> {

@@ -610,7 +610,9 @@ impl Access {
     fn by_role_in(&self, action: Action, slug: &str, scoped: bool) -> Decision {
         match &self.principal {
             Principal::Anonymous => decide_anonymous(action),
-            Principal::User { identity, .. } => decide(&identity.abilities, None, action, slug),
+            Principal::User { identity, .. } | Principal::Preview { identity, .. } => {
+                decide(&identity.abilities, None, action, slug)
+            }
             Principal::Key {
                 identity, scopes, ..
             } => decide(&identity.abilities, scoped.then_some(scopes), action, slug),
@@ -994,6 +996,7 @@ impl Access {
         self.caller().admin
             && match &self.principal {
                 Principal::Key { scopes, .. } => scopes.contains(&Scope::Admin),
+                Principal::Preview { .. } => false,
                 _ => true,
             }
     }

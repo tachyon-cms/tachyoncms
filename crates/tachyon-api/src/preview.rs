@@ -1,7 +1,10 @@
 //! `POST /api/{collection}/{id}/preview` and `/api/globals/{slug}/preview`: where the admin
 //! shows a document on the site, from the schema's `admin` and `[live_preview]`.
 
+use std::time::Duration;
+
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::HeaderValue;
@@ -11,10 +14,15 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tachyon_core::auth::Action;
 use tachyon_core::{Breakpoint, CollectionKind, LivePreview};
+use tachyon_db::auth;
 use tachyon_db::collections::Collection;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
 
 use crate::access::Access;
-use crate::auth::principal::Principal;
+use crate::auth::keys::new_secret;
+use crate::auth::principal::{Principal, preview_refused};
+use crate::auth::token_hash;
 use crate::documents::{collection, parse_id};
 use crate::params::no_params;
 use crate::populate::to_value;
@@ -53,16 +61,84 @@ pub(crate) fn warn_unknown(config: &LivePreviewConfig, schemas: &Schemas) {
     }
 }
 
+/// How long a `read` token lasts: long enough for the site to trade it for its own
+/// draft-mode cookie, short enough that one left in history or a log is soon useless.
+const READ_TTL: Duration = Duration::from_secs(5 * 60);
+/// How long live preview's token lasts; the admin asks for a fresh one before then.
+const POPULATE_TTL: Duration = Duration::from_secs(10 * 60);
+
 /// Only someone signed in, as themselves, may ask: a key is narrowed by its scopes, which
-/// a preview must not outgrow.
-fn signed_in(principal: &Principal) -> Result<(), ApiError> {
+/// a preview must not outgrow. Their user and session, which the tokens are bound to.
+fn signed_in(principal: &Principal) -> Result<(Uuid, Uuid), ApiError> {
     match principal {
-        Principal::User { .. } => Ok(()),
+        Principal::User {
+            identity, session, ..
+        } => Ok((identity.user_id, *session)),
         Principal::Anonymous => Err(ApiError::Unauthorized("Sign in first.".into())),
         Principal::Key { .. } => Err(ApiError::Forbidden(
             "Previews are for signed-in users, not API keys.".into(),
         )),
+        Principal::Preview { .. } => Err(preview_refused()),
     }
+}
+
+/// The body: nothing, or `{"rotate": true}` for only a fresh live preview token.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ask {
+    #[serde(default)]
+    rotate: bool,
+}
+
+fn ask(body: &[u8]) -> Result<Ask, ApiError> {
+    if body.is_empty() {
+        return Ok(Ask::default());
+    }
+    serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+/// Mints a `scope` token for document `id` of `c`, bound to `session` of `user`: the
+/// token, and when it ends.
+async fn mint(
+    state: &AppState,
+    (user, session): (Uuid, Uuid),
+    scope: &str,
+    c: &Collection,
+    id: Uuid,
+) -> Result<(String, String), ApiError> {
+    let ttl = match scope {
+        "read" => READ_TTL,
+        _ => POPULATE_TTL,
+    };
+    // A prefix collision is very unlikely (36^8), but a fresh draw is cheaper than a 500.
+    for _ in 0..3 {
+        let (prefix, secret) = new_secret();
+        match auth::create_preview_token(
+            &state.pool,
+            session,
+            user,
+            scope,
+            c.id,
+            id,
+            &prefix,
+            &token_hash(&secret),
+            ttl,
+        )
+        .await
+        {
+            Ok(expires) => {
+                let expires = expires
+                    .format(&Rfc3339)
+                    .map_err(|e| ApiError::Internal(e.to_string()))?;
+                return Ok((format!("tcp_{prefix}_{secret}"), expires));
+            }
+            Err(tachyon_db::DbError::UniqueViolation(_)) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(ApiError::Internal(
+        "couldn't draw a unique token prefix".into(),
+    ))
 }
 
 fn site_url(state: &AppState) -> Result<&str, ApiError> {
@@ -86,19 +162,24 @@ fn drafts(access: &Access, c: &Collection) -> Result<(), ApiError> {
     }
 }
 
-/// The answer for document `id` of `c`, as the caller reads it (`doc`).
-fn answer(
+/// The answer for document `id` of `c`, as the caller reads it (`doc`), with a token for
+/// each URL that needs one: a `read` token for `{token}` in the preview's, and a
+/// `populate` token for the live preview's. With `rotate`, only a fresh `populate` token.
+async fn answer(
     state: &AppState,
+    caller: (Uuid, Uuid),
     site: &str,
     c: &Collection,
-    id: &str,
+    id: Uuid,
     doc: &Map<String, Value>,
-) -> Response {
+    rotate: bool,
+) -> Result<Response, ApiError> {
     let lp = &state.live_preview;
     let schema = &c.schema;
-    let fill = |t: &str| {
+    let id_text = id.to_string();
+    let fill = |t: &str, token: Option<&str>| {
         schema
-            .preview_path(t, id, doc)
+            .preview_path(t, &id_text, doc, token)
             .map(|p| format!("{site}{p}"))
     };
     let admin = schema.admin.as_ref();
@@ -120,18 +201,43 @@ fn answer(
         (o, r) => o.or(r),
     }
     .filter(|l| l.url.is_some() || l.breakpoints.is_some());
-    let body = json!({
-        "preview": admin.and_then(|a| a.preview.as_ref()).and_then(|p| fill(&p.url)),
-        "livePreview": live.map(|l| json!({
-            "url": l.url.as_deref().and_then(fill),
-            "breakpoints": l.breakpoints.unwrap_or_default(),
-        })),
-    });
+    // A token is minted only when there's a URL to use it with.
+    let live_url = live
+        .as_ref()
+        .and_then(|l| l.url.as_deref())
+        .and_then(|t| fill(t, None));
+    let token = match live_url {
+        Some(_) => Some(mint(state, caller, "populate", c, id).await?),
+        None => None,
+    };
+    let body = if rotate {
+        json!({ "livePreview": token.map(|(t, e)| json!({"token": t, "expiresAt": e})) })
+    } else {
+        let preview = match admin.and_then(|a| a.preview.as_ref()) {
+            // Filled with a stand-in first, so no token is minted for a URL that isn't.
+            Some(p) if p.url.contains("{token}") && fill(&p.url, Some("tcp")).is_some() => {
+                let (t, _) = mint(state, caller, "read", c, id).await?;
+                fill(&p.url, Some(&t))
+            }
+            Some(p) => fill(&p.url, None),
+            None => None,
+        };
+        let (token, expires) = token.unzip();
+        json!({
+            "preview": preview,
+            "livePreview": live.map(|l| json!({
+                "url": live_url,
+                "breakpoints": l.breakpoints.unwrap_or_default(),
+                "token": token,
+                "expiresAt": expires,
+            })),
+        })
+    };
     let mut response = Json(body).into_response();
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    Ok(response)
 }
 
 /// Filled from the draft the caller may read (what's published, without drafts); a
@@ -142,9 +248,11 @@ pub async fn document(
     access: Access,
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
+    body: Bytes,
 ) -> Result<Response, ApiError> {
-    signed_in(&principal)?;
+    let caller = signed_in(&principal)?;
     no_params(raw.as_deref())?;
+    let ask = ask(&body)?;
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     let id = parse_id(&id)?;
     let c = collection(&state, &slug)?;
@@ -154,7 +262,7 @@ pub async fn document(
     access.strip(&c, &mut value);
     let doc = value.as_object().cloned().unwrap_or_default();
     let site = site_url(&state)?;
-    Ok(answer(&state, site, &c, &id.to_string(), &doc))
+    answer(&state, caller, site, &c, id, &doc, ask.rotate).await
 }
 
 /// A global's, filled from its draft (or what's published) as the caller reads it.
@@ -164,9 +272,11 @@ pub async fn global(
     access: Access,
     path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
+    body: Bytes,
 ) -> Result<Response, ApiError> {
-    signed_in(&principal)?;
+    let caller = signed_in(&principal)?;
     no_params(raw.as_deref())?;
+    let ask = ask(&body)?;
     let c = crate::globals::global(&state, path)?;
     access.permit(Action::Read, &c)?;
     drafts(&access, &c)?;
@@ -174,5 +284,5 @@ pub async fn global(
     access.strip(&c, &mut value);
     let doc = value.as_object().cloned().unwrap_or_default();
     let site = site_url(&state)?;
-    Ok(answer(&state, site, &c, &c.id.to_string(), &doc))
+    answer(&state, caller, site, &c, c.id, &doc, ask.rotate).await
 }

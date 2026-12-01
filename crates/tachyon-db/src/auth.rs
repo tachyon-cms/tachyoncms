@@ -142,6 +142,15 @@ pub struct KeyRow {
     pub scopes: Vec<String>,
 }
 
+/// What a preview token reaches: `scope` (`read` or `populate`) on one document. A
+/// global's `document_id` is its collection's ID.
+#[derive(Debug, Clone)]
+pub struct PreviewToken {
+    pub scope: String,
+    pub collection_id: Uuid,
+    pub document_id: Uuid,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Role {
     pub slug: String,
@@ -699,10 +708,11 @@ pub async fn revoke_other_sessions(
     Ok(())
 }
 
-/// Revokes every API key of a user.
+/// Revokes every API key of a user, and deletes their preview tokens.
 pub async fn revoke_api_keys(db: impl sqlx::PgExecutor<'_>, user_id: Uuid) -> Result<(), DbError> {
     sqlx::query!(
-        "UPDATE api_keys SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+        r#"WITH tokens AS (DELETE FROM preview_tokens WHERE user_id = $1)
+           UPDATE api_keys SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL"#,
         user_id,
     )
     .execute(db)
@@ -723,6 +733,19 @@ pub async fn delete_dead_sessions(pool: &PgPool, limits: &Limits) -> Result<u64,
              WHERE expires_at <= now() OR last_seen_at <= now() - make_interval(secs => $1)
              LIMIT $2)"#,
         secs(limits.idle),
+        DEAD_SESSIONS_PER_RUN,
+    )
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// Deletes preview tokens past their end, at most `DEAD_SESSIONS_PER_RUN` of them. Returns
+/// how many went.
+pub async fn delete_expired_preview_tokens(pool: &PgPool) -> Result<u64, DbError> {
+    let done = sqlx::query!(
+        r#"DELETE FROM preview_tokens WHERE id IN (
+             SELECT id FROM preview_tokens WHERE expires_at <= now() LIMIT $1)"#,
         DEAD_SESSIONS_PER_RUN,
     )
     .execute(pool)
@@ -1090,6 +1113,83 @@ pub async fn api_key_by_id(
         abilities: abilities(row.abilities)?,
     };
     Ok(Some((key, identity)))
+}
+
+/// Mints a preview token for session `session_id` of `user_id`, lasting `ttl`. Returns
+/// when it ends.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_preview_token(
+    pool: &PgPool,
+    session_id: Uuid,
+    user_id: Uuid,
+    scope: &str,
+    collection_id: Uuid,
+    document_id: Uuid,
+    prefix: &str,
+    token_hash: &[u8],
+    ttl: Duration,
+) -> Result<OffsetDateTime, DbError> {
+    sqlx::query_scalar!(
+        r#"INSERT INTO preview_tokens
+             (id, tenant_id, session_id, user_id, scope, collection_id, document_id, prefix,
+              token_hash, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10))
+           RETURNING expires_at"#,
+        Uuid::now_v7(),
+        DEFAULT_TENANT,
+        session_id,
+        user_id,
+        scope,
+        collection_id,
+        document_id,
+        prefix,
+        token_hash,
+        secs(ttl),
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(crate::map_unique)
+}
+
+/// A live preview token by its prefix: unexpired, and its session live as
+/// `session_by_hash` judges one, without noting the use. With the hash to check its
+/// secret against, and who minted it.
+pub async fn preview_token_by_prefix(
+    pool: &PgPool,
+    prefix: &str,
+    limits: &Limits,
+) -> Result<Option<(PreviewToken, Vec<u8>, Identity)>, DbError> {
+    let Some(row) = sqlx::query!(
+        r#"SELECT t.scope, t.collection_id, t.document_id, t.token_hash, s.user_id,
+                  a.role, r.abilities
+           FROM preview_tokens t
+           JOIN sessions s ON s.id = t.session_id AND s.user_id = t.user_id
+           JOIN accounts a ON a.user_id = s.user_id
+           JOIN roles r ON r.tenant_id = a.tenant_id AND r.slug = a.role
+           JOIN documents d ON d.id = s.user_id AND d.deleted_at IS NULL
+           WHERE t.prefix = $1 AND t.tenant_id = $2 AND t.expires_at > now()
+             AND s.tenant_id = $2 AND s.expires_at > now()
+             AND s.last_seen_at > now() - make_interval(secs => $3)"#,
+        prefix,
+        DEFAULT_TENANT,
+        secs(limits.idle),
+    )
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let token = PreviewToken {
+        scope: row.scope,
+        collection_id: row.collection_id,
+        document_id: row.document_id,
+    };
+    let identity = Identity {
+        user_id: row.user_id,
+        role: row.role,
+        abilities: abilities(row.abilities)?,
+    };
+    Ok(Some((token, row.token_hash, identity)))
 }
 
 /// A live user's identity: their role as it is now, and what it lets them do.
