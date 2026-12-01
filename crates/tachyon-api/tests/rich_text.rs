@@ -1974,6 +1974,13 @@ async fn markdown_writes_keep_what_moved_or_went_out_of_the_schema(pool: PgPool)
     };
     let ma = memo(json!([line("m"), rel("notes", &note)])).await;
     let mb = memo(json!([line("m")])).await;
+    // As with lists above, the viewer's app learns of memos from a notice: wait for it.
+    for _ in 0..200 {
+        if get(&viewer, &mb).await.status == 200 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     let res = put(
         &admin,
         "/api/admin/collections/memos",
