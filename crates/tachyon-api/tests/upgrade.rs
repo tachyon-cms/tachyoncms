@@ -579,3 +579,28 @@ async fn an_upgrade_keeps_the_built_in_folders(pool: PgPool) {
         .unwrap();
     assert!(found.is_some_and(|c| c.is_folders()));
 }
+
+#[sqlx::test(migrations = false)]
+async fn a_folders_made_just_before_the_upgrade_stays_yours(pool: PgPool) {
+    MIGRATOR.run_to(V0_2_0, &pool).await.unwrap();
+    // A scripted deploy: v0.2.0 makes it, and the upgrade follows within the minute.
+    insert_collection(
+        &pool,
+        json!({"slug": "folders", "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "folder", "type": "relationship", "relationTo": "folders"}
+        ]}),
+    )
+    .await;
+    MIGRATOR.run_to(20261128000500, &pool).await.unwrap();
+    sqlx::query(
+        "UPDATE collections SET created_at =
+           (SELECT installed_on FROM _sqlx_migrations WHERE version = 20261110000000)
+           - interval '30 seconds'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    assert!(!row(&pool, "folders").await.2);
+}

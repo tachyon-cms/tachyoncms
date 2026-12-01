@@ -486,7 +486,8 @@ pub enum FieldKind {
     Row {
         fields: Vec<Field>,
     },
-    /// A titled section the editor can fold away (titled by the field's `label`). No effect on data.
+    /// A titled section the editor can fold away (titled by the field's `label`). No effect
+    /// on data.
     Collapsible {
         #[serde(default)]
         initially_collapsed: bool,
@@ -499,7 +500,8 @@ pub enum FieldKind {
     },
 }
 
-/// A choice in a `select` or `radio`: a bare value, or a label shown to editors plus the stored value.
+/// A choice in a `select` or `radio`: a bare value, or a label shown to editors plus the
+/// stored value.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum SelectOption {

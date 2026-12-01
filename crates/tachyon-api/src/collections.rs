@@ -65,7 +65,8 @@ fn schema_error(e: SchemaError) -> ApiError {
     }])
 }
 
-/// Parses a schema, refusing unknown keys. Check it with `saved`, once its shared blocks are in place.
+/// Parses a schema, refusing unknown keys. Check it with `saved`, once its shared blocks are
+/// in place.
 fn parse_schema(value: &Value) -> Result<CollectionSchema, ApiError> {
     CollectionSchema::check_option_types(value).map_err(schema_error)?;
     let schema = CollectionSchema::deserialize(value)

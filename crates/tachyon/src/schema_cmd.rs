@@ -160,11 +160,15 @@ pub async fn run(
     let wanted = parse_bundle(text)?;
     let stored = collections::list(pool).await?;
     let built_in = stored.iter().find(|c| c.is_folders());
-    // The file's `folders` is a change to the built-in one when it keeps the fields they're
-    // made with, and otherwise the owner's own, for which unused built-in folders give way.
-    let own_in_file = wanted
-        .iter()
-        .any(|s| s.slug == FOLDERS && check_folders_schema(s).is_err());
+    // The file's `folders` is the owner's own, for which unused built-in folders give way,
+    // only when it has no top-level `folder` or `collections` at all. Otherwise it's a change
+    // to the built-in one, so a mistake in it is reported, not taken as a wish to replace them.
+    let own_in_file = wanted.iter().any(|s| {
+        s.slug == FOLDERS
+            && !["folder", "collections"]
+                .iter()
+                .all(|n| s.fields.iter().any(|f| f.name == *n))
+    });
     let replaces = own_in_file && built_in.is_some();
     // A `folders` its owner made, in the database or in the file, is theirs to change.
     let own_folders = own_in_file
@@ -312,7 +316,7 @@ pub async fn run(
     }
     if replaces {
         report.push(format!(
-            "  {FOLDERS} is yours: built-in folders, unused, give way to it"
+            "- remove the unused built-in {FOLDERS} for yours, which can't be undone; role rules naming {FOLDERS} then apply to yours"
         ));
     }
     for c in &existing {
@@ -326,7 +330,7 @@ pub async fn run(
     if outcomes.iter().any(|o| !o.preview.duplicates.is_empty()) {
         bail!("{report}\n\nSome unique fields have duplicate values. Fix those documents first.");
     }
-    if !yes && outcomes.iter().any(|o| o.preview.needs_confirmation) {
+    if !yes && (replaces || outcomes.iter().any(|o| o.preview.needs_confirmation)) {
         let scope = outcomes
             .iter()
             .map(|o| o.preview.confirmation_scope())
@@ -504,6 +508,17 @@ mod tests {
         let file = json!({"collections": [{"slug": FOLDERS, "fields": [
             {"name": "title", "type": "text"}]}]})
         .to_string();
+        // A change to the built-in ones with a mistake in it is that mistake, used or not.
+        let mut versioned = serde_json::to_value(&built.schema.0).unwrap();
+        versioned["versions"] = json!(true);
+        let versioned = json!({"collections": [versioned]}).to_string();
+        let (lim, none) = (limits(), BTreeMap::new());
+        let mistake = |apply| run(&pool, &lim, &versioned, &none, apply);
+        let said = format!("{:#}", mistake(Some(true)).await.unwrap_err());
+        assert!(
+            said.contains("versions: folders can't have versions"),
+            "{said}"
+        );
         // In use: a folder is filed.
         sqlx::query(
             "INSERT INTO documents (id, tenant_id, collection_id, status, published, published_at)
@@ -514,7 +529,12 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let err = run(&pool, &limits(), &file, &BTreeMap::new(), Some(false))
+        let said = format!("{:#}", mistake(Some(true)).await.unwrap_err());
+        assert!(
+            said.contains("versions: folders can't have versions"),
+            "{said}"
+        );
+        let err = run(&pool, &limits(), &file, &BTreeMap::new(), Some(true))
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("in use (1 folder)"), "{err:#}");
@@ -526,14 +546,20 @@ mod tests {
             .await
             .unwrap();
         assert!(plan.contains("+ create folders"), "{plan}");
-        assert!(plan.contains("give way"), "{plan}");
+        assert!(plan.contains("can't be undone"), "{plan}");
+        assert!(plan.contains("role rules naming folders"), "{plan}");
+        // Removing them is for `--yes` only.
+        let err = run(&pool, &limits(), &file, &BTreeMap::new(), Some(false))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("--yes"), "{err:#}");
         assert!(
             collections::get_by_slug(&pool, FOLDERS)
                 .await
                 .unwrap()
                 .builtin
         );
-        run(&pool, &limits(), &file, &BTreeMap::new(), Some(false))
+        run(&pool, &limits(), &file, &BTreeMap::new(), Some(true))
             .await
             .unwrap();
         let stored = collections::get_by_slug(&pool, FOLDERS).await.unwrap();
