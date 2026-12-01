@@ -987,7 +987,7 @@ pub fn readable_schema(schema: &CollectionSchema, caller: &Caller) -> Collection
 /// Access rules go, which would say what's hidden and from whom; so do a link's targets
 /// they can't read (the link itself when none is left), a join of a collection or through
 /// a field they can't read, and a virtual field reaching anything they can't. A join's
-/// `where` and `defaultSort`, an upload's `filterOptions`, `defaultPopulate` and `url`
+/// `where` and `defaultSort`, a link's `filterOptions`, `defaultPopulate` and `url`
 /// always go, being filters and templates that may name anything; a slug's `from` and a
 /// condition go unless what they name is readable.
 pub fn shown_schema(
@@ -1058,12 +1058,12 @@ fn shown_fields(
                     tab.fields = inner(&tab.fields);
                 }
             }
-            FieldKind::Relationship { relation_to, .. } => {
-                if !keep_readable(relation_to, readable) {
-                    continue;
-                }
+            FieldKind::Relationship {
+                relation_to,
+                filter_options,
+                ..
             }
-            FieldKind::Upload {
+            | FieldKind::Upload {
                 relation_to,
                 filter_options,
                 ..

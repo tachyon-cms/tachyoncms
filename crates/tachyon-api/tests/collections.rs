@@ -474,7 +474,8 @@ async fn a_shown_schema_names_nothing_the_caller_cant_read(pool: PgPool) {
                 {"name": "secret", "type": "text", "access": ed}
             ]},
             {"name": "slug", "type": "slug", "from": "secret"},
-            {"name": "author", "type": "relationship", "relationTo": "authors"},
+            {"name": "author", "type": "relationship", "relationTo": "authors",
+             "filterOptions": {"name": {"exists": true}}},
             {"name": "pay", "type": "relationship", "relationTo": "payroll"},
             {"name": "either", "type": "relationship", "relationTo": ["authors", "payroll"]},
             {"name": "pic", "type": "upload", "relationTo": "media",
@@ -541,6 +542,10 @@ async fn a_shown_schema_names_nothing_the_caller_cant_read(pool: PgPool) {
     // Those who may change schemas still see them as saved.
     let res = send(&admin, "GET", "/api/admin/collections/posts", None).await;
     assert_eq!(res.json["schema"]["url"], "/blog/{slug}");
+    assert_eq!(
+        res.json["schema"]["fields"][2]["filterOptions"],
+        json!({"name": {"exists": true}})
+    );
     assert_eq!(
         res.json["schema"]["fields"][0]["fields"][1]["name"],
         "secret"

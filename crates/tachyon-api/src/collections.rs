@@ -416,7 +416,7 @@ fn check_virtuals(world: &[CollectionSchema]) -> Result<(), ApiError> {
     world[0]
         .check_virtual_targets(&lookup)
         .and_then(|()| world[0].check_join_targets(&lookup))
-        .and_then(|()| world[0].check_upload_targets(&lookup))
+        .and_then(|()| world[0].check_link_targets(&lookup))
         .map_err(schema_error)
 }
 
@@ -428,7 +428,7 @@ fn check_dependents(world: &[CollectionSchema]) -> Result<(), ApiError> {
         other
             .check_virtual_targets(&lookup)
             .and_then(|()| other.check_join_targets(&lookup))
-            .and_then(|()| other.check_upload_targets(&lookup))
+            .and_then(|()| other.check_link_targets(&lookup))
             .map_err(|e| {
                 schema_error(SchemaError::InvalidChange(format!(
                     "this change would break {}: {e}",

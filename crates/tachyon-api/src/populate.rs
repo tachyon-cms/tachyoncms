@@ -397,7 +397,7 @@ impl Sent<'_> {
 }
 
 /// Refuses each link that `data`, as written in `conn`'s transaction, holds in a field
-/// the write sends whose upload `filterOptions` the linked document doesn't match, in the
+/// the write sends whose `filterOptions` the linked document doesn't match, in the
 /// copy `read` reads it in. Every link in a sent field is checked, the stored ones too,
 /// except those the caller can't read: checking them would say something about a document
 /// the caller can't see. `vouched_links` has already refused every such link that the

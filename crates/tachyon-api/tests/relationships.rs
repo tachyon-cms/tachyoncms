@@ -4,6 +4,7 @@ use axum::Router;
 use common::{assert_problem, send};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tachyon_db::documents::MISSING_LINK;
 
 async fn create(app: &Router, url: &str, body: Value) -> Value {
     let res = send(app, "POST", url, Some(&body.to_string())).await;
@@ -797,4 +798,251 @@ async fn a_document_read_at_depth_saves_back_unchanged(pool: PgPool) {
         assert_problem(&res, 422);
         assert_eq!(res.json["errors"][0]["path"], path, "{}", res.json);
     }
+}
+
+/// `tags` and `topics`, each with a `state` and readable by admins only, and `posts`
+/// whose `tags` takes one or two live tags and whose `about` takes live tags or topics.
+async fn filtered(app: &Router, drafts: bool) {
+    let live = json!({"state": {"equals": "live"}});
+    for slug in ["tags", "topics"] {
+        create(
+            app,
+            "/api/admin/collections",
+            json!({"slug": slug, "access": {"read": {"role": ["admin"]}},
+                   "fields": [{"name": "state", "type": "text"}]}),
+        )
+        .await;
+    }
+    let mut posts = json!({"slug": "posts", "access": {"read": true}, "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "tags", "type": "relationship", "relationTo": "tags", "hasMany": true,
+         "minRows": 1, "maxRows": 2, "filterOptions": live},
+        {"name": "about", "type": "relationship", "relationTo": ["tags", "topics"],
+         "hasMany": true, "filterOptions": live}
+    ]});
+    if drafts {
+        posts["versions"] = json!({"drafts": true});
+    }
+    create(app, "/api/admin/collections", posts).await;
+}
+
+fn errors(res: &common::Res) -> Vec<(String, String)> {
+    res.json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let s = |k: &str| e[k].as_str().unwrap().to_owned();
+            (s("path"), s("message"))
+        })
+        .collect()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn relationship_row_limits_and_filter_options_bind_writes(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    // minRows and maxRows need hasMany, and filterOptions must fit the target's fields.
+    for (field, message) in [
+        (
+            json!({"name": "t", "type": "relationship", "relationTo": "posts", "maxRows": 2}),
+            "minRows and maxRows only apply with hasMany",
+        ),
+        (
+            json!({"name": "t", "type": "relationship", "relationTo": "posts", "hasMany": true,
+                   "minRows": 2, "maxRows": 1}),
+            "minRows is greater than maxRows",
+        ),
+    ] {
+        let body = json!({"slug": "posts", "fields": [field]}).to_string();
+        let res = send(&app, "POST", "/api/admin/collections", Some(&body)).await;
+        assert_problem(&res, 422);
+        assert!(res.json.to_string().contains(message), "{}", res.json);
+    }
+    let typo = json!({"slug": "posts", "fields": [
+        {"name": "t", "type": "relationship", "relationTo": "posts",
+         "filterOptions": {"titel": {"equals": "x"}}}
+    ]});
+    let res = send(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        Some(&typo.to_string()),
+    )
+    .await;
+    assert_problem(&res, 422);
+    assert_eq!(
+        res.json["errors"][0]["path"], "fields.t.filterOptions",
+        "{}",
+        res.json
+    );
+
+    filtered(&app, false).await;
+    let saved = send(&app, "GET", "/api/admin/collections/posts", None)
+        .await
+        .json;
+    let tags = &saved["schema"]["fields"][1];
+    assert_eq!(
+        (tags["minRows"].clone(), tags["maxRows"].clone()),
+        (json!(1), json!(2))
+    );
+    assert_eq!(tags["filterOptions"], json!({"state": {"equals": "live"}}));
+
+    let tag = |status: &'static str| {
+        let app = app.clone();
+        async move { create(&app, "/api/tags", json!({"state": status})).await["id"].clone() }
+    };
+    let (a, b, c, off) = (
+        tag("live").await,
+        tag("live").await,
+        tag("live").await,
+        tag("off").await,
+    );
+    let topic = create(&app, "/api/topics", json!({"state": "off"})).await["id"].clone();
+    let post = |body: Value| {
+        let app = app.clone();
+        async move { send(&app, "POST", "/api/posts", Some(&body.to_string())).await }
+    };
+    let missing = |path: &str| vec![(path.to_owned(), MISSING_LINK.to_owned())];
+
+    let res = post(json!({"tags": [a, b, c]})).await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res)[0].0, "tags", "{}", res.json);
+    assert!(errors(&res)[0].1.contains("at most 2"), "{}", res.json);
+    let res = post(json!({"tags": [a, off]})).await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res), missing("tags.1"));
+    // Each target of a polymorphic field.
+    let res = post(json!({"tags": [a], "about": [
+        {"relationTo": "tags", "value": b},
+        {"relationTo": "topics", "value": topic}
+    ]}))
+    .await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res), missing("about.1"));
+    let res = post(json!({"tags": [a, b], "about": [{"relationTo": "tags", "value": c}]})).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn relationship_min_rows_counts_the_links(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    create(
+        &app,
+        "/api/admin/collections",
+        json!({"slug": "posts", "fields": [
+            {"name": "related", "type": "relationship", "relationTo": "posts", "hasMany": true,
+             "minRows": 2}
+        ]}),
+    )
+    .await;
+    let one = create(&app, "/api/posts", json!({})).await["id"].clone();
+    let res = send(
+        &app,
+        "POST",
+        "/api/posts",
+        Some(&json!({"related": [one]}).to_string()),
+    )
+    .await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res)[0].0, "related", "{}", res.json);
+    assert!(errors(&res)[0].1.contains("at least 2"), "{}", res.json);
+    create(&app, "/api/posts", json!({"related": [one, one]})).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn relationship_filter_options_skip_links_the_caller_cant_read(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    filtered(&app, false).await;
+    let tag = create(&app, "/api/tags", json!({"state": "live"})).await["id"].clone();
+    let post = create(&app, "/api/posts", json!({"tags": [tag]})).await;
+    let url = format!("/api/posts/{}", post["id"].as_str().unwrap());
+    let tag_url = format!("/api/tags/{}", tag.as_str().unwrap());
+    let res = send(&app, "PATCH", &tag_url, Some(r#"{"state": "off"}"#)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+
+    // The editor can't read tags, so checking the stored link would tell them about it.
+    let editor = common::app_as(&pool, "editor@example.com", "editor").await;
+    let flat = send(&editor, "GET", &format!("{url}?depth=0"), None)
+        .await
+        .json;
+    let body = json!({"title": "Edited", "tags": flat["tags"]}).to_string();
+    let res = send(&editor, "PATCH", &url, Some(&body)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // The admin can, and the tag no longer fits.
+    let res = send(&app, "PATCH", &url, Some(&body)).await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res), vec![("tags.0".into(), MISSING_LINK.into())]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn publishing_checks_relationship_filter_options(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    filtered(&app, true).await;
+    let tag = create(&app, "/api/tags", json!({"state": "live"})).await["id"].clone();
+    let post = create(&app, "/api/posts", json!({"tags": [tag]})).await;
+    assert_eq!(post["status"], "draft");
+    let tag_url = format!("/api/tags/{}", tag.as_str().unwrap());
+    let res = send(&app, "PATCH", &tag_url, Some(r#"{"state": "off"}"#)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let publish = format!("/api/posts/{}/publish", post["id"].as_str().unwrap());
+    let res = send(&app, "POST", &publish, None).await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res), vec![("tags.0".into(), MISSING_LINK.into())]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn tightening_relationship_rows_previews_and_needs_confirmation(pool: PgPool) {
+    let app = app(pool).await;
+    let one = create(&app, "/api/posts", json!({"title": "One"})).await["id"].clone();
+    let two = create(&app, "/api/posts", json!({"title": "Two"})).await["id"].clone();
+    create(
+        &app,
+        "/api/posts",
+        json!({"title": "Three", "related": [one, two]}),
+    )
+    .await;
+    let fields = json!([
+        {"name": "title", "type": "text"},
+        {"name": "author", "type": "relationship", "relationTo": "authors"},
+        {"name": "related", "type": "relationship", "relationTo": "posts", "hasMany": true,
+         "maxRows": 1}
+    ]);
+    let body = |confirm: bool| {
+        json!({"schema": {"slug": "posts", "fields": fields}, "confirm": confirm}).to_string()
+    };
+    let res = send(
+        &app,
+        "POST",
+        "/api/admin/collections/posts/preview",
+        Some(&body(false)),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["invalid"], 1, "{}", res.json);
+    assert_eq!(
+        res.json["examples"][0]["errors"][0]["path"], "related",
+        "{}",
+        res.json
+    );
+    assert_eq!(res.json["needsConfirmation"], true);
+    let res = send(
+        &app,
+        "PUT",
+        "/api/admin/collections/posts",
+        Some(&body(false)),
+    )
+    .await;
+    assert_problem(&res, 409);
+    let res = send(
+        &app,
+        "PUT",
+        "/api/admin/collections/posts",
+        Some(&body(true)),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let saved = send(&app, "GET", "/api/admin/collections/posts", None)
+        .await
+        .json;
+    assert_eq!(saved["schema"]["fields"][2]["maxRows"], 1);
 }
