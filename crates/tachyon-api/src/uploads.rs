@@ -9,8 +9,8 @@
 
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use axum::Json;
@@ -688,9 +688,30 @@ pub(crate) fn file_limit(state: &AppState, c: &Collection) -> Option<u64> {
     Some(u.filesize_limit.unwrap_or(state.media.max_file_size))
 }
 
-/// Images decoding at once, each holding up to `[uploads] max_pixels` in memory.
-/// shortcut: fixed count; make it an [uploads] key when a big server needs more
-pub(crate) static DECODES: Semaphore = Semaphore::const_new(2);
+/// Images decoding at once, each holding up to `[uploads] max_pixels` in memory:
+/// `[uploads] decodes`, set by the first router built in the process (`size_decodes`).
+static DECODES: OnceLock<Semaphore> = OnceLock::new();
+/// Size jobs decoding at once, taken before a `DECODES` permit, so requests keep at least
+/// one of those unless `decodes` is 1: `[uploads] job_decodes`.
+static JOB_DECODES: OnceLock<Semaphore> = OnceLock::new();
+
+/// Sizes `DECODES` and `JOB_DECODES` from `u`, unless a router built earlier in this
+/// process already has: they're per process, as the memory they guard is.
+pub(crate) fn size_decodes(u: &crate::UploadsConfig) {
+    DECODES.get_or_init(|| Semaphore::new(u.decodes));
+    JOB_DECODES.get_or_init(|| Semaphore::new(u.job_decodes));
+}
+
+/// `DECODES`, at the default size if no router has set it.
+pub(crate) fn decodes() -> &'static Semaphore {
+    DECODES.get_or_init(|| Semaphore::new(crate::UploadsConfig::DECODES))
+}
+
+/// `JOB_DECODES`, at the default size if no router has set it.
+pub(crate) fn job_decodes() -> &'static Semaphore {
+    JOB_DECODES.get_or_init(|| Semaphore::new(crate::UploadsConfig::JOB_DECODES))
+}
+
 /// Decodes running now, and the most there have been.
 static BUSY: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -707,7 +728,7 @@ pub(crate) struct Decoding(#[allow(dead_code)] SemaphorePermit<'static>);
 
 impl Decoding {
     pub(crate) async fn permit() -> SemaphorePermit<'static> {
-        DECODES.acquire().await.expect("DECODES is never closed")
+        decodes().acquire().await.expect("DECODES is never closed")
     }
 
     /// Called first thing in the blocking work.
@@ -1741,7 +1762,7 @@ mod tests {
         // Refused by its probe: past the signature, nothing a PNG needs.
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\0junk";
         let u = Upload::default();
-        let held = DECODES.acquire_many(2).await.unwrap();
+        let held = decodes().acquire_many(2).await.unwrap();
         for (name, bytes) in [("a.svg", &svg[..]), ("a.png", &png[..])] {
             let work = check_and_process(&state, &u, spool(name, bytes));
             let waited = tokio::time::timeout(std::time::Duration::from_millis(300), work).await;

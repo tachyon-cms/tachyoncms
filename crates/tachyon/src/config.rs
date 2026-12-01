@@ -99,6 +99,10 @@ pub struct UploadsSettings {
     pub max_pixels: u64,
     pub temp_dir: PathBuf,
     pub timeout: String,
+    /// Images decoding at once, each holding up to `max_pixels` in memory.
+    pub decodes: usize,
+    /// Of those, the most size jobs may hold, so uploads keep one of their own.
+    pub job_decodes: usize,
 }
 
 impl Default for UploadsSettings {
@@ -108,6 +112,8 @@ impl Default for UploadsSettings {
             max_pixels: 50_000_000,
             temp_dir: "/var/tmp/tachyon".into(),
             timeout: "10m".into(),
+            decodes: UploadsConfig::DECODES,
+            job_decodes: UploadsConfig::JOB_DECODES,
         }
     }
 }
@@ -381,6 +387,10 @@ impl StorageSettings {
         })
     }
 }
+
+/// The most images decoding at once. At 4 bytes a pixel, 64 of the default 50 MP
+/// `max_pixels` is 12.8 GB of decoded image: past that it's a typo, not a machine.
+const MAX_DECODES: usize = 64;
 
 /// More workers than this would mostly wait on each other's database connections.
 const MAX_WORKERS: usize = 16;
@@ -800,7 +810,8 @@ impl Config {
 
     /// Upload limits and the storages they go to, each storage opened (a local root is
     /// created). Refuses, naming the key, a size or duration it can't read, `max_pixels`
-    /// of 0, a `temp_dir` it can't write to and a credential in the file.
+    /// of 0, `decodes` outside 1 to `MAX_DECODES`, `job_decodes` that leaves uploads no
+    /// decode of their own, a `temp_dir` it can't write to and a credential in the file.
     pub fn uploads_config(&self) -> Result<UploadsConfig, String> {
         let u = &self.uploads;
         let max_file_size = byte_size(&u.max_file_size).ok_or_else(|| {
@@ -811,6 +822,21 @@ impl Config {
         })?;
         if u.max_pixels < 1 {
             return Err("uploads.max_pixels is 0; it has to be at least 1".into());
+        }
+        if !(1..=MAX_DECODES).contains(&u.decodes) {
+            return Err(format!(
+                "uploads.decodes is {}; it has to be 1 to {MAX_DECODES}",
+                u.decodes
+            ));
+        }
+        // A size job's decode is taken before an upload's, so jobs holding every one would
+        // leave uploads waiting on them; with a single decode, they take turns.
+        let most_jobs = (u.decodes - 1).max(1);
+        if !(1..=most_jobs).contains(&u.job_decodes) {
+            return Err(format!(
+                "uploads.job_decodes is {}; with decodes = {} it has to be 1 to {most_jobs}, so uploads keep a decode of their own",
+                u.job_decodes, u.decodes
+            ));
         }
         check_writable(&u.temp_dir)?;
         let configs = self.storage_configs()?;
@@ -829,6 +855,8 @@ impl Config {
             max_pixels: u.max_pixels,
             temp_dir: u.temp_dir.clone(),
             timeout,
+            decodes: u.decodes,
+            job_decodes: u.job_decodes,
             storages: Arc::new(Storages::open(&configs)?),
         })
     }
@@ -1524,6 +1552,64 @@ mod tests {
         super::check_writable(&spool).unwrap();
         assert!(!target.exists(), "the probe wrote through a planted link");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn decodes_are_two_and_jobs_one_unless_set() {
+        let u = uploads("").unwrap();
+        assert_eq!((u.decodes, u.job_decodes), (2, 1));
+        let at =
+            |d: usize, j: usize| uploads(&format!("[uploads]\ndecodes = {d}\njob_decodes = {j}"));
+        let u = at(8, 3).unwrap();
+        assert_eq!((u.decodes, u.job_decodes), (8, 3));
+        let u = uploads("[uploads]\ndecodes = 64").unwrap();
+        assert_eq!((u.decodes, u.job_decodes), (64, 1));
+        assert_eq!(at(64, 63).unwrap().job_decodes, 63);
+        // One decode: jobs and uploads take turns.
+        let u = uploads("[uploads]\ndecodes = 1").unwrap();
+        assert_eq!((u.decodes, u.job_decodes), (1, 1));
+        let u = uploads_with(
+            "",
+            &[
+                ("TACHYON_UPLOADS__DECODES", "4"),
+                ("TACHYON_UPLOADS__JOB_DECODES", "2"),
+            ],
+        )
+        .unwrap();
+        assert_eq!((u.decodes, u.job_decodes), (4, 2));
+        for (d, err) in [
+            (0, "uploads.decodes is 0; it has to be 1 to 64"),
+            (65, "uploads.decodes is 65; it has to be 1 to 64"),
+        ] {
+            assert_eq!(
+                uploads(&format!("[uploads]\ndecodes = {d}")).unwrap_err(),
+                err
+            );
+        }
+        for (d, j, err) in [
+            (
+                2,
+                0,
+                "uploads.job_decodes is 0; with decodes = 2 it has to be 1 to 1, so uploads keep a decode of their own",
+            ),
+            (
+                2,
+                2,
+                "uploads.job_decodes is 2; with decodes = 2 it has to be 1 to 1, so uploads keep a decode of their own",
+            ),
+            (
+                1,
+                2,
+                "uploads.job_decodes is 2; with decodes = 1 it has to be 1 to 1, so uploads keep a decode of their own",
+            ),
+            (
+                8,
+                8,
+                "uploads.job_decodes is 8; with decodes = 8 it has to be 1 to 7, so uploads keep a decode of their own",
+            ),
+        ] {
+            assert_eq!(at(d, j).unwrap_err(), err);
+        }
     }
 
     #[test]
