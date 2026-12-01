@@ -76,7 +76,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
-        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA"
+        # The `release tags` ruleset lets only an admin create v* tags, so an admin may make
+        # it first. A tag that's already there must point at this very commit.
+        run: |
+          if at=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" --jq '[.object.type, .object.sha] | join(" ")' 2>/dev/null); then
+            read -r kind sha <<< "$at"
+            if [ "$kind" = tag ]; then
+              at=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq '.object.sha')
+            else
+              at=$sha
+            fi
+            [ "$at" = "$GITHUB_SHA" ] \
+              || { echo "v$VERSION already points at $at, not $GITHUB_SHA" >&2; exit 1; }
+            echo "v$VERSION is already on $GITHUB_SHA"
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA"
+          fi
 
   build:
     needs: version
