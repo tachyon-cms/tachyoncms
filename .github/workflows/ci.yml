@@ -82,7 +82,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # rav1d, the AVIF decoder, assembles its x86 kernels with nasm.
       - run: sudo apt-get update && sudo apt-get install -y nasm
-      - run: cargo test --workspace
+      # A hung test fails the step with its log, which names it ("has been running for
+      # over 60 seconds"), instead of running on until the job is lost with every log.
+      # The suite takes about 25 minutes.
+      - run: timeout --signal=INT --kill-after=1m 40m cargo test --workspace
 
   # The storage adapters against emulators of each service, over plain http. Started with
   # `docker run`, not as services: a service can't be given a command, and Azurite and
