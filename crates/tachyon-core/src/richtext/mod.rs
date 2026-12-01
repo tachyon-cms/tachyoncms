@@ -984,38 +984,43 @@ fn is_link_mark(mark: &Value) -> bool {
 /// the nodes inside it. Each comes with where it sits in `value`, as validation names it:
 /// `content.0.content.1.marks.0.attrs.doc` for a link, `content.2.attrs` for a node.
 pub(crate) fn items(value: &Value) -> Vec<(String, Item<'_>)> {
-    fn walk<'v>(node: &'v Value, path: &str, out: &mut Vec<(String, Item<'v>)>) {
-        let at = |rest: String| match path {
-            "" => rest,
-            _ => format!("{path}.{rest}"),
+    // `path` is the index taken at each level down, written out only for an item found, not
+    // for each of the many nodes that hold none.
+    fn walk<'v>(node: &'v Value, path: &mut Vec<usize>, out: &mut Vec<(String, Item<'v>)>) {
+        let at = |path: &[usize], rest: &str| {
+            let mut s = String::new();
+            for i in path {
+                s += &format!("content.{i}.");
+            }
+            s + rest
         };
         let marks = node.get("marks").and_then(Value::as_array);
         for (m, mark) in marks.into_iter().flatten().enumerate() {
             if is_link_mark(mark)
                 && let Some(doc) = mark.pointer("/attrs/doc")
             {
-                out.push((at(format!("marks.{m}.attrs.doc")), Item::Link(doc)));
+                out.push((at(path, &format!("marks.{m}.attrs.doc")), Item::Link(doc)));
             }
         }
         match (node.get("type").and_then(Value::as_str), node.get("attrs")) {
-            (Some("relationship"), Some(attrs)) => {
-                out.push((at("attrs".into()), Item::Link(attrs)))
-            }
+            (Some("relationship"), Some(attrs)) => out.push((at(path, "attrs"), Item::Link(attrs))),
             (Some("block"), Some(Value::Object(attrs))) => {
-                out.push((at("attrs".into()), Item::Block(attrs)))
+                out.push((at(path, "attrs"), Item::Block(attrs)))
             }
             (Some("upload"), Some(attrs @ Value::Object(_))) => {
-                out.push((at("attrs".into()), Item::Upload(attrs)))
+                out.push((at(path, "attrs"), Item::Upload(attrs)))
             }
             _ => {}
         }
         let children = node.get("content").and_then(Value::as_array);
         for (i, child) in children.into_iter().flatten().enumerate() {
-            walk(child, &at(format!("content.{i}")), out);
+            path.push(i);
+            walk(child, path, out);
+            path.pop();
         }
     }
     let mut out = Vec::new();
-    walk(value, "", &mut out);
+    walk(value, &mut Vec::new(), &mut out);
     out
 }
 
