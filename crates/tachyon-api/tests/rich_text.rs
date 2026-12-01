@@ -709,7 +709,7 @@ async fn a_single_user_read_takes_format(pool: PgPool) {
     assert_eq!(res.json["bio"], "<p><a href=\"/blog/hello\">see</a></p>");
     assert_eq!(res.json["email"], "ed@example.com");
     assert_eq!(get(&admin, &url).await.json["bio"]["type"], "doc");
-    for bad in ["format=xml", "depth=1", "select[name]=true"] {
+    for bad in ["format=xml", "nope=1"] {
         assert_problem(&get(&admin, &format!("{url}?{bad}")).await, 400);
     }
 }
@@ -939,7 +939,7 @@ async fn doc_links_resolve_through_access(pool: PgPool) {
     )
     .await;
     assert_eq!(res.status, 200, "{}", res.json);
-    let saved = get(&admin, &me).await.json;
+    let saved = get(&admin, &format!("{me}?depth=0")).await.json;
     assert_eq!(saved["bio"]["content"][1], rel, "{saved}");
     assert_eq!(saved["bio"]["content"][0]["content"][0]["text"], "Hello");
 }

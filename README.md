@@ -345,7 +345,7 @@ Markdown can't say everything JSON can, so a few things change on the way throug
 - An image's alt text comes from its file's `alt` field, so what you write between the brackets is dropped.
 - A table cell holding only an upload node keeps the image and drops the node's fields. Next to other blocks, it becomes its alt text.
 
-**Reading it back.** Ask for `?format=html`, `markdown` or `text` on any read of a collection or a global, single or list, and every rich text field comes back as a string, in populated and joined documents too. JSON is the default. `GET /api/users/{id}` takes `format` as well, though not `depth` or `select` (both are a 400 there). Here are two pieces of what `?format=html` makes of that body:
+**Reading it back.** Ask for `?format=html`, `markdown` or `text` on any read of a collection or a global, single or list, and every rich text field comes back as a string, in populated and joined documents too. JSON is the default. Users read the same way, one or a page of them. Here are two pieces of what `?format=html` makes of that body:
 
 ```html
 <p>Back up first. The <a href="/install">install guide</a> has the steps.</p>
