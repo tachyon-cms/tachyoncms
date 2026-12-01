@@ -400,7 +400,8 @@ impl Sent<'_> {
 /// the write sends whose `filterOptions` the linked document doesn't match, in the
 /// copy `read` reads it in. Every link in a sent field is checked, the stored ones too,
 /// except those the caller can't read: checking them would say something about a document
-/// the caller can't see. `vouched_links` has already refused every such link that the
+/// the caller can't see. A user is the exception: any existing one may be linked, so a
+/// link to one is checked against the published profile whoever writes. `vouched_links` has already refused every such link that the
 /// locked document didn't hold in the same field, so those left stay where they were. The error is a missing link's, so nothing leaks.
 ///
 /// The linked documents are locked `FOR SHARE` first, in ID order, so a replace that
@@ -461,9 +462,16 @@ pub(crate) async fn filtered_links(
     if !ids.is_empty() {
         query::lock_shared(conn, &ids).await?;
     }
+    // Any existing user may be linked, as `check_links` explains, so a link to one is
+    // checked even for a caller who can't read users, as publishing checks it.
+    let users = state.schemas.get(tachyon_db::auth::USERS).map(|u| u.id);
+    let any_user = Readable::published(None);
     for g in groups {
         // None of it readable: stored links stay unchecked, new ones were refused already.
-        let Some(r) = read.get(&g.collection) else {
+        let Some(r) = read
+            .get(&g.collection)
+            .or_else(|| (users == Some(g.collection)).then_some(&any_user))
+        else {
             continue;
         };
         let one = HashMap::from([(g.collection, r.clone())]);

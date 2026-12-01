@@ -221,6 +221,21 @@ pub async fn create_account_with(
     actor: Option<Uuid>,
 ) -> Result<Uuid, DbError> {
     let mut tx = pool.begin().await?;
+    let id = create_account_in(&mut tx, users, new, profile, setup, actor).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// `create_account_with` in the caller's transaction, which it leaves open, so the caller
+/// can check what the profile links to before committing.
+pub async fn create_account_in(
+    tx: &mut PgConnection,
+    users: &Collection,
+    new: &NewAccount<'_>,
+    profile: &crate::documents::Prepared,
+    setup: bool,
+    actor: Option<Uuid>,
+) -> Result<Uuid, DbError> {
     if setup {
         // An arbitrary constant: the one lock every setup attempt shares.
         sqlx::query!("SELECT pg_advisory_xact_lock(7311001)")
@@ -250,7 +265,7 @@ pub async fn create_account_with(
     .execute(&mut *tx)
     .await?;
     crate::documents::sync_relations(
-        &mut tx,
+        &mut *tx,
         id,
         crate::documents::DocCopy::Published,
         &profile.relations,
@@ -258,7 +273,7 @@ pub async fn create_account_with(
     .await?;
     // A new account filed in a folder is a filing.
     if users.schema.folders && profile.data.get("folder").is_some_and(|f| !f.is_null()) {
-        crate::folders::check_filed_in(&mut tx, id, crate::documents::DocCopy::Published).await?;
+        crate::folders::check_filed_in(&mut *tx, id, crate::documents::DocCopy::Published).await?;
     }
     sqlx::query!(
         "INSERT INTO accounts (user_id, tenant_id, email, password_hash, role) VALUES ($1, $2, $3, $4, $5)",
@@ -277,7 +292,6 @@ pub async fn create_account_with(
         sqlx::Error::Database(ref db) if db.is_foreign_key_violation() => DbError::NotFound,
         e => e.into(),
     })?;
-    tx.commit().await?;
     Ok(id)
 }
 

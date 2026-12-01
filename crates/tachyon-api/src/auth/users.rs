@@ -25,8 +25,8 @@ use crate::access::{Access, Reach, caller_of, hide_errors, refuse_fields, valida
 use crate::documents::{any_collection, json_body, read_shaped, unique_error};
 use crate::params::read_params;
 use crate::populate::{
-    Sent, Unseen, check_links, filtered_links, from_markdown, link_ids, link_targets, prepare,
-    prepare_kept, vouched_links,
+    Held, Sent, Unseen, check_links, filtered_links, from_markdown, link_ids, link_targets,
+    prepare, prepare_kept, vouched_links,
 };
 use crate::{ApiError, AppState};
 
@@ -547,6 +547,9 @@ pub(crate) async fn create(
             let doc = merged(users.schema.data(), &profile, None);
             hide_errors(&users, e, &caller, Some(&doc))
         })?;
+    // Links the profile holds must point at documents the caller can read and fit each
+    // field's `filterOptions`, as a document's do.
+    check_links(&state, &access, &users, &prepared, &Held::new()).await?;
     let hash = state.auth.hasher.hash(&password).await?;
     let new = NewAccount {
         email: &email,
@@ -554,8 +557,13 @@ pub(crate) async fn create(
         password_hash: &hash,
         role: &role,
     };
-    let id = auth::create_account_with(
-        &state.pool,
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(tachyon_db::DbError::from)?;
+    let id = auth::create_account_in(
+        &mut tx,
         &users,
         &new,
         &prepared,
@@ -564,6 +572,17 @@ pub(crate) async fn create(
     )
     .await
     .map_err(|e| hide_errors(&users, unique_error(&users, e.into()), &caller, None))?;
+    filtered_links(
+        &mut tx,
+        &state,
+        &access,
+        &users,
+        &prepared.data,
+        Sent::All,
+        access.linked(),
+    )
+    .await?;
+    tx.commit().await.map_err(tachyon_db::DbError::from)?;
     Ok((
         StatusCode::CREATED,
         Json(user_json(&state, id, &caller_of(&principal)).await?),

@@ -1046,3 +1046,133 @@ async fn tightening_relationship_rows_previews_and_needs_confirmation(pool: PgPo
         .json;
     assert_eq!(saved["schema"]["fields"][2]["maxRows"], 1);
 }
+
+async fn put_schema(app: &Router, slug: &str, schema: Value, confirm: bool) -> common::Res {
+    let body = json!({"schema": schema, "confirm": confirm}).to_string();
+    let url = format!("/api/admin/collections/{slug}");
+    send(app, "PUT", &url, Some(&body)).await
+}
+
+/// The users schema as stored, with `fields` added.
+async fn users_with(app: &Router, fields: Value) {
+    let mut users = send(app, "GET", "/api/admin/collections/users", None)
+        .await
+        .json["schema"]
+        .clone();
+    let list = users["fields"].as_array_mut().unwrap();
+    list.extend(fields.as_array().unwrap().iter().cloned());
+    let res = put_schema(app, "users", users, false).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}
+
+async fn key(app: &Router, pool: &PgPool, scopes: Value) -> Router {
+    let body = json!({"name": "k", "scopes": scopes}).to_string();
+    let res = send(app, "POST", "/api/auth/keys", Some(&body)).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    common::with_key(anon, res.json["key"].as_str().unwrap())
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_that_cant_read_users_still_meets_a_filter_on_them(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    users_with(&app, json!([{"name": "team", "type": "text"}])).await;
+    let reviewer = json!({"name": "reviewer", "type": "relationship", "relationTo": "users",
+                          "filterOptions": {"team": {"equals": "legal"}}});
+    create(
+        &app,
+        "/api/admin/collections",
+        json!({"slug": "reviews", "fields": [reviewer]}),
+    )
+    .await;
+    create(
+        &app,
+        "/api/admin/collections",
+        json!({"slug": "notes", "versions": {"drafts": true}, "fields": [reviewer]}),
+    )
+    .await;
+    let team = |email: &'static str, team: &'static str| {
+        let (app, pool) = (app.clone(), pool.clone());
+        async move {
+            let id = common::add_user(&pool, email, "viewer").await;
+            let body = json!({"team": team}).to_string();
+            let res = send(&app, "PATCH", &format!("/api/users/{id}"), Some(&body)).await;
+            assert_eq!(res.status, 200, "{}", res.json);
+            id
+        }
+    };
+    let sales = team("sam@example.com", "sales").await;
+    let legal = team("lee@example.com", "legal").await;
+    let k = key(
+        &app,
+        &pool,
+        json!(["reviews:read", "reviews:write", "notes:read", "notes:write"]),
+    )
+    .await;
+    for slug in ["reviews", "notes"] {
+        let url = format!("/api/{slug}");
+        let res = send(
+            &k,
+            "POST",
+            &url,
+            Some(&json!({"reviewer": sales}).to_string()),
+        )
+        .await;
+        assert_problem(&res, 422);
+        assert_eq!(
+            errors(&res),
+            vec![("reviewer".into(), MISSING_LINK.into())],
+            "{slug}"
+        );
+        let res = send(
+            &k,
+            "POST",
+            &url,
+            Some(&json!({"reviewer": legal}).to_string()),
+        )
+        .await;
+        assert_eq!(res.status, 201, "{slug}: {}", res.json);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn profile_links_are_checked_on_every_account_write(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    filtered(&app, false).await;
+    users_with(
+        &app,
+        json!([{"name": "fav", "type": "relationship", "relationTo": "tags",
+                "filterOptions": {"state": {"equals": "live"}}}]),
+    )
+    .await;
+    let tag = |state: &'static str| {
+        let app = app.clone();
+        async move { create(&app, "/api/tags", json!({"state": state})).await["id"].clone() }
+    };
+    let (live, other, off) = (tag("live").await, tag("live").await, tag("off").await);
+    let account = |email: &str, fav: &Value| {
+        json!({"email": email, "name": "U", "password": common::PASSWORD, "fav": fav}).to_string()
+    };
+    let gone = json!("0199d5c4-0000-7000-8000-00000000000a");
+    for (i, fav) in [&off, &gone].into_iter().enumerate() {
+        let body = account(&format!("u{i}@example.com"), fav);
+        let res = send(&app, "POST", "/api/users", Some(&body)).await;
+        assert_problem(&res, 422);
+        assert_eq!(errors(&res), vec![("fav".into(), MISSING_LINK.into())]);
+    }
+    let body = account("ok@example.com", &live);
+    let res = send(&app, "POST", "/api/users", Some(&body)).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let me = format!("/api/users/{}", res.json["id"].as_str().unwrap());
+
+    // A change of profile, by an Admin or by its owner.
+    let res = send(&app, "PATCH", &me, Some(&json!({"fav": off}).to_string())).await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res), vec![("fav".into(), MISSING_LINK.into())]);
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let own = common::signed_in(anon, "ok@example.com").await;
+    // A viewer can't read tags, so even a live one is missing to them.
+    let res = send(&own, "PATCH", &me, Some(&json!({"fav": other}).to_string())).await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res), vec![("fav".into(), MISSING_LINK.into())]);
+}
