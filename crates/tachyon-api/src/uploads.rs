@@ -90,15 +90,7 @@ impl Incoming {
                 ));
             }
         };
-        if u.paste_url == PasteUrl::Off {
-            return Err(ApiError::BadRequest(
-                "this collection doesn't take URLs".into(),
-            ));
-        }
-        if raw.len() > MAX_URL {
-            return Err(at_url("this URL is too long".into()));
-        }
-        let url = Url::parse(&raw).map_err(|_| at_url("this isn't a URL".into()))?;
+        let url = pasted_url(&raw, u)?;
         let cap = u.filesize_limit.unwrap_or(state.media.max_file_size);
         let fetch = state.fetch.to_spool(&url, u, cap, &state.media.temp_dir);
         let fetched = match &limit {
@@ -123,7 +115,29 @@ impl Incoming {
     }
 }
 
+/// `raw` as a URL `u` may fetch: a 400 when `u` takes no URLs, a 422 at `file.url` when
+/// it's too long or isn't a URL. Nothing is fetched.
+fn pasted_url(raw: &str, u: &Upload) -> Result<Url, ApiError> {
+    if u.paste_url == PasteUrl::Off {
+        return Err(ApiError::BadRequest(
+            "this collection doesn't take URLs".into(),
+        ));
+    }
+    if raw.len() > MAX_URL {
+        return Err(at_url("this URL is too long".into()));
+    }
+    Url::parse(raw).map_err(|_| at_url("this isn't a URL".into()))
+}
+
 impl Incoming {
+    /// Whether this is a URL to fetch, once `pasted_url` has judged it, which needs no fetch.
+    pub(crate) fn pasted(&self, u: Option<&Upload>) -> Result<bool, ApiError> {
+        match (self, u) {
+            (Self::Url(raw, _), Some(u)) => pasted_url(raw, u).map(|_| true),
+            _ => Ok(false),
+        }
+    }
+
     /// The file checked and made what's stored (`check_and_process`), from wherever it
     /// comes: one put in storage by the client is claimed for the caller first, for
     /// `document` when it's an update's. Its name is settled in the write's own scope when

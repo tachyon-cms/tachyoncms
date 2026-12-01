@@ -39,8 +39,8 @@ use crate::populate::{
     link_targets, populate, prepare, prepare_kept, to_value, vouched_links,
 };
 use crate::uploads::{
-    Incoming, UploadBody, edit_of, edited, file_limit, file_writes, focal_moved, focal_of,
-    or_give_up, persist, require_file, scope_of, server_fields, settle_server_set, take_edits,
+    UploadBody, edit_of, edited, file_limit, file_writes, focal_moved, focal_of, or_give_up,
+    persist, require_file, scope_of, server_fields, settle_server_set, take_edits,
     taken_or_abandoned, with_fields,
 };
 use crate::{ApiError, AppState};
@@ -314,7 +314,13 @@ pub async fn create(
     };
     // A URL is fetched only for a write that could pass: judged first without what its file
     // sets, which no other field's rules depend on, and again with it below.
-    if matches!(file, Some(Incoming::Url(..))) {
+    // So a paste faulty both in its file and elsewhere is told the other fault first.
+    if let Some(f) = &file
+        && f.pasted(c.schema.upload.as_ref())?
+    {
+        // Every file sets these, whatever its bytes: their field rules refuse it unfetched.
+        let sets = json!({"filename": "", "mimeType": "", "filesize": 0});
+        access.writes(&c, &sets, Action::Create, None)?;
         check_links(&state, &access, &c, &judge(None)?, &Held::new()).await?;
     }
     // Decoded only once the write is allowed.
@@ -700,7 +706,11 @@ pub async fn update(
     };
     // A URL is fetched only for a write that could pass: judged first without what its file
     // sets, which no other field's rules depend on, and again with it below.
-    if matches!(file, Some(Incoming::Url(..))) {
+    // So a paste faulty both in its file and elsewhere is told the other fault first. The
+    // rules on what the file sets wait for it: only what differs from the stored file counts.
+    if let Some(f) = &file
+        && f.pasted(c.schema.upload.as_ref())?
+    {
         let (dry, own) = apply(&stored, None)?;
         let own = own.as_ref().unwrap_or(&dry);
         check_links(&state, &access, &c, own, &link_ids(&c, &stored)).await?;

@@ -1624,7 +1624,17 @@ async fn a_doomed_paste_never_fetches(pool: PgPool) {
             {"name": "count", "type": "number"},
             {"name": "ref", "type": "relationship", "relationTo": "images"},
             {"name": "secret", "type": "text",
+             "access": {"create": {"role": "admin"}, "update": {"role": "admin"}}},
+            {"name": "mimeType", "type": "text",
              "access": {"create": {"role": "admin"}, "update": {"role": "admin"}}}
+        ]}),
+    )
+    .await;
+    collection(
+        &app,
+        "nourls",
+        json!({"upload": {"pasteURL": false}, "fields": [
+            {"name": "alt", "type": "text"}, {"name": "count", "type": "number"}
         ]}),
     )
     .await;
@@ -1669,6 +1679,8 @@ async fn a_doomed_paste_never_fetches(pool: PgPool) {
             "/api/images",
             titled(json!({"secret": "x"})),
         ),
+        // Every file sets its type, which only an admin may write here.
+        (&editor, "POST", "/api/images", titled(json!({}))),
         (&app, "POST", "/api/images", titled(json!({"ref": missing}))),
         (&app, "POST", "/api/images", json!({"alt": "x"})),
         (&viewer, "POST", "/api/images", titled(json!({}))),
@@ -1695,6 +1707,29 @@ async fn a_doomed_paste_never_fetches(pool: PgPool) {
         assert_eq!(answer(&res), answer(&sent), "{method} {payload} in `_data`");
         assert_eq!(fetches(), 0, "{method} {payload} fetched its file");
     }
+    // What's wrong with the URL itself is still told before anything else.
+    let invalid = json!({"count": "many"});
+    let res = call(&app, "POST", "/api/nourls", Some(pasted(&url, "x"))).await;
+    let mut both = pasted(&url, "x");
+    both["count"] = "many".into();
+    let off = call(&app, "POST", "/api/nourls", Some(both)).await;
+    assert_problem(&off, 400);
+    assert_eq!(answer(&off), answer(&res));
+    for (raw, message) in [
+        (
+            format!("http://{addr}/{}", "a".repeat(8 * 1024)),
+            "this URL is too long",
+        ),
+        ("not a url".into(), "this isn't a URL"),
+    ] {
+        let mut both = titled(invalid.clone());
+        both["file"] = json!({"url": raw});
+        let res = call(&app, "POST", "/api/images", Some(both.clone())).await;
+        assert_eq!(at_url(&res), message);
+        let res = call(&app, "PATCH", &at, Some(both)).await;
+        assert_eq!(at_url(&res), message);
+    }
+    assert_eq!(fetches(), 0);
     // A paste that passes every check fetches its file once.
     let res = call(&app, "POST", "/api/images", Some(titled(pasted(&url, "x")))).await;
     assert_eq!(res.status, 201, "{}", res.json);
