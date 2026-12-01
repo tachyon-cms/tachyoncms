@@ -1230,3 +1230,181 @@ async fn a_new_filter_over_stored_links_that_dont_fit_needs_confirmation(pool: P
     let res = put_schema(&app, "posts", schema, true).await;
     assert_eq!(res.status, 200, "{}", res.json);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_filter_can_lose_no_field_it_names(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let schema = linked_off(&app).await;
+    assert_eq!(put_schema(&app, "posts", schema, true).await.status, 200);
+    let renamed = json!({"schema": {"slug": "tags", "fields": [{"name": "phase", "type": "text"}]},
+                         "renames": {"state": "phase"}, "confirm": true});
+    let dropped = json!({"schema": {"slug": "tags", "fields": []}, "confirm": true});
+    for body in [renamed, dropped] {
+        let res = send(
+            &app,
+            "PUT",
+            "/api/admin/collections/tags",
+            Some(&body.to_string()),
+        )
+        .await;
+        assert_problem(&res, 422);
+        let message = res.json["errors"][0]["message"].as_str().unwrap();
+        assert!(
+            message.contains("this change would break posts")
+                && message.contains("fields.tag.filterOptions"),
+            "{}",
+            res.json
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn filtered_relationships_in_drafts_versions_groups_lists_and_globals(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    create(
+        &app,
+        "/api/admin/collections",
+        json!({"slug": "tags", "fields": [{"name": "state", "type": "text"}]}),
+    )
+    .await;
+    let live = json!({"state": {"equals": "live"}});
+    let tag = json!({"name": "tag", "type": "relationship", "relationTo": "tags",
+                     "filterOptions": live});
+    create(
+        &app,
+        "/api/admin/collections",
+        json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text"},
+            tag,
+            {"name": "g", "type": "group", "fields": [tag]},
+            {"name": "rows", "type": "array", "fields": [tag]}
+        ]}),
+    )
+    .await;
+    create(
+        &app,
+        "/api/admin/collections",
+        json!({"slug": "site", "kind": "global", "fields": [tag]}),
+    )
+    .await;
+    let new_tag = |state: &'static str| {
+        let app = app.clone();
+        async move { create(&app, "/api/tags", json!({"state": state})).await["id"].clone() }
+    };
+    let (a, b, off) = (
+        new_tag("live").await,
+        new_tag("live").await,
+        new_tag("off").await,
+    );
+    let missing = |path: &str| vec![(path.to_owned(), MISSING_LINK.to_owned())];
+
+    let post = create(
+        &app,
+        "/api/posts",
+        json!({"tag": a, "g": {"tag": a}, "rows": [{"tag": a}]}),
+    )
+    .await;
+    let url = format!("/api/posts/{}", post["id"].as_str().unwrap());
+    let send_json = |method: &'static str, url: String, body: Value| {
+        let app = app.clone();
+        async move { send(&app, method, &url, Some(&body.to_string())).await }
+    };
+    let res = send_json("POST", format!("{url}/publish"), json!({})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+
+    // Nested in a group and in a list row.
+    let res = send_json("PATCH", url.clone(), json!({"g": {"tag": off}})).await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res), missing("g.tag"));
+    let res = send_json(
+        "PATCH",
+        url.clone(),
+        json!({"rows": [{"tag": a}, {"tag": off}]}),
+    )
+    .await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res), missing("rows.1.tag"));
+    // A draft save: a new post on a drafts collection is a draft, and a PATCH writes the draft.
+    let res = send_json("POST", "/api/posts".into(), json!({"tag": off})).await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res), missing("tag"));
+
+    // A version linking `a` restored once `a` no longer fits.
+    let res = send_json(
+        "PATCH",
+        url.clone(),
+        json!({"tag": b, "g": {"tag": b}, "rows": []}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = send_json(
+        "PATCH",
+        format!("/api/tags/{}", a.as_str().unwrap()),
+        json!({"state": "off"}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // A write that doesn't send a field leaves its stored links unchecked.
+    let res = send_json("PATCH", url.clone(), json!({"title": "Hi"})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let versions = send(&app, "GET", &format!("{url}/versions"), None)
+        .await
+        .json;
+    let first = versions["docs"].as_array().unwrap().last().unwrap()["id"].clone();
+    let restore = format!("{url}/versions/{}/restore", first.as_str().unwrap());
+    let res = send_json("POST", restore, json!({})).await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["errors"][0]["path"], "tag", "{}", res.json);
+
+    // A global.
+    let res = send_json("PATCH", "/api/globals/site".into(), json!({"tag": off})).await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res), missing("tag"));
+    let res = send_json("PATCH", "/api/globals/site".into(), json!({"tag": b})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}
+
+/// What a filter tests is the schema's to choose, as a join's `where` is, so it may test a
+/// field the person linking can't read; whether the link is accepted then says whether it
+/// matched.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_filter_may_test_a_field_the_caller_cant_read(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    create(
+        &app,
+        "/api/admin/collections",
+        json!({"slug": "tags", "access": {"read": true}, "fields": [
+            {"name": "secret", "type": "text", "access": {"read": {"role": ["admin"]}}}
+        ]}),
+    )
+    .await;
+    create(
+        &app,
+        "/api/admin/collections",
+        json!({"slug": "posts", "fields": [
+            {"name": "tag", "type": "relationship", "relationTo": "tags",
+             "filterOptions": {"secret": {"equals": "yes"}}}
+        ]}),
+    )
+    .await;
+    let yes = create(&app, "/api/tags", json!({"secret": "yes"})).await["id"].clone();
+    let no = create(&app, "/api/tags", json!({"secret": "no"})).await["id"].clone();
+    let editor = common::app_as(&pool, "ed@example.com", "editor").await;
+    let res = send(
+        &editor,
+        "POST",
+        "/api/posts",
+        Some(&json!({"tag": no}).to_string()),
+    )
+    .await;
+    assert_problem(&res, 422);
+    assert_eq!(errors(&res), vec![("tag".into(), MISSING_LINK.into())]);
+    let res = send(
+        &editor,
+        "POST",
+        "/api/posts",
+        Some(&json!({"tag": yes}).to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+}

@@ -278,7 +278,7 @@ fn filter_or_none<'de, D: serde::Deserializer<'de>>(
         Value::Null => Ok(None),
         Value::Object(o) => Ok(Some(o)),
         _ => Err(serde::de::Error::custom(
-            "filterOptions must be an object like {\"mimeType\": {\"like\": \"image\"}}",
+            "filterOptions must be an object of conditions, like {\"category\": {\"equals\": \"news\"}}",
         )),
     }
 }
@@ -4912,7 +4912,7 @@ mod tests {
         let e = serde_json::from_value::<CollectionSchema>(raw.clone()).unwrap_err();
         assert_eq!(
             explain_parse_error(&raw, &e),
-            "field `c`: filterOptions must be an object like {\"mimeType\": {\"like\": \"image\"}}"
+            "field `c`: filterOptions must be an object of conditions, like {\"category\": {\"equals\": \"news\"}}"
         );
     }
 
@@ -5014,7 +5014,7 @@ mod tests {
         assert!(
             bad.unwrap_err()
                 .to_string()
-                .contains("filterOptions must be an object")
+                .contains("filterOptions must be an object of conditions, like {\"category\"")
         );
     }
 

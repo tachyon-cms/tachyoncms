@@ -971,4 +971,35 @@ async fn a_new_filter_over_stored_files_that_dont_fit_needs_confirmation(pool: P
     assert_problem(&put_posts(false).await, 409);
     let res = put_posts(true).await;
     assert_eq!(res.status, 200, "{}", res.json);
+
+    // A filter that names a field of the target keeps it there.
+    let named = json!({"schema": {"slug": "posts", "fields": [
+        {"name": "cover", "type": "upload", "relationTo": "media",
+         "filterOptions": {"alt": {"exists": true}}}
+    ]}, "confirm": true});
+    let res = send(
+        &app,
+        "PUT",
+        "/api/admin/collections/posts",
+        Some(&named.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let dropped =
+        json!({"schema": {"slug": "media", "upload": true, "fields": []}, "confirm": true});
+    let res = send(
+        &app,
+        "PUT",
+        "/api/admin/collections/media",
+        Some(&dropped.to_string()),
+    )
+    .await;
+    assert_problem(&res, 422);
+    let message = res.json["errors"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("this change would break posts")
+            && message.contains("fields.cover.filterOptions"),
+        "{}",
+        res.json
+    );
 }
