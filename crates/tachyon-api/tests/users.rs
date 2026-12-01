@@ -1150,3 +1150,122 @@ async fn a_default_team_is_handed_out_like_a_sent_one(pool: PgPool) {
     .await;
     assert_eq!(res.status, 201, "{}", res.json);
 }
+
+/// One user read the way the list reads each user: `depth`, `select` and `format` shape
+/// it alike, a field the caller can't read is hidden alike, and an unknown parameter is
+/// refused alike.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn one_user_reads_as_the_list_reads_them(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let role = json!({"slug": "helper", "name": "helper",
+                      "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let users = json!({"schema": {"slug": "users", "fields": [
+        {"name": "name", "type": "text", "required": true},
+        {"name": "mentor", "type": "relationship", "relationTo": "users"},
+        {"name": "secret", "type": "text", "access": {"read": {"role": "admin"}}}
+    ]}});
+    let res = send(
+        &admin,
+        "PUT",
+        "/api/admin/collections/users",
+        Some(&users.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let mut mentor = serde_json::Value::Null;
+    let mut ids = Vec::new();
+    for name in ["c", "b", "a"] {
+        let body = json!({"email": format!("{name}@example.com"), "name": name,
+            "password": PASSWORD, "role": "viewer", "secret": name, "mentor": mentor});
+        let res = send(&admin, "POST", "/api/users", Some(&body.to_string())).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+        mentor = res.json["id"].clone();
+        ids.push(mentor.as_str().unwrap().to_owned());
+    }
+    let (c, b, a) = (&ids[0], &ids[1], &ids[2]);
+    let hal = app_as(&pool, "hal@example.com", "helper").await;
+    let queries = [
+        "depth=0",
+        "depth=1",
+        "depth=2",
+        "select[name]=true",
+        "select[secret]=true",
+        "select[mentor]=true&depth=1",
+        "format=text",
+        "draft=true",
+        "draft=false",
+        "populate[users][name]=true&depth=1",
+        "joins=false",
+        "nope=1",
+    ];
+    for (who, app) in [("admin", &admin), ("helper", &hal)] {
+        for q in queries {
+            let one = send(app, "GET", &format!("/api/users/{a}?{q}"), None).await;
+            let list = send(
+                app,
+                "GET",
+                &format!("/api/users?where[id][equals]={a}&{q}"),
+                None,
+            )
+            .await;
+            assert_eq!(one.status, list.status, "{who} {q}: {}", one.json);
+            if list.status == 200 {
+                assert_eq!(one.json, list.json["docs"][0], "{who} {q}");
+            } else {
+                assert_eq!(one.json["detail"], list.json["detail"], "{who} {q}");
+            }
+        }
+    }
+    let read = |app: &axum::Router, q: &str| {
+        let (app, url) = (app.clone(), format!("/api/users/{a}?{q}"));
+        async move { send(&app, "GET", &url, None).await }
+    };
+    let res = read(&admin, "depth=0").await;
+    assert_eq!(res.json["mentor"], json!(b), "{}", res.json);
+    assert_eq!(res.json["secret"], "a");
+    let res = read(&admin, "depth=1").await;
+    assert_eq!(res.json["mentor"]["name"], "b", "{}", res.json);
+    assert_eq!(res.json["mentor"]["mentor"], json!(c));
+    // An account's email and role are its own: a linked user never carries them.
+    let list = send(
+        &admin,
+        "GET",
+        &format!("/api/users?where[id][equals]={a}&depth=1"),
+        None,
+    )
+    .await;
+    for doc in [&res.json, &list.json["docs"][0]] {
+        assert_eq!(doc["email"], "a@example.com", "{doc}");
+        assert!(doc["mentor"].get("email").is_none(), "{doc}");
+        assert!(doc["mentor"].get("role").is_none(), "{doc}");
+    }
+    let res = read(&admin, "depth=2").await;
+    assert_eq!(res.json["mentor"]["mentor"]["name"], "c", "{}", res.json);
+    let res = read(&hal, "depth=1").await;
+    assert_eq!(res.json["mentor"]["name"], "b", "{}", res.json);
+    assert!(res.json.get("secret").is_none(), "{}", res.json);
+    assert!(res.json["mentor"].get("secret").is_none(), "{}", res.json);
+    let res = read(&admin, "select[name]=true").await;
+    assert_eq!(res.json["name"], "a", "{}", res.json);
+    assert!(res.json.get("mentor").is_none(), "{}", res.json);
+    assert_eq!(res.json["email"], "a@example.com");
+    assert_problem(&read(&hal, "select[secret]=true").await, 400);
+    assert_problem(&read(&admin, "nope=1").await, 400);
+
+    // Their own account reads as a list entry of it shows it; anyone else's, not at all.
+    let viv = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "a@example.com",
+    )
+    .await;
+    let res = read(&viv, "depth=2").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["mentor"]["mentor"]["name"], "c", "{}", res.json);
+    assert!(res.json.get("secret").is_none(), "{}", res.json);
+    assert_eq!(res.json, read(&hal, "depth=2").await.json);
+    assert_problem(&read(&viv, "select[secret]=true").await, 400);
+    let theirs = send(&viv, "GET", &format!("/api/users/{b}?depth=1"), None).await;
+    assert_problem(&theirs, 403);
+}

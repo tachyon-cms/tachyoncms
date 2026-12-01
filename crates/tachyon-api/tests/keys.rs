@@ -114,7 +114,7 @@ async fn scopes_narrow_what_a_key_can_do(pool: PgPool) {
         201
     );
 
-    // A key can't make keys, and only an Admin can grant the admin scope.
+    // A key can't make keys, and only a role that manages users can grant the admin scope.
     let res = with_key(
         &anon,
         &writer,
@@ -125,9 +125,11 @@ async fn scopes_narrow_what_a_key_can_do(pool: PgPool) {
     .await;
     assert_problem(&res, 403);
     let editor = app_as(&pool, "e@example.com", "editor").await;
-    assert_problem(
-        &make_key(&editor, json!({"name": "k", "scopes": ["admin"]})).await,
-        403,
+    let res = make_key(&editor, json!({"name": "k", "scopes": ["admin"]})).await;
+    assert_problem(&res, 403);
+    assert_eq!(
+        res.json["detail"],
+        "Only a role that can manage users can make a key with the admin scope."
     );
     assert_eq!(
         make_key(&editor, json!({"name": "k", "scopes": ["*:write"]}))
