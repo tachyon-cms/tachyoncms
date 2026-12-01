@@ -1408,3 +1408,112 @@ async fn a_filter_may_test_a_field_the_caller_cant_read(pool: PgPool) {
     .await;
     assert_eq!(res.status, 201, "{}", res.json);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn renaming_a_field_and_the_filter_naming_it_together_needs_no_confirmation(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let posts = |name: &str| {
+        json!({"slug": "posts", "fields": [
+            {"name": name, "type": "text"},
+            {"name": "related", "type": "relationship", "relationTo": "posts",
+             "filterOptions": {name: {"equals": "Live"}}}
+        ]})
+    };
+    create(&app, "/api/admin/collections", posts("title")).await;
+    let live = create(&app, "/api/posts", json!({"title": "Live"})).await["id"].clone();
+    create(&app, "/api/posts", json!({"title": "Two", "related": live})).await;
+    let body = json!({"schema": posts("heading"), "renames": {"title": "heading"}});
+    let res = send(
+        &app,
+        "POST",
+        "/api/admin/collections/posts/preview",
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["invalid"], 0, "{}", res.json);
+    assert_eq!(res.json["needsConfirmation"], false, "{}", res.json);
+    let res = send(
+        &app,
+        "PUT",
+        "/api/admin/collections/posts",
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_filter_counts_each_misfit_link_where_it_sits(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    for slug in ["tags", "topics"] {
+        create(
+            &app,
+            "/api/admin/collections",
+            json!({"slug": slug, "fields": [{"name": "state", "type": "text"}]}),
+        )
+        .await;
+    }
+    let posts = |filter: Value| {
+        let tag = json!({"name": "tag", "type": "relationship", "relationTo": "tags",
+                         "filterOptions": filter});
+        json!({"slug": "posts", "fields": [
+            {"name": "about", "type": "relationship", "relationTo": ["tags", "topics"],
+             "hasMany": true, "filterOptions": filter},
+            {"name": "g", "type": "group", "fields": [tag]},
+            {"name": "rows", "type": "array", "fields": [tag]}
+        ]})
+    };
+    create(&app, "/api/admin/collections", posts(Value::Null)).await;
+    let doc = |slug: &'static str, state: &'static str| {
+        let app = app.clone();
+        async move { create(&app, &format!("/api/{slug}"), json!({"state": state})).await["id"].clone() }
+    };
+    let (tag, topic) = (doc("tags", "live").await, doc("topics", "off").await);
+    let (off, gone) = (doc("tags", "off").await, doc("tags", "off").await);
+    let about = create(
+        &app,
+        "/api/posts",
+        json!({"about": [{"relationTo": "tags", "value": tag},
+                         {"relationTo": "topics", "value": topic}]}),
+    )
+    .await["id"]
+        .clone();
+    let rows = create(
+        &app,
+        "/api/posts",
+        json!({"rows": [{"tag": tag}, {"tag": off}]}),
+    )
+    .await["id"]
+        .clone();
+    create(&app, "/api/posts", json!({"g": {"tag": gone}})).await;
+    // A target trashed since: publishing refuses the link anyway, as missing.
+    sqlx::query("UPDATE documents SET deleted_at = now() WHERE id = $1::uuid")
+        .bind(gone.as_str().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let body = json!({"schema": posts(json!({"state": {"equals": "live"}}))}).to_string();
+    let res = send(
+        &app,
+        "POST",
+        "/api/admin/collections/posts/preview",
+        Some(&body),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["invalid"], 2, "{}", res.json);
+    let mut found: Vec<(Value, Value)> = res.json["examples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["id"].clone(), e["errors"].clone()))
+        .collect();
+    found.sort_by_key(|(id, _)| id.to_string());
+    let missing = |path: &str| json!([{"path": path, "message": MISSING_LINK}]);
+    assert_eq!(
+        found,
+        vec![(about, missing("about.1")), (rows, missing("rows.1.tag"))]
+    );
+}

@@ -17,7 +17,9 @@ use serde_json::{Map, Value};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 use tachyon_core::access::check_rules;
-use tachyon_core::diff::{Change, LinkChange, Renames, SchemaDiff, diff, migrate_document, relink};
+use tachyon_core::diff::{
+    Change, LinkChange, Renames, SchemaDiff, diff, filter_before_renames, migrate_document, relink,
+};
 use tachyon_core::query::{Readable, parse_filter_with};
 use tachyon_core::validate::Mode;
 use tachyon_core::validate::RelationRef;
@@ -1057,6 +1059,11 @@ async fn run_in(
     }
 
     // Pass 1: what would happen to every live document.
+    let renamed: Renamed = parts
+        .iter()
+        .filter(|p| !p.renames.is_empty())
+        .map(|p| (p.slug.as_str(), (&p.old, &p.renames)))
+        .collect();
     let mut previews = Vec::new();
     for part in &parts {
         if write.is_some() {
@@ -1072,7 +1079,7 @@ async fn run_in(
             true => own(&part.slug, e),
             false => breaks(&part.slug, e),
         })?;
-        previews.push(scan(&mut *tx, part, changes, &lookup, &targets).await?);
+        previews.push(scan(&mut *tx, part, changes, &lookup, &targets, &renamed).await?);
     }
     let stored_differs: Vec<bool> = current
         .iter()
@@ -1283,13 +1290,15 @@ async fn run_in(
 
 /// Pass 1 for one part: what its diff would do to every live document.
 /// `lookup` and `targets` give every collection after the change, by slug: its schema and
-/// its ID, to check stored links against new `filterOptions`.
+/// its ID, to check stored links against new `filterOptions`; `renamed`, the parts of the
+/// change that rename fields.
 async fn scan(
     conn: &mut PgConnection,
     part: &Part,
     changes: SchemaDiff,
     lookup: &(dyn Fn(&str) -> Option<CollectionSchema> + Sync),
     targets: &HashMap<String, Uuid>,
+    renamed: &Renamed<'_>,
 ) -> Result<Preview, ChangeError> {
     let (old, new) = (&part.old, &part.new);
     let mut p = Preview {
@@ -1347,7 +1356,7 @@ async fn scan(
                 }
             }
         }
-        for (i, at) in unfit(&mut *conn, filtered, lookup, targets).await? {
+        for (i, at) in unfit(&mut *conn, filtered, lookup, targets, renamed).await? {
             checked[i].1.push(FieldError {
                 path: at,
                 message: crate::documents::MISSING_LINK.into(),
@@ -1383,6 +1392,10 @@ async fn scan(
 /// A link, tagged with its document's place in a batch.
 type Tagged = (usize, RelationRef);
 
+/// The parts of a change that rename fields, by slug: each one's schema before the change
+/// and its renames.
+type Renamed<'a> = HashMap<&'a str, (&'a CollectionSchema, &'a Renames)>;
+
 /// Of `links`, each tagged with its document's place in a batch, the published documents
 /// that don't match their field's `filterOptions`, read as publishing reads them with no
 /// caller's rules: each one's tag and where its document names it. A link to a document
@@ -1392,6 +1405,7 @@ async fn unfit(
     links: Vec<Tagged>,
     lookup: &(dyn Fn(&str) -> Option<CollectionSchema> + Sync),
     targets: &HashMap<String, Uuid>,
+    renamed: &Renamed<'_>,
 ) -> Result<Vec<(usize, String)>, DbError> {
     // One group per filter and target collection, a handful per schema.
     let mut groups: Vec<(Map<String, Value>, String, Vec<Tagged>)> = Vec::new();
@@ -1413,9 +1427,15 @@ async fn unfit(
             continue;
         };
         let reach = |s: &str| lookup(s).filter(|s| s.kind == CollectionKind::Collection);
+        // The stored rows still hold the names a target this change renames had before,
+        // so the filter runs as written for those.
+        let (fields, filter) = match renamed.get(slug.as_str()) {
+            Some((old, renames)) => (old.data(), filter_before_renames(renames, &filter)),
+            None => (target.data(), filter),
+        };
         // Checked against the target's fields when the schema was; one that doesn't parse
-        // matches nothing.
-        let parsed = parse_filter_with(target.data(), &Value::Object(filter), &reach).ok();
+        // (naming a field the change adds to a renamed target) matches nothing.
+        let parsed = parse_filter_with(fields, &Value::Object(filter), &reach).ok();
         let read = HashMap::from([(*id, Readable::published(None))]);
         let ids: Vec<Uuid> = links.iter().map(|(_, r)| r.id).collect();
         let found = |docs: Vec<(Uuid, crate::documents::Document)>| -> HashSet<Uuid> {
