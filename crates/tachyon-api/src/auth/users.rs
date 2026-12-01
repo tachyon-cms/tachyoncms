@@ -22,11 +22,11 @@ use super::principal::Principal;
 use super::routes::{check_attempt, check_new_password, user_json};
 use super::{actor, authorize};
 use crate::access::{Access, Reach, caller_of, hide_errors, refuse_fields, validate_as};
-use crate::documents::{any_collection, json_body, unique_error};
-use crate::params::{Format, format_param};
+use crate::documents::{any_collection, json_body, read_shaped, unique_error};
+use crate::params::read_params;
 use crate::populate::{
-    Sent, Shapes, Unseen, check_links, filtered_links, from_markdown, link_ids, link_targets,
-    populate, prepare, prepare_kept, vouched_links,
+    Sent, Unseen, check_links, filtered_links, from_markdown, link_ids, link_targets, prepare,
+    prepare_kept, vouched_links,
 };
 use crate::{ApiError, AppState};
 
@@ -433,9 +433,9 @@ pub(crate) async fn list(
     Ok(Json(body))
 }
 
-/// A user's account and profile. `format` renders the profile's rich text, as it does for
-/// any other document.
-// ponytail: only `format`; depth and select on this route are in the backlog.
+/// A user's account and profile, read as the list reads each one: `depth`, `select`,
+/// `format` and the rest of a single read's parameters apply as for any other document,
+/// and so does the collection's read rule. Your own account you may always read.
 pub(crate) async fn get(
     State(state): State<AppState>,
     principal: Principal,
@@ -444,25 +444,25 @@ pub(crate) async fn get(
 ) -> Result<Json<Value>, ApiError> {
     let id = user_id(path)?;
     self_or_admin(&principal, id)?;
-    let format = format_param(raw.as_deref())?;
-    let value = user_json(&state, id, &caller_of(&principal)).await?;
-    if format == Format::Json {
-        return Ok(Json(value));
-    }
-    // Depth 0: nothing is populated, but rich text renders through the same path, reading
-    // its links as this caller may.
+    let own = principal.require()?.user_id == id;
     let users = any_collection(&state, auth::USERS)?;
     let access = Access::new(&state, principal, Reach::From(&users)).await?;
-    let mut rendered = populate(
-        &state,
-        &access,
-        vec![(value, users)],
-        0,
-        &Shapes::new(),
-        format,
-    )
-    .await?;
-    Ok(Json(rendered.remove(0)))
+    if !own {
+        access.permit(Action::Read, &users)?;
+    }
+    let p = read_params(raw.as_deref(), &users, &access)?;
+    let account = auth::account(&state.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let doc = if own {
+        documents::get(&state.pool, users.id, id, DocCopy::Published).await?
+    } else {
+        access.read_one(&state.pool, &users, id).await?
+    };
+    let mut value = read_shaped(&state, &access, users, &doc, &p).await?;
+    value["email"] = account.email.into();
+    value["role"] = account.role.into();
+    Ok(Json(value))
 }
 
 fn user_id(path: Result<Path<String>, PathRejection>) -> Result<Uuid, ApiError> {

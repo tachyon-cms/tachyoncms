@@ -14,7 +14,7 @@ use tachyon_core::access::{Caller, field_allows};
 use tachyon_core::auth::Action;
 use tachyon_core::query::ValueKind;
 use tachyon_core::select::{Select, project};
-use tachyon_core::validate::Mode;
+use tachyon_core::validate::{Mode, fill_caller};
 use tachyon_core::{CollectionKind, Field, FieldError, merged};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
@@ -31,8 +31,8 @@ use crate::folders;
 use crate::joins::fill_joins;
 use crate::media_jobs::queue_sizes;
 use crate::params::{
-    Format, Joins, create_params, list_params, move_params, no_params, page_params, read_params,
-    update_params,
+    Format, Joins, ReadParams, create_params, list_params, move_params, no_params, page_params,
+    read_params, update_params,
 };
 use crate::populate::{
     Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown, link_ids,
@@ -297,8 +297,33 @@ pub async fn create(
     require_file(&c, file.is_some())?;
     from_markdown(&state, &access, &c, &mut body, None).await?;
     access.writes(&c, &body, Action::Create, None)?;
+    // Only once the client's own fields pass, so a `$user.id` field is never theirs to send.
+    fill_caller(c.schema.data(), &mut body, access.user_id());
     if file.is_some() {
         unknown_first(&access, &c, &body, None)?;
+    }
+    let targets = link_targets(&state, &c).await?;
+    // Checked as the document will be, with the server-set fields `fields` (the file's).
+    let judge = |fields: Option<&Map<String, Value>>| {
+        // The file is written too: field rules on what it sets apply to it.
+        access.writes(&c, &file_writes(fields, None), Action::Create, None)?;
+        let input = with_fields(&body, fields);
+        access
+            .validate(&c, mode_for(copy), &input, None)
+            .map_err(ApiError::Validation)
+            .and_then(|data| prepare(&targets, &c, data, None))
+            .map_err(|e| hide(e, &input))
+    };
+    // A URL is fetched only for a write that could pass: judged first without what its file
+    // sets, which no other field's rules depend on, and again with it below.
+    // So a paste faulty both in its file and elsewhere is told the other fault first.
+    if let Some(f) = &file
+        && f.pasted(c.schema.upload.as_ref())?
+    {
+        // Every file sets these, whatever its bytes: their field rules refuse it unfetched.
+        let sets = json!({"filename": "", "mimeType": "", "filesize": 0});
+        access.writes(&c, &sets, Action::Create, None)?;
+        check_links(&state, &access, &c, &judge(None)?, &Held::new()).await?;
     }
     // Decoded only once the write is allowed.
     let checked = match (&c.schema.upload, file) {
@@ -308,17 +333,9 @@ pub async fn create(
     // A file a client put in storage, claimed above, is given up if the write is refused.
     let claimed = checked.as_ref().and_then(|(_, f)| f.claimed());
     let written = async {
-        let targets = link_targets(&state, &c).await?;
-        // Checked as the document will be, server-set fields and all, before anything is stored.
+        // Judged with what the file sets before anything is stored.
         let would = checked.as_ref().map(|(u, f)| server_fields(u, f, &f.name));
-        // The file is written too: field rules on what it sets apply to it.
-        access.writes(&c, &file_writes(would.as_ref(), None), Action::Create, None)?;
-        let input = with_fields(&body, would.as_ref());
-        let mut prepared = access
-            .validate(&c, mode_for(copy), &input, None)
-            .map_err(ApiError::Validation)
-            .and_then(|data| prepare(&targets, &c, data, None))
-            .map_err(|e| hide(e, &input))?;
+        let mut prepared = judge(would.as_ref())?;
         check_links(&state, &access, &c, &prepared, &Held::new()).await?;
         let stored = match &checked {
             Some((u, f)) => {
@@ -456,13 +473,25 @@ pub async fn get(
     let c = collection(&state, &slug)?;
     let p = read_params(raw.as_deref(), &c, &access)?;
     let doc = access.read_one(&state.pool, &c, id).await?;
-    let mut value = to_value(&doc)?;
+    Ok(Json(read_shaped(&state, &access, c, &doc, &p).await?))
+}
+
+/// `doc` of `c` as a single read gives it: what the caller can't read stripped, then
+/// joined, cut down and populated as `p` asks.
+pub(crate) async fn read_shaped(
+    state: &AppState,
+    access: &Access,
+    c: Arc<Collection>,
+    doc: &Document,
+    p: &ReadParams,
+) -> Result<Value, ApiError> {
+    let mut value = to_value(doc)?;
     access.strip(&c, &mut value);
     let mut items = vec![(value, c)];
-    fill_virtuals(&state, &access, &mut items, p.select.as_ref()).await?;
+    fill_virtuals(state, access, &mut items, p.select.as_ref()).await?;
     fill_joins(
-        &state,
-        &access,
+        state,
+        access,
         &mut items,
         p.select.as_ref(),
         &p.joins,
@@ -473,18 +502,16 @@ pub async fn get(
     .await?;
     let (value, c) = items.remove(0);
     let value = shaped(value, p.select.as_ref());
-    Ok(Json(
-        populate(
-            &state,
-            &access,
-            vec![(value, c)],
-            p.depth,
-            &p.populate,
-            p.format,
-        )
-        .await?
-        .remove(0),
-    ))
+    Ok(populate(
+        state,
+        access,
+        vec![(value, c)],
+        p.depth,
+        &p.populate,
+        p.format,
+    )
+    .await?
+    .remove(0))
 }
 
 /// What a read gives beside the fields, taken out of `sent`, so a read written back unchanged
@@ -664,6 +691,42 @@ pub async fn update(
     if file.is_some() || edit.is_some() {
         unknown_first(&access, &c, &patch, Some(&stored))?;
     }
+    let targets = link_targets(&state, &c).await?;
+    // Validated with the server-set fields the file brings; those are written in after, as
+    // they are, `null`s included.
+    let apply = |current: &Map<String, Value>, fields: Option<&Map<String, Value>>| {
+        settle(current)?;
+        access.writes(&c, &patch, Action::Update, Some(&unseen.seen(&c, current)))?;
+        // A new file writes what it sets: the field rules judge what changes. The dry run
+        // judges the name as sent, this run the one `reserve` numbered, which only it knows;
+        // a refusal here gives up what was stored.
+        let file = file_writes(fields, Some(current));
+        access.writes(&c, &file, Action::Update, Some(current))?;
+        let input = with_fields(&patch, fields);
+        // Put back after validation, so an error's path is the same whether or not the
+        // text held anything the caller can't read.
+        let (mut next, own) = access
+            .validate(&c, mode_for(copy), &input, Some(current))
+            .map_err(ApiError::Validation)
+            .and_then(|data| prepare_kept(&targets, &c, data, &unseen, Some(current)))
+            .map_err(|e| {
+                let doc = merged(c.schema.data(), &input, Some(current));
+                access.hide(&c, e, Some(&doc))
+            })?;
+        next.data.extend(fields.cloned().unwrap_or_default());
+        Ok::<_, ApiError>((next, own))
+    };
+    // A URL is fetched only for a write that could pass: judged first without what its file
+    // sets, which no other field's rules depend on, and again with it below.
+    // So a paste faulty both in its file and elsewhere is told the other fault first. The
+    // rules on what the file sets wait for it: only what differs from the stored file counts.
+    if let Some(f) = &file
+        && f.pasted(c.schema.upload.as_ref())?
+    {
+        let (dry, own) = apply(&stored, None)?;
+        let own = own.as_ref().unwrap_or(&dry);
+        check_links(&state, &access, &c, own, &link_ids(&c, &stored)).await?;
+    }
     // Decoded only once the write is allowed. An edit makes its new file as a replacement
     // would arrive, and goes the same way from here.
     let checked = match (&c.schema.upload, file, &edit) {
@@ -678,31 +741,6 @@ pub async fn update(
     // A file a client put in storage, claimed above, is given up if the write is refused.
     let claimed = checked.as_ref().and_then(|(_, f)| f.claimed());
     let written = async {
-        let targets = link_targets(&state, &c).await?;
-        // Validated with the server-set fields the file brings; those are written in after, as
-        // they are, `null`s included.
-        let apply = |current: &Map<String, Value>, fields: Option<&Map<String, Value>>| {
-            settle(current)?;
-            access.writes(&c, &patch, Action::Update, Some(&unseen.seen(&c, current)))?;
-            // A new file writes what it sets: the field rules judge what changes. The dry run
-            // judges the name as sent, this run the one `reserve` numbered, which only it knows;
-            // a refusal here gives up what was stored.
-            let file = file_writes(fields, Some(current));
-            access.writes(&c, &file, Action::Update, Some(current))?;
-            let input = with_fields(&patch, fields);
-            // Put back after validation, so an error's path is the same whether or not the
-            // text held anything the caller can't read.
-            let (mut next, own) = access
-                .validate(&c, mode_for(copy), &input, Some(current))
-                .map_err(ApiError::Validation)
-                .and_then(|data| prepare_kept(&targets, &c, data, &unseen, Some(current)))
-                .map_err(|e| {
-                    let doc = merged(c.schema.data(), &input, Some(current));
-                    access.hide(&c, e, Some(&doc))
-                })?;
-            next.data.extend(fields.cloned().unwrap_or_default());
-            Ok::<_, ApiError>((next, own))
-        };
         let would = checked.as_ref().map(|(u, f)| server_fields(u, f, &f.name));
         // Links the patch adds are checked against the stored document, then again against the
         // locked one, in case it changed in between.

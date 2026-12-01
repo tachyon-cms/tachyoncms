@@ -380,6 +380,35 @@ async fn instructions_shape_and_rights(pool: PgPool) {
     assert!(file_states(&pool, "local").await.is_empty());
 }
 
+/// A `$user.id` default names whoever makes the document from a file they put in the bucket.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn client_upload_names_whoever_makes_it(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    let author = json!({"name": "author", "type": "relationship", "relationTo": "users",
+                        "default": "$user.id", "access": {"create": false, "update": false}});
+    collection(
+        &app,
+        "media",
+        json!({"fields": [{"name": "alt", "type": "text"}, author]}),
+    )
+    .await;
+    let ann_id = add_user(&pool, "ann@example.com", "author").await;
+    let ann = signed_in(router(&pool, &d).await, "ann@example.com").await;
+    let image = png(3, 2);
+    let res = instructions(&ann, "media", "a.png", "image/png", image.len() as u64).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let file = put_to(&d.bucket, &res.json, &image);
+    let doc = ok(
+        &ann,
+        "POST",
+        "/api/media",
+        json!({"file": file, "alt": "x"}),
+    )
+    .await;
+    assert_eq!(doc["author"]["id"], json!(ann_id.to_string()), "{doc}");
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn client_upload_creates_a_document(pool: PgPool) {
     let d = dirs();

@@ -190,12 +190,18 @@ Here's a blog where everyone reads what's published and authors also read their 
     {"name": "title", "type": "text", "required": true},
     {"name": "published", "type": "checkbox"},
     {"name": "author", "type": "relationship", "relationTo": "users",
-     "access": {"update": {"role": "admin"}}}
+     "default": "$user.id", "access": {"create": false, "update": false}}
   ]
 }
 ```
 
-A rule replaces the role defaults for the action it covers, and only that action. Here only `read` has a rule, so the table above still decides `create`, `update` and `delete`: an Author changes only what they created, which the server records itself. The read rule binds Editors too, so they now see only published posts and their own drafts; add `{"role": "editor"}` to its `or` to keep them reading everything. Don't swap the creator check for an `update` rule on `author`: `author` is whatever the client sends, and a create rule can't compare it with the caller, so anyone could name someone else as a post's author. The field rule on `author` stops a byline being reassigned after the fact. Admins pass every rule, so nobody can lock themselves out.
+A rule replaces the role defaults for the action it covers, and only that action. Here only `read` has a rule, so the table above still decides `create`, `update` and `delete`: an Author changes only what they created, which the server records itself. The read rule binds Editors too, so they now see only published posts and their own drafts; add `{"role": "editor"}` to its `or` to keep them reading everything. Admins pass every rule, so nobody can lock themselves out.
+
+`"default": "$user.id"` is what makes `author` trustworthy. When a create doesn't send `author`, the server fills it with whoever is asking (for an API key, the key's owner), and the field rules stop anyone else choosing it: an Author who sends `author` at all, even their own ID or `null`, gets the usual 403 for a field they may not write, and can't reassign it later either. Admins still can, and an Admin who sends `"author": null` gets a post with no author. With that in place, `"update": {"author": "$user.id"}` is a safe rule.
+
+The default fits only a top-level relationship to `users` holding one user (`"relationTo": "users"`, the string, not a list), in a collection, not a global or `users` itself. Rows, collapsibles and unnamed tabs count as top level; groups and named tabs don't. The field needs both a `create` and an `update` rule, and neither may let in everyone: `true`, `{"signedIn": …}`, or an `or` holding one is refused, since then anyone could name someone else. Name roles, like `{"role": "editor"}`, or use `false` for Admins only. Field rules never compare the document, so a filter like `{"author": "$user.id"}` is refused there.
+
+Nobody signed in means nobody to name, so the field stays empty, and so does every document that existed before you added the field. A restore never fills it in either. Restoring an older version as an Admin brings back the author that version held, and restoring one from before the field existed clears it. Anyone else who can't write `author` keeps the current author whatever version they restore.
 
 **How it's enforced.**
 
@@ -345,7 +351,7 @@ Markdown can't say everything JSON can, so a few things change on the way throug
 - An image's alt text comes from its file's `alt` field, so what you write between the brackets is dropped.
 - A table cell holding only an upload node keeps the image and drops the node's fields. Next to other blocks, it becomes its alt text.
 
-**Reading it back.** Ask for `?format=html`, `markdown` or `text` on any read of a collection or a global, single or list, and every rich text field comes back as a string, in populated and joined documents too. JSON is the default. `GET /api/users/{id}` takes `format` as well, though not `depth` or `select` (both are a 400 there). Here are two pieces of what `?format=html` makes of that body:
+**Reading it back.** Ask for `?format=html`, `markdown` or `text` on any read of a collection or a global, single or list, and every rich text field comes back as a string, in populated and joined documents too. JSON is the default. Users read the same way, one or a page of them. Here are two pieces of what `?format=html` makes of that body:
 
 ```html
 <p>Back up first. The <a href="/install">install guide</a> has the steps.</p>
@@ -471,7 +477,7 @@ curl -X POST localhost:3000/api/media \
 
 You get the document straight back, with `filename`, `mimeType`, `filesize`, `width`, `height`, a `url` and a `blurhash` for a blurred placeholder. What you don't get yet is `sizes`. Each one reads `null` until a job worker has made it, a second or so later, as a JPEG with AVIF and WebP copies beside it. Resizing a big photo five ways in three formats takes longer than a save should, so we answer first. Need them in the response? Add `?wait=true`.
 
-What happens to the file before it's saved matters more than how fast. Its type is read from its bytes, so `holiday.jpg` that's really a Windows program gets a 415, and executables and scripts are refused everywhere unless a collection says otherwise. Images decode on their own threads under a pixel cap, so a 100-megapixel bomb is turned away before it costs anything. GPS and other EXIF data is stripped unless you keep it, a photo shot sideways is turned upright, and SVGs lose their scripts. Nothing from the request ever becomes a path on disk or a key in a bucket: the server makes those itself.
+What happens to the file before it's saved matters more than how fast. Its type is read from its bytes, so `holiday.jpg` that's really a Windows program gets a 415, and executables and scripts are refused everywhere unless a collection says otherwise. Images decode on their own threads under a pixel cap, so a 100-megapixel bomb is turned away before it costs anything. Two decode at once by default, and the rest wait their turn, since each can hold a full `max_pixels` image in memory. A big machine can raise `decodes` under `[uploads]` (1 to 64, `TACHYON_UPLOADS__DECODES`); a small shared one can drop it to 1. Background size jobs take at most `job_decodes` of them (one by default; 1 to `decodes` minus 1, `TACHYON_UPLOADS__JOB_DECODES`), so uploads always keep one of their own, unless `decodes` is 1 and the two take turns. GPS and other EXIF data is stripped unless you keep it, a photo shot sideways is turned upright, and SVGs lose their scripts. Nothing from the request ever becomes a path on disk or a key in a bucket: the server makes those itself.
 
 - **Change it.** A JSON `PATCH` edits fields; the same multipart form to `/api/media/{id}` replaces the file. The old one stays as long as a version or a published copy still holds it, so restoring a version brings its picture back.
 - **Crop it.** `{"uploadEdits": {"crop": {"x": 10, "y": 0, "width": 80, "height": 100, "unit": "%"}, "focalPoint": {"x": 40, "y": 50}}}` cuts the stored image and remakes the sizes around the new focal point. `%` values are a share of the width or height, each rounded to the nearest pixel on its own. Coordinates are on the picture as you see it, upright. A moving GIF is cut on every frame. If somebody else changes the file while your crop runs, you get a 409 rather than a muddle.
