@@ -168,7 +168,15 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     // Users are a collection like any other, so make sure it's there before serving.
     tachyon_db::auth::ensure_users_collection(&pool).await?;
     // So are folders, which any collection with `folders` links into.
-    tachyon_db::folders::ensure_folders_collection(&pool).await?;
+    if tachyon_db::folders::ensure_folders_collection(&pool)
+        .await?
+        .is_none()
+    {
+        tracing::warn!(
+            "built-in folders are off: the slug `folders` is taken by your own collection, \
+             made before folders were built in, which keeps working as it always has"
+        );
+    }
     let schemas = Arc::new(Schemas::load(&pool).await?);
     schemas.fit_writes(pool.options().get_max_connections(), options.jobs.workers);
     // Builds any index a failed change left missing, in the background: a big build, or one

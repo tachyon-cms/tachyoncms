@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, schema AS \"schema: Json<CollectionSchema>\" FROM collections\n           WHERE tenant_id = $1 AND slug = $2 FOR UPDATE",
+  "query": "SELECT id, schema AS \"schema: Json<CollectionSchema>\" FROM collections\n           WHERE tenant_id = $1 AND slug = $2 AND builtin FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -37,5 +37,5 @@
       false
     ]
   },
-  "hash": "355c8dc69e006a7d02cd83b966ab78d0950be814c7795a24be621606c32be7ec"
+  "hash": "124a4446adfee73374eaa668af8c99ff8be566a70589affbf298c4df59ef540b"
 }

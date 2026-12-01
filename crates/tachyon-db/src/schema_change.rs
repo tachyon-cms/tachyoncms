@@ -827,7 +827,6 @@ async fn run_in(
             ));
         }
         crate::auth::check_users_schema(s.schema).map_err(|e| own(s.slug, e))?;
-        crate::folders::check_folders_schema(s.schema, s.new).map_err(|e| own(s.slug, e))?;
     }
     // A change scans and rewrites every document it reaches, and builds unique indexes. It
     // takes the Schemas ability, and one too big for a request runs on a job worker.
@@ -843,11 +842,17 @@ async fn run_in(
         .iter()
         .any(|s| s.schema.folders || s.slug == crate::folders::FOLDERS)
     {
-        crate::folders::ensure_in(&mut *tx).await?;
+        let built_in = crate::folders::ensure_in(&mut *tx).await?;
+        if let Some(s) = saves.iter().find(|s| s.schema.folders && !built_in) {
+            return Err(own(
+                s.slug,
+                SchemaError::Referenced(crate::folders::TAKEN.into()),
+            ));
+        }
     }
     let stored = sqlx::query_as!(
         Collection,
-        r#"SELECT id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at
+        r#"SELECT id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at, builtin
            FROM collections WHERE tenant_id = $1 ORDER BY slug"#,
         DEFAULT_TENANT,
     )
@@ -871,9 +876,16 @@ async fn run_in(
                     schema_version: 1,
                     created_at: now,
                     updated_at: now,
+                    builtin: false,
                 }
             }
         });
+    }
+    // A `folders` its owner made before folders were built in is theirs to change.
+    for (s, c) in saves.iter().zip(&current) {
+        if s.new || c.builtin {
+            crate::folders::check_folders_schema(s.schema, s.new).map_err(|e| own(s.slug, e))?;
+        }
     }
     let saved = |slug: &str| saves.iter().position(|s| s.slug == slug);
     let before = |slug: &str| stored.iter().map(|c| &c.schema.0).find(|c| c.slug == slug);
@@ -1121,7 +1133,7 @@ async fn run_in(
     }
     // New ones first, so links into them are kept.
     for (i, s) in saves.iter().enumerate().filter(|(_, s)| s.new) {
-        current[i] = crate::collections::insert(&mut *tx, current[i].id, s.schema).await?;
+        current[i] = crate::collections::insert(&mut *tx, current[i].id, s.schema, false).await?;
         // Unique from its first write: another server can take one before the reconcile
         // after commit. `prebuild` made the indexes; one missing means a shared block it
         // uses changed in between, or the change wasn't prebuilt.
@@ -1195,7 +1207,7 @@ async fn run_in(
             r#"UPDATE collections
                SET schema = $2, schema_version = schema_version + 1, updated_at = now()
                WHERE id = $1
-               RETURNING id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at"#,
+               RETURNING id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at, builtin"#,
             current[i].id,
             Json(s.schema) as _,
         )

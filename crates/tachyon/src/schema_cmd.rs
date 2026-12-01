@@ -157,11 +157,15 @@ pub async fn run(
     apply: Option<bool>,
 ) -> anyhow::Result<String> {
     let wanted = parse_bundle(text)?;
-    let mut existing: Vec<CollectionSchema> = collections::list(pool)
-        .await?
-        .into_iter()
-        .map(|c| c.schema.0)
-        .collect();
+    let stored = collections::list(pool).await?;
+    // A `folders` its owner made before folders were built in is theirs to change.
+    let own_folders = stored
+        .iter()
+        .any(|c| c.schema.slug == FOLDERS && !c.builtin);
+    if own_folders && wanted.iter().any(|s| s.folders) {
+        anyhow::bail!(tachyon_db::folders::TAKEN);
+    }
+    let mut existing: Vec<CollectionSchema> = stored.into_iter().map(|c| c.schema.0).collect();
     // The folders are the system's, made when a server starts. A file using them may come
     // first: the change makes them, and until then they're checked as they'll be made.
     let makes_folders = wanted.iter().any(|s| s.folders || s.slug == FOLDERS)
@@ -236,7 +240,10 @@ pub async fn run(
         // change's own check.
         if wanted.iter().any(|w| w.slug == s.slug) {
             check_users_schema(s)
-                .and_then(|()| check_folders_schema(s, is_new(&s.slug)))
+                .and_then(|()| match own_folders && s.slug == FOLDERS {
+                    true => Ok(()),
+                    false => check_folders_schema(s, is_new(&s.slug)),
+                })
                 .and_then(|()| works(s))
                 .with_context(|| s.slug.clone())?;
         } else {

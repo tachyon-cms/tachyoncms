@@ -582,6 +582,7 @@ mod tests {
             schema_version: 1,
             created_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),
+            builtin: false,
         };
         let kind = value_kind(&c.schema.data()[0].kind).unwrap();
         assert_eq!(kind, ValueKind::Text);

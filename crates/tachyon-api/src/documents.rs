@@ -850,7 +850,7 @@ pub async fn delete(
     let id = parse_id(&id)?;
     let c = collection(&state, &slug)?;
     access.may_write(Action::Delete, &c)?;
-    let moving = match c.schema.slug == tachyon_core::FOLDERS {
+    let moving = match c.is_folders() {
         true => move_params(raw.as_deref())?,
         false => no_params(raw.as_deref()).map(|()| None)?,
     };
@@ -1331,6 +1331,7 @@ mod tests {
             schema_version: 1,
             created_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),
+            builtin: false,
         }
     }
 
