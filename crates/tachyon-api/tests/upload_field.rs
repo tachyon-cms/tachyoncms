@@ -917,3 +917,58 @@ async fn files_and_their_links_read_at_depth_save_back_unchanged(pool: PgPool) {
         );
     }
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_filter_over_stored_files_that_dont_fit_needs_confirmation(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    schema(
+        &app,
+        json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]}),
+    )
+    .await;
+    schema(
+        &app,
+        json!({"slug": "posts", "fields": [
+            {"name": "cover", "type": "upload", "relationTo": "media"}
+        ]}),
+    )
+    .await;
+    let doc = put(&app, "media", &pdf(), "terms.pdf").await;
+    let image = put(&app, "media", &png(4, 4), "cat.png").await;
+    ok(&app, "POST", "/api/posts", json!({"cover": doc["id"]})).await;
+    ok(&app, "POST", "/api/posts", json!({"cover": image["id"]})).await;
+    let filtered = json!({"slug": "posts", "fields": [
+        {"name": "cover", "type": "upload", "relationTo": "media",
+         "filterOptions": {"mimeType": {"like": "image"}}}
+    ]});
+    let put_posts = |confirm: bool| {
+        let (app, body) = (app.clone(), json!({"schema": filtered, "confirm": confirm}));
+        async move {
+            send(
+                &app,
+                "PUT",
+                "/api/admin/collections/posts",
+                Some(&body.to_string()),
+            )
+            .await
+        }
+    };
+    let preview = send(
+        &app,
+        "POST",
+        "/api/admin/collections/posts/preview",
+        Some(&json!({"schema": filtered}).to_string()),
+    )
+    .await;
+    assert_eq!(preview.status, 200, "{}", preview.json);
+    assert_eq!(preview.json["invalid"], 1, "{}", preview.json);
+    assert_eq!(
+        preview.json["examples"][0]["errors"],
+        json!([{"path": "cover", "message": MISSING_LINK}])
+    );
+    assert_eq!(preview.json["needsConfirmation"], true);
+    assert_problem(&put_posts(false).await, 409);
+    let res = put_posts(true).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}

@@ -18,7 +18,9 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 use tachyon_core::access::check_rules;
 use tachyon_core::diff::{Change, LinkChange, Renames, SchemaDiff, diff, migrate_document, relink};
+use tachyon_core::query::{Readable, parse_filter_with};
 use tachyon_core::validate::Mode;
+use tachyon_core::validate::RelationRef;
 use tachyon_core::{
     CollectionKind, CollectionSchema, FieldError, SchemaError, relations, validate_document,
     validate_document_in,
@@ -29,6 +31,7 @@ use uuid::Uuid;
 use crate::collections::Collection;
 use crate::documents::{DocCopy, Relation, sync_relations};
 use crate::indexes::{Wanted, concurrently, existing_indexes, wanted_indexes};
+use crate::query::get_many_matching;
 use crate::{DEFAULT_TENANT, DbError};
 
 const BATCH: i64 = 500;
@@ -1069,7 +1072,7 @@ async fn run_in(
             true => own(&part.slug, e),
             false => breaks(&part.slug, e),
         })?;
-        previews.push(scan(&mut *tx, part, changes).await?);
+        previews.push(scan(&mut *tx, part, changes, &lookup, &targets).await?);
     }
     let stored_differs: Vec<bool> = current
         .iter()
@@ -1279,10 +1282,14 @@ async fn run_in(
 }
 
 /// Pass 1 for one part: what its diff would do to every live document.
+/// `lookup` and `targets` give every collection after the change, by slug: its schema and
+/// its ID, to check stored links against new `filterOptions`.
 async fn scan(
     conn: &mut PgConnection,
     part: &Part,
     changes: SchemaDiff,
+    lookup: &(dyn Fn(&str) -> Option<CollectionSchema> + Sync),
+    targets: &HashMap<String, Uuid>,
 ) -> Result<Preview, ChangeError> {
     let (old, new) = (&part.old, &part.new);
     let mut p = Preview {
@@ -1300,11 +1307,16 @@ async fn scan(
     let links = &p.diff.links;
     let mut seen: HashMap<&str, HashSet<String>> = HashMap::new();
     let mut duplicates = BTreeSet::new();
+    // A change to any `filterOptions` rechecks every filtered link: one that no longer fits
+    // would refuse the document's next publish, so it counts as not validating.
+    let refilter = old.link_filters() != new.link_filters();
     let mut after = None;
     loop {
         let rows = batch(&mut *conn, part.id, after).await?;
         let Some(last) = rows.last() else { break };
         after = Some(last.id);
+        let mut checked: Vec<(Uuid, Vec<FieldError>)> = Vec::new();
+        let mut filtered = Vec::new();
         for row in rows.iter().filter(|r| r.live) {
             p.documents += 1;
             // A draft is checked when it's published, and drafts needn't be unique.
@@ -1315,20 +1327,36 @@ async fn scan(
             if relink(data, &mut migrated, links) {
                 p.cleared += 1;
             }
-            if let Err(errors) =
-                validate_document(data, &Value::Object(Map::new()), Some(&migrated))
-            {
-                p.invalid += 1;
-                if p.examples.len() < MAX_EXAMPLES {
-                    p.examples.push(InvalidDocument { id: row.id, errors });
-                }
+            let errors = validate_document(data, &Value::Object(Map::new()), Some(&migrated))
+                .err()
+                .unwrap_or_default();
+            if refilter {
+                filtered.extend(
+                    relations(data, &migrated)
+                        .into_iter()
+                        .filter(|r| r.filter_options.is_some())
+                        .map(|r| (checked.len(), r)),
+                );
             }
+            checked.push((row.id, errors));
             for field in &unique {
                 if let Some(value) = migrated.get(*field)
                     && !seen.entry(*field).or_default().insert(unique_key(value))
                 {
                     duplicates.insert((*field).to_owned());
                 }
+            }
+        }
+        for (i, at) in unfit(&mut *conn, filtered, lookup, targets).await? {
+            checked[i].1.push(FieldError {
+                path: at,
+                message: crate::documents::MISSING_LINK.into(),
+            });
+        }
+        for (id, errors) in checked.into_iter().filter(|(_, e)| !e.is_empty()) {
+            p.invalid += 1;
+            if p.examples.len() < MAX_EXAMPLES {
+                p.examples.push(InvalidDocument { id, errors });
             }
         }
     }
@@ -1350,6 +1378,62 @@ async fn scan(
     p.needs_confirmation =
         p.diff.is_destructive() || p.invalid > 0 || p.pruned > 0 || p.holding_files > 0;
     Ok(p)
+}
+
+/// A link, tagged with its document's place in a batch.
+type Tagged = (usize, RelationRef);
+
+/// Of `links`, each tagged with its document's place in a batch, the published documents
+/// that don't match their field's `filterOptions`, read as publishing reads them with no
+/// caller's rules: each one's tag and where its document names it. A link to a document
+/// that isn't there is left to the check at publish that it is.
+async fn unfit(
+    conn: &mut PgConnection,
+    links: Vec<Tagged>,
+    lookup: &(dyn Fn(&str) -> Option<CollectionSchema> + Sync),
+    targets: &HashMap<String, Uuid>,
+) -> Result<Vec<(usize, String)>, DbError> {
+    // One group per filter and target collection, a handful per schema.
+    let mut groups: Vec<(Map<String, Value>, String, Vec<Tagged>)> = Vec::new();
+    for (i, r) in links {
+        let Some(filter) = r.filter_options.clone() else {
+            continue;
+        };
+        match groups
+            .iter_mut()
+            .find(|(f, slug, _)| *f == filter && *slug == r.relation_to)
+        {
+            Some((_, _, links)) => links.push((i, r)),
+            None => groups.push((filter, r.relation_to.clone(), vec![(i, r)])),
+        }
+    }
+    let mut out = Vec::new();
+    for (filter, slug, links) in groups {
+        let (Some(id), Some(target)) = (targets.get(&slug), lookup(&slug)) else {
+            continue;
+        };
+        let reach = |s: &str| lookup(s).filter(|s| s.kind == CollectionKind::Collection);
+        // Checked against the target's fields when the schema was; one that doesn't parse
+        // matches nothing.
+        let parsed = parse_filter_with(target.data(), &Value::Object(filter), &reach).ok();
+        let read = HashMap::from([(*id, Readable::published(None))]);
+        let ids: Vec<Uuid> = links.iter().map(|(_, r)| r.id).collect();
+        let found = |docs: Vec<(Uuid, crate::documents::Document)>| -> HashSet<Uuid> {
+            docs.into_iter().map(|(_, d)| d.id).collect()
+        };
+        let there = found(get_many_matching(&mut *conn, &ids, &read, None).await?);
+        let matched = match &parsed {
+            Some(f) => found(get_many_matching(&mut *conn, &ids, &read, Some(f)).await?),
+            None => HashSet::new(),
+        };
+        out.extend(
+            links
+                .into_iter()
+                .filter(|(_, r)| there.contains(&r.id) && !matched.contains(&r.id))
+                .map(|(i, r)| (i, r.at)),
+        );
+    }
+    Ok(out)
 }
 
 /// How many versions a document keeps under `schema`: `None` for every one.

@@ -1176,3 +1176,57 @@ async fn profile_links_are_checked_on_every_account_write(pool: PgPool) {
     assert_problem(&res, 422);
     assert_eq!(errors(&res), vec![("fav".into(), MISSING_LINK.into())]);
 }
+
+/// `tags` with a `state`, and `posts` whose `tag` takes any tag, with one post linking an
+/// `off` tag; and the posts schema with `filter` on `tag`.
+async fn linked_off(app: &Router) -> Value {
+    create(
+        app,
+        "/api/admin/collections",
+        json!({"slug": "tags", "fields": [{"name": "state", "type": "text"}]}),
+    )
+    .await;
+    create(
+        app,
+        "/api/admin/collections",
+        json!({"slug": "posts", "fields": [
+            {"name": "tag", "type": "relationship", "relationTo": "tags"}
+        ]}),
+    )
+    .await;
+    let off = create(app, "/api/tags", json!({"state": "off"})).await["id"].clone();
+    let live = create(app, "/api/tags", json!({"state": "live"})).await["id"].clone();
+    create(app, "/api/posts", json!({"tag": off})).await;
+    create(app, "/api/posts", json!({"tag": live})).await;
+    json!({"slug": "posts", "fields": [
+        {"name": "tag", "type": "relationship", "relationTo": "tags",
+         "filterOptions": {"state": {"equals": "live"}}}
+    ]})
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_new_filter_over_stored_links_that_dont_fit_needs_confirmation(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let schema = linked_off(&app).await;
+    let body = json!({"schema": schema}).to_string();
+    let res = send(
+        &app,
+        "POST",
+        "/api/admin/collections/posts/preview",
+        Some(&body),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(
+        (res.json["documents"].clone(), res.json["invalid"].clone()),
+        (json!(2), json!(1))
+    );
+    assert_eq!(
+        res.json["examples"][0]["errors"],
+        json!([{"path": "tag", "message": MISSING_LINK}])
+    );
+    assert_eq!(res.json["needsConfirmation"], true);
+    assert_problem(&put_schema(&app, "posts", schema.clone(), false).await, 409);
+    let res = put_schema(&app, "posts", schema, true).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}

@@ -1909,6 +1909,14 @@ impl CollectionSchema {
         self.fields_where(&|k| !k.upload_targets().is_empty())
     }
 
+    /// Every relationship or upload field's `filterOptions`, with the field's data path.
+    pub fn link_filters(&self) -> Vec<(String, &Map<String, Value>)> {
+        self.fields_where(&|k| k.link().is_some_and(|l| l.filter_options.is_some()))
+            .into_iter()
+            .filter_map(|(path, f)| Some((path, f.kind.link()?.filter_options?)))
+            .collect()
+    }
+
     /// Every field `keep` takes, with its data path, walked as `upload_links` walks.
     fn fields_where(&self, keep: &dyn Fn(&FieldKind) -> bool) -> Vec<(String, &Field)> {
         fn walk<'a>(
