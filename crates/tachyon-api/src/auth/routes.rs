@@ -438,6 +438,7 @@ mod tests {
             auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
             inline_rows: crate::collections::INLINE_ROWS,
             media: Default::default(),
+            live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
         };
         // Every turn taken, as by a flood of other checks.

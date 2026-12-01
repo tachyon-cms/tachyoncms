@@ -15,6 +15,7 @@ mod media_jobs;
 mod multipart_fuzz;
 mod params;
 mod populate;
+mod preview;
 mod request_id;
 mod schedule;
 mod schemas;
@@ -45,6 +46,7 @@ pub use collections::check_upload;
 pub use documents::{Pause, pause_next_update};
 pub use error::ApiError;
 pub use jobs::{JobsConfig, RunningJobs};
+pub use preview::LivePreviewConfig;
 use schemas::Schemas;
 pub use uploads::decodes_peak;
 
@@ -58,6 +60,7 @@ pub(crate) struct AppState {
     pub media: Arc<UploadsConfig>,
     /// For files sent as a URL.
     pub fetch: tachyon_media::fetch::SafeFetch,
+    pub live_preview: Arc<LivePreviewConfig>,
 }
 
 /// `[uploads]` and the `[storage.*]` they go to.
@@ -132,6 +135,7 @@ pub struct Options {
     /// How long a request without a file may take. `None` is 30 s; tests lower it.
     pub request_timeout: Option<Duration>,
     pub uploads: UploadsConfig,
+    pub live_preview: LivePreviewConfig,
 }
 
 /// Why the API couldn't start.
@@ -189,6 +193,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         );
     }
     let schemas = Arc::new(Schemas::load(&pool).await?);
+    preview::warn_unknown(&options.live_preview, &schemas);
     schemas.fit_writes(pool.options().get_max_connections(), options.jobs.workers);
     // Builds any index a failed change left missing, in the background: a big build, or one
     // waiting on another server's, mustn't keep this one from answering.
@@ -245,6 +250,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             post(versions::restore_global),
         )
         .route("/api/globals/{slug}/diff", get(versions::diff_global))
+        .route("/api/globals/{slug}/preview", post(preview::global))
         .route(
             "/api/globals/{slug}/schedule",
             put(schedule::put_global)
@@ -293,6 +299,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             post(versions::restore),
         )
         .route("/api/{collection}/{id}/diff", get(versions::diff))
+        .route("/api/{collection}/{id}/preview", post(preview::document))
         .route(
             "/api/{collection}/{id}/schedule",
             put(schedule::put)
@@ -311,6 +318,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         fetch: tachyon_media::fetch::SafeFetch::new(options.uploads.timeout)
             .map_err(StartError::Config)?,
         media: Arc::new(options.uploads),
+        live_preview: Arc::new(options.live_preview),
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -782,6 +790,7 @@ mod tests {
                 ..UploadsConfig::default()
             }),
             fetch: tachyon_media::fetch::SafeFetch::new(limits.uploads).unwrap(),
+            live_preview: Default::default(),
         };
         let fast = serve(|_| vec![response("200 OK", &["Content-Length: 2"], b"hi")]).await;
         let slow = serve(|_| {

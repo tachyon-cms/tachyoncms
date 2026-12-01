@@ -46,6 +46,8 @@ pub enum Change {
     LayoutChanged,
     /// A collection-wide option such as `defaultPopulate` changed; stored data is untouched.
     CollectionOptionsChanged,
+    /// Where the admin previews documents (`admin`) changed; stored data is untouched.
+    AdminChanged,
     /// `versions` changed: drafts off or on, and how many versions each document keeps
     /// (0 when versions are off, as well as when every one is kept; see `versioned`).
     VersionsChanged {
@@ -170,6 +172,9 @@ pub fn diff(
         || upload_options
     {
         changes.push(Change::CollectionOptionsChanged);
+    }
+    if old.admin != new.admin {
+        changes.push(Change::AdminChanged);
     }
     if old.versions != new.versions {
         let max = |s: &CollectionSchema| s.versions.as_ref().map_or(0, |v| v.max_versions);
@@ -1270,6 +1275,18 @@ mod tests {
         let d = diff(&old, &new, &Renames::new()).unwrap();
         assert!(d.is_destructive(), "{:?}", d.changes);
     }
+    #[test]
+    fn changing_only_admin_is_its_own_change() {
+        let old = schema(json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]}));
+        let new = schema(
+            json!({"slug": "posts", "admin": {"preview": {"url": "/{title}"}},
+                                "fields": [{"name": "title", "type": "text"}]}),
+        );
+        let d = diff(&old, &new, &Renames::new()).unwrap();
+        assert_eq!(d.changes, vec![Change::AdminChanged]);
+        assert!(!d.is_destructive());
+    }
+
     #[test]
     fn moving_fields_between_layout_containers_is_a_layout_change() {
         let old = schema(
