@@ -1319,6 +1319,72 @@ async fn live_preview_adds_at_most_a_thousand_links(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_answer_populates_at_most_32_mib(pool: PgPool) {
+    let admin = live(&pool).await;
+    for schema in [
+        json!({"slug": "fat", "fields": [{"name": "body", "type": "text"}]}),
+        json!({"slug": "hubs", "fields": [
+            {"name": "fs", "type": "relationship", "relationTo": "fat", "hasMany": true}]}),
+    ] {
+        ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    }
+    let fat = ok(
+        &admin,
+        "POST",
+        "/api/fat",
+        Some(json!({"body": "x".repeat(40_000)})),
+    )
+    .await;
+    let fat_id = fat["id"].as_str().unwrap().to_owned();
+    let ids = |n: usize| vec![fat_id.clone(); n];
+    let over = |res: &Res| {
+        // Not the body: a populated one is 40 MB.
+        assert_eq!(res.status, 400, "{} bytes", res.json.to_string().len());
+        assert_problem(res, 400);
+        let detail = res.json["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("32 MiB") && detail.contains("depth"),
+            "{detail}"
+        );
+    };
+
+    // A stored document: 1,000 copies of a 40 KB document is 40 MB, refused before it's
+    // built. Fewer copies, or none, answer as before. The write that stored it is saved,
+    // so its answer keeps the links as IDs rather than refuse.
+    let hub = ok(&admin, "POST", "/api/hubs", Some(json!({"fs": ids(1000)}))).await;
+    assert_eq!(hub["fs"][999], fat_id.as_str());
+    let get = format!("/api/hubs/{}", hub["id"].as_str().unwrap());
+    over(&call(&admin, "GET", &format!("{get}?depth=1"), None).await);
+    over(&call(&admin, "GET", "/api/hubs?depth=1", None).await);
+    let got = ok(&admin, "GET", &format!("{get}?depth=0"), None).await;
+    assert_eq!(got["fs"].as_array().unwrap().len(), 1000);
+    let small = ok(&admin, "POST", "/api/hubs", Some(json!({"fs": ids(100)}))).await;
+    let small = format!("/api/hubs/{}", small["id"].as_str().unwrap());
+    let got = ok(&admin, "GET", &format!("{small}?depth=1"), None).await;
+    assert_eq!(got["fs"][99]["body"].as_str().unwrap().len(), 40_000);
+
+    // Live preview: the same links sent in `data` are refused the same way.
+    let uri = format!("{small}/live-preview");
+    over(
+        &call(
+            &admin,
+            "POST",
+            &uri,
+            Some(json!({"data": {"fs": ids(1000)}})),
+        )
+        .await,
+    );
+    let got = ok(
+        &admin,
+        "POST",
+        &uri,
+        Some(json!({"data": {"fs": ids(200)}})),
+    )
+    .await;
+    assert_eq!(got["fs"][199]["body"].as_str().unwrap().len(), 40_000);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn live_preview_drops_every_bad_key_at_once(pool: PgPool) {
     let admin = live(&pool).await;
     let mut fields = vec![json!({"name": "title", "type": "text"})];

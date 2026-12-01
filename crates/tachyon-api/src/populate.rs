@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
@@ -680,7 +681,37 @@ pub(crate) fn populate<'a>(
     format: Format,
 ) -> Populated<'a> {
     let items = docs.into_iter().map(|(v, c)| (v, c, depth)).collect();
-    populate_each(state, access, items, shapes, format)
+    Box::pin(async move {
+        let budget = AtomicUsize::new(MAX_POPULATED);
+        populate_each(state, access, items, shapes, format, &budget).await
+    })
+}
+
+/// The most JSON, in bytes, one `populate` may copy in. Each link takes its own copy of
+/// what it points at, so 1,000 links to a 200 KB document would be 200 MB, and the
+/// copying is synchronous: the time limit can't stop it.
+const MAX_POPULATED: usize = 32 * 1024 * 1024;
+
+/// The 400 for an answer over `MAX_POPULATED`.
+pub(crate) const TOO_BIG: &str = "the answer would be over 32 MiB with its links populated; \
+     ask for a lower `depth`, or fewer fields with `select` or `populate`";
+
+/// `value`'s size as JSON, without building the JSON.
+fn json_size(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Writing a `Value` to a writer that never fails can't fail.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
 }
 
 /// Renders the rich text in `items` as `format` asks, in place. What it links to is read
@@ -897,13 +928,15 @@ fn value_at_mut<'v>(doc: &'v mut Map<String, Value>, path: &str) -> Option<&'v m
 
 /// Each document carries its own remaining depth, because a field's `maxDepth` can cut it
 /// short. One query per level for every distinct link, whatever the depths. Rich text is
-/// rendered first, so a link inside text that's now a string isn't populated.
+/// rendered first, so a link inside text that's now a string isn't populated. Every copy,
+/// at every level, is charged to `budget` before it's made.
 fn populate_each<'a>(
     state: &'a AppState,
     access: &'a Access,
     mut items: Vec<(Value, Arc<Collection>, u8)>,
     shapes: &'a Shapes,
     format: Format,
+    budget: &'a AtomicUsize,
 ) -> Populated<'a> {
     Box::pin(async move {
         render(state, access, &mut items, format).await?;
@@ -980,8 +1013,21 @@ fn populate_each<'a>(
                 (value, c, remaining)
             })
             .collect();
-        let children = populate_each(state, access, children, shapes, format).await?;
+        let children = populate_each(state, access, children, shapes, format, budget).await?;
         let by_key: HashMap<(Uuid, u8), Value> = child_keys.into_iter().zip(children).collect();
+        // Each populated document measured once, then charged once per link that copies it.
+        let sizes: HashMap<&(Uuid, u8), usize> =
+            by_key.iter().map(|(k, v)| (k, json_size(v))).collect();
+        let copied: usize = wanted
+            .iter()
+            .flat_map(HashMap::values)
+            .filter_map(|key| sizes.get(key))
+            .sum();
+        let left = budget.load(Ordering::Relaxed);
+        if copied > left {
+            return Err(ApiError::BadRequest(TOO_BIG.into()));
+        }
+        budget.store(left - copied, Ordering::Relaxed);
 
         Ok(items
             .into_iter()

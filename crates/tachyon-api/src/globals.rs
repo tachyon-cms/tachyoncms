@@ -53,11 +53,13 @@ pub(crate) async fn respond(
     access.strip(&c, &mut value);
     let mut items = vec![(value, c)];
     fill_virtuals(state, access, &mut items, None).await?;
-    Ok(Json(
-        populate(state, access, items, depth, &Shapes::new(), Format::Json)
-            .await?
-            .remove(0),
-    ))
+    let kept = items[0].0.clone();
+    match populate(state, access, items, depth, &Shapes::new(), Format::Json).await {
+        Ok(mut docs) => Ok(Json(docs.remove(0))),
+        // Saved already: an answer too big to populate keeps its links as IDs.
+        Err(ApiError::BadRequest(d)) if d == crate::populate::TOO_BIG => Ok(Json(kept)),
+        Err(e) => Err(e),
+    }
 }
 
 /// A global's read rule judges its stored document, in the copy read. One that hasn't been
