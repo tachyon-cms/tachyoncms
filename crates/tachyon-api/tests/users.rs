@@ -1194,6 +1194,10 @@ async fn one_user_reads_as_the_list_reads_them(pool: PgPool) {
         "select[secret]=true",
         "select[mentor]=true&depth=1",
         "format=text",
+        "draft=true",
+        "draft=false",
+        "populate[users][name]=true&depth=1",
+        "joins=false",
         "nope=1",
     ];
     for (who, app) in [("admin", &admin), ("helper", &hal)] {
@@ -1224,6 +1228,19 @@ async fn one_user_reads_as_the_list_reads_them(pool: PgPool) {
     let res = read(&admin, "depth=1").await;
     assert_eq!(res.json["mentor"]["name"], "b", "{}", res.json);
     assert_eq!(res.json["mentor"]["mentor"], json!(c));
+    // An account's email and role are its own: a linked user never carries them.
+    let list = send(
+        &admin,
+        "GET",
+        &format!("/api/users?where[id][equals]={a}&depth=1"),
+        None,
+    )
+    .await;
+    for doc in [&res.json, &list.json["docs"][0]] {
+        assert_eq!(doc["email"], "a@example.com", "{doc}");
+        assert!(doc["mentor"].get("email").is_none(), "{doc}");
+        assert!(doc["mentor"].get("role").is_none(), "{doc}");
+    }
     let res = read(&admin, "depth=2").await;
     assert_eq!(res.json["mentor"]["mentor"]["name"], "c", "{}", res.json);
     let res = read(&hal, "depth=1").await;

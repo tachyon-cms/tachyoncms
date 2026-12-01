@@ -434,7 +434,8 @@ pub(crate) async fn list(
 }
 
 /// A user's account and profile, read as the list reads each one: `depth`, `select`,
-/// `format` and the rest of a single read's parameters apply as for any other document.
+/// `format` and the rest of a single read's parameters apply as for any other document,
+/// and so does the collection's read rule. Your own account you may always read.
 pub(crate) async fn get(
     State(state): State<AppState>,
     principal: Principal,
@@ -443,16 +444,25 @@ pub(crate) async fn get(
 ) -> Result<Json<Value>, ApiError> {
     let id = user_id(path)?;
     self_or_admin(&principal, id)?;
+    let own = principal.require()?.user_id == id;
     let users = any_collection(&state, auth::USERS)?;
     let access = Access::new(&state, principal, Reach::From(&users)).await?;
-    let p = read_params(raw.as_deref(), &users, &access)?;
-    if auth::account(&state.pool, id).await?.is_none() {
-        return Err(ApiError::NotFound);
+    if !own {
+        access.permit(Action::Read, &users)?;
     }
-    let doc = documents::get(&state.pool, users.id, id, DocCopy::Published).await?;
-    let mut docs = vec![read_shaped(&state, &access, users, &doc, &p).await?];
-    with_accounts(&state, &mut docs).await?;
-    Ok(Json(docs.remove(0)))
+    let p = read_params(raw.as_deref(), &users, &access)?;
+    let account = auth::account(&state.pool, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let doc = if own {
+        documents::get(&state.pool, users.id, id, DocCopy::Published).await?
+    } else {
+        access.read_one(&state.pool, &users, id).await?
+    };
+    let mut value = read_shaped(&state, &access, users, &doc, &p).await?;
+    value["email"] = account.email.into();
+    value["role"] = account.role.into();
+    Ok(Json(value))
 }
 
 fn user_id(path: Result<Path<String>, PathRejection>) -> Result<Uuid, ApiError> {
