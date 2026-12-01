@@ -912,7 +912,10 @@ mod tests {
             document_id: None,
             collection_id: None,
             payload: json!({"slug": "posts", "request": request}),
-            run_at: OffsetDateTime::now_utc(),
+            run_at: sqlx::query_scalar("SELECT now()")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
             dedupe_key: Some("schema:posts".into()),
             created_by: Some(user),
             key_id: None,

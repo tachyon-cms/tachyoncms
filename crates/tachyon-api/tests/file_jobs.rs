@@ -487,7 +487,7 @@ async fn cleanup_retries_storage_errors(pool: PgPool) {
             document_id: None,
             collection_id: None,
             payload: json!({ "file": b.id }),
-            run_at: OffsetDateTime::now_utc(),
+            run_at: common::db_now(&pool).await,
             dedupe_key: Some(format!("{CLEANUP}:{}", b.id)),
             created_by: None,
             key_id: None,
@@ -612,7 +612,7 @@ async fn queue_cleanup(pool: &PgPool, payload: serde_json::Value, key: Option<St
             document_id: None,
             collection_id: None,
             payload,
-            run_at: OffsetDateTime::now_utc(),
+            run_at: common::db_now(pool).await,
             dedupe_key: key,
             created_by: None,
             key_id: None,
@@ -1493,7 +1493,7 @@ async fn regeneration_walks_every_batch(pool: PgPool) {
     )
     .await;
     let ids = many(&pool, &c, 250).await;
-    let since = OffsetDateTime::now_utc();
+    let since = common::db_now(&pool).await;
     apply(&pool, &sized(&c, 20)).await;
     let (store, _root) = storage(0);
     let _app = serve(&pool, store).await;
@@ -1557,7 +1557,7 @@ async fn a_change_mid_walk_starts_it_again(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    let since = OffsetDateTime::now_utc();
+    let since = common::db_now(&pool).await;
     let c = collections::get_by_slug(&pool, "images").await.unwrap();
     apply(&pool, &sized(&c, 30)).await;
     assert_eq!(
@@ -1717,7 +1717,7 @@ async fn removing_upload_needs_confirm(pool: PgPool) {
             document_id: None,
             collection_id: Some(c.id),
             payload: json!({"file": first_b}),
-            run_at: OffsetDateTime::now_utc(),
+            run_at: common::db_now(&pool).await,
             dedupe_key: Some(format!("image_sizes:{first_b}")),
             created_by: None,
             key_id: None,
@@ -2035,6 +2035,7 @@ async fn a_walk_batch_takes_no_savepoint_per_file(pool: PgPool) {
         .fetch_all(&mut *tx)
         .await
         .unwrap();
+    let now = common::db_now(&pool).await;
     let batch: Vec<NewJob> = ids
         .iter()
         .map(|id| NewJob {
@@ -2042,7 +2043,7 @@ async fn a_walk_batch_takes_no_savepoint_per_file(pool: PgPool) {
             document_id: None,
             collection_id: Some(c.id),
             payload: json!({"file": id, "regenerate": true}),
-            run_at: OffsetDateTime::now_utc(),
+            run_at: now,
             dedupe_key: Some(format!("image_sizes:{id}")),
             created_by: None,
             key_id: None,
@@ -2222,7 +2223,7 @@ async fn a_wait_answers_with_what_is_made_when_a_walk_takes_its_job(pool: PgPool
             document_id: None,
             collection_id: Some(c.id),
             payload: json!({"file": file, "regenerate": true}),
-            run_at: OffsetDateTime::now_utc(),
+            run_at: common::db_now(&pool).await,
             dedupe_key: Some(format!("image_sizes:{file}")),
             created_by: None,
             key_id: None,

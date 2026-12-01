@@ -262,6 +262,14 @@ mod tests {
             .unwrap()
     }
 
+    /// The database's time, by which a job is due: the host's clock can be ahead of it.
+    async fn db_now(pool: &PgPool) -> OffsetDateTime {
+        sqlx::query_scalar("SELECT now()")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
     async fn state(pool: &PgPool, id: Uuid) -> (String, i32, Option<String>) {
         sqlx::query_as("SELECT state, attempts, last_error FROM jobs WHERE id = $1")
             .bind(id)
@@ -272,7 +280,7 @@ mod tests {
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_panicking_handler_is_retried_and_the_worker_goes_on(pool: PgPool) {
-        let now = OffsetDateTime::now_utc();
+        let now = db_now(&pool).await;
         let panics = add(&pool, "test-panic", now - time::Duration::minutes(1)).await;
         let next = add(&pool, "nothing-handles-this", now).await;
         let running = RunningJobs::default();
@@ -335,7 +343,7 @@ mod tests {
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_long_run_keeps_its_lease_until_it_lets_go(pool: PgPool) {
         let lease = Duration::from_millis(600);
-        add(&pool, "test", OffsetDateTime::now_utc()).await;
+        add(&pool, "test", db_now(&pool).await).await;
         let state = AppState {
             pool: pool.clone(),
             schemas: std::sync::Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
@@ -375,7 +383,7 @@ mod tests {
             .unwrap();
         // Another server's workers, which the full pool doesn't hold up.
         let other = PgPool::connect_with(connect).await.unwrap();
-        add(&pool, "test", OffsetDateTime::now_utc()).await;
+        add(&pool, "test", db_now(&pool).await).await;
         let state = AppState {
             pool: pool.clone(),
             schemas: std::sync::Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
@@ -412,7 +420,7 @@ mod tests {
             .await
             .unwrap();
         let other = PgPool::connect_with(connect).await.unwrap();
-        add(&pool, "test", OffsetDateTime::now_utc()).await;
+        add(&pool, "test", db_now(&pool).await).await;
         let state = AppState {
             pool: pool.clone(),
             schemas: std::sync::Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
@@ -442,7 +450,7 @@ mod tests {
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_dropped_run_leaves_its_handler_listed(pool: PgPool) {
-        let id = add(&pool, "test-hang", OffsetDateTime::now_utc()).await;
+        let id = add(&pool, "test-hang", db_now(&pool).await).await;
         let state = AppState {
             pool: pool.clone(),
             schemas: std::sync::Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),

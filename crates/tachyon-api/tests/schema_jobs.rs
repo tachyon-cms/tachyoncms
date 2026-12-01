@@ -590,12 +590,13 @@ async fn an_inline_change_waits_for_a_queued_one(pool: PgPool) {
 async fn a_job_that_failed_without_an_answer_still_has_one(pool: PgPool) {
     let app = admin(&pool).await;
     collection(&app, "posts", 1).await;
+    let now = common::db_now(&pool).await;
     let add = |payload: Value| NewJob {
         kind: "schema_change",
         document_id: None,
         collection_id: None,
         payload,
-        run_at: OffsetDateTime::now_utc(),
+        run_at: now,
         dedupe_key: None,
         created_by: None,
         key_id: None,
