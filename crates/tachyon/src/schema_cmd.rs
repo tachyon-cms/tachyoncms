@@ -170,6 +170,8 @@ pub async fn run(
                 .all(|n| s.fields.iter().any(|f| f.name == *n))
     });
     let replaces = own_in_file && built_in.is_some();
+    // No folders stored yet: the file's own takes the slug before built-in folders are made.
+    let claims = own_in_file && !stored.iter().any(|c| c.schema.slug == FOLDERS);
     // A `folders` its owner made, in the database or in the file, is theirs to change.
     let own_folders = own_in_file
         || stored
@@ -319,6 +321,11 @@ pub async fn run(
             "- remove the unused built-in {FOLDERS} for yours, which can't be undone; role rules naming {FOLDERS} then apply to yours"
         ));
     }
+    if claims {
+        report.push(format!(
+            "- {FOLDERS} is yours, so built-in folders stay off, which can't be undone"
+        ));
+    }
     for c in &existing {
         if !wanted.iter().any(|s| s.slug == c.slug) && !(makes_folders && c.slug == FOLDERS) {
             report.push(format!("  {} isn't in the file; left as it is", c.slug));
@@ -330,7 +337,13 @@ pub async fn run(
     if outcomes.iter().any(|o| !o.preview.duplicates.is_empty()) {
         bail!("{report}\n\nSome unique fields have duplicate values. Fix those documents first.");
     }
-    if !yes && (replaces || outcomes.iter().any(|o| o.preview.needs_confirmation)) {
+    let confirm = outcomes.iter().any(|o| o.preview.needs_confirmation);
+    if !yes && (replaces || claims) && !confirm {
+        bail!(
+            "{report}\n\nTaking {FOLDERS} for your own, with built-in folders off for good, needs confirmation. Re-run with --yes."
+        );
+    }
+    if !yes && (replaces || claims || confirm) {
         let scope = outcomes
             .iter()
             .map(|o| o.preview.confirmation_scope())
@@ -552,7 +565,9 @@ mod tests {
         let err = run(&pool, &limits(), &file, &BTreeMap::new(), Some(false))
             .await
             .unwrap_err();
-        assert!(format!("{err:#}").contains("--yes"), "{err:#}");
+        let said = format!("{err:#}");
+        assert!(said.contains("Taking folders for your own"), "{said}");
+        assert!(said.contains("Re-run with --yes"), "{said}");
         assert!(
             collections::get_by_slug(&pool, FOLDERS)
                 .await
@@ -565,6 +580,42 @@ mod tests {
         let stored = collections::get_by_slug(&pool, FOLDERS).await.unwrap();
         assert!(!stored.builtin);
         assert_eq!(stored.schema.fields.len(), 1);
+    }
+
+    /// On a database no server has started yet, a file's `folders` of your own takes the slug
+    /// before built-in folders are made, which keeps them off: that too needs `--yes`.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_file_claims_folders_before_any_server(pool: PgPool) {
+        let file = json!({"collections": [{"slug": FOLDERS, "fields": [
+            {"name": "title", "type": "text"}]}]})
+        .to_string();
+        let plan = run(&pool, &limits(), &file, &BTreeMap::new(), None)
+            .await
+            .unwrap();
+        assert!(plan.contains("built-in folders stay off"), "{plan}");
+        let said = format!(
+            "{:#}",
+            run(&pool, &limits(), &file, &BTreeMap::new(), Some(false))
+                .await
+                .unwrap_err()
+        );
+        assert!(said.contains("Taking folders for your own"), "{said}");
+        assert!(collections::list(&pool).await.unwrap().is_empty());
+        run(&pool, &limits(), &file, &BTreeMap::new(), Some(true))
+            .await
+            .unwrap();
+        assert!(
+            !collections::get_by_slug(&pool, FOLDERS)
+                .await
+                .unwrap()
+                .builtin
+        );
+        assert!(
+            tachyon_db::folders::ensure_folders_collection(&pool)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
