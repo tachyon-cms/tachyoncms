@@ -203,8 +203,27 @@ async fn a_read_drafts_key_reads_drafts_and_nothing_more(pool: PgPool) {
             .json["title"],
         "Secret"
     );
+    // Drafts' own reads, each gated on `readDrafts`: the schedule, and the diff of the
+    // draft against what's published. Their files are pinned in `files.rs`.
+    publish(&pool, &id).await;
+    for uri in [
+        format!("{one}/schedule"),
+        format!("{one}/diff?from=draft&to=published"),
+    ] {
+        let res = with_key(&anon, &key, &uri).await;
+        assert_eq!(res.status, 200, "{uri}: {}", res.json);
+    }
+    let vid: Uuid = sqlx::query_scalar("SELECT id FROM versions WHERE document_id = $1")
+        .bind(id.parse::<Uuid>().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     // No versions, no other collection, no writes, no publishing.
-    for uri in [format!("{one}/versions"), "/api/notes".into()] {
+    for uri in [
+        format!("{one}/versions"),
+        format!("{one}/diff?from={vid}&to=published"),
+        "/api/notes".into(),
+    ] {
         assert_problem(&with_key(&anon, &key, &uri).await, 403);
     }
     for (method, uri, body) in [

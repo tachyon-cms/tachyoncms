@@ -448,7 +448,7 @@ An Author's "own" means documents they created, which no global is. Each right t
 
 Since every write to a collection with drafts lands on the draft, changing or deleting a document needs `readDrafts` as well as `update` or `delete`. Creating one doesn't, though if you can't read the draft you just made, the answer holds only its `id`. If you can read what's published but not the draft, a write is a 403: you already know the document exists. If you can read neither, it's a 404, like any document you can't read.
 
-API keys have a third kind of scope. `posts:read` reads what's published and nothing else. `posts:write` adds drafts, versions, restoring and the trash, but it can't publish. That takes `posts:publish` (or `*:publish`, or `admin`), which can publish, unpublish and schedule, and nothing more: no reading, no writing. It checks what it publishes with its owner's rights, and its answers hold only the document's `id`. A deploy script that only ever presses the button is what it's for. Then there's `posts:read:drafts` (or `*:read:drafts`), which reads drafts as well as what's published, and that's all: no versions, no writes. Give it to your site's server so it can show previews without holding a key that could change anything.
+API keys have a third kind of scope. `posts:read` reads what's published and nothing else. `posts:write` adds drafts, versions, restoring and the trash, but it can't publish. That takes `posts:publish` (or `*:publish`, or `admin`), which can publish, unpublish and schedule, and nothing more: no reading, no writing. It checks what it publishes with its owner's rights, and its answers hold only the document's `id`. A deploy script that only ever presses the button is what it's for. Then there's `posts:read:drafts` (or `*:read:drafts`), which reads drafts as well as what's published. That covers what comes with a draft, too: its files, its schedule, and the diff between it and what's published. Nothing past that, though: no versions, no writes. Give it to your site's server so it can show previews without holding a key that could change anything.
 
 `GET /api/access` answers `readDrafts` and `publish` for each collection and global with drafts, and `readVersions` for each with versions, as `true`, `false` or `"conditional"`, like every other answer there. Its `update` and `delete` follow the draft rule too. Where you can't read the drafts, they're `false`. Where a `readDrafts` rule lets only some through, or you may read only your own, they're `"conditional"`.
 
@@ -491,7 +491,7 @@ The schema is refused when you save it if a template doesn't start with `/`, lea
 
 A URL whose placeholder has no value is `null`, and so is a default naming a field this collection doesn't have. Only someone signed in may ask, and only for a draft they can read (what's published, in a collection without drafts). An API key or a preview token gets a 403. Without a `site_url` it's a 409.
 
-Your site can't read a draft on its own, and that's what `{token}` is for. Each answer fills it with a fresh preview token that reads this one document and nothing else:
+Your site can't read a draft on its own, and that's what `{token}` is for. Each answer fills it with a fresh preview token that reads this one document:
 
 ```bash
 curl 'localhost:3000/api/posts/0196f0b2-...?draft=true&depth=1' \
@@ -499,6 +499,8 @@ curl 'localhost:3000/api/posts/0196f0b2-...?draft=true&depth=1' \
 ```
 
 That's the whole of it: a `GET` of that document (or that global), at the ID it was minted for, with `draft` and `depth`. Join fields come back unfilled, since the pages that link to this one aren't the token's to read. Another document, a list, a write, or any other query parameter (`select`, `populate`, `joins`, `format` and the rest) is a 403. It lasts five minutes, and anyone holding the link can use it until then, so have your preview route spend it straight away: read the draft once to check the editor may see it, set your own draft-mode cookie, and redirect. After that, your server reads drafts with its own `posts:read:drafts` key.
+
+Mind `depth`, though. It fills in what the document links to, drafts included, and it reads them with your rights, not the site's, so a field only you may see comes back too. Leave it out and you get the default depth. A link can leak, so pass `depth=0` on that check read unless you need the linked documents. And the file URLs in a populated answer are a 403 for the token, so fetch draft files with your server's `read:drafts` key instead.
 
 `livePreview.token` is a second kind, for live preview's own route, which isn't here yet; until it is, it reads nothing at all. It lasts ten minutes. Send `{"rotate": true}` as the body and the answer is just a fresh one, `{"livePreview": {"token": "tcp_...", "expiresAt": "..."}}`, with no new read token minted. Each token is `null` when there's no URL to use it with, and so is the rotate answer's `livePreview`: `{"livePreview": null}`.
 

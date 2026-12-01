@@ -512,6 +512,25 @@ async fn private_files_stay_private(pool: PgPool) {
     let res = fetch(&editor, "/api/drafted/file/d.png?draft=true").await;
     assert_eq!(res.status, 200, "{}", res.json());
     assert_eq!(res.header("cache-control"), "private, no-store");
+    // A `read:drafts` key reads draft files too; a plain `read` key doesn't.
+    for (scope, status) in [("drafted:read:drafts", 200), ("drafted:read", 404)] {
+        let made = ok(
+            &app,
+            "POST",
+            "/api/auth/keys",
+            Some(json!({"name": scope, "scopes": [scope]})),
+        )
+        .await;
+        let bearer = format!("Bearer {}", made["key"].as_str().unwrap());
+        let res = fetch_with(
+            &anon,
+            "GET",
+            "/api/drafted/file/d.png?draft=true",
+            &[("authorization", &bearer)],
+        )
+        .await;
+        assert_eq!(res.status, status, "{scope}");
+    }
 
     // Own-only reads: another Author's file is missing.
     let amy_id = add_user(&pool, "amy@example.com", "author").await;

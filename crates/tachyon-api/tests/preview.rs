@@ -64,7 +64,9 @@ async fn site(pool: &PgPool) -> Router {
         json!({"slug": "posts", "versions": {"drafts": true},
                "admin": {"preview": {"url": "/preview/{collection}/{path}?id={id}&l={locale}"},
                          "livePreview": {"breakpoints": [bp("mobile", 375)]}},
-               "fields": [{"name": "path", "type": "text"}]}),
+               "fields": [{"name": "path", "type": "text"},
+                          {"name": "secret", "type": "text",
+                           "access": {"read": {"role": ["admin"]}}}]}),
         json!({"slug": "notes", "fields": [{"name": "path", "type": "text"}]}),
         json!({"slug": "bare", "fields": [{"name": "title", "type": "text"}]}),
         json!({"slug": "hidden", "fields": [{"name": "path", "type": "text"}]}),
@@ -556,7 +558,13 @@ async fn count_tokens(pool: &PgPool, scope: &str) -> i64 {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
     let admin = tokened(&pool).await;
-    let post = ok(&admin, "POST", "/api/posts", Some(json!({"path": "p"}))).await;
+    let post = ok(
+        &admin,
+        "POST",
+        "/api/posts",
+        Some(json!({"path": "p", "secret": "s"})),
+    )
+    .await;
     let post_id = post["id"].as_str().unwrap().to_owned();
     let page = ok(
         &admin,
@@ -591,6 +599,8 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
     assert_eq!(read["post"], post_id.as_str());
     let deep = ok(&t, "GET", &format!("{one}?draft=true&depth=1"), None).await;
     assert_eq!(deep["post"]["path"], "p");
+    // The linked draft comes with the minter's rights, fields only they may read included.
+    assert_eq!(deep["post"]["secret"], "s");
     let res = call(&t, "GET", &format!("{one}?draft=true"), None).await;
     assert_eq!(res.headers["cache-control"], "no-store");
 
@@ -647,6 +657,8 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
         ("GET", format!("{one}/references")),
         ("GET", format!("{one}/diff")),
         ("GET", format!("{one}/schedule")),
+        // Files, a linked draft's among them: its URL in the answer isn't the token's.
+        ("GET", "/api/posts/file/p.png?draft=true".into()),
         ("POST", format!("{one}/publish")),
         ("POST", format!("{one}/preview")),
         ("GET", "/api/globals/home".into()),
@@ -693,7 +705,9 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
         &read_token(&editor, &format!("/api/pages/{id}/preview")).await,
     )
     .await;
-    ok(&theirs, "GET", &format!("{one}?draft=true"), None).await;
+    let deep = ok(&theirs, "GET", &format!("{one}?draft=true&depth=1"), None).await;
+    assert_eq!(deep["post"]["path"], "p");
+    assert!(deep["post"].get("secret").is_none(), "{deep}");
     ok(
         &admin,
         "PATCH",

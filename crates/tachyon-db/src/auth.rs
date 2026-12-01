@@ -772,9 +772,14 @@ pub async fn delete_dead_sessions(pool: &PgPool, limits: &Limits) -> Result<u64,
 pub async fn delete_expired_preview_tokens(pool: &PgPool) -> Result<u64, DbError> {
     let mut gone = 0;
     loop {
+        // A row a mint holds is passed over, never waited on: the mint takes its session's
+        // rows in index order and this doesn't, so waiting could deadlock with it.
         let done = sqlx::query!(
-            r#"DELETE FROM preview_tokens WHERE id IN (
-                 SELECT id FROM preview_tokens WHERE expires_at <= now() LIMIT $1)"#,
+            r#"DELETE FROM preview_tokens
+               WHERE id IN (
+                       SELECT id FROM preview_tokens WHERE expires_at <= now() LIMIT $1
+                       FOR UPDATE SKIP LOCKED)
+                 AND expires_at <= now()"#,
             DEAD_SESSIONS_PER_RUN,
         )
         .execute(pool)
@@ -1150,8 +1155,8 @@ pub async fn api_key_by_id(
 }
 
 /// Mints a preview token for session `session_id` of `user_id`, lasting `ttl`, and
-/// deletes the session's expired ones, so a session holds no more than it can use.
-/// Returns when it ends.
+/// deletes the session's expired ones and all but its newest 200, so a session holds no
+/// more than it can use. Returns when it ends; `NotFound` when the session ended first.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_preview_token(
     pool: &PgPool,
@@ -1166,7 +1171,11 @@ pub async fn create_preview_token(
 ) -> Result<OffsetDateTime, DbError> {
     sqlx::query_scalar!(
         r#"WITH expired AS (
-             DELETE FROM preview_tokens WHERE session_id = $3 AND expires_at <= now())
+             DELETE FROM preview_tokens
+             WHERE session_id = $3
+               AND (expires_at <= now()
+                    OR id IN (SELECT id FROM preview_tokens WHERE session_id = $3
+                              ORDER BY id DESC OFFSET 199)))
            INSERT INTO preview_tokens
              (id, tenant_id, session_id, user_id, scope, collection_id, document_id, prefix,
               token_hash, expires_at)
@@ -1185,7 +1194,14 @@ pub async fn create_preview_token(
     )
     .fetch_one(pool)
     .await
-    .map_err(crate::map_unique)
+    .map_err(|e| match e {
+        sqlx::Error::Database(ref db)
+            if db.constraint() == Some("preview_tokens_session_id_fkey") =>
+        {
+            DbError::NotFound
+        }
+        e => crate::map_unique(e),
+    })
 }
 
 /// A live preview token by its prefix: unexpired, and its session live as

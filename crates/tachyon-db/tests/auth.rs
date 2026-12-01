@@ -494,6 +494,116 @@ async fn preview_tokens_are_swept_once_expired_and_go_with_keys(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_preview_mint_keeps_a_session_to_its_newest_200(pool: PgPool) {
+    let id = account(&pool, "ada@example.com", "admin").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    for n in 0..201 {
+        auth::create_preview_token(
+            &pool,
+            s,
+            id,
+            PreviewScope::Populate,
+            users.id,
+            id,
+            &format!("p{n}"),
+            b"h",
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+    }
+    let left: Vec<String> = sqlx::query_scalar("SELECT prefix FROM preview_tokens ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 200);
+    assert_eq!(left[0], "p1", "the oldest went");
+    assert_eq!(left[199], "p200");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_preview_mint_for_an_ended_session_is_not_found(pool: PgPool) {
+    let id = account(&pool, "ada@example.com", "admin").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    let mint = |session: Uuid, collection: Uuid| {
+        let pool = pool.clone();
+        async move {
+            auth::create_preview_token(
+                &pool,
+                session,
+                id,
+                PreviewScope::Read,
+                collection,
+                id,
+                "p",
+                b"h",
+                Duration::from_secs(300),
+            )
+            .await
+        }
+    };
+    // As when the editor signs out while the mint is under way.
+    assert!(auth::revoke_session(&pool, id, s).await.unwrap());
+    assert!(matches!(mint(s, users.id).await, Err(DbError::NotFound)));
+    // A collection that went meanwhile is left for the API to answer as missing.
+    let s = auth::create_session(&pool, id, "hash", b"token2", &limits(), None, None)
+        .await
+        .unwrap();
+    let err = mint(s, Uuid::now_v7()).await.unwrap_err();
+    let DbError::Sqlx(sqlx::Error::Database(e)) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(e.constraint(), Some("preview_tokens_collection_id_fkey"));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_preview_sweep_passes_over_a_token_a_mint_holds(pool: PgPool) {
+    let id = account(&pool, "ada@example.com", "admin").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    for prefix in ["a", "b"] {
+        auth::create_preview_token(
+            &pool,
+            s,
+            id,
+            PreviewScope::Read,
+            users.id,
+            id,
+            prefix,
+            b"h",
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // A mint holding a row, as its delete of the session's expired ones does.
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM preview_tokens WHERE prefix = 'a' FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let sweep = auth::delete_expired_preview_tokens(&pool);
+    let gone = tokio::time::timeout(Duration::from_secs(5), sweep)
+        .await
+        .expect("the sweep waited on a held row")
+        .unwrap();
+    assert_eq!(gone, 1);
+    held.rollback().await.unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_session_sweep_finds_ended_sessions_by_index(pool: PgPool) {
     let mut conn = pool.acquire().await.unwrap();
     sqlx::query("SET enable_seqscan = off")

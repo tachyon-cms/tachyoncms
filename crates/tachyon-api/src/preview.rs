@@ -133,6 +133,12 @@ async fn mint(
                 return Ok((format!("tcp_{prefix}_{secret}"), expires));
             }
             Err(tachyon_db::DbError::UniqueViolation(_)) => continue,
+            // Signed out mid-request: the answer any request on an ended session gets.
+            Err(tachyon_db::DbError::NotFound) => {
+                return Err(ApiError::Unauthorized(
+                    "This session has ended. Sign in again.".into(),
+                ));
+            }
             Err(e) => return Err(e.into()),
         }
     }
