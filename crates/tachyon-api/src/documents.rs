@@ -31,8 +31,8 @@ use crate::folders;
 use crate::joins::fill_joins;
 use crate::media_jobs::queue_sizes;
 use crate::params::{
-    Format, Joins, create_params, list_params, move_params, no_params, page_params, read_params,
-    update_params,
+    Format, Joins, ReadParams, create_params, list_params, move_params, no_params, page_params,
+    read_params, update_params,
 };
 use crate::populate::{
     Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown, link_ids,
@@ -458,13 +458,25 @@ pub async fn get(
     let c = collection(&state, &slug)?;
     let p = read_params(raw.as_deref(), &c, &access)?;
     let doc = access.read_one(&state.pool, &c, id).await?;
-    let mut value = to_value(&doc)?;
+    Ok(Json(read_shaped(&state, &access, c, &doc, &p).await?))
+}
+
+/// `doc` of `c` as a single read gives it: what the caller can't read stripped, then
+/// joined, cut down and populated as `p` asks.
+pub(crate) async fn read_shaped(
+    state: &AppState,
+    access: &Access,
+    c: Arc<Collection>,
+    doc: &Document,
+    p: &ReadParams,
+) -> Result<Value, ApiError> {
+    let mut value = to_value(doc)?;
     access.strip(&c, &mut value);
     let mut items = vec![(value, c)];
-    fill_virtuals(&state, &access, &mut items, p.select.as_ref()).await?;
+    fill_virtuals(state, access, &mut items, p.select.as_ref()).await?;
     fill_joins(
-        &state,
-        &access,
+        state,
+        access,
         &mut items,
         p.select.as_ref(),
         &p.joins,
@@ -475,18 +487,16 @@ pub async fn get(
     .await?;
     let (value, c) = items.remove(0);
     let value = shaped(value, p.select.as_ref());
-    Ok(Json(
-        populate(
-            &state,
-            &access,
-            vec![(value, c)],
-            p.depth,
-            &p.populate,
-            p.format,
-        )
-        .await?
-        .remove(0),
-    ))
+    Ok(populate(
+        state,
+        access,
+        vec![(value, c)],
+        p.depth,
+        &p.populate,
+        p.format,
+    )
+    .await?
+    .remove(0))
 }
 
 /// What a read gives beside the fields, taken out of `sent`, so a read written back unchanged
