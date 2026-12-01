@@ -50,7 +50,8 @@ job_decodes = 1                 # of those, the most size jobs take; under decod
 # site_url = "https://www.example.com"   # or http://localhost:4321; a path is kept
 # url = "/{slug}"                        # live preview defaults for what's listed below;
 # breakpoints = [{ name = "mobile", label = "Mobile", width = 375, height = 667 }]
-# collections = ["posts", "pages"]       # a schema's own livePreview wins key by key
+# collections = ["posts", "pages"]       # a schema's own livePreview wins key by key;
+#                                        # a slug that doesn't exist only logs a warning
 # globals = ["home"]
 
 # Where files go. A collection picks one with upload.storage; `default` is used otherwise,

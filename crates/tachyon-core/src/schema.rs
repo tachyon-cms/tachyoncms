@@ -104,10 +104,10 @@ impl PartialEq for CollectionSchema {
 #[serde(rename_all = "camelCase")]
 pub struct CollectionAdmin {
     /// The page a "Preview" button opens.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<Preview>,
     /// The page shown beside the editor as it changes, at each breakpoint's size.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_preview: Option<LivePreview>,
 }
 
@@ -119,9 +119,9 @@ pub struct Preview {
 /// Either key may be left to `[live_preview]`'s defaults, which the schema's win over.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LivePreview {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breakpoints: Option<Vec<Breakpoint>>,
 }
 
@@ -165,7 +165,30 @@ pub fn check_preview_url(template: &str, field: impl Fn(&str) -> bool) -> Result
     if !template.starts_with('/') || template.starts_with("//") {
         return Err("must be a path starting with /, such as /blog/{slug}".into());
     }
+    if !crate::richtext::safe_href(template) {
+        return Err("can't hold spaces, control characters or `\\`".into());
+    }
+    // `..` would climb out of the site's own path; browsers read `%2e` as `.` too, and
+    // `{locale}` fills empty for now.
+    let path = template.split(['?', '#']).next().unwrap_or_default();
+    let path = path.replace("{locale}", "");
+    if path
+        .split('/')
+        .map(|seg| seg.to_ascii_lowercase().replace("%2e", "."))
+        .any(|seg| seg == "." || seg == "..")
+    {
+        return Err("can't have `.` or `..` segments".into());
+    }
     Ok(())
+}
+
+/// `value` as one path segment: percent-encoded, and `.` or `..` encoded too, so it can
+/// never be read as a dot segment.
+fn segment(value: &str) -> String {
+    match value {
+        "." | ".." => "%2E".repeat(value.len()),
+        _ => percent_encode(value),
+    }
 }
 
 /// Checks live preview breakpoints: 1 to 20, names unique, sizes 1 to 10000.
@@ -2337,12 +2360,30 @@ impl CollectionSchema {
     fn check_admin(&self, admin: &CollectionAdmin) -> Result<(), SchemaError> {
         let bad = |path: &str, m: String| SchemaError::InvalidOption(format!("{path}: {m}"));
         let field = |name: &str| self.url_field(name).is_some();
+        let check = |url: &str, path: &str| {
+            check_preview_url(url, field).map_err(|m| bad(path, m))?;
+            // `{collection}` and `{locale}` mean the same everywhere, so a field can't take
+            // their place.
+            for name in ["collection", "locale"] {
+                if url.contains(&format!("{{{name}}}"))
+                    && self.data().iter().any(|f| f.name == name)
+                {
+                    return Err(bad(
+                        path,
+                        format!(
+                            "`{{{name}}}` is reserved for the {name} the preview is for, so it can't name the field `{name}`; rename the field to use it"
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        };
         if let Some(p) = &admin.preview {
-            check_preview_url(&p.url, field).map_err(|m| bad("admin.preview.url", m))?;
+            check(&p.url, "admin.preview.url")?;
         }
         if let Some(l) = &admin.live_preview {
             if let Some(url) = &l.url {
-                check_preview_url(url, field).map_err(|m| bad("admin.livePreview.url", m))?;
+                check(url, "admin.livePreview.url")?;
             }
             if let Some(b) = &l.breakpoints {
                 check_breakpoints(b).map_err(|m| bad("admin.livePreview.breakpoints", m))?;
@@ -2362,13 +2403,13 @@ impl CollectionSchema {
         doc: &Map<String, Value>,
     ) -> Option<String> {
         fill_url(template, |name| match name {
-            "id" => Some(percent_encode(id)),
-            "collection" => Some(percent_encode(&self.slug)),
+            "id" => Some(segment(id)),
+            "collection" => Some(segment(&self.slug)),
             "locale" => Some(String::new()),
             _ => {
                 self.url_field(name)?;
                 let value = doc.get(name)?.as_str().filter(|v| !v.is_empty())?;
-                Some(percent_encode(value))
+                Some(segment(value))
             }
         })
     }
@@ -2523,7 +2564,19 @@ impl CollectionSchema {
             None => Value::Bool(false),
         };
         known["folders"] = Value::Bool(self.folders);
-        known["admin"] = serde_json::to_value(&self.admin).expect("admin always serializes");
+        // Left out when unset, but `null` is a known value too.
+        let mut admin = serde_json::to_value(&self.admin).expect("admin always serializes");
+        if let Value::Object(a) = &mut admin {
+            for key in ["preview", "livePreview"] {
+                a.entry(key).or_insert(Value::Null);
+            }
+            if let Some(Value::Object(l)) = a.get_mut("livePreview") {
+                for key in ["url", "breakpoints"] {
+                    l.entry(key).or_insert(Value::Null);
+                }
+            }
+        }
+        known["admin"] = admin;
         unknown_key(input, &known, "")?;
         for option in ["versions", "upload", "admin"] {
             if let Some(v) = input.get(option) {
@@ -4800,9 +4853,54 @@ mod tests {
                 json!({"livePreview": {"breakpoints": [{"name": "m", "label": "", "width": 1, "height": 1}]}}),
                 "admin.livePreview.breakpoints: breakpoint 0 needs a name and a label",
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            ["/a b", "/a\tb", "/a\u{7f}", "/a\\b"]
+                .map(|u| (lp(u), "admin.livePreview.url: can't hold spaces, control characters or `\\`")),
+        )
+        .chain(
+            ["/.", "/a/../b", "/%2e%2E/b", "/.%2E", "/{locale}../x", "/./b?x=1"]
+                .map(|u| (lp(u), "admin.livePreview.url: can't have `.` or `..` segments")),
+        ) {
             assert_eq!(bad(admin.clone()), message, "{admin}");
         }
+        // A dot inside a segment, or after `?`, is just a character.
+        let fine = schema(with(lp("/a.b/..c?u=../x")));
+        assert_eq!(fine.check(), Ok(()));
+        // A value of `.` or `..` can't become a dot segment either.
+        for (v, out) in [(".", "/p/%2E"), ("..", "/p/%2E%2E"), ("...", "/p/...")] {
+            assert_eq!(
+                posts
+                    .preview_path("/p/{slug}", "1", &doc(json!({"slug": v})))
+                    .as_deref(),
+                Some(out)
+            );
+        }
+
+        // `{collection}` and `{locale}` can't stand for a field of that name.
+        for name in ["collection", "locale"] {
+            let s = schema(json!({"slug": "posts",
+                "admin": {"preview": {"url": format!("/{{{name}}}")}},
+                "fields": [{"name": name, "type": "text"}]}));
+            assert_eq!(
+                s.check().unwrap_err().to_string(),
+                format!(
+                    "admin.preview.url: `{{{name}}}` is reserved for the {name} the preview is for, so it can't name the field `{name}`; rename the field to use it"
+                )
+            );
+        }
+
+        // Unset keys are left out, and an explicit `null` is still known.
+        let input = with(json!({"preview": null, "livePreview": {"url": null, "breakpoints": bp}}));
+        let s = schema(input.clone());
+        assert_eq!(s.reject_unknown_options(&input), Ok(()));
+        assert_eq!(
+            serde_json::to_value(&s).unwrap()["admin"],
+            json!({"livePreview": {"breakpoints": bp}})
+        );
+        let input = with(json!({"livePreview": null}));
+        assert_eq!(schema(input.clone()).reject_unknown_options(&input), Ok(()));
         // 20 breakpoints and the size limits are fine.
         let twenty: Vec<Value> = (0..20)
             .map(|i| json!({"name": format!("b{i}"), "label": "B", "width": 10_000, "height": 1}))

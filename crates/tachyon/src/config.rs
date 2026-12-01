@@ -872,19 +872,21 @@ impl Config {
     /// the defaults as a schema's would be. The default `url` may name any field: one a
     /// collection lacks gives that collection no URL.
     pub fn live_preview_config(&self) -> Result<LivePreviewConfig, String> {
-        let lp = &self.live_preview;
+        let mut lp = self.live_preview.clone();
         if let Some(site) = &lp.site_url {
-            let ok = web_url(site).is_some_and(|u| {
+            let parsed = web_url(site).filter(|u| {
                 u.username().is_empty()
                     && u.password().is_none()
                     && u.query().is_none()
                     && u.fragment().is_none()
             });
-            if !ok {
+            let Some(parsed) = parsed else {
                 return Err(format!(
                     "live_preview.site_url: `{site}` must be a web address with no query, like https://www.example.com"
                 ));
-            }
+            };
+            // As parsed, so what's joined to each template is what was checked.
+            lp.site_url = Some(parsed.as_str().trim_end_matches('/').to_owned());
         }
         if let Some(url) = &lp.url {
             tachyon_core::check_preview_url(url, |_| true)
@@ -894,7 +896,7 @@ impl Config {
             tachyon_core::check_breakpoints(b)
                 .map_err(|m| format!("live_preview.breakpoints: {m}"))?;
         }
-        Ok(lp.clone())
+        Ok(lp)
     }
 
     /// Defaults, then the TOML file, then `TACHYON_*` environment variables. With no
@@ -1056,6 +1058,16 @@ mod tests {
         .live_preview_config()
         .unwrap();
         assert_eq!(lp.site_url.as_deref(), Some("https://www.example.com/site"));
+        // Stored as parsed: spaces around it gone, the host lowercased, no trailing `/`.
+        for (given, stored) in [
+            ("  https://WWW.Example.com/  ", "https://www.example.com"),
+            ("https://example.com/a b/", "https://example.com/a%20b"),
+        ] {
+            let lp = load(&format!("[live_preview]\nsite_url = \"{given}\""))
+                .live_preview_config()
+                .unwrap();
+            assert_eq!(lp.site_url.as_deref(), Some(stored), "{given}");
+        }
         assert_eq!(lp.collections, ["posts"]);
         assert_eq!(lp.breakpoints.unwrap()[0].width, 375);
         assert!(load("").live_preview_config().unwrap().site_url.is_none());

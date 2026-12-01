@@ -229,17 +229,43 @@ async fn only_users_who_can_read_the_draft_may_preview(pool: PgPool) {
     let author = app(&pool, "author@example.com").await;
     let draft_get = format!("/api/posts/{}?draft=true", post["id"].as_str().unwrap());
     assert_problem(&call(&viewer, "GET", &draft_get, None).await, 403);
-    assert_problem(&call(&viewer, "POST", &uri, None).await, 403);
-    assert_problem(
-        &call(&viewer, "POST", "/api/globals/home/preview", None).await,
-        403,
-    );
+    for (u, slug) in [
+        (uri.as_str(), "posts"),
+        ("/api/globals/home/preview", "home"),
+    ] {
+        let res = call(&viewer, "POST", u, None).await;
+        assert_problem(&res, 403);
+        assert_eq!(
+            res.json["detail"],
+            format!("You don't have permission to preview the drafts of `{slug}`.")
+        );
+    }
     assert_problem(&call(&author, "GET", &draft_get, None).await, 404);
     assert_problem(&call(&author, "POST", &uri, None).await, 404);
     // Without drafts, a published read is enough.
     assert_eq!(
         preview(&call(&viewer, "POST", &note_uri, None).await)["livePreview"]["url"],
         format!("{SITE}/root/n")
+    );
+
+    // It takes no query parameters.
+    for u in [
+        format!("{uri}?draft=true"),
+        "/api/globals/home/preview?depth=1".into(),
+    ] {
+        let res = call(&admin, "POST", &u, None).await;
+        assert_problem(&res, 400);
+        assert!(
+            res.json.to_string().contains("draft") || res.json.to_string().contains("depth"),
+            "{}",
+            res.json
+        );
+    }
+    // Accounts have their own routes; there's nothing to preview there.
+    let me = add_user(&pool, "someone@example.com", "viewer").await;
+    assert_problem(
+        &call(&admin, "POST", &format!("/api/users/{me}/preview"), None).await,
+        404,
     );
 
     // No site to preview on: 409, once the caller is let in.
@@ -259,6 +285,14 @@ async fn admin_is_checked_and_saved_as_a_change(pool: PgPool) {
     let admin = site(&pool).await;
     for (extra, detail) in [
         (
+            json!({"preview": {"url": "/{collection}"}}),
+            "admin.preview.url: `{collection}` is reserved",
+        ),
+        (
+            json!({"livePreview": {"url": "/a/../b"}}),
+            "admin.livePreview.url: can't have `.` or `..` segments",
+        ),
+        (
             json!({"preview": {"url": "/p/{token}"}}),
             "admin.preview.url: `{token}` isn't available yet",
         ),
@@ -276,7 +310,8 @@ async fn admin_is_checked_and_saved_as_a_change(pool: PgPool) {
             &admin,
             "POST",
             "/api/admin/collections",
-            Some(json!({"slug": "pages", "admin": extra, "fields": []})),
+            Some(json!({"slug": "pages", "admin": extra,
+                        "fields": [{"name": "collection", "type": "text"}]})),
         )
         .await;
         assert!(res.status.is_client_error(), "{extra}: {}", res.json);
@@ -302,7 +337,133 @@ async fn admin_is_checked_and_saved_as_a_change(pool: PgPool) {
     .await;
     assert_eq!(res["collection"]["schemaVersion"], 2, "{res}");
     assert_eq!(
+        res["preview"]["diff"]["changes"],
+        json!([{"type": "adminChanged"}])
+    );
+    // Someone who can't change schemas isn't shown templates, which may name any field.
+    add_user(&pool, "editor@example.com", "editor").await;
+    let editor = app(&pool, "editor@example.com").await;
+    let shown = ok(&editor, "GET", "/api/admin/collections/notes", None).await;
+    assert!(shown["schema"].get("admin").is_none(), "{shown}");
+    let full = ok(&admin, "GET", "/api/admin/collections/notes", None).await;
+    assert_eq!(
+        full["schema"]["admin"],
+        json!({"preview": {"url": "/n/{path}"}})
+    );
+    assert_eq!(
         preview(&call(&admin, "POST", &uri, None).await)["preview"],
         format!("{SITE}/n/n")
     );
+}
+
+/// A field the caller can't read fills nothing, a global's read filter holds, and a
+/// `livePreview` that comes to nothing after the defaults is `null`.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn previews_go_by_what_the_caller_can_read(pool: PgPool) {
+    let admin = site(&pool).await;
+    let setup = admin_app_again(&pool).await;
+    let private = json!({"name": "path", "type": "text", "access": {"read": false}});
+    for schema in [
+        json!({"slug": "secrets", "admin": {"preview": {"url": "/s/{path}"}},
+               "fields": [private, {"name": "title", "type": "text"}]}),
+        json!({"slug": "vault", "kind": "global",
+               "admin": {"livePreview": {"url": "/v/{path}"}}, "fields": [private]}),
+        json!({"slug": "notice", "kind": "global", "access": {"read": {"stage": "published"}},
+               "admin": {"preview": {"url": "/n/{headline}"}},
+               "fields": [{"name": "stage", "type": "select", "options": ["draft", "published"]},
+                          {"name": "headline", "type": "text"}]}),
+        json!({"slug": "empty", "admin": {"livePreview": {}},
+               "fields": [{"name": "path", "type": "text"}]}),
+    ] {
+        ok(&setup, "POST", "/api/admin/collections", Some(schema)).await;
+    }
+    let secret = ok(
+        &admin,
+        "POST",
+        "/api/secrets",
+        Some(json!({"path": "p", "title": "t"})),
+    )
+    .await;
+    let secret_uri = format!("/api/secrets/{}/preview", secret["id"].as_str().unwrap());
+    ok(
+        &admin,
+        "PATCH",
+        "/api/globals/vault",
+        Some(json!({"path": "p"})),
+    )
+    .await;
+    add_user(&pool, "editor@example.com", "editor").await;
+    let editor = app(&pool, "editor@example.com").await;
+    // The Admin passes every rule; an Editor can't read `path`, so gets no URL.
+    assert_eq!(
+        preview(&call(&admin, "POST", &secret_uri, None).await)["preview"],
+        format!("{SITE}/s/p")
+    );
+    assert_eq!(
+        preview(&call(&editor, "POST", &secret_uri, None).await)["preview"],
+        Value::Null
+    );
+    assert_eq!(
+        preview(&call(&admin, "POST", "/api/globals/vault/preview", None).await)["livePreview"]["url"],
+        format!("{SITE}/v/p")
+    );
+    let res = call(&editor, "POST", "/api/globals/vault/preview", None).await;
+    assert_eq!(preview(&res)["livePreview"]["url"], Value::Null);
+
+    // A global whose read rule is a filter: there until it matches, as its GET says.
+    for stage in [None, Some("draft")] {
+        if let Some(stage) = stage {
+            ok(
+                &admin,
+                "PATCH",
+                "/api/globals/notice",
+                Some(json!({"stage": stage, "headline": "h"})),
+            )
+            .await;
+        }
+        assert_problem(
+            &call(&editor, "GET", "/api/globals/notice", None).await,
+            404,
+        );
+        assert_problem(
+            &call(&editor, "POST", "/api/globals/notice/preview", None).await,
+            404,
+        );
+    }
+    ok(
+        &admin,
+        "PATCH",
+        "/api/globals/notice",
+        Some(json!({"stage": "published"})),
+    )
+    .await;
+    assert_eq!(
+        preview(&call(&editor, "POST", "/api/globals/notice/preview", None).await)["preview"],
+        format!("{SITE}/n/h")
+    );
+
+    // `livePreview: {}`, listed, with no default url or breakpoints: nothing to show.
+    let bare = LivePreviewConfig {
+        site_url: Some(SITE.into()),
+        collections: vec!["empty".into()],
+        ..LivePreviewConfig::default()
+    };
+    let admin = app_with(&pool, ADMIN, bare).await;
+    let doc = ok(&admin, "POST", "/api/empty", Some(json!({"path": "e"}))).await;
+    let res = call(
+        &admin,
+        "POST",
+        &format!("/api/empty/{}/preview", doc["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        *preview(&res),
+        json!({"preview": null, "livePreview": null})
+    );
+}
+
+/// The first Admin, signed in, on an app without live preview settings.
+async fn admin_app_again(pool: &PgPool) -> Router {
+    signed_in(tachyon_api::router(pool.clone()).await.unwrap(), ADMIN).await
 }

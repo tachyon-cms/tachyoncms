@@ -475,9 +475,11 @@ Templates are paths, never full addresses. The site they open on comes from the 
 site_url = "https://www.example.com"   # a path is kept: https://example.com/site works too
 ```
 
-One `site_url` serves every collection on a server. `[live_preview]` can also hold a default `url` and `breakpoints` for the `collections` and `globals` it lists, and a schema's own `livePreview` wins key by key.
+One `site_url` serves every collection on a server. `[live_preview]` can also hold a default `url` and `breakpoints` for the `collections` and `globals` it lists, and a schema's own `livePreview` wins key by key. List a slug that doesn't exist and the server starts anyway, with a warning: the defaults apply once you make it.
 
-A placeholder is `{id}`, `{collection}`, `{locale}` (empty until localization arrives) or a top-level text or slug field, percent-encoded as one segment, so `about/team` becomes `about%2Fteam`. A template must start with `/` and close every `{`; anything else is refused when you save the schema. `{token}` is refused for now too, until preview tokens land.
+A placeholder is `{id}`, `{collection}`, `{locale}` (empty until localization arrives) or a top-level text or slug field. Each value is percent-encoded as one segment, so `about/team` becomes `about%2Fteam`, and a value of `.` or `..` becomes `%2E` or `%2E%2E` rather than a step up the path. `{collection}` and `{locale}` always mean the slug and the locale, so a template can't use them in a collection with a field of that name; rename the field to put it in a URL.
+
+The schema is refused when you save it if a template doesn't start with `/`, leaves a `{` open, holds a space, a control character or `\`, or has a `.` or `..` segment. `{token}` is refused for now too, until preview tokens land. Breakpoints come 1 to 20 at a time, each with a unique `name`, a `label`, and a `width` and `height` from 1 to 10000 pixels.
 
 `POST /api/posts/{id}/preview` (or `/api/globals/{slug}/preview`) answers with the filled URLs, from the draft:
 

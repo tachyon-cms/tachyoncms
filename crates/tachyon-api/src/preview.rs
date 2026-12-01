@@ -18,6 +18,7 @@ use crate::auth::principal::Principal;
 use crate::documents::{collection, parse_id};
 use crate::params::no_params;
 use crate::populate::to_value;
+use crate::schemas::Schemas;
 use crate::{ApiError, AppState};
 
 /// `[live_preview]`: the site previews open on, and live preview defaults for the
@@ -32,6 +33,24 @@ pub struct LivePreviewConfig {
     pub breakpoints: Option<Vec<Breakpoint>>,
     pub collections: Vec<String>,
     pub globals: Vec<String>,
+}
+
+/// Warns of each collection or global `[live_preview]` lists that doesn't exist. Not an
+/// error: one can be made or deleted while the server runs.
+pub(crate) fn warn_unknown(config: &LivePreviewConfig, schemas: &Schemas) {
+    for (slugs, kind) in [
+        (&config.collections, CollectionKind::Collection),
+        (&config.globals, CollectionKind::Global),
+    ] {
+        for slug in slugs {
+            if !schemas.get(slug).is_some_and(|c| c.schema.kind == kind) {
+                let kind = kind.as_str();
+                tracing::warn!(
+                    "[live_preview] lists `{slug}`, which isn't a {kind}; its defaults apply once it is"
+                );
+            }
+        }
+    }
 }
 
 /// Only someone signed in, as themselves, may ask: a key is narrowed by its scopes, which
@@ -53,6 +72,18 @@ fn site_url(state: &AppState) -> Result<&str, ApiError> {
         .as_deref()
         .map(|s| s.trim_end_matches('/'))
         .ok_or_else(|| ApiError::Conflict("Set [live_preview] site_url to preview.".into()))
+}
+
+/// Makes the request read `c`'s drafts, when it has them; refused, in this route's words,
+/// when the caller may not read them.
+fn drafts(access: &Access, c: &Collection) -> Result<(), ApiError> {
+    match access.copy_for(c, c.schema.drafts()) {
+        Err(ApiError::Forbidden(_)) => Err(ApiError::Forbidden(format!(
+            "You don't have permission to preview the drafts of `{}`.",
+            c.schema.slug
+        ))),
+        other => other.map(|_| ()),
+    }
 }
 
 /// The answer for document `id` of `c`, as the caller reads it (`doc`).
@@ -86,10 +117,9 @@ fn answer(
             url: o.url.or(r.url),
             breakpoints: o.breakpoints.or(r.breakpoints),
         }),
-        (o, r) => o
-            .or(r)
-            .filter(|l| l.url.is_some() || l.breakpoints.is_some()),
-    };
+        (o, r) => o.or(r),
+    }
+    .filter(|l| l.url.is_some() || l.breakpoints.is_some());
     let body = json!({
         "preview": admin.and_then(|a| a.preview.as_ref()).and_then(|p| fill(&p.url)),
         "livePreview": live.map(|l| json!({
@@ -119,7 +149,7 @@ pub async fn document(
     let id = parse_id(&id)?;
     let c = collection(&state, &slug)?;
     let site = site_url(&state)?;
-    access.copy_for(&c, c.schema.drafts())?;
+    drafts(&access, &c)?;
     let doc = access.read_one(&state.pool, &c, id).await?;
     let mut value = to_value(&doc)?;
     access.strip(&c, &mut value);
@@ -140,7 +170,7 @@ pub async fn global(
     let c = crate::globals::global(&state, path)?;
     access.permit(Action::Read, &c)?;
     let site = site_url(&state)?;
-    access.copy_for(&c, c.schema.drafts())?;
+    drafts(&access, &c)?;
     let mut value = crate::globals::read(&state, &access, &c).await?;
     access.strip(&c, &mut value);
     let doc = value.as_object().cloned().unwrap_or_default();
