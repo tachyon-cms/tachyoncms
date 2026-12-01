@@ -41,6 +41,8 @@ max_file_size = "25MB"          # per file, unless a collection sets filesizeLim
 max_pixels = 50_000_000         # the most an image may decode to, all its frames counted
 temp_dir = "/var/tmp/tachyon"   # where uploads wait while they're checked
 timeout = "10m"                 # how long one upload request may take; under 1h
+decodes = 2                     # images decoding at once, each up to max_pixels in memory; 1 to 64
+job_decodes = 1                 # of those, the most size jobs take; under decodes (1 when decodes = 1)
 
 # Where files go. A collection picks one with upload.storage; `default` is used otherwise,
 # and is ./uploads on this machine unless you set it here.

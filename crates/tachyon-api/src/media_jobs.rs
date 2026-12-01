@@ -19,7 +19,7 @@ use tachyon_db::jobs::{self, Job, NewJob};
 use tachyon_media::image::{self as picture, ImageError, Made, Original, SizeOut};
 use tachyon_media::storage::Storage;
 use time::OffsetDateTime;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::SemaphorePermit;
 use uuid::Uuid;
 
 use crate::jobs::{JobError, LEASE, Leased, keep_leased};
@@ -247,10 +247,6 @@ const STORE_TRIES: usize = 5;
 /// the longest a `{"keys"}` cleanup's delete can still be landing (`DELETE_TIMEOUT`).
 const VERIFY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Size jobs decoding at once, taken before a `DECODES` permit, so requests always keep at
-/// least one of those.
-static JOB_DECODES: Semaphore = Semaphore::const_new(1);
-
 /// Makes each of the file's sizes its row doesn't have yet from its stored original,
 /// decoded once, all of them before any is stored. Each size's objects are stored with
 /// nothing locked (a cleanup queued first in case nothing records them), then it's written
@@ -418,7 +414,7 @@ fn file_of(job: &Job) -> Result<Uuid, JobError> {
         .ok_or_else(|| JobError::Permanent("the payload names no file".into()))
 }
 
-/// An original decoded for its sizes, holding a `DECODES` permit for as long as any of
+/// An original decoded for its sizes, holding a `decodes` permit for as long as any of
 /// its sizes is being made from it, a blocking task's included. The job drops it once
 /// they're all made, before it stores any.
 struct Opened {
@@ -434,10 +430,10 @@ async fn open(
     cap: u64,
     keep_metadata: bool,
 ) -> Result<Result<Arc<Opened>, ImageError>, JobError> {
-    let job = JOB_DECODES
+    let job = crate::uploads::job_decodes()
         .acquire()
         .await
-        .expect("JOB_DECODES is never closed");
+        .expect("the job_decodes semaphore is never closed");
     let permit = Decoding::permit().await;
     let path = path.to_owned();
     let opened = tokio::task::spawn_blocking(move || {
