@@ -21,13 +21,18 @@ async fn app(pool: &PgPool, workers: usize) -> axum::Router {
 }
 
 /// A due job of a kind no handler knows, which a worker fails for good on its first run.
+/// Due by the database's clock, which decides it: the host's can be ahead.
 async fn enqueue(pool: &PgPool) -> Uuid {
+    let now: OffsetDateTime = sqlx::query_scalar("SELECT now()")
+        .fetch_one(pool)
+        .await
+        .unwrap();
     let job = NewJob {
         kind: "nothing-handles-this",
         document_id: None,
         collection_id: None,
         payload: json!({}),
-        run_at: OffsetDateTime::now_utc(),
+        run_at: now,
         dedupe_key: None,
         created_by: None,
         key_id: None,

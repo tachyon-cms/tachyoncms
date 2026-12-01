@@ -108,6 +108,15 @@ pub async fn admin_app(pool: PgPool) -> Router {
     signed_in(app, ADMIN).await
 }
 
+/// The database's time. A job is due by it, and rows are stamped with it, so a test that
+/// makes a job due now or looks for rows made since must use it: the host's clock can differ.
+pub async fn db_now(pool: &PgPool) -> time::OffsetDateTime {
+    sqlx::query_scalar("SELECT now()")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 /// Adds a user with `role` and the shared test password (needs `admin_app` to have run).
 pub async fn add_user(pool: &PgPool, email: &str, role: &str) -> Uuid {
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE email = $1")

@@ -971,16 +971,24 @@ async fn only_drafts_collections_report_a_publish_time(pool: PgPool) {
     .unwrap();
     assert!(page.docs.iter().all(|d| d.published_at.is_none()));
 
-    // A post with drafts that has been published says when.
+    // A post with drafts that has been published says when, by the database's clock.
+    let db_now = || async {
+        sqlx::query_scalar::<_, time::OffsetDateTime>("SELECT clock_timestamp()")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = db_now().await;
     let live = post(&pool, &s, "Live", s.ann).await;
     set_draft(&pool, live, Some(json!({"title": "Live"}))).await;
     let read = documents::get(&pool, s.posts, live, DocCopy::Published)
         .await
         .unwrap();
+    let after = db_now().await;
     assert!(
         read.published_at
-            .is_some_and(|at| at <= time::OffsetDateTime::now_utc()),
-        "{:?}",
+            .is_some_and(|at| before <= at && at <= after),
+        "{:?} not between {before} and {after}",
         read.published_at
     );
     let json = serde_json::to_value(&read).unwrap();
