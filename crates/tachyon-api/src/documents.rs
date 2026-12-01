@@ -317,7 +317,7 @@ pub async fn create(
         let mut prepared = access
             .validate(&c, mode_for(copy), &input, None)
             .map_err(ApiError::Validation)
-            .and_then(|data| prepare(&targets, &c, data))
+            .and_then(|data| prepare(&targets, &c, data, None))
             .map_err(|e| hide(e, &input))?;
         check_links(&state, &access, &c, &prepared, &Held::new()).await?;
         let stored = match &checked {

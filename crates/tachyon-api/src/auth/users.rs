@@ -542,7 +542,7 @@ pub(crate) async fn create(
     let targets = link_targets(&state, &users).await?;
     let prepared = data
         .map_err(ApiError::Validation)
-        .and_then(|data| prepare(&targets, &users, data))
+        .and_then(|data| prepare(&targets, &users, data, None))
         .map_err(|e| {
             let doc = merged(users.schema.data(), &profile, None);
             hide_errors(&users, e, &caller, Some(&doc))
