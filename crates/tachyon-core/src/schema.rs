@@ -2424,13 +2424,16 @@ impl CollectionSchema {
 
     /// Where `doc`, one of this collection's documents, lives: `url` with each placeholder
     /// filled from it, percent-encoded. `None` when there's no `url`, or a placeholder's
-    /// field is empty or missing, as a field the caller can't read is.
+    /// field is empty or missing, as a field the caller can't read is, or when the filled
+    /// URL has a `.` or `..` segment, which would send the link up a level.
     pub fn link_url(&self, doc: &Map<String, Value>) -> Option<String> {
         fill_url(self.url.as_deref()?, |name| {
             self.url_field(name)?;
             let value = doc.get(name)?.as_str().filter(|v| !v.is_empty())?;
             Some(percent_encode(value))
         })
+        // The scheme and host check as segments too; a host of `.` or `..` is no link either.
+        .filter(|url| !has_dot_segment(url))
     }
 
     /// The text that names `doc`: its first stored top-level text field.
@@ -5069,6 +5072,39 @@ mod tests {
                 ]}),
             );
             assert_eq!(s.check().unwrap_err().to_string(), message, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_dot_segment_value_gives_no_link() {
+        let doc = |title: &str| json!({"title": title}).as_object().unwrap().clone();
+        for base in ["/blog/", "https://www.example.com/blog/"] {
+            let posts = |tail: &str| {
+                schema(json!({"slug": "posts", "url": format!("{base}{tail}"),
+                    "fields": [{"name": "title", "type": "text"}]}))
+            };
+            // `.` or `..` would send the link up to the section or the site root.
+            for (tail, title) in [
+                ("{title}", "."),
+                ("{title}", ".."),
+                ("%2e{title}", "."),
+                ("{title}%2E", "."),
+                ("{title}/x", ".."),
+            ] {
+                assert_eq!(
+                    posts(tail).link_url(&doc(title)),
+                    None,
+                    "{base}{tail} {title}"
+                );
+            }
+            // A dot inside a name, or a `%` the value spells out, is just a character.
+            for (title, out) in [("...", "..."), (".a", ".a"), ("%2e.", "%252e.")] {
+                assert_eq!(
+                    posts("{title}").link_url(&doc(title)),
+                    Some(format!("{base}{out}")),
+                    "{title}"
+                );
+            }
         }
     }
 
