@@ -317,6 +317,18 @@ async fn the_default_fits_only_where_it_means_something(pool: PgPool) {
             )),
             any_create.as_str(),
         ),
+        (
+            with(rel(
+                json!({"access": {"create": {"and": [{"signedIn": true}]}, "update": false}}),
+            )),
+            any_create.as_str(),
+        ),
+        (
+            with(rel(
+                json!({"access": {"create": false, "update": {"or": [{"role": "editor"}, {"and": [true]}]}}}),
+            )),
+            any_update.as_str(),
+        ),
         // Relationships take no filterOptions, so nothing can refuse the caller's own ID.
         (
             with(rel(

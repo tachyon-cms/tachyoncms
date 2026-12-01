@@ -46,15 +46,18 @@ impl Rule {
         }
     }
 
-    /// Whether the rule lets in everyone signed in (or everyone signed out) without asking
-    /// who they are: `true`, `{"signedIn": …}`, or an `or` holding one. Only these static
-    /// shapes; roles and filters narrow who passes.
+    /// Whether the rule lets in someone with no role, signed in or signed out: judged by
+    /// compiling it for each, so every combinator counts. Only roles and filters narrow it.
     pub fn admits_anyone(&self) -> bool {
-        match self {
-            Rule::Bool(true) | Rule::SignedIn(_) => true,
-            Rule::Or(rules) => rules.iter().any(Rule::admits_anyone),
-            _ => false,
-        }
+        [true, false].into_iter().any(|signed_in| {
+            let nobody = Caller {
+                signed_in,
+                admin: false,
+                role: None,
+                user: None,
+            };
+            compile(self, &nobody, &[], &|_| None) == Compiled::Allow
+        })
     }
 }
 
@@ -1740,6 +1743,31 @@ mod tests {
 
     fn rule(v: Value) -> Rule {
         parse_rule(&v).unwrap()
+    }
+
+    #[test]
+    fn admits_anyone_judges_every_combinator() {
+        for v in [
+            json!(true),
+            json!({"signedIn": true}),
+            json!({"signedIn": false}),
+            json!({"and": [{"signedIn": true}]}),
+            json!({"and": [true, {"signedIn": true}]}),
+            json!({"or": [{"role": "editor"}, {"and": [true]}]}),
+            json!({"or": [false, {"or": [{"signedIn": false}]}]}),
+        ] {
+            assert!(rule(v.clone()).admits_anyone(), "{v}");
+        }
+        for v in [
+            json!(false),
+            json!({"role": "editor"}),
+            json!({"role": ["author", "editor"]}),
+            json!({"and": [{"signedIn": true}, {"role": "editor"}]}),
+            json!({"and": [{"signedIn": true}, {"signedIn": false}]}),
+            json!({"or": [false, {"role": "editor"}]}),
+        ] {
+            assert!(!rule(v.clone()).admits_anyone(), "{v}");
+        }
     }
 
     /// The filter `where` would build from `v`, unguarded as rules are, to compare compiled
