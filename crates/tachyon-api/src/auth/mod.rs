@@ -1,7 +1,7 @@
 //! Signing in: passwords, sessions, API keys, and who is asking.
 
 pub mod client;
-mod keys;
+pub(crate) mod keys;
 pub(crate) mod password;
 pub(crate) mod principal;
 mod roles;
@@ -44,7 +44,13 @@ pub(crate) fn authorize(
     use principal::Principal;
     let decision = match principal {
         Principal::Anonymous => decide_anonymous(action),
-        Principal::User { identity, .. } => decide(&identity.abilities, None, action, collection),
+        // A preview token reads with its minter's rights, and never acts as an Admin.
+        Principal::Preview { .. } if matches!(action, Action::Schemas | Action::Users) => {
+            Decision::Deny
+        }
+        Principal::User { identity, .. } | Principal::Preview { identity, .. } => {
+            decide(&identity.abilities, None, action, collection)
+        }
         Principal::Key {
             identity, scopes, ..
         } => decide(&identity.abilities, Some(scopes), action, collection),

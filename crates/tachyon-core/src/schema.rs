@@ -139,11 +139,18 @@ pub struct Breakpoint {
 const PREVIEW_PLACEHOLDERS: &[&str] = &["id", "collection", "locale"];
 
 /// Checks a preview template: a path (`/...`) whose every `{` closes on a placeholder
-/// `field` accepts or one of `PREVIEW_PLACEHOLDERS`. `{token}` comes with preview tokens.
-pub fn check_preview_url(template: &str, field: impl Fn(&str) -> bool) -> Result<(), String> {
+/// `field` accepts or one of `PREVIEW_PLACEHOLDERS`, or `{token}` where `token` allows it:
+/// only a preview's. A live preview is handed its token by message, never in its URL.
+pub fn check_preview_url(
+    template: &str,
+    token: bool,
+    field: impl Fn(&str) -> bool,
+) -> Result<(), String> {
     let mut wrong = None;
     let filled = fill_url(template, |name| {
-        let known = PREVIEW_PLACEHOLDERS.contains(&name) || (name != "token" && field(name));
+        let known = PREVIEW_PLACEHOLDERS.contains(&name)
+            || (name == "token" && token)
+            || (name != "token" && field(name));
         if wrong.is_none() && !known {
             wrong = Some(name.to_owned());
         }
@@ -153,7 +160,9 @@ pub fn check_preview_url(template: &str, field: impl Fn(&str) -> bool) -> Result
         return Err("a `{` is never closed".into());
     }
     match wrong.as_deref() {
-        Some("token") => return Err("`{token}` isn't available yet".into()),
+        Some("token") => {
+            return Err("`{token}` can only go in a preview url, not a live preview one".into());
+        }
         Some(name) => {
             return Err(format!(
                 "`{{{name}}}` must be {{id}}, {{collection}}, {{locale}} or a top-level text or slug field"
@@ -2356,7 +2365,8 @@ impl CollectionSchema {
         let bad = |path: &str, m: String| SchemaError::InvalidOption(format!("{path}: {m}"));
         let field = |name: &str| self.url_field(name).is_some();
         let check = |url: &str, path: &str| {
-            check_preview_url(url, field).map_err(|m| bad(path, m))?;
+            let token = path == "admin.preview.url";
+            check_preview_url(url, token, field).map_err(|m| bad(path, m))?;
             // `{collection}` and `{locale}` mean the same everywhere, so a field can't take
             // their place.
             for name in ["collection", "locale"] {
@@ -2388,18 +2398,21 @@ impl CollectionSchema {
     }
 
     /// `template`, a preview URL path, filled for document `id` from `doc`: `{id}`,
-    /// `{collection}` (this slug), `{locale}` (empty until localization) or a stored
-    /// top-level text or slug field, percent-encoded. `None` when a placeholder has no
-    /// value, as a field this collection lacks or the caller can't read has none, or when
-    /// the filled path has a `.` or `..` segment, which would climb out of the site's path.
+    /// `{collection}` (this slug), `{locale}` (empty until localization), `{token}` or a
+    /// stored top-level text or slug field, percent-encoded. `None` when a placeholder has
+    /// no value, as a field this collection lacks or the caller can't read has none, or
+    /// when the filled path has a `.` or `..` segment, which would climb out of the site's
+    /// path.
     pub fn preview_path(
         &self,
         template: &str,
         id: &str,
         doc: &Map<String, Value>,
+        token: Option<&str>,
     ) -> Option<String> {
         fill_url(template, |name| match name {
             "id" => Some(percent_encode(id)),
+            "token" => token.map(percent_encode),
             "collection" => Some(percent_encode(&self.slug)),
             "locale" => Some(String::new()),
             _ => {
@@ -4782,18 +4795,24 @@ mod tests {
         let d = doc(json!({"slug": "a/b", "title": "T"}));
         let preview = &posts.admin.as_ref().unwrap().preview.as_ref().unwrap().url;
         assert_eq!(
-            posts.preview_path(preview, "1", &d).as_deref(),
+            posts.preview_path(preview, "1", &d, None).as_deref(),
             Some("/p/a%2Fb?c=posts&l=")
         );
         assert_eq!(
-            posts.preview_path("/{id}", "x y", &d).as_deref(),
+            posts.preview_path("/{id}", "x y", &d, None).as_deref(),
             Some("/x%20y")
         );
         // No value, or a field this collection lacks (a server-wide default may name
         // one), gives no URL.
-        assert_eq!(posts.preview_path(preview, "1", &doc(json!({}))), None);
-        assert_eq!(posts.preview_path("/{nope}", "1", &d), None);
-        assert_eq!(posts.preview_path("/{n}", "1", &doc(json!({"n": 1}))), None);
+        assert_eq!(
+            posts.preview_path(preview, "1", &doc(json!({})), None),
+            None
+        );
+        assert_eq!(posts.preview_path("/{nope}", "1", &d, None), None);
+        assert_eq!(
+            posts.preview_path("/{n}", "1", &doc(json!({"n": 1})), None),
+            None
+        );
         // A value next to a dot, or to another placeholder, fills as it is...
         let d = doc(json!({"slug": "a", "title": "b"}));
         for (template, filled) in [
@@ -4803,7 +4822,7 @@ mod tests {
             ("/p/%2e{slug}", "/p/%2ea"),
         ] {
             assert_eq!(
-                posts.preview_path(template, "1", &d).as_deref(),
+                posts.preview_path(template, "1", &d, None).as_deref(),
                 Some(filled)
             );
         }
@@ -4818,15 +4837,30 @@ mod tests {
             ("/p/%2{slug}", &doc(json!({"slug": "e."}))),
             ("/p/{slug}/x", &doc(json!({"slug": ".."}))),
         ] {
-            assert_eq!(posts.preview_path(template, "1", d), None, "{template}");
+            assert_eq!(
+                posts.preview_path(template, "1", d, None),
+                None,
+                "{template}"
+            );
         }
+
+        // `{token}` fills with the token given, and gives no URL without one.
+        let tokened = schema(with(json!({"preview": {"url": "/p/{slug}?token={token}"}})));
+        assert_eq!(tokened.check(), Ok(()));
+        assert_eq!(
+            tokened
+                .preview_path("/p/{slug}?token={token}", "1", &d, Some("tcp_a_b"))
+                .as_deref(),
+            Some("/p/a?token=tcp_a_b")
+        );
+        assert_eq!(tokened.preview_path("/p/{token}", "1", &d, None), None);
 
         let bad = |admin: Value| schema(with(admin)).check().unwrap_err().to_string();
         let lp = |url: &str| json!({"livePreview": {"url": url}});
         for (admin, message) in [
             (
-                json!({"preview": {"url": "/p/{token}"}}),
-                "admin.preview.url: `{token}` isn't available yet",
+                lp("/p/{token}"),
+                "admin.livePreview.url: `{token}` can only go in a preview url, not a live preview one",
             ),
             (
                 lp("/p/{nope}"),
@@ -4896,7 +4930,7 @@ mod tests {
         for (v, out) in [(".", None), ("..", None), ("...", Some("/p/..."))] {
             assert_eq!(
                 posts
-                    .preview_path("/p/{slug}", "1", &doc(json!({"slug": v})))
+                    .preview_path("/p/{slug}", "1", &doc(json!({"slug": v})), None)
                     .as_deref(),
                 out
             );
