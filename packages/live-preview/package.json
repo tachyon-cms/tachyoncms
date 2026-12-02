@@ -1,0 +1,29 @@
+{
+  "name": "@tachyoncms/live-preview",
+  "version": "0.1.0",
+  "description": "Show a TachyonCMS document's unsaved changes on your site as they are typed.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tachyon-cms/tachyoncms.git",
+    "directory": "packages/live-preview"
+  },
+  "homepage": "https://tachyoncms.com",
+  "keywords": [
+    "tachyoncms",
+    "live-preview",
+    "cms"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false
+}
