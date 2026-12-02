@@ -595,6 +595,11 @@ mod tests {
             assert_eq!(decide(&admin, Some(&key), a, "posts"), Decision::Allow);
             assert_eq!(decide(&admin, Some(&key), a, "pages"), Decision::Deny);
         }
+        let all = scopes(&["*:share"]);
+        assert_eq!(
+            decide(&admin, Some(&all), ReadDrafts, "pages"),
+            Decision::Allow
+        );
         for a in [
             ReadVersions,
             Create,
