@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { isDocumentEvent, subscribe, unsubscribe } from "@tachyoncms/live-preview";
-import type { Doc, RequestHandler } from "@tachyoncms/live-preview";
+import { isDocumentEvent, originOf, subscribe, unsubscribe } from "@tachyoncms/live-preview";
+import type { Doc, RequestHandler, Subscription } from "@tachyoncms/live-preview";
 
 export interface UseLivePreviewOptions<T extends Doc> {
   /** The origin the admin and the API are served from, such as `https://cms.example.com`. */
@@ -16,20 +16,26 @@ export interface UseLivePreviewOptions<T extends Doc> {
   onError?: (error: unknown) => void;
 }
 
+/** True when the admin could be talking to this page: something frames or opened it. */
+const inAdmin = () => !!window.opener || window.parent !== window;
+
 /**
- * The document with the admin's unsaved changes merged in. Until the first merged answer
- * arrives, `data` is `initialData` (the latest one passed) and `isLoading` is true; on a
- * page the admin doesn't embed or open, `isLoading` turns false once mounted, since no
- * answer will come. A change of `serverURL`, `depth` or `apiRoute` subscribes again.
+ * The document with the admin's unsaved changes merged in. Until a merged answer for
+ * `initialData`'s `id` arrives, `data` is `initialData` (the latest one passed) and
+ * `isLoading` is true. On a page the admin doesn't embed or open, nothing listens and
+ * `isLoading` turns false once mounted, since no answer will come. A change of `serverURL`,
+ * `depth` or `apiRoute` subscribes again. Never throws: a bad `serverURL` or `apiRoute` in
+ * the admin goes to `onError`, or `console.error` without one, and nothing listens.
  */
 export function useLivePreview<T extends Doc>(
   options: UseLivePreviewOptions<T>,
 ): { data: T; isLoading: boolean } {
   const { serverURL, initialData, depth, apiRoute } = options;
-  // The merged answer. It outlives a new `initialData`, which an inline object gives on
-  // every render; until it comes, the latest `initialData` shows.
-  const [merged, setMerged] = useState<T | undefined>(undefined);
-  const [inAdmin, setInAdmin] = useState(true);
+  // The merged answer, and the admin it came from. It outlives a new `initialData` with the
+  // same id, which an inline object gives on every render; until it comes, the latest
+  // `initialData` shows.
+  const [merged, setMerged] = useState<{ from: string; doc: T } | undefined>(undefined);
+  const [listening, setListening] = useState(true);
   // The latest handlers, so inline functions don't subscribe again on every render.
   const handlers = useRef({ request: options.requestHandler, error: options.onError });
   useEffect(() => {
@@ -37,19 +43,36 @@ export function useLivePreview<T extends Doc>(
   });
 
   useEffect(() => {
-    setInAdmin(!!window.opener || window.parent !== window);
-    const sub = subscribe<T>({
-      serverURL,
-      depth,
-      apiRoute,
-      requestHandler: (url, init) => (handlers.current.request ?? fetch)(url, init),
-      onError: (e) => handlers.current.error?.(e),
-      callback: setMerged,
-    });
+    // Another admin's answer is no answer here.
+    setMerged((m) => (m?.from === serverURL ? m : undefined));
+    // A public page never validates, so a bad option can't take it down.
+    if (!inAdmin()) {
+      setListening(false);
+      return;
+    }
+    let sub: Subscription;
+    try {
+      sub = subscribe<T>({
+        serverURL,
+        depth,
+        apiRoute,
+        requestHandler: (url, init) => (handlers.current.request ?? fetch)(url, init),
+        onError: (e) => handlers.current.error?.(e),
+        callback: (doc) => setMerged({ from: serverURL, doc }),
+      });
+    } catch (e) {
+      (handlers.current.error ?? console.error)(e);
+      setListening(false);
+      return;
+    }
+    setListening(true);
     return () => unsubscribe(sub);
   }, [serverURL, depth, apiRoute]);
 
-  return { data: merged ?? initialData, isLoading: merged === undefined && inAdmin };
+  // Only an answer for this document, from this admin: a router that keeps the component
+  // mounted passes the next document's `initialData`. A global has no id on either side.
+  const live = merged && merged.from === serverURL && merged.doc.id === initialData.id ? merged.doc : undefined;
+  return { data: live ?? initialData, isLoading: live === undefined && listening };
 }
 
 export interface RefreshRouteOnSaveProps {
@@ -61,7 +84,8 @@ export interface RefreshRouteOnSaveProps {
 
 /**
  * For pages that read drafts on the server: calls `refresh` after each save, autosave and
- * publish in the admin. Renders nothing.
+ * publish in the admin. Renders nothing. On a page the admin doesn't embed or open it
+ * doesn't listen; a bad `serverURL` in the admin goes to `console.error` once.
  */
 export function RefreshRouteOnSave({ serverURL, refresh }: RefreshRouteOnSaveProps): null {
   const latest = useRef(refresh);
@@ -69,6 +93,13 @@ export function RefreshRouteOnSave({ serverURL, refresh }: RefreshRouteOnSavePro
     latest.current = refresh;
   });
   useEffect(() => {
+    if (!inAdmin()) return;
+    try {
+      originOf(serverURL);
+    } catch (e) {
+      console.error(e);
+      return;
+    }
     const listener = (event: MessageEvent) => {
       if (isDocumentEvent(event, serverURL)) latest.current();
     };

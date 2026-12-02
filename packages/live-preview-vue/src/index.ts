@@ -22,40 +22,61 @@ export interface UseLivePreviewOptions<T extends Doc> {
 
 /**
  * The document with the admin's unsaved changes merged in, for a component's `setup`.
- * Until the first merged answer arrives, `data` is `initialData` and `isLoading` is true;
- * on a page the admin doesn't embed or open, `isLoading` turns false once mounted, since no
- * answer will come. Listens from mount to unmount, and subscribes again when `serverURL`,
- * `depth` or `apiRoute` changes.
+ * Until a merged answer for `initialData`'s `id` arrives, `data` is `initialData` and
+ * `isLoading` is true. On a page the admin doesn't embed or open, nothing listens and
+ * `isLoading` turns false once mounted, since no answer will come. Listens from mount to
+ * unmount, and subscribes again when the value of `serverURL`, `depth` or `apiRoute`
+ * changes. Never throws: a bad `serverURL` or `apiRoute` in the admin goes to `onError`, or
+ * `console.error` without one, and nothing listens.
  */
 export function useLivePreview<T extends Doc>(
   options: UseLivePreviewOptions<T>,
 ): { data: ComputedRef<T>; isLoading: ComputedRef<boolean> } {
   const merged = shallowRef<T | undefined>(undefined);
-  const inAdmin = shallowRef(true);
+  const listening = shallowRef(true);
   onMounted(() => {
-    inAdmin.value = !!window.opener || window.parent !== window;
+    // A public page never validates, so a bad option can't take it down.
+    if (!window.opener && window.parent === window) {
+      listening.value = false;
+      return;
+    }
     // Made in a lifecycle hook, the watcher is stopped on unmount, which runs onCleanup.
+    // One source per option, compared by value, so an equal value doesn't subscribe again.
     watch(
-      () => [toValue(options.serverURL), toValue(options.depth), toValue(options.apiRoute)] as const,
-      ([serverURL, depth, apiRoute], _, onCleanup) => {
-        const sub = subscribe<T>({
-          serverURL,
-          depth,
-          apiRoute,
-          requestHandler: options.requestHandler,
-          onError: options.onError,
-          callback: (next) => {
-            merged.value = next;
-          },
-        });
-        onCleanup(() => unsubscribe(sub));
+      [() => toValue(options.serverURL), () => toValue(options.depth), () => toValue(options.apiRoute)],
+      ([serverURL, depth, apiRoute], old, onCleanup) => {
+        // Another admin's answer is no answer here.
+        if (serverURL !== old?.[0]) merged.value = undefined;
+        try {
+          const sub = subscribe<T>({
+            serverURL,
+            depth,
+            apiRoute,
+            requestHandler: options.requestHandler,
+            onError: options.onError,
+            callback: (next) => {
+              merged.value = next;
+            },
+          });
+          onCleanup(() => unsubscribe(sub));
+          listening.value = true;
+        } catch (e) {
+          (options.onError ?? console.error)(e);
+          listening.value = false;
+        }
       },
       { immediate: true },
     );
   });
 
+  // Only an answer for this document: a router that keeps the component mounted passes the
+  // next document's `initialData`. A global has no id on either side.
+  const live = computed(() => {
+    const m = merged.value;
+    return m && m.id === toValue(options.initialData).id ? m : undefined;
+  });
   return {
-    data: computed(() => merged.value ?? toValue(options.initialData)),
-    isLoading: computed(() => merged.value === undefined && inAdmin.value),
+    data: computed(() => live.value ?? toValue(options.initialData)),
+    isLoading: computed(() => live.value === undefined && listening.value),
   };
 }

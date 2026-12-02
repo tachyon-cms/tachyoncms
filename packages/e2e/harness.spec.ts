@@ -154,16 +154,20 @@ for (const name of ["react", "vue"]) {
       ]);
     });
 
-    test("drops the old admin when serverURL changes", async ({ page }) => {
+    test("drops the old admin, and its answer, when serverURL changes", async ({ page }) => {
       const { site, post } = await open(page, name);
-      await expect.poll(() => readies(page)).toBe(1);
-      const before = await listeners(page, name);
-      await set(page, name, { serverURL: EVIL });
-      expect(await listeners(page, name)).toBe(before);
       await post(token("tcp_good_1"));
       await post(change({ title: "From the old admin" }));
+      await expect(site.locator("#title")).toHaveText("From the old admin");
+      const before = await listeners(page, name);
+      await set(page, name, { serverURL: EVIL });
+      await expect(site.locator("#title")).toHaveText("Stored title");
+      await expect(site.locator("#loading")).toHaveText("true");
+      expect(await listeners(page, name)).toBe(before);
+      await post(token("tcp_good_2"));
+      await post(change({ title: "Still the old admin" }));
       await page.waitForTimeout(400);
-      expect(await requests(page)).toEqual([]);
+      expect(await requests(page)).toHaveLength(1);
       await expect(site.locator("#title")).toHaveText("Stored title");
       // `ready` named the new origin, so the old admin never heard it.
       expect(await readies(page)).toBe(1);
@@ -181,12 +185,65 @@ for (const name of ["react", "vue"]) {
       await set(page, name, { initialData: { ...STORED, title: "Ignored" } });
       await page.waitForTimeout(200);
       await expect(site.locator("#title")).toHaveText("Live");
+
+      // Another document: its own initialData, not the last one's merged copy.
+      await set(page, name, { initialData: { ...STORED, id: "p2", title: "Post B" } });
+      await expect(site.locator("#title")).toHaveText("Post B");
+      await expect(site.locator("#loading")).toHaveText("true");
+    });
+
+    test("doesn't subscribe again when an option's value stays the same", async ({ page }) => {
+      await open(page, name);
+      await expect.poll(() => readies(page)).toBe(1);
+      await set(page, name, { serverURL: ADMIN, depth: 1 });
+      await page.waitForTimeout(300);
+      expect(await readies(page)).toBe(1);
+    });
+
+    test("a bad option in the admin is reported once, and the page stays up", async ({ page }) => {
+      const errors: string[] = [];
+      page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+      page.on("pageerror", (e) => errors.push(`uncaught: ${e.message}`));
+      const { site, post } = await open(page, name);
+      await set(page, name, { serverURL: `${ADMIN}/admin` });
+      await expect(site.locator("#loading")).toHaveText("false");
+      await post(token("tcp_good_1"));
+      await post(change({ title: "Not merged" }));
+      await post({ type: "tachyon-document-event", collection: "pages", id: "p1", operation: "update" });
+      await page.waitForTimeout(400);
+      await expect(site.locator("#title")).toHaveText("Stored title");
+      expect(await listeners(page, name)).toBe(0);
+      // useLivePreview, and RefreshRouteOnSave on the React page; nothing per message.
+      expect(errors).toHaveLength(name === "react" ? 2 : 1);
+      expect(errors.every((e) => e.includes("serverURL must be an origin"))).toBe(true);
+
+      // With onError, that's where it goes instead.
+      await set(page, name, { serverURL: ADMIN, apiRoute: "api", report: true });
+      await expect
+        .poll(() => siteFrame(page, name).evaluate(() => (window as any).reported as string[]))
+        .toEqual([expect.stringContaining("apiRoute must be a path")]);
+      await expect(site.locator("#title")).toHaveText("Stored title");
+      expect(errors).toHaveLength(name === "react" ? 2 : 1);
     });
 
     test("isn't loading on a page the admin doesn't embed", async ({ page }) => {
       await page.goto(`${SITE}/${name}.html`);
       await expect(page.locator("#title")).toHaveText("Stored title");
       await expect(page.locator("#loading")).toHaveText("false");
+    });
+
+    test("neither listens nor checks options on a page the admin doesn't embed", async ({ page }) => {
+      const errors: string[] = [];
+      page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+      page.on("pageerror", (e) => errors.push(`uncaught: ${e.message}`));
+      await page.goto(`${SITE}/${name}.html`);
+      await expect(page.locator("#title")).toHaveText("Stored title");
+      expect(await page.evaluate(() => (window as any).listeners.size)).toBe(0);
+      await page.evaluate(() => (window as any).control.set({ serverURL: "not a url" }));
+      await page.waitForTimeout(200);
+      await expect(page.locator("#title")).toHaveText("Stored title");
+      expect(await page.evaluate(() => (window as any).listeners.size)).toBe(0);
+      expect(errors).toEqual([]);
     });
   });
 }

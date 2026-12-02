@@ -2,13 +2,19 @@ import { createElement as h, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { RefreshRouteOnSave, useLivePreview } from "@tachyoncms/live-preview-react";
 import { ADMIN, STORED } from "../origins.ts";
-import { control, view } from "./render.ts";
+import { control, reported, view } from "./render.ts";
 import type { Props } from "./render.ts";
 
 function Page(props: Props) {
   // A new object every render, as an inline literal would be.
   const initialData = { ...props.initialData };
-  const { data, isLoading } = useLivePreview({ serverURL: props.serverURL, initialData, depth: props.depth });
+  const { data, isLoading } = useLivePreview({
+    serverURL: props.serverURL,
+    initialData,
+    depth: props.depth,
+    apiRoute: props.apiRoute,
+    onError: props.report ? (e) => reported.push(String(e)) : undefined,
+  });
   const [refreshes, setRefreshes] = useState(0);
   const v = view(data);
   return h(
@@ -18,7 +24,7 @@ function Page(props: Props) {
     h("p", { id: "author" }, v.author),
     h("p", { id: "loading" }, String(isLoading)),
     h("p", { id: "refreshes" }, String(refreshes)),
-    h(RefreshRouteOnSave, { serverURL: ADMIN, refresh: () => setRefreshes((n) => n + 1) }),
+    h(RefreshRouteOnSave, { serverURL: props.serverURL, refresh: () => setRefreshes((n) => n + 1) }),
   );
 }
 

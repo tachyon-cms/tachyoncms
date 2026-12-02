@@ -25,9 +25,11 @@ const { data, isLoading } = useLivePreview({
 </template>
 ```
 
-`data` and `isLoading` are read-only refs. Until the first change comes back, `data` is `initialData`, and `isLoading` is `true`. After that, `data` is the server's answer, and a new `initialData` no longer replaces it. On a page the admin doesn't frame or open, nothing will ever answer, so `isLoading` turns `false` once mounted.
+`data` and `isLoading` are read-only refs. Until a change comes back, `data` is `initialData`, and `isLoading` is `true`. After that, `data` is the server's answer for as long as `initialData` has the same `id`. Move to a post with another `id` while the component stays mounted, and you see that post's `initialData` again. A global has no `id`, so its answer stays. Change `serverURL` and the old admin's answer goes too. On a page the admin doesn't frame or open, nothing will ever answer, so `isLoading` turns `false` once mounted.
 
-It listens from mount to unmount. `serverURL`, `initialData`, `depth` and `apiRoute` each take a value, a ref or a getter; when `serverURL`, `depth` or `apiRoute` changes, it subscribes again. Options: `serverURL` (an origin, no path), `initialData`, `depth?`, `apiRoute?` (default `/api`), `requestHandler?` (replaces `fetch`), `onError?` (each change that couldn't be merged; see the core package).
+On such a page it doesn't listen and doesn't check its options, so a missing `serverURL` in a production build can't break your public pages. In the admin, a bad `serverURL` or `apiRoute` goes to `onError`, or to `console.error` if you passed none.
+
+It listens from mount to unmount. `serverURL`, `initialData`, `depth` and `apiRoute` each take a value, a ref or a getter. When the value of `serverURL`, `depth` or `apiRoute` changes, it subscribes again; a getter that returns the same value doesn't. Options: `serverURL` (an origin, no path), `initialData`, `depth?`, `apiRoute?` (default `/api`), `requestHandler?` (replaces `fetch`), `onError?` (each change that couldn't be merged, or a bad option; see the core package).
 
 Vue 3.3 or later is a peer dependency.
 

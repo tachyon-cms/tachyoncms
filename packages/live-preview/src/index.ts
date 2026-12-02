@@ -81,7 +81,7 @@ const DEBOUNCE_MS = 100;
  * an absolute `http:` or `https:` URL with no path, query or fragment (a trailing slash is
  * fine), so a typo can't match the opaque origin `"null"` or send requests to a wrong path.
  */
-function originOf(serverURL: string): string {
+export function originOf(serverURL: string): string {
   let url: URL;
   try {
     url = new URL(serverURL);
@@ -156,15 +156,23 @@ export function ready(serverURL: string): void {
   adminWindow()?.postMessage({ type: "tachyon-live-preview", ready: true }, origin);
 }
 
-/** A slug or id as one path segment; `.` and `..` would climb out of the route. */
-function segment(s: string): string {
-  if (s === "." || s === "..") throw new Error(`live preview can't route to ${JSON.stringify(s)}`);
+/**
+ * A slug or id as one path segment. Only a string: `.` and `..` would climb out of the
+ * route, a backslash reads as a slash, and an array such as `[".."]` would get past both.
+ */
+function segment(s: unknown): string {
+  if (typeof s !== "string" || s === "." || s === ".." || s.includes("\\")) {
+    throw new Error(`live preview can't route to ${JSON.stringify(s)}`);
+  }
   return encodeURIComponent(s);
 }
 
-/** `apiRoute` with no trailing slash. Throws unless it's a path starting with one `/`. */
+/**
+ * `apiRoute` with no trailing slash. Throws unless it's a path starting with one `/`, with no
+ * backslash: a URL parser reads `/\evil.example.com` as `//evil.example.com`.
+ */
 function apiBase(apiRoute = "/api"): string {
-  if (!apiRoute.startsWith("/") || apiRoute.startsWith("//")) {
+  if (!apiRoute.startsWith("/") || apiRoute.startsWith("//") || apiRoute.includes("\\")) {
     throw new TypeError(`apiRoute must be a path starting with one /, not ${JSON.stringify(apiRoute)}`);
   }
   return apiRoute.replace(/\/+$/, "");

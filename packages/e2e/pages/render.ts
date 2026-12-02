@@ -7,6 +7,9 @@ export const view = (data: Doc) => ({
 });
 
 /** What a test can change on a binding's page, through `window.control`. */
-export type Props = { serverURL: string; depth: number; initialData: Doc };
+export type Props = { serverURL: string; depth: number; initialData: Doc; apiRoute?: string; report?: boolean };
+/** With `report` set, what `onError` heard, for the tests to read. */
+export const reported: string[] = [];
+Object.assign(window, { reported });
 export type Control = { set: (patch: Partial<Props>) => void; unmount: () => void };
 export const control = (c: Control) => Object.assign(window, { control: c });

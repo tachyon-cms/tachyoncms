@@ -24,15 +24,17 @@ export function Post({ post }) {
 }
 ```
 
-Until the first change comes back, `data` is `initialData`, the latest one you passed, so a router that keeps the component mounted while you move from one post to the next still shows the right one. Once a change has come back, `data` is the server's answer and a new `initialData` no longer replaces it; that keeps an inline object, new on every render, from wiping out what's being typed.
+Until a change comes back, `data` is `initialData`, the latest one you passed. Once one has, `data` is the server's answer for as long as `initialData` has the same `id`, so an inline object, new on every render, doesn't wipe out what's being typed. Move to a post with another `id` on a router that keeps the component mounted, and you see that post's `initialData` again. A global has no `id`, so its answer stays. Change `serverURL` and the old admin's answer goes too.
 
-`isLoading` is `true` until that first answer. On a page the admin doesn't frame or open, nothing will ever answer, so it turns `false` as soon as the component mounts.
+`isLoading` is `true` until an answer for this `id` arrives. On a page the admin doesn't frame or open, nothing will ever answer, so it turns `false` as soon as the component mounts.
 
-Options: `serverURL` (an origin, no path), `initialData`, `depth?`, `apiRoute?` (default `/api`), `requestHandler?` (replaces `fetch`), `onError?` (each change that couldn't be merged; see the core package). Changing `serverURL`, `depth` or `apiRoute` subscribes again.
+On such a page the hook doesn't listen and doesn't check its options, so a missing `serverURL` in a production build can't break your public pages. In the admin, a bad `serverURL` or `apiRoute` goes to `onError`, or to `console.error` if you passed none, and the page renders `initialData`.
+
+Options: `serverURL` (an origin, no path), `initialData`, `depth?`, `apiRoute?` (default `/api`), `requestHandler?` (replaces `fetch`), `onError?` (each change that couldn't be merged, or a bad option; see the core package). Changing `serverURL`, `depth` or `apiRoute` subscribes again.
 
 ## `RefreshRouteOnSave`
 
-If your server reads drafts itself, with a `read:drafts` key, render this and it calls `refresh` after each save, autosave or publish in the admin. Events from any origin but `serverURL`'s are ignored.
+If your server reads drafts itself, with a `read:drafts` key, render this and it calls `refresh` after each save, autosave or publish in the admin. Events from any origin but `serverURL`'s are ignored. Like the hook, it does nothing on a page the admin doesn't frame or open, and a bad `serverURL` in the admin is logged once with `console.error`.
 
 ```tsx
 "use client";
