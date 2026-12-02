@@ -22,6 +22,7 @@ tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 tracing-subscriber.workspace = true
+reqwest = { workspace = true, features = ["json", "multipart", "stream"] }
 
 [dev-dependencies]
 figment = { workspace = true, features = ["test"] }

@@ -1455,6 +1455,20 @@ mod tests {
         });
     }
 
+    /// The client commands' variables share the `TACHYON_` prefix; the server never reads them.
+    #[test]
+    fn client_variables_leave_the_server_config_alone() {
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            let without = format!("{:?}", Config::load(None)?);
+            jail.set_env("TACHYON_SERVER", "https://cms.example.com");
+            jail.set_env("TACHYON_API_KEY", "tcy_x");
+            let with = format!("{:?}", Config::load(None)?);
+            assert_eq!(without, with);
+            Ok(())
+        });
+    }
+
     /// `uploads_config` for `toml`, inside the jail: a local root is relative to the jail's
     /// directory, and no other test moves it meanwhile.
     fn uploads(toml: &str) -> Result<tachyon_api::UploadsConfig, String> {
