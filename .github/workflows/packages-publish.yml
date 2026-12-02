@@ -27,8 +27,6 @@ jobs:
     defaults:
       run:
         working-directory: packages
-    outputs:
-      node-version: ${{ steps.node.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,8 +35,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: packages/.nvmrc
-      - id: node
-        run: echo "version=$(cat .nvmrc)" >> "$GITHUB_OUTPUT"
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
@@ -68,7 +64,9 @@ jobs:
     steps:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: ${{ needs.build.outputs.node-version }}
+          # The same as packages/.nvmrc. A literal, so the tarballs are all that crosses
+          # from the build job.
+          node-version: 22.23.4
           registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -82,6 +80,11 @@ jobs:
             meta=$(tar -xzOf "$tgz" package/package.json)
             name=$(node -p 'JSON.parse(process.argv[1]).name' "$meta")
             version=$(node -p 'JSON.parse(process.argv[1]).version' "$meta")
+            # The manifest comes from the build job; publish nothing but the package named.
+            if [ "$name" != "@tachyoncms/$pkg" ] || [ "$tgz" != "tarballs/tachyoncms-$pkg-$version.tgz" ]; then
+              echo "$tgz holds $name@$version, not @tachyoncms/$pkg" >&2
+              exit 1
+            fi
             if [ -n "$(npm view "$name@$version" version 2>/dev/null)" ]; then
               echo "$name@$version is already on npm"
               continue

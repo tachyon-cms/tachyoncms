@@ -30,6 +30,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # The publish job runs actions before the step that holds NPM_TOKEN.
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: ci
 
