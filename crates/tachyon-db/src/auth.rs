@@ -860,8 +860,6 @@ pub(crate) async fn before_removing(conn: &mut PgConnection, id: Uuid) -> Result
     revoke_api_keys(&mut *conn, id).await
 }
 
-/// Changes a user's role, never leaving the install without an Admin. Run it in a
-/// transaction, so the check and the change hold together.
 /// The role of account `user_id`, its row locked until `conn`'s transaction ends, so the
 /// role judged is the one the transaction's changes land on.
 pub async fn role_locked(conn: &mut PgConnection, user_id: Uuid) -> Result<String, DbError> {
@@ -875,8 +873,12 @@ pub async fn role_locked(conn: &mut PgConnection, user_id: Uuid) -> Result<Strin
     .ok_or(DbError::NotFound)
 }
 
+/// Changes a user's role, never leaving the install without an Admin, and deletes their
+/// share links when the role differs, so no link reads with rights its minter didn't
+/// share it under. Run it in a transaction, so the check and the change hold together.
 pub async fn set_role(conn: &mut PgConnection, user_id: Uuid, role: &str) -> Result<(), DbError> {
     guard_last_admin(&mut *conn, user_id, Some(role)).await?;
+    let old = role_locked(&mut *conn, user_id).await?;
     let done = sqlx::query!(
         "UPDATE accounts SET role = $2 WHERE user_id = $1",
         user_id,
@@ -890,6 +892,15 @@ pub async fn set_role(conn: &mut PgConnection, user_id: Uuid, role: &str) -> Res
     })?;
     if done.rows_affected() == 0 {
         return Err(DbError::NotFound);
+    }
+    // Its own statement, so it sees a mint that committed while the lock was waited on.
+    if old != role {
+        sqlx::query!(
+            "DELETE FROM preview_tokens WHERE user_id = $1 AND scope = 'share'",
+            user_id
+        )
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }
@@ -1481,11 +1492,75 @@ pub async fn touch_api_key(pool: &PgPool, id: Uuid) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Revokes key `id` of `user_id` and deletes the share links minted through it. `false`
+/// when it isn't theirs or is already revoked.
 pub async fn revoke_api_key(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
     let done = sqlx::query!(
         "UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
         id,
         user_id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Ok(false);
+    }
+    delete_key_shares(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Deletes the share links minted through key `id`. Its own statement after the key's
+/// `UPDATE`, so it sees a mint that committed while that `UPDATE` waited on its lock.
+async fn delete_key_shares(conn: &mut PgConnection, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!("DELETE FROM preview_tokens WHERE api_key_id = $1", id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Revokes the share links of document `document_id` of `collection_id`, only those
+/// `minted_by` minted when it's set, and returns how many went. Other scopes are kept.
+pub async fn revoke_shares(
+    pool: &PgPool,
+    collection_id: Uuid,
+    document_id: Uuid,
+    minted_by: Option<Uuid>,
+) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        "DELETE FROM preview_tokens
+         WHERE tenant_id = $1 AND collection_id = $2 AND document_id = $3 AND scope = 'share'
+           AND ($4::uuid IS NULL OR user_id = $4)",
+        DEFAULT_TENANT,
+        collection_id,
+        document_id,
+        minted_by,
+    )
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+/// Revokes share link `id`, only when it's one of document `document_id` of
+/// `collection_id` (and `minted_by`'s, when that's set). `false` when nothing matched, so
+/// no id reaches another document's link or a `read` or `populate` token.
+pub async fn revoke_share(
+    pool: &PgPool,
+    id: Uuid,
+    collection_id: Uuid,
+    document_id: Uuid,
+    minted_by: Option<Uuid>,
+) -> Result<bool, DbError> {
+    let done = sqlx::query!(
+        "DELETE FROM preview_tokens
+         WHERE id = $1 AND tenant_id = $2 AND collection_id = $3 AND document_id = $4
+           AND scope = 'share' AND ($5::uuid IS NULL OR user_id = $5)",
+        id,
+        DEFAULT_TENANT,
+        collection_id,
+        document_id,
+        minted_by,
     )
     .execute(pool)
     .await?;
@@ -1504,7 +1579,8 @@ pub async fn list_api_keys(pool: &PgPool, user_id: Uuid) -> Result<Vec<ApiKeyInf
 }
 
 /// Replaces a key's secret: a new key with the same name, scopes and expiry, and the old one
-/// revoked, together. `None` when the key isn't the user's or is already revoked.
+/// revoked, together, with the share links minted through the old one deleted. `None`
+/// when the key isn't the user's or is already revoked.
 pub async fn rotate_api_key(
     pool: &PgPool,
     user_id: Uuid,
@@ -1525,6 +1601,7 @@ pub async fn rotate_api_key(
     else {
         return Ok(None);
     };
+    delete_key_shares(&mut tx, id).await?;
     let new = sqlx::query_as!(
         ApiKeyInfo,
         r#"INSERT INTO api_keys (id, tenant_id, user_id, name, prefix, secret_hash, scopes, expires_at)

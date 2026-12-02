@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM preview_tokens WHERE user_id = $1 AND scope = 'share'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "62f6449b76f79f8e5bc408e74fa38570ae8364ff314d2877a6ef65b3a2d7205f"
+}

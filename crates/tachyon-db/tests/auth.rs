@@ -1420,3 +1420,257 @@ async fn rules_and_the_roles_they_name_stay_in_step(pool: PgPool) {
     .unwrap();
     auth::role_delete(&pool, "reviewer").await.unwrap();
 }
+
+/// Every preview token's prefix, in order.
+async fn prefixes(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT prefix FROM preview_tokens ORDER BY prefix")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+async fn token_id(pool: &PgPool, prefix: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM preview_tokens WHERE prefix = $1")
+        .bind(prefix)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A `read` and a `populate` token of `doc` of `collection`, minted in session `s` of
+/// `user`, prefixed `{tag}r` and `{tag}p`.
+async fn session_rows(pool: &PgPool, s: Uuid, user: Uuid, collection: Uuid, doc: Uuid, tag: &str) {
+    for (scope, end) in [(PreviewScope::Read, "r"), (PreviewScope::Populate, "p")] {
+        let prefix = format!("{tag}{end}");
+        let ttl = Duration::from_secs(300);
+        auth::create_preview_token(pool, s, user, scope, collection, doc, &prefix, b"h", ttl)
+            .await
+            .unwrap();
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_role_change_deletes_the_users_share_links(pool: PgPool) {
+    let ada = account(&pool, "ada@example.com", "editor").await;
+    let bob = account(&pool, "bob@example.com", "editor").await;
+    let c = auth::ensure_users_collection(&pool).await.unwrap().id;
+    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    session_rows(&pool, s, ada, c, bob, "ada").await;
+    share_row(&pool, ada, None, bob, c, "adashare", "1 hour").await;
+    share_row(&pool, bob, None, bob, c, "bobshare", "1 hour").await;
+    let set_role = |role: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            auth::set_role(&mut tx, ada, role).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+
+    set_role("admin").await;
+    assert_eq!(prefixes(&pool).await, ["adap", "adar", "bobshare"]);
+    // The same role again changes nothing, so nothing goes.
+    share_row(&pool, ada, None, bob, c, "adashar2", "1 hour").await;
+    set_role("admin").await;
+    assert_eq!(
+        prefixes(&pool).await,
+        ["adap", "adar", "adashar2", "bobshare"]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn revoking_or_rotating_a_key_deletes_its_share_links(pool: PgPool) {
+    let ada = account(&pool, "ada@example.com", "editor").await;
+    let c = auth::ensure_users_collection(&pool).await.unwrap().id;
+    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    let scopes = vec!["users:share".to_owned()];
+    let mut keys = Vec::new();
+    for prefix in ["keyone01", "keytwo01"] {
+        let k = auth::create_api_key(&pool, ada, "site", prefix, b"k", &scopes, None)
+            .await
+            .unwrap();
+        keys.push(k.id);
+    }
+    session_rows(&pool, s, ada, c, ada, "ada").await;
+    share_row(&pool, ada, None, ada, c, "session1", "1 hour").await;
+    share_row(&pool, ada, Some(keys[0]), ada, c, "viaone01", "1 hour").await;
+    share_row(&pool, ada, Some(keys[1]), ada, c, "viatwo01", "1 hour").await;
+
+    assert!(auth::revoke_api_key(&pool, ada, keys[0]).await.unwrap());
+    assert_eq!(
+        prefixes(&pool).await,
+        ["adap", "adar", "session1", "viatwo01"]
+    );
+    auth::rotate_api_key(&pool, ada, keys[1], "keythr01", b"k")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prefixes(&pool).await, ["adap", "adar", "session1"]);
+}
+
+/// A mint of `user`'s, in flight: their account row (and `key`'s) share-locked and a
+/// share link of `doc` inserted, uncommitted.
+async fn mint_in_flight(
+    pool: &PgPool,
+    user: Uuid,
+    key: Option<Uuid>,
+    doc: Uuid,
+    collection: Uuid,
+    prefix: &str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM accounts WHERE user_id = $1 FOR SHARE")
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM api_keys WHERE id = $1 FOR SHARE")
+        .bind(key)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO preview_tokens
+           (id, tenant_id, user_id, api_key_id, scope, collection_id, document_id, prefix,
+            token_hash, expires_at)
+         VALUES ($1, $2, $3, $4, 'share', $5, $6, $7, 'h', now() + interval '1 hour')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(user)
+    .bind(key)
+    .bind(collection)
+    .bind(doc)
+    .bind(prefix)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx
+}
+
+/// Returns once some statement waits on a lock.
+async fn a_lock_is_waited_on(pool: &PgPool) {
+    // Only a real hang runs out this long.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("nothing waited on the mint");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn what_waits_on_a_share_mint_then_deletes_its_link(pool: PgPool) {
+    let ada = account(&pool, "ada@example.com", "editor").await;
+    let c = auth::ensure_users_collection(&pool).await.unwrap().id;
+    let scopes = vec!["users:share".to_owned()];
+    let mut keys = Vec::new();
+    for prefix in ["keyone01", "keytwo01"] {
+        let k = auth::create_api_key(&pool, ada, "site", prefix, b"k", &scopes, None)
+            .await
+            .unwrap();
+        keys.push(k.id);
+    }
+
+    let mint = mint_in_flight(&pool, ada, None, ada, c, "racerole").await;
+    let change = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            auth::set_role(&mut tx, ada, "author").await.unwrap();
+            tx.commit().await.unwrap();
+        }
+    });
+    a_lock_is_waited_on(&pool).await;
+    mint.commit().await.unwrap();
+    change.await.unwrap();
+    assert!(prefixes(&pool).await.is_empty(), "the role change");
+
+    let mint = mint_in_flight(&pool, ada, Some(keys[0]), ada, c, "racerevk").await;
+    let revoke = tokio::spawn({
+        let pool = pool.clone();
+        let k = keys[0];
+        async move { auth::revoke_api_key(&pool, ada, k).await.unwrap() }
+    });
+    a_lock_is_waited_on(&pool).await;
+    mint.commit().await.unwrap();
+    assert!(revoke.await.unwrap());
+    assert!(prefixes(&pool).await.is_empty(), "the revoke");
+
+    let mint = mint_in_flight(&pool, ada, Some(keys[1]), ada, c, "racerota").await;
+    let rotate = tokio::spawn({
+        let pool = pool.clone();
+        let k = keys[1];
+        async move { auth::rotate_api_key(&pool, ada, k, "keythr01", b"k").await }
+    });
+    a_lock_is_waited_on(&pool).await;
+    mint.commit().await.unwrap();
+    assert!(rotate.await.unwrap().unwrap().is_some());
+    assert!(prefixes(&pool).await.is_empty(), "the rotation");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn revoking_shares_matches_the_document_and_the_scope(pool: PgPool) {
+    let ada = account(&pool, "ada@example.com", "editor").await;
+    let bob = account(&pool, "bob@example.com", "editor").await;
+    let c = auth::ensure_users_collection(&pool).await.unwrap().id;
+    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    session_rows(&pool, s, ada, c, bob, "ada").await;
+    share_row(&pool, ada, None, bob, c, "adashare", "1 hour").await;
+    share_row(&pool, bob, None, bob, c, "bobshare", "1 hour").await;
+    share_row(&pool, ada, None, ada, c, "elsewher", "1 hour").await;
+    let all = ["adap", "adar", "adashare", "bobshare", "elsewher"];
+
+    // Another document's link, an editor's own tokens, another minter's link: none.
+    for (prefix, by) in [
+        ("elsewher", None),
+        ("adar", None),
+        ("adap", None),
+        ("adashare", Some(bob)),
+    ] {
+        let id = token_id(&pool, prefix).await;
+        assert!(
+            !auth::revoke_share(&pool, id, c, bob, by).await.unwrap(),
+            "{prefix}"
+        );
+    }
+    assert_eq!(prefixes(&pool).await, all);
+    let id = token_id(&pool, "adashare").await;
+    assert!(
+        auth::revoke_share(&pool, id, c, bob, Some(ada))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !auth::revoke_share(&pool, id, c, bob, None).await.unwrap(),
+        "gone"
+    );
+
+    share_row(&pool, ada, None, bob, c, "adashare", "1 hour").await;
+    assert_eq!(
+        auth::revoke_shares(&pool, c, bob, Some(ada)).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        prefixes(&pool).await,
+        ["adap", "adar", "bobshare", "elsewher"]
+    );
+    share_row(&pool, ada, None, bob, c, "adashare", "1 hour").await;
+    assert_eq!(auth::revoke_shares(&pool, c, bob, None).await.unwrap(), 2);
+    assert_eq!(prefixes(&pool).await, ["adap", "adar", "elsewher"]);
+}

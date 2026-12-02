@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM preview_tokens WHERE collection_id = $1 AND document_id = ANY($2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9eb54004994b053860c6ee930db33d714064c6dbe9972dff26e4ed8875c234b0"
+}

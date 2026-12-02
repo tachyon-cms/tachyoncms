@@ -639,8 +639,10 @@ pub async fn publish_in(
 /// Takes document `id` of `c` off the site inside `tx`: no published copy or links, status
 /// `draft`, never published as far as reads tell. The draft stays as it is, and documents
 /// that link here keep their links; the published copy's file is released. The caller has
-/// locked the row (`lock_in`). Returns the draft. One that isn't published is `Refused`,
-/// and nothing is written.
+/// locked the row (`lock_in`): that lock is what a share mint waits on, so its share links
+/// are deleted here too, minted before or during the unpublish; `read` and `populate`
+/// tokens stay. Returns the draft. One that isn't published is `Refused`, and nothing is
+/// written.
 pub async fn unpublish_in(
     tx: &mut PgConnection,
     c: &Collection,
@@ -684,6 +686,13 @@ pub async fn unpublish_in(
     )
     .execute(&mut *tx)
     .await?;
+    sqlx::query!(
+        "DELETE FROM preview_tokens WHERE collection_id = $1 AND document_id = $2 AND scope = 'share'",
+        c.id,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
     release_old(tx, held.published_file, None).await?;
     Ok(draft)
 }
@@ -711,7 +720,8 @@ pub async fn delete_as(
     Ok(())
 }
 
-/// `delete_as`, inside the caller's transaction, so other changes can commit with it.
+/// `delete_as`, inside the caller's transaction, so other changes can commit with it. Every
+/// preview token of the document goes with it, share links included.
 pub async fn delete_in(
     tx: &mut PgConnection,
     collection_id: Uuid,
@@ -759,6 +769,7 @@ pub async fn delete_in(
     )
     .execute(&mut *tx)
     .await?;
+    delete_preview_tokens(&mut *tx, collection_id, &[id]).await?;
     // Nothing scheduled for it runs from the trash; the jobs' cascade only covers a purge.
     for kind in ["publish", "unpublish"] {
         crate::jobs::cancel(&mut *tx, &format!("{kind}:{id}")).await?;
@@ -815,7 +826,8 @@ pub fn copy_errors(c: &Collection, copy: DocCopy, errors: Vec<FieldError>) -> Ve
 /// as `files::reserve` numbers, its `filename` changing with it. The caller has locked it
 /// (`query::lock_trash_in`) and passes every copy it has. Returns the copy a write to `c`
 /// changes (the draft, with drafts), and the files renamed, whose sizes' objects the
-/// caller moves before it commits.
+/// caller moves before it commits. No preview token survives it: none could be minted in
+/// the trash, and any that somehow was is deleted.
 pub async fn restore_in(
     tx: &mut PgConnection,
     c: &Collection,
@@ -871,6 +883,7 @@ pub async fn restore_in(
     .await
     .map_err(map_unique)?
     .ok_or(DbError::NotFound)?;
+    delete_preview_tokens(&mut *tx, c.id, &[id]).await?;
     let mut errors = Vec::new();
     for (copy, p) in prepared {
         match sync_relations(&mut *tx, id, *copy, &p.relations).await {
@@ -898,9 +911,9 @@ pub async fn restore_in(
 
 /// Deletes the trashed documents of `collection_id` among `ids` for good inside `tx`,
 /// with their versions and jobs, and returns how many went. The files they and their
-/// versions held are released. Links to them from other trashed documents go first; a
-/// restore of those then says the link's target is gone. The caller has locked them
-/// (`query::lock_trash_in`).
+/// versions held are released, and every preview token of theirs deleted. Links to them
+/// from other trashed documents go first; a restore of those then says the link's target
+/// is gone. The caller has locked them (`query::lock_trash_in`).
 pub async fn purge_in(
     tx: &mut PgConnection,
     collection_id: Uuid,
@@ -931,18 +944,35 @@ pub async fn purge_in(
     )
     .fetch_all(&mut *tx)
     .await?;
-    let purged = sqlx::query!(
+    let purged = sqlx::query_scalar!(
         "DELETE FROM documents
-         WHERE tenant_id = $1 AND collection_id = $2 AND id = ANY($3) AND deleted_at IS NOT NULL",
+         WHERE tenant_id = $1 AND collection_id = $2 AND id = ANY($3) AND deleted_at IS NOT NULL
+         RETURNING id",
         DEFAULT_TENANT,
         collection_id,
         ids,
     )
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    .fetch_all(&mut *tx)
+    .await?;
+    delete_preview_tokens(&mut *tx, collection_id, &purged).await?;
     crate::files::release_in(tx, &held).await?;
-    Ok(purged)
+    Ok(purged.len() as u64)
+}
+
+/// Deletes every preview token, of every scope, of documents `ids` of `collection_id`.
+async fn delete_preview_tokens(
+    conn: &mut PgConnection,
+    collection_id: Uuid,
+    ids: &[Uuid],
+) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM preview_tokens WHERE collection_id = $1 AND document_id = ANY($2)",
+        collection_id,
+        ids,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Refuses the write unless the locked document's `copy` matches `guard`.
