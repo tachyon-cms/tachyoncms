@@ -681,7 +681,7 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
         assert_eq!(res.status, 404, "{method} {uri}: {}", res.json);
     }
 
-    // Where there are no drafts, it reads what's published.
+    // Where there are no drafts, it reads what's published, `draft=true` or not.
     let leaflets = json!({"slug": "leaflets", "admin": {"preview": {"url": "/l"}},
                           "fields": [{"name": "title", "type": "text"}]});
     ok(&admin, "POST", "/api/admin/collections", Some(leaflets)).await;
@@ -699,6 +699,8 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
     )
     .await;
     assert_eq!(ok(&lt, "GET", &leaflet, None).await["title"], "Out");
+    let read = ok(&lt, "GET", &format!("{leaflet}?draft=true"), None).await;
+    assert_eq!(read["title"], "Out");
 
     // The issuer's rights as they are now: an Editor's token stops reading the draft the
     // moment they can't.
@@ -719,10 +721,17 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
         Some(json!({"role": "viewer"})),
     )
     .await;
-    assert_problem(
-        &call(&theirs, "GET", &format!("{one}?draft=true"), None).await,
-        404,
-    );
+    // The 404 a missing document gets, body and all.
+    let without_id = |res: Res| {
+        let mut body = res.json;
+        body.as_object_mut().unwrap().remove("requestId");
+        body
+    };
+    let res = call(&theirs, "GET", &format!("{one}?draft=true"), None).await;
+    assert_problem(&res, 404);
+    let missing = format!("/api/pages/{}", uuid::Uuid::nil());
+    let missing = call(&admin, "GET", &missing, None).await;
+    assert_eq!(without_id(res), without_id(missing));
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -798,41 +807,8 @@ async fn a_preview_tokens_refusals_look_like_a_missing_document(pool: PgPool) {
         assert_eq!(without_id(&res), missing, "{method} {uri}");
     }
 
-    // Its minter loses the right to read drafts: the draft read is that 404 too.
-    let editor_id = add_user(&pool, "editor@example.com", "editor").await;
-    let editor = app(&pool, "editor@example.com").await;
-    let theirs = bearer(&pool, &read_token(&editor, &format!("{one}/preview")).await).await;
-    ok(&theirs, "GET", &format!("{one}?draft=true"), None).await;
-    ok(
-        &admin,
-        "PATCH",
-        &format!("/api/users/{editor_id}"),
-        Some(json!({"role": "viewer"})),
-    )
-    .await;
-    let res = call(&theirs, "GET", &format!("{one}?draft=true"), None).await;
-    assert_problem(&res, 404);
-    assert_eq!(without_id(&res), missing);
-
-    // No drafts: `draft=true` reads the published copy, not a 400.
-    let leaflets = json!({"slug": "leaflets", "admin": {"preview": {"url": "/l"}},
-                          "fields": [{"name": "title", "type": "text"}]});
-    ok(&admin, "POST", "/api/admin/collections", Some(leaflets)).await;
-    let leaflet = ok(
-        &admin,
-        "POST",
-        "/api/leaflets",
-        Some(json!({"title": "Out"})),
-    )
-    .await;
-    let leaflet = format!("/api/leaflets/{}", leaflet["id"].as_str().unwrap());
-    let lt = bearer(
-        &pool,
-        &read_token(&admin, &format!("{leaflet}/preview")).await,
-    )
-    .await;
-    let read = ok(&lt, "GET", &format!("{leaflet}?draft=true"), None).await;
-    assert_eq!(read["title"], "Out");
+    // Its minter losing the right to read drafts gets that 404 too: see
+    // `a_read_token_reads_its_draft_and_nothing_else`.
 
     // An unknown or expired token stays 401.
     sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 second'")
@@ -1205,14 +1181,16 @@ async fn a_stored_token_placeholder_loads_and_fills_nothing(pool: PgPool) {
     assert_eq!(count_tokens(&pool, "read").await, 0);
 }
 
-/// Asks `app` for document `id`'s preview while `delete` runs in a transaction that
-/// commits only once the ask waits on its row lock: what's deleted is gone between the
-/// ask's own checks, which read before the delete, and its token's insert, which can't.
+/// Asks `app` for document `id`'s preview and its `read` token while `delete` runs in a
+/// transaction that commits only once the ask waits on its row lock: what's deleted is
+/// gone between the ask's own checks, which read before the delete, and its token's
+/// insert, which can't.
 async fn mint_racing(pool: &PgPool, app: &Router, id: &str, delete: &'static str) -> Res {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query(delete).execute(&mut *tx).await.unwrap();
     let (app, uri) = (app.clone(), format!("/api/pages/{id}/preview"));
-    let ask = tokio::spawn(async move { call(&app, "POST", &uri, None).await });
+    let body = Some(json!({"previewToken": true}));
+    let ask = tokio::spawn(async move { call(&app, "POST", &uri, body).await });
     // Only a real hang runs out this long.
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while sqlx::query_scalar::<_, i64>(

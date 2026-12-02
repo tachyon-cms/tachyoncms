@@ -272,8 +272,10 @@ async fn answer(
     }
     .filter(|l| l.url.is_some() || l.breakpoints.is_some());
     // A stored `{token}` (saved before it was refused) fills nothing: no token goes in a URL.
+    // A rotate answers no preview URL, so none is filled.
     let preview = admin
         .and_then(|a| a.preview.as_ref())
+        .filter(|_| !ask.rotate)
         .and_then(|p| fill(&p.url, None));
     if ask.preview_token {
         // A token is minted only when there's a URL to use it with.

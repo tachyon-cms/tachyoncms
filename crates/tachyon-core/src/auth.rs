@@ -575,32 +575,29 @@ mod tests {
     #[test]
     fn share_scope_reads_drafts_and_nothing_more() {
         use Action::*;
-        let roles = builtin_roles();
-        let admin = roles
-            .iter()
-            .find(|(s, _, _)| *s == "admin")
+        let admin = builtin_roles()
+            .into_iter()
+            .find(|r| r.0 == "admin")
             .unwrap()
-            .2
-            .clone();
+            .2;
         let scopes = |v: &[&str]| parse_scopes(&owned(v)).unwrap();
         assert_eq!(
             scopes(&["posts:share", "*:share"]),
             vec![Scope::Share("posts".into()), Scope::Share("*".into())]
         );
-        for bad in ["posts:shares", "admin:share"] {
+        for bad in [
+            "posts:shares",
+            "admin:share",
+            "posts:share:drafts",
+            "posts:read:share",
+            "posts:share:read",
+            "posts:write:share",
+            "posts:Share",
+            "share",
+        ] {
             assert!(parse_scopes(&owned(&[bad])).is_err(), "{bad}");
         }
-        let key = scopes(&["posts:share"]);
-        for a in [Read, ReadDrafts] {
-            assert_eq!(decide(&admin, Some(&key), a, "posts"), Decision::Allow);
-            assert_eq!(decide(&admin, Some(&key), a, "pages"), Decision::Deny);
-        }
-        let all = scopes(&["*:share"]);
-        assert_eq!(
-            decide(&admin, Some(&all), ReadDrafts, "pages"),
-            Decision::Allow
-        );
-        for a in [
+        let denied = [
             ReadVersions,
             Create,
             Update,
@@ -609,12 +606,25 @@ mod tests {
             Publish,
             Schemas,
             Users,
+        ];
+        for (key, collection) in [
+            (scopes(&["posts:share"]), "posts"),
+            (scopes(&["*:share"]), "pages"),
         ] {
-            assert_eq!(
-                decide(&admin, Some(&key), a, "posts"),
-                Decision::Deny,
-                "{a:?}"
-            );
+            for a in [Read, ReadDrafts] {
+                assert_eq!(decide(&admin, Some(&key), a, collection), Decision::Allow);
+            }
+            for a in denied {
+                assert_eq!(
+                    decide(&admin, Some(&key), a, collection),
+                    Decision::Deny,
+                    "{a:?} on {collection}"
+                );
+            }
+        }
+        let key = scopes(&["posts:share"]);
+        for a in [Read, ReadDrafts] {
+            assert_eq!(decide(&admin, Some(&key), a, "pages"), Decision::Deny);
         }
     }
 }

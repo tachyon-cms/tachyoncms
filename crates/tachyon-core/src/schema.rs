@@ -143,6 +143,10 @@ pub struct Breakpoint {
 pub const LIVE_PREVIEW_TOKEN: &str =
     "`{token}` goes only in shareUrl; live preview gets its token by postMessage";
 
+/// Why a preview URL can't take `{token}`.
+const PREVIEW_TOKEN: &str =
+    "Preview hands its token to the site by postMessage; `{token}` goes only in shareUrl";
+
 /// Placeholders every preview template takes, besides its fields'.
 const PREVIEW_PLACEHOLDERS: &[&str] = &["id", "collection", "locale"];
 
@@ -2375,14 +2379,8 @@ impl CollectionSchema {
     fn check_admin(&self, admin: &CollectionAdmin) -> Result<(), SchemaError> {
         let bad = |path: &str, m: String| SchemaError::InvalidOption(format!("{path}: {m}"));
         let field = |name: &str| self.url_field(name).is_some();
-        let check = |url: &str, path: &str| {
-            let token_refused = match path {
-                "admin.preview.shareUrl" => None,
-                "admin.preview.url" => Some(
-                    "Preview hands its token to the site by postMessage; `{token}` goes only in shareUrl",
-                ),
-                _ => Some(LIVE_PREVIEW_TOKEN),
-            };
+        // `token_refused` is why `url` can't take `{token}`, `None` where it can.
+        let check = |url: &str, path: &str, token_refused: Option<&str>| {
             check_preview_url(url, token_refused, field).map_err(|m| bad(path, m))?;
             // `{collection}` and `{locale}` mean the same everywhere, so a field can't take
             // their place.
@@ -2401,14 +2399,14 @@ impl CollectionSchema {
             Ok(())
         };
         if let Some(p) = &admin.preview {
-            check(&p.url, "admin.preview.url")?;
+            check(&p.url, "admin.preview.url", Some(PREVIEW_TOKEN))?;
             if let Some(share) = &p.share_url {
-                check(share, "admin.preview.shareUrl")?;
+                check(share, "admin.preview.shareUrl", None)?;
             }
         }
         if let Some(l) = &admin.live_preview {
             if let Some(url) = &l.url {
-                check(url, "admin.livePreview.url")?;
+                check(url, "admin.livePreview.url", Some(LIVE_PREVIEW_TOKEN))?;
             }
             if let Some(b) = &l.breakpoints {
                 check_breakpoints(b).map_err(|m| bad("admin.livePreview.breakpoints", m))?;
@@ -4890,6 +4888,10 @@ mod tests {
             Ok(())
         );
         // shareUrl gets every other check preview.url gets.
+        assert_eq!(
+            bad(json!({"preview": {"url": "/p", "shareUrl": "/s/{nope}#token={token}"}})),
+            "admin.preview.shareUrl: `{nope}` must be {id}, {collection}, {locale} or a top-level text or slug field"
+        );
         assert!(
             bad(json!({"preview": {"url": "/p", "shareUrl": "https://x/{token}"}}))
                 .starts_with("admin.preview.shareUrl: must be a path")
@@ -4989,17 +4991,24 @@ mod tests {
             );
         }
 
-        // `{collection}` and `{locale}` can't stand for a field of that name.
+        // `{collection}` and `{locale}` can't stand for a field of that name, in either
+        // preview template.
         for name in ["collection", "locale"] {
-            let s = schema(json!({"slug": "posts",
-                "admin": {"preview": {"url": format!("/{{{name}}}")}},
-                "fields": [{"name": name, "type": "text"}]}));
-            assert_eq!(
-                s.check().unwrap_err().to_string(),
-                format!(
-                    "admin.preview.url: `{{{name}}}` is reserved for the {name} the preview is for, so it can't name the field `{name}`; rename the field to use it"
-                )
-            );
+            for (key, path) in [
+                ("url", "admin.preview.url"),
+                ("shareUrl", "admin.preview.shareUrl"),
+            ] {
+                let mut preview = json!({"url": "/p"});
+                preview[key] = format!("/{{{name}}}").into();
+                let s = schema(json!({"slug": "posts", "admin": {"preview": preview},
+                    "fields": [{"name": name, "type": "text"}]}));
+                assert_eq!(
+                    s.check().unwrap_err().to_string(),
+                    format!(
+                        "{path}: `{{{name}}}` is reserved for the {name} the preview is for, so it can't name the field `{name}`; rename the field to use it"
+                    )
+                );
+            }
         }
 
         // Unset keys are left out, and an explicit `null` is still known.

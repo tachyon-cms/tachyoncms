@@ -65,20 +65,13 @@ impl Drop for Server {
     }
 }
 
-/// The server as it runs, so a serve path that loses the peer's address is caught: without
-/// it, every client would share one wrong-password limit, and sessions would record
-/// `0.0.0.0`.
-#[sqlx::test(migrations = false)]
-async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
+/// `tachyon serve` on `port` against the test database `pool` names, logging at `trace`
+/// to `log`, and whether it came up listening.
+fn serve(pool: &sqlx::PgPool, port: u16, log: &std::path::Path) -> (Server, bool) {
     let db = pool.connect_options().get_database().unwrap().to_owned();
     let mut url = url::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
     url.set_path(&db);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = log.parent().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tachyon"));
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("TACHYON_") {
@@ -86,17 +79,16 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
         }
     }
     // To a file rather than a pipe, so a chatty server never blocks on a full one.
-    let log = dir.path().join("stderr.log");
     let server = Server(
         cmd.arg("serve")
-            .current_dir(dir.path())
+            .current_dir(dir)
             .env("TACHYON_DATABASE_URL", url.as_str())
             .env("TACHYON_LISTEN", format!("127.0.0.1:{port}"))
             .env("TACHYON_JOBS__WORKERS", "0")
             .env("TACHYON_AUTH__BREACH_CHECK", "false")
             .env("RUST_LOG", "trace")
             .env("TACHYON_LIVE_PREVIEW__SITE_URL", "https://site.example")
-            .stderr(std::fs::File::create(&log).unwrap())
+            .stderr(std::fs::File::create(log).unwrap())
             .spawn()
             .unwrap(),
     );
@@ -104,6 +96,35 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
         std::thread::sleep(std::time::Duration::from_millis(100));
         std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
     });
+    (server, up)
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// `{"key":"value"}`'s value in a JSON answer, or empty.
+fn field(res: &str, key: &str) -> String {
+    let after = res.split(&format!("\"{key}\":\"")).nth(1);
+    after
+        .and_then(|t| t.split('"').next())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The server as it runs, so a serve path that loses the peer's address is caught: without
+/// it, every client would share one wrong-password limit, and sessions would record
+/// `0.0.0.0`.
+#[sqlx::test(migrations = false)]
+async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
+    let port = free_port();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stderr.log");
+    let (server, up) = serve(&pool, port, &log);
     let mut session_token = String::new();
     let mut shared = None;
     let sessions = up.then(|| {
@@ -118,37 +139,41 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
             "/api/auth/login",
             &format!(r#"{{"email":"a@example.com","password":"{password}","bearer":true}}"#),
         );
-        let token = login.split("\"token\":\"").nth(1).map(|t| t.split('"').next());
-        session_token = token.flatten().unwrap_or_default().to_owned();
+        session_token = field(&login, "token");
         let sessions = http(
             port,
             &format!(
-                "GET /api/auth/sessions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {session_token}\r\n\r\n"
+                "GET /api/auth/sessions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                 Authorization: Bearer {session_token}\r\n\r\n"
             ),
         );
-        // The real share path: a draft, a minted link, then read with the token in the header
-        // and again in the query. None of those secrets may reach the log.
+        // The real share path: a draft, a minted link, then read with the token in the
+        // header and again in the query. None of those secrets may reach the log.
         let authed = |method: &str, path: &str, token: &str, extra: &str, body: &str| {
+            let len = body.len();
             http(
                 port,
                 &format!(
-                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                     Authorization: Bearer {token}\r\n{extra}\
+                     Content-Type: application/json\r\nContent-Length: {len}\r\n\r\n{body}"
                 ),
             )
         };
-        let field = |res: &str, key: &str| {
-            res.split(&format!("\"{key}\":\"")).nth(1).and_then(|t| t.split('"').next()).unwrap_or_default().to_owned()
-        };
-        let schema = r#"{"slug":"posts","versions":{"drafts":true},"admin":{"preview":{"url":"/p/{path}","shareUrl":"/blog/{path}#token={token}"}},"fields":[{"name":"path","type":"text"}]}"#;
+        let schema = r#"{"slug":"posts","versions":{"drafts":true},
+            "admin":{"preview":{"url":"/p/{path}","shareUrl":"/blog/{path}#token={token}"}},
+            "fields":[{"name":"path","type":"text"}]}"#;
         authed("POST", "/api/admin/collections", &session_token, "", schema);
         let doc = authed("POST", "/api/posts", &session_token, "", r#"{"path":"a"}"#);
         let id = field(&doc, "id");
-        let link = authed("POST", &format!("/api/posts/{id}/share"), &session_token, "", "{}");
-        let share = field(&link, "token");
-        let by_header = authed("GET", &format!("/api/posts/{id}?draft=true"), &share, "Tachyon-Share: 1\r\n", "");
-        let by_query = authed("GET", &format!("/api/posts/{id}?draft=true&token={share}"), "", "Tachyon-Share: 1\r\n", "");
-        shared = Some((share, by_header, by_query));
+        let mint = format!("/api/posts/{id}/share");
+        let share = field(&authed("POST", &mint, &session_token, "", "{}"), "token");
+        let header = "Tachyon-Share: 1\r\n";
+        let read = format!("/api/posts/{id}?draft=true");
+        let by_header = authed("GET", &read, &share, header, "");
+        // `?token=` is no credential: this read proves only that its URL isn't logged.
+        let by_query = authed("GET", &format!("{read}&token={share}"), "", header, "");
+        shared = Some((id, share, by_header, by_query));
         sessions
     });
     drop(server);
@@ -161,14 +186,18 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
         "{sessions}\n{stderr}"
     );
     assert!(!session_token.is_empty(), "{sessions}");
-    let (share, by_header, by_query) = shared.unwrap();
+    let (id, share, by_header, by_query) = shared.unwrap();
     assert!(share.starts_with("tcl_"), "no share token minted\n{stderr}");
     assert!(
         by_header.starts_with("HTTP/1.1 200"),
         "{by_header}\n{stderr}"
     );
-    // Served, so its URL went through request logging; refused, since `?token=` is no credential.
     assert!(by_query.starts_with("HTTP/1.1 4"), "{by_query}\n{stderr}");
+    // The reads were logged, so a secret missing from the log was left out, not unlogged.
+    assert!(
+        stderr.contains(&format!(r#""method":"GET","path":"/api/posts/{id}""#)),
+        "no request was logged:\n{stderr}"
+    );
     let secret_part = share.splitn(3, '_').nth(2).unwrap();
     // The base64url secret can hold `_`, so take everything after the second one.
     assert_eq!(secret_part.len(), 43, "{share}");
@@ -178,4 +207,25 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
             "{secret} reached stderr:\n{stderr}"
         );
     }
+}
+
+/// A schema saved with `{token}` in `admin.preview.url`, before that was refused, still
+/// loads, and the server says so once as it starts.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stored_token_in_a_preview_url_is_warned_of_at_startup(pool: sqlx::PgPool) {
+    let schema = serde_json::json!({"slug": "posts", "versions": {"drafts": true},
+        "admin": {"preview": {"url": "/p?token={token}"}},
+        "fields": [{"name": "path", "type": "text"}]});
+    tachyon_db::collections::create(&pool, &serde_json::from_value(schema).unwrap())
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stderr.log");
+    let (server, up) = serve(&pool, free_port(), &log);
+    drop(server);
+    let stderr = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(up, "the server never started listening:\n{stderr}");
+    let warning = "`posts`: admin.preview.url has {token}, which no longer fills; \
+                   Preview hands its token by postMessage";
+    assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
 }
