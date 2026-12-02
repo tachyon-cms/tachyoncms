@@ -19,8 +19,8 @@ use config::Config;
 #[derive(Parser)]
 #[command(name = "tachyon", version, about = "TachyonCMS server")]
 struct Cli {
-    /// Config file. Without it, tachyon.toml is read if it exists. Every setting can also come
-    /// from a TACHYON_* environment variable.
+    /// Config file for serve, migrate and schema. Without it, they read tachyon.toml if it
+    /// exists. Every setting can also come from a TACHYON_* environment variable.
     #[arg(long, global = true)]
     config: Option<String>,
     #[command(subcommand)]

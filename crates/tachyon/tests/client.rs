@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::Json;
 use serde_json::json;
 
-/// `tachyon` with no inherited TACHYON_* settings, run in `dir`.
+/// `tachyon` with no inherited TACHYON_* or proxy settings, run in `dir`.
 fn tachyon(dir: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tachyon"));
     for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().starts_with("TACHYON_") {
+        let name = k.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("TACHYON_") || name.ends_with("_PROXY") {
             cmd.env_remove(k);
         }
     }
@@ -38,8 +39,8 @@ fn broken_config_dir() -> tempfile::TempDir {
     dir
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn content_push_needs_no_database() {
+/// A TachyonCMS stand-in on 127.0.0.1 answering `GET /api/access`: its port and hit count.
+async fn access_stub() -> (u16, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
     let app = axum::Router::new().route(
@@ -52,7 +53,12 @@ async fn content_push_needs_no_database() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (port, hits)
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn content_push_needs_no_database() {
+    let (port, hits) = access_stub().await;
     let dir = broken_config_dir();
     let mut cmd = tachyon(dir.path());
     cmd.args(["content", "push"])
@@ -68,6 +74,57 @@ async fn content_push_needs_no_database() {
     assert!(!stderr.contains("Postgres"), "{stderr}");
     assert!(!stderr.contains("database_url"), "{stderr}");
     assert_eq!(hits.load(Ordering::SeqCst), 1, "GET /api/access once");
+}
+
+/// A proxy must never see a request to this machine: it would read the key in clear.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_server_is_reached_without_the_proxy() {
+    let (port, hits) = access_stub().await;
+    // Counts every connection and drops it, so a proxied request fails the run too.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let proxied = Arc::new(AtomicUsize::new(0));
+    let p = proxied.clone();
+    tokio::spawn(async move {
+        while proxy.accept().await.is_ok() {
+            p.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let dir = broken_config_dir();
+    let mut cmd = tachyon(dir.path());
+    cmd.args(["content", "push", "."])
+        .env("TACHYON_SERVER", format!("http://localhost:{port}"))
+        .env("TACHYON_API_KEY", "tcy_x");
+    for var in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        cmd.env(var, &proxy_url);
+    }
+    let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(proxied.load(Ordering::SeqCst), 0, "the proxy saw a request");
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "GET /api/access once");
+}
+
+/// Help shows neither the address's password nor a promise that `tachyon.toml` is read.
+#[test]
+fn client_help_hides_the_server_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tachyon(dir.path())
+        .args(["content", "push", "--help"])
+        .env("TACHYON_SERVER", "https://u:hunter2@cms.example.com")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("TACHYON_SERVER"), "{stdout}");
+    assert!(!stdout.contains("hunter2"), "{stdout}");
+    assert!(
+        stdout.contains("Config file for serve, migrate and schema"),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -97,19 +154,15 @@ fn missing_key_stops_with_2() {
 
 #[test]
 fn a_server_nobody_answers_stops_with_2() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Port 1 is privileged and nothing listens there, so no other test can take it.
     let dir = broken_config_dir();
     let out = tachyon(dir.path())
         .args(["content", "push", "."])
-        .env("TACHYON_SERVER", format!("http://127.0.0.1:{port}"))
+        .env("TACHYON_SERVER", "http://127.0.0.1:1")
         .env("TACHYON_API_KEY", "tcy_secret")
         .output()
         .unwrap();
-    stopped(&out, &format!("couldn't reach http://127.0.0.1:{port}: "));
+    stopped(&out, "couldn't reach http://127.0.0.1:1: ");
     assert!(!String::from_utf8_lossy(&out.stderr).contains("tcy_secret"));
 }
 
@@ -130,6 +183,12 @@ fn help_leaves_out_the_stub_content_command() {
     let out = tachyon(dir.path()).arg("--help").output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}");
-    assert!(stdout.contains("migrate"), "{stdout}");
-    assert!(!stdout.contains("content"), "{stdout}");
+    assert!(
+        stdout.lines().any(|l| l.starts_with("  migrate")),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.lines().any(|l| l.starts_with("  content")),
+        "{stdout}"
+    );
 }

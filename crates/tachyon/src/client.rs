@@ -15,7 +15,8 @@ use url::{Host, Url};
 #[derive(clap::Args)]
 pub struct ClientArgs {
     /// The server's address, such as https://cms.example.com.
-    #[arg(long, env = "TACHYON_SERVER")]
+    // Hidden: a password someone put in the address would otherwise print in help.
+    #[arg(long, env = "TACHYON_SERVER", hide_env_values = true)]
     pub server: Option<String>,
 }
 
