@@ -258,7 +258,9 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .route("/api/globals/{slug}/preview", post(preview::global))
         .route(
             "/api/globals/{slug}/share",
-            post(share::mint_global).delete(share::revoke_global),
+            post(share::mint_global)
+                .delete(share::revoke_global)
+                .get(share::list_global),
         )
         .route(
             "/api/globals/{slug}/share/{share}",
@@ -319,7 +321,9 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .route("/api/{collection}/{id}/preview", post(preview::document))
         .route(
             "/api/{collection}/{id}/share",
-            post(share::mint_document).delete(share::revoke_document),
+            post(share::mint_document)
+                .delete(share::revoke_document)
+                .get(share::list_document),
         )
         .route(
             "/api/{collection}/{id}/share/{share}",

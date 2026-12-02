@@ -1,6 +1,8 @@
 //! `POST /api/{collection}/{id}/share` and `/api/globals/{slug}/share`: a share link, which
-//! shows one draft to someone without an account. `DELETE` on them revokes.
+//! shows one draft to someone without an account. `GET` on them lists the live ones, and
+//! `DELETE` revokes.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,15 +14,17 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use tachyon_core::auth::Action;
-use tachyon_db::auth::{self, Identity, MAX_SHARES, Minted, NewShare, ShareVia};
+use tachyon_db::auth::{self, Identity, MAX_SHARES, Minted, NewShare, ShareInfo, ShareVia};
 use tachyon_db::collections::Collection;
+use tachyon_db::query::get_many_readable;
+use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
-use crate::access::Access;
+use crate::access::{Access, Reach};
 use crate::auth::principal::{Principal, preview_refused};
-use crate::documents::{collection, parse_id};
-use crate::params::no_params;
+use crate::documents::{any_collection, collection, parse_id};
+use crate::params::{no_params, share_page};
 use crate::populate::to_value;
 use crate::preview::{no_store, site_url, with_fresh_secret};
 use crate::{ApiError, AppState};
@@ -184,13 +188,16 @@ async fn mint(
                 .preview_path(t, &id.to_string(), &doc, Some(&token))
         })
         .map(|p| format!("{site}{p}"));
-    let expires_at = expires_at
-        .format(&Rfc3339)
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let expires_at = rfc3339(expires_at)?;
     let body = json!({
         "id": share, "url": url, "token": token, "expiresAt": expires_at, "note": ask.note,
     });
     Ok((StatusCode::CREATED, no_store(body)).into_response())
+}
+
+fn rfc3339(t: OffsetDateTime) -> Result<String, ApiError> {
+    t.format(&Rfc3339)
+        .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 /// `POST /api/{collection}/{id}/share`. The auth collection and folders have none.
@@ -270,21 +277,20 @@ async fn global(state: &AppState, access: &Access, c: &Collection) -> Result<Val
     crate::globals::read(state, access, c).await
 }
 
-/// Revokes the share links of document `id` of `c` (which the caller has read) that the
-/// caller may reach: `share` alone, 204 or a 404, or all of them, `{"revoked": n}`. A key
-/// reaches only its owner's; a session with the right to share the document, every one;
-/// any other session, its own (D11). Where drafts are off nobody may share, so a session
-/// reaches its own, and an Admin's every one: links minted before then stay revocable.
-async fn revoke(
+/// Whose share links of document `id` of `c` (which the caller has read) the caller may
+/// reach: `None` every one, `Some(user)` only theirs. A key reaches only its owner's; a
+/// session with the right to share the document, every one; any other session, its own
+/// (D11). Where drafts are off nobody may share, so a session reaches its own, and an
+/// Admin's every one: links minted before then stay revocable.
+async fn reach(
     state: &AppState,
     access: &Access,
     (identity, via): (&Identity, ShareVia),
     c: &Collection,
     id: Uuid,
-    share: Option<Uuid>,
-) -> Result<Response, ApiError> {
+) -> Result<Option<Uuid>, ApiError> {
     let own = Some(identity.user_id);
-    let minted_by = match via {
+    Ok(match via {
         ShareVia::Key(_) => own,
         ShareVia::Session(_) if !c.schema.drafts() => own.filter(|_| !access.unscoped_admin()),
         ShareVia::Session(_) => match access.share_right(&state.pool, c, id).await {
@@ -292,11 +298,23 @@ async fn revoke(
             Err(ApiError::Forbidden(_)) => own,
             Err(e) => return Err(e),
         },
-    };
+    })
+}
+
+/// Revokes the share links of document `id` of `c` (which the caller has read) that the
+/// caller may `reach`: `share` alone, 204 or a 404, or all of them, `{"revoked": n}`.
+async fn revoke(
+    state: &AppState,
+    access: &Access,
+    caller: (&Identity, ShareVia),
+    c: &Collection,
+    id: Uuid,
+    share: Option<Uuid>,
+) -> Result<Response, ApiError> {
     let of = auth::Shares::Of {
         collection_id: c.id,
         document_id: id,
-        minted_by,
+        minted_by: reach(state, access, caller, c, id).await?,
     };
     let Some(share) = share else {
         let n = auth::revoke_shares(&state.pool, &of).await?;
@@ -374,6 +392,124 @@ pub async fn revoke_global_one(
     let c = crate::globals::global(&state, Ok(Path(slug)))?;
     global(&state, &access, &c).await?;
     revoke(&state, &access, caller, &c, c.id, Some(share)).await
+}
+
+/// The emails of the users `ids` the caller could read at `/api/users/{id}`: their own when
+/// they act as themselves, and, for someone who manages users, each profile their read
+/// of `users` admits (settled gap 1). Reading profiles through links doesn't count.
+async fn emails(
+    state: &AppState,
+    principal: &Principal,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, String>, ApiError> {
+    let Ok(me) = principal.require() else {
+        return Ok(HashMap::new());
+    };
+    let mut readable: Vec<Uuid> = ids.iter().copied().filter(|&u| u == me.user_id).collect();
+    if crate::auth::users::manages_users(principal) {
+        let users = any_collection(state, auth::USERS)?;
+        let access = Access::new(state, principal.clone(), Reach::From(&users)).await?;
+        if let Some(read) = access.readable_of(&users) {
+            let read = HashMap::from([(users.id, read)]);
+            let docs = get_many_readable(&state.pool, ids, &read).await?;
+            readable.extend(docs.into_iter().map(|(_, d)| d.id));
+        }
+    }
+    Ok(auth::emails_and_roles(&state.pool, &readable)
+        .await?
+        .into_iter()
+        .map(|(id, email, _)| (id, email))
+        .collect())
+}
+
+/// A page of share links as the list routes answer it, `collection` and `document` on each
+/// row only when `mine` (`/api/auth/shares`). Never the token or its hash.
+async fn listed(
+    state: &AppState,
+    principal: &Principal,
+    (docs, total): (Vec<ShareInfo>, i64),
+    (limit, page): (i64, i64),
+    mine: bool,
+) -> Result<Json<Value>, ApiError> {
+    let mut minters: Vec<Uuid> = docs.iter().map(|d| d.user_id).collect();
+    minters.sort_unstable();
+    minters.dedup();
+    let emails = emails(state, principal, &minters).await?;
+    let docs = docs
+        .into_iter()
+        .map(|d| {
+            let created_by = match emails.get(&d.user_id) {
+                Some(email) => json!({ "id": d.user_id, "email": email }),
+                None => json!({ "id": d.user_id }),
+            };
+            let mut row = json!({
+                "id": d.id, "prefix": d.prefix, "createdBy": created_by,
+                "createdAt": rfc3339(d.created_at)?, "expiresAt": rfc3339(d.expires_at)?,
+                "note": d.note, "viaKey": d.via_key,
+            });
+            if mine {
+                row["collection"] = d.collection.into();
+                row["document"] = d.document_id.to_string().into();
+            }
+            Ok(row)
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(Json(
+        json!({ "docs": docs, "totalDocs": total, "limit": limit, "page": page }),
+    ))
+}
+
+/// The live share links of document `id` of `c` (which the caller has read) that the
+/// caller may `reach`, a page of them.
+async fn list(
+    state: &AppState,
+    access: &Access,
+    principal: &Principal,
+    caller: (&Identity, ShareVia),
+    c: &Collection,
+    id: Uuid,
+    (limit, page, offset): (i64, i64, i64),
+) -> Result<Json<Value>, ApiError> {
+    let of = auth::Shares::Of {
+        collection_id: c.id,
+        document_id: id,
+        minted_by: reach(state, access, caller, c, id).await?,
+    };
+    let found = auth::list_shares(&state.pool, &of, limit, offset).await?;
+    listed(state, principal, found, (limit, page), false).await
+}
+
+/// `GET /api/{collection}/{id}/share`: the document's live links the caller may revoke.
+pub async fn list_document(
+    State(state): State<AppState>,
+    principal: Principal,
+    access: Access,
+    path: Result<Path<(String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
+    let c = shareable(&state, &slug)?;
+    let caller = minter(&principal, &slug)?;
+    let paged = share_page(raw.as_deref())?;
+    let id = parse_id(&id)?;
+    document(&state, &access, &c, id).await?;
+    list(&state, &access, &principal, caller, &c, id, paged).await
+}
+
+/// `GET /api/globals/{slug}/share`.
+pub async fn list_global(
+    State(state): State<AppState>,
+    principal: Principal,
+    access: Access,
+    path: Result<Path<String>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
+    let caller = minter(&principal, &slug)?;
+    let paged = share_page(raw.as_deref())?;
+    let c = crate::globals::global(&state, Ok(Path(slug)))?;
+    global(&state, &access, &c).await?;
+    list(&state, &access, &principal, caller, &c, c.id, paged).await
 }
 
 #[cfg(test)]
