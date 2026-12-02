@@ -39,7 +39,11 @@ pub struct Fatal(pub String);
 pub fn server_url(raw: &str) -> Result<Url, String> {
     const SCHEME: &str =
         "the server's address must start with https:// (or http:// for this machine)";
-    let mut url = Url::parse(raw).map_err(|_| SCHEME.to_owned())?;
+    // The error's text only, never the raw input, which may hold a password.
+    let mut url = Url::parse(raw).map_err(|e| match e {
+        url::ParseError::RelativeUrlWithoutBase => SCHEME.to_owned(),
+        e => format!("that isn't a server address: {e}"),
+    })?;
     match url.scheme() {
         "https" => {}
         "http" if is_loopback(&url) => {}
@@ -99,6 +103,7 @@ pub fn key_and_server(args: &ClientArgs, key: Option<String>) -> Result<(Url, St
     let raw = args
         .server
         .as_deref()
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| Fatal("set --server or TACHYON_SERVER to the server's address".into()))?;
     let server = server_url(raw).map_err(Fatal)?;
     let key = key
@@ -172,7 +177,8 @@ pub fn connect(base: Url, key: &str) -> Result<Client, Fatal> {
     })
 }
 
-/// The pause before a GET is resent after a connect error or a 502/503/504.
+/// The pause before a GET is resent after a connect error, or a 502/503/504 without
+/// `Retry-After`.
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
 
 impl Client {
@@ -249,18 +255,22 @@ impl Client {
             let status = res.status();
             if get && matches!(status.as_u16(), 502..=504) && retries < 2 {
                 retries += 1;
-                tokio::time::sleep(RETRY_PAUSE).await;
+                // Our own 503 (`ApiError::Busy`) says how long to wait.
+                tokio::time::sleep(retry_after(res.headers(), RETRY_PAUSE)).await;
                 continue;
             }
             if get && status == StatusCode::TOO_MANY_REQUESTS && !waited {
                 waited = true;
-                tokio::time::sleep(retry_after(res.headers())).await;
+                tokio::time::sleep(retry_after(res.headers(), Duration::from_secs(1))).await;
                 continue;
             }
-            let bytes = res
-                .bytes()
-                .await
-                .map_err(|e| Failure::Stopped(self.unreachable(&e)))?;
+            let bytes = res.bytes().await.map_err(|e| {
+                Failure::Stopped(Fatal(format!(
+                    "{} stopped answering mid-reply: {}",
+                    server_name(&self.base),
+                    innermost(&e)
+                )))
+            })?;
             let body = if bytes.is_empty() {
                 Value::Null
             } else {
@@ -280,25 +290,35 @@ impl Client {
 
     /// "couldn't reach <server>: <reason>", the reason being the innermost cause.
     fn unreachable(&self, e: &reqwest::Error) -> Fatal {
-        let mut reason: &dyn std::error::Error = e;
-        while let Some(inner) = reason.source() {
-            reason = inner;
-        }
         Fatal(format!(
-            "couldn't reach {}: {reason}",
-            server_name(&self.base)
+            "couldn't reach {}: {}",
+            server_name(&self.base),
+            innermost(e)
         ))
     }
 }
 
-/// A 429's wait: `Retry-After` in seconds, at most 30; 1 s when absent or not a number.
-fn retry_after(headers: &HeaderMap) -> Duration {
-    let secs = headers
-        .get(RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(1, |s| s.min(30));
-    Duration::from_secs(secs)
+/// The innermost cause of `e`, which names what went wrong without reqwest's wrapping.
+fn innermost(e: &reqwest::Error) -> &dyn std::error::Error {
+    let mut reason: &dyn std::error::Error = e;
+    while let Some(inner) = reason.source() {
+        reason = inner;
+    }
+    reason
+}
+
+/// A retry's wait: `Retry-After` in seconds, at most 30; `default` when absent or not seconds.
+/// shortcut: an HTTP date gets `default`; our server sends seconds. Parse dates if one doesn't.
+fn retry_after(headers: &HeaderMap, default: Duration) -> Duration {
+    let Some(v) = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()) else {
+        return default;
+    };
+    let v = v.trim();
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return default;
+    }
+    // All digits but too big for u64 is a long wait: the cap.
+    Duration::from_secs(v.parse::<u64>().map_or(30, |s| s.min(30)))
 }
 
 #[cfg(test)]
@@ -309,21 +329,76 @@ mod tests {
     fn server_url_rules() {
         for ok in [
             "http://localhost:3000",
+            "http://LOCALHOST",
+            "http://local%68ost",
             "http://127.1.2.3",
+            "http://127.1",
+            "http://2130706433",
+            "http://0x7f.0.0.1",
             "http://[::1]:8080/",
             "https://cms.example.com/base",
         ] {
             assert!(server_url(ok).is_ok(), "{ok}");
         }
+        const HTTP: &str = "use https:// for the server; http:// is only for this machine";
+        const SCHEME: &str =
+            "the server's address must start with https:// (or http:// for this machine)";
         for (bad, why) in [
-            ("http://example.com", "https"),
+            ("http://example.com", HTTP),
+            ("http://localhost.example.com", HTTP),
+            ("http://localhost.", HTTP),
+            ("http://localhost@evil.com", HTTP),
+            ("http://127.0.0.1.evil.com", HTTP),
+            ("http://[::2]", HTTP),
+            ("http://[::ffff:127.0.0.1]", HTTP),
+            ("http://0.0.0.0", HTTP),
+            ("http://[::]", HTTP),
             ("https://u:p@cms.example.com", "user"),
             ("https://cms.example.com/?q=1", "query"),
             ("https://cms.example.com/#x", "fragment"),
-            ("ftp://cms.example.com", "http"),
-            ("cms.example.com", "http"),
+            ("ftp://cms.example.com", SCHEME),
+            ("cms.example.com", SCHEME),
+            (
+                "http://localhost:99999",
+                "that isn't a server address: invalid port number",
+            ),
+            (
+                "http://[::1%25lo0]",
+                "that isn't a server address: invalid IPv6 address",
+            ),
         ] {
-            assert!(server_url(bad).unwrap_err().contains(why), "{bad}");
+            let err = server_url(bad).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn exit_codes() {
+        assert_eq!(
+            [Exit::Ok as i32, Exit::Failed as i32, Exit::Stopped as i32],
+            [0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn retry_after_waits_seconds_up_to_30() {
+        let default = Duration::from_millis(700);
+        for (value, secs) in [
+            (None, None),
+            (Some("abc"), None),
+            (Some("Wed, 21 Oct 2026 07:28:00 GMT"), None),
+            (Some("0"), Some(0)),
+            (Some("1"), Some(1)),
+            (Some(" 30 "), Some(30)),
+            (Some("31"), Some(30)),
+            (Some("99999999999999999999"), Some(30)),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(v) = value {
+                headers.insert(RETRY_AFTER, HeaderValue::from_static(v));
+            }
+            let want = secs.map_or(default, Duration::from_secs);
+            assert_eq!(retry_after(&headers, default), want, "{value:?}");
         }
     }
 
@@ -378,18 +453,21 @@ mod tests {
 
     #[test]
     fn missing_key_and_server_say_what_to_set() {
-        let none = ClientArgs { server: None };
-        assert_eq!(
-            key_and_server(&none, Some("tcy_x".into())).unwrap_err().0,
-            "set --server or TACHYON_SERVER to the server's address"
-        );
+        const SERVER: &str = "set --server or TACHYON_SERVER to the server's address";
+        const KEY: &str = "set TACHYON_API_KEY to an API key (Settings > API keys)";
+        for server in [None, Some(String::new())] {
+            let args = ClientArgs { server };
+            assert_eq!(
+                key_and_server(&args, Some("tcy_x".into())).unwrap_err().0,
+                SERVER
+            );
+        }
         let some = ClientArgs {
             server: Some("http://localhost:3000".into()),
         };
-        assert_eq!(
-            key_and_server(&some, None).unwrap_err().0,
-            "set TACHYON_API_KEY to an API key (Settings > API keys)"
-        );
+        for key in [None, Some(String::new())] {
+            assert_eq!(key_and_server(&some, key).unwrap_err().0, KEY);
+        }
     }
 
     use axum::Json;
@@ -474,12 +552,63 @@ mod tests {
         assert_eq!(status_of(client(base.clone()).get_json("api/x").await), 503);
         assert_eq!(seen.hits(), 3);
 
-        let (base, seen) = stub(|_| status(503)).await;
+        let (base, seen) = stub(|_| busy_503()).await;
         let posted = client(base)
             .send_json(Method::POST, "api/x", &json!({}))
             .await;
         assert_eq!(status_of(posted), 503);
         assert_eq!(seen.hits(), 1);
+    }
+
+    /// The server's own 503 (`ApiError::Busy`) carries `Retry-After`.
+    fn busy_503() -> Response {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+        )
+            .into_response()
+    }
+
+    #[tokio::test]
+    async fn a_get_waits_out_a_503s_retry_after() {
+        let (base, seen) = stub(|n| {
+            if n == 0 {
+                busy_503()
+            } else {
+                Json(json!({})).into_response()
+            }
+        })
+        .await;
+        let started = std::time::Instant::now();
+        assert!(client(base).get_json("api/x").await.is_ok());
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(seen.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_off_says_the_server_stopped_answering() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{";
+            sock.write_all(head.as_bytes()).await.unwrap();
+        });
+        let base = server_url(&format!("http://{addr}")).unwrap();
+        let Err(Failure::Stopped(Fatal(msg))) = client(base).get_json("api/x").await else {
+            panic!("expected the run to stop");
+        };
+        assert!(
+            msg.starts_with(&format!("http://{addr} stopped answering mid-reply: ")),
+            "{msg}"
+        );
     }
 
     // Spec D15 wins over the plan: only a GET is resent; a POST is never retried.
@@ -538,6 +667,10 @@ mod tests {
         let (server, r) = contact(|_| (StatusCode::UNAUTHORIZED, "go away").into_response()).await;
         assert_eq!(r.unwrap_err().0, format!("{server}{}", not_ours(401)));
 
+        let (server, r) =
+            contact(|_| (StatusCode::FOUND, [(header::LOCATION, "/login")]).into_response()).await;
+        assert_eq!(r.unwrap_err().0, format!("{server}{}", not_ours(302)));
+
         let (server, r) = contact(|_| Json(json!({"collections": []})).into_response()).await;
         assert_eq!(r.unwrap_err().0, format!("{server}{}", not_ours(200)));
 
@@ -545,16 +678,11 @@ mod tests {
         let (_, r) = contact(move |_| Json(access.clone()).into_response()).await;
         assert_eq!(r.unwrap()["globals"], json!({}));
 
-        // A port nobody listens on, once the listener is dropped.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let base = server_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        // Port 1 is privileged and nothing listens there, so no other test can take it.
+        let base = server_url("http://127.0.0.1:1").unwrap();
         let msg = client(base).first_contact().await.unwrap_err().0;
         assert!(
-            msg.starts_with(&format!("couldn't reach http://127.0.0.1:{port}: ")),
+            msg.starts_with("couldn't reach http://127.0.0.1:1: "),
             "{msg}"
         );
     }
