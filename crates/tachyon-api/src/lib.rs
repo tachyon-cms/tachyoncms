@@ -1000,6 +1000,15 @@ mod tests {
             assert_eq!(res.headers()["x-content-type-options"], "nosniff", "{uri}");
             assert_eq!(res.headers()["x-frame-options"], "DENY", "{uri}");
             assert_eq!(res.headers()["referrer-policy"], "no-referrer", "{uri}");
+            // Preview's opener must survive a cross-origin hop; the admin milestone (D17 f)
+            // changes this to expect `same-origin-allow-popups`.
+            assert_ne!(
+                res.headers()
+                    .get("cross-origin-opener-policy")
+                    .map(|v| v.as_bytes()),
+                Some(&b"same-origin"[..]),
+                "{uri}"
+            );
         }
     }
 }

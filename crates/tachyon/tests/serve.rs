@@ -94,6 +94,7 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
             .env("TACHYON_LISTEN", format!("127.0.0.1:{port}"))
             .env("TACHYON_JOBS__WORKERS", "0")
             .env("TACHYON_AUTH__BREACH_CHECK", "false")
+            .env("RUST_LOG", "trace")
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap(),
@@ -102,6 +103,7 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
         std::thread::sleep(std::time::Duration::from_millis(100));
         std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
     });
+    let mut session_token = String::new();
     let sessions = up.then(|| {
         let password = "a long enough passphrase";
         post(
@@ -115,13 +117,19 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
             &format!(r#"{{"email":"a@example.com","password":"{password}","bearer":true}}"#),
         );
         let token = login.split("\"token\":\"").nth(1).map(|t| t.split('"').next());
-        http(
+        session_token = token.flatten().unwrap_or_default().to_owned();
+        let sessions = http(
             port,
             &format!(
-                "GET /api/auth/sessions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {}\r\n\r\n",
-                token.flatten().unwrap_or_default()
+                "GET /api/auth/sessions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {session_token}\r\n\r\n"
             ),
-        )
+        );
+        // A share token travels in the query and the header; neither may reach the log.
+        http(
+            port,
+            "GET /api/posts/00000000-0000-0000-0000-000000000000?draft=true&token=tcl_abcdefgh_secretinquery HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer tcl_abcdefgh_secretinheader\r\nTachyon-Share: 1\r\n\r\n",
+        );
+        sessions
     });
     drop(server);
     let stderr = std::fs::read_to_string(&log).unwrap_or_default();
@@ -132,4 +140,11 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
         sessions.contains(r#""ip":"127.0.0.1""#),
         "{sessions}\n{stderr}"
     );
+    assert!(!session_token.is_empty(), "{sessions}");
+    for secret in ["secretinquery", "secretinheader", session_token.as_str()] {
+        assert!(
+            !stderr.contains(secret),
+            "{secret} reached stderr:\n{stderr}"
+        );
+    }
 }
