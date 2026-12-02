@@ -1,19 +1,28 @@
 //! `POST /api/{collection}/{id}/preview` and `/api/globals/{slug}/preview`: where the admin
 //! shows a document on the site, from the schema's `admin` and `[live_preview]`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, RawQuery, State};
-use axum::http::HeaderValue;
-use axum::http::header::CACHE_CONTROL;
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{MatchedPath, Path, RawQuery, Request, State};
+use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    ACCESS_CONTROL_MAX_AGE, CACHE_CONTROL, ORIGIN, VARY,
+};
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tachyon_core::access::unwritable;
 use tachyon_core::auth::Action;
+use tachyon_core::uploads::SERVER_SET;
+use tachyon_core::validate::{Mode, validate_document_as};
 use tachyon_core::{Breakpoint, CollectionKind, LivePreview};
+use tachyon_db::DbError;
 use tachyon_db::auth::{self, PreviewScope};
 use tachyon_db::collections::Collection;
 use time::format_description::well_known::Rfc3339;
@@ -23,9 +32,13 @@ use crate::access::Access;
 use crate::auth::keys::new_secret;
 use crate::auth::principal::{Principal, preview_refused};
 use crate::auth::token_hash;
-use crate::documents::{collection, parse_id};
-use crate::params::no_params;
-use crate::populate::to_value;
+use crate::documents::{collection, json_body, parse_id};
+use crate::joins::fill_joins;
+use crate::params::{DEFAULT_DEPTH, Format, Joins, MAX_DEPTH, no_params};
+use crate::populate::{
+    Budget, Sent, Shapes, check_links, fill_virtuals, filtered_links_with, link_ids, link_targets,
+    populate, prepare, to_value,
+};
 use crate::schemas::Schemas;
 use crate::{ApiError, AppState};
 
@@ -291,4 +304,269 @@ pub async fn global(
     let doc = value.as_object().cloned().unwrap_or_default();
     let site = site_url(&state)?;
     answer(&state, caller, site, &c, c.id, &doc, ask.rotate).await
+}
+
+/// The live preview routes: the only ones a browser may call from another origin.
+pub(crate) const LIVE_ROUTES: [&str; 2] = [
+    "/api/{collection}/{id}/live-preview",
+    "/api/globals/{slug}/live-preview",
+];
+
+/// `site_url`'s origin, as a browser sends it in `Origin`: the one origin live preview
+/// answers across origins. `None` without a site.
+pub(crate) fn site_origin(config: &LivePreviewConfig) -> Option<HeaderValue> {
+    let origin = url::Url::parse(config.site_url.as_deref()?).ok()?.origin();
+    if !origin.is_tuple() {
+        return None;
+    }
+    HeaderValue::from_str(&origin.ascii_serialization()).ok()
+}
+
+/// Middleware: CORS on the live preview routes, for the site's origin alone. Its preflight
+/// is answered here, before anyone is asked for credentials, and every answer it gets,
+/// errors included, names it: no credentials ride on a cross-origin call, so there's
+/// nothing to expose. Never `Allow-Credentials`. Every other route is left alone.
+pub(crate) async fn cors(
+    State(site): State<Option<HeaderValue>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let live = req
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|p| LIVE_ROUTES.contains(&p.as_str()));
+    if !live {
+        return next.run(req).await;
+    }
+    let allowed = site.filter(|s| req.headers().get(ORIGIN) == Some(s));
+    let mut response = match &allowed {
+        // `Access-Control-Request-Method` isn't checked: the answer grants only POST, and a
+        // refusal would show in the browser as a CORS failure, not as what went wrong.
+        Some(_) if req.method() == Method::OPTIONS => {
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            let headers = response.headers_mut();
+            headers.insert(
+                ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("POST"),
+            );
+            headers.insert(
+                ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("authorization, content-type"),
+            );
+            headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+            response
+        }
+        _ => next.run(req).await,
+    };
+    let headers = response.headers_mut();
+    headers.append(VARY, HeaderValue::from_static("origin"));
+    if let Some(origin) = allowed {
+        headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    response
+}
+
+/// A live preview's body: the form's unsaved `data`, and how deep to populate.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Unsaved {
+    data: Map<String, Value>,
+    depth: Option<u8>,
+}
+
+fn unsaved(body: Result<Json<Value>, JsonRejection>) -> Result<(Map<String, Value>, u8), ApiError> {
+    let body: Unsaved = serde_json::from_value(json_body(body)?)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    match body.depth.unwrap_or(DEFAULT_DEPTH) {
+        depth if depth <= MAX_DEPTH => Ok((body.data, depth)),
+        _ => Err(ApiError::BadRequest("depth must be between 0 and 5".into())),
+    }
+}
+
+/// Who may live preview: someone signed in, as `document` asks, or a `populate` token,
+/// which `resolve` lets reach only its own target's route.
+fn live_caller(principal: &Principal) -> Result<(), ApiError> {
+    match principal {
+        Principal::Preview { .. } => Ok(()),
+        p => signed_in(p).map(|_| ()),
+    }
+}
+
+/// The most links a live preview's `data` may add. Each one populates its own copy of what
+/// it links to, so a few thousand to one big document would make an answer of gigabytes.
+const MAX_LINKS: usize = 1000;
+
+/// `data` over `doc`, the copy read, field by field at the top level, as far as it holds
+/// up. A key stays when it names a field `c` stores, other than an upload's server-set
+/// fields and focal point; the caller may change that field (a save would refuse it
+/// otherwise); the write validator takes its value as sent; its links are ones a save
+/// would take; and the links kept so far, with its own, are no more than `MAX_LINKS`.
+/// Anything else is dropped, never coerced, and the stored value stays. `null` clears, as
+/// in a write.
+async fn overlay(
+    state: &AppState,
+    access: &Access,
+    c: &Collection,
+    mut sent: Map<String, Value>,
+    doc: &mut Map<String, Value>,
+) -> Result<(), ApiError> {
+    let fields = c.schema.data();
+    let upload_built_in = |k: &str| {
+        c.schema.upload.is_some() && (SERVER_SET.contains(&k) || k == "focalX" || k == "focalY")
+    };
+    sent.retain(|k, _| !upload_built_in(k) && fields.iter().any(|f| f.name == *k && !f.computed));
+    let action = match c.schema.kind {
+        CollectionKind::Global => Action::UpdateGlobal,
+        _ => Action::Update,
+    };
+    for path in unwritable(fields, &sent, action, &access.caller(), Some(doc)) {
+        sent.remove(path.split('.').next().unwrap_or_default());
+    }
+    // Each key judged alone, over nothing, so its errors are its own and the cost is
+    // linear in what's sent.
+    let nothing = Map::new();
+    let targets = link_targets(state, c).await?;
+    let (mut keys, mut next, mut links) = (Vec::new(), Map::new(), 0);
+    for (k, v) in sent {
+        let one = Value::Object(Map::from_iter([(k.clone(), v)]));
+        let Ok(mut checked) =
+            validate_document_as(Mode::Draft, fields, &one, Some(&nothing), &|_, _| true)
+        else {
+            continue;
+        };
+        let one = Map::from_iter(checked.remove(&k).map(|v| (k.clone(), v)));
+        let Ok(p) = prepare(&targets, c, one, Some(doc)) else {
+            continue;
+        };
+        if links + p.relations.len() > MAX_LINKS {
+            continue;
+        }
+        links += p.relations.len();
+        next.extend(p.data);
+        keys.push(k);
+    }
+    // The links as a save judges them: to a document the caller may read, in the
+    // collection the field names, matching its `filterOptions`. Each key with one that
+    // isn't is dropped. With no more than `MAX_LINKS`, every error is listed.
+    let prepared = prepare(&targets, c, next, Some(doc))?;
+    let refused = |r: Result<(), ApiError>| match r {
+        Err(ApiError::Validation(errors)) => Ok(errors),
+        r => r.map(|_| Vec::new()),
+    };
+    let before = link_ids(c, doc);
+    let vouched = check_links(state, access, c, &prepared, &before).await;
+    let mut errors = refused(vouched.map(|_| ()))?;
+    let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
+    let data = &prepared.data;
+    errors.extend(refused(
+        filtered_links_with(
+            &mut conn,
+            state,
+            access,
+            c,
+            data,
+            Sent::All,
+            access.linked(),
+            false,
+        )
+        .await,
+    )?);
+    for e in errors {
+        keys.retain(|k| *k != e.path.split('.').next().unwrap_or_default());
+    }
+    for k in keys {
+        match prepared.data.get(&k) {
+            Some(v) => doc.insert(k, v.clone()),
+            None => doc.remove(&k),
+        };
+    }
+    Ok(())
+}
+
+/// `value`, the stored copy with the unsaved data over it, through the read pipeline: the
+/// caller's field rules, then links populated to `depth` as they read them, in the copy
+/// the request reads. Join fields are filled only for `joins`.
+async fn read_through(
+    state: &AppState,
+    access: &Access,
+    c: Arc<Collection>,
+    mut value: Value,
+    depth: u8,
+    joins: bool,
+) -> Result<Json<Value>, ApiError> {
+    access.strip(&c, &mut value);
+    let mut items = vec![(value, c)];
+    let budget = Budget::new();
+    fill_virtuals(state, access, &mut items, None, &budget).await?;
+    // A preview token's answer fills no joins, as its read's doesn't: they'd show
+    // documents beyond its one.
+    let joins = match joins && !access.is_preview() {
+        true => Joins::all(),
+        false => Joins::Off,
+    };
+    fill_joins(
+        state,
+        access,
+        &mut items,
+        None,
+        &joins,
+        depth,
+        &Shapes::new(),
+        Format::Json,
+        &budget,
+    )
+    .await?;
+    let shapes = Shapes::new();
+    let docs = populate(state, access, items, depth, &shapes, Format::Json, &budget);
+    Ok(Json(docs.await?.remove(0)))
+}
+
+/// `POST /api/{collection}/{id}/live-preview`: the document as the site would show it
+/// with the form's unsaved `data`, read as its `GET ?draft=true` is. Nothing is stored.
+pub async fn live_document(
+    State(state): State<AppState>,
+    principal: Principal,
+    access: Access,
+    path: Result<Path<(String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    live_caller(&principal)?;
+    no_params(raw.as_deref())?;
+    let (data, depth) = unsaved(body)?;
+    let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
+    let id = parse_id(&id)?;
+    let c = collection(&state, &slug)?;
+    drafts(&access, &c)?;
+    let doc = access.read_one(&state.pool, &c, id).await?;
+    site_url(&state)?;
+    let mut value = to_value(&doc)?;
+    if let Value::Object(doc) = &mut value {
+        overlay(&state, &access, &c, data, doc).await?;
+    }
+    read_through(&state, &access, c, value, depth, true).await
+}
+
+/// `POST /api/globals/{slug}/live-preview`: a global's, as `live_document`. A global's
+/// read fills no joins, so neither does this.
+pub async fn live_global(
+    State(state): State<AppState>,
+    principal: Principal,
+    access: Access,
+    path: Result<Path<String>, PathRejection>,
+    RawQuery(raw): RawQuery,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    live_caller(&principal)?;
+    no_params(raw.as_deref())?;
+    let (data, depth) = unsaved(body)?;
+    let c = crate::globals::global(&state, path)?;
+    access.permit(Action::Read, &c)?;
+    drafts(&access, &c)?;
+    let mut value = crate::globals::read(&state, &access, &c).await?;
+    site_url(&state)?;
+    if let Value::Object(doc) = &mut value {
+        overlay(&state, &access, &c, data, doc).await?;
+    }
+    read_through(&state, &access, c, value, depth, false).await
 }

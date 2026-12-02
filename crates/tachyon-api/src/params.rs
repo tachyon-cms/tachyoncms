@@ -16,8 +16,8 @@ use crate::populate::Shapes;
 
 const DEFAULT_LIMIT: i64 = 10;
 const MAX_LIMIT: i64 = 100;
-const DEFAULT_DEPTH: u8 = 1;
-const MAX_DEPTH: u8 = 5;
+pub(crate) const DEFAULT_DEPTH: u8 = 1;
+pub(crate) const MAX_DEPTH: u8 = 5;
 
 pub(crate) struct ListParams {
     pub limit: i64,

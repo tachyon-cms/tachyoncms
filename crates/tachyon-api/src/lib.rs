@@ -252,6 +252,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .route("/api/globals/{slug}/diff", get(versions::diff_global))
         .route("/api/globals/{slug}/preview", post(preview::global))
         .route(
+            "/api/globals/{slug}/live-preview",
+            post(preview::live_global),
+        )
+        .route(
             "/api/globals/{slug}/schedule",
             put(schedule::put_global)
                 .get(schedule::get_global)
@@ -301,6 +305,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .route("/api/{collection}/{id}/diff", get(versions::diff))
         .route("/api/{collection}/{id}/preview", post(preview::document))
         .route(
+            "/api/{collection}/{id}/live-preview",
+            post(preview::live_document),
+        )
+        .route(
             "/api/{collection}/{id}/schedule",
             put(schedule::put)
                 .get(schedule::get)
@@ -335,7 +343,9 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     jobs::spawn_workers(state.clone(), &options.jobs);
     // Over https, browsers keep to https from then on.
     let hsts = state.auth.config.public_url.starts_with("https://");
-    Ok(layers(routes, limits, hsts).with_state(state))
+    let site = preview::site_origin(&state.live_preview);
+    let app = layers(routes, limits, hsts, site);
+    Ok(app.with_state(state))
 }
 
 /// How long a request may take: `uploads` for one that may carry a file or waits for its
@@ -396,6 +406,7 @@ fn layers<S: Clone + Send + Sync + 'static>(
     routes: Router<S>,
     limit: TimeLimits,
     hsts: bool,
+    site: Option<HeaderValue>,
 ) -> Router<S> {
     routes
         .fallback(|| async { ApiError::NotFound })
@@ -409,6 +420,10 @@ fn layers<S: Clone + Send + Sync + 'static>(
             ApiError::Internal(format!("handler panicked: {message}")).into_response()
         }))
         .layer(axum::middleware::from_fn_with_state(limit, time_limit))
+        // Outside the time and panic limits, so every answer on its routes carries it, a
+        // time limit's or panic's too; inside the request ID and security headers, so its
+        // preflight gets them.
+        .layer(axum::middleware::from_fn_with_state(site, preview::cors))
         .layer(axum::middleware::from_fn(request_id::middleware))
         // Outermost: also decorate responses created by panic/timeout guards.
         .layer(axum::middleware::map_response_with_state(
@@ -629,7 +644,7 @@ mod tests {
         };
         // No `resolve` here, so every caller is signed out.
         let routes = routes.layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        layers(routes, limits, false)
+        layers(routes, limits, false, None)
     }
 
     #[tokio::test]
@@ -715,7 +730,7 @@ mod tests {
                     async move { req }
                 },
             ));
-        let app = layers(routes, limits, false);
+        let app = layers(routes, limits, false, None);
         for (uri, status) in [
             ("/api/images?wait=true", StatusCode::OK),
             ("/api/images", StatusCode::SERVICE_UNAVAILABLE),
@@ -742,7 +757,7 @@ mod tests {
         let routes = Router::new()
             .route("/api/{collection}", post(left))
             .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        let app = layers(routes, limits, false);
+        let app = layers(routes, limits, false, None);
         for (uri, most) in [("/api/images?wait=true", 50), ("/api/images", 5_000)] {
             let req = Request::builder()
                 .method("POST")
@@ -844,7 +859,7 @@ mod tests {
             .route("/api/{collection}", post(pasted.clone()))
             .route("/api/{collection}/{id}", axum::routing::patch(pasted))
             .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait));
-        let app = layers(routes, limits, false);
+        let app = layers(routes, limits, false, None);
         let json =
             |addr: std::net::SocketAddr| format!(r#"{{"file": {{"url": "http://{addr}/a.txt"}}}}"#);
         let named_part = |name: &str, addr| {
