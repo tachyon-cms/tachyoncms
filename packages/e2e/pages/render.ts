@@ -5,3 +5,8 @@ export const view = (data: Doc) => ({
   title: String(data.title),
   author: typeof data.author === "object" && data.author ? String((data.author as Doc).name) : String(data.author),
 });
+
+/** What a test can change on a binding's page, through `window.control`. */
+export type Props = { serverURL: string; depth: number; initialData: Doc };
+export type Control = { set: (patch: Partial<Props>) => void; unmount: () => void };
+export const control = (c: Control) => Object.assign(window, { control: c });

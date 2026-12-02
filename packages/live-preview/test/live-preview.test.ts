@@ -14,6 +14,13 @@ const ROUTE = `${SERVER}/api/posts/p1/live-preview`;
 
 type Call = { url: string; init: RequestInit };
 
+/** A message as the browser delivers it. Node's MessageEvent takes no window as `source`. */
+function message(data: unknown, origin = SERVER, source: unknown = window.parent) {
+  const event = new MessageEvent("message", { data, origin });
+  Object.defineProperty(event, "source", { value: source });
+  return event;
+}
+
 /** A window with an admin parent, and a request handler that answers what each test says. */
 function setup(answer: (call: Call) => Promise<Response>) {
   const parent = { postMessage: vi.fn() };
@@ -24,13 +31,13 @@ function setup(answer: (call: Call) => Promise<Response>) {
     calls.push(call);
     return answer(call);
   });
-  const post = (data: unknown, origin = SERVER) =>
-    window.dispatchEvent(new MessageEvent("message", { data, origin }));
+  const post = (data: unknown, origin = SERVER, source: unknown = parent) =>
+    window.dispatchEvent(message(data, origin, source));
   const change = (data: Record<string, unknown>, origin?: string) =>
     post({ type: "tachyon-live-preview", collection: "posts", id: "p1", data }, origin);
   const token = (t: string, origin?: string) =>
     post({ type: "tachyon-live-preview-token", token: t, expiresAt: "2026-12-02T00:10:00Z" }, origin);
-  return { parent, calls, requestHandler, change, token };
+  return { parent, calls, requestHandler, change, token, post };
 }
 
 const json = (body: unknown, status = 200) =>
@@ -48,13 +55,56 @@ afterEach(() => {
 });
 
 describe("origin checks", () => {
-  const msg = (origin: string, data: unknown) => new MessageEvent("message", { origin, data });
+  beforeEach(() => setup(echo));
+  const msg = (origin: string, data: unknown) => message(data, origin);
   const change = { type: "tachyon-live-preview", data: {} };
 
-  it("takes serverURL as an origin, whatever its path or trailing slash", () => {
-    for (const url of [SERVER, `${SERVER}/`, `${SERVER}/admin/`, "https://cms.example.com:443"]) {
+  it("takes serverURL as an origin, with or without a trailing slash or default port", () => {
+    for (const url of [SERVER, `${SERVER}/`, "https://cms.example.com:443"]) {
       expect(isLivePreviewEvent(msg(SERVER, change), url)).toBe(true);
     }
+  });
+
+  it("refuses a serverURL that isn't an http(s) origin, at subscribe", () => {
+    for (const url of [
+      "cms.example.com",
+      "localhost:3000",
+      "/admin",
+      "file:///tmp/x",
+      "data:text/html,x",
+      `${SERVER}/admin`,
+      `${SERVER}/admin/`,
+      `${SERVER}/?x=1`,
+      `${SERVER}/#x`,
+      "https://user:pw@cms.example.com",
+    ]) {
+      expect(() => subscribe({ callback: () => {}, serverURL: url }), url).toThrow(TypeError);
+      expect(() => isLivePreviewEvent(msg("null", change), url), url).toThrow(TypeError);
+    }
+  });
+
+  it("refuses an apiRoute that isn't a path, at subscribe", () => {
+    for (const apiRoute of ["api", "//evil.example.com/api", "https://evil.example.com/api"]) {
+      expect(() => subscribe({ callback: () => {}, serverURL: SERVER, apiRoute }), apiRoute).toThrow(TypeError);
+    }
+  });
+
+  it("refuses a message from any window but the admin's, even on its origin", () => {
+    const other = { postMessage: vi.fn() };
+    expect(isLivePreviewEvent(message(change, SERVER, other), SERVER)).toBe(false);
+    expect(isLivePreviewEvent(message(change, SERVER, null), SERVER)).toBe(false);
+    expect(isDocumentEvent(message({ type: "tachyon-document-event", id: "1" }, SERVER, other), SERVER)).toBe(false);
+    // The opener, when there is one, is the admin; the parent then isn't.
+    const opener = { postMessage: vi.fn() };
+    Object.assign(window, { opener });
+    expect(isLivePreviewEvent(message(change, SERVER, opener), SERVER)).toBe(true);
+    expect(isLivePreviewEvent(message(change, SERVER, window.parent), SERVER)).toBe(false);
+  });
+
+  it("refuses every message on a page nothing embeds or opened", () => {
+    vi.stubGlobal("window", Object.assign(new EventTarget(), { opener: null }));
+    Object.assign(window, { parent: window });
+    expect(isLivePreviewEvent(message(change, SERVER, window), SERVER)).toBe(false);
   });
 
   it("refuses any other origin", () => {
@@ -77,6 +127,15 @@ describe("origin checks", () => {
     expect(isLivePreviewEvent(msg(SERVER, "tachyon-live-preview"), SERVER)).toBe(false);
   });
 
+  it("ignores a token from another window on the admin's origin", async () => {
+    const t = setup(echo);
+    subscribe({ callback: () => {}, serverURL: SERVER, requestHandler: t.requestHandler });
+    t.post({ type: "tachyon-live-preview-token", token: "tcp_a_other", expiresAt: "" }, SERVER, {});
+    t.change({ title: "y" });
+    await vi.runAllTimersAsync();
+    expect(t.calls).toHaveLength(0);
+  });
+
   it("ignores a token and a change from another origin", async () => {
     const t = setup(echo);
     const callback = vi.fn();
@@ -96,7 +155,7 @@ describe("origin checks", () => {
 describe("ready", () => {
   it("goes to the parent, to serverURL's origin only", () => {
     const t = setup(echo);
-    ready(`${SERVER}/admin/`);
+    ready(`${SERVER}/`);
     expect(t.parent.postMessage).toHaveBeenCalledWith({ type: "tachyon-live-preview", ready: true }, SERVER);
   });
 
@@ -106,6 +165,13 @@ describe("ready", () => {
     Object.assign(window, { opener });
     ready(SERVER);
     expect(opener.postMessage).toHaveBeenCalledWith({ type: "tachyon-live-preview", ready: true }, SERVER);
+  });
+
+  it("isn't sent from a page nothing embeds or opened", () => {
+    vi.stubGlobal("window", Object.assign(new EventTarget(), { opener: null, postMessage: vi.fn() }));
+    Object.assign(window, { parent: window });
+    ready(SERVER);
+    expect(window.postMessage).not.toHaveBeenCalled();
   });
 
   it("is sent by subscribe", () => {
@@ -215,19 +281,80 @@ describe("subscribe", () => {
     expect(callback).toHaveBeenCalledExactlyOnceWith({ id: "p1", title: "new" });
   });
 
+  it("drops an answer that resolves after a newer change, though the handler ignored the abort", async () => {
+    let release!: () => void;
+    const t = setup((call) => {
+      // The first ignores its signal and answers late.
+      if (t.calls.length === 1) return new Promise((r) => (release = () => r(echo(call))));
+      return echo(call);
+    });
+    const callback = vi.fn();
+    subscribe({ callback, serverURL: SERVER, requestHandler: t.requestHandler });
+    t.token("tcp_a_one");
+    t.change({ title: "old" });
+    await vi.runAllTimersAsync();
+    t.change({ title: "new" });
+    await vi.runAllTimersAsync();
+    release();
+    await vi.runAllTimersAsync();
+    expect(t.calls).toHaveLength(2);
+    expect(callback).toHaveBeenCalledExactlyOnceWith({ id: "p1", title: "new" });
+  });
+
+  it("never calls back after unsubscribe, though the handler ignored the abort", async () => {
+    let release!: () => void;
+    const t = setup((call) => new Promise((r) => (release = () => r(echo(call)))));
+    const callback = vi.fn();
+    const onError = vi.fn();
+    const sub = subscribe({ callback, onError, serverURL: SERVER, requestHandler: t.requestHandler });
+    t.token("tcp_a_one");
+    t.change({ title: "one" });
+    await vi.runAllTimersAsync();
+    unsubscribe(sub);
+    release();
+    await vi.runAllTimersAsync();
+    expect(callback).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
   it("leaves the last answer after another error, and sends the next change", async () => {
     let status = 403;
     const t = setup((call) => (status === 200 ? echo(call) : json({}, status)));
     const callback = vi.fn();
-    subscribe({ callback, serverURL: SERVER, requestHandler: t.requestHandler });
+    const onError = vi.fn();
+    subscribe({ callback, onError, serverURL: SERVER, requestHandler: t.requestHandler });
     t.token("tcp_a_one");
     t.change({ title: "refused" });
     await vi.runAllTimersAsync();
     expect(callback).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledOnce();
+    expect(onError.mock.calls[0]![0]).toBeInstanceOf(LivePreviewError);
+    expect(onError.mock.calls[0]![0].status).toBe(403);
     status = 200;
     t.change({ title: "taken" });
     await vi.runAllTimersAsync();
     expect(callback).toHaveBeenCalledExactlyOnceWith({ id: "p1", title: "taken" });
+  });
+
+  it("reports a network failure and a message naming no document, but not a 401", async () => {
+    let answer = (_: Call): Promise<Response> => Promise.reject(new TypeError("Failed to fetch"));
+    const t = setup((call) => answer(call));
+    const onError = vi.fn();
+    subscribe({ callback: () => {}, onError, serverURL: SERVER, requestHandler: t.requestHandler });
+    t.token("tcp_a_one");
+    t.change({ title: "x" });
+    await vi.runAllTimersAsync();
+    expect(onError).toHaveBeenCalledExactlyOnceWith(new TypeError("Failed to fetch"));
+
+    t.post({ type: "tachyon-live-preview", data: {} });
+    await vi.runAllTimersAsync();
+    expect(onError).toHaveBeenCalledTimes(2);
+    expect(String(onError.mock.calls[1]![0])).toMatch(/global, or a collection and an id/);
+
+    answer = () => json({}, 401);
+    t.change({ title: "y" });
+    await vi.runAllTimersAsync();
+    expect(onError).toHaveBeenCalledTimes(2);
   });
 
   it("stops listening, and aborts what's in flight, on unsubscribe", async () => {
@@ -256,6 +383,15 @@ describe("subscribe", () => {
     await vi.runAllTimersAsync();
     expect(t.calls[0]!.url).not.toContain("tcp_a_secret");
     expect(t.calls[0]!.init.credentials).toBe("omit");
+  });
+
+  it("refuses to follow a redirect", async () => {
+    const t = setup(echo);
+    subscribe({ callback: () => {}, serverURL: SERVER, requestHandler: t.requestHandler });
+    t.token("tcp_a_one");
+    t.change({ title: "x" });
+    await vi.runAllTimersAsync();
+    expect(t.calls[0]!.init.redirect).toBe("error");
   });
 });
 
@@ -290,12 +426,29 @@ describe("mergeData", () => {
   it("uses the global route, a custom apiRoute, and encodes each segment", async () => {
     const t = setup(echo);
     const base = { token: "t", data: {}, requestHandler: t.requestHandler };
-    await mergeData({ ...base, serverURL: `${SERVER}/cms`, apiRoute: "/v1/", global: "home" });
-    await mergeData({ ...base, serverURL: SERVER, collection: "a b", id: "x/y" });
+    await mergeData({ ...base, serverURL: SERVER, apiRoute: "/cms/v1/", global: "home" });
+    await mergeData({ ...base, serverURL: SERVER, collection: "a b", id: "x/y?z#w" });
     expect(t.calls.map((c) => c.url)).toEqual([
       `${SERVER}/cms/v1/globals/home/live-preview`,
-      `${SERVER}/api/a%20b/x%2Fy/live-preview`,
+      `${SERVER}/api/a%20b/x%2Fy%3Fz%23w/live-preview`,
     ]);
+  });
+
+  it("refuses a route that would leave the server or climb out of the API", async () => {
+    const t = setup(echo);
+    const base = { token: "t", data: {}, requestHandler: t.requestHandler };
+    for (const o of [
+      { serverURL: SERVER, apiRoute: "api", global: "home" },
+      { serverURL: SERVER, apiRoute: "//evil.example.com", global: "home" },
+      { serverURL: `${SERVER}/cms`, global: "home" },
+      { serverURL: "cms.example.com", global: "home" },
+      { serverURL: SERVER, global: ".." },
+      { serverURL: SERVER, collection: "..", id: "p1" },
+      { serverURL: SERVER, collection: "posts", id: "." },
+    ]) {
+      await expect(mergeData({ ...base, ...o }), JSON.stringify(o)).rejects.toThrow();
+    }
+    expect(t.calls).toHaveLength(0);
   });
 
   it("throws the status of an error answer", async () => {

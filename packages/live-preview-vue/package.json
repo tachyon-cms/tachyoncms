@@ -27,7 +27,7 @@
   ],
   "sideEffects": false,
   "dependencies": {
-    "@tachyoncms/live-preview": "0.1.0"
+    "@tachyoncms/live-preview": "^0.1.0"
   },
   "peerDependencies": {
     "vue": ">=3.3"

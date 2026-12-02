@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
-import { ADMIN, EVIL } from "./origins.ts";
+import { ADMIN, EVIL, SITE, STORED } from "./origins.ts";
 
 type Logged = { authorization?: string; body: unknown; status: number };
 
@@ -110,3 +110,83 @@ test("the Vue binding renders merged data", async ({ page }) => {
   await expect(site.locator("#author")).toHaveText("Ada");
   await expect(site.locator("#loading")).toHaveText("false");
 });
+
+/** The site page's frame, where `window.control` and `window.listeners` live. */
+const siteFrame = (page: Page, name: string) => page.frame({ url: new RegExp(`/${name}\\.html$`) })!;
+const listeners = (page: Page, name: string) =>
+  siteFrame(page, name).evaluate(() => (window as any).listeners.size as number);
+const set = (page: Page, name: string, patch: Record<string, unknown>) =>
+  siteFrame(page, name).evaluate((p) => (window as any).control.set(p), patch);
+
+for (const name of ["react", "vue"]) {
+  test.describe(`the ${name} binding`, () => {
+    test("leaves no listener on unmount, and sends nothing after", async ({ page }) => {
+      const { site, post } = await open(page, name);
+      await expect.poll(() => readies(page)).toBe(1);
+      expect(await listeners(page, name)).toBeGreaterThan(0);
+      await siteFrame(page, name).evaluate(() => (window as any).control.unmount());
+      expect(await listeners(page, name)).toBe(0);
+      await post(token("tcp_good_1"));
+      await post(change({ title: "After unmount" }));
+      await page.waitForTimeout(400);
+      expect(await requests(page)).toEqual([]);
+      await expect(site.locator("#title")).toHaveCount(0);
+    });
+
+    test("subscribes again when depth changes", async ({ page }) => {
+      const { site, post } = await open(page, name);
+      await post(token("tcp_good_1"));
+      await post(change({ title: "Depth one" }));
+      await expect(site.locator("#author")).toHaveText("Ada");
+      const before = await listeners(page, name);
+
+      await set(page, name, { depth: 0 });
+      // A new subscription says ready again, and the admin answers with a token.
+      await expect.poll(() => readies(page)).toBe(2);
+      expect(await listeners(page, name)).toBe(before);
+      await post(token("tcp_good_2"));
+      await post(change({ title: "Depth zero" }));
+      await expect(site.locator("#title")).toHaveText("Depth zero");
+      await expect(site.locator("#author")).toHaveText("a1");
+      expect((await requests(page)).map((r) => [r.authorization, r.body])).toEqual([
+        ["Bearer tcp_good_1", { data: { title: "Depth one" }, depth: 1 }],
+        ["Bearer tcp_good_2", { data: { title: "Depth zero" }, depth: 0 }],
+      ]);
+    });
+
+    test("drops the old admin when serverURL changes", async ({ page }) => {
+      const { site, post } = await open(page, name);
+      await expect.poll(() => readies(page)).toBe(1);
+      const before = await listeners(page, name);
+      await set(page, name, { serverURL: EVIL });
+      expect(await listeners(page, name)).toBe(before);
+      await post(token("tcp_good_1"));
+      await post(change({ title: "From the old admin" }));
+      await page.waitForTimeout(400);
+      expect(await requests(page)).toEqual([]);
+      await expect(site.locator("#title")).toHaveText("Stored title");
+      // `ready` named the new origin, so the old admin never heard it.
+      expect(await readies(page)).toBe(1);
+    });
+
+    test("shows a new initialData until live data comes, then keeps the live data", async ({ page }) => {
+      const { site, post } = await open(page, name);
+      await set(page, name, { initialData: { ...STORED, title: "Next page" } });
+      await expect(site.locator("#title")).toHaveText("Next page");
+      await expect(site.locator("#loading")).toHaveText("true");
+
+      await post(token("tcp_good_1"));
+      await post(change({ title: "Live" }));
+      await expect(site.locator("#title")).toHaveText("Live");
+      await set(page, name, { initialData: { ...STORED, title: "Ignored" } });
+      await page.waitForTimeout(200);
+      await expect(site.locator("#title")).toHaveText("Live");
+    });
+
+    test("isn't loading on a page the admin doesn't embed", async ({ page }) => {
+      await page.goto(`${SITE}/${name}.html`);
+      await expect(page.locator("#title")).toHaveText("Stored title");
+      await expect(page.locator("#loading")).toHaveText("false");
+    });
+  });
+}

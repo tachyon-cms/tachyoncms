@@ -11,6 +11,7 @@ npm install @tachyoncms/live-preview-react
 Pass the document as your page first rendered it. You get back the merged one:
 
 ```tsx
+"use client";
 import { useLivePreview } from "@tachyoncms/live-preview-react";
 
 export function Post({ post }) {
@@ -23,7 +24,11 @@ export function Post({ post }) {
 }
 ```
 
-`data` is `initialData` until the first change comes back, and `isLoading` is `true` until then. Options: `serverURL`, `initialData`, `depth?`, `apiRoute?` (default `/api`), `requestHandler?` (replaces `fetch`).
+Until the first change comes back, `data` is `initialData`, the latest one you passed, so a router that keeps the component mounted while you move from one post to the next still shows the right one. Once a change has come back, `data` is the server's answer and a new `initialData` no longer replaces it; that keeps an inline object, new on every render, from wiping out what's being typed.
+
+`isLoading` is `true` until that first answer. On a page the admin doesn't frame or open, nothing will ever answer, so it turns `false` as soon as the component mounts.
+
+Options: `serverURL` (an origin, no path), `initialData`, `depth?`, `apiRoute?` (default `/api`), `requestHandler?` (replaces `fetch`), `onError?` (each change that couldn't be merged; see the core package). Changing `serverURL`, `depth` or `apiRoute` subscribes again.
 
 ## `RefreshRouteOnSave`
 

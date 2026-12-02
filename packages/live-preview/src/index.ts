@@ -32,16 +32,26 @@ export type RequestHandler = (url: string, init: RequestInit) => Promise<Respons
 export interface SubscribeOptions<T extends Doc = Doc> {
   /** Called with the document as it would read after a save. */
   callback: (data: T) => void;
-  /** Where the admin and the API are served, such as `https://cms.example.com`. */
+  /**
+   * The origin the admin and the API are served from, such as `https://cms.example.com`.
+   * `http:` or `https:`, with no path: put a path prefix in `apiRoute`.
+   */
   serverURL: string;
   /** How deep to populate links, 0 to 5. The server's default is 1. */
   depth?: number;
-  /** The API's path on `serverURL`. Defaults to `/api`. */
+  /** The API's path on `serverURL`, starting with `/`. Defaults to `/api`. */
   apiRoute?: string;
   requestHandler?: RequestHandler;
+  /**
+   * Called when a change can't be merged: a refused request other than a 401 (which only
+   * means the token ended), a network or CORS failure, or a message naming no document.
+   * The page keeps its last answer.
+   */
+  onError?: (error: unknown) => void;
 }
 
 export interface MergeDataOptions {
+  /** As in `subscribe`: an `http:` or `https:` origin, with no path. */
   serverURL: string;
   apiRoute?: string;
   /** The `populate` token. Sent as `Authorization: Bearer`, never in the URL. */
@@ -66,9 +76,33 @@ export class LivePreviewError extends Error {
 /** How long a burst of changes waits before one request goes out. */
 const DEBOUNCE_MS = 100;
 
-/** `serverURL` as a browser writes `event.origin`: scheme, host and port, no path. */
+/**
+ * `serverURL` as a browser writes `event.origin`: scheme, host and port. Throws unless it's
+ * an absolute `http:` or `https:` URL with no path, query or fragment (a trailing slash is
+ * fine), so a typo can't match the opaque origin `"null"` or send requests to a wrong path.
+ */
 function originOf(serverURL: string): string {
-  return new URL(serverURL).origin;
+  let url: URL;
+  try {
+    url = new URL(serverURL);
+  } catch {
+    throw new TypeError(`serverURL must be an absolute URL, not ${JSON.stringify(serverURL)}`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new TypeError(`serverURL must be http: or https:, not ${JSON.stringify(serverURL)}`);
+  }
+  if (url.pathname !== "/" || url.search || url.hash || url.username || url.password) {
+    throw new TypeError(
+      `serverURL must be an origin with no path, not ${JSON.stringify(serverURL)}; put a path prefix in apiRoute`,
+    );
+  }
+  return url.origin;
+}
+
+/** The admin that embeds or opened this page, or null when nothing did. */
+function adminWindow(): Window | null {
+  if (window.opener) return window.opener as Window;
+  return window.parent && window.parent !== window ? window.parent : null;
 }
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -76,10 +110,19 @@ function isObject(v: unknown): v is Record<string, unknown> {
 }
 
 function fromServer(event: MessageEvent, serverURL: string): boolean {
-  return event.origin === originOf(serverURL) && isObject(event.data);
+  return (
+    event.origin === originOf(serverURL) &&
+    // Another window on the admin's origin (an uploaded HTML file, say) isn't the admin.
+    event.source !== null &&
+    event.source === adminWindow() &&
+    isObject(event.data)
+  );
 }
 
-/** A form change from the admin at `serverURL`. Messages from any other origin are false. */
+/**
+ * A form change from the admin at `serverURL`. False for a message from any other origin, or
+ * from any window but the one that embeds or opened this page.
+ */
 export function isLivePreviewEvent(
   event: MessageEvent,
   serverURL: string,
@@ -109,19 +152,36 @@ function isTokenEvent(event: MessageEvent, serverURL: string): event is MessageE
 
 /** Tells the admin this page is listening, so it sends the form and a token. */
 export function ready(serverURL: string): void {
-  const admin = window.opener || window.parent;
-  if (admin && admin !== window) {
-    admin.postMessage({ type: "tachyon-live-preview", ready: true }, originOf(serverURL));
-  }
+  const origin = originOf(serverURL);
+  adminWindow()?.postMessage({ type: "tachyon-live-preview", ready: true }, origin);
 }
 
-/** The live preview route for a document or a global. */
+/** A slug or id as one path segment; `.` and `..` would climb out of the route. */
+function segment(s: string): string {
+  if (s === "." || s === "..") throw new Error(`live preview can't route to ${JSON.stringify(s)}`);
+  return encodeURIComponent(s);
+}
+
+/** `apiRoute` with no trailing slash. Throws unless it's a path starting with one `/`. */
+function apiBase(apiRoute = "/api"): string {
+  if (!apiRoute.startsWith("/") || apiRoute.startsWith("//")) {
+    throw new TypeError(`apiRoute must be a path starting with one /, not ${JSON.stringify(apiRoute)}`);
+  }
+  return apiRoute.replace(/\/+$/, "");
+}
+
+/** The live preview route for a document or a global, always on `serverURL`'s origin. */
 function routeOf(o: MergeDataOptions): string {
-  const base = o.serverURL.replace(/\/+$/, "") + (o.apiRoute ?? "/api").replace(/\/+$/, "");
-  const seg = encodeURIComponent;
-  if (o.global) return `${base}/globals/${seg(o.global)}/live-preview`;
-  if (o.collection && o.id) return `${base}/${seg(o.collection)}/${seg(o.id)}/live-preview`;
-  throw new Error("live preview needs a global, or a collection and an id");
+  const origin = originOf(o.serverURL);
+  const base = apiBase(o.apiRoute);
+  let path: string;
+  if (o.global) path = `${base}/globals/${segment(o.global)}/live-preview`;
+  else if (o.collection && o.id) path = `${base}/${segment(o.collection)}/${segment(o.id)}/live-preview`;
+  else throw new Error("live preview needs a global, or a collection and an id");
+  const url = new URL(path, origin);
+  // The token and the draft go nowhere but the server.
+  if (url.origin !== origin) throw new Error(`live preview route left ${origin}: ${url.origin}`);
+  return url.href;
 }
 
 /**
@@ -136,6 +196,8 @@ export async function mergeData<T extends Doc = Doc>(o: MergeDataOptions): Promi
     headers: { authorization: `Bearer ${o.token}`, "content-type": "application/json" },
     body: JSON.stringify(o.depth === undefined ? { data: o.data } : { data: o.data, depth: o.depth }),
     credentials: "omit",
+    // The route never redirects; following one would re-send the draft elsewhere.
+    redirect: "error",
     signal: o.signal,
   });
   if (!res.ok) throw new LivePreviewError(res.status);
@@ -149,9 +211,12 @@ export type Subscription = () => void;
  * Listens for the admin at `serverURL` and calls `callback` with each change merged by the
  * server. A change that arrives before a token waits for one; a 401 waits for the next.
  * Changes are debounced, and a newer one aborts the request still in flight. The token is
- * kept in this closure only.
+ * kept in this closure only. Throws at once if `serverURL` isn't an `http:` or `https:`
+ * origin, or `apiRoute` isn't a path.
  */
 export function subscribe<T extends Doc = Doc>(o: SubscribeOptions<T>): Subscription {
+  originOf(o.serverURL);
+  apiBase(o.apiRoute);
   let token: string | undefined;
   let latest: LivePreviewMessage | undefined;
   // `latest` hasn't been answered yet.
@@ -191,6 +256,7 @@ export function subscribe<T extends Doc = Doc>(o: SubscribeOptions<T>): Subscrip
       }
       // Any other failure leaves the last answer on the page until the next change.
       pending = false;
+      o.onError?.(e);
     } finally {
       if (inFlight === controller) inFlight = undefined;
     }

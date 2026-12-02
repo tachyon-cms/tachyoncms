@@ -50,7 +50,20 @@ const admin = `<!doctype html><meta charset="utf-8"><title>admin</title>
   window.post = (msg) => frame.contentWindow.postMessage(msg, ${JSON.stringify(SITE)});
 </script>`;
 
+// Each site page keeps the message listeners it has, for the tests to count.
 const site = (name: string) => `<!doctype html><meta charset="utf-8"><title>${name}</title>
+<script>
+  window.listeners = new Set();
+  const add = window.addEventListener, remove = window.removeEventListener;
+  window.addEventListener = function (type, fn, o) {
+    if (type === "message") listeners.add(fn);
+    return add.call(this, type, fn, o);
+  };
+  window.removeEventListener = function (type, fn, o) {
+    if (type === "message") listeners.delete(fn);
+    return remove.call(this, type, fn, o);
+  };
+</script>
 <div id="app"></div><script type="module" src="/${name}.js"></script>`;
 
 const cors = { "access-control-allow-origin": SITE, vary: "origin" };

@@ -525,7 +525,7 @@ A token belongs to the session that asked for it. Sign out, end that session, le
 
 ##### On your site
 
-Your front-end needs a few lines to listen. Three packages do it, and they're on main now, out on npm with the next release:
+Your front-end needs a few lines to listen. Three packages do it, and they're on main now, published to npm from the next release:
 
 ```bash
 npm install @tachyoncms/live-preview-react   # or -vue, or plain @tachyoncms/live-preview
@@ -534,6 +534,7 @@ npm install @tachyoncms/live-preview-react   # or -vue, or plain @tachyoncms/liv
 In React, hand the hook the page as you rendered it, and it gives you back the page with the unsaved changes in:
 
 ```tsx
+"use client";
 import { useLivePreview } from "@tachyoncms/live-preview-react";
 
 export function Post({ post }) {
@@ -554,7 +555,7 @@ subscribe({
 });
 ```
 
-Each change goes through `POST .../live-preview` with the populate token, so what you get back is what a save would give you: links populated, rules applied. Messages count only when they come from `serverURL`'s origin. The token lives in memory, never in a URL or storage. A change that lands before the token waits for it, and an expired token waits for the next one. Typing is debounced, and a newer change cancels the request still out. If your site reads drafts on its own server instead, `RefreshRouteOnSave` (React) calls your `refresh` after each save.
+Each change goes through `POST .../live-preview` with the populate token, so what you get back is what reading the draft would give you if it were saved: links populated, read rules applied. Nothing is written and no hooks run, and a value a save would refuse is just left out. Messages count only when they come from `serverURL`'s origin, and from the admin window itself. `serverURL` is that origin and nothing more; a path prefix for the API goes in `apiRoute`. The token lives in memory, never in a URL or storage. A change that lands before the token waits for it, and an expired token waits for the next one. Typing is debounced, and a newer change cancels the request still out. If your site reads drafts on its own server instead, `RefreshRouteOnSave` (React) calls your `refresh` after each save.
 
 #### Also changed since v0.2.0
 

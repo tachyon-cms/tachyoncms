@@ -6,7 +6,7 @@ A Vue composable for TachyonCMS live preview: your page redraws with the admin's
 npm install @tachyoncms/live-preview-vue
 ```
 
-Call it in `setup` with the document as your page first rendered it:
+Call it in `setup` with the document as your page rendered it. A getter follows the prop:
 
 ```vue
 <script setup>
@@ -15,7 +15,7 @@ import { useLivePreview } from "@tachyoncms/live-preview-vue";
 const props = defineProps(["post"]);
 const { data, isLoading } = useLivePreview({
   serverURL: "https://cms.example.com",
-  initialData: props.post,
+  initialData: () => props.post,
   depth: 1,
 });
 </script>
@@ -25,7 +25,9 @@ const { data, isLoading } = useLivePreview({
 </template>
 ```
 
-`data` and `isLoading` are refs. `data` holds `initialData` until the first change comes back, and `isLoading` is `true` until then. It listens from mount to unmount. Options: `serverURL`, `initialData`, `depth?`, `apiRoute?` (default `/api`), `requestHandler?` (replaces `fetch`).
+`data` and `isLoading` are read-only refs. Until the first change comes back, `data` is `initialData`, and `isLoading` is `true`. After that, `data` is the server's answer, and a new `initialData` no longer replaces it. On a page the admin doesn't frame or open, nothing will ever answer, so `isLoading` turns `false` once mounted.
+
+It listens from mount to unmount. `serverURL`, `initialData`, `depth` and `apiRoute` each take a value, a ref or a getter; when `serverURL`, `depth` or `apiRoute` changes, it subscribes again. Options: `serverURL` (an origin, no path), `initialData`, `depth?`, `apiRoute?` (default `/api`), `requestHandler?` (replaces `fetch`), `onError?` (each change that couldn't be merged; see the core package).
 
 Vue 3.3 or later is a peer dependency.
 
