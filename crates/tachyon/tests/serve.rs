@@ -167,6 +167,8 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
         by_header.starts_with("HTTP/1.1 200"),
         "{by_header}\n{stderr}"
     );
+    // Served, so its URL went through request logging; refused, since `?token=` is no credential.
+    assert!(by_query.starts_with("HTTP/1.1 4"), "{by_query}\n{stderr}");
     let secret_part = share.splitn(3, '_').nth(2).unwrap();
     // The base64url secret can hold `_`, so take everything after the second one.
     assert_eq!(secret_part.len(), 43, "{share}");
