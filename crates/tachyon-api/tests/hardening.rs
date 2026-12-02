@@ -283,6 +283,16 @@ async fn every_unsafe_cookie_write_needs_our_origin(pool: PgPool) {
             "{method} {uri} {origin:?}"
         );
     }
+    // From our own origin the same cookie write goes through, so the 403 above is the
+    // origin's, not a missing route's.
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/api/auth/shares")
+        .header("cookie", &cookie)
+        .header("origin", common::ORIGIN);
+    let res = send_with(&raw, req, None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json, json!({"revoked": 0}));
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

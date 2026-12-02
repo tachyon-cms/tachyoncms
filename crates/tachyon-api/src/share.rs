@@ -570,9 +570,9 @@ pub async fn revoke_mine_one(
     path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
 ) -> Result<StatusCode, ApiError> {
-    let Path(share) = path.map_err(|_| ApiError::NotFound)?;
     let (identity, slugs) = sharer(&principal)?;
     no_params(raw.as_deref())?;
+    let Path(share) = path.map_err(|_| ApiError::NotFound)?;
     let share = parse_id(&share)?;
     let by = auth::Shares::By {
         user_id: identity.user_id,

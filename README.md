@@ -594,7 +594,7 @@ Signing out doesn't end a share link. A week-long link that died when you closed
 
 `DELETE /api/auth/shares/{shareId}` revokes one of your links (204, or 404 if it isn't yours), and `DELETE /api/auth/shares` revokes all of them, answering `{"revoked": 5}`. Neither touches anyone else's links or your preview tokens.
 
-Scripts mint with a `posts:share` key (or `*:share`). It reads drafts as `read:drafts` does and mints, lists and revokes its owner's links, nothing more. On `/api/auth/shares` a key reaches only its owner's links on the collections it may share: a `pages:share` key never sees or revokes a `posts` link. A key with no `share` scope gets a 403 there. Its owner still needs the right to publish, so an Editor's key mints and an Author's gets the 403, and the key itself can't publish. A `write` key can't share: a content-push key that leaks shouldn't be able to hand out week-long links, so give a script both scopes if it needs both. An `admin` key can.
+Scripts mint with a `posts:share` key (or `*:share`). It reads drafts as `read:drafts` does and mints, lists and revokes its owner's links, nothing more. On `/api/auth/shares` a key reaches only its owner's links on the collections it may share: a `pages:share` key never sees or revokes a `posts` link. A key with neither a `share` scope nor `admin` gets a 403 there. Its owner still needs the right to publish, so an Editor's key mints and an Author's gets the 403, and the key itself can't publish. A `write` key can't share: a content-push key that leaks shouldn't be able to hand out week-long links, so give a script both scopes if it needs both. An `admin` key can.
 
 ##### On your site
 
