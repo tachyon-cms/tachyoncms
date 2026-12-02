@@ -639,9 +639,9 @@ pub async fn publish_in(
 /// Takes document `id` of `c` off the site inside `tx`: no published copy or links, status
 /// `draft`, never published as far as reads tell. The draft stays as it is, and documents
 /// that link here keep their links; the published copy's file is released. The caller has
-/// locked the row (`lock_in`): that lock is what a share mint waits on, so its share links
-/// are deleted here too, minted before or during the unpublish; `read` and `populate`
-/// tokens stay. Returns the draft. One that isn't published is `Refused`, and nothing is
+/// locked the row (`lock_in`), and its share links are deleted here too; `read` and
+/// `populate` tokens stay. A mint waiting on that lock inserts after this delete and its
+/// link lives, as one minted a moment after the unpublish would. Returns the draft. One that isn't published is `Refused`, and nothing is
 /// written.
 pub async fn unpublish_in(
     tx: &mut PgConnection,

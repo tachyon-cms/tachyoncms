@@ -1,10 +1,12 @@
+mod common;
+
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use tachyon_core::CollectionSchema;
 use tachyon_db::DocCopy;
 use tachyon_db::documents::{FileChange, Prepared, Relation};
 use tachyon_db::query::{self, ListQuery, Readable};
-use tachyon_db::{DbError, collections, documents};
+use tachyon_db::{DbError, auth, collections, documents};
 use uuid::Uuid;
 
 async fn collection(pool: &PgPool, slug: &str) -> Uuid {
@@ -838,26 +840,8 @@ async fn preview_prefixes(pool: &PgPool) -> Vec<String> {
 
 /// A signed-in editor, and their session.
 async fn editor_session(pool: &PgPool) -> (Uuid, Uuid) {
-    use tachyon_db::auth::{self, Limits, NewAccount};
-    let users = auth::ensure_users_collection(pool).await.unwrap();
-    let new = NewAccount {
-        email: "ada@example.com",
-        name: "Ada",
-        password_hash: "hash",
-        role: "editor",
-    };
-    let ada = auth::create_account(pool, &users, &new, false)
-        .await
-        .unwrap();
-    let day = std::time::Duration::from_secs(86400);
-    let limits = Limits {
-        idle: day,
-        absolute: day,
-        attempts: 5,
-        window: day,
-        lockout: day,
-    };
-    let s = auth::create_session(pool, ada, "hash", b"token", &limits, None, None)
+    let ada = common::account(pool, "ada@example.com", "editor").await;
+    let s = auth::create_session(pool, ada, "hash", b"token", &common::limits(), None, None)
         .await
         .unwrap();
     (ada, s)
@@ -879,20 +863,13 @@ async fn trash_purge_and_restore_delete_every_preview_token_of_the_document(pool
         docs.push(doc.id);
     }
     let (a, b) = (docs[0], docs[1]);
-    preview_rows(&pool, s, ada, c.id, a, "a").await;
-    sqlx::query("DELETE FROM preview_tokens WHERE prefix <> 'as'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE preview_tokens SET document_id = $1, prefix = 'bs'")
-        .bind(b)
-        .execute(&pool)
-        .await
-        .unwrap();
+    // B's tokens, which nothing done to A touches.
+    preview_rows(&pool, s, ada, c.id, b, "b").await;
+    let b_only = ["bp", "br", "bs"];
     preview_rows(&pool, s, ada, c.id, a, "a").await;
 
     documents::delete(&pool, c.id, a).await.unwrap();
-    assert_eq!(preview_prefixes(&pool).await, ["bs"], "trash");
+    assert_eq!(preview_prefixes(&pool).await, b_only, "trash");
 
     preview_rows(&pool, s, ada, c.id, a, "a").await;
     let mut tx = pool.begin().await.unwrap();
@@ -901,14 +878,14 @@ async fn trash_purge_and_restore_delete_every_preview_token_of_the_document(pool
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(preview_prefixes(&pool).await, ["bs"], "restore");
+    assert_eq!(preview_prefixes(&pool).await, b_only, "restore");
 
     documents::delete(&pool, c.id, a).await.unwrap();
     preview_rows(&pool, s, ada, c.id, a, "a").await;
     let mut tx = pool.begin().await.unwrap();
     assert_eq!(documents::purge_in(&mut tx, c.id, &[a]).await.unwrap(), 1);
     tx.commit().await.unwrap();
-    assert_eq!(preview_prefixes(&pool).await, ["bs"], "purge");
+    assert_eq!(preview_prefixes(&pool).await, b_only, "purge");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

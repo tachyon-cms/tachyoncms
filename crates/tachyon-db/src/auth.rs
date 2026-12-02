@@ -614,17 +614,15 @@ pub async fn set_password(
     Ok(())
 }
 
-pub async fn set_email(
-    db: impl sqlx::PgExecutor<'_>,
-    user_id: Uuid,
-    email: &str,
-) -> Result<(), DbError> {
+/// Changes a user's email and deletes their share links, as a new email ends their other
+/// sessions: whoever had the account before mustn't keep a way to show its drafts.
+pub async fn set_email(conn: &mut PgConnection, user_id: Uuid, email: &str) -> Result<(), DbError> {
     sqlx::query!(
         "UPDATE accounts SET email = $2 WHERE user_id = $1",
         user_id,
         email.to_lowercase(),
     )
-    .execute(db)
+    .execute(&mut *conn)
     .await
     .map_err(|e| match e {
         sqlx::Error::Database(ref db) if db.is_unique_violation() => {
@@ -632,6 +630,18 @@ pub async fn set_email(
         }
         e => e.into(),
     })?;
+    delete_user_shares(conn, user_id).await
+}
+
+/// Deletes every share link `user_id` minted. Its own statement after the change to their
+/// account row, so it sees a mint that committed while that change waited on the lock.
+async fn delete_user_shares(conn: &mut PgConnection, user_id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM preview_tokens WHERE user_id = $1 AND scope = 'share'",
+        user_id
+    )
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -893,14 +903,8 @@ pub async fn set_role(conn: &mut PgConnection, user_id: Uuid, role: &str) -> Res
     if done.rows_affected() == 0 {
         return Err(DbError::NotFound);
     }
-    // Its own statement, so it sees a mint that committed while the lock was waited on.
     if old != role {
-        sqlx::query!(
-            "DELETE FROM preview_tokens WHERE user_id = $1 AND scope = 'share'",
-            user_id
-        )
-        .execute(&mut *conn)
-        .await?;
+        delete_user_shares(conn, user_id).await?;
     }
     Ok(())
 }
@@ -1321,6 +1325,8 @@ pub async fn create_share_link(
     }
     let id = Uuid::now_v7();
     // shortcut: concurrent mints by one user can overrun MAX_SHARES by their concurrency; take a per-user advisory lock if that ever matters.
+    // This locks the document before its collection (the FK check), against every write's
+    // order; safe only while collections and globals can't be deleted.
     let row = sqlx::query!(
         r#"WITH doc AS (
              SELECT d.id FROM documents d
@@ -1496,18 +1502,28 @@ pub async fn touch_api_key(pool: &PgPool, id: Uuid) -> Result<(), DbError> {
 /// when it isn't theirs or is already revoked.
 pub async fn revoke_api_key(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, DbError> {
     let mut tx = pool.begin().await?;
+    let done = revoke_api_key_in(&mut tx, user_id, id).await?;
+    tx.commit().await?;
+    Ok(done)
+}
+
+/// `revoke_api_key` inside the caller's transaction.
+pub async fn revoke_api_key_in(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<bool, DbError> {
     let done = sqlx::query!(
         "UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
         id,
         user_id,
     )
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     if done.rows_affected() == 0 {
         return Ok(false);
     }
-    delete_key_shares(&mut tx, id).await?;
-    tx.commit().await?;
+    delete_key_shares(conn, id).await?;
     Ok(true)
 }
 

@@ -1,37 +1,13 @@
+mod common;
+
 use std::time::Duration;
 
+use common::{account, limits};
 use sqlx::PgPool;
 use tachyon_core::auth::{Abilities, Content};
 use tachyon_db::DbError;
-use tachyon_db::auth::{self, Limits, Minted, NewAccount, NewShare, PreviewScope, ShareVia};
+use tachyon_db::auth::{self, Minted, NewAccount, NewShare, PreviewScope, ShareVia};
 use uuid::Uuid;
-
-fn limits() -> Limits {
-    Limits {
-        idle: Duration::from_secs(7 * 86400),
-        absolute: Duration::from_secs(30 * 86400),
-        attempts: 5,
-        window: Duration::from_secs(15 * 60),
-        lockout: Duration::from_secs(15 * 60),
-    }
-}
-
-async fn account(pool: &PgPool, email: &str, role: &str) -> Uuid {
-    let users = auth::ensure_users_collection(pool).await.unwrap();
-    auth::create_account(
-        pool,
-        &users,
-        &NewAccount {
-            email,
-            name: "Someone",
-            password_hash: "hash",
-            role,
-        },
-        false,
-    )
-    .await
-    .unwrap()
-}
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn users_collection_is_created_once(pool: PgPool) {
@@ -743,6 +719,14 @@ async fn a_share_link_is_found_only_while_everything_behind_it_is_live(pool: PgP
     let kb = key(bob, "keybob01").await;
     share_row(&pool, ada, Some(kb), bob, c, "otherkey", "1 hour").await;
     assert!(found("otherkey").await.is_none());
+    // A row naming a collection that isn't its document's: the lookup's join is all that
+    // refuses it.
+    let posts = serde_json::from_value(serde_json::json!({"slug": "posts", "fields": []}));
+    let posts = tachyon_db::collections::create(&pool, &posts.unwrap())
+        .await
+        .unwrap();
+    share_row(&pool, ada, None, bob, posts.id, "elsecoll", "1 hour").await;
+    assert!(found("elsecoll").await.is_none());
 
     // Neither lookup finds the other's rows.
     let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
@@ -1481,6 +1465,25 @@ async fn a_role_change_deletes_the_users_share_links(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_email_change_deletes_the_users_share_links(pool: PgPool) {
+    let ada = account(&pool, "ada@example.com", "editor").await;
+    let bob = account(&pool, "bob@example.com", "editor").await;
+    let c = auth::ensure_users_collection(&pool).await.unwrap().id;
+    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    session_rows(&pool, s, ada, c, bob, "ada").await;
+    share_row(&pool, ada, None, bob, c, "adashare", "1 hour").await;
+    share_row(&pool, bob, None, bob, c, "bobshare", "1 hour").await;
+    let mut tx = pool.begin().await.unwrap();
+    auth::set_email(&mut tx, ada, "ada@example.org")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(prefixes(&pool).await, ["adap", "adar", "bobshare"]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn revoking_or_rotating_a_key_deletes_its_share_links(pool: PgPool) {
     let ada = account(&pool, "ada@example.com", "editor").await;
     let c = auth::ensure_users_collection(&pool).await.unwrap().id;
@@ -1489,7 +1492,7 @@ async fn revoking_or_rotating_a_key_deletes_its_share_links(pool: PgPool) {
         .unwrap();
     let scopes = vec!["users:share".to_owned()];
     let mut keys = Vec::new();
-    for prefix in ["keyone01", "keytwo01"] {
+    for prefix in ["keyone01", "keytwo01", "keythr01"] {
         let k = auth::create_api_key(&pool, ada, "site", prefix, b"k", &scopes, None)
             .await
             .unwrap();
@@ -1499,17 +1502,22 @@ async fn revoking_or_rotating_a_key_deletes_its_share_links(pool: PgPool) {
     share_row(&pool, ada, None, ada, c, "session1", "1 hour").await;
     share_row(&pool, ada, Some(keys[0]), ada, c, "viaone01", "1 hour").await;
     share_row(&pool, ada, Some(keys[1]), ada, c, "viatwo01", "1 hour").await;
+    share_row(&pool, ada, Some(keys[2]), ada, c, "viathr01", "1 hour").await;
 
+    // Each takes its own key's links, never another key's.
     assert!(auth::revoke_api_key(&pool, ada, keys[0]).await.unwrap());
     assert_eq!(
         prefixes(&pool).await,
-        ["adap", "adar", "session1", "viatwo01"]
+        ["adap", "adar", "session1", "viathr01", "viatwo01"]
     );
-    auth::rotate_api_key(&pool, ada, keys[1], "keythr01", b"k")
+    auth::rotate_api_key(&pool, ada, keys[1], "keyfou01", b"k")
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(prefixes(&pool).await, ["adap", "adar", "session1"]);
+    assert_eq!(
+        prefixes(&pool).await,
+        ["adap", "adar", "session1", "viathr01"]
+    );
 }
 
 /// A mint of `user`'s, in flight: their account row (and `key`'s) share-locked and a
