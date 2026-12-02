@@ -355,14 +355,31 @@ async fn preview_token(
     rest: &str,
     limits: &auth::Limits,
 ) -> Result<Principal, ApiError> {
-    let refused =
-        || ApiError::Unauthorized("This preview token isn't valid, or has expired.".into());
-    let (prefix, secret) = rest.split_once('_').ok_or_else(refused)?;
-    let (token, hash, identity) = auth::preview_token_by_prefix(&state.pool, prefix, limits)
-        .await?
-        .ok_or_else(refused)?;
+    let (prefix, secret) = rest.split_once('_').ok_or_else(dead_token)?;
+    let found = auth::preview_token_by_prefix(&state.pool, prefix, limits).await?;
+    checked_preview(found, secret)
+}
+
+/// `tcl_<prefix>_<secret>`, a share link, checked as a preview token is. Its lookup takes
+/// only `share` rows and `preview_token`'s none, so neither prefix passes for the other.
+async fn share_link(state: &AppState, rest: &str) -> Result<Principal, ApiError> {
+    let (prefix, secret) = rest.split_once('_').ok_or_else(dead_token)?;
+    let found = auth::share_link_by_prefix(&state.pool, prefix).await?;
+    checked_preview(found, secret)
+}
+
+fn dead_token() -> ApiError {
+    ApiError::Unauthorized("This preview token isn't valid, or has expired.".into())
+}
+
+/// The preview principal for a row `found` by prefix, once `secret` matches its hash.
+fn checked_preview(
+    found: Option<(PreviewToken, Vec<u8>, Identity)>,
+    secret: &str,
+) -> Result<Principal, ApiError> {
+    let (token, hash, identity) = found.ok_or_else(dead_token)?;
     if !bool::from(token_hash(secret).as_slice().ct_eq(&hash)) {
-        return Err(refused());
+        return Err(dead_token());
     }
     // As `key` does: a bad stored scope only comes from a hand-edited row.
     let scopes = token
@@ -370,32 +387,7 @@ async fn preview_token(
         .as_deref()
         .map(parse_scopes)
         .transpose()
-        .map_err(|_| refused())?;
-    Ok(Principal::Preview {
-        identity,
-        token,
-        scopes,
-    })
-}
-
-/// `tcl_<prefix>_<secret>`, a share link, checked as a preview token is. Its lookup takes
-/// only `share` rows and `preview_token`'s none, so neither prefix passes for the other.
-async fn share_link(state: &AppState, rest: &str) -> Result<Principal, ApiError> {
-    let refused =
-        || ApiError::Unauthorized("This preview token isn't valid, or has expired.".into());
-    let (prefix, secret) = rest.split_once('_').ok_or_else(refused)?;
-    let (token, hash, identity) = auth::share_link_by_prefix(&state.pool, prefix)
-        .await?
-        .ok_or_else(refused)?;
-    if !bool::from(token_hash(secret).as_slice().ct_eq(&hash)) {
-        return Err(refused());
-    }
-    let scopes = token
-        .key_scopes
-        .as_deref()
-        .map(parse_scopes)
-        .transpose()
-        .map_err(|_| refused())?;
+        .map_err(|_| dead_token())?;
     Ok(Principal::Preview {
         identity,
         token,
