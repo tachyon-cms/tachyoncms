@@ -1,0 +1,27 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": [
+      "node"
+    ],
+    "paths": {
+      "@tachyoncms/live-preview": [
+        "./live-preview/src/index.ts"
+      ],
+      "@tachyoncms/live-preview-react": [
+        "./live-preview-react/src/index.ts"
+      ],
+      "@tachyoncms/live-preview-vue": [
+        "./live-preview-vue/src/index.ts"
+      ]
+    },
+    "allowImportingTsExtensions": true
+  },
+  "include": [
+    "*/src",
+    "*/test",
+    "e2e",
+    "*.config.ts"
+  ]
+}

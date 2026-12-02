@@ -1,0 +1,29 @@
+{
+  "name": "tachyoncms-packages",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "live-preview",
+    "live-preview-react",
+    "live-preview-vue"
+  ],
+  "scripts": {
+    "build": "tsc -b live-preview live-preview-react live-preview-vue",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@types/node": "26.6.6",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "esbuild": "0.28.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "7.0.2",
+    "vite": "8.3.8",
+    "vitest": "5.1.0",
+    "vue": "3.5.45"
+  }
+}

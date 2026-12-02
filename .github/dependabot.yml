@@ -11,10 +11,28 @@ updates:
       prefix: chore
       include: scope
 
+  # The live preview packages' dev dependencies.
+  - package-ecosystem: npm
+    directory: /packages
+    schedule:
+      interval: weekly
+    # Most malicious npm releases are pulled within days; wait a week before taking one.
+    cooldown:
+      default-days: 7
+    groups:
+      npm-minor:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: chore
+      include: scope
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    # The publish job runs actions before the step that holds NPM_TOKEN.
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: ci
 

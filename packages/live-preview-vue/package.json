@@ -1,0 +1,35 @@
+{
+  "name": "@tachyoncms/live-preview-vue",
+  "version": "0.1.0",
+  "description": "Vue composable for TachyonCMS live preview.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tachyon-cms/tachyoncms.git",
+    "directory": "packages/live-preview-vue"
+  },
+  "homepage": "https://tachyoncms.com",
+  "keywords": [
+    "tachyoncms",
+    "live-preview",
+    "cms"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "dependencies": {
+    "@tachyoncms/live-preview": "^0.1.0"
+  },
+  "peerDependencies": {
+    "vue": ">=3.3"
+  }
+}

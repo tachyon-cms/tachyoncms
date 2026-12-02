@@ -454,7 +454,7 @@ API keys have a third kind of scope. `posts:read` reads what's published and not
 
 #### Live preview
 
-> On main, not in a release yet. This is the server half; the admin's preview pane and the front-end packages come later.
+> On main, not in a release yet. This is the server half and the front-end packages; the admin's preview pane comes later.
 
 A draft is only half reviewed until you've seen it on the page. Tell the schema where a document lives on your site, and the server will hand the admin a link to it:
 
@@ -522,6 +522,40 @@ The caller is the `populate` token for this document, or someone signed in who m
 Your site calls this from the browser, so these two routes, and only these, answer CORS for the origin of `site_url`. A preflight from there gets `Access-Control-Allow-Methods: POST`, `Access-Control-Allow-Headers: authorization, content-type` and `Access-Control-Max-Age: 600`, and every answer to it carries `Access-Control-Allow-Origin`, errors included, so your page can read a 401 and wait for the next token. There's never `Access-Control-Allow-Credentials`: the token is the credential, and cookies don't ride along. So call with the token, never with cookies, and don't add `site_url`'s origin to `allowed_origins` to quiet a cookie call's 403: that would let your site make every cookie-signed write in the API. Any other origin gets no CORS headers at all. A populate token can read whatever its minter can, so it travels by `postMessage`, never in a URL.
 
 A token belongs to the session that asked for it. Sign out, end that session, leave it idle too long, change your password or have your account deleted, and its tokens stop working. They read with your rights as they are at that moment, too, so losing `readDrafts` stops them at once. Only a hash of each one is stored.
+
+##### On your site
+
+Your front-end needs a few lines to listen. Three packages do it, and they're on main now, published to npm from the next release:
+
+```bash
+npm install @tachyoncms/live-preview-react   # or -vue, or plain @tachyoncms/live-preview
+```
+
+In React, hand the hook the page as you rendered it, and it gives you back the page with the unsaved changes in:
+
+```tsx
+"use client";
+import { useLivePreview } from "@tachyoncms/live-preview-react";
+
+export function Post({ post }: { post: { id: string; title: string } }) {
+  const { data } = useLivePreview({ serverURL: "https://cms.example.com", initialData: post, depth: 1 });
+  return <h1>{data.title}</h1>;
+}
+```
+
+Not using a framework? `subscribe` calls you back with each change:
+
+```js
+import { subscribe } from "@tachyoncms/live-preview";
+
+subscribe({
+  serverURL: "https://cms.example.com",
+  depth: 1,
+  callback: (post) => { document.querySelector("h1").textContent = post.title; },
+});
+```
+
+Each change goes through `POST .../live-preview` with the populate token, so what you get back is what reading the draft would give you if it were saved: links populated, read rules applied. Nothing is written and no hooks run, and a value a save would refuse is just left out. Messages count only when they come from `serverURL`'s origin, and from the window that frames or opened your page. `serverURL` is that origin and nothing more; a path prefix for the API goes in `apiRoute`. The token lives in memory, never in a URL or storage. A change that lands before the token waits for it, and an expired token waits for the next one. Once there's a token, typing is debounced, and a newer change cancels the request still out. If your site reads drafts on its own server instead, `RefreshRouteOnSave` (React) calls your `refresh` after each create, save, autosave, publish or delete.
 
 #### Also changed since v0.2.0
 
