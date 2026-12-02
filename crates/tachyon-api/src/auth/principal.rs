@@ -40,6 +40,9 @@ pub(crate) enum Principal {
     Preview {
         identity: Identity,
         token: PreviewToken,
+        /// A key-minted link's key scopes as they are now, narrowing it as they narrow
+        /// the key; `None` for a session's token.
+        scopes: Option<Vec<Scope>>,
     },
 }
 
@@ -67,6 +70,31 @@ impl Principal {
             )),
             Self::Preview { .. } => Err(preview_refused()),
             Self::Anonymous => Err(ApiError::Unauthorized("Sign in first.".into())),
+        }
+    }
+
+    /// The key scopes that narrow this caller: a key's, or a key-minted link's.
+    pub(crate) fn scopes(&self) -> Option<&[Scope]> {
+        match self {
+            Self::Key { scopes, .. } => Some(scopes),
+            Self::Preview { scopes, .. } => scopes.as_deref(),
+            Self::User { .. } | Self::Anonymous => None,
+        }
+    }
+
+    /// Whether this caller may mint, list and revoke share links for `collection`: a
+    /// session, or a key with `share` there (or everywhere) or `admin`. Never an `Action`,
+    /// so a `write` scope doesn't grant it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the share routes call it"))]
+    pub(crate) fn may_share(&self, collection: &str) -> bool {
+        match self {
+            Self::User { .. } => true,
+            Self::Key { scopes, .. } => scopes.iter().any(|s| match s {
+                Scope::Share(c) => c == collection || c == "*",
+                Scope::Admin => true,
+                _ => false,
+            }),
+            Self::Preview { .. } | Self::Anonymous => false,
         }
     }
 }
@@ -158,8 +186,10 @@ pub(crate) async fn resolve(
     response
 }
 
+/// A preview token off its allowlist gets the 404 a missing document gets, so a holder
+/// can't tell a wrong route from no such document.
 pub(crate) fn preview_refused() -> ApiError {
-    ApiError::Forbidden("A preview token can't do that.".into())
+    ApiError::NotFound
 }
 
 /// Whether a preview token may make this request, deny by default: a `read` token may
@@ -325,7 +355,18 @@ async fn preview_token(
     if !bool::from(token_hash(secret).as_slice().ct_eq(&hash)) {
         return Err(refused());
     }
-    Ok(Principal::Preview { identity, token })
+    // As `key` does: a bad stored scope only comes from a hand-edited row.
+    let scopes = token
+        .key_scopes
+        .as_deref()
+        .map(parse_scopes)
+        .transpose()
+        .map_err(|_| refused())?;
+    Ok(Principal::Preview {
+        identity,
+        token,
+        scopes,
+    })
 }
 
 fn session_cookie(headers: &HeaderMap) -> Option<String> {
@@ -337,4 +378,50 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
         .filter_map(|pair| pair.trim().split_once('='))
         .find(|(name, _)| *name == SESSION_COOKIE)
         .map(|(_, value)| value.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tachyon_core::auth::builtin_roles;
+
+    #[test]
+    fn only_a_session_or_a_share_or_admin_key_may_share() {
+        let identity = Identity {
+            user_id: Uuid::now_v7(),
+            role: "admin".into(),
+            abilities: builtin_roles()[0].2.clone(),
+        };
+        let key = |scopes: &[&str]| Principal::Key {
+            identity: identity.clone(),
+            key: Uuid::now_v7(),
+            scopes: parse_scopes(&scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .unwrap(),
+        };
+        let session = Principal::User {
+            identity: identity.clone(),
+            session: Uuid::now_v7(),
+            cookie: false,
+        };
+        let preview = Principal::Preview {
+            identity: identity.clone(),
+            token: PreviewToken {
+                scope: PreviewScope::Read,
+                collection_id: Uuid::now_v7(),
+                document_id: Uuid::now_v7(),
+                api_key_id: None,
+                key_scopes: None,
+            },
+            scopes: None,
+        };
+        assert!(session.may_share("posts"));
+        for scopes in [["posts:share"], ["*:share"], ["admin"]] {
+            assert!(key(&scopes).may_share("posts"), "{scopes:?}");
+        }
+        for scopes in [["posts:write"], ["posts:read:drafts"], ["pages:share"]] {
+            assert!(!key(&scopes).may_share("posts"), "{scopes:?}");
+        }
+        assert!(!preview.may_share("posts"));
+        assert!(!Principal::Anonymous.may_share("posts"));
+    }
 }

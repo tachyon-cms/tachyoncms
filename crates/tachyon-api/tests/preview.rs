@@ -626,7 +626,7 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
         format!("urn:uuid:{id}"),
     ] {
         let res = call(&t, "GET", &format!("/api/pages/{spelt}?draft=true"), None).await;
-        assert_problem(&res, 403);
+        assert_problem(&res, 404);
     }
 
     // Every other parameter is refused, the shaping ones first.
@@ -643,7 +643,7 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
         "%73elect[title]=true",
     ] {
         let res = call(&t, "GET", &format!("{one}?draft=true&{query}"), None).await;
-        assert_problem(&res, 403);
+        assert_problem(&res, 404);
     }
 
     // No other document, collection or route; no writes; no minting.
@@ -678,7 +678,7 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
     ] {
         let body = matches!(method, "PATCH" | "POST").then_some("{}");
         let res = send(&t, method, &uri, body).await;
-        assert_eq!(res.status, 403, "{method} {uri}: {}", res.json);
+        assert_eq!(res.status, 404, "{method} {uri}: {}", res.json);
     }
 
     // Where there are no drafts, it reads what's published.
@@ -721,7 +721,7 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
     .await;
     assert_problem(
         &call(&theirs, "GET", &format!("{one}?draft=true"), None).await,
-        403,
+        404,
     );
 }
 
@@ -756,7 +756,97 @@ async fn a_global_read_token_reads_only_that_global(pool: PgPool) {
     ] {
         let body = matches!(method, "PATCH" | "POST").then_some("{}");
         let res = send(&t, method, &uri, body).await;
-        assert_eq!(res.status, 403, "{method} {uri}: {}", res.json);
+        assert_eq!(res.status, 404, "{method} {uri}: {}", res.json);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_preview_tokens_refusals_look_like_a_missing_document(pool: PgPool) {
+    let admin = tokened(&pool).await;
+    let without_id = |res: &Res| {
+        let mut body = res.json.clone();
+        body.as_object_mut().unwrap().remove("requestId");
+        body
+    };
+    let missing = call(
+        &admin,
+        "GET",
+        &format!("/api/pages/{}", uuid::Uuid::nil()),
+        None,
+    )
+    .await;
+    assert_problem(&missing, 404);
+    let missing = without_id(&missing);
+
+    let page = ok(&admin, "POST", "/api/pages", Some(json!({"path": "a"}))).await;
+    let other = ok(&admin, "POST", "/api/pages", Some(json!({"path": "b"}))).await;
+    let id = page["id"].as_str().unwrap().to_owned();
+    let one = format!("/api/pages/{id}");
+    let t = bearer(&pool, &read_token(&admin, &format!("{one}/preview")).await).await;
+    // Off the allowlist: another document, a write, a refused parameter.
+    for (method, uri, body) in [
+        (
+            "GET",
+            format!("/api/pages/{}", other["id"].as_str().unwrap()),
+            None,
+        ),
+        ("PATCH", one.clone(), Some(json!({}))),
+        ("GET", format!("{one}?draft=true&limit=1"), None),
+    ] {
+        let res = call(&t, method, &uri, body).await;
+        assert_problem(&res, 404);
+        assert_eq!(without_id(&res), missing, "{method} {uri}");
+    }
+
+    // Its minter loses the right to read drafts: the draft read is that 404 too.
+    let editor_id = add_user(&pool, "editor@example.com", "editor").await;
+    let editor = app(&pool, "editor@example.com").await;
+    let theirs = bearer(&pool, &read_token(&editor, &format!("{one}/preview")).await).await;
+    ok(&theirs, "GET", &format!("{one}?draft=true"), None).await;
+    ok(
+        &admin,
+        "PATCH",
+        &format!("/api/users/{editor_id}"),
+        Some(json!({"role": "viewer"})),
+    )
+    .await;
+    let res = call(&theirs, "GET", &format!("{one}?draft=true"), None).await;
+    assert_problem(&res, 404);
+    assert_eq!(without_id(&res), missing);
+
+    // No drafts: `draft=true` reads the published copy, not a 400.
+    let leaflets = json!({"slug": "leaflets", "admin": {"preview": {"url": "/l"}},
+                          "fields": [{"name": "title", "type": "text"}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(leaflets)).await;
+    let leaflet = ok(
+        &admin,
+        "POST",
+        "/api/leaflets",
+        Some(json!({"title": "Out"})),
+    )
+    .await;
+    let leaflet = format!("/api/leaflets/{}", leaflet["id"].as_str().unwrap());
+    let lt = bearer(
+        &pool,
+        &read_token(&admin, &format!("{leaflet}/preview")).await,
+    )
+    .await;
+    let read = ok(&lt, "GET", &format!("{leaflet}?draft=true"), None).await;
+    assert_eq!(read["title"], "Out");
+
+    // An unknown or expired token stays 401.
+    sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let unknown = bearer(&pool, "tcp_nope0000_x").await;
+    for app in [&t, &unknown] {
+        let res = call(app, "GET", &format!("{one}?draft=true"), None).await;
+        assert_problem(&res, 401);
+        assert_eq!(
+            res.json["detail"],
+            "This preview token isn't valid, or has expired."
+        );
     }
 }
 
@@ -923,7 +1013,7 @@ async fn live_preview_gets_a_populate_token_and_rotates_it(pool: PgPool) {
     let t = bearer(&pool, &token).await;
     assert_problem(
         &call(&t, "GET", &format!("/api/pages/{id}?draft=true"), None).await,
-        403,
+        404,
     );
 
     // A rotation answers only a fresh live preview token, minting no read token.
@@ -1086,7 +1176,7 @@ async fn a_preview_token_comes_only_when_asked_for(pool: PgPool) {
     let req = Request::builder().method("POST").uri(&mint);
     assert_problem(
         &send_with(&reader, req, Some(r#"{"previewToken": true}"#)).await,
-        403,
+        404,
     );
     assert_eq!(count_tokens(&pool, "read").await, 2);
 }
@@ -1776,14 +1866,14 @@ async fn a_populate_token_reaches_only_its_live_preview(pool: PgPool) {
         ("OPTIONS", uri.clone()),
     ] {
         let res = send(&t, method, &uri, Some(r#"{"data": {}}"#)).await;
-        assert_eq!(res.status, 403, "{method} {uri}: {}", res.json);
+        assert_eq!(res.status, 404, "{method} {uri}: {}", res.json);
     }
     // A read token can't populate.
     let read = read_token(&admin, &format!("/api/pages/{id}/preview")).await;
     let read = bearer(&pool, &read).await;
     assert_problem(
         &call(&read, "POST", &uri, Some(json!({"data": {}}))).await,
-        403,
+        404,
     );
 
     // A global's, through its own route.
@@ -1806,7 +1896,7 @@ async fn a_populate_token_reaches_only_its_live_preview(pool: PgPool) {
     assert_eq!(got["headline"], "Typed");
     assert!(got.get("nope").is_none(), "{got}");
     let res = call(&t, "POST", &uri, Some(json!({"data": {}}))).await;
-    assert_problem(&res, 403);
+    assert_problem(&res, 404);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

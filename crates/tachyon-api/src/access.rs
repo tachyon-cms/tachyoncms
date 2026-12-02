@@ -610,12 +610,14 @@ impl Access {
     fn by_role_in(&self, action: Action, slug: &str, scoped: bool) -> Decision {
         match &self.principal {
             Principal::Anonymous => decide_anonymous(action),
-            Principal::User { identity, .. } | Principal::Preview { identity, .. } => {
-                decide(&identity.abilities, None, action, slug)
-            }
-            Principal::Key {
-                identity, scopes, ..
-            } => decide(&identity.abilities, scoped.then_some(scopes), action, slug),
+            Principal::User { identity, .. }
+            | Principal::Key { identity, .. }
+            | Principal::Preview { identity, .. } => decide(
+                &identity.abilities,
+                self.principal.scopes().filter(|_| scoped),
+                action,
+                slug,
+            ),
         }
     }
 
@@ -635,10 +637,10 @@ impl Access {
 
     /// A 403 when an API key's scopes don't cover `action` on `slug`, whatever the rules say.
     pub(crate) fn scope(&self, action: Action, slug: &str) -> Result<(), ApiError> {
-        match &self.principal {
-            Principal::Key { scopes, .. } if !scopes_allow(scopes, action, slug) => Err(
-                ApiError::Forbidden("You don't have permission to do this.".into()),
-            ),
+        match self.principal.scopes() {
+            Some(scopes) if !scopes_allow(scopes, action, slug) => Err(ApiError::Forbidden(
+                "You don't have permission to do this.".into(),
+            )),
             _ => Ok(()),
         }
     }
@@ -894,13 +896,17 @@ impl Access {
 
     /// The copy of `c` a read asking for its draft (`draft`) gets: a 400 when `c` has no
     /// drafts, and a 403 when the caller may not read them (a 401 when signed out). Asking
-    /// for it makes the request one that works on drafts.
+    /// for it makes the request one that works on drafts. A preview token gets neither: it
+    /// reads the published copy where there are no drafts, and its refusal is the 404.
     pub(crate) fn copy_for(&self, c: &Collection, draft: bool) -> Result<DocCopy, ApiError> {
         if !draft {
             return Ok(DocCopy::Published);
         }
         let slug = &c.schema.slug;
         if !c.schema.drafts() {
+            if self.is_preview() {
+                return Ok(DocCopy::Published);
+            }
             return Err(ApiError::BadRequest(format!(
                 "`draft`: `{slug}` has no drafts"
             )));
@@ -912,6 +918,9 @@ impl Access {
             // Signed out is a 401, as every other refusal gives it (Ruling F-6).
             if matches!(self.principal, Principal::Anonymous) {
                 return Err(self.refuse());
+            }
+            if self.is_preview() {
+                return Err(ApiError::NotFound);
             }
             return Err(ApiError::Forbidden(format!(
                 "`draft`: you don't have permission to read the drafts of `{slug}`"
@@ -1000,11 +1009,11 @@ impl Access {
     /// documents link to one.
     pub(crate) fn unscoped_admin(&self) -> bool {
         self.caller().admin
-            && match &self.principal {
-                Principal::Key { scopes, .. } => scopes.contains(&Scope::Admin),
-                Principal::Preview { .. } => false,
-                _ => true,
-            }
+            && !self.is_preview()
+            && self
+                .principal
+                .scopes()
+                .is_none_or(|s| s.contains(&Scope::Admin))
     }
 
     /// Whether the caller may read `copy` of document `doc` of `c`, which they just wrote.
