@@ -341,7 +341,7 @@ async fn admin_is_checked_and_saved_as_a_change(pool: PgPool) {
         ),
         (
             json!({"livePreview": {"url": "/p/{token}"}}),
-            "admin.livePreview.url: `{token}` can only go in a preview url",
+            "admin.livePreview.url: `{token}` goes only in shareUrl; live preview gets its token by postMessage",
         ),
         (json!({"zoom": 1}), "admin: unknown option `zoom`"),
         (

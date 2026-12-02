@@ -889,7 +889,7 @@ impl Config {
             lp.site_url = Some(parsed.as_str().trim_end_matches('/').to_owned());
         }
         if let Some(url) = &lp.url {
-            tachyon_core::check_preview_url(url, false, |_| true)
+            tachyon_core::check_preview_url(url, Some(tachyon_core::LIVE_PREVIEW_TOKEN), |_| true)
                 .map_err(|m| format!("live_preview.url: {m}"))?;
         }
         if let Some(b) = &lp.breakpoints {
@@ -1086,7 +1086,7 @@ mod tests {
             ),
             (
                 "url = \"/p/{token}\"",
-                "live_preview.url: `{token}` can only go in a preview url, not a live preview one",
+                "live_preview.url: `{token}` goes only in shareUrl; live preview gets its token by postMessage",
             ),
             (
                 "breakpoints = []",

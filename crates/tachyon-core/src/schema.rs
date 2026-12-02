@@ -112,8 +112,12 @@ pub struct CollectionAdmin {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Preview {
     pub url: String,
+    /// The page a share link opens: the only template that takes `{token}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_url: Option<String>,
 }
 
 /// Either key may be left to `[live_preview]`'s defaults, which the schema's win over.
@@ -135,21 +139,26 @@ pub struct Breakpoint {
     pub height: u32,
 }
 
+/// Why a live preview URL can't take `{token}`.
+pub const LIVE_PREVIEW_TOKEN: &str =
+    "`{token}` goes only in shareUrl; live preview gets its token by postMessage";
+
 /// Placeholders every preview template takes, besides its fields'.
 const PREVIEW_PLACEHOLDERS: &[&str] = &["id", "collection", "locale"];
 
 /// Checks a preview template: a path (`/...`) whose every `{` closes on a placeholder
-/// `field` accepts or one of `PREVIEW_PLACEHOLDERS`, or `{token}` where `token` allows it:
-/// only a preview's. A live preview is handed its token by message, never in its URL.
+/// `field` accepts or one of `PREVIEW_PLACEHOLDERS`, or `{token}` where `token_refused` is
+/// `None`: only a share URL's. Elsewhere `{token}` is refused with `token_refused`, as
+/// Preview and live preview hand their token by message, never in their URL.
 pub fn check_preview_url(
     template: &str,
-    token: bool,
+    token_refused: Option<&str>,
     field: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
     let mut wrong = None;
     let filled = fill_url(template, |name| {
         let known = PREVIEW_PLACEHOLDERS.contains(&name)
-            || (name == "token" && token)
+            || (name == "token" && token_refused.is_none())
             || (name != "token" && field(name));
         if wrong.is_none() && !known {
             wrong = Some(name.to_owned());
@@ -160,9 +169,7 @@ pub fn check_preview_url(
         return Err("a `{` is never closed".into());
     }
     match wrong.as_deref() {
-        Some("token") => {
-            return Err("`{token}` can only go in a preview url, not a live preview one".into());
-        }
+        Some("token") => return Err(token_refused.unwrap_or_default().into()),
         Some(name) => {
             return Err(format!(
                 "`{{{name}}}` must be {{id}}, {{collection}}, {{locale}} or a top-level text or slug field"
@@ -2369,8 +2376,14 @@ impl CollectionSchema {
         let bad = |path: &str, m: String| SchemaError::InvalidOption(format!("{path}: {m}"));
         let field = |name: &str| self.url_field(name).is_some();
         let check = |url: &str, path: &str| {
-            let token = path == "admin.preview.url";
-            check_preview_url(url, token, field).map_err(|m| bad(path, m))?;
+            let token_refused = match path {
+                "admin.preview.shareUrl" => None,
+                "admin.preview.url" => Some(
+                    "Preview hands its token to the site by postMessage; `{token}` goes only in shareUrl",
+                ),
+                _ => Some(LIVE_PREVIEW_TOKEN),
+            };
+            check_preview_url(url, token_refused, field).map_err(|m| bad(path, m))?;
             // `{collection}` and `{locale}` mean the same everywhere, so a field can't take
             // their place.
             for name in ["collection", "locale"] {
@@ -2389,6 +2402,9 @@ impl CollectionSchema {
         };
         if let Some(p) = &admin.preview {
             check(&p.url, "admin.preview.url")?;
+            if let Some(share) = &p.share_url {
+                check(share, "admin.preview.shareUrl")?;
+            }
         }
         if let Some(l) = &admin.live_preview {
             if let Some(url) = &l.url {
@@ -2586,6 +2602,9 @@ impl CollectionSchema {
         if let Value::Object(a) = &mut admin {
             for key in ["preview", "livePreview"] {
                 a.entry(key).or_insert(Value::Null);
+            }
+            if let Some(Value::Object(p)) = a.get_mut("preview") {
+                p.entry("shareUrl").or_insert(Value::Null);
             }
             if let Some(Value::Object(l)) = a.get_mut("livePreview") {
                 for key in ["url", "breakpoints"] {
@@ -4851,24 +4870,51 @@ mod tests {
             );
         }
 
-        // `{token}` fills with the token given, and gives no URL without one.
-        let tokened = schema(with(json!({"preview": {"url": "/p/{slug}?token={token}"}})));
-        assert_eq!(tokened.check(), Ok(()));
-        assert_eq!(
-            tokened
-                .preview_path("/p/{slug}?token={token}", "1", &d, Some("tcp_a_b"))
-                .as_deref(),
-            Some("/p/a?token=tcp_a_b")
-        );
-        assert_eq!(tokened.preview_path("/p/{token}", "1", &d, None), None);
-
+        // `{token}` goes only in shareUrl, which fills with the token given, and gives no
+        // URL without one.
         let bad = |admin: Value| schema(with(admin)).check().unwrap_err().to_string();
+        assert_eq!(
+            bad(json!({"preview": {"url": "/p?token={token}"}})),
+            "admin.preview.url: Preview hands its token to the site by postMessage; `{token}` goes only in shareUrl"
+        );
+        assert_eq!(
+            bad(json!({"livePreview": {"url": "/p/{token}"}})),
+            "admin.livePreview.url: `{token}` goes only in shareUrl; live preview gets its token by postMessage"
+        );
+        let shared = schema(with(json!({"preview": {"url": "/p/{slug}",
+                                                    "shareUrl": "/blog/{slug}?id={id}#token={token}"}})));
+        assert_eq!(shared.check(), Ok(()));
+        assert_eq!(
+            shared.reject_unknown_options(&with(json!({"preview": {"url": "/p",
+                       "shareUrl": "/s#token={token}"}}))),
+            Ok(())
+        );
+        // shareUrl gets every other check preview.url gets.
+        assert!(
+            bad(json!({"preview": {"url": "/p", "shareUrl": "https://x/{token}"}}))
+                .starts_with("admin.preview.shareUrl: must be a path")
+        );
+        assert!(
+            bad(json!({"preview": {"url": "/p", "shareUrl": "/a/../{token}"}}))
+                .starts_with("admin.preview.shareUrl: can't have")
+        );
+        // A changed shareUrl is a change.
+        assert_ne!(
+            shared,
+            schema(with(json!({"preview": {"url": "/p/{slug}"}})))
+        );
+        let share_url = shared.admin.as_ref().unwrap().preview.as_ref().unwrap();
+        let share_url = share_url.share_url.as_deref().unwrap();
+        assert_eq!(
+            shared
+                .preview_path(share_url, "1", &d, Some("tcl_a_b"))
+                .as_deref(),
+            Some("/blog/a?id=1#token=tcl_a_b")
+        );
+        assert_eq!(shared.preview_path(share_url, "1", &d, None), None);
+
         let lp = |url: &str| json!({"livePreview": {"url": url}});
         for (admin, message) in [
-            (
-                lp("/p/{token}"),
-                "admin.livePreview.url: `{token}` can only go in a preview url, not a live preview one",
-            ),
             (
                 lp("/p/{nope}"),
                 "admin.livePreview.url: `{nope}` must be {id}, {collection}, {locale} or a top-level text or slug field",
