@@ -22,8 +22,9 @@ const inAdmin = () => !!window.opener || window.parent !== window;
 /**
  * The document with the admin's unsaved changes merged in. Until a merged answer for
  * `initialData`'s `id` arrives, `data` is `initialData` (the latest one passed) and
- * `isLoading` is true. With no `id` in `initialData`, every answer counts. On a page the admin doesn't embed or open, nothing listens and
- * `isLoading` turns false once mounted, since no answer will come. A change of `serverURL`,
+ * `isLoading` is true. With no `id` in `initialData`, every answer counts. On a page the
+ * admin doesn't embed or open, nothing listens and `isLoading` turns false once mounted,
+ * since no answer will come. A change of `serverURL`,
  * `depth` or `apiRoute` subscribes again. Never throws: a bad `serverURL` or `apiRoute` in
  * the admin goes to `onError`, or `console.error` without one, once per mount (twice under
  * StrictMode in development, which mounts twice), and nothing listens.
@@ -74,7 +75,7 @@ export function useLivePreview<T extends Doc>(
   // mounted passes the next document's `initialData`. With no id in `initialData` (a global
   // before its first save, or a query that leaves `id` out) there's nothing to compare.
   const live =
-    merged && merged.from === serverURL && (initialData.id === undefined || merged.doc.id === initialData.id)
+    merged && merged.from === serverURL && (initialData?.id === undefined || merged.doc.id === initialData?.id)
       ? merged.doc
       : undefined;
   return { data: live ?? initialData, isLoading: live === undefined && listening };
