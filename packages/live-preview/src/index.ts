@@ -158,10 +158,10 @@ export function ready(serverURL: string): void {
 
 /**
  * A slug or id as one path segment. Only a string: `.` and `..` would climb out of the
- * route, a backslash reads as a slash, and an array such as `[".."]` would get past both.
+ * route, and an array such as `[".."]` would get past that check.
  */
 function segment(s: unknown): string {
-  if (typeof s !== "string" || s === "." || s === ".." || s.includes("\\")) {
+  if (typeof s !== "string" || s === "." || s === "..") {
     throw new Error(`live preview can't route to ${JSON.stringify(s)}`);
   }
   return encodeURIComponent(s);
@@ -169,10 +169,11 @@ function segment(s: unknown): string {
 
 /**
  * `apiRoute` with no trailing slash. Throws unless it's a path starting with one `/`, with no
- * backslash: a URL parser reads `/\evil.example.com` as `//evil.example.com`.
+ * backslash or control character: a URL parser reads `/\evil.example.com` as
+ * `//evil.example.com`, and drops a tab or newline, so `/\t/evil.example.com` reads the same.
  */
 function apiBase(apiRoute = "/api"): string {
-  if (!apiRoute.startsWith("/") || apiRoute.startsWith("//") || apiRoute.includes("\\")) {
+  if (!apiRoute.startsWith("/") || apiRoute.startsWith("//") || /[\\\x00-\x1f\x7f]/.test(apiRoute)) {
     throw new TypeError(`apiRoute must be a path starting with one /, not ${JSON.stringify(apiRoute)}`);
   }
   return apiRoute.replace(/\/+$/, "");

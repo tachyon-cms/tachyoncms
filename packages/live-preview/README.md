@@ -33,7 +33,7 @@ Your server needs `[live_preview] site_url` set to your site, so it answers your
 
 ## API
 
-- `subscribe({ callback, serverURL, depth?, apiRoute?, requestHandler?, onError? })` starts listening and sends `ready`. Returns a subscription for `unsubscribe`. `apiRoute` defaults to `/api` and must start with one `/`, with no backslash. `requestHandler(url, init)` replaces `fetch`. `onError(error)` hears about each change that couldn't be merged: a `LivePreviewError` for a refused request (its `status` tells you which), the `fetch` error when the request never got an answer (a CORS block from an unset `site_url` looks like this), or an `Error` for a message naming no document. Nothing is logged unless you log it.
+- `subscribe({ callback, serverURL, depth?, apiRoute?, requestHandler?, onError? })` starts listening and sends `ready`. Returns a subscription for `unsubscribe`. `apiRoute` defaults to `/api` and must start with one `/`, with no backslash or control character. `requestHandler(url, init)` replaces `fetch`. `onError(error)` hears about each change that couldn't be merged: a `LivePreviewError` for a refused request (its `status` tells you which), the `fetch` error when the request never got an answer (a CORS block from an unset `site_url` looks like this), or an `Error` for a message naming no document. Nothing is logged unless you log it.
 - `unsubscribe(subscription)` stops listening and aborts any request in flight.
 - `ready(serverURL)` tells the admin you're listening. `subscribe` already does.
 - `originOf(serverURL)` returns the origin, or throws the `TypeError` that `subscribe` would. Use it to check a `serverURL` up front.

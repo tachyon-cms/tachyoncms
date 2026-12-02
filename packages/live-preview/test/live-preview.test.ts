@@ -87,7 +87,7 @@ describe("origin checks", () => {
   });
 
   it("refuses an apiRoute that isn't a path, at subscribe", () => {
-    for (const apiRoute of ["api", "//evil.example.com/api", "https://evil.example.com/api", "/\\evil.example.com"]) {
+    for (const apiRoute of ["api", "//evil.example.com/api", "https://evil.example.com/api", "/\\evil.example.com", "/\t/evil.example.com"]) {
       expect(() => subscribe({ callback: () => {}, serverURL: SERVER, apiRoute }), apiRoute).toThrow(TypeError);
     }
   });
@@ -449,9 +449,8 @@ describe("mergeData", () => {
       { serverURL: SERVER, collection: "..", id: "p1" },
       { serverURL: SERVER, collection: "posts", id: "." },
       { serverURL: SERVER, apiRoute: "/\\evil.example.com", global: "home" },
-      // Gets past apiRoute's checks; the parser drops the tab and reads `//evil.example.com`.
+      // The parser would drop the tab and read `//evil.example.com`.
       { serverURL: SERVER, apiRoute: "/\t/evil.example.com", global: "home" },
-      { serverURL: SERVER, global: "a\\b" },
       // A message's fields aren't type-checked; an array would stringify to `..`.
       { serverURL: SERVER, global: [".."] as unknown as string },
       { serverURL: SERVER, collection: [".."] as unknown as string, id: "p1" },
