@@ -953,11 +953,15 @@ async fn the_sweep_deletes_ended_sessions(pool: PgPool) {
     .await
     .unwrap();
     sweep_now(&pool).await;
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(left, 1, "only the live session is left");
+    // The sweep marks itself done before its work, so wait for the delete too.
+    until("only the live session is left", async || {
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        left == 1
+    })
+    .await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
