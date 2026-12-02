@@ -501,7 +501,7 @@ Your site can't read a draft on its own. So ask with `{"previewToken": true}` as
  "previewToken": {"token": "tcp_...", "expiresAt": "2026-12-01T17:05:00Z"}}
 ```
 
-That's all it holds, and it mints no live preview token. Leave `previewToken` out and no read token is minted, so opening a document mints nothing it won't use. `previewToken` is `null` when there's no preview URL to use it with, and asking for it with `rotate` is a 400.
+That's all it holds, and it mints no live preview token. Leave `previewToken` out and no read token is minted, only the live preview token when there's a live preview URL to use it with. `previewToken` is `null` when there's no preview URL to use it with, and asking for it with `rotate` is a 400.
 
 The token never goes in a URL. Whoever asked for it opens `preview` in a new window and hands the token over by `postMessage`, which is what the admin's Preview button will do once the preview pane lands. A URL gets forwarded, pasted into chat and kept in history and logs; a message to one window doesn't. Your preview page passes it to your server, which reads the draft with it:
 
@@ -553,7 +553,7 @@ curl -X POST localhost:3000/api/posts/0196f0b2-.../share \
 
 (`/api/globals/{slug}/share` for a global.) `expiresIn` is in seconds, a whole number from 60 to 604800 (7 days), and 15 minutes if you leave it out. `note` is up to 200 characters for telling your links apart. Other people read it, so control and bidi characters are refused, and it never goes in the URL. `url` is your `shareUrl` filled in, or `null` when there's no `shareUrl` or it has no `{token}`. It's never `preview.url`, which leads to a route that trades tokens. Put the token after a `#`, as above, and it stays out of your site's access logs; your page's script then hands it to your server.
 
-Minting takes the right to publish that document, since whoever decides what goes live should decide who sees it early. An Editor can. An Author gets a 403, even on their own draft, until a `publish` rule gives them the right. A draft you can't read is a 404. A collection or global without drafts has nothing to show before it's published, so that's a 400, and `users` and `folders` have no share route at all. You can hold 200 live links; the 201st is a 409 asking you to revoke some. Nothing old is pushed out to make room, because somebody is holding it.
+Minting takes the right to publish that document, since whoever decides what goes live should decide who sees it early. An Editor can. An Author gets a 403, even on their own draft, until a `publish` rule gives them the right. A document whose draft you can't read is a 404, as if it weren't there; a global's is a 403, since a global's existence is no secret. A collection or global without drafts has nothing to show before it's published, so that's a 400, and `users` and `folders` have no share route at all. You can hold 200 live links; the 201st is a 409 asking you to revoke some. Nothing old is pushed out to make room, because somebody is holding it.
 
 Your site reads the draft from its server, as with a preview token, plus one header:
 
@@ -565,7 +565,7 @@ curl 'localhost:3000/api/posts/0196f0b2-...?draft=true' \
 
 Without `Tachyon-Share: 1`, that's a 404, and so is `0`, an empty value, `true` or the header twice. The header is there for preview routes written before share links. Hand one of those a `tcl_` token and its check read, sent without the header, gets a 404, so it sets no cookie whatever else it checks. It's also why a preview route must never forward the visitor's own headers.
 
-What the link shows is the draft as it is now, not a copy from when you minted it, so the reviewer sees every save. What the draft links to comes back as published, never as a draft, and one that was never published doesn't come back at all. `depth` stops at 1: ask for 5 and you get 1, so one template serves both kinds of token. It reads with your rights at each request, narrowed by your key's scopes if a key minted it. Everything else is the same 404: another document, a list, live preview's route, the file route, any other query parameter. Files load as they would for anyone without an account, so public media shows and the rest doesn't.
+What the link shows is the draft as it is now, not a copy from when you minted it, so the reviewer sees every save. What the draft links to comes back as published, never as a draft, and one that was never published comes back as its bare ID, as it would for anyone who can't see a link's published copy. `depth` stops at 1: ask for 5 and you get 1, so one template serves both kinds of token. It reads with your rights at each request, narrowed by your key's scopes if a key minted it. Everything else is the same 404: another document, a list, live preview's route, the file route, any other query parameter. Files load as they would for anyone without an account, so public media shows and the rest doesn't.
 
 A link ends at once when:
 
