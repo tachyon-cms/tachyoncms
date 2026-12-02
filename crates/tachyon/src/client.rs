@@ -75,10 +75,13 @@ pub fn is_loopback(url: &Url) -> bool {
 }
 
 /// An API URL under the server's base path. `path` has no leading `/`, as in `api/access`.
-/// Refuses anything that would land on another origin, since the key goes wherever this points.
+/// Refuses anything that would land on another origin or outside the base path (checked after
+/// `..`, `%2e%2e` and `\` are normalised), since the key goes wherever this points and the rest
+/// of the origin may belong to something else.
 pub fn api_url(base: &Url, path: &str) -> Result<Url, Fatal> {
     match base.join(path) {
-        Ok(url) if url.origin() == base.origin() => Ok(url),
+        // `base.path()` always ends in `/`, so `/base/` can't match `/basement/`.
+        Ok(url) if url.origin() == base.origin() && url.path().starts_with(base.path()) => Ok(url),
         _ => Err(Fatal(format!(
             "{path:?} isn't a path on {}",
             server_name(base)
@@ -344,8 +347,32 @@ mod tests {
             "/\\evil.example",
             "http://cms.example.com/x",
             "https://cms.example.com:8443/x",
+            // Same origin, but outside the base path.
+            "../x",
+            "/api/x",
+            "%2e%2e/x",
+            "%2E%2E/x",
+            "api/%2e%2e/%2e%2e/x",
+            "api\\..\\..\\x",
+            "api/posts/../../../x",
+            "//cms.example.com/x",
+            "https:/evil.example/x",
+            "https://cms.example.com/x",
+            "https://cms.example.com/basement/x",
         ] {
             assert!(api_url(&b, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn api_paths_stay_under_the_base_path() {
+        let b = server_url("https://cms.example.com/base").unwrap();
+        for (ok, want) in [
+            ("api/access", "/base/api/access"),
+            ("api/posts/../media", "/base/api/media"),
+            ("", "/base/"),
+        ] {
+            assert_eq!(api_url(&b, ok).unwrap().path(), want, "{ok}");
         }
     }
 
