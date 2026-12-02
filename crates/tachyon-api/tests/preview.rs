@@ -512,14 +512,14 @@ async fn admin_app_again(pool: &PgPool) -> Router {
     signed_in(tachyon_api::router(pool.clone()).await.unwrap(), ADMIN).await
 }
 
-/// `site`, plus `pages` (drafts, a preview URL with `{token}`, a live preview, a link to
-/// `posts`, a `parent` page and its `children` joined) and the `banner` global (drafts, a
-/// preview URL with `{token}`).
+/// `site`, plus `pages` (drafts, a preview URL, a live preview, a link to `posts`, a
+/// `parent` page and its `children` joined) and the `banner` global (drafts, a preview
+/// URL).
 async fn tokened(pool: &PgPool) -> Router {
     let admin = site(pool).await;
     for schema in [
         json!({"slug": "pages", "versions": {"drafts": true},
-               "admin": {"preview": {"url": "/preview?path={path}&token={token}"},
+               "admin": {"preview": {"url": "/preview?path={path}"},
                          "livePreview": {"url": "/{path}"}},
                "fields": [{"name": "path", "type": "text"}, {"name": "title", "type": "text"},
                           {"name": "post", "type": "relationship", "relationTo": "posts"},
@@ -527,7 +527,7 @@ async fn tokened(pool: &PgPool) -> Router {
                           {"name": "children", "type": "join", "collection": "pages",
                            "on": "parent"}]}),
         json!({"slug": "banner", "kind": "global", "versions": {"drafts": true},
-               "admin": {"preview": {"url": "/b?token={token}"}},
+               "admin": {"preview": {"url": "/b"}},
                "fields": [{"name": "headline", "type": "text"}]}),
     ] {
         ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
@@ -535,11 +535,14 @@ async fn tokened(pool: &PgPool) -> Router {
     admin
 }
 
-/// The `read` token in the preview URL `uri` answers with.
+/// The `read` token `uri` answers `{"previewToken": true}` with.
 async fn read_token(app: &Router, uri: &str) -> String {
-    let answer = preview(&call(app, "POST", uri, None).await);
-    let url = answer["preview"].as_str().unwrap().to_owned();
-    url.split_once("token=").unwrap().1.to_owned()
+    let res = call(app, "POST", uri, Some(json!({"previewToken": true}))).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    res.json["previewToken"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 /// The API (with `config`) signed out, sending `token` as its bearer.
@@ -590,13 +593,7 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
     .await;
     let other = other["id"].as_str().unwrap().to_owned();
 
-    let res = call(&admin, "POST", &format!("/api/pages/{id}/preview"), None).await;
-    let url = preview(&res)["preview"].as_str().unwrap().to_owned();
-    assert!(
-        url.starts_with(&format!("{SITE}/preview?path=a&token=tcp_")),
-        "{url}"
-    );
-    let token = url.split_once("token=").unwrap().1.to_owned();
+    let token = read_token(&admin, &format!("/api/pages/{id}/preview")).await;
     let t = bearer(&pool, &token).await;
     let one = format!("/api/pages/{id}");
 
@@ -685,7 +682,7 @@ async fn a_read_token_reads_its_draft_and_nothing_else(pool: PgPool) {
     }
 
     // Where there are no drafts, it reads what's published.
-    let leaflets = json!({"slug": "leaflets", "admin": {"preview": {"url": "/l?token={token}"}},
+    let leaflets = json!({"slug": "leaflets", "admin": {"preview": {"url": "/l"}},
                           "fields": [{"name": "title", "type": "text"}]});
     ok(&admin, "POST", "/api/admin/collections", Some(leaflets)).await;
     let leaflet = ok(
@@ -987,6 +984,135 @@ async fn live_preview_gets_a_populate_token_and_rotates_it(pool: PgPool) {
         &send_with(&keyed, req, Some(r#"{"rotate": true}"#)).await,
         403,
     );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_preview_token_comes_only_when_asked_for(pool: PgPool) {
+    let admin = tokened(&pool).await;
+    let page = ok(&admin, "POST", "/api/pages", Some(json!({"path": "a"}))).await;
+    let id = page["id"].as_str().unwrap().to_owned();
+    let mint = format!("/api/pages/{id}/preview");
+    let asked = json!({"previewToken": true});
+
+    // Not asked for, not minted.
+    let full = preview(&call(&admin, "POST", &mint, None).await);
+    assert!(full.get("previewToken").is_none(), "{full}");
+    assert_eq!(full["preview"], format!("{SITE}/preview?path=a"));
+    assert_eq!(count_tokens(&pool, "read").await, 0);
+
+    // Asked for: the preview URL and a 5-minute `read` token, and nothing else.
+    let populates = count_tokens(&pool, "populate").await;
+    let res = call(&admin, "POST", &mint, Some(asked.clone())).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.headers["cache-control"], "no-store");
+    let answer = res.json.as_object().unwrap();
+    assert_eq!(answer.len(), 2, "{}", res.json);
+    assert_eq!(answer["preview"], format!("{SITE}/preview?path=a"));
+    let token = answer["previewToken"].as_object().unwrap();
+    assert_eq!(token.len(), 2, "{}", res.json);
+    let t = token["token"].as_str().unwrap();
+    assert!(t.starts_with("tcp_"), "{t}");
+    assert!(token["expiresAt"].is_string(), "{}", res.json);
+    let ttl: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM expires_at - created_at)::float8 FROM preview_tokens
+         WHERE scope = 'read'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!((299.0..=301.0).contains(&ttl), "{ttl}");
+    assert_eq!(count_tokens(&pool, "read").await, 1);
+    assert_eq!(count_tokens(&pool, "populate").await, populates);
+    // It reads this document's draft.
+    let reader = bearer(&pool, t).await;
+    ok(&reader, "GET", &format!("/api/pages/{id}?draft=true"), None).await;
+
+    // No preview URL, no token.
+    let note = ok(&admin, "POST", "/api/notes", Some(json!({"path": "n"}))).await;
+    let uri = format!("/api/notes/{}/preview", note["id"].as_str().unwrap());
+    let res = call(&admin, "POST", &uri, Some(asked.clone())).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json, json!({"preview": null, "previewToken": null}));
+    assert_eq!(count_tokens(&pool, "read").await, 1);
+
+    // A global answers one too.
+    let res = call(
+        &admin,
+        "POST",
+        "/api/globals/banner/preview",
+        Some(asked.clone()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["preview"], format!("{SITE}/b"));
+    assert!(
+        res.json["previewToken"]["token"].is_string(),
+        "{}",
+        res.json
+    );
+    assert_eq!(count_tokens(&pool, "read").await, 2);
+
+    // A rotation mints none, and can't be asked for with one.
+    let res = call(&admin, "POST", &mint, Some(json!({"rotate": true}))).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(count_tokens(&pool, "read").await, 2);
+    let both = json!({"rotate": true, "previewToken": true});
+    let res = call(&admin, "POST", &mint, Some(both)).await;
+    assert_problem(&res, 400);
+    assert_eq!(
+        res.json["detail"],
+        "rotate and previewToken can't be asked together."
+    );
+    let res = call(&admin, "POST", &mint, Some(json!({"previewToken": 1}))).await;
+    assert_problem(&res, 400);
+
+    // Neither an API key nor a preview token may ask.
+    let key = ok(
+        &admin,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "site", "scopes": ["admin"]})),
+    )
+    .await["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let keyed = bearer(&pool, &key).await;
+    let req = Request::builder().method("POST").uri(&mint);
+    assert_problem(
+        &send_with(&keyed, req, Some(r#"{"previewToken": true}"#)).await,
+        403,
+    );
+    let req = Request::builder().method("POST").uri(&mint);
+    assert_problem(
+        &send_with(&reader, req, Some(r#"{"previewToken": true}"#)).await,
+        403,
+    );
+    assert_eq!(count_tokens(&pool, "read").await, 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stored_token_placeholder_loads_and_fills_nothing(pool: PgPool) {
+    let admin = site(&pool).await;
+    let post = ok(&admin, "POST", "/api/posts", Some(json!({"path": "a"}))).await;
+    let uri = format!("/api/posts/{}/preview", post["id"].as_str().unwrap());
+    let before = preview(&call(&admin, "POST", &uri, None).await);
+    // Saved before `{token}` was refused there; only SQL can store it now.
+    sqlx::query(
+        r#"UPDATE collections SET schema = jsonb_set(schema, '{admin,preview,url}',
+           '"/p?token={token}"') WHERE slug = 'posts'"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let admin = app(&pool, ADMIN).await;
+    let after = preview(&call(&admin, "POST", &uri, None).await);
+    assert_eq!(after["preview"], Value::Null, "{after}");
+    assert_eq!(after["livePreview"], before["livePreview"]);
+    let res = call(&admin, "POST", &uri, Some(json!({"previewToken": true}))).await;
+    assert_eq!(res.json, json!({"preview": null, "previewToken": null}));
+    assert_eq!(count_tokens(&pool, "read").await, 0);
 }
 
 /// Asks `app` for document `id`'s preview while `delete` runs in a transaction that

@@ -21,7 +21,7 @@ use tachyon_core::access::unwritable;
 use tachyon_core::auth::Action;
 use tachyon_core::uploads::SERVER_SET;
 use tachyon_core::validate::{Mode, validate_document_as};
-use tachyon_core::{Breakpoint, CollectionKind, LivePreview};
+use tachyon_core::{Breakpoint, CollectionKind, CollectionSchema, LivePreview};
 use tachyon_db::DbError;
 use tachyon_db::auth::{self, PreviewScope};
 use tachyon_db::collections::Collection;
@@ -95,19 +95,50 @@ fn signed_in(principal: &Principal) -> Result<(Uuid, Uuid), ApiError> {
     }
 }
 
-/// The body: nothing, or `{"rotate": true}` for only a fresh live preview token.
+/// One warning per collection or global whose `admin.preview.url` still has `{token}`,
+/// saved before it was refused: it loads, and fills nothing.
+pub(crate) fn token_warnings<'a>(
+    schemas: impl IntoIterator<Item = &'a CollectionSchema>,
+) -> Vec<String> {
+    schemas
+        .into_iter()
+        .filter(|s| {
+            s.admin
+                .as_ref()
+                .and_then(|a| a.preview.as_ref())
+                .is_some_and(|p| p.url.contains("{token}"))
+        })
+        .map(|s| {
+            format!(
+                "`{}`: admin.preview.url has {{token}}, which no longer fills; Preview hands its token by postMessage",
+                s.slug
+            )
+        })
+        .collect()
+}
+
+/// The body: nothing, `{"rotate": true}` for only a fresh live preview token, or
+/// `{"previewToken": true}` for a `read` token too, which the admin hands the site.
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Ask {
     #[serde(default)]
     rotate: bool,
+    #[serde(default)]
+    preview_token: bool,
 }
 
 fn ask(body: &[u8]) -> Result<Ask, ApiError> {
     if body.is_empty() {
         return Ok(Ask::default());
     }
-    serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(e.to_string()))
+    let ask: Ask = serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    if ask.rotate && ask.preview_token {
+        return Err(ApiError::BadRequest(
+            "rotate and previewToken can't be asked together.".into(),
+        ));
+    }
+    Ok(ask)
 }
 
 /// Mints a `scope` token for document `id` of `c`, bound to `session` of `user`: the
@@ -187,9 +218,9 @@ fn drafts(access: &Access, c: &Collection) -> Result<(), ApiError> {
     }
 }
 
-/// The answer for document `id` of `c`, as the caller reads it (`doc`), with a token for
-/// each URL that needs one: a `read` token for `{token}` in the preview's, and a
-/// `populate` token for the live preview's. With `rotate`, only a fresh `populate` token.
+/// The answer for document `id` of `c`, as the caller reads it (`doc`), with a `populate`
+/// token for the live preview's URL. With `rotate`, only a fresh `populate` token; with
+/// `preview_token`, only the preview's URL and a `read` token for it.
 async fn answer(
     state: &AppState,
     caller: (Uuid, Uuid),
@@ -197,7 +228,7 @@ async fn answer(
     c: &Collection,
     id: Uuid,
     doc: &Map<String, Value>,
-    rotate: bool,
+    ask: Ask,
 ) -> Result<Response, ApiError> {
     let lp = &state.live_preview;
     let schema = &c.schema;
@@ -226,7 +257,23 @@ async fn answer(
         (o, r) => o.or(r),
     }
     .filter(|l| l.url.is_some() || l.breakpoints.is_some());
-    // A token is minted only when there's a URL to use it with.
+    // A stored `{token}` (saved before it was refused) fills nothing: no token goes in a URL.
+    let preview = admin
+        .and_then(|a| a.preview.as_ref())
+        .and_then(|p| fill(&p.url, None));
+    if ask.preview_token {
+        // A token is minted only when there's a URL to use it with.
+        let token = match preview {
+            Some(_) => {
+                let (t, e) = mint(state, caller, PreviewScope::Read, c, id).await?;
+                Some(json!({"token": t, "expiresAt": e}))
+            }
+            None => None,
+        };
+        return Ok(no_store(
+            json!({ "preview": preview, "previewToken": token }),
+        ));
+    }
     let live_url = live
         .as_ref()
         .and_then(|l| l.url.as_deref())
@@ -235,18 +282,9 @@ async fn answer(
         Some(_) => Some(mint(state, caller, PreviewScope::Populate, c, id).await?),
         None => None,
     };
-    let body = if rotate {
+    let body = if ask.rotate {
         json!({ "livePreview": token.map(|(t, e)| json!({"token": t, "expiresAt": e})) })
     } else {
-        let preview = match admin.and_then(|a| a.preview.as_ref()) {
-            // Filled with a stand-in first, so no token is minted for a URL that isn't.
-            Some(p) if p.url.contains("{token}") && fill(&p.url, Some("tcp")).is_some() => {
-                let (t, _) = mint(state, caller, PreviewScope::Read, c, id).await?;
-                fill(&p.url, Some(&t))
-            }
-            Some(p) => fill(&p.url, None),
-            None => None,
-        };
         let (token, expires) = token.unzip();
         json!({
             "preview": preview,
@@ -258,11 +296,15 @@ async fn answer(
             })),
         })
     };
+    Ok(no_store(body))
+}
+
+fn no_store(body: Value) -> Response {
     let mut response = Json(body).into_response();
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
+    response
 }
 
 /// Filled from the draft the caller may read (what's published, without drafts); a
@@ -287,7 +329,7 @@ pub async fn document(
     access.strip(&c, &mut value);
     let doc = value.as_object().cloned().unwrap_or_default();
     let site = site_url(&state)?;
-    answer(&state, caller, site, &c, id, &doc, ask.rotate).await
+    answer(&state, caller, site, &c, id, &doc, ask).await
 }
 
 /// A global's, filled from its draft (or what's published) as the caller reads it.
@@ -309,7 +351,7 @@ pub async fn global(
     access.strip(&c, &mut value);
     let doc = value.as_object().cloned().unwrap_or_default();
     let site = site_url(&state)?;
-    answer(&state, caller, site, &c, c.id, &doc, ask.rotate).await
+    answer(&state, caller, site, &c, c.id, &doc, ask).await
 }
 
 /// The live preview routes: the only ones a browser may call from another origin.
@@ -575,4 +617,33 @@ pub async fn live_global(
         overlay(&state, &access, &c, data, doc).await?;
     }
     read_through(&state, &access, c, value, depth, false).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema(slug: &str, preview: Value) -> CollectionSchema {
+        serde_json::from_value(json!({"slug": slug, "admin": {"preview": preview},
+                                      "fields": [{"name": "path", "type": "text"}]}))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_token_in_the_preview_url_is_warned_about() {
+        let schemas = [
+            schema("posts", json!({"url": "/p?token={token}"})),
+            schema(
+                "pages",
+                json!({"url": "/p", "shareUrl": "/s?token={token}"}),
+            ),
+        ];
+        assert_eq!(
+            token_warnings(&schemas),
+            [
+                "`posts`: admin.preview.url has {token}, which no longer fills; \
+              Preview hands its token by postMessage"
+            ]
+        );
+    }
 }

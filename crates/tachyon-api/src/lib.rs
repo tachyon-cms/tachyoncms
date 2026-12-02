@@ -194,6 +194,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     }
     let schemas = Arc::new(Schemas::load(&pool).await?);
     preview::warn_unknown(&options.live_preview, &schemas);
+    let all = schemas.all();
+    for warning in preview::token_warnings(all.iter().map(|c| &c.schema.0)) {
+        tracing::warn!("{warning}");
+    }
     schemas.fit_writes(pool.options().get_max_connections(), options.jobs.workers);
     // Builds any index a failed change left missing, in the background: a big build, or one
     // waiting on another server's, mustn't keep this one from answering.
