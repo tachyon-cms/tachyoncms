@@ -1011,6 +1011,20 @@ impl Access {
         matches!(self.principal, Principal::Preview { .. })
     }
 
+    /// Whether document `id` of `c` reads as its draft in this request: when it works on
+    /// drafts and `c` has them, but for a share link only its own document does (D9). A
+    /// document linking to itself reads as published there too, yet gets this answer.
+    pub(crate) fn reads_draft_of(&self, c: &Collection, id: Uuid) -> bool {
+        self.drafts()
+            && c.schema.drafts()
+            && match &self.principal {
+                Principal::Preview { token, .. } if token.scope == PreviewScope::Share => {
+                    token.collection_id == c.id && token.document_id == id
+                }
+                _ => true,
+            }
+    }
+
     /// Whether the caller is a share link: its own document reads as a draft, and what it
     /// links to as published, one level deep.
     pub(crate) fn is_share(&self) -> bool {
@@ -1853,7 +1867,11 @@ mod tests {
             identity: Identity {
                 user_id: Uuid::now_v7(),
                 role: "admin".into(),
-                abilities: builtin_roles()[0].2.clone(),
+                abilities: builtin_roles()
+                    .into_iter()
+                    .find(|r| r.0 == "admin")
+                    .unwrap()
+                    .2,
             },
             token: tachyon_db::auth::PreviewToken {
                 scope,
@@ -1872,22 +1890,9 @@ mod tests {
         use PreviewScope::{Read, Share};
         let access = |p| Access::new(&state, p, Reach::Nothing);
         let shared = access(link(Share, &["posts:share"])).await.unwrap();
-        assert!(shared.is_share());
-        assert!(!shared.unscoped_admin());
-        assert_eq!(shared.allows(Action::Read, &pages), Compiled::Deny);
-        assert!(shared.linked_of(&pages).is_none());
-        assert!(shared.linked_of(&posts).is_some());
-        // Every refusal is the 404 a missing document gets, never a 403.
-        assert!(matches!(
-            shared.scope(Action::Read, "pages"),
-            Err(ApiError::NotFound)
-        ));
-        assert!(matches!(shared.refuse(), ApiError::NotFound));
-        // Even an `admin` key's link is no unscoped Admin, and a `read` token isn't a link.
-        // Reading its own document's draft, what it links to reads as published, where a
-        // `read` token's links read as drafts.
-        let shared = access(link(Share, &["posts:share"])).await.unwrap();
         let read = access(link(Read, &["posts:share"])).await.unwrap();
+        // Reading its own document's draft, what it links to reads as published, where a
+        // `read` token's links read as drafts. First, since a published read fixes the copy.
         for a in [&shared, &read] {
             assert_eq!(a.copy_for(&posts, true).unwrap(), DocCopy::Draft);
         }
@@ -1904,6 +1909,17 @@ mod tests {
         let published = DocCopy::Published;
         assert_eq!(copies(&shared), (published, false, published, false));
         assert_eq!(copies(&read), (DocCopy::Draft, true, DocCopy::Draft, true));
+        assert!(shared.is_share());
+        assert!(!shared.unscoped_admin());
+        assert_eq!(shared.allows(Action::Read, &pages), Compiled::Deny);
+        assert!(shared.linked_of(&pages).is_none());
+        // Every refusal is the 404 a missing document gets, never a 403.
+        assert!(matches!(
+            shared.scope(Action::Read, "pages"),
+            Err(ApiError::NotFound)
+        ));
+        assert!(matches!(shared.refuse(), ApiError::NotFound));
+        // Even an `admin` key's link is no unscoped Admin, and a `read` token isn't a link.
         let admin = access(link(Share, &["admin"])).await.unwrap();
         assert!(!admin.unscoped_admin());
         let read = access(link(Read, &["admin"])).await.unwrap();

@@ -10,7 +10,7 @@ use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tachyon_core::auth::Action;
 use tachyon_db::auth::{self, Identity, MAX_SHARES, Minted, NewShare, ShareVia};
 use tachyon_db::collections::Collection;
@@ -39,15 +39,17 @@ const DEFAULT_EXPIRES_IN: u64 = 15 * 60;
 const MAX_EXPIRES_IN: u64 = 7 * 24 * 60 * 60;
 const MAX_NOTE: usize = 200;
 
-/// The bidi controls a note refuses beside `char::is_control`'s C0 and C1: shown to other
-/// people in lists, a note mustn't reorder the text around it.
-const BIDI: [char; 11] = [
-    '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}',
-    '\u{2067}', '\u{2068}', '\u{2069}',
+/// What a note refuses beside `char::is_control`'s C0 and C1: shown to other people in
+/// lists, a note mustn't reorder the text around it (the bidi controls, U+061C among them)
+/// or break its line (U+2028, U+2029).
+const REFUSED: [char; 14] = [
+    '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}',
+    '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{2028}', '\u{2029}',
 ];
 
-/// The body: nothing, or `{"expiresIn": seconds, "note": text}`, either left out. Read by
-/// hand, never coerced: `expiresIn` must be a JSON integer (`1e3` and `1000.0` are floats).
+/// The body: nothing, or `{"expiresIn": seconds, "note": text}`, either left out or
+/// `null`. Read by hand, never coerced: `expiresIn` must be a JSON integer (`1e3` and
+/// `1000.0` are floats).
 fn ask(body: &[u8]) -> Result<ShareAsk, ApiError> {
     let mut ask = ShareAsk {
         expires_in: Duration::from_secs(DEFAULT_EXPIRES_IN),
@@ -62,6 +64,7 @@ fn ask(body: &[u8]) -> Result<ShareAsk, ApiError> {
     };
     for (key, value) in body {
         match key.as_str() {
+            "expiresIn" | "note" if value.is_null() => {}
             "expiresIn" => {
                 let secs = value
                     .as_u64()
@@ -74,7 +77,7 @@ fn ask(body: &[u8]) -> Result<ShareAsk, ApiError> {
                     .as_str()
                     .filter(|n| {
                         n.chars().count() <= MAX_NOTE
-                            && !n.chars().any(|c| c.is_control() || BIDI.contains(&c))
+                            && !n.chars().any(|c| c.is_control() || REFUSED.contains(&c))
                     })
                     .ok_or_else(|| {
                         bad("note can be at most 200 characters, with no control or bidi characters.")
@@ -82,6 +85,8 @@ fn ask(body: &[u8]) -> Result<ShareAsk, ApiError> {
                 ask.note = Some(note.to_owned());
             }
             _ => {
+                // Echoed, so cut short: the body is the caller's, and so is its length.
+                let key: String = key.chars().take(40).collect();
                 return Err(bad(&format!(
                     "`{key}` isn't asked here; send expiresIn and note."
                 )));
@@ -134,7 +139,8 @@ async fn mint(
 ) -> Result<Response, ApiError> {
     let site = site_url(state)?;
     access.strip(c, &mut doc);
-    let limits = &state.auth.config.limits();
+    let limits = state.auth.config.limits();
+    let limits = &limits;
     let note = ask.note.as_deref();
     let (minted, secret) = with_fresh_secret(|prefix, hash| async move {
         let new = NewShare {
@@ -162,7 +168,10 @@ async fn mint(
         }
     };
     let token = format!("tcl_{secret}");
-    let doc = doc.as_object().cloned().unwrap_or_default();
+    let doc = match doc {
+        Value::Object(doc) => doc,
+        _ => Map::new(),
+    };
     let url = c
         .schema
         .admin
@@ -194,35 +203,42 @@ pub async fn mint_document(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
+    let c = shareable(&state, &slug)?;
     let caller = minter(&principal, &slug)?;
     no_params(raw.as_deref())?;
     let ask = ask(&body)?;
     let id = parse_id(&id)?;
-    let (c, doc) = document(&state, &access, &slug, id).await?;
+    drafted(&c)?;
+    let doc = document(&state, &access, &c, id).await?;
     access.share_right(&state.pool, &c, id).await?;
     mint(&state, &access, caller, &c, id, doc, ask).await
 }
 
-/// Collection `slug` and the draft of its document `id`, as the share routes reach them:
-/// the auth collection, folders and a draft the caller can't read are 404s.
+/// Collection `slug`, if it has share routes: the auth collection and folders are 404s to
+/// everyone, before who's asking is looked at, since nobody could share there.
+fn shareable(state: &AppState, slug: &str) -> Result<Arc<Collection>, ApiError> {
+    let c = collection(state, slug)?;
+    match c.is_folders() {
+        true => Err(ApiError::NotFound),
+        false => Ok(c),
+    }
+}
+
+/// Document `id` of `c` as the share routes reach it: its draft, or what's published when
+/// `c` has no drafts (now; its links may be older). One the caller can't read is a 404.
 async fn document(
     state: &AppState,
     access: &Access,
-    slug: &str,
+    c: &Collection,
     id: Uuid,
-) -> Result<(Arc<Collection>, Value), ApiError> {
-    let c = collection(state, slug)?;
-    if c.is_folders() {
-        return Err(ApiError::NotFound);
-    }
-    drafted(&c)?;
+) -> Result<Value, ApiError> {
     // A draft they can't read is as missing as a document they can't.
-    match access.copy_for(&c, true) {
+    match access.copy_for(c, c.schema.drafts()) {
         Err(ApiError::Forbidden(_)) => return Err(ApiError::NotFound),
         copy => copy?,
     };
-    let doc = access.read_one(&state.pool, &c, id).await?;
-    Ok((c, to_value(&doc)?))
+    let doc = access.read_one(&state.pool, c, id).await?;
+    to_value(&doc)
 }
 
 /// `POST /api/globals/{slug}/share`: a global's draft, which is a 404 until it's saved.
@@ -238,30 +254,27 @@ pub async fn mint_global(
     let caller = minter(&principal, &slug)?;
     no_params(raw.as_deref())?;
     let ask = ask(&body)?;
-    let (c, doc) = global(&state, &access, slug).await?;
+    let c = crate::globals::global(&state, Ok(Path(slug)))?;
+    drafted(&c)?;
+    let doc = global(&state, &access, &c).await?;
     access.share_right(&state.pool, &c, c.id).await?;
     mint(&state, &access, caller, &c, c.id, doc, ask).await
 }
 
-/// Global `slug` and its draft, as the share routes reach them.
-async fn global(
-    state: &AppState,
-    access: &Access,
-    slug: String,
-) -> Result<(Arc<Collection>, Value), ApiError> {
-    let c = crate::globals::global(state, Ok(Path(slug)))?;
-    drafted(&c)?;
+/// Global `c` as the share routes reach it: its draft, or what's published when it has
+/// no drafts.
+async fn global(state: &AppState, access: &Access, c: &Collection) -> Result<Value, ApiError> {
     // A global's existence isn't secret: refusals stay 403s.
-    access.permit(Action::Read, &c)?;
-    access.copy_for(&c, true)?;
-    let doc = crate::globals::read(state, access, &c).await?;
-    Ok((c, doc))
+    access.permit(Action::Read, c)?;
+    access.copy_for(c, c.schema.drafts())?;
+    crate::globals::read(state, access, c).await
 }
 
-/// Revokes the share links of document `id` of `c` (whose draft the caller has read) that
-/// the caller may reach: `share` alone, 204 or a 404, or all of them, `{"revoked": n}`. A
-/// key reaches only its owner's; a session with the right to share the document, every
-/// one; any other session, its own (D11).
+/// Revokes the share links of document `id` of `c` (which the caller has read) that the
+/// caller may reach: `share` alone, 204 or a 404, or all of them, `{"revoked": n}`. A key
+/// reaches only its owner's; a session with the right to share the document, every one;
+/// any other session, its own (D11). Where drafts are off nobody may share, so a session
+/// reaches its own, and an Admin's every one: links minted before then stay revocable.
 async fn revoke(
     state: &AppState,
     access: &Access,
@@ -270,11 +283,13 @@ async fn revoke(
     id: Uuid,
     share: Option<Uuid>,
 ) -> Result<Response, ApiError> {
+    let own = Some(identity.user_id);
     let minted_by = match via {
-        ShareVia::Key(_) => Some(identity.user_id),
+        ShareVia::Key(_) => own,
+        ShareVia::Session(_) if !c.schema.drafts() => own.filter(|_| !access.unscoped_admin()),
         ShareVia::Session(_) => match access.share_right(&state.pool, c, id).await {
             Ok(()) => None,
-            Err(ApiError::Forbidden(_)) => Some(identity.user_id),
+            Err(ApiError::Forbidden(_)) => own,
             Err(e) => return Err(e),
         },
     };
@@ -297,10 +312,11 @@ pub async fn revoke_document(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
+    let c = shareable(&state, &slug)?;
     let caller = minter(&principal, &slug)?;
     no_params(raw.as_deref())?;
     let id = parse_id(&id)?;
-    let (c, _) = document(&state, &access, &slug, id).await?;
+    document(&state, &access, &c, id).await?;
     revoke(&state, &access, caller, &c, id, None).await
 }
 
@@ -314,10 +330,11 @@ pub async fn revoke_document_one(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
     let Path((slug, id, share)) = path.map_err(|_| ApiError::NotFound)?;
+    let c = shareable(&state, &slug)?;
     let caller = minter(&principal, &slug)?;
     no_params(raw.as_deref())?;
     let (id, share) = (parse_id(&id)?, parse_id(&share)?);
-    let (c, _) = document(&state, &access, &slug, id).await?;
+    document(&state, &access, &c, id).await?;
     revoke(&state, &access, caller, &c, id, Some(share)).await
 }
 
@@ -332,7 +349,8 @@ pub async fn revoke_global(
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
     let caller = minter(&principal, &slug)?;
     no_params(raw.as_deref())?;
-    let (c, _) = global(&state, &access, slug).await?;
+    let c = crate::globals::global(&state, Ok(Path(slug)))?;
+    global(&state, &access, &c).await?;
     revoke(&state, &access, caller, &c, c.id, None).await
 }
 
@@ -348,7 +366,8 @@ pub async fn revoke_global_one(
     let caller = minter(&principal, &slug)?;
     no_params(raw.as_deref())?;
     let share = parse_id(&share)?;
-    let (c, _) = global(&state, &access, slug).await?;
+    let c = crate::globals::global(&state, Ok(Path(slug)))?;
+    global(&state, &access, &c).await?;
     revoke(&state, &access, caller, &c, c.id, Some(share)).await
 }
 
@@ -372,11 +391,11 @@ mod tests {
         }
     }
 
-    /// The spec's bidi controls, listed apart from the parser's so the two are checked
-    /// against each other.
-    const BIDI_SENT: [char; 11] = [
-        '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}',
-        '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    /// The bidi controls and line breaks a note refuses, listed apart from the parser's so
+    /// the two are checked against each other.
+    const REFUSED_SENT: [char; 14] = [
+        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+        '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{2028}', '\u{2029}',
     ];
 
     /// An `expiresIn` value as JSON text, and the seconds it asks for when it's valid.
@@ -398,7 +417,11 @@ mod tests {
                 None,
             ),
             5 => (format!("\"{}\"", rng.n(700_000)), None),
-            6 => (rng.pick(&["null", "true", "[]", "{}"]).into(), None),
+            // `null` is left out: the default.
+            6 => match rng.pick(&["null", "true", "[]", "{}"]) {
+                "null" => ("null".into(), Some(DEFAULT_EXPIRES_IN)),
+                other => (other.into(), None),
+            },
             // Past u64, or far past the cap: never coerced into range.
             7 => {
                 let len = 19 + rng.n(30);
@@ -417,8 +440,8 @@ mod tests {
         }
     }
 
-    /// A random char: plain, accented, emoji, a control (C0, DEL, C1), a bidi control, or
-    /// one JSON escapes.
+    /// A random char: plain, accented, emoji, a control (C0, DEL, C1), a bidi control or
+    /// line break, or one JSON escapes.
     fn char_of(rng: &mut Rng) -> char {
         match rng.n(10) {
             0..=2 => char::from(b'a' + rng.n(26) as u8),
@@ -427,15 +450,19 @@ mod tests {
             5 => ['"', '\\', ' ', '/'][rng.n(4)],
             6 => char::from(rng.n(0x20) as u8),
             7 => ['\u{7f}', char::from_u32(0x80 + rng.n(0x20) as u32).unwrap()][rng.n(2)],
-            8 => BIDI_SENT[rng.n(BIDI_SENT.len())],
+            8 => REFUSED_SENT[rng.n(REFUSED_SENT.len())],
             _ => '中',
         }
     }
 
-    /// A `note` value as JSON text, and the note when it's valid.
-    fn note(rng: &mut Rng) -> (String, Option<String>) {
+    /// A `note` value as JSON text, and when it's valid, the note it sets (`null` sets
+    /// none).
+    fn note(rng: &mut Rng) -> (String, Option<Option<String>>) {
         if rng.n(8) == 0 {
-            return (rng.pick(&["null", "3", "[]", "{}", "true"]).into(), None);
+            return match rng.pick(&["null", "3", "[]", "{}", "true"]) {
+                "null" => ("null".into(), Some(None)),
+                other => (other.into(), None),
+            };
         }
         // Mostly plain, so the valid side is well covered.
         let len = rng.n(261);
@@ -447,8 +474,23 @@ mod tests {
             })
             .collect();
         let ok = s.chars().count() <= 200
-            && !s.chars().any(|c| c.is_control() || BIDI_SENT.contains(&c));
-        (serde_json::to_string(&s).unwrap(), ok.then_some(s))
+            && !s
+                .chars()
+                .any(|c| c.is_control() || REFUSED_SENT.contains(&c));
+        (serde_json::to_string(&s).unwrap(), ok.then_some(Some(s)))
+    }
+
+    #[test]
+    fn an_unknown_key_is_echoed_cut_short() {
+        let body = format!("{{\"{}\": 1}}", "k".repeat(10_000));
+        let Err(ApiError::BadRequest(m)) = ask(body.as_bytes()) else {
+            panic!("refused");
+        };
+        let key = "k".repeat(40);
+        assert_eq!(
+            m,
+            format!("`{key}` isn't asked here; send expiresIn and note.")
+        );
     }
 
     #[test]
@@ -479,7 +521,7 @@ mod tests {
                     if rng.n(3) > 0 {
                         let (text, sent) = note(&mut rng);
                         ok &= sent.is_some();
-                        want.note = sent;
+                        want.note = sent.flatten();
                         parts.push(format!("\"note\": {text}"));
                     }
                     if rng.n(6) == 0 {

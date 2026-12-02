@@ -204,6 +204,7 @@ pub(crate) fn share_header_ok(headers: &HeaderMap) -> bool {
 /// may a `share` token whose request has `share_header_ok`'s header; a `populate` token
 /// may `POST` to its own document's or global's live preview, with no parameter at all.
 async fn preview_allows(state: &AppState, token: &PreviewToken, parts: &mut Parts) -> bool {
+    // Both handlers run `still_shares` for a share token; a route added here needs it too.
     const READS: [&str; 2] = ["/api/{collection}/{id}", "/api/globals/{slug}"];
     let (method, [one, global], allowed): (_, _, &[&str]) = match token.scope {
         PreviewScope::Read => (Method::GET, READS, &["draft", "depth"]),
@@ -416,7 +417,11 @@ mod tests {
         let identity = Identity {
             user_id: Uuid::now_v7(),
             role: "admin".into(),
-            abilities: builtin_roles()[0].2.clone(),
+            abilities: builtin_roles()
+                .into_iter()
+                .find(|r| r.0 == "admin")
+                .unwrap()
+                .2,
         };
         let key = |scopes: &[&str]| Principal::Key {
             identity: identity.clone(),
@@ -463,6 +468,9 @@ mod tests {
         }
     }
 
+    /// `"1 "` is refused here, though hyper trims a value's spaces off the wire, so a
+    /// real request sending it arrives as `1` and passes: this checks the bytes we're
+    /// handed, not what a client typed.
     const SHARE_VALUES: &[&str] = &[
         "1", "0", "", "true", "01", "1 ", "1,1", "1, 1", "\u{31}", "\u{ff11}",
     ];

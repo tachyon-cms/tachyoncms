@@ -251,6 +251,36 @@ async fn only_a_publisher_of_the_document_may_share_it(pool: PgPool) {
     assert_problem(&send_with(&anon, req, None).await, 404);
 }
 
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_publish_rule_that_filters_decides_each_mint_and_read(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let rule = json!({"publish": {"path": "ok"}});
+    let put = Some(json!({"schema": posts(Some(rule))}));
+    ok(&admin, "PUT", "/api/admin/collections/posts", put).await;
+    let editor = on(&admin, "editor").await;
+    let (yes, no) = (post(&editor, "ok").await, post(&editor, "no").await);
+
+    // Minting goes by the draft the filter matches.
+    let token = link(&editor, "posts", &yes).await;
+    let res = call(&editor, "POST", &format!("/api/posts/{no}/share"), None).await;
+    assert_problem(&res, 403);
+    assert_eq!(
+        res.json["detail"],
+        "Only someone who can publish this document can share it."
+    );
+
+    // So does every read: a save that stops the match refuses the link, and one that
+    // matches again lets it back.
+    let holder = as_link(&admin, &token, &["1"]);
+    let read = format!("/api/posts/{yes}?draft=true");
+    assert_eq!(ok(&holder, "GET", &read, None).await["path"], "ok");
+    let doc = format!("/api/posts/{yes}");
+    ok(&editor, "PATCH", &doc, Some(json!({"path": "no"}))).await;
+    as_if_missing(&admin, &call(&holder, "GET", &read, None).await).await;
+    ok(&editor, "PATCH", &doc, Some(json!({"path": "ok"}))).await;
+    ok(&holder, "GET", &read, None).await;
+}
+
 /// A raw body, so numbers go as written.
 async fn raw(app: &Router, uri: &str, body: &str) -> Res {
     send(app, "POST", uri, Some(body)).await
@@ -276,13 +306,32 @@ async fn sharing_refuses_what_it_cant_share(pool: PgPool) {
         "`plain` has no drafts, so there's nothing to share before publishing."
     );
 
-    // Accounts and folders have no share route.
+    // Accounts and folders have no share route, whoever asks: a key without the share
+    // scope gets the 404 too, never a 403 naming a scope that couldn't work there.
     let me = ok(&admin, "GET", "/api/auth/me", None).await;
-    let uri = format!("/api/users/{}/share", me["id"].as_str().unwrap());
-    assert_problem(&call(&admin, "POST", &uri, None).await, 404);
     let folder = ok(&admin, "POST", "/api/folders", Some(json!({"name": "F"}))).await;
-    let uri = format!("/api/folders/{}/share", folder["id"].as_str().unwrap());
-    assert_problem(&call(&admin, "POST", &uri, None).await, 404);
+    let made = ok(
+        &admin,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "w", "scopes": ["posts:write"]})),
+    )
+    .await;
+    let writer = common::with_key(admin.clone(), made["key"].as_str().unwrap());
+    for doc in [
+        format!("/api/users/{}", me["id"].as_str().unwrap()),
+        format!("/api/folders/{}", folder["id"].as_str().unwrap()),
+    ] {
+        for app in [&admin, &writer] {
+            for (method, uri) in [
+                ("POST", format!("{doc}/share")),
+                ("DELETE", format!("{doc}/share")),
+                ("DELETE", format!("{doc}/share/{}", Uuid::now_v7())),
+            ] {
+                assert_problem(&call(app, method, &uri, None).await, 404);
+            }
+        }
+    }
 
     // A global never saved has nothing to share; once saved, it does.
     assert_problem(
@@ -335,12 +384,26 @@ async fn sharing_refuses_what_it_cant_share(pool: PgPool) {
         "a\u{0085}b".into(),
         "a\u{202E}b".into(),
         "a\u{2066}b".into(),
+        "a\u{061C}b".into(),
+        "a\u{2028}b".into(),
+        "a\u{2029}b".into(),
         "x".repeat(201),
     ] {
         let res = call(&editor, "POST", &share, Some(json!({"note": bad}))).await;
         assert_problem(&res, 400);
         assert_eq!(res.json["detail"], refused, "{bad:?}");
     }
+    // `null` is as good as left out.
+    let res = call(
+        &editor,
+        "POST",
+        &share,
+        Some(json!({"expiresIn": null, "note": null})),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    about(&pool, &res.json["expiresAt"], 900).await;
+    assert_eq!(res.json["note"], Value::Null);
     // Characters, not bytes, in Rust and in Postgres alike.
     for good in ["é".repeat(200), "🙂".repeat(200)] {
         let res = call(&editor, "POST", &share, Some(json!({"note": good}))).await;
@@ -348,7 +411,7 @@ async fn sharing_refuses_what_it_cant_share(pool: PgPool) {
         assert_eq!(res.json["note"], good);
     }
 
-    // 200 live links each; an expired one doesn't count. The Editor has 2; 197 more and
+    // 200 live links each; an expired one doesn't count. The Editor has 3; 196 more and
     // an expired one by SQL, to keep it fast.
     let editor_id = editor_id(&pool).await;
     sqlx::query(
@@ -357,7 +420,7 @@ async fn sharing_refuses_what_it_cant_share(pool: PgPool) {
          SELECT gen_random_uuid(), t.tenant_id, t.user_id, 'share', t.collection_id,
                 t.document_id, 'fill' || n, 'h', now() + interval '1 hour'
          FROM (SELECT * FROM preview_tokens WHERE user_id = $1 LIMIT 1) t,
-              generate_series(1, 198) n",
+              generate_series(1, 197) n",
     )
     .bind(editor_id)
     .execute(&pool)
@@ -491,7 +554,7 @@ async fn a_mint_racing_what_ends_a_link_leaves_no_live_row(pool: PgPool) {
     tx.commit().await.unwrap();
 
     // A key revoke, for a key's mint: the mint waits on the key, then finds it revoked.
-    // As `auth::revoke_api_key` runs it, held open: the key's UPDATE, then its rows.
+    // `auth::revoke_api_key`'s own statements, held open.
     let editor = as_role(&pool, "editor").await;
     let made = ok(
         &editor,
@@ -517,16 +580,11 @@ async fn a_mint_racing_what_ends_a_link_leaves_no_live_row(pool: PgPool) {
     // Used once, so using it again doesn't note the use under the revoke's lock.
     ok(&keyed, "GET", "/api/posts?draft=true", None).await;
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query("UPDATE api_keys SET revoked_at = now() WHERE id = $1")
-        .bind(key_id)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM preview_tokens WHERE api_key_id = $1")
-        .bind(key_id)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    assert!(
+        auth::revoke_api_key_in(&mut tx, editor_id, key_id)
+            .await
+            .unwrap()
+    );
     refused_stale(&mint_while(&pool, &keyed, &share, tx).await);
     assert_eq!(live_shares(&pool).await, 0);
 
@@ -807,6 +865,21 @@ async fn a_link_ends_with_its_minters_rights(pool: PgPool) {
     ok(&admin, "PATCH", &user, Some(json!({"password": PASSWORD}))).await;
     assert_problem(&call(&holder, "GET", &read, None).await, 401);
 
+    // Its own end.
+    let (_, holder) = fresh().await;
+    sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_problem(&call(&holder, "GET", &read, None).await, 401);
+
+    // An email change, as it ends their other sessions.
+    let (_, holder) = fresh().await;
+    let email = |e: &str| json!({"email": e});
+    ok(&admin, "PATCH", &user, Some(email("ed@example.com"))).await;
+    assert_problem(&call(&holder, "GET", &read, None).await, 401);
+    ok(&admin, "PATCH", &user, Some(email("editor@example.com"))).await;
+
     // Deleting the minter.
     let (_, holder) = fresh().await;
     let res = call(&admin, "DELETE", &user, None).await;
@@ -1072,7 +1145,7 @@ async fn whose_links_a_revoke_reaches(pool: PgPool) {
     ok(&admin, "PUT", schema, put(Some(authors))).await;
     let id = post(&author, "theirs").await;
     let share = format!("/api/posts/{id}/share");
-    let (la, _) = minted(&author, &share).await;
+    minted(&author, &share).await;
     let (le, te) = minted(&editor, &share).await;
     ok(&admin, "PUT", schema, put(None)).await;
 
@@ -1081,9 +1154,11 @@ async fn whose_links_a_revoke_reaches(pool: PgPool) {
     assert_problem(&res, 404);
     assert_eq!(ok(&author, "DELETE", &share, None).await["revoked"], 1);
     assert_eq!(share_reads(&admin, &te, &id).await, 200);
-    let (_, ta) = minted(&admin, &share).await;
-    let res = call(&author, "DELETE", &format!("{share}/{la}"), None).await;
+    // Nor the Admin's.
+    let (lad, ta) = minted(&admin, &share).await;
+    let res = call(&author, "DELETE", &format!("{share}/{lad}"), None).await;
     assert_problem(&res, 404);
+    assert_eq!(share_reads(&admin, &ta, &id).await, 200);
 
     // A `posts:share` key of the Editor's: only the Editor's.
     let made = ok(
@@ -1151,6 +1226,113 @@ async fn a_globals_link_is_revoked_by_its_own_routes(pool: PgPool) {
         json!({"revoked": 1})
     );
     assert_eq!(reads(t2).await, 401);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn links_stay_revocable_once_drafts_are_turned_off(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let editor = on(&admin, "editor").await;
+    let id = post(&editor, "a").await;
+    let share = format!("/api/posts/{id}/share");
+    let (l1, t1) = minted(&editor, &share).await;
+    let (_, t2) = minted(&editor, &share).await;
+    let (_, t3) = minted(&admin, &share).await;
+    // Drafts go off only once nothing is left unpublished.
+    ok(&editor, "POST", &format!("/api/posts/{id}/publish"), None).await;
+    let mut schema = posts(None);
+    schema.as_object_mut().unwrap().remove("versions");
+    let put = Some(json!({"schema": schema, "confirm": true}));
+    ok(&admin, "PUT", "/api/admin/collections/posts", put).await;
+    // Refused while drafts are off, and still revocable: their own by anyone, everyone's
+    // by an Admin.
+    assert_eq!(share_reads(&admin, &t1, &id).await, 404);
+    let res = call(&editor, "DELETE", &format!("{share}/{l1}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    assert_eq!(ok(&editor, "DELETE", &share, None).await["revoked"], 1);
+    assert_eq!(ok(&admin, "DELETE", &share, None).await["revoked"], 1);
+    ok(
+        &admin,
+        "PUT",
+        "/api/admin/collections/posts",
+        Some(json!({"schema": posts(None)})),
+    )
+    .await;
+    for t in [&t1, &t2, &t3] {
+        assert_eq!(share_reads(&admin, t, &id).await, 401);
+    }
+
+    // A global's too.
+    let home = "/api/globals/home";
+    ok(&editor, "PATCH", home, Some(json!({"headline": "Hi"}))).await;
+    let share = format!("{home}/share");
+    let (l1, t1) = minted(&editor, &share).await;
+    ok(&editor, "POST", &format!("{home}/publish"), None).await;
+    let off = json!({"slug": "home", "kind": "global",
+                     "fields": [{"name": "headline", "type": "text"}]});
+    let put = Some(json!({"schema": off, "confirm": true}));
+    ok(&admin, "PUT", "/api/admin/collections/home", put).await;
+    let read = format!("{home}?draft=true");
+    let res = call(&as_link(&admin, &t1, &["1"]), "GET", &read, None).await;
+    as_if_missing(&admin, &res).await;
+    let res = call(&editor, "DELETE", &format!("{share}/{l1}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_globals_refusals_are_403s(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let (editor, author) = (on(&admin, "editor").await, on(&admin, "author").await);
+    let headline = Some(json!({"headline": "Soon"}));
+    ok(&editor, "PATCH", "/api/globals/home", headline).await;
+    let share = "/api/globals/home/share";
+    let (le, te) = minted(&editor, share).await;
+    let refused = |res: &Res, detail: &str| {
+        assert_problem(res, 403);
+        assert_eq!(res.json["detail"], detail);
+    };
+    let unreadable = "`draft`: you don't have permission to read the drafts of `home`";
+    let no_publish = "Only someone who can publish this document can share it.";
+
+    // A draft they can't read: 403 to mint and to revoke, as the global is no secret.
+    refused(&call(&author, "POST", share, None).await, unreadable);
+    refused(&call(&author, "DELETE", share, None).await, unreadable);
+    let one = format!("{share}/{le}");
+    refused(&call(&author, "DELETE", &one, None).await, unreadable);
+
+    // One they can read but not publish: 403 to mint, and a revoke reaches only their own.
+    let schema = |access: Value| {
+        json!({"schema": {"slug": "home", "kind": "global", "versions": {"drafts": true},
+               "admin": {"preview": {"url": "/", "shareUrl": "/?token={token}"}},
+               "access": access, "fields": [{"name": "headline", "type": "text"}]}})
+    };
+    let everyone = json!({"role": ["admin", "editor", "author"]});
+    let put = schema(json!({"readDrafts": everyone}));
+    ok(&admin, "PUT", "/api/admin/collections/home", Some(put)).await;
+    refused(&call(&author, "POST", share, None).await, no_publish);
+    assert_eq!(ok(&author, "DELETE", share, None).await["revoked"], 0);
+    assert_problem(&call(&author, "DELETE", &one, None).await, 404);
+
+    // A key: without `home:share`, the scope it needs; with it, its owner's right decides.
+    let key = |owner: Router, scopes: Value| {
+        let admin = admin.clone();
+        async move {
+            let body = Some(json!({"name": "k", "scopes": scopes}));
+            let made = ok(&owner, "POST", "/api/auth/keys", body).await;
+            common::with_key(admin, made["key"].as_str().unwrap())
+        }
+    };
+    let writer = key(editor.clone(), json!(["home:write"])).await;
+    refused(
+        &call(&writer, "POST", share, None).await,
+        "This API key can't share `home`; it needs the home:share scope.",
+    );
+    let theirs = key(author.clone(), json!(["home:share"])).await;
+    refused(&call(&theirs, "POST", share, None).await, no_publish);
+    let ours = key(editor.clone(), json!(["home:share"])).await;
+    minted(&ours, share).await;
+    // The Editor's first link read throughout.
+    let holder = as_link(&admin, &te, &["1"]);
+    ok(&holder, "GET", "/api/globals/home?draft=true", None).await;
 }
 
 /// Points share link `link` at post `id`, which is in the trash, where no mint can: what
@@ -1267,4 +1449,110 @@ async fn what_happens_to_the_document_ends_its_links(pool: PgPool) {
     )
     .await;
     shows("d1").await;
+
+    // That unpublish, when it runs, ends the link as one by hand does.
+    run_due(&pool).await;
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM jobs WHERE kind = 'unpublish' AND document_id = $1::uuid",
+    )
+    .bind(&d)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "done");
+    assert_eq!(share_reads(&admin, &link, &d).await, 401);
+}
+
+/// Makes every queued job due now and runs them on a worker until none is left.
+async fn run_due(pool: &PgPool) {
+    let options = Options {
+        jobs: tachyon_api::JobsConfig {
+            workers: 1,
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    let _worker = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    // The hourly file sweep queues its next run each time, so it's never done.
+    let due = "UPDATE jobs SET run_at = now()
+               WHERE state = 'queued' AND kind <> 'file_cleanup_sweep'";
+    for _ in 0..200 {
+        sqlx::query(due).execute(pool).await.unwrap();
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs
+             WHERE state IN ('queued', 'running') AND kind <> 'file_cleanup_sweep'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if pending == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("jobs still pending");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn only_the_shared_uploads_file_url_asks_for_its_draft(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let storages = tachyon_media::storage::Storages::open(&std::collections::BTreeMap::from([(
+        "default".into(),
+        tachyon_media::storage::StorageConfig::local(dir.path()),
+    )]))
+    .unwrap();
+    let options = Options {
+        live_preview: config(),
+        uploads: tachyon_api::UploadsConfig {
+            temp_dir: dir.path().to_owned(),
+            storages: std::sync::Arc::new(storages),
+            ..Default::default()
+        },
+        ..Options::default()
+    };
+    let setup = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let res = send(&setup, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let admin = common::signed_in(setup, ADMIN).await;
+    for schema in [
+        json!({"slug": "media", "versions": {"drafts": true}, "upload": {},
+               "fields": [{"name": "alt", "type": "text"}]}),
+        json!({"slug": "cards", "versions": {"drafts": true},
+               "fields": [{"name": "pic", "type": "upload", "relationTo": "media"}]}),
+    ] {
+        ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    }
+    let png = common::png(4, 4);
+    let res = common::upload(&admin, "POST", "/api/media", Some(&png), "a.png", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let media = res.json["id"].as_str().unwrap().to_owned();
+    ok(&admin, "POST", &format!("/api/media/{media}/publish"), None).await;
+    let card = ok(&admin, "POST", "/api/cards", Some(json!({"pic": media}))).await;
+    let card = card["id"].as_str().unwrap().to_owned();
+    let asks_draft = |v: &Value| v.as_str().unwrap().contains("draft=true");
+
+    // The Admin's own draft read links the media's draft; the card's link, its published
+    // file, which is the one it shows.
+    let read = format!("/api/cards/{card}?draft=true&depth=1");
+    assert!(asks_draft(
+        &ok(&admin, "GET", &read, None).await["pic"]["url"]
+    ));
+    let holder = as_link(&admin, &link(&admin, "cards", &card).await, &["1"]);
+    let res = ok(&holder, "GET", &read, None).await;
+    assert!(!asks_draft(&res["pic"]["url"]), "{res}");
+    // A link to the upload itself shows its draft, and so its draft's file.
+    let holder = as_link(&admin, &link(&admin, "media", &media).await, &["1"]);
+    let res = ok(
+        &holder,
+        "GET",
+        &format!("/api/media/{media}?draft=true"),
+        None,
+    )
+    .await;
+    assert!(asks_draft(&res["url"]), "{res}");
 }
