@@ -1239,6 +1239,60 @@ impl Access {
         Ok(draft)
     }
 
+    /// Refuses unless the caller may share document `id` of `c`: `publish_guard`'s
+    /// judgement (the read, `readDrafts` and `publish` rules on its draft, an own-only right
+    /// meaning one they created) on the owner's rights, so a key's scopes don't apply: its
+    /// `share` scope gated the route, and the owner's rights decide (D11). A draft they
+    /// can't read is a 404, or a 403 for a global that's there; one they can read but not
+    /// publish is a 403.
+    pub(crate) async fn share_right(
+        &self,
+        pool: &PgPool,
+        c: &Collection,
+        id: Uuid,
+    ) -> Result<(), ApiError> {
+        let global = c.schema.kind == CollectionKind::Global;
+        let sees = |r: Readable| async move {
+            let one = HashMap::from([(c.id, r)]);
+            Ok::<_, ApiError>(!get_many_readable(pool, &[id], &one).await?.is_empty())
+        };
+        let draft = match self.allows_in(Action::Read, c, false) {
+            Compiled::Deny => None,
+            Compiled::Allow => self.draft_readable_in(c, None, false),
+            Compiled::Filter(f) => self.draft_readable_in(c, Some(f), false),
+        };
+        let draft = match draft {
+            Some(d) if sees(d.clone()).await? => d,
+            _ if global && documents::get(pool, c.id, id, DocCopy::Draft).await.is_ok() => {
+                return Err(self.refuse());
+            }
+            _ => return Err(ApiError::NotFound),
+        };
+        let refused = || {
+            ApiError::Forbidden("Only someone who can publish this document can share it.".into())
+        };
+        let publish = match self.allows_in(Action::Publish, c, false) {
+            Compiled::Deny => return Err(refused()),
+            Compiled::Allow => None,
+            Compiled::Filter(f) => Some(f),
+        };
+        // Nobody created a global, so an own-only right reaches none.
+        let owner = match self.own_only_in(Action::Publish, c, false) {
+            false => draft.owner,
+            true if global => return Err(refused()),
+            true => Some(self.user_id().ok_or_else(refused)?),
+        };
+        let publishable = Readable {
+            filter: both(draft.filter, publish),
+            owner,
+            ..draft
+        };
+        match sees(publishable).await? {
+            true => Ok(()),
+            false => Err(refused()),
+        }
+    }
+
     /// What publishing a document of `c` runs under, before any document is looked at (see
     /// `publish_guard`, which also judges the document): the draft under the read,
     /// `readDrafts` and `publish` rules. A 400 when `c` has no drafts; a 404 when the

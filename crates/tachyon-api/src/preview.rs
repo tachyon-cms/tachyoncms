@@ -160,10 +160,8 @@ async fn mint(
             ));
         }
     };
-    // A prefix collision is very unlikely (36^8), but a fresh draw is cheaper than a 500.
-    for _ in 0..3 {
-        let (prefix, secret) = new_secret();
-        match auth::create_preview_token(
+    let (expires, token) = with_fresh_secret(|prefix, hash| async move {
+        let made = auth::create_preview_token(
             &state.pool,
             session,
             user,
@@ -171,25 +169,40 @@ async fn mint(
             c.id,
             id,
             &prefix,
-            &token_hash(&secret),
+            &hash,
             ttl,
         )
-        .await
-        {
-            Ok(expires) => {
-                let expires = expires
-                    .format(&Rfc3339)
-                    .map_err(|e| ApiError::Internal(e.to_string()))?;
-                return Ok((format!("tcp_{prefix}_{secret}"), expires));
-            }
-            Err(tachyon_db::DbError::UniqueViolation(_)) => continue,
+        .await;
+        made.map_err(|e| match e {
             // Signed out mid-request: the answer any request on an ended session gets.
-            Err(tachyon_db::DbError::NotFound) => {
-                return Err(ApiError::Unauthorized(
-                    "This session has ended. Sign in again.".into(),
-                ));
+            DbError::NotFound => {
+                ApiError::Unauthorized("This session has ended. Sign in again.".into())
             }
-            Err(e) => return Err(e.into()),
+            e => e.into(),
+        })
+    })
+    .await?;
+    let expires = expires
+        .format(&Rfc3339)
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok((format!("tcp_{token}"), expires))
+}
+
+/// Stores a token through `insert`, handed a fresh prefix and the hash of a fresh secret:
+/// what it made, and `<prefix>_<secret>` to follow the token's own prefix. A prefix
+/// collision is very unlikely (36^8), but a fresh draw is cheaper than a 500, so a clash
+/// draws again, up to 3 times.
+pub(crate) async fn with_fresh_secret<T, Fut>(
+    mut insert: impl FnMut(String, [u8; 32]) -> Fut,
+) -> Result<(T, String), ApiError>
+where
+    Fut: Future<Output = Result<T, ApiError>>,
+{
+    for _ in 0..3 {
+        let (prefix, secret) = new_secret();
+        match insert(prefix.clone(), token_hash(&secret)).await {
+            Err(ApiError::Unique(_)) => continue,
+            made => return made.map(|t| (t, format!("{prefix}_{secret}"))),
         }
     }
     Err(ApiError::Internal(
@@ -197,7 +210,8 @@ async fn mint(
     ))
 }
 
-fn site_url(state: &AppState) -> Result<&str, ApiError> {
+/// The site previews open on, without a trailing `/`; a 409 without one.
+pub(crate) fn site_url(state: &AppState) -> Result<&str, ApiError> {
     state
         .live_preview
         .site_url
@@ -299,7 +313,7 @@ async fn answer(
     Ok(no_store(body))
 }
 
-fn no_store(body: Value) -> Response {
+pub(crate) fn no_store(body: Value) -> Response {
     let mut response = Json(body).into_response();
     response
         .headers_mut()

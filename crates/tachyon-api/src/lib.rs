@@ -256,6 +256,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         )
         .route("/api/globals/{slug}/diff", get(versions::diff_global))
         .route("/api/globals/{slug}/preview", post(preview::global))
+        .route("/api/globals/{slug}/share", post(share::mint_global))
         .route(
             "/api/globals/{slug}/live-preview",
             post(preview::live_global),
@@ -309,6 +310,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         )
         .route("/api/{collection}/{id}/diff", get(versions::diff))
         .route("/api/{collection}/{id}/preview", post(preview::document))
+        .route("/api/{collection}/{id}/share", post(share::mint_document))
         .route(
             "/api/{collection}/{id}/live-preview",
             post(preview::live_document),

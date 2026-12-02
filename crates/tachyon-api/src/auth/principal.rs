@@ -85,7 +85,6 @@ impl Principal {
     /// Whether this caller may mint, list and revoke share links for `collection`: a
     /// session, or a key with `share` there (or everywhere) or `admin`. Never an `Action`,
     /// so a `write` scope doesn't grant it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the share routes call it"))]
     pub(crate) fn may_share(&self, collection: &str) -> bool {
         match self {
             Self::User { .. } => true,

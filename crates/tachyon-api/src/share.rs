@@ -1,12 +1,27 @@
 //! `POST /api/{collection}/{id}/share` and `/api/globals/{slug}/share`: a share link, which
 //! shows one draft to someone without an account.
-#![cfg_attr(not(test), expect(dead_code, reason = "the mint routes call it"))]
 
 use std::time::Duration;
 
-use serde_json::Value;
+use axum::body::Bytes;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+use tachyon_core::auth::Action;
+use tachyon_db::auth::{self, Identity, MAX_SHARES, Minted, NewShare, ShareVia};
+use tachyon_db::collections::Collection;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
 
-use crate::ApiError;
+use crate::access::Access;
+use crate::auth::principal::{Principal, preview_refused};
+use crate::documents::{collection, parse_id};
+use crate::params::no_params;
+use crate::populate::to_value;
+use crate::preview::{no_store, site_url, with_fresh_secret};
+use crate::{ApiError, AppState};
 
 /// What a share body asks for: how long the link lasts, and a note to tell it apart.
 #[derive(Debug, PartialEq)]
@@ -72,6 +87,151 @@ fn ask(body: &[u8]) -> Result<ShareAsk, ApiError> {
         }
     }
     Ok(ask)
+}
+
+/// Who mints, and through what. Refused before anything about the request is read: a
+/// key needs the `share` scope for `slug`, whatever else it may do there.
+fn minter<'p>(principal: &'p Principal, slug: &str) -> Result<(&'p Identity, ShareVia), ApiError> {
+    match principal {
+        Principal::User {
+            identity, session, ..
+        } => Ok((identity, ShareVia::Session(*session))),
+        Principal::Key { identity, key, .. } if principal.may_share(slug) => {
+            Ok((identity, ShareVia::Key(*key)))
+        }
+        Principal::Key { .. } => Err(ApiError::Forbidden(format!(
+            "This API key can't share `{slug}`; it needs the {slug}:share scope."
+        ))),
+        Principal::Preview { .. } => Err(preview_refused()),
+        Principal::Anonymous => Err(ApiError::Unauthorized("Sign in first.".into())),
+    }
+}
+
+/// Refuses `c` when it has no drafts: what's published is already on the site.
+fn drafted(c: &Collection) -> Result<(), ApiError> {
+    match c.schema.drafts() {
+        true => Ok(()),
+        false => Err(ApiError::BadRequest(format!(
+            "`{}` has no drafts, so there's nothing to share before publishing.",
+            c.schema.slug
+        ))),
+    }
+}
+
+/// Mints a share link of document `id` of `c`, whose draft the caller reads as `doc`, and
+/// answers with it: 201, its URL filled from `admin.preview.shareUrl` when that has a
+/// `{token}` (else `null`), never `preview.url`, which leads where tokens may be traded.
+async fn mint(
+    state: &AppState,
+    access: &Access,
+    (identity, via): (&Identity, ShareVia),
+    c: &Collection,
+    id: Uuid,
+    mut doc: Value,
+    ask: ShareAsk,
+) -> Result<Response, ApiError> {
+    let site = site_url(state)?;
+    access.strip(c, &mut doc);
+    let limits = &state.auth.config.limits();
+    let note = ask.note.as_deref();
+    let (minted, secret) = with_fresh_secret(|prefix, hash| async move {
+        let new = NewShare {
+            user_id: identity.user_id,
+            role: &identity.role,
+            via,
+            collection_id: c.id,
+            document_id: id,
+            prefix: &prefix,
+            token_hash: &hash,
+            expires_in: ask.expires_in,
+            note,
+        };
+        Ok(auth::create_share_link(&state.pool, &new, limits).await?)
+    })
+    .await?;
+    let (share, expires_at) = match minted {
+        Minted::Made { id, expires_at } => (id, expires_at),
+        Minted::Stale => return Err(ApiError::Unauthorized("Sign in again.".into())),
+        Minted::Gone => return Err(ApiError::NotFound),
+        Minted::Full => {
+            return Err(ApiError::Conflict(format!(
+                "You have {MAX_SHARES} live share links; revoke some first."
+            )));
+        }
+    };
+    let token = format!("tcl_{secret}");
+    let doc = doc.as_object().cloned().unwrap_or_default();
+    let url = c
+        .schema
+        .admin
+        .as_ref()
+        .and_then(|a| a.preview.as_ref())
+        .and_then(|p| p.share_url.as_deref())
+        .filter(|t| t.contains("{token}"))
+        .and_then(|t| {
+            c.schema
+                .preview_path(t, &id.to_string(), &doc, Some(&token))
+        })
+        .map(|p| format!("{site}{p}"));
+    let expires_at = expires_at
+        .format(&Rfc3339)
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let body = json!({
+        "id": share, "url": url, "token": token, "expiresAt": expires_at, "note": ask.note,
+    });
+    Ok((StatusCode::CREATED, no_store(body)).into_response())
+}
+
+/// `POST /api/{collection}/{id}/share`. The auth collection and folders have none.
+pub async fn mint_document(
+    State(state): State<AppState>,
+    principal: Principal,
+    access: Access,
+    path: Result<Path<(String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
+    let caller = minter(&principal, &slug)?;
+    no_params(raw.as_deref())?;
+    let ask = ask(&body)?;
+    let id = parse_id(&id)?;
+    let c = collection(&state, &slug)?;
+    if c.is_folders() {
+        return Err(ApiError::NotFound);
+    }
+    drafted(&c)?;
+    // A draft they can't read is as missing as a document they can't.
+    match access.copy_for(&c, true) {
+        Err(ApiError::Forbidden(_)) => return Err(ApiError::NotFound),
+        copy => copy?,
+    };
+    let doc = access.read_one(&state.pool, &c, id).await?;
+    access.share_right(&state.pool, &c, id).await?;
+    mint(&state, &access, caller, &c, id, to_value(&doc)?, ask).await
+}
+
+/// `POST /api/globals/{slug}/share`: a global's draft, which is a 404 until it's saved.
+pub async fn mint_global(
+    State(state): State<AppState>,
+    principal: Principal,
+    access: Access,
+    path: Result<Path<String>, PathRejection>,
+    RawQuery(raw): RawQuery,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
+    let caller = minter(&principal, &slug)?;
+    no_params(raw.as_deref())?;
+    let ask = ask(&body)?;
+    let c = crate::globals::global(&state, Ok(Path(slug)))?;
+    drafted(&c)?;
+    // A global's existence isn't secret: refusals stay 403s.
+    access.permit(Action::Read, &c)?;
+    access.copy_for(&c, true)?;
+    let doc = crate::globals::read(&state, &access, &c).await?;
+    access.share_right(&state.pool, &c, c.id).await?;
+    mint(&state, &access, caller, &c, c.id, doc, ask).await
 }
 
 #[cfg(test)]
