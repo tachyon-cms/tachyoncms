@@ -1,6 +1,5 @@
 //! Shared by the client commands: commands that talk to a running server over HTTP with an API
 //! key and never touch the database.
-#![allow(dead_code)] // until the first client command calls it
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -25,6 +24,7 @@ pub struct ClientArgs {
 pub enum Exit {
     Ok = 0,
     /// Some file failed; the rest went on.
+    #[allow(dead_code)] // push reports failed files from step 5
     Failed = 1,
     /// The run stopped.
     Stopped = 2,
@@ -111,8 +111,10 @@ pub struct Client {
     /// JSON requests: 120 s in total.
     api: reqwest::Client,
     /// Uploads and downloads: no total, 60 s idle.
+    #[allow(dead_code)] // read by `request`, which image uploads (step 10) call
     long: reqwest::Client,
     /// For a download's first request, which a later step sends without the default header.
+    #[allow(dead_code)] // pull's downloads (step 12) read it
     key: String,
 }
 
@@ -177,6 +179,7 @@ impl Client {
     }
 
     /// Sends `body` as JSON. Never retried: a re-run finds what a lost request made.
+    #[allow(dead_code)] // push's creates and updates (step 5) call it
     pub async fn send_json(
         &self,
         method: Method,
@@ -187,6 +190,7 @@ impl Client {
     }
 
     /// A request on the uploads-and-downloads client, for multipart uploads.
+    #[allow(dead_code)] // image uploads (step 10) call it
     pub fn request(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder, Fatal> {
         Ok(self.long.request(method, api_url(&self.base, path)?))
     }

@@ -2,6 +2,7 @@
 
 mod client;
 mod config;
+mod content;
 mod schema_cmd;
 
 use std::path::{Path, PathBuf};
@@ -37,6 +38,17 @@ enum Command {
         #[command(subcommand)]
         command: SchemaCommand,
     },
+    /// Push a folder of Markdown and JSON files to a server. Uses TACHYON_API_KEY.
+    Content {
+        #[command(subcommand)]
+        command: ContentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContentCommand {
+    /// Create and update documents from the files in a folder.
+    Push(content::PushArgs),
 }
 
 #[derive(Subcommand)]
@@ -77,6 +89,18 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // Client commands talk to a server over HTTP: they never read tachyon.toml or connect to
+    // the database, so a laptop's broken local config can't block them.
+    if let Command::Content { command } = cli.command {
+        if cli.config.is_some() {
+            eprintln!("--config is for the server's own commands");
+            std::process::exit(client::Exit::Stopped as i32);
+        }
+        let exit = match command {
+            ContentCommand::Push(args) => content::push(args).await,
+        };
+        std::process::exit(exit as i32);
+    }
     let config = Config::load(cli.config.as_deref())?;
     // A missing schema file or a bad --rename should say so at once, not after the database
     // answers.
@@ -163,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Command::Migrate => {}
+        Command::Content { .. } => unreachable!("client commands return before Config::load"),
         Command::Schema { command } => match command {
             SchemaCommand::Export { out } => {
                 let json = schema_cmd::export(&pool).await?;
