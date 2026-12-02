@@ -23,7 +23,7 @@ use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
 use tachyon_core::validate::{Mode, validate_document_as, validate_restore_as};
 use tachyon_core::{CollectionKind, CollectionSchema, Field, FieldError, merged};
 use tachyon_db::DbError;
-use tachyon_db::auth::USERS;
+use tachyon_db::auth::{PreviewScope, USERS};
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Actor, Document};
 use tachyon_db::query::get_many_readable;
@@ -636,11 +636,10 @@ impl Access {
     }
 
     /// A 403 when an API key's scopes don't cover `action` on `slug`, whatever the rules say.
+    /// A preview token's is the 404 (see `refuse`).
     pub(crate) fn scope(&self, action: Action, slug: &str) -> Result<(), ApiError> {
         match self.principal.scopes() {
-            Some(scopes) if !scopes_allow(scopes, action, slug) => Err(ApiError::Forbidden(
-                "You don't have permission to do this.".into(),
-            )),
+            Some(scopes) if !scopes_allow(scopes, action, slug) => Err(self.refuse()),
             _ => Ok(()),
         }
     }
@@ -740,10 +739,12 @@ impl Access {
         }
     }
 
-    /// The refusal for this caller: sign in first, or not allowed.
+    /// The refusal for this caller: sign in first, or not allowed. A preview token gets
+    /// the 404 a missing document gets (D15), so it can't tell refused from missing.
     pub(crate) fn refuse(&self) -> ApiError {
         match self.principal {
             Principal::Anonymous => ApiError::Unauthorized("Sign in first.".into()),
+            Principal::Preview { .. } => ApiError::NotFound,
             _ => ApiError::Forbidden("You don't have permission to do this.".into()),
         }
     }
@@ -869,7 +870,13 @@ impl Access {
 
     /// How the caller reads documents of `c` that this request links to (see `linked_in`).
     pub(crate) fn linked_of(&self, c: &Collection) -> Option<Readable> {
-        self.linked_in(c, self.drafts())
+        self.linked_in(c, self.links_drafts())
+    }
+
+    /// Whether what this request links to reads as drafts: when it works on drafts, but
+    /// never for a share link, which shows only its own document's draft (D9).
+    fn links_drafts(&self) -> bool {
+        self.drafts() && !self.is_share()
     }
 
     /// How the caller reads `c`, its draft when `drafts` and they may read it there, else
@@ -976,7 +983,7 @@ impl Access {
     /// How the caller reads each collection's documents that this request links to (see
     /// `linked_in`). Globals are left out: nothing links to them.
     pub(crate) fn linked(&self) -> &HashMap<Uuid, Readable> {
-        let drafts = self.drafts();
+        let drafts = self.links_drafts();
         self.linked.get_or_init(|| {
             self.schemas
                 .all()
@@ -1002,6 +1009,12 @@ impl Access {
     /// that links to it.
     pub(crate) fn is_preview(&self) -> bool {
         matches!(self.principal, Principal::Preview { .. })
+    }
+
+    /// Whether the caller is a share link: its own document reads as a draft, and what it
+    /// links to as published, one level deep.
+    pub(crate) fn is_share(&self) -> bool {
+        matches!(&self.principal, Principal::Preview { token, .. } if token.scope == PreviewScope::Share)
     }
 
     /// Whether the caller is an Admin whose credential no key scope narrows: a session, or
@@ -1290,6 +1303,20 @@ impl Access {
         match sees(publishable).await? {
             true => Ok(()),
             false => Err(refused()),
+        }
+    }
+
+    /// For a share link's read: refused, as the 404 a missing document gets, unless its
+    /// minter may still share document `id` of `c` (`share_right`, run per request).
+    pub(crate) async fn still_shares(
+        &self,
+        pool: &PgPool,
+        c: &Collection,
+        id: Uuid,
+    ) -> Result<(), ApiError> {
+        match self.share_right(pool, c, id).await {
+            Err(ApiError::Forbidden(_) | ApiError::NotFound) => Err(ApiError::NotFound),
+            r => r,
         }
     }
 
@@ -1799,5 +1826,88 @@ mod tests {
         };
         assert!(!loaded(Reach::Everything).await);
         assert!(loaded(Reach::EveryRule).await);
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_share_link_is_narrowed_by_its_key_and_refused_as_missing(pool: PgPool) {
+        for slug in ["posts", "pages"] {
+            let s = json!({"slug": slug, "versions": {"drafts": true},
+                           "fields": [{"name": "title", "type": "text"}]});
+            collections::create(&pool, &serde_json::from_value(s).unwrap())
+                .await
+                .unwrap();
+        }
+        let state = AppState {
+            pool: pool.clone(),
+            schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
+            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
+            inline_rows: crate::collections::INLINE_ROWS,
+            media: Default::default(),
+            live_preview: Default::default(),
+            fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+        };
+        let posts = state.schemas.get("posts").unwrap();
+        let pages = state.schemas.get("pages").unwrap();
+        // Minted by an Admin, through a key.
+        let link = |scope: PreviewScope, scopes: &[&str]| Principal::Preview {
+            identity: Identity {
+                user_id: Uuid::now_v7(),
+                role: "admin".into(),
+                abilities: builtin_roles()[0].2.clone(),
+            },
+            token: tachyon_db::auth::PreviewToken {
+                scope,
+                collection_id: posts.id,
+                document_id: Uuid::now_v7(),
+                api_key_id: Some(Uuid::now_v7()),
+                key_scopes: Some(scopes.iter().map(|s| s.to_string()).collect()),
+            },
+            scopes: Some(
+                tachyon_core::auth::parse_scopes(
+                    &scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        };
+        use PreviewScope::{Read, Share};
+        let access = |p| Access::new(&state, p, Reach::Nothing);
+        let shared = access(link(Share, &["posts:share"])).await.unwrap();
+        assert!(shared.is_share());
+        assert!(!shared.unscoped_admin());
+        assert_eq!(shared.allows(Action::Read, &pages), Compiled::Deny);
+        assert!(shared.linked_of(&pages).is_none());
+        assert!(shared.linked_of(&posts).is_some());
+        // Every refusal is the 404 a missing document gets, never a 403.
+        assert!(matches!(
+            shared.scope(Action::Read, "pages"),
+            Err(ApiError::NotFound)
+        ));
+        assert!(matches!(shared.refuse(), ApiError::NotFound));
+        // Even an `admin` key's link is no unscoped Admin, and a `read` token isn't a link.
+        // Reading its own document's draft, what it links to reads as published, where a
+        // `read` token's links read as drafts.
+        let shared = access(link(Share, &["posts:share"])).await.unwrap();
+        let read = access(link(Read, &["posts:share"])).await.unwrap();
+        for a in [&shared, &read] {
+            assert_eq!(a.copy_for(&posts, true).unwrap(), DocCopy::Draft);
+        }
+        let copies = |a: &Access| {
+            let one = a.linked_of(&posts).unwrap();
+            let all = a.linked()[&posts.id].clone();
+            (
+                one.copy,
+                one.otherwise.is_some(),
+                all.copy,
+                all.otherwise.is_some(),
+            )
+        };
+        let published = DocCopy::Published;
+        assert_eq!(copies(&shared), (published, false, published, false));
+        assert_eq!(copies(&read), (DocCopy::Draft, true, DocCopy::Draft, true));
+        let admin = access(link(Share, &["admin"])).await.unwrap();
+        assert!(!admin.unscoped_admin());
+        let read = access(link(Read, &["admin"])).await.unwrap();
+        assert!(!read.is_share());
+        assert!(matches!(read.refuse(), ApiError::NotFound));
     }
 }

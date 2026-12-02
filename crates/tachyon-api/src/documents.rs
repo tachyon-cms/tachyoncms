@@ -489,6 +489,9 @@ pub async fn get(
     let id = parse_id(&id)?;
     let c = collection(&state, &slug)?;
     let p = read_params(raw.as_deref(), &c, &access)?;
+    if access.is_share() {
+        access.still_shares(&state.pool, &c, id).await?;
+    }
     let doc = access.read_one(&state.pool, &c, id).await?;
     Ok(Json(read_shaped(&state, &access, c, &doc, &p).await?))
 }

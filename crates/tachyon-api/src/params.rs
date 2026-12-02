@@ -553,8 +553,10 @@ pub(crate) fn read_params(
         &["depth", "select", "populate", "joins", "format", "draft"],
     )?;
     draft(&params, c, access)?;
+    // A share link populates one level, whatever it asks: one template serves both tokens.
+    let most = if access.is_share() { 1 } else { MAX_DEPTH };
     Ok(ReadParams {
-        depth: depth(&params)?,
+        depth: depth(&params)?.min(most),
         select: select(&params, &access.readable_fields(c), c.schema.drafts())?,
         populate: populate(&params, access)?,
         // A preview token's read fills no joins: they'd show documents beyond its one.

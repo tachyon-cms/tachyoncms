@@ -293,6 +293,9 @@ async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, A
         if let Some(rest) = token.strip_prefix("tcp_") {
             return preview_token(state, rest, &limits).await;
         }
+        if let Some(rest) = token.strip_prefix("tcl_") {
+            return share_link(state, rest).await;
+        }
         if token.starts_with("tcs_") {
             let (session, identity) =
                 auth::session_by_hash(&state.pool, &token_hash(token), &limits)
@@ -362,6 +365,31 @@ async fn preview_token(
         return Err(refused());
     }
     // As `key` does: a bad stored scope only comes from a hand-edited row.
+    let scopes = token
+        .key_scopes
+        .as_deref()
+        .map(parse_scopes)
+        .transpose()
+        .map_err(|_| refused())?;
+    Ok(Principal::Preview {
+        identity,
+        token,
+        scopes,
+    })
+}
+
+/// `tcl_<prefix>_<secret>`, a share link, checked as a preview token is. Its lookup takes
+/// only `share` rows and `preview_token`'s none, so neither prefix passes for the other.
+async fn share_link(state: &AppState, rest: &str) -> Result<Principal, ApiError> {
+    let refused =
+        || ApiError::Unauthorized("This preview token isn't valid, or has expired.".into());
+    let (prefix, secret) = rest.split_once('_').ok_or_else(refused)?;
+    let (token, hash, identity) = auth::share_link_by_prefix(&state.pool, prefix)
+        .await?
+        .ok_or_else(refused)?;
+    if !bool::from(token_hash(secret).as_slice().ct_eq(&hash)) {
+        return Err(refused());
+    }
     let scopes = token
         .key_scopes
         .as_deref()

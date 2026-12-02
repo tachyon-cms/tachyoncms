@@ -104,6 +104,9 @@ pub async fn get(
     let c = global(&state, path)?;
     access.permit(Action::Read, &c)?;
     let p = read_params(raw.as_deref(), &c, &access)?;
+    if access.is_share() {
+        access.still_shares(&state.pool, &c, c.id).await?;
+    }
     let mut value = read(&state, &access, &c).await?;
     access.strip(&c, &mut value);
     let mut items = vec![(value, c)];

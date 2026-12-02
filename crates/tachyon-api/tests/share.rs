@@ -1,8 +1,9 @@
 mod common;
 
 use axum::Router;
-use axum::http::Request;
-use common::{ADMIN, Res, add_user, admin_app, assert_problem, db_now, send, send_with};
+use axum::body::Body;
+use axum::http::{HeaderValue, Request};
+use common::{ADMIN, PASSWORD, Res, add_user, admin_app, assert_problem, db_now, send, send_with};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use tachyon_api::{LivePreviewConfig, Options};
@@ -48,15 +49,19 @@ async fn app(pool: &PgPool, email: &str) -> Router {
     app_with(pool, email, config()).await
 }
 
-/// `posts`, its schema with `access` when given: drafts, a share URL, a `path` and a
-/// link to another post.
+/// `posts`, its schema with `access` when given: drafts, a share URL, a `path`, links to
+/// other posts (one, and many), a link to a page, and the one linked post's `path`.
 fn posts(access: Option<Value>) -> Value {
     let mut schema = json!({
         "slug": "posts", "versions": {"drafts": true},
         "admin": {"preview": {"url": "/p/{path}",
                               "shareUrl": "/blog/{path}?id={id}#token={token}"}},
         "fields": [{"name": "path", "type": "text"},
-                   {"name": "link", "type": "relationship", "relationTo": "posts"}]});
+                   {"name": "link", "type": "relationship", "relationTo": "posts"},
+                   {"name": "links", "type": "relationship", "relationTo": "posts",
+                    "hasMany": true},
+                   {"name": "page", "type": "relationship", "relationTo": "pages"},
+                   {"name": "linkPath", "type": "text", "virtual": "link.path"}]});
     if let Some(access) = access {
         schema["access"] = access;
     }
@@ -69,10 +74,10 @@ fn posts(access: Option<Value>) -> Value {
 async fn shared(pool: &PgPool) -> Router {
     let setup = admin_app(pool.clone()).await;
     for schema in [
-        posts(None),
         json!({"slug": "pages", "versions": {"drafts": true}, "folders": true,
                "admin": {"preview": {"url": "/pg/{path}"}},
                "fields": [{"name": "path", "type": "text"}]}),
+        posts(None),
         json!({"slug": "tokenless", "versions": {"drafts": true},
                "admin": {"preview": {"url": "/t/{path}", "shareUrl": "/t/{path}"}},
                "fields": [{"name": "path", "type": "text"}]}),
@@ -188,10 +193,8 @@ async fn an_editor_mints_a_week_long_link(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn only_a_publisher_of_the_document_may_share_it(pool: PgPool) {
     let admin = shared(&pool).await;
-    let (author, viewer) = (
-        as_role(&pool, "author").await,
-        as_role(&pool, "viewer").await,
-    );
+    // On the Admin's server, so the publish rule it saves below is in force at once.
+    let (author, viewer) = (on(&admin, "author").await, on(&admin, "viewer").await);
     let own = post(&author, "mine").await;
     let others = post(&admin, "theirs").await;
     let share = |id: &str| format!("/api/posts/{id}/share");
@@ -554,4 +557,370 @@ async fn a_mint_racing_what_ends_a_link_leaves_no_live_row(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(rows, 1, "the row landed, and is dead");
+}
+
+/// `app`'s server as a share link's holder calls it: `token` as the bearer, and each of
+/// `share` as its own `Tachyon-Share` header. Through the Admin's server, so a schema
+/// the Admin saves is in force for the very next request.
+fn as_link(app: &Router, token: &str, share: &[&str]) -> Router {
+    let bearer = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+    let share: Vec<HeaderValue> = share
+        .iter()
+        .map(|v| HeaderValue::from_str(v).unwrap())
+        .collect();
+    app.clone().layer(axum::middleware::map_request(
+        move |mut req: Request<Body>| {
+            let (bearer, share) = (bearer.clone(), share.clone());
+            async move {
+                let headers = req.headers_mut();
+                headers.insert("authorization", bearer);
+                for v in share {
+                    headers.append("tachyon-share", v);
+                }
+                req
+            }
+        },
+    ))
+}
+
+/// `role`'s user signed in on `app`'s server (see `as_link`).
+async fn on(app: &Router, role: &str) -> Router {
+    common::signed_in(app.clone(), &format!("{role}@example.com")).await
+}
+
+/// A share link to `doc` of `collection`, minted by `app`: its token.
+async fn link(app: &Router, collection: &str, doc: &str) -> String {
+    let uri = format!("/api/{collection}/{doc}/share");
+    let res = call(app, "POST", &uri, None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    res.json["token"].as_str().unwrap().to_owned()
+}
+
+/// Asserts `res` is exactly the 404 a missing document gets, `requestId` aside.
+async fn as_if_missing(app: &Router, res: &Res) {
+    assert_problem(res, 404);
+    let missing = call(app, "GET", &format!("/api/posts/{}", Uuid::now_v7()), None).await;
+    let body = |r: &Res| {
+        let mut b = r.json.clone();
+        b.as_object_mut().unwrap().remove("requestId");
+        b
+    };
+    assert_eq!(body(res), body(&missing));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_link_needs_exactly_one_share_header(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let editor = on(&admin, "editor").await;
+    let id = post(&editor, "draft-a").await;
+    let token = link(&editor, "posts", &id).await;
+    let read = format!("/api/posts/{id}?draft=true");
+    let refused: [&[&str]; 7] = [
+        &[],
+        &["0"],
+        &[""],
+        &["true"],
+        &["01"],
+        &["1, 1"],
+        &["1", "1"],
+    ];
+    for share in refused {
+        let res = call(&as_link(&admin, &token, share), "GET", &read, None).await;
+        as_if_missing(&admin, &res).await;
+    }
+    let res = ok(&as_link(&admin, &token, &["1"]), "GET", &read, None).await;
+    assert_eq!(res["path"], "draft-a");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_link_reads_its_draft_and_links_as_published(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let editor = on(&admin, "editor").await;
+    // B is published linking to D, then given a draft; C is never published.
+    let d = post(&editor, "pub-d").await;
+    ok(&editor, "POST", &format!("/api/posts/{d}/publish"), None).await;
+    let b = post(&editor, "pub-b").await;
+    let b_doc = format!("/api/posts/{b}");
+    ok(&editor, "PATCH", &b_doc, Some(json!({"link": d}))).await;
+    ok(&editor, "POST", &format!("{b_doc}/publish"), None).await;
+    ok(&editor, "PATCH", &b_doc, Some(json!({"path": "draft-b"}))).await;
+    let c = post(&editor, "draft-c").await;
+    let a = post(&editor, "draft-a").await;
+    let a_doc = format!("/api/posts/{a}");
+    let both = json!({"links": [b, c], "link": b});
+    ok(&editor, "PATCH", &a_doc, Some(both)).await;
+
+    // The editor's own draft read shows B's draft and C: the link shows neither.
+    let theirs = ok(&editor, "GET", &format!("{a_doc}?draft=true&depth=1"), None).await;
+    assert_eq!(theirs["links"][0]["path"], "draft-b");
+    assert_eq!(theirs["links"][1]["path"], "draft-c");
+    assert_eq!(theirs["linkPath"], "draft-b");
+
+    let holder = as_link(&admin, &link(&editor, "posts", &a).await, &["1"]);
+    let read = format!("{a_doc}?draft=true&depth=5");
+    let res = ok(&holder, "GET", &read, None).await;
+    assert_eq!(res["path"], "draft-a");
+    assert_eq!(res["links"][0]["path"], "pub-b", "{res}");
+    assert_eq!(res["links"][0]["link"], json!(d), "depth 1: D stays an ID");
+    assert_eq!(res["links"][1], json!(c), "never published: an ID");
+    assert_eq!(
+        res["linkPath"], "pub-b",
+        "a virtual reads it as published too"
+    );
+
+    // Signing out doesn't end it.
+    let out = call(&editor, "POST", "/api/auth/logout", None).await;
+    assert!(out.status.is_success(), "{}", out.json);
+    assert_eq!(ok(&holder, "GET", &read, None).await, res);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_link_reaches_nothing_but_its_document(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let editor = on(&admin, "editor").await;
+    let id = post(&editor, "a").await;
+    let other = post(&editor, "b").await;
+    let token = link(&editor, "posts", &id).await;
+    let holder = as_link(&admin, &token, &["1"]);
+    let doc = format!("/api/posts/{id}");
+    for (method, uri, body) in [
+        (
+            "POST",
+            format!("{doc}/live-preview"),
+            Some(json!({"data": {}})),
+        ),
+        ("GET", format!("/api/posts/{other}?draft=true"), None),
+        ("GET", "/api/posts".into(), None),
+        ("GET", "/api/posts/file/x.png".into(), None),
+        ("GET", format!("{doc}/versions"), None),
+        ("GET", format!("{doc}/references"), None),
+        ("PATCH", doc.clone(), Some(json!({"path": "x"}))),
+        ("POST", format!("{doc}/share"), None),
+        ("DELETE", format!("{doc}/share"), None),
+        ("GET", "/api/auth/me".into(), None),
+        ("GET", format!("{doc}?select%5Bpath%5D=true"), None),
+        (
+            "GET",
+            format!("{doc}?draft=true&populate%5Bposts%5D%5Bpath%5D=true"),
+            None,
+        ),
+    ] {
+        let res = call(&holder, method, &uri, body).await;
+        assert_eq!(res.status, 404, "{method} {uri}: {}", res.json);
+        as_if_missing(&admin, &res).await;
+    }
+    let head = send(&holder, "HEAD", &doc, None).await;
+    assert_eq!(head.status, 404);
+    ok(&holder, "GET", &format!("{doc}?draft=true"), None).await;
+
+    // Neither prefix passes for the other.
+    let relabelled = token.replacen("tcl_", "tcp_", 1);
+    let res = call(&as_link(&admin, &relabelled, &["1"]), "GET", &doc, None).await;
+    assert_problem(&res, 401);
+    assert_eq!(
+        res.json["detail"],
+        "This preview token isn't valid, or has expired."
+    );
+    let minted = ok(
+        &editor,
+        "POST",
+        &format!("{doc}/preview"),
+        Some(json!({"previewToken": true})),
+    )
+    .await;
+    let read = minted["previewToken"]["token"].as_str().unwrap();
+    let relabelled = read.replacen("tcp_", "tcl_", 1);
+    let res = call(&as_link(&admin, &relabelled, &["1"]), "GET", &doc, None).await;
+    assert_problem(&res, 401);
+    // A bad secret and an unknown prefix: 401 too.
+    for bad in [format!("{token}x"), "tcl_nope_nope".into(), "tcl_".into()] {
+        let res = call(&as_link(&admin, &bad, &["1"]), "GET", &doc, None).await;
+        assert_problem(&res, 401);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_link_ends_with_its_minters_rights(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let ed = editor_id(&pool).await;
+    let editor = on(&admin, "editor").await;
+    let id = post(&editor, "a").await;
+    let read = format!("/api/posts/{id}?draft=true");
+    // A fresh link, signed in afresh, read once.
+    let fresh = || async {
+        let editor = on(&admin, "editor").await;
+        let holder = as_link(&admin, &link(&editor, "posts", &id).await, &["1"]);
+        ok(&holder, "GET", &read, None).await;
+        (editor, holder)
+    };
+    let user = format!("/api/users/{ed}");
+    let role = |r: &str| json!({"role": r});
+
+    // A role change, either way, and back again.
+    let (_, holder) = fresh().await;
+    ok(&admin, "PATCH", &user, Some(role("admin"))).await;
+    assert_problem(&call(&holder, "GET", &read, None).await, 401);
+    ok(&admin, "PATCH", &user, Some(role("editor"))).await;
+    let (_, holder) = fresh().await;
+    ok(&admin, "PATCH", &user, Some(role("author"))).await;
+    assert_problem(&call(&holder, "GET", &read, None).await, 401);
+    ok(&admin, "PATCH", &user, Some(role("editor"))).await;
+    assert_problem(&call(&holder, "GET", &read, None).await, 401);
+
+    // A rule edit refuses it while it lasts.
+    let (_, holder) = fresh().await;
+    let put = |access: Option<Value>| json!({"schema": posts(access)});
+    let schema = "/api/admin/collections/posts";
+    let admins = json!({"role": ["admin"]});
+    ok(
+        &admin,
+        "PUT",
+        schema,
+        Some(put(Some(json!({"publish": admins})))),
+    )
+    .await;
+    as_if_missing(&admin, &call(&holder, "GET", &read, None).await).await;
+    ok(&admin, "PUT", schema, Some(put(None))).await;
+    ok(&holder, "GET", &read, None).await;
+    ok(
+        &admin,
+        "PUT",
+        schema,
+        Some(put(Some(json!({"readDrafts": admins})))),
+    )
+    .await;
+    as_if_missing(&admin, &call(&holder, "GET", &read, None).await).await;
+    ok(&admin, "PUT", schema, Some(put(None))).await;
+    ok(&holder, "GET", &read, None).await;
+
+    // The minter's own password change.
+    let (editor, holder) = fresh().await;
+    let change = json!({"current": PASSWORD, "new": "another long enough passphrase"});
+    let res = call(&editor, "POST", "/api/auth/password", Some(change)).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    assert_problem(&call(&holder, "GET", &read, None).await, 401);
+    ok(&admin, "PATCH", &user, Some(json!({"password": PASSWORD}))).await;
+
+    // An Admin's reset of it.
+    let (_, holder) = fresh().await;
+    ok(&admin, "PATCH", &user, Some(json!({"password": PASSWORD}))).await;
+    assert_problem(&call(&holder, "GET", &read, None).await, 401);
+
+    // Deleting the minter.
+    let (_, holder) = fresh().await;
+    let res = call(&admin, "DELETE", &user, None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    assert_problem(&call(&holder, "GET", &read, None).await, 401);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_globals_link_refused_by_a_rule_reads_as_missing(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let editor = on(&admin, "editor").await;
+    ok(
+        &editor,
+        "PATCH",
+        "/api/globals/home",
+        Some(json!({"headline": "Soon"})),
+    )
+    .await;
+    let res = call(&editor, "POST", "/api/globals/home/share", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let holder = as_link(&admin, res.json["token"].as_str().unwrap(), &["1"]);
+    let read = "/api/globals/home?draft=true";
+    assert_eq!(ok(&holder, "GET", read, None).await["headline"], "Soon");
+    // The read rule, the readDrafts rule and the publish rule each refuse it as the 404
+    // a missing document gets, never a 403.
+    let schema = |access: Value| {
+        json!({"schema": {"slug": "home", "kind": "global", "versions": {"drafts": true},
+               "admin": {"preview": {"url": "/", "shareUrl": "/?token={token}"}},
+               "access": access,
+               "fields": [{"name": "headline", "type": "text"}]}})
+    };
+    let admins = json!({"role": ["admin"]});
+    for rule in ["read", "readDrafts", "publish"] {
+        let put = schema(json!({rule: admins}));
+        ok(&admin, "PUT", "/api/admin/collections/home", Some(put)).await;
+        as_if_missing(&admin, &call(&holder, "GET", read, None).await).await;
+    }
+    ok(
+        &admin,
+        "PUT",
+        "/api/admin/collections/home",
+        Some(schema(json!({}))),
+    )
+    .await;
+    ok(&holder, "GET", read, None).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_minted_link_reads_no_more_than_the_key(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let page = ok(&admin, "POST", "/api/pages", Some(json!({"path": "p"}))).await;
+    let page = page["id"].as_str().unwrap().to_owned();
+    ok(&admin, "POST", &format!("/api/pages/{page}/publish"), None).await;
+    let a = post(&admin, "a").await;
+    let a_doc = format!("/api/posts/{a}");
+    ok(&admin, "PATCH", &a_doc, Some(json!({"page": page}))).await;
+    let read = format!("{a_doc}?draft=true&depth=1");
+    // A key, and a link it mints.
+    let keyed = |scopes: Value| {
+        let admin = admin.clone();
+        let a = a.clone();
+        async move {
+            let made = ok(
+                &admin,
+                "POST",
+                "/api/auth/keys",
+                Some(json!({"name": "k", "scopes": scopes})),
+            )
+            .await;
+            let key = made["key"].as_str().unwrap().to_owned();
+            let token = link(&common::with_key(admin, &key), "posts", &a).await;
+            (made["id"].as_str().unwrap().to_owned(), token)
+        }
+    };
+
+    // The Admin's own link populates the page; the key's leaves the ID the key sees.
+    let theirs = as_link(&admin, &link(&admin, "posts", &a).await, &["1"]);
+    assert_eq!(ok(&theirs, "GET", &read, None).await["page"]["path"], "p");
+    let (key, token) = keyed(json!(["posts:share"])).await;
+    let holder = as_link(&admin, &token, &["1"]);
+    let res = ok(&holder, "GET", &read, None).await;
+    assert_eq!(res["path"], "a");
+    assert_eq!(res["page"], json!(page), "{res}");
+    // Revoked.
+    ok(&admin, "DELETE", &format!("/api/auth/keys/{key}"), None).await;
+    assert_problem(&call(&holder, "GET", &read, None).await, 401);
+
+    // Rotated.
+    let (key, token) = keyed(json!(["posts:share"])).await;
+    let holder = as_link(&admin, &token, &["1"]);
+    ok(&holder, "GET", &read, None).await;
+    ok(
+        &admin,
+        "POST",
+        &format!("/api/auth/keys/{key}/rotate"),
+        None,
+    )
+    .await;
+    assert_problem(&call(&holder, "GET", &read, None).await, 401);
+
+    // Expired.
+    let (key, token) = keyed(json!(["posts:share"])).await;
+    let holder = as_link(&admin, &token, &["1"]);
+    ok(&holder, "GET", &read, None).await;
+    sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(key.parse::<Uuid>().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_problem(&call(&holder, "GET", &read, None).await, 401);
+
+    // An `admin` key's link reads the document and nothing an Admin's session would.
+    let (_, token) = keyed(json!(["admin"])).await;
+    let holder = as_link(&admin, &token, &["1"]);
+    assert_eq!(ok(&holder, "GET", &read, None).await["page"]["path"], "p");
+    let refs = call(&holder, "GET", &format!("{a_doc}/references"), None).await;
+    as_if_missing(&admin, &refs).await;
 }
