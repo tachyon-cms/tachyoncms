@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM accounts\n                          WHERE tenant_id = $1 AND user_id = $2 AND role = $3)\n              AND (EXISTS (SELECT 1 FROM sessions\n                           WHERE id = $4 AND user_id = $2 AND tenant_id = $1\n                             AND expires_at > now()\n                             AND last_seen_at > now() - make_interval(secs => $6))\n                   OR EXISTS (SELECT 1 FROM api_keys\n                              WHERE id = $5 AND user_id = $2 AND tenant_id = $1\n                                AND revoked_at IS NULL\n                                AND (expires_at IS NULL OR expires_at > now()))) AS \"live!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "live!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "05a8f12e946111c54c82cc037a2d5fd7a68e0632498279dc4b7fb131a927fa38"
+}

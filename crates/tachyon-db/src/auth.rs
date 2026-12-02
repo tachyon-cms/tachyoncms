@@ -1210,6 +1210,150 @@ pub async fn create_preview_token(
     })
 }
 
+/// Live share links one user may hold at once.
+pub const MAX_SHARES: i64 = 200;
+
+/// What a share link is minted through: the minter's session, or one of their API keys.
+#[derive(Debug, Clone, Copy)]
+pub enum ShareVia {
+    Session(Uuid),
+    Key(Uuid),
+}
+
+/// A share link to mint: `user_id`, who the request resolved as `role`, shares document
+/// `document_id` of `collection_id` for `expires_in`.
+pub struct NewShare<'a> {
+    pub user_id: Uuid,
+    pub role: &'a str,
+    pub via: ShareVia,
+    pub collection_id: Uuid,
+    pub document_id: Uuid,
+    pub prefix: &'a str,
+    pub token_hash: &'a [u8],
+    pub expires_in: Duration,
+    pub note: Option<&'a str>,
+}
+
+/// How a share mint went: made, with its ID and end; `Stale`, the minter's role, session
+/// or key changed; `Gone`, the document isn't there; `Full`, `MAX_SHARES` live links.
+#[derive(Debug)]
+pub enum Minted {
+    Made {
+        id: Uuid,
+        expires_at: OffsetDateTime,
+    },
+    Stale,
+    Gone,
+    Full,
+}
+
+/// Mints a share link in one transaction of separate statements, so each check reads a
+/// fresh snapshot: lock the minter's account (and key), re-check their role and session
+/// or key, then insert only while the document is live and the cap isn't reached. What
+/// ends a link (a role or password change, a key revoke, a trash) either commits first
+/// and refuses this mint, or waits for it and then deletes its row. A link minted through
+/// a key ends no later than the key. A prefix clash is `UniqueViolation`.
+pub async fn create_share_link(
+    pool: &PgPool,
+    new: &NewShare<'_>,
+    limits: &Limits,
+) -> Result<Minted, DbError> {
+    let (session, key) = match new.via {
+        ShareVia::Session(s) => (Some(s), None),
+        ShareVia::Key(k) => (None, Some(k)),
+    };
+    let mut tx = pool.begin().await?;
+    let locked = sqlx::query_scalar!(
+        r#"SELECT 1 AS "one!" FROM accounts WHERE tenant_id = $1 AND user_id = $2 FOR SHARE"#,
+        DEFAULT_TENANT,
+        new.user_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if locked.is_none() {
+        return Ok(Minted::Stale);
+    }
+    if let Some(key) = key {
+        let locked = sqlx::query_scalar!(
+            r#"SELECT 1 AS "one!" FROM api_keys WHERE id = $1 AND user_id = $2 FOR SHARE"#,
+            key,
+            new.user_id,
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if locked.is_none() {
+            return Ok(Minted::Stale);
+        }
+    }
+    let live = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM accounts
+                          WHERE tenant_id = $1 AND user_id = $2 AND role = $3)
+              AND (EXISTS (SELECT 1 FROM sessions
+                           WHERE id = $4 AND user_id = $2 AND tenant_id = $1
+                             AND expires_at > now()
+                             AND last_seen_at > now() - make_interval(secs => $6))
+                   OR EXISTS (SELECT 1 FROM api_keys
+                              WHERE id = $5 AND user_id = $2 AND tenant_id = $1
+                                AND revoked_at IS NULL
+                                AND (expires_at IS NULL OR expires_at > now()))) AS "live!""#,
+        DEFAULT_TENANT,
+        new.user_id,
+        new.role,
+        session,
+        key,
+        secs(limits.idle),
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !live {
+        return Ok(Minted::Stale);
+    }
+    let id = Uuid::now_v7();
+    // shortcut: concurrent mints by one user can overrun MAX_SHARES by their concurrency; take a per-user advisory lock if that ever matters.
+    let row = sqlx::query!(
+        r#"WITH doc AS (
+             SELECT d.id FROM documents d
+             WHERE d.tenant_id = $2 AND d.collection_id = $5 AND d.id = $6
+               AND d.deleted_at IS NULL
+             FOR SHARE OF d),
+           live AS (
+             SELECT count(*) AS n FROM preview_tokens
+             WHERE user_id = $3 AND scope = 'share' AND expires_at > now()),
+           made AS (
+             INSERT INTO preview_tokens
+               (id, tenant_id, session_id, user_id, api_key_id, scope, collection_id,
+                document_id, prefix, token_hash, note, expires_at)
+             SELECT $1, $2, NULL, $3, $4, 'share', $5, $6, $7, $8, $9,
+                    LEAST(now() + make_interval(secs => $10),
+                          (SELECT expires_at FROM api_keys WHERE id = $4))
+             FROM doc, live WHERE live.n < $11
+             RETURNING expires_at)
+           SELECT EXISTS (SELECT 1 FROM doc) AS "doc!",
+                  (SELECT expires_at FROM made) AS "expires_at?""#,
+        id,
+        DEFAULT_TENANT,
+        new.user_id,
+        key,
+        new.collection_id,
+        new.document_id,
+        new.prefix,
+        new.token_hash,
+        new.note,
+        secs(new.expires_in),
+        MAX_SHARES,
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::map_unique)?;
+    let minted = match (row.doc, row.expires_at) {
+        (_, Some(expires_at)) => Minted::Made { id, expires_at },
+        (false, None) => Minted::Gone,
+        (true, None) => Minted::Full,
+    };
+    tx.commit().await?;
+    Ok(minted)
+}
+
 /// A live preview token by its prefix: unexpired, and its session live as
 /// `session_by_hash` judges one, without noting the use. With the hash to check its
 /// secret against, and who minted it.

@@ -3,7 +3,7 @@ use std::time::Duration;
 use sqlx::PgPool;
 use tachyon_core::auth::{Abilities, Content};
 use tachyon_db::DbError;
-use tachyon_db::auth::{self, Limits, NewAccount, PreviewScope};
+use tachyon_db::auth::{self, Limits, Minted, NewAccount, NewShare, PreviewScope, ShareVia};
 use uuid::Uuid;
 
 fn limits() -> Limits {
@@ -793,6 +793,396 @@ async fn a_share_link_is_found_only_while_everything_behind_it_is_live(pool: PgP
     assert!(found("live0001").await.is_some());
     trash(ada, Some("now")).await;
     assert!(found("live0001").await.is_none());
+}
+
+/// Mints a share link of `doc` in the users collection as `user` with `role`, through
+/// `via`, for `expires_in`.
+async fn mint_share(
+    pool: &PgPool,
+    user: Uuid,
+    role: &str,
+    via: ShareVia,
+    doc: Uuid,
+    prefix: &str,
+    expires_in: Duration,
+) -> Minted {
+    let users = auth::ensure_users_collection(pool).await.unwrap();
+    auth::create_share_link(
+        pool,
+        &NewShare {
+            user_id: user,
+            role,
+            via,
+            collection_id: users.id,
+            document_id: doc,
+            prefix,
+            token_hash: b"h",
+            expires_in,
+            note: Some("for the freelancer"),
+        },
+        &limits(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn share_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM preview_tokens WHERE scope = 'share'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_share_mint_inserts_only_past_every_guard(pool: PgPool) {
+    let ada = account(&pool, "ada@example.com", "editor").await;
+    // The shared document is Bob's user document, so it can be trashed apart from Ada's.
+    let bob = account(&pool, "bob@example.com", "editor").await;
+    let c = auth::ensure_users_collection(&pool).await.unwrap().id;
+    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    let exec = |sql: &'static str| {
+        let pool = pool.clone();
+        async move { sqlx::query(sql).execute(&pool).await.unwrap() }
+    };
+    let quarter = Duration::from_secs(900);
+
+    // Made: a sessionless share row with the note, ending expires_in from now.
+    let Minted::Made { id, expires_at } = mint_share(
+        &pool,
+        ada,
+        "editor",
+        ShareVia::Session(s),
+        bob,
+        "made0001",
+        quarter,
+    )
+    .await
+    else {
+        panic!("not made")
+    };
+    let row: (
+        String,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<String>,
+        time::OffsetDateTime,
+    ) = sqlx::query_as(
+        "SELECT scope, session_id, api_key_id, note, expires_at FROM preview_tokens
+             WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (row.0.as_str(), row.1, row.2, row.3.as_deref()),
+        ("share", None, None, Some("for the freelancer"))
+    );
+    assert_eq!(row.4, expires_at);
+    let left = (expires_at - time::OffsetDateTime::now_utc()).whole_seconds();
+    assert!((890..=900).contains(&left), "{left}");
+    let made = share_count(&pool).await;
+    assert_eq!(made, 1);
+
+    // A prefix already taken is the unique violation create_preview_token gives.
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let clash = auth::create_share_link(
+        &pool,
+        &NewShare {
+            user_id: ada,
+            role: "editor",
+            via: ShareVia::Session(s),
+            collection_id: users.id,
+            document_id: bob,
+            prefix: "made0001",
+            token_hash: b"h",
+            expires_in: quarter,
+            note: None,
+        },
+        &limits(),
+    )
+    .await;
+    assert!(
+        matches!(clash, Err(DbError::UniqueViolation(_))),
+        "{clash:?}"
+    );
+
+    // Stale: the role asked with isn't the account's now.
+    assert!(matches!(
+        mint_share(
+            &pool,
+            ada,
+            "admin",
+            ShareVia::Session(s),
+            bob,
+            "stale001",
+            quarter
+        )
+        .await,
+        Minted::Stale
+    ));
+    // Stale: someone else's session, or one that ended by age or idleness.
+    let bs = auth::create_session(&pool, bob, "hash", b"bob", &limits(), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        mint_share(
+            &pool,
+            ada,
+            "editor",
+            ShareVia::Session(bs),
+            bob,
+            "stale002",
+            quarter
+        )
+        .await,
+        Minted::Stale
+    ));
+    exec("UPDATE sessions SET last_seen_at = now() - interval '8 days' WHERE token_hash = 'token'")
+        .await;
+    assert!(matches!(
+        mint_share(
+            &pool,
+            ada,
+            "editor",
+            ShareVia::Session(s),
+            bob,
+            "stale003",
+            quarter
+        )
+        .await,
+        Minted::Stale
+    ));
+    exec(
+        "UPDATE sessions SET last_seen_at = now(), expires_at = now() - interval '1 second'
+         WHERE token_hash = 'token'",
+    )
+    .await;
+    assert!(matches!(
+        mint_share(
+            &pool,
+            ada,
+            "editor",
+            ShareVia::Session(s),
+            bob,
+            "stale004",
+            quarter
+        )
+        .await,
+        Minted::Stale
+    ));
+
+    // Through a key: live, it mints, and no link outlasts it.
+    let day = time::OffsetDateTime::now_utc() + time::Duration::days(1);
+    let scopes = vec!["users:share".to_owned()];
+    let k = auth::create_api_key(&pool, ada, "site", "keyada01", b"k", &scopes, Some(day))
+        .await
+        .unwrap()
+        .id;
+    let week = Duration::from_secs(7 * 86400);
+    let Minted::Made { id, expires_at } = mint_share(
+        &pool,
+        ada,
+        "editor",
+        ShareVia::Key(k),
+        bob,
+        "keyed001",
+        week,
+    )
+    .await
+    else {
+        panic!("not made through the key")
+    };
+    let key_ends: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT expires_at FROM api_keys WHERE id = $1")
+            .bind(k)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(expires_at, key_ends);
+    let via: Option<Uuid> =
+        sqlx::query_scalar("SELECT api_key_id FROM preview_tokens WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(via, Some(k));
+    let made = share_count(&pool).await;
+
+    // Stale: someone else's key, or one expired or revoked.
+    let kb = auth::create_api_key(&pool, bob, "site", "keybob01", b"k", &scopes, None)
+        .await
+        .unwrap()
+        .id;
+    assert!(matches!(
+        mint_share(
+            &pool,
+            ada,
+            "editor",
+            ShareVia::Key(kb),
+            bob,
+            "stale005",
+            quarter
+        )
+        .await,
+        Minted::Stale
+    ));
+    exec("UPDATE api_keys SET expires_at = now() - interval '1 second' WHERE prefix = 'keyada01'")
+        .await;
+    assert!(matches!(
+        mint_share(
+            &pool,
+            ada,
+            "editor",
+            ShareVia::Key(k),
+            bob,
+            "stale006",
+            quarter
+        )
+        .await,
+        Minted::Stale
+    ));
+    let k2 = auth::create_api_key(&pool, ada, "site", "keyada02", b"k", &scopes, None)
+        .await
+        .unwrap()
+        .id;
+    assert!(auth::revoke_api_key(&pool, ada, k2).await.unwrap());
+    assert!(matches!(
+        mint_share(
+            &pool,
+            ada,
+            "editor",
+            ShareVia::Key(k2),
+            bob,
+            "stale007",
+            quarter
+        )
+        .await,
+        Minted::Stale
+    ));
+    assert_eq!(share_count(&pool).await, made, "nothing stale was stored");
+
+    // Gone: the document is trashed, or was never stored.
+    let k3 = auth::create_api_key(&pool, ada, "site", "keyada03", b"k", &scopes, None)
+        .await
+        .unwrap()
+        .id;
+    let key = ShareVia::Key(k3);
+    sqlx::query("UPDATE documents SET deleted_at = now() WHERE id = $1")
+        .bind(bob)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        mint_share(&pool, ada, "editor", key, bob, "gone0001", quarter).await,
+        Minted::Gone
+    ));
+    sqlx::query("UPDATE documents SET deleted_at = NULL WHERE id = $1")
+        .bind(bob)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        mint_share(
+            &pool,
+            ada,
+            "editor",
+            key,
+            Uuid::now_v7(),
+            "gone0002",
+            quarter
+        )
+        .await,
+        Minted::Gone
+    ));
+    assert_eq!(share_count(&pool).await, made, "nothing gone was stored");
+
+    // Full: MAX_SHARES live links; expired ones and other users' don't count.
+    sqlx::query("DELETE FROM preview_tokens")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO preview_tokens
+           (id, tenant_id, user_id, scope, collection_id, document_id, prefix, token_hash,
+            expires_at)
+         SELECT gen_random_uuid(), $1, $2, 'share', $3, $4, 'cap' || n, 'h',
+                now() + CASE WHEN n < $5 THEN interval '1 hour' ELSE interval '-1 second' END
+         FROM generate_series(0, $5 + 4) n",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(ada)
+    .bind(c)
+    .bind(bob)
+    .bind(auth::MAX_SHARES)
+    .execute(&pool)
+    .await
+    .unwrap();
+    share_row(&pool, bob, None, bob, c, "bobs0001", "1 hour").await;
+    assert!(matches!(
+        mint_share(&pool, ada, "editor", key, bob, "full0001", quarter).await,
+        Minted::Full
+    ));
+    exec(
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE prefix = 'cap0'",
+    )
+    .await;
+    assert!(matches!(
+        mint_share(&pool, ada, "editor", key, bob, "full0002", quarter).await,
+        Minted::Made { .. }
+    ));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_share_mint_waits_for_a_role_change_and_then_refuses(pool: PgPool) {
+    let ada = account(&pool, "ada@example.com", "editor").await;
+    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    // The demotion is under way, uncommitted, when the mint starts.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE accounts SET role = 'author' WHERE user_id = $1")
+        .bind(ada)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mint = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let q = Duration::from_secs(900);
+            mint_share(
+                &pool,
+                ada,
+                "editor",
+                ShareVia::Session(s),
+                ada,
+                "race0001",
+                q,
+            )
+            .await
+        }
+    });
+    // Only a real hang runs out this long.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the mint never waited on the role change");
+    tx.commit().await.unwrap();
+    assert!(matches!(mint.await.unwrap(), Minted::Stale));
+    assert_eq!(share_count(&pool).await, 0);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
