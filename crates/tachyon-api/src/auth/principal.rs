@@ -163,14 +163,19 @@ pub(crate) fn preview_refused() -> ApiError {
 }
 
 /// Whether a preview token may make this request, deny by default: a `read` token may
-/// `GET` its own document or global with `draft` and `depth` and no other parameter. A
-/// `populate` token reaches nothing here.
+/// `GET` its own document or global with `draft` and `depth` and no other parameter; a
+/// `populate` token may `POST` to its own document's or global's live preview, with no
+/// parameter at all.
 async fn preview_allows(state: &AppState, token: &PreviewToken, parts: &mut Parts) -> bool {
-    match token.scope {
-        PreviewScope::Read => {}
-        PreviewScope::Populate => return false,
-    }
-    if parts.method != Method::GET {
+    let (method, [one, global], allowed): (_, _, &[&str]) = match token.scope {
+        PreviewScope::Read => (
+            Method::GET,
+            ["/api/{collection}/{id}", "/api/globals/{slug}"],
+            &["draft", "depth"],
+        ),
+        PreviewScope::Populate => (Method::POST, crate::preview::LIVE_ROUTES, &[]),
+    };
+    if parts.method != method {
         return false;
     }
     let (kind, slug_param) = match parts
@@ -178,8 +183,8 @@ async fn preview_allows(state: &AppState, token: &PreviewToken, parts: &mut Part
         .get::<MatchedPath>()
         .map(MatchedPath::as_str)
     {
-        Some("/api/{collection}/{id}") => (CollectionKind::Collection, "collection"),
-        Some("/api/globals/{slug}") => (CollectionKind::Global, "slug"),
+        Some(p) if p == one => (CollectionKind::Collection, "collection"),
+        Some(p) if p == global => (CollectionKind::Global, "slug"),
         _ => return false,
     };
     let Ok(params) = RawPathParams::from_request_parts(parts, state).await else {
@@ -197,7 +202,7 @@ async fn preview_allows(state: &AppState, token: &PreviewToken, parts: &mut Part
     // Read as the route reads them, so an encoded name can't slip past.
     let params_ok = parse_query(parts.uri.query().unwrap_or_default()).is_ok_and(|q| {
         q.iter()
-            .all(|(k, v)| (k == "draft" || k == "depth") && v.is_string())
+            .all(|(k, v)| allowed.contains(&k.as_str()) && v.is_string())
     });
     c.schema.kind == kind && c.id == token.collection_id && id_ok && params_ok
 }

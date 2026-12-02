@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
@@ -418,6 +419,23 @@ pub(crate) async fn filtered_links(
     sent: Sent<'_>,
     read: &HashMap<Uuid, Readable>,
 ) -> Result<(), ApiError> {
+    filtered_links_with(conn, state, access, c, data, sent, read, true).await
+}
+
+/// `filtered_links`, locking only when `lock`. A read, which writes nothing, passes false:
+/// outside a transaction the lock holds nothing, and would only wait on, and deadlock with,
+/// writers, lock rows the caller can't read, and write each row's `xmax`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn filtered_links_with(
+    conn: &mut PgConnection,
+    state: &AppState,
+    access: &Access,
+    c: &Collection,
+    data: &Map<String, Value>,
+    sent: Sent<'_>,
+    read: &HashMap<Uuid, Readable>,
+    lock: bool,
+) -> Result<(), ApiError> {
     struct Group {
         filter: Map<String, Value>,
         collection: Uuid,
@@ -459,7 +477,7 @@ pub(crate) async fn filtered_links(
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    if !ids.is_empty() {
+    if lock && !ids.is_empty() {
         query::lock_shared(conn, &ids).await?;
     }
     // Any existing user may be linked, as `check_links` explains, so a link to one is
@@ -581,15 +599,17 @@ pub(crate) fn to_value(doc: &Document) -> Result<Value, ApiError> {
 }
 
 /// Fills each document's virtual fields (those `select` keeps) with one query for all of them.
-/// A linked document the caller can't read gives no value.
+/// A linked document the caller can't read gives no value. Each value copied in is charged
+/// to `budget` first.
 pub(crate) async fn fill_virtuals(
     state: &AppState,
     access: &Access,
     items: &mut [(Value, Arc<Collection>)],
     select: Option<&Select>,
+    budget: &Budget,
 ) -> Result<(), ApiError> {
     let selects = vec![select; items.len()];
-    fill_virtuals_each(state, access, items, &selects).await
+    fill_virtuals_each(state, access, items, &selects, budget).await
 }
 
 /// `fill_virtuals` where each document has its own `select`, still in one query.
@@ -598,6 +618,7 @@ pub(crate) async fn fill_virtuals_each(
     access: &Access,
     items: &mut [(Value, Arc<Collection>)],
     selects: &[Option<&Select>],
+    budget: &Budget,
 ) -> Result<(), ApiError> {
     crate::files::fill_urls(state, access, items).await?;
     let wanted: Vec<Vec<VirtualField>> = items
@@ -640,7 +661,14 @@ pub(crate) async fn fill_virtuals_each(
     for ((value, _), wanted) in items.iter_mut().zip(&wanted) {
         if let Some(doc) = value.as_object_mut() {
             for v in wanted {
-                virtuals::fill(v, doc, |id| linked.get(&id).cloned());
+                // A hasMany link copies the value once per reference: 1,000 references to a
+                // 1 MB field would be 1 GB, so each copy is charged before any is made.
+                let values = virtuals::read(v, doc, |id| linked.get(&id));
+                for value in &values {
+                    budget.charge(json_size(value))?;
+                }
+                let values = values.into_iter().cloned().collect();
+                virtuals::fill(v, doc, values);
             }
         }
     }
@@ -670,7 +698,8 @@ pub(crate) fn child_shape(c: &Collection, shapes: &Shapes) -> Option<Select> {
 }
 
 /// A link to a document the caller can't read stays an ID. Rich text in every document,
-/// populated ones included, comes back as `format` asks.
+/// populated ones included, comes back as `format` asks. What it copies in is charged to
+/// `budget`.
 pub(crate) fn populate<'a>(
     state: &'a AppState,
     access: &'a Access,
@@ -678,9 +707,100 @@ pub(crate) fn populate<'a>(
     depth: u8,
     shapes: &'a Shapes,
     format: Format,
+    budget: &'a Budget,
 ) -> Populated<'a> {
     let items = docs.into_iter().map(|(v, c)| (v, c, depth)).collect();
-    populate_each(state, access, items, shapes, format)
+    populate_each(state, access, items, shapes, format, budget)
+}
+
+/// The most JSON, in bytes, one answer may copy in from other documents: populated links,
+/// joined documents, virtual values and what rich text shows of what it links to. Each
+/// link takes its own copy of what it points at, so 1,000 links to a 200 KB document would
+/// be 200 MB, and the copying is synchronous: the time limit can't stop it.
+const MAX_POPULATED: usize = 32 * 1024 * 1024;
+
+/// The 400 for an answer over `MAX_POPULATED`.
+pub(crate) const TOO_BIG: &str = "the answer would be over 32 MiB with its links, joins and \
+     virtual fields filled in; ask for a lower `depth`, fewer fields with `select` or \
+     `populate`, or `joins=false`";
+
+/// What one answer has left to copy in, of `MAX_POPULATED`. Made once per request and
+/// handed to everything that copies into its answer, so no path gets a budget of its own.
+pub(crate) struct Budget {
+    left: AtomicUsize,
+    /// Set by a refused `charge`, for copies made where an error can't be returned.
+    refused: AtomicBool,
+}
+
+impl Budget {
+    pub(crate) fn new() -> Self {
+        Budget {
+            left: AtomicUsize::new(MAX_POPULATED),
+            refused: AtomicBool::new(false),
+        }
+    }
+
+    /// Takes `bytes` before they're copied in, or refuses with the 400, taking nothing.
+    pub(crate) fn charge(&self, bytes: usize) -> Result<(), ApiError> {
+        // A compare-and-swap loop: `try_update` is too new to rely on with no `rust-version`
+        // pinned, and `fetch_update`, its old name, is deprecated on the newest.
+        let mut left = self.left.load(Ordering::Relaxed);
+        while let Some(rest) = left.checked_sub(bytes) {
+            match self
+                .left
+                .compare_exchange_weak(left, rest, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(now) => left = now,
+            }
+        }
+        self.refused.store(true, Ordering::Relaxed);
+        Err(ApiError::BadRequest(TOO_BIG.into()))
+    }
+
+    /// The 400 if any `charge` was refused.
+    fn check(&self) -> Result<(), ApiError> {
+        match self.refused.load(Ordering::Relaxed) {
+            true => Err(ApiError::BadRequest(TOO_BIG.into())),
+            false => Ok(()),
+        }
+    }
+}
+
+/// `answer(depth)` built with a budget of its own, or when that's over `MAX_POPULATED`,
+/// `answer(0)`, then `saved`: a write is saved already, so its answer shrinks rather than
+/// refuse.
+pub(crate) async fn or_smaller<F: Future<Output = Result<Value, ApiError>>>(
+    answer: impl Fn(u8) -> F,
+    depth: u8,
+    saved: impl Future<Output = Result<Value, ApiError>>,
+) -> Result<Value, ApiError> {
+    let depths: &[u8] = if depth > 0 { &[depth, 0] } else { &[0] };
+    for &depth in depths {
+        match answer(depth).await {
+            Err(ApiError::BadRequest(d)) if d == TOO_BIG => continue,
+            done => return done,
+        }
+    }
+    saved.await
+}
+
+/// `value`'s size as JSON, without building the JSON.
+pub(crate) fn json_size(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Writing a `Value` to a writer that never fails can't fail.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
 }
 
 /// Renders the rich text in `items` as `format` asks, in place. What it links to is read
@@ -695,6 +815,7 @@ async fn render(
     access: &Access,
     items: &mut [(Value, Arc<Collection>, u8)],
     format: Format,
+    budget: &Budget,
 ) -> Result<(), ApiError> {
     let to_string: fn(&Value, &FieldKind, &RenderCtx) -> String = match format {
         Format::Json => return Ok(()),
@@ -725,16 +846,19 @@ async fn render(
         true => Targets::new(),
         false => targets(state, access, &ids).await?,
     };
-    with_ctx(&targets, |ctx, _| {
-        for (v, c, _) in items.iter_mut() {
+    with_ctx(&targets, Some((budget, format)), |ctx, _| {
+        // Past a refusal the answer is a 400, so nothing more is rendered.
+        for (v, c, _) in items.iter_mut().take_while(|_| budget.check().is_ok()) {
             if let Some(doc) = v.as_object_mut() {
                 rich_texts_mut(c.schema.data(), doc, &mut |_, kind, text| {
-                    *text = Value::String(to_string(text, kind, ctx))
+                    if budget.check().is_ok() {
+                        *text = Value::String(to_string(text, kind, ctx));
+                    }
                 });
             }
         }
     });
-    Ok(())
+    budget.check()
 }
 
 /// What rich text links to, as the caller reads it: each document they read, by ID, with
@@ -767,18 +891,45 @@ async fn targets(state: &AppState, access: &Access, ids: &[Uuid]) -> Result<Targ
 
 /// Calls `f` with how rich text shows what it links to, from `targets`, and whether the
 /// caller reads a link's target: a document they read, in the collection the link names.
-fn with_ctx<R>(targets: &Targets, f: impl FnOnce(&RenderCtx, Reads) -> R) -> R {
+/// Each node repeats its target's text, so with a budget, each is charged what `format`
+/// writes of it before it's copied. Once one is refused, every later node shows nothing
+/// and copies nothing, and `budget.check()` gives the 400.
+fn with_ctx<R>(
+    targets: &Targets,
+    budget: Option<(&Budget, Format)>,
+    f: impl FnOnce(&RenderCtx, Reads) -> R,
+) -> R {
     let target = |to: &str, value: &Value| {
         let (c, doc) = targets.get(&Uuid::try_parse(value.as_str()?).ok()?)?;
         (c.schema.slug == to).then_some((c, doc))
     };
-    let link_url = |to: &str, v: &Value| target(to, v).and_then(|(c, d)| c.schema.link_url(d));
-    let title = |to: &str, v: &Value| target(to, v).and_then(|(c, d)| c.schema.title_of(d));
-    let slug = |to: &str, v: &Value| target(to, v).and_then(|(c, d)| c.schema.slug_of(d));
+    // A target, unless the budget has refused already.
+    let open = |to: &str, value: &Value| {
+        let refused = budget.is_some_and(|(b, _)| b.refused.load(Ordering::Relaxed));
+        target(to, value).filter(|_| !refused)
+    };
+    let fits = |bytes: usize| budget.is_none_or(|(b, _)| b.charge(bytes).is_ok());
+    let written = |s: &str| match budget {
+        Some((_, Format::Html)) => richtext::html_len(s),
+        Some((_, Format::Markdown)) => richtext::markdown_len(s),
+        _ => s.len(),
+    };
+    let shown = |s: Option<&str>| s.filter(|s| fits(written(s))).map(str::to_owned);
+    // Built, not copied, so it's measured once built: one URL past the budget at most.
+    let link_url = |to: &str, v: &Value| {
+        let url = open(to, v).and_then(|(c, d)| c.schema.link_url(d))?;
+        fits(written(&url)).then_some(url)
+    };
+    let title = |to: &str, v: &Value| shown(open(to, v).and_then(|(c, d)| c.schema.title_of(d)));
+    // Only Markdown writes a slug, in a relationship node or a document link.
+    let slug = |to: &str, v: &Value| {
+        let s = open(to, v).and_then(|(c, d)| c.schema.slug_of(d))?;
+        fits(richtext::markdown_slug_len(s)).then(|| s.to_owned())
+    };
     let upload = |to: &str, v: &Value| {
-        target(to, v)
-            .filter(|(c, _)| c.schema.upload.is_some())
-            .and_then(|(_, d)| richtext::upload_view(d))
+        let (_, d) = open(to, v).filter(|(c, _)| c.schema.upload.is_some())?;
+        let format = budget.map_or(Format::Json, |(_, f)| f);
+        fits(upload_size(d, format, &written)).then(|| written_view(d, format))?
     };
     let reads = |to: &str, v: &Value| target(to, v).is_some();
     let ctx = RenderCtx {
@@ -788,6 +939,66 @@ fn with_ctx<R>(targets: &Targets, f: impl FnOnce(&RenderCtx, Reads) -> R) -> R {
         upload: &upload,
     };
     f(&ctx, &reads)
+}
+
+/// What `format` writes of upload document `doc`, copied: `richtext::upload_view` for HTML,
+/// only the alt text for Markdown, and the alt text or, without one, the filename for plain
+/// text. `None` without a URL, as `upload_view` gives.
+fn written_view(doc: &Map<String, Value>, format: Format) -> Option<richtext::UploadView> {
+    if matches!(format, Format::Html | Format::Json) {
+        return richtext::upload_view(doc);
+    }
+    doc.get("url")?.as_str()?;
+    let text = |k: &str| doc.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let alt = text("alt").map(str::to_owned);
+    let filename = match (format, &alt) {
+        (Format::Text, None) => text("filename").unwrap_or_default().to_owned(),
+        _ => String::new(),
+    };
+    Some(richtext::UploadView {
+        url: String::new(),
+        width: None,
+        height: None,
+        alt,
+        mime_type: String::new(),
+        filename,
+        srcset: Vec::new(),
+        sources: Vec::new(),
+    })
+}
+
+/// The most `format` writes of upload document `doc` for one node, `written` measuring
+/// each text as it's escaped, read in place before any of it is copied. Markdown writes
+/// only the alt text; plain text the alt text, or the filename without one.
+fn upload_size(doc: &Map<String, Value>, format: Format, written: &dyn Fn(&str) -> usize) -> usize {
+    let text = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("");
+    match format {
+        Format::Json => 0,
+        Format::Markdown => written(text("alt")),
+        Format::Text => match text("alt") {
+            "" => text("filename").len(),
+            alt => alt.len(),
+        },
+        Format::Html => {
+            // Each URL, the file's and every size's in every type, is written three times
+            // at most: as the `src`, in its `srcset` and in an AVIF `<source>`.
+            let sizes = doc
+                .get("sizes")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(Map::values);
+            let made = sizes.flat_map(|size| {
+                let formats = size.get("formats").and_then(Value::as_object);
+                std::iter::once(size).chain(formats.into_iter().flat_map(Map::values))
+            });
+            let urls: usize = std::iter::once(doc.get("url"))
+                .chain(made.map(|m| m.get("url")))
+                .filter_map(|u| u?.as_str())
+                .map(written)
+                .sum();
+            3 * urls + written(text("filename")) + written(text("alt"))
+        }
+    }
 }
 
 /// What a Markdown write's caller can't read of the rich text it replaces. Their Markdown
@@ -829,7 +1040,7 @@ impl Unseen {
         }
         let mut out = stored.clone();
         let at = self.stored_at(c, stored);
-        with_ctx(&self.targets, |_, reads| {
+        with_ctx(&self.targets, None, |_, reads| {
             for at in at.iter().flatten() {
                 if let Some(text) = value_at_mut(&mut out, at) {
                     richtext::without_unseen(text, reads);
@@ -851,7 +1062,7 @@ impl Unseen {
             return;
         };
         let at = self.stored_at(c, stored);
-        with_ctx(&self.targets, |ctx, reads| {
+        with_ctx(&self.targets, None, |ctx, reads| {
             for ((path, kind), at) in self.texts.iter().zip(&at) {
                 let Some(old) = at.as_deref().and_then(|at| value_at(stored, at)) else {
                     continue;
@@ -897,16 +1108,18 @@ fn value_at_mut<'v>(doc: &'v mut Map<String, Value>, path: &str) -> Option<&'v m
 
 /// Each document carries its own remaining depth, because a field's `maxDepth` can cut it
 /// short. One query per level for every distinct link, whatever the depths. Rich text is
-/// rendered first, so a link inside text that's now a string isn't populated.
+/// rendered first, so a link inside text that's now a string isn't populated. Every copy,
+/// at every level, is charged to `budget` before it's made.
 fn populate_each<'a>(
     state: &'a AppState,
     access: &'a Access,
     mut items: Vec<(Value, Arc<Collection>, u8)>,
     shapes: &'a Shapes,
     format: Format,
+    budget: &'a Budget,
 ) -> Populated<'a> {
     Box::pin(async move {
-        render(state, access, &mut items, format).await?;
+        render(state, access, &mut items, format, budget).await?;
         // For each document: the link at each path, and how deep to populate it.
         let wanted: Vec<HashMap<String, (Uuid, u8)>> = items
             .iter()
@@ -968,7 +1181,7 @@ fn populate_each<'a>(
             depths.push(remaining);
         }
         let refs: Vec<Option<&Select>> = shapes_of.iter().map(Option::as_ref).collect();
-        fill_virtuals_each(state, access, &mut pairs, &refs).await?;
+        fill_virtuals_each(state, access, &mut pairs, &refs, budget).await?;
         let children: Vec<(Value, Arc<Collection>, u8)> = pairs
             .into_iter()
             .zip(shapes_of)
@@ -980,8 +1193,17 @@ fn populate_each<'a>(
                 (value, c, remaining)
             })
             .collect();
-        let children = populate_each(state, access, children, shapes, format).await?;
+        let children = populate_each(state, access, children, shapes, format, budget).await?;
         let by_key: HashMap<(Uuid, u8), Value> = child_keys.into_iter().zip(children).collect();
+        // Each populated document measured once, then charged once per link that copies it.
+        let sizes: HashMap<&(Uuid, u8), usize> =
+            by_key.iter().map(|(k, v)| (k, json_size(v))).collect();
+        let copied: usize = wanted
+            .iter()
+            .flat_map(HashMap::values)
+            .filter_map(|key| sizes.get(key))
+            .sum();
+        budget.charge(copied)?;
 
         Ok(items
             .into_iter()
@@ -1009,6 +1231,125 @@ mod tests {
 
     fn schema(v: Value) -> CollectionSchema {
         serde_json::from_value(v).unwrap()
+    }
+
+    /// A target with title `name`, in `titled`.
+    fn titled(targets: &mut Targets, name: &str) -> Value {
+        let c = Collection {
+            id: Uuid::now_v7(),
+            schema: sqlx::types::Json(schema(
+                json!({"slug": "titled", "fields": [{"name": "name", "type": "text"}]}),
+            )),
+            schema_version: 1,
+            created_at: time::OffsetDateTime::now_utc(),
+            updated_at: time::OffsetDateTime::now_utc(),
+            builtin: false,
+        };
+        let id = Uuid::now_v7();
+        let doc = json!({"name": name}).as_object().unwrap().clone();
+        targets.insert(id, (Arc::new(c), doc));
+        json!(id.to_string())
+    }
+
+    #[test]
+    fn a_refused_render_charges_and_shows_nothing_more() {
+        let mut targets = Targets::new();
+        let big = titled(&mut targets, &"x".repeat(100));
+        let small = titled(&mut targets, "ab");
+        let budget = Budget::new();
+        budget.charge(MAX_POPULATED - 10).unwrap();
+        with_ctx(&targets, Some((&budget, Format::Html)), |ctx, _| {
+            assert_eq!((ctx.title)("titled", &small).as_deref(), Some("ab"));
+            assert_eq!((ctx.title)("titled", &big), None);
+            // 8 bytes left would fit it, but the answer is a 400 now: nothing more is taken.
+            assert_eq!((ctx.title)("titled", &small), None);
+        });
+        assert_eq!(budget.left.load(Ordering::Relaxed), 8);
+        assert!(budget.check().is_err());
+    }
+
+    #[test]
+    fn html_charges_a_title_as_escaped() {
+        let mut targets = Targets::new();
+        let quotes = titled(&mut targets, &"\"".repeat(10));
+        for (format, left) in [
+            (Format::Html, 0),
+            // Markdown escapes no `"` outside a directive's attribute.
+            (Format::Markdown, 50),
+            (Format::Text, 50),
+        ] {
+            let budget = Budget::new();
+            budget.charge(MAX_POPULATED - 60).unwrap();
+            with_ctx(&targets, Some((&budget, format)), |ctx, _| {
+                assert!((ctx.title)("titled", &quotes).is_some());
+            });
+            assert_eq!(budget.left.load(Ordering::Relaxed), left);
+        }
+    }
+
+    #[test]
+    fn each_format_charges_an_upload_for_what_it_writes() {
+        let url = "/f/".to_owned() + &"u".repeat(1000);
+        let doc = json!({"url": url, "filename": "a&b.png", "alt": "",
+                         "sizes": {"thumb": {"url": "/t", "formats": {"webp": {"url": "/w"}}}}});
+        let doc = doc.as_object().unwrap();
+        let sizes = |format| upload_size(doc, format, &str::len);
+        assert_eq!(sizes(Format::Markdown), 0);
+        assert_eq!(sizes(Format::Text), "a&b.png".len());
+        assert_eq!(sizes(Format::Json), 0);
+        assert_eq!(sizes(Format::Html), 3 * (url.len() + 4) + 7);
+        let html = upload_size(doc, Format::Html, &richtext::html_len);
+        assert_eq!(html, 3 * (url.len() + 4) + "a&amp;b.png".len());
+
+        // And copies only that.
+        let view = |format| written_view(doc, format).unwrap();
+        assert_eq!(view(Format::Html), richtext::upload_view(doc).unwrap());
+        assert_eq!(view(Format::Text).filename, "a&b.png");
+        for format in [Format::Markdown, Format::Text] {
+            let v = view(format);
+            assert!(v.url.is_empty() && v.srcset.is_empty() && v.sources.is_empty());
+        }
+        assert_eq!(view(Format::Markdown).filename, "");
+        let mut alt = doc.clone();
+        alt.insert("alt".into(), json!("cat"));
+        assert_eq!(written_view(&alt, Format::Text).unwrap().filename, "");
+        assert_eq!(
+            written_view(&alt, Format::Markdown).unwrap().alt.as_deref(),
+            Some("cat")
+        );
+        alt.remove("url");
+        assert_eq!(written_view(&alt, Format::Markdown), None);
+    }
+
+    #[test]
+    fn markdown_charges_a_slug_once_as_written() {
+        let mut targets = Targets::new();
+        let c = Collection {
+            id: Uuid::now_v7(),
+            schema: sqlx::types::Json(schema(json!({"slug": "posts", "fields": [
+                {"name": "slug", "type": "slug"}
+            ]}))),
+            schema_version: 1,
+            created_at: time::OffsetDateTime::now_utc(),
+            updated_at: time::OffsetDateTime::now_utc(),
+            builtin: false,
+        };
+        let id = Uuid::now_v7();
+        let doc = json!({"slug": "a(b)"}).as_object().unwrap().clone();
+        targets.insert(id, (Arc::new(c), doc));
+        let link = json!({"type": "link", "attrs": {"doc": {"relationTo": "posts", "value": id}}});
+        let body = json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": "x", "marks": [link]}
+        ]}]});
+        let budget = Budget::new();
+        let field: tachyon_core::schema::Field =
+            serde_json::from_value(json!({"name": "body", "type": "richText"})).unwrap();
+        let out = with_ctx(&targets, Some((&budget, Format::Markdown)), |ctx, _| {
+            richtext::to_markdown(&body, &field.kind, ctx)
+        });
+        assert_eq!(out, "[x](doc:posts/a\\(b\\))");
+        // `a\(b\)`, charged once.
+        assert_eq!(MAX_POPULATED - budget.left.load(Ordering::Relaxed), 6);
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

@@ -2454,16 +2454,16 @@ impl CollectionSchema {
     }
 
     /// The text that names `doc`: its first stored top-level text field.
-    pub fn title_of(&self, doc: &Map<String, Value>) -> Option<String> {
+    pub fn title_of<'d>(&self, doc: &'d Map<String, Value>) -> Option<&'d str> {
         let f = self.data().iter().find(|f| {
             f.virtual_path.is_none() && !f.computed && matches!(f.kind, FieldKind::Text { .. })
         })?;
-        Some(doc.get(&f.name)?.as_str()?.to_owned())
+        doc.get(&f.name)?.as_str()
     }
 
     /// `doc`'s slug: its first top-level slug field.
-    pub fn slug_of(&self, doc: &Map<String, Value>) -> Option<String> {
-        Some(doc.get(&self.slug_field()?.name)?.as_str()?.to_owned())
+    pub fn slug_of<'d>(&self, doc: &'d Map<String, Value>) -> Option<&'d str> {
+        doc.get(&self.slug_field()?.name)?.as_str()
     }
 
     /// The field a document's slug is in: its first top-level slug field.
@@ -5028,8 +5028,8 @@ mod tests {
             posts.link_url(&d).as_deref(),
             Some("/blog/a-b?t=A%20b%2Fc%3F%26%22%3C")
         );
-        assert_eq!(posts.title_of(&d).as_deref(), Some("A b/c?&\"<"));
-        assert_eq!(posts.slug_of(&d).as_deref(), Some("a-b"));
+        assert_eq!(posts.title_of(&d), Some("A b/c?&\"<"));
+        assert_eq!(posts.slug_of(&d), Some("a-b"));
         // A placeholder with nothing behind it, such as a field the caller can't read,
         // gives no URL at all.
         for missing in [json!({"slug": "a-b"}), json!({"slug": "a-b", "title": ""})] {
@@ -5045,7 +5045,7 @@ mod tests {
             {"name": "title", "type": "text"}
         ]}));
         let hi = doc(json!({"authorName": "Ann", "title": "Hi"}));
-        assert_eq!(read_through.title_of(&hi).as_deref(), Some("Hi"));
+        assert_eq!(read_through.title_of(&hi), Some("Hi"));
         assert!(plain.to_compact_json().get("url").is_none());
 
         for (url, kind, message) in [
@@ -6088,7 +6088,7 @@ mod tests {
                     .as_object()
                     .unwrap()
             ),
-            Some("a.png".into())
+            Some("a.png")
         );
 
         // A built-in field keeps its type.

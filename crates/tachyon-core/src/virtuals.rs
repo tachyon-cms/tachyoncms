@@ -32,22 +32,22 @@ pub fn linked_ids(v: &VirtualField, doc: &Map<String, Value>) -> Vec<Uuid> {
     }
 }
 
-/// Sets `v`'s value in `doc` from the documents `linked` finds: one value, or a list of
-/// the values found when the link is a list. Nothing found, nothing set.
-pub fn fill(
+/// What `v` reads from each document `doc` links to that `linked` finds, in link order,
+/// borrowed: `fill` copies them in.
+pub fn read<'l>(
     v: &VirtualField,
-    doc: &mut Map<String, Value>,
-    linked: impl Fn(Uuid) -> Option<Value>,
-) {
-    let values: Vec<Value> = linked_ids(v, doc)
+    doc: &Map<String, Value>,
+    linked: impl Fn(Uuid) -> Option<&'l Value>,
+) -> Vec<&'l Value> {
+    linked_ids(v, doc)
         .into_iter()
-        .filter_map(|id| {
-            linked(id)?
-                .as_object()
-                .and_then(|d| at(d, &v.read))
-                .cloned()
-        })
-        .collect();
+        .filter_map(|id| at(linked(id)?.as_object()?, &v.read))
+        .collect()
+}
+
+/// Sets `v`'s value in `doc` from `values`, what `read` found: one value, or a list of
+/// them when the link is a list. Nothing found, nothing set.
+pub fn fill(v: &VirtualField, doc: &mut Map<String, Value>, values: Vec<Value>) {
     let value = if v.many {
         (!values.is_empty()).then_some(Value::Array(values))
     } else {

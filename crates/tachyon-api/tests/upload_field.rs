@@ -1003,3 +1003,39 @@ async fn a_new_filter_over_stored_files_that_dont_fit_needs_confirmation(pool: P
         res.json
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_upload_saved_over_the_budget_keeps_its_urls(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    schema(
+        &app,
+        json!({"slug": "people", "fields": [{"name": "bio", "type": "text"}]}),
+    )
+    .await;
+    schema(
+        &app,
+        json!({"slug": "media", "upload": true, "fields": [
+            {"name": "people", "type": "relationship", "relationTo": "people", "hasMany": true},
+            {"name": "bios", "type": "text", "virtual": "people.bio"}
+        ]}),
+    )
+    .await;
+    let big = ok(
+        &app,
+        "POST",
+        "/api/people",
+        json!({"bio": "x".repeat(1_000_000)}),
+    )
+    .await;
+    let file = put(&app, "media", &pdf(), "a.pdf").await;
+    let url = file["url"].as_str().unwrap().to_owned();
+    // 100 references to a 1 MB bio: its virtual field alone is over 32 MiB, so the answer
+    // is the document as stored, without it, but with its own file's URL.
+    let uri = format!("/api/media/{}", file["id"].as_str().unwrap());
+    let refs = vec![big["id"].clone(); 100];
+    let saved = ok(&app, "PATCH", &uri, json!({"people": refs})).await;
+    assert_eq!(saved["people"][99], big["id"]);
+    assert!(saved.get("bios").is_none(), "{}", saved["bios"]);
+    assert_eq!(saved["url"], url.as_str());
+}
