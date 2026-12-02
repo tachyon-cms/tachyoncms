@@ -17,7 +17,7 @@ export interface TokenMessage {
   expiresAt: string;
 }
 
-/** Sent after each save, autosave and publish. */
+/** Sent after each create, save, autosave, publish and delete. */
 export interface DocumentEventMessage {
   type: "tachyon-document-event";
   collection?: string;
@@ -134,7 +134,7 @@ export function isLivePreviewEvent(
   );
 }
 
-/** A save, autosave or publish from the admin at `serverURL`. */
+/** A create, save, autosave, publish or delete from the admin at `serverURL`. */
 export function isDocumentEvent(
   event: MessageEvent,
   serverURL: string,
@@ -219,7 +219,7 @@ export type Subscription = () => void;
 /**
  * Listens for the admin at `serverURL` and calls `callback` with each change merged by the
  * server. A change that arrives before a token waits for one; a 401 waits for the next.
- * Changes are debounced, and a newer one aborts the request still in flight. The token is
+ * Once there's a token, changes are debounced, and a newer one aborts the request still in flight. The token is
  * kept in this closure only. Throws at once if `serverURL` isn't an `http:` or `https:`
  * origin, or `apiRoute` isn't a path.
  */

@@ -23,12 +23,14 @@ export interface UseLivePreviewOptions<T extends Doc> {
 /**
  * The document with the admin's unsaved changes merged in, for a component's `setup`.
  * Until a merged answer for `initialData`'s `id` arrives, `data` is `initialData` and
- * `isLoading` is true. With no `id` in `initialData`, every answer counts. On a page the
- * admin doesn't embed or open, nothing listens and `isLoading` turns false once mounted,
- * since no answer will come. Listens from mount to
+ * `isLoading` is true. With no `id` in `initialData`, every answer counts. On a page with no
+ * parent frame and no opener, nothing listens and `isLoading` turns false once mounted,
+ * since no answer will come. Any frame or opener counts, not only the admin's; messages
+ * still count only from `serverURL`'s origin and that window. Listens from mount to
  * unmount, and subscribes again when the value of `serverURL`, `depth` or `apiRoute`
- * changes. Never throws: a bad `serverURL` or `apiRoute` in the admin goes to `onError`, or
- * `console.error` without one, once per mount, and nothing listens.
+ * changes. Never throws: a bad `serverURL` or `apiRoute` in a frame or opened window goes
+ * to `onError`, or `console.error` without one, once per mount and per change of those
+ * options, and nothing listens.
  */
 export function useLivePreview<T extends Doc>(
   options: UseLivePreviewOptions<T>,

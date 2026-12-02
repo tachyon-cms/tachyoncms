@@ -22,11 +22,13 @@ const inAdmin = () => !!window.opener || window.parent !== window;
 /**
  * The document with the admin's unsaved changes merged in. Until a merged answer for
  * `initialData`'s `id` arrives, `data` is `initialData` (the latest one passed) and
- * `isLoading` is true. With no `id` in `initialData`, every answer counts. On a page the
- * admin doesn't embed or open, nothing listens and `isLoading` turns false once mounted,
- * since no answer will come. A change of `serverURL`,
+ * `isLoading` is true. With no `id` in `initialData`, every answer counts. On a page with no
+ * parent frame and no opener, nothing listens and `isLoading` turns false once mounted,
+ * since no answer will come. Any frame or opener counts, not only the admin's; messages
+ * still count only from `serverURL`'s origin and that window. A change of `serverURL`,
  * `depth` or `apiRoute` subscribes again. Never throws: a bad `serverURL` or `apiRoute` in
- * the admin goes to `onError`, or `console.error` without one, once per mount (twice under
+ * a frame or opened window goes to `onError`, or `console.error` without one, once per mount
+ * and per change of those options (twice under
  * StrictMode in development, which mounts twice), and nothing listens.
  */
 export function useLivePreview<T extends Doc>(
@@ -89,9 +91,10 @@ export interface RefreshRouteOnSaveProps {
 }
 
 /**
- * For pages that read drafts on the server: calls `refresh` after each save, autosave and
- * publish in the admin. Renders nothing. On a page the admin doesn't embed or open it
- * doesn't listen; a bad `serverURL` in the admin goes to `console.error` once per mount.
+ * For pages that read drafts on the server: calls `refresh` after each create, save,
+ * autosave, publish and delete in the admin. Renders nothing. On a page with no parent
+ * frame and no opener it doesn't listen; a bad `serverURL` in a frame or opened window goes
+ * to `console.error` once per mount and per change of `serverURL`.
  */
 export function RefreshRouteOnSave({ serverURL, refresh }: RefreshRouteOnSaveProps): null {
   const latest = useRef(refresh);
