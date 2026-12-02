@@ -1663,15 +1663,23 @@ async fn a_documents_list_shows_each_caller_what_they_may_revoke(pool: PgPool) {
     // A publish rule that filters decides per document.
     let rule = json!({"publish": {"path": "ok"}});
     ok(&admin, "PUT", schema, put(Some(rule))).await;
-    let (yes, no) = (post(&editor, "ok").await, post(&editor, "no").await);
+    let (yes, no) = (post(&editor, "ok").await, post(&editor, "ok").await);
     let (y, n) = (
         format!("/api/posts/{yes}/share"),
         format!("/api/posts/{no}/share"),
     );
+    // The Editor's link on `no` is minted while it matches, then the save stops the match.
+    let (len, _) = minted(&editor, &n).await;
+    let no_doc = format!("/api/posts/{no}");
+    ok(&editor, "PATCH", &no_doc, Some(json!({"path": "no"}))).await;
     let (ly, _) = minted(&admin, &y).await;
-    let (_, _) = minted(&admin, &n).await;
+    minted(&admin, &n).await;
+    assert_eq!(listed(&editor, &y).await["totalDocs"], 1);
     assert_eq!(ids(&listed(&editor, &y).await), vec![ly]);
-    assert_eq!(listed(&editor, &n).await["totalDocs"], 0);
+    // On `no`, their own and never the Admin's.
+    let list = listed(&editor, &n).await;
+    assert_eq!(ids(&list), vec![len]);
+    assert_eq!(list["totalDocs"], 1);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

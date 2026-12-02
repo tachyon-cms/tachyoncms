@@ -415,6 +415,9 @@ async fn emails(
             readable.extend(docs.into_iter().map(|(_, d)| d.id));
         }
     }
+    // A user manager's own id can come both ways.
+    readable.sort_unstable();
+    readable.dedup();
     Ok(auth::emails_and_roles(&state.pool, &readable)
         .await?
         .into_iter()
