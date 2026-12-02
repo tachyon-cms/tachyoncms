@@ -267,6 +267,11 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             delete(share::revoke_global_one),
         )
         .route(
+            "/api/auth/shares",
+            get(share::list_mine).delete(share::revoke_mine),
+        )
+        .route("/api/auth/shares/{share}", delete(share::revoke_mine_one))
+        .route(
             "/api/globals/{slug}/live-preview",
             post(preview::live_global),
         )

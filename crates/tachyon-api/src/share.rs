@@ -1,6 +1,6 @@
 //! `POST /api/{collection}/{id}/share` and `/api/globals/{slug}/share`: a share link, which
 //! shows one draft to someone without an account. `GET` on them lists the live ones, and
-//! `DELETE` revokes.
+//! `DELETE` revokes. `/api/auth/shares` lists and revokes the caller's own, across documents.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -513,6 +513,75 @@ pub async fn list_global(
     let c = crate::globals::global(&state, Ok(Path(slug)))?;
     global(&state, &access, &c).await?;
     list(&state, &access, &principal, caller, &c, c.id, paged).await
+}
+
+/// Whose links `/api/auth/shares` reaches: the caller's own, on the collections it may
+/// share (`None`, every one). A key with no `share` scope is refused.
+fn sharer(principal: &Principal) -> Result<(&Identity, Option<Vec<String>>), ApiError> {
+    match principal {
+        Principal::User { identity, .. } => Ok((identity, None)),
+        Principal::Key { identity, .. } => match principal.share_slugs() {
+            Some(slugs) if slugs.is_empty() => Err(ApiError::Forbidden(
+                "This API key can't share; it needs a share scope, like posts:share.".into(),
+            )),
+            slugs => Ok((identity, slugs)),
+        },
+        Principal::Preview { .. } => Err(preview_refused()),
+        Principal::Anonymous => Err(ApiError::Unauthorized("Sign in first.".into())),
+    }
+}
+
+/// `GET /api/auth/shares`: a page of the caller's own live links, across documents.
+pub async fn list_mine(
+    State(state): State<AppState>,
+    principal: Principal,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let (identity, slugs) = sharer(&principal)?;
+    let (limit, page, offset) = share_page(raw.as_deref())?;
+    let by = auth::Shares::By {
+        user_id: identity.user_id,
+        collections: slugs.as_deref(),
+    };
+    let found = auth::list_shares(&state.pool, &by, limit, offset).await?;
+    listed(&state, &principal, found, (limit, page), true).await
+}
+
+/// `DELETE /api/auth/shares`: every one of the caller's own links, `{"revoked": n}`.
+pub async fn revoke_mine(
+    State(state): State<AppState>,
+    principal: Principal,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let (identity, slugs) = sharer(&principal)?;
+    no_params(raw.as_deref())?;
+    let by = auth::Shares::By {
+        user_id: identity.user_id,
+        collections: slugs.as_deref(),
+    };
+    let n = auth::revoke_shares(&state.pool, &by).await?;
+    Ok(Json(json!({ "revoked": n })))
+}
+
+/// `DELETE /api/auth/shares/{shareId}`: one of the caller's own links, else 404.
+pub async fn revoke_mine_one(
+    State(state): State<AppState>,
+    principal: Principal,
+    path: Result<Path<String>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<StatusCode, ApiError> {
+    let Path(share) = path.map_err(|_| ApiError::NotFound)?;
+    let (identity, slugs) = sharer(&principal)?;
+    no_params(raw.as_deref())?;
+    let share = parse_id(&share)?;
+    let by = auth::Shares::By {
+        user_id: identity.user_id,
+        collections: slugs.as_deref(),
+    };
+    match auth::revoke_share(&state.pool, share, &by).await? {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(ApiError::NotFound),
+    }
 }
 
 #[cfg(test)]

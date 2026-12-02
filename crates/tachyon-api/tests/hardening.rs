@@ -263,6 +263,11 @@ async fn every_unsafe_cookie_write_needs_our_origin(pool: PgPool) {
             "/api/auth/keys".to_owned(),
             Some("https://localhost:3000"),
         ),
+        (
+            "DELETE",
+            "/api/auth/shares".to_owned(),
+            Some("https://evil.example"),
+        ),
     ] {
         let mut req = Request::builder()
             .method(method)
