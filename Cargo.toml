@@ -43,7 +43,7 @@ subtle = "2.6.1"
 tempfile = "3.27.0"
 arc-swap = "1.9.2"
 axum = "0.8.9"
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.7", features = ["derive", "env"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 http-body-util = "0.1.5"
 httpdate = "1.0.3"

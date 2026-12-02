@@ -1,5 +1,6 @@
 //! The `tachyon` binary.
 
+mod client;
 mod config;
 mod schema_cmd;
 
