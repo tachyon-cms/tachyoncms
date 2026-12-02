@@ -40,6 +40,9 @@ pub(crate) enum Principal {
     Preview {
         identity: Identity,
         token: PreviewToken,
+        /// A key-minted link's key scopes as they are now, narrowing it as they narrow
+        /// the key; `None` for a session's token.
+        scopes: Option<Vec<Scope>>,
     },
 }
 
@@ -67,6 +70,30 @@ impl Principal {
             )),
             Self::Preview { .. } => Err(preview_refused()),
             Self::Anonymous => Err(ApiError::Unauthorized("Sign in first.".into())),
+        }
+    }
+
+    /// The key scopes that narrow this caller: a key's, or a key-minted link's.
+    pub(crate) fn scopes(&self) -> Option<&[Scope]> {
+        match self {
+            Self::Key { scopes, .. } => Some(scopes),
+            Self::Preview { scopes, .. } => scopes.as_deref(),
+            Self::User { .. } | Self::Anonymous => None,
+        }
+    }
+
+    /// Whether this caller may mint, list and revoke share links for `collection`: a
+    /// session, or a key with `share` there (or everywhere) or `admin`. Never an `Action`,
+    /// so a `write` scope doesn't grant it.
+    pub(crate) fn may_share(&self, collection: &str) -> bool {
+        match self {
+            Self::User { .. } => true,
+            Self::Key { scopes, .. } => scopes.iter().any(|s| match s {
+                Scope::Share(c) => c == collection || c == "*",
+                Scope::Admin => true,
+                _ => false,
+            }),
+            Self::Preview { .. } | Self::Anonymous => false,
         }
     }
 }
@@ -158,21 +185,33 @@ pub(crate) async fn resolve(
     response
 }
 
+/// A preview token off its allowlist gets the 404 a missing document gets, so a holder
+/// can't tell a wrong route from no such document.
 pub(crate) fn preview_refused() -> ApiError {
-    ApiError::Forbidden("A preview token can't do that.".into())
+    ApiError::NotFound
+}
+
+/// Whether the request carries exactly one `Tachyon-Share` header and its value is exactly
+/// `1`, as a share link's must: a site's draft-mode trade never sends it, so a share token
+/// it's handed fails closed.
+pub(crate) fn share_header_ok(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all("tachyon-share").iter();
+    values.next().is_some_and(|v| v.as_bytes() == b"1") && values.next().is_none()
 }
 
 /// Whether a preview token may make this request, deny by default: a `read` token may
-/// `GET` its own document or global with `draft` and `depth` and no other parameter; a
-/// `populate` token may `POST` to its own document's or global's live preview, with no
-/// parameter at all.
+/// `GET` its own document or global with `draft` and `depth` and no other parameter, as
+/// may a `share` token whose request has `share_header_ok`'s header; a `populate` token
+/// may `POST` to its own document's or global's live preview, with no parameter at all.
 async fn preview_allows(state: &AppState, token: &PreviewToken, parts: &mut Parts) -> bool {
+    // Both handlers run `still_shares` for a share token; a route added here needs it too.
+    const READS: [&str; 2] = ["/api/{collection}/{id}", "/api/globals/{slug}"];
     let (method, [one, global], allowed): (_, _, &[&str]) = match token.scope {
-        PreviewScope::Read => (
-            Method::GET,
-            ["/api/{collection}/{id}", "/api/globals/{slug}"],
-            &["draft", "depth"],
-        ),
+        PreviewScope::Read => (Method::GET, READS, &["draft", "depth"]),
+        PreviewScope::Share if share_header_ok(&parts.headers) => {
+            (Method::GET, READS, &["draft", "depth"])
+        }
+        PreviewScope::Share => return false,
         PreviewScope::Populate => (Method::POST, crate::preview::LIVE_ROUTES, &[]),
     };
     if parts.method != method {
@@ -255,6 +294,9 @@ async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, A
         if let Some(rest) = token.strip_prefix("tcp_") {
             return preview_token(state, rest, &limits).await;
         }
+        if let Some(rest) = token.strip_prefix("tcl_") {
+            return share_link(state, rest).await;
+        }
         if token.starts_with("tcs_") {
             let (session, identity) =
                 auth::session_by_hash(&state.pool, &token_hash(token), &limits)
@@ -314,16 +356,44 @@ async fn preview_token(
     rest: &str,
     limits: &auth::Limits,
 ) -> Result<Principal, ApiError> {
-    let refused =
-        || ApiError::Unauthorized("This preview token isn't valid, or has expired.".into());
-    let (prefix, secret) = rest.split_once('_').ok_or_else(refused)?;
-    let (token, hash, identity) = auth::preview_token_by_prefix(&state.pool, prefix, limits)
-        .await?
-        .ok_or_else(refused)?;
+    let (prefix, secret) = rest.split_once('_').ok_or_else(dead_token)?;
+    let found = auth::preview_token_by_prefix(&state.pool, prefix, limits).await?;
+    checked_preview(found, secret)
+}
+
+/// `tcl_<prefix>_<secret>`, a share link, checked as a preview token is. Its lookup takes
+/// only `share` rows and `preview_token`'s none, so neither prefix passes for the other.
+async fn share_link(state: &AppState, rest: &str) -> Result<Principal, ApiError> {
+    let (prefix, secret) = rest.split_once('_').ok_or_else(dead_token)?;
+    let found = auth::share_link_by_prefix(&state.pool, prefix).await?;
+    checked_preview(found, secret)
+}
+
+fn dead_token() -> ApiError {
+    ApiError::Unauthorized("This preview token isn't valid, or has expired.".into())
+}
+
+/// The preview principal for a row `found` by prefix, once `secret` matches its hash.
+fn checked_preview(
+    found: Option<(PreviewToken, Vec<u8>, Identity)>,
+    secret: &str,
+) -> Result<Principal, ApiError> {
+    let (token, hash, identity) = found.ok_or_else(dead_token)?;
     if !bool::from(token_hash(secret).as_slice().ct_eq(&hash)) {
-        return Err(refused());
+        return Err(dead_token());
     }
-    Ok(Principal::Preview { identity, token })
+    // As `key` does: a bad stored scope only comes from a hand-edited row.
+    let scopes = token
+        .key_scopes
+        .as_deref()
+        .map(parse_scopes)
+        .transpose()
+        .map_err(|_| dead_token())?;
+    Ok(Principal::Preview {
+        identity,
+        token,
+        scopes,
+    })
 }
 
 fn session_cookie(headers: &HeaderMap) -> Option<String> {
@@ -335,4 +405,110 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
         .filter_map(|pair| pair.trim().split_once('='))
         .find(|(name, _)| *name == SESSION_COOKIE)
         .map(|(_, value)| value.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tachyon_core::auth::builtin_roles;
+
+    #[test]
+    fn only_a_session_or_a_share_or_admin_key_may_share() {
+        let identity = Identity {
+            user_id: Uuid::now_v7(),
+            role: "admin".into(),
+            abilities: builtin_roles()
+                .into_iter()
+                .find(|r| r.0 == "admin")
+                .unwrap()
+                .2,
+        };
+        let key = |scopes: &[&str]| Principal::Key {
+            identity: identity.clone(),
+            key: Uuid::now_v7(),
+            scopes: parse_scopes(&scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .unwrap(),
+        };
+        let session = Principal::User {
+            identity: identity.clone(),
+            session: Uuid::now_v7(),
+            cookie: false,
+        };
+        let preview = Principal::Preview {
+            identity: identity.clone(),
+            token: PreviewToken {
+                scope: PreviewScope::Read,
+                collection_id: Uuid::now_v7(),
+                document_id: Uuid::now_v7(),
+                api_key_id: None,
+                key_scopes: None,
+            },
+            scopes: None,
+        };
+        assert!(session.may_share("posts"));
+        for scopes in [["posts:share"], ["*:share"], ["admin"]] {
+            assert!(key(&scopes).may_share("posts"), "{scopes:?}");
+        }
+        for scopes in [["posts:write"], ["posts:read:drafts"], ["pages:share"]] {
+            assert!(!key(&scopes).may_share("posts"), "{scopes:?}");
+        }
+        assert!(!preview.may_share("posts"));
+        assert!(!Principal::Anonymous.may_share("posts"));
+    }
+
+    /// xorshift64: the same cases every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn n(&mut self, m: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % m as u64) as usize
+        }
+    }
+
+    /// `"1 "` is refused here, though hyper trims a value's spaces off the wire, so a
+    /// real request sending it arrives as `1` and passes: this checks the bytes we're
+    /// handed, not what a client typed.
+    const SHARE_VALUES: &[&str] = &[
+        "1", "0", "", "true", "01", "1 ", "1,1", "1, 1", "\u{31}", "\u{ff11}",
+    ];
+
+    /// A value from `SHARE_VALUES`, or random bytes a header value may hold.
+    fn share_value(r: &mut Rng) -> HeaderValue {
+        if r.n(4) != 0 {
+            return HeaderValue::from_str(SHARE_VALUES[r.n(SHARE_VALUES.len())]).unwrap();
+        }
+        loop {
+            let bytes: Vec<u8> = (0..r.n(4)).map(|_| r.n(256) as u8).collect();
+            if let Ok(v) = HeaderValue::from_bytes(&bytes) {
+                return v;
+            }
+        }
+    }
+
+    #[test]
+    fn only_one_share_header_of_exactly_1_lets_a_link_in() {
+        let mut r = Rng(0x5A4E_0001_7AC4_1E55);
+        let mut seen = [0usize; 2];
+        for _ in 0..2000 {
+            let mut headers = HeaderMap::new();
+            // Other headers around it, which never count.
+            if r.n(2) == 0 {
+                headers.append("tachyon-shared", HeaderValue::from_static("1"));
+            }
+            let values: Vec<HeaderValue> = (0..r.n(4)).map(|_| share_value(&mut r)).collect();
+            for v in &values {
+                headers.append("tachyon-share", v.clone());
+            }
+            let want = values.len() == 1 && values[0].as_bytes() == b"1";
+            seen[usize::from(want)] += 1;
+            assert_eq!(share_header_ok(&headers), want, "{values:?}");
+        }
+        assert!(
+            seen.iter().all(|n| *n > 50),
+            "both answers are tried: {seen:?}"
+        );
+    }
 }

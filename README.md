@@ -448,19 +448,22 @@ An Author's "own" means documents they created, which no global is. Each right t
 
 Since every write to a collection with drafts lands on the draft, changing or deleting a document needs `readDrafts` as well as `update` or `delete`. Creating one doesn't, though if you can't read the draft you just made, the answer holds only its `id`. If you can read what's published but not the draft, a write is a 403: you already know the document exists. If you can read neither, it's a 404, like any document you can't read.
 
-API keys have a third kind of scope. `posts:read` reads what's published and nothing else. `posts:write` adds drafts, versions, restoring and the trash, but it can't publish. That takes `posts:publish` (or `*:publish`, or `admin`), which can publish, unpublish and schedule, and nothing more: no reading, no writing. It checks what it publishes with its owner's rights, and its answers hold only the document's `id`. A deploy script that only ever presses the button is what it's for. Then there's `posts:read:drafts` (or `*:read:drafts`), which reads drafts as well as what's published. That covers what comes with a draft, too: its files, its schedule, and the diff between it and what's published. Nothing past that, though: no versions, no writes. Give it to your site's server so it can show previews without holding a key that could change anything.
+API keys have a third kind of scope. `posts:read` reads what's published and nothing else. `posts:write` adds drafts, versions, restoring and the trash, but it can't publish. That takes `posts:publish` (or `*:publish`, or `admin`), which can publish, unpublish and schedule, and nothing more: no reading, no writing. It checks what it publishes with its owner's rights, and its answers hold only the document's `id`. A deploy script that only ever presses the button is what it's for. Then there's `posts:read:drafts` (or `*:read:drafts`), which reads drafts as well as what's published. That covers what comes with a draft, too: its files, its schedule, and the diff between it and what's published. Nothing past that, though: no versions, no writes. Give it to your site's server so it can show previews without holding a key that could change anything. Last, `posts:share` (or `*:share`) reads drafts the same way and makes [share links](#share-links) for them, if its owner may publish.
 
 `GET /api/access` answers `readDrafts` and `publish` for each collection and global with drafts, and `readVersions` for each with versions, as `true`, `false` or `"conditional"`, like every other answer there. Its `update` and `delete` follow the draft rule too. Where you can't read the drafts, they're `false`. Where a `readDrafts` rule lets only some through, or you may read only your own, they're `"conditional"`.
 
 #### Live preview
 
-> On main, not in a release yet. This is the server half and the front-end packages; the admin's preview pane comes later.
+> On main, not in a release yet. This is the server half, share links and the front-end packages. The admin's preview pane comes later, and so do the helpers for your site's preview route.
 
 A draft is only half reviewed until you've seen it on the page. Tell the schema where a document lives on your site, and the server will hand the admin a link to it:
 
 ```json
 "admin": {
-  "preview": {"url": "/preview/{slug}?token={token}"},
+  "preview": {
+    "url": "/preview/{collection}/{id}",
+    "shareUrl": "/blog/{slug}?id={id}#token={token}"
+  },
   "livePreview": {
     "url": "/{slug}",
     "breakpoints": [{"name": "mobile", "label": "Mobile", "width": 375, "height": 667}]
@@ -477,32 +480,41 @@ site_url = "https://www.example.com"   # a path is kept: https://example.com/sit
 
 One `site_url` serves every collection on a server. `[live_preview]` can also hold a default `url` and `breakpoints` for the `collections` and `globals` it lists, and a schema's own `livePreview` wins key by key. List a slug that doesn't exist and the server starts anyway, with a warning: the defaults apply once you make it.
 
-A placeholder is `{id}`, `{collection}`, `{locale}` (empty until localization arrives), `{token}` (in `preview.url` only, more on that below) or a top-level text or slug field. Each value is percent-encoded as one segment, so `about/team` becomes `about%2Fteam`. A value that would fill in as `.` or `..`, on its own or next to a dot or another placeholder, gives no URL at all, since a browser would read it as a step up the path. `{collection}` and `{locale}` always mean the slug and the locale, so a template can't use them in a collection with a field of that name; rename the field to put it in a URL.
+A placeholder is `{id}`, `{collection}`, `{locale}` (empty until localization arrives), `{token}` (in `preview.shareUrl` only, for [share links](#share-links)) or a top-level text or slug field. Each value is percent-encoded as one segment, so `about/team` becomes `about%2Fteam`. A value that would fill in as `.` or `..`, on its own or next to a dot or another placeholder, gives no URL at all, since a browser would read it as a step up the path. `{collection}` and `{locale}` always mean the slug and the locale, so a template can't use them in a collection with a field of that name; rename the field to put it in a URL.
 
-The schema is refused when you save it if a template doesn't start with `/`, leaves a `{` open, holds a space, a control character or `\`, or has a `.` or `..` segment, and so is `{token}` anywhere but `preview.url`. Breakpoints come 1 to 20 at a time, each with a unique `name`, a `label`, and a `width` and `height` from 1 to 10000 pixels.
+The schema is refused when you save it if a template doesn't start with `/`, leaves a `{` open, holds a space, a control character or `\`, or has a `.` or `..` segment, and so is `{token}` anywhere but `shareUrl`. In `preview.url` the 422 says why: Preview hands its token to your site by `postMessage`, never in a URL. A schema saved before that rule still loads. Its `{token}` fills with nothing, so `preview` comes back `null`, and the server warns once at startup for each collection or global, by name. Breakpoints come 1 to 20 at a time, each with a unique `name`, a `label`, and a `width` and `height` from 1 to 10000 pixels.
 
 `POST /api/posts/{id}/preview` (or `/api/globals/{slug}/preview`) answers with the filled URLs, from the draft:
 
 ```json
-{"preview": "https://www.example.com/preview/hello?token=tcp_...",
+{"preview": "https://www.example.com/preview/posts/0196f0b2-...",
  "livePreview": {"url": "https://www.example.com/hello", "breakpoints": [...],
                  "token": "tcp_...", "expiresAt": "2026-12-01T17:10:00Z"}}
 ```
 
-A URL whose placeholder has no value is `null`, and so is a default naming a field this collection doesn't have. Only someone signed in may ask, and only for a draft they can read (what's published, in a collection without drafts). An API key or a preview token gets a 403. Without a `site_url` it's a 409.
+A URL whose placeholder has no value is `null`, and so is a default naming a field this collection doesn't have. Only someone signed in may ask, and only for a draft they can read (what's published, in a collection without drafts). An API key gets a 403, and a preview token the 404 below. Without a `site_url` it's a 409.
 
-Your site can't read a draft on its own, and that's what `{token}` is for. Each answer fills it with a fresh preview token that reads this one document:
+Your site can't read a draft on its own. So ask with `{"previewToken": true}` as the body, and the answer carries a token that can:
+
+```json
+{"preview": "https://www.example.com/preview/posts/0196f0b2-...",
+ "previewToken": {"token": "tcp_...", "expiresAt": "2026-12-01T17:05:00Z"}}
+```
+
+That's all it holds, and it mints no live preview token. Leave `previewToken` out and no read token is minted. Only the live preview token is, and only when there's a live preview URL to use it with. `previewToken` is `null` when there's no preview URL to use it with, and asking for it with `rotate` is a 400.
+
+The token never goes in a URL. Whoever asked for it opens `preview` in a new window and hands the token over by `postMessage`, which is what the admin's Preview button will do once the preview pane lands. A URL gets forwarded, pasted into chat and kept in history and logs; a message to one window doesn't. Your preview page passes it to your server, which reads the draft with it:
 
 ```bash
 curl 'localhost:3000/api/posts/0196f0b2-...?draft=true&depth=1' \
   -H "authorization: Bearer tcp_..."
 ```
 
-That's the whole of it: a `GET` of that document (or that global), at the ID it was minted for, with `draft` and `depth`. Join fields come back unfilled, since the pages that link to this one aren't the token's to read. Another document, a list, a write, or any other query parameter (`select`, `populate`, `joins`, `format` and the rest) is a 403. It lasts five minutes, and anyone holding the link can use it until then, so have your preview route spend it straight away: read the draft once to check the editor may see it, set your own draft-mode cookie, and redirect. After that, your server reads drafts with its own `posts:read:drafts` key.
+That's the whole of it: a `GET` of that document (or that global), at the ID it was minted for, with `draft` and `depth`. Join fields come back unfilled, since the pages that link to this one aren't the token's to read. Another document, a list, a write, or any other query parameter (`select`, `populate`, `joins`, `format` and the rest) gets the same 404 as a document that isn't there, so a token can't even tell you which routes exist. It lasts five minutes, so have your preview route spend it straight away: read the draft once to check the editor may see it, set your own draft-mode cookie, and redirect. After that, your server reads drafts with its own `posts:read:drafts` key. Trade only `tcp_` tokens this way, and have the route build its own request to the server rather than pass the visitor's headers along. [Share links](#share-links) are why.
 
-Mind `depth`, though. It fills in what the document links to, drafts included, and it reads them with your rights, not the site's, so a field only you may see comes back too. Leave it out and you get the default depth. A link can leak, so pass `depth=0` on that check read unless you need the linked documents. And the file URLs in a populated answer are a 403 for the token, so fetch draft files with your server's `read:drafts` key instead.
+Mind `depth`, though. It fills in what the document links to, drafts included, and it reads them with your rights, not the site's, so a field only you may see comes back too. Leave it out and you get the default depth. A link can leak, so pass `depth=0` on that check read unless you need the linked documents. And the file URLs in a populated answer are a 404 for the token, so fetch draft files with your server's `read:drafts` key instead.
 
-`livePreview.token` is a second kind, for live preview's own route, below. It reaches nothing else, and it lasts ten minutes. Send `{"rotate": true}` as the body and the answer is just a fresh one, `{"livePreview": {"token": "tcp_...", "expiresAt": "..."}}`, with no new read token minted. Each token is `null` when there's no URL to use it with, and so is the rotate answer's `livePreview`: `{"livePreview": null}`.
+`livePreview.token` is a second kind, for live preview's own route, below. It reaches nothing else, and it lasts ten minutes. Send `{"rotate": true}` as the body and the answer is just a fresh one, `{"livePreview": {"token": "tcp_...", "expiresAt": "..."}}`. It's `null` when there's no URL to use it with, and so is the rotate answer's `livePreview`: `{"livePreview": null}`.
 
 What makes live preview live is that your site redraws as you type, before you've saved anything. So it sends the form's unsaved values, and gets back the document as it would read after a save:
 
@@ -513,15 +525,62 @@ curl -X POST localhost:3000/api/posts/0196f0b2-.../live-preview \
   -d '{"data": {"title": "Not saved yet", "author": "0196f0b3-..."}, "depth": 1}'
 ```
 
-(`/api/globals/{slug}/live-preview` for a global.) Each top-level field in `data` replaces the draft's, a `null` clears it, and anything you leave out keeps what's stored. Nothing is saved: no draft, no version, no job. The answer is read the way `GET ?draft=true` reads it, populated to `depth` (0 to 5, default 1) with the rights of whoever minted the token, so a field you can't read stays hidden even if `data` sends it. Join fields come back unfilled for a token, as they do for a read token. And the file URLs in a populated answer are a 403 for the populate token, as they are for the read token. Public files load fine in an `<img>`; for the rest, fetch them with your site's own `read:drafts` key, or give them a public URL.
+(`/api/globals/{slug}/live-preview` for a global.) Each top-level field in `data` replaces the draft's, a `null` clears it, and anything you leave out keeps what's stored. Nothing is saved: no draft, no version, no job. The answer is read the way `GET ?draft=true` reads it, populated to `depth` (0 to 5, default 1) with the rights of whoever minted the token, so a field you can't read stays hidden even if `data` sends it. Join fields come back unfilled for a token, as they do for a read token. And the file URLs in a populated answer are a 404 for the populate token, as they are for the read token. Public files load fine in an `<img>`; for the rest, fetch them with your site's own `read:drafts` key, or give them a public URL.
 
 `data` is read leniently, since half-typed forms are the normal case here. A key that names no field is dropped, and so is a value of the wrong type (never converted: `"2"` for a number is dropped, not read as 2), a link a save would refuse (not a document ID, a document you can't read, one in another collection, or one the field's `filterOptions` rules out), rich text a save would refuse, and a field you aren't allowed to change. Every link populates its own copy of what it points at, so `data` can add 1,000 links at most: a field that would take it past that is dropped too. And an answer that would copy in more than 32 MiB, links, joins and virtual fields together, is a 400, as for any read; ask for a lower `depth`, or leave out the links that fill it. Each dropped field keeps its stored value. The server's own fields always come from storage: `id`, `createdAt`, `updatedAt`, `status`, and on uploads the file's `filename`, `mimeType`, `filesize`, `width`, `height`, `sizes`, `url`s and focal point. The body itself is checked strictly: `data` must be an object, `depth` a whole number, no other key, no query parameters, and no more than 10 MiB, as for any write.
 
-The caller is the `populate` token for this document, or someone signed in who may read its draft. An API key gets a 403, and the token gets a 403 anywhere else. Without a `site_url` it's a 409, after the 404 for a document you can't read.
+The caller is the `populate` token for this document, or someone signed in who may read its draft. An API key gets a 403, and the token gets the 404 anywhere else. Without a `site_url` it's a 409, after the 404 for a document you can't read.
 
 Your site calls this from the browser, so these two routes, and only these, answer CORS for the origin of `site_url`. A preflight from there gets `Access-Control-Allow-Methods: POST`, `Access-Control-Allow-Headers: authorization, content-type` and `Access-Control-Max-Age: 600`, and every answer to it carries `Access-Control-Allow-Origin`, errors included, so your page can read a 401 and wait for the next token. There's never `Access-Control-Allow-Credentials`: the token is the credential, and cookies don't ride along. So call with the token, never with cookies, and don't add `site_url`'s origin to `allowed_origins` to quiet a cookie call's 403: that would let your site make every cookie-signed write in the API. Any other origin gets no CORS headers at all. A populate token can read whatever its minter can, so it travels by `postMessage`, never in a URL.
 
-A token belongs to the session that asked for it. Sign out, end that session, leave it idle too long, change your password or have your account deleted, and its tokens stop working. They read with your rights as they are at that moment, too, so losing `readDrafts` stops them at once. Only a hash of each one is stored.
+A token belongs to the session that asked for it. Sign out, end that session, leave it idle too long, change your password or have your account deleted, and its tokens stop working. They read with your rights as they are at that moment, too, so losing `readDrafts` stops them at once. Only a hash of each one is stored. Share links are the exception: they outlive the session on purpose.
+
+##### Share links
+
+Some of the people who need to see a draft have no account: the client signing off a landing page, the freelancer checking their piece before it goes out. A share link shows them that one draft, for as long as you pick, and nothing else:
+
+```bash
+curl -X POST localhost:3000/api/posts/0196f0b2-.../share \
+  -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"expiresIn": 604800, "note": "for the freelancer"}'
+```
+
+```json
+{"id": "0196f0c4-...", "url": "https://www.example.com/blog/hello?id=0196f0b2-...#token=tcl_...",
+ "token": "tcl_...", "expiresAt": "2026-12-09T17:00:00Z", "note": "for the freelancer"}
+```
+
+(`/api/globals/{slug}/share` for a global.) `expiresIn` is in seconds, a whole number from 60 to 604800 (7 days), and 15 minutes if you leave it out. `note` is up to 200 characters for telling your links apart. Other people read it, so control characters, bidi controls and line separators are refused, and it never goes in the URL. Sending `null` for either is the same as leaving it out. `url` is your `shareUrl` filled in, or `null` when there's no `shareUrl` or it has no `{token}`. It's never `preview.url`, which leads to a route that trades tokens. Put the token after a `#`, as above, and it stays out of your site's access logs; your page's script then hands it to your server.
+
+Minting takes the right to publish that document, since whoever decides what goes live should decide who sees it early. An Editor can. An Author gets a 403, even on their own draft, until a `publish` rule gives them the right. A document whose draft you can't read is a 404, as if it weren't there; a global's is a 403, since a global's existence is no secret. A collection or global without drafts has nothing to show before it's published, so that's a 400, and `users` and `folders` have no share route at all: a 404, whoever asks. You can hold 200 live links; the 201st is a 409 asking you to revoke some. Nothing old is pushed out to make room, because somebody is holding it.
+
+Your site reads the draft from its server, as with a preview token, plus one header:
+
+```bash
+curl 'localhost:3000/api/posts/0196f0b2-...?draft=true' \
+  -H "authorization: Bearer tcl_..." \
+  -H 'tachyon-share: 1'
+```
+
+Without `Tachyon-Share: 1`, that's a 404, and so is `0`, an empty value, `true` or the header twice. The header is there for preview routes written before share links. Hand one of those a `tcl_` token and its check read, sent without the header, gets a 404, so it sets no cookie whatever else it checks. It's also why a preview route must never forward the visitor's own headers.
+
+What the link shows is the draft as it is now, not a copy from when you minted it, so the reviewer sees every save. What the draft links to comes back as published, never as a draft, and one that was never published comes back as its bare ID, the way a link you can't read does. `depth` stops at 1: ask for 5 and you get 1, so one template serves both kinds of token. It reads with your rights at each request, narrowed by your key's scopes if a key minted it. Everything else is the same 404: another document, a list, live preview's route, the file route, any other query parameter. Files load as they would for anyone without an account, so public media shows and the rest doesn't.
+
+A link ends at once when:
+
+- it expires, or you revoke it;
+- you're deleted, change your password or email or have them changed for you, or your role changes, up or down (changing it back doesn't revive the link);
+- the key that minted it is revoked, rotated or expires, and a key with a day left can't mint a week: `expiresAt` is the key's own end;
+- the document is trashed, deleted or unpublished, and restoring it from the trash brings no link back.
+
+Losing `read`, `readDrafts` or the right to publish through a rule or role edit is checked at every request instead. The link gets the 404 straight away and works again if the right comes back before it ends. A mint that races any of these is refused, or its link is deleted with the rest, with two exceptions that change nothing. A mint that waits on an unpublish lands just after it, and its link works, as one minted a moment later would. And a mint that races your own deletion leaves a row that never reads.
+
+Signing out doesn't end a share link. A week-long link that died when you closed your laptop would be no use, so share links belong to no session, and ending every session you have leaves them working. If an account is compromised, reset its password: that ends its sessions, keys and share links together.
+
+`DELETE /api/posts/{id}/share/{shareId}` revokes one link (204), and `DELETE /api/posts/{id}/share` every one you can reach on the document, answering `{"revoked": 3}`. Globals use `/api/globals/{slug}/share`. You reach your own links, and someone with the right to publish the document reaches everyone's. A link that isn't on this document, or isn't yours to revoke, is a 404, and so is either route on a document you can't read. Turning a collection's drafts off refuses its links but doesn't strand them: you can still revoke your own, and an Admin can revoke everyone's. Revoking all leaves the editors' own preview tokens alone. Listing a document's live links comes later.
+
+Scripts mint with a `posts:share` key (or `*:share`). It reads drafts as `read:drafts` does and mints and revokes its owner's links, nothing more. Its owner still needs the right to publish, so an Editor's key mints and an Author's gets the 403, and the key itself can't publish. A `write` key can't share: a content-push key that leaks shouldn't be able to hand out week-long links, so give a script both scopes if it needs both. An `admin` key can.
 
 ##### On your site
 

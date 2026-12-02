@@ -143,20 +143,24 @@ pub struct KeyRow {
 }
 
 /// What a preview token reaches: `scope` on one document. A global's `document_id` is its
-/// collection's ID.
+/// collection's ID. A share link minted through a key carries the key and its scopes as
+/// they are now; any other token has neither.
 #[derive(Debug, Clone)]
 pub struct PreviewToken {
     pub scope: PreviewScope,
     pub collection_id: Uuid,
     pub document_id: Uuid,
+    pub api_key_id: Option<Uuid>,
+    pub key_scopes: Option<Vec<String>>,
 }
 
 /// A preview token's kind: `read`, the site's GETs of the document; `populate`, live
-/// preview of it.
+/// preview of it; `share`, a link to its draft for someone with no account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewScope {
     Read,
     Populate,
+    Share,
 }
 
 impl PreviewScope {
@@ -164,6 +168,7 @@ impl PreviewScope {
         match self {
             Self::Read => "read",
             Self::Populate => "populate",
+            Self::Share => "share",
         }
     }
 
@@ -172,6 +177,7 @@ impl PreviewScope {
         match s {
             "read" => Some(Self::Read),
             "populate" => Some(Self::Populate),
+            "share" => Some(Self::Share),
             _ => None,
         }
     }
@@ -608,17 +614,15 @@ pub async fn set_password(
     Ok(())
 }
 
-pub async fn set_email(
-    db: impl sqlx::PgExecutor<'_>,
-    user_id: Uuid,
-    email: &str,
-) -> Result<(), DbError> {
+/// Changes a user's email and deletes their share links, as a new email ends their other
+/// sessions: whoever had the account before mustn't keep a way to show its drafts.
+pub async fn set_email(conn: &mut PgConnection, user_id: Uuid, email: &str) -> Result<(), DbError> {
     sqlx::query!(
         "UPDATE accounts SET email = $2 WHERE user_id = $1",
         user_id,
         email.to_lowercase(),
     )
-    .execute(db)
+    .execute(&mut *conn)
     .await
     .map_err(|e| match e {
         sqlx::Error::Database(ref db) if db.is_unique_violation() => {
@@ -626,6 +630,18 @@ pub async fn set_email(
         }
         e => e.into(),
     })?;
+    delete_user_shares(conn, user_id).await
+}
+
+/// Deletes every share link `user_id` minted. Its own statement after the change to their
+/// account row, so it sees a mint that committed while that change waited on the lock.
+async fn delete_user_shares(conn: &mut PgConnection, user_id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "DELETE FROM preview_tokens WHERE user_id = $1 AND scope = 'share'",
+        user_id
+    )
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -854,8 +870,6 @@ pub(crate) async fn before_removing(conn: &mut PgConnection, id: Uuid) -> Result
     revoke_api_keys(&mut *conn, id).await
 }
 
-/// Changes a user's role, never leaving the install without an Admin. Run it in a
-/// transaction, so the check and the change hold together.
 /// The role of account `user_id`, its row locked until `conn`'s transaction ends, so the
 /// role judged is the one the transaction's changes land on.
 pub async fn role_locked(conn: &mut PgConnection, user_id: Uuid) -> Result<String, DbError> {
@@ -869,8 +883,12 @@ pub async fn role_locked(conn: &mut PgConnection, user_id: Uuid) -> Result<Strin
     .ok_or(DbError::NotFound)
 }
 
+/// Changes a user's role, never leaving the install without an Admin, and deletes their
+/// share links when the role differs, so no link reads with rights its minter didn't
+/// share it under. Run it in a transaction, so the check and the change hold together.
 pub async fn set_role(conn: &mut PgConnection, user_id: Uuid, role: &str) -> Result<(), DbError> {
     guard_last_admin(&mut *conn, user_id, Some(role)).await?;
+    let old = role_locked(&mut *conn, user_id).await?;
     let done = sqlx::query!(
         "UPDATE accounts SET role = $2 WHERE user_id = $1",
         user_id,
@@ -884,6 +902,9 @@ pub async fn set_role(conn: &mut PgConnection, user_id: Uuid, role: &str) -> Res
     })?;
     if done.rows_affected() == 0 {
         return Err(DbError::NotFound);
+    }
+    if old != role {
+        delete_user_shares(conn, user_id).await?;
     }
     Ok(())
 }
@@ -1204,6 +1225,152 @@ pub async fn create_preview_token(
     })
 }
 
+/// Live share links one user may hold at once.
+pub const MAX_SHARES: i64 = 200;
+
+/// What a share link is minted through: the minter's session, or one of their API keys.
+#[derive(Debug, Clone, Copy)]
+pub enum ShareVia {
+    Session(Uuid),
+    Key(Uuid),
+}
+
+/// A share link to mint: `user_id`, who the request resolved as `role`, shares document
+/// `document_id` of `collection_id` for `expires_in`.
+pub struct NewShare<'a> {
+    pub user_id: Uuid,
+    pub role: &'a str,
+    pub via: ShareVia,
+    pub collection_id: Uuid,
+    pub document_id: Uuid,
+    pub prefix: &'a str,
+    pub token_hash: &'a [u8],
+    pub expires_in: Duration,
+    pub note: Option<&'a str>,
+}
+
+/// How a share mint went: made, with its ID and end; `Stale`, the minter's role, session
+/// or key changed; `Gone`, the document isn't there; `Full`, `MAX_SHARES` live links.
+#[derive(Debug)]
+pub enum Minted {
+    Made {
+        id: Uuid,
+        expires_at: OffsetDateTime,
+    },
+    Stale,
+    Gone,
+    Full,
+}
+
+/// Mints a share link in one transaction of separate statements, so each check reads a
+/// fresh snapshot: lock the minter's account (and key), re-check their role and session
+/// or key, then insert only while the document is live and the cap isn't reached. What
+/// ends a link (a role or password change, a key revoke, a trash) either commits first
+/// and refuses this mint, or waits for it and then deletes its row. A link minted through
+/// a key ends no later than the key. A prefix clash is `UniqueViolation`.
+pub async fn create_share_link(
+    pool: &PgPool,
+    new: &NewShare<'_>,
+    limits: &Limits,
+) -> Result<Minted, DbError> {
+    let (session, key) = match new.via {
+        ShareVia::Session(s) => (Some(s), None),
+        ShareVia::Key(k) => (None, Some(k)),
+    };
+    let mut tx = pool.begin().await?;
+    let locked = sqlx::query_scalar!(
+        r#"SELECT 1 AS "one!" FROM accounts WHERE tenant_id = $1 AND user_id = $2 FOR SHARE"#,
+        DEFAULT_TENANT,
+        new.user_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if locked.is_none() {
+        return Ok(Minted::Stale);
+    }
+    if let Some(key) = key {
+        let locked = sqlx::query_scalar!(
+            r#"SELECT 1 AS "one!" FROM api_keys WHERE id = $1 AND user_id = $2 FOR SHARE"#,
+            key,
+            new.user_id,
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if locked.is_none() {
+            return Ok(Minted::Stale);
+        }
+    }
+    let live = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM accounts
+                          WHERE tenant_id = $1 AND user_id = $2 AND role = $3)
+              AND (EXISTS (SELECT 1 FROM sessions
+                           WHERE id = $4 AND user_id = $2 AND tenant_id = $1
+                             AND expires_at > now()
+                             AND last_seen_at > now() - make_interval(secs => $6))
+                   OR EXISTS (SELECT 1 FROM api_keys
+                              WHERE id = $5 AND user_id = $2 AND tenant_id = $1
+                                AND revoked_at IS NULL
+                                AND (expires_at IS NULL OR expires_at > now()))) AS "live!""#,
+        DEFAULT_TENANT,
+        new.user_id,
+        new.role,
+        session,
+        key,
+        secs(limits.idle),
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !live {
+        return Ok(Minted::Stale);
+    }
+    let id = Uuid::now_v7();
+    // shortcut: concurrent mints by one user can overrun MAX_SHARES by their concurrency; take a per-user advisory lock if that ever matters.
+    // This locks the document before its collection (the FK check), against every write's
+    // order; safe only while collections and globals can't be deleted.
+    let row = sqlx::query!(
+        r#"WITH doc AS (
+             SELECT d.id FROM documents d
+             WHERE d.tenant_id = $2 AND d.collection_id = $5 AND d.id = $6
+               AND d.deleted_at IS NULL
+             FOR SHARE OF d),
+           live AS (
+             SELECT count(*) AS n FROM preview_tokens
+             WHERE user_id = $3 AND scope = 'share' AND expires_at > now()),
+           made AS (
+             INSERT INTO preview_tokens
+               (id, tenant_id, session_id, user_id, api_key_id, scope, collection_id,
+                document_id, prefix, token_hash, note, expires_at)
+             SELECT $1, $2, NULL, $3, $4, 'share', $5, $6, $7, $8, $9,
+                    LEAST(now() + make_interval(secs => $10),
+                          (SELECT expires_at FROM api_keys WHERE id = $4))
+             FROM doc, live WHERE live.n < $11
+             RETURNING expires_at)
+           SELECT EXISTS (SELECT 1 FROM doc) AS "doc!",
+                  (SELECT expires_at FROM made) AS "expires_at?""#,
+        id,
+        DEFAULT_TENANT,
+        new.user_id,
+        key,
+        new.collection_id,
+        new.document_id,
+        new.prefix,
+        new.token_hash,
+        new.note,
+        secs(new.expires_in),
+        MAX_SHARES,
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::map_unique)?;
+    let minted = match (row.doc, row.expires_at) {
+        (_, Some(expires_at)) => Minted::Made { id, expires_at },
+        (false, None) => Minted::Gone,
+        (true, None) => Minted::Full,
+    };
+    tx.commit().await?;
+    Ok(minted)
+}
+
 /// A live preview token by its prefix: unexpired, and its session live as
 /// `session_by_hash` judges one, without noting the use. With the hash to check its
 /// secret against, and who minted it.
@@ -1220,8 +1387,8 @@ pub async fn preview_token_by_prefix(
            JOIN accounts a ON a.user_id = s.user_id
            JOIN roles r ON r.tenant_id = a.tenant_id AND r.slug = a.role
            JOIN documents d ON d.id = s.user_id AND d.deleted_at IS NULL
-           WHERE t.prefix = $1 AND t.tenant_id = $2 AND t.expires_at > now()
-             AND s.tenant_id = $2 AND s.expires_at > now()
+           WHERE t.prefix = $1 AND t.tenant_id = $2 AND t.scope <> 'share'
+             AND t.expires_at > now() AND s.tenant_id = $2 AND s.expires_at > now()
              AND s.last_seen_at > now() - make_interval(secs => $3)"#,
         prefix,
         DEFAULT_TENANT,
@@ -1240,6 +1407,53 @@ pub async fn preview_token_by_prefix(
         scope,
         collection_id: row.collection_id,
         document_id: row.document_id,
+        api_key_id: None,
+        key_scopes: None,
+    };
+    let identity = Identity {
+        user_id: row.user_id,
+        role: row.role,
+        abilities: abilities(row.abilities)?,
+    };
+    Ok(Some((token, row.token_hash, identity)))
+}
+
+/// A live share link by its prefix: unexpired, its minter's account and the shared
+/// document live, and the key it was minted through, if any, unrevoked and unexpired.
+/// With the hash to check its secret against, and who minted it.
+pub async fn share_link_by_prefix(
+    pool: &PgPool,
+    prefix: &str,
+) -> Result<Option<(PreviewToken, Vec<u8>, Identity)>, DbError> {
+    let Some(row) = sqlx::query!(
+        r#"SELECT t.collection_id, t.document_id, t.token_hash, t.user_id, t.api_key_id,
+                  k.scopes AS "key_scopes?", a.role, r.abilities
+           FROM preview_tokens t
+           JOIN accounts a ON a.tenant_id = t.tenant_id AND a.user_id = t.user_id
+           JOIN roles r ON r.tenant_id = a.tenant_id AND r.slug = a.role
+           JOIN documents u ON u.id = t.user_id AND u.deleted_at IS NULL
+           JOIN documents d ON d.id = t.document_id AND d.collection_id = t.collection_id
+                           AND d.deleted_at IS NULL
+           LEFT JOIN api_keys k ON k.id = t.api_key_id AND k.user_id = t.user_id
+           WHERE t.prefix = $1 AND t.tenant_id = $2 AND t.scope = 'share'
+             AND t.expires_at > now()
+             AND (t.api_key_id IS NULL
+                  OR (k.id IS NOT NULL AND k.revoked_at IS NULL
+                      AND (k.expires_at IS NULL OR k.expires_at > now())))"#,
+        prefix,
+        DEFAULT_TENANT,
+    )
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let token = PreviewToken {
+        scope: PreviewScope::Share,
+        collection_id: row.collection_id,
+        document_id: row.document_id,
+        api_key_id: row.api_key_id,
+        key_scopes: row.key_scopes,
     };
     let identity = Identity {
         user_id: row.user_id,
@@ -1284,11 +1498,85 @@ pub async fn touch_api_key(pool: &PgPool, id: Uuid) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Revokes key `id` of `user_id` and deletes the share links minted through it. `false`
+/// when it isn't theirs or is already revoked.
 pub async fn revoke_api_key(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    let done = revoke_api_key_in(&mut tx, user_id, id).await?;
+    tx.commit().await?;
+    Ok(done)
+}
+
+/// `revoke_api_key` inside the caller's transaction.
+pub async fn revoke_api_key_in(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<bool, DbError> {
     let done = sqlx::query!(
         "UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
         id,
         user_id,
+    )
+    .execute(&mut *conn)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Ok(false);
+    }
+    delete_key_shares(conn, id).await?;
+    Ok(true)
+}
+
+/// Deletes the share links minted through key `id`. Its own statement after the key's
+/// `UPDATE`, so it sees a mint that committed while that `UPDATE` waited on its lock.
+async fn delete_key_shares(conn: &mut PgConnection, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!("DELETE FROM preview_tokens WHERE api_key_id = $1", id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Revokes the share links of document `document_id` of `collection_id`, only those
+/// `minted_by` minted when it's set, and returns how many went. Other scopes are kept.
+pub async fn revoke_shares(
+    pool: &PgPool,
+    collection_id: Uuid,
+    document_id: Uuid,
+    minted_by: Option<Uuid>,
+) -> Result<u64, DbError> {
+    Ok(sqlx::query!(
+        "DELETE FROM preview_tokens
+         WHERE tenant_id = $1 AND collection_id = $2 AND document_id = $3 AND scope = 'share'
+           AND ($4::uuid IS NULL OR user_id = $4)",
+        DEFAULT_TENANT,
+        collection_id,
+        document_id,
+        minted_by,
+    )
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+/// Revokes share link `id`, only when it's one of document `document_id` of
+/// `collection_id` (and `minted_by`'s, when that's set). `false` when nothing matched, so
+/// no id reaches another document's link or a `read` or `populate` token.
+pub async fn revoke_share(
+    pool: &PgPool,
+    id: Uuid,
+    collection_id: Uuid,
+    document_id: Uuid,
+    minted_by: Option<Uuid>,
+) -> Result<bool, DbError> {
+    let done = sqlx::query!(
+        "DELETE FROM preview_tokens
+         WHERE id = $1 AND tenant_id = $2 AND collection_id = $3 AND document_id = $4
+           AND scope = 'share' AND ($5::uuid IS NULL OR user_id = $5)",
+        id,
+        DEFAULT_TENANT,
+        collection_id,
+        document_id,
+        minted_by,
     )
     .execute(pool)
     .await?;
@@ -1307,7 +1595,8 @@ pub async fn list_api_keys(pool: &PgPool, user_id: Uuid) -> Result<Vec<ApiKeyInf
 }
 
 /// Replaces a key's secret: a new key with the same name, scopes and expiry, and the old one
-/// revoked, together. `None` when the key isn't the user's or is already revoked.
+/// revoked, together, with the share links minted through the old one deleted. `None`
+/// when the key isn't the user's or is already revoked.
 pub async fn rotate_api_key(
     pool: &PgPool,
     user_id: Uuid,
@@ -1328,6 +1617,7 @@ pub async fn rotate_api_key(
     else {
         return Ok(None);
     };
+    delete_key_shares(&mut tx, id).await?;
     let new = sqlx::query_as!(
         ApiKeyInfo,
         r#"INSERT INTO api_keys (id, tenant_id, user_id, name, prefix, secret_hash, scopes, expires_at)

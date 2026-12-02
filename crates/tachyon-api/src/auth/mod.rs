@@ -48,12 +48,11 @@ pub(crate) fn authorize(
         Principal::Preview { .. } if matches!(action, Action::Schemas | Action::Users) => {
             Decision::Deny
         }
-        Principal::User { identity, .. } | Principal::Preview { identity, .. } => {
-            decide(&identity.abilities, None, action, collection)
+        Principal::User { identity, .. }
+        | Principal::Key { identity, .. }
+        | Principal::Preview { identity, .. } => {
+            decide(&identity.abilities, principal.scopes(), action, collection)
         }
-        Principal::Key {
-            identity, scopes, ..
-        } => decide(&identity.abilities, Some(scopes), action, collection),
     };
     match (decision, principal) {
         (Decision::Deny, Principal::Anonymous) => {

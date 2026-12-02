@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH doc AS (\n             SELECT d.id FROM documents d\n             WHERE d.tenant_id = $2 AND d.collection_id = $5 AND d.id = $6\n               AND d.deleted_at IS NULL\n             FOR SHARE OF d),\n           live AS (\n             SELECT count(*) AS n FROM preview_tokens\n             WHERE user_id = $3 AND scope = 'share' AND expires_at > now()),\n           made AS (\n             INSERT INTO preview_tokens\n               (id, tenant_id, session_id, user_id, api_key_id, scope, collection_id,\n                document_id, prefix, token_hash, note, expires_at)\n             SELECT $1, $2, NULL, $3, $4, 'share', $5, $6, $7, $8, $9,\n                    LEAST(now() + make_interval(secs => $10),\n                          (SELECT expires_at FROM api_keys WHERE id = $4))\n             FROM doc, live WHERE live.n < $11\n             RETURNING expires_at)\n           SELECT EXISTS (SELECT 1 FROM doc) AS \"doc!\",\n                  (SELECT expires_at FROM made) AS \"expires_at?\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "doc!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "expires_at?",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Text",
+        "Float8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "56410323bc95945ad2178c001ca1264bf18bf2dd3a492e38209363e228d7060b"
+}

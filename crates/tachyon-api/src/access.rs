@@ -23,7 +23,7 @@ use tachyon_core::query::{DocCopy, Filter, Guards, Readable, Target};
 use tachyon_core::validate::{Mode, validate_document_as, validate_restore_as};
 use tachyon_core::{CollectionKind, CollectionSchema, Field, FieldError, merged};
 use tachyon_db::DbError;
-use tachyon_db::auth::USERS;
+use tachyon_db::auth::{PreviewScope, USERS};
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Actor, Document};
 use tachyon_db::query::get_many_readable;
@@ -610,12 +610,14 @@ impl Access {
     fn by_role_in(&self, action: Action, slug: &str, scoped: bool) -> Decision {
         match &self.principal {
             Principal::Anonymous => decide_anonymous(action),
-            Principal::User { identity, .. } | Principal::Preview { identity, .. } => {
-                decide(&identity.abilities, None, action, slug)
-            }
-            Principal::Key {
-                identity, scopes, ..
-            } => decide(&identity.abilities, scoped.then_some(scopes), action, slug),
+            Principal::User { identity, .. }
+            | Principal::Key { identity, .. }
+            | Principal::Preview { identity, .. } => decide(
+                &identity.abilities,
+                self.principal.scopes().filter(|_| scoped),
+                action,
+                slug,
+            ),
         }
     }
 
@@ -634,11 +636,10 @@ impl Access {
     }
 
     /// A 403 when an API key's scopes don't cover `action` on `slug`, whatever the rules say.
+    /// A preview token's is the 404 (see `refuse`).
     pub(crate) fn scope(&self, action: Action, slug: &str) -> Result<(), ApiError> {
-        match &self.principal {
-            Principal::Key { scopes, .. } if !scopes_allow(scopes, action, slug) => Err(
-                ApiError::Forbidden("You don't have permission to do this.".into()),
-            ),
+        match self.principal.scopes() {
+            Some(scopes) if !scopes_allow(scopes, action, slug) => Err(self.refuse()),
             _ => Ok(()),
         }
     }
@@ -738,10 +739,12 @@ impl Access {
         }
     }
 
-    /// The refusal for this caller: sign in first, or not allowed.
+    /// The refusal for this caller: sign in first, or not allowed. A preview token gets
+    /// the 404 a missing document gets (D15), so it can't tell refused from missing.
     pub(crate) fn refuse(&self) -> ApiError {
         match self.principal {
             Principal::Anonymous => ApiError::Unauthorized("Sign in first.".into()),
+            Principal::Preview { .. } => ApiError::NotFound,
             _ => ApiError::Forbidden("You don't have permission to do this.".into()),
         }
     }
@@ -867,7 +870,13 @@ impl Access {
 
     /// How the caller reads documents of `c` that this request links to (see `linked_in`).
     pub(crate) fn linked_of(&self, c: &Collection) -> Option<Readable> {
-        self.linked_in(c, self.drafts())
+        self.linked_in(c, self.links_drafts())
+    }
+
+    /// Whether what this request links to reads as drafts: when it works on drafts, but
+    /// never for a share link, which shows only its own document's draft (D9).
+    fn links_drafts(&self) -> bool {
+        self.drafts() && !self.is_share()
     }
 
     /// How the caller reads `c`, its draft when `drafts` and they may read it there, else
@@ -894,13 +903,17 @@ impl Access {
 
     /// The copy of `c` a read asking for its draft (`draft`) gets: a 400 when `c` has no
     /// drafts, and a 403 when the caller may not read them (a 401 when signed out). Asking
-    /// for it makes the request one that works on drafts.
+    /// for it makes the request one that works on drafts. A preview token gets neither: it
+    /// reads the published copy where there are no drafts, and its refusal is the 404.
     pub(crate) fn copy_for(&self, c: &Collection, draft: bool) -> Result<DocCopy, ApiError> {
         if !draft {
             return Ok(DocCopy::Published);
         }
         let slug = &c.schema.slug;
         if !c.schema.drafts() {
+            if self.is_preview() {
+                return Ok(DocCopy::Published);
+            }
             return Err(ApiError::BadRequest(format!(
                 "`draft`: `{slug}` has no drafts"
             )));
@@ -912,6 +925,9 @@ impl Access {
             // Signed out is a 401, as every other refusal gives it (Ruling F-6).
             if matches!(self.principal, Principal::Anonymous) {
                 return Err(self.refuse());
+            }
+            if self.is_preview() {
+                return Err(ApiError::NotFound);
             }
             return Err(ApiError::Forbidden(format!(
                 "`draft`: you don't have permission to read the drafts of `{slug}`"
@@ -967,7 +983,7 @@ impl Access {
     /// How the caller reads each collection's documents that this request links to (see
     /// `linked_in`). Globals are left out: nothing links to them.
     pub(crate) fn linked(&self) -> &HashMap<Uuid, Readable> {
-        let drafts = self.drafts();
+        let drafts = self.links_drafts();
         self.linked.get_or_init(|| {
             self.schemas
                 .all()
@@ -995,16 +1011,36 @@ impl Access {
         matches!(self.principal, Principal::Preview { .. })
     }
 
+    /// Whether document `id` of `c` reads as its draft in this request: when it works on
+    /// drafts and `c` has them, but for a share link only its own document does (D9). A
+    /// document linking to itself reads as published there too, yet gets this answer.
+    pub(crate) fn reads_draft_of(&self, c: &Collection, id: Uuid) -> bool {
+        self.drafts()
+            && c.schema.drafts()
+            && match &self.principal {
+                Principal::Preview { token, .. } if token.scope == PreviewScope::Share => {
+                    token.collection_id == c.id && token.document_id == id
+                }
+                _ => true,
+            }
+    }
+
+    /// Whether the caller is a share link: its own document reads as a draft, and what it
+    /// links to as published, one level deep.
+    pub(crate) fn is_share(&self) -> bool {
+        matches!(&self.principal, Principal::Preview { token, .. } if token.scope == PreviewScope::Share)
+    }
+
     /// Whether the caller is an Admin whose credential no key scope narrows: a session, or
     /// a key with the `admin` scope. Only they may see everything, such as how many
     /// documents link to one.
     pub(crate) fn unscoped_admin(&self) -> bool {
         self.caller().admin
-            && match &self.principal {
-                Principal::Key { scopes, .. } => scopes.contains(&Scope::Admin),
-                Principal::Preview { .. } => false,
-                _ => true,
-            }
+            && !self.is_preview()
+            && self
+                .principal
+                .scopes()
+                .is_none_or(|s| s.contains(&Scope::Admin))
     }
 
     /// Whether the caller may read `copy` of document `doc` of `c`, which they just wrote.
@@ -1228,6 +1264,74 @@ impl Access {
             });
         }
         Ok(draft)
+    }
+
+    /// Refuses unless the caller may share document `id` of `c`: `publish_guard`'s
+    /// judgement (the read, `readDrafts` and `publish` rules on its draft, an own-only right
+    /// meaning one they created) on the owner's rights, so a key's scopes don't apply: its
+    /// `share` scope gated the route, and the owner's rights decide (D11). A draft they
+    /// can't read is a 404, or a 403 for a global that's there; one they can read but not
+    /// publish is a 403.
+    pub(crate) async fn share_right(
+        &self,
+        pool: &PgPool,
+        c: &Collection,
+        id: Uuid,
+    ) -> Result<(), ApiError> {
+        let global = c.schema.kind == CollectionKind::Global;
+        let sees = |r: Readable| async move {
+            let one = HashMap::from([(c.id, r)]);
+            Ok::<_, ApiError>(!get_many_readable(pool, &[id], &one).await?.is_empty())
+        };
+        let draft = match self.allows_in(Action::Read, c, false) {
+            Compiled::Deny => None,
+            Compiled::Allow => self.draft_readable_in(c, None, false),
+            Compiled::Filter(f) => self.draft_readable_in(c, Some(f), false),
+        };
+        let draft = match draft {
+            Some(d) if sees(d.clone()).await? => d,
+            _ if global && documents::get(pool, c.id, id, DocCopy::Draft).await.is_ok() => {
+                return Err(self.refuse());
+            }
+            _ => return Err(ApiError::NotFound),
+        };
+        let refused = || {
+            ApiError::Forbidden("Only someone who can publish this document can share it.".into())
+        };
+        let publish = match self.allows_in(Action::Publish, c, false) {
+            Compiled::Deny => return Err(refused()),
+            Compiled::Allow => None,
+            Compiled::Filter(f) => Some(f),
+        };
+        // Nobody created a global, so an own-only right reaches none.
+        let owner = match self.own_only_in(Action::Publish, c, false) {
+            false => draft.owner,
+            true if global => return Err(refused()),
+            true => Some(self.user_id().ok_or_else(refused)?),
+        };
+        let publishable = Readable {
+            filter: both(draft.filter, publish),
+            owner,
+            ..draft
+        };
+        match sees(publishable).await? {
+            true => Ok(()),
+            false => Err(refused()),
+        }
+    }
+
+    /// For a share link's read: refused, as the 404 a missing document gets, unless its
+    /// minter may still share document `id` of `c` (`share_right`, run per request).
+    pub(crate) async fn still_shares(
+        &self,
+        pool: &PgPool,
+        c: &Collection,
+        id: Uuid,
+    ) -> Result<(), ApiError> {
+        match self.share_right(pool, c, id).await {
+            Err(ApiError::Forbidden(_) | ApiError::NotFound) => Err(ApiError::NotFound),
+            r => r,
+        }
     }
 
     /// What publishing a document of `c` runs under, before any document is looked at (see
@@ -1736,5 +1840,90 @@ mod tests {
         };
         assert!(!loaded(Reach::Everything).await);
         assert!(loaded(Reach::EveryRule).await);
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_share_link_is_narrowed_by_its_key_and_refused_as_missing(pool: PgPool) {
+        for slug in ["posts", "pages"] {
+            let s = json!({"slug": slug, "versions": {"drafts": true},
+                           "fields": [{"name": "title", "type": "text"}]});
+            collections::create(&pool, &serde_json::from_value(s).unwrap())
+                .await
+                .unwrap();
+        }
+        let state = AppState {
+            pool: pool.clone(),
+            schemas: Arc::new(Schemas::load(&pool).await.unwrap()),
+            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
+            inline_rows: crate::collections::INLINE_ROWS,
+            media: Default::default(),
+            live_preview: Default::default(),
+            fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+        };
+        let posts = state.schemas.get("posts").unwrap();
+        let pages = state.schemas.get("pages").unwrap();
+        // Minted by an Admin, through a key.
+        let link = |scope: PreviewScope, scopes: &[&str]| Principal::Preview {
+            identity: Identity {
+                user_id: Uuid::now_v7(),
+                role: "admin".into(),
+                abilities: builtin_roles()
+                    .into_iter()
+                    .find(|r| r.0 == "admin")
+                    .unwrap()
+                    .2,
+            },
+            token: tachyon_db::auth::PreviewToken {
+                scope,
+                collection_id: posts.id,
+                document_id: Uuid::now_v7(),
+                api_key_id: Some(Uuid::now_v7()),
+                key_scopes: Some(scopes.iter().map(|s| s.to_string()).collect()),
+            },
+            scopes: Some(
+                tachyon_core::auth::parse_scopes(
+                    &scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        };
+        use PreviewScope::{Read, Share};
+        let access = |p| Access::new(&state, p, Reach::Nothing);
+        let shared = access(link(Share, &["posts:share"])).await.unwrap();
+        let read = access(link(Read, &["posts:share"])).await.unwrap();
+        // Reading its own document's draft, what it links to reads as published, where a
+        // `read` token's links read as drafts. First, since a published read fixes the copy.
+        for a in [&shared, &read] {
+            assert_eq!(a.copy_for(&posts, true).unwrap(), DocCopy::Draft);
+        }
+        let copies = |a: &Access| {
+            let one = a.linked_of(&posts).unwrap();
+            let all = a.linked()[&posts.id].clone();
+            (
+                one.copy,
+                one.otherwise.is_some(),
+                all.copy,
+                all.otherwise.is_some(),
+            )
+        };
+        let published = DocCopy::Published;
+        assert_eq!(copies(&shared), (published, false, published, false));
+        assert_eq!(copies(&read), (DocCopy::Draft, true, DocCopy::Draft, true));
+        assert!(shared.is_share());
+        assert!(!shared.unscoped_admin());
+        assert_eq!(shared.allows(Action::Read, &pages), Compiled::Deny);
+        assert!(shared.linked_of(&pages).is_none());
+        // Every refusal is the 404 a missing document gets, never a 403.
+        assert!(matches!(
+            shared.scope(Action::Read, "pages"),
+            Err(ApiError::NotFound)
+        ));
+        assert!(matches!(shared.refuse(), ApiError::NotFound));
+        // Even an `admin` key's link is no unscoped Admin, and a `read` token isn't a link.
+        let admin = access(link(Share, &["admin"])).await.unwrap();
+        assert!(!admin.unscoped_admin());
+        let read = access(link(Read, &["admin"])).await.unwrap();
+        assert!(!read.is_share());
+        assert!(matches!(read.refuse(), ApiError::NotFound));
     }
 }

@@ -789,7 +789,7 @@ pub(crate) async fn update(
     if let Some(email) = email {
         // A 409 here does tell the caller that another account has this address; only one
         // who has confirmed their own password (or an Admin) gets this far.
-        auth::set_email(&mut *tx, id, email)
+        auth::set_email(&mut tx, id, email)
             .await
             .map_err(|e| match e {
                 tachyon_db::DbError::Conflict(_) => {

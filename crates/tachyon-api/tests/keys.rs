@@ -320,3 +320,130 @@ async fn a_password_change_that_fails_part_way_changes_nothing(pool: PgPool) {
         200
     );
 }
+
+/// `posts` and `pages`, both with drafts, and the API with a site to share on.
+async fn drafted(pool: &PgPool) -> (Router, Router) {
+    let admin = admin_app(pool.clone()).await;
+    for slug in ["posts", "pages"] {
+        let schema = json!({"slug": slug, "versions": {"drafts": true},
+                            "fields": [{"name": "title", "type": "text"}]});
+        let res = send(
+            &admin,
+            "POST",
+            "/api/admin/collections",
+            Some(&schema.to_string()),
+        )
+        .await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    let options = tachyon_api::Options {
+        live_preview: tachyon_api::LivePreviewConfig {
+            site_url: Some("https://site.example".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let site = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    (admin, site)
+}
+
+/// A key of whoever `app` is, with `scopes` and any more of `extra`: its secret and ID.
+async fn key_of(app: &Router, scopes: &[&str], extra: Value) -> (String, String) {
+    let mut body = json!({"name": "k", "scopes": scopes});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let res = make_key(app, body).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    (
+        res.json["key"].as_str().unwrap().to_owned(),
+        res.json["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_share_key_mints_but_never_publishes(pool: PgPool) {
+    let (admin, site) = drafted(&pool).await;
+    let editor = app_as(&pool, "ed@example.com", "editor").await;
+    let author = app_as(&pool, "au@example.com", "author").await;
+    let new = |app: Router| async move {
+        let res = send(&app, "POST", "/api/posts", Some(r#"{"title": "t"}"#)).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+        res.json["id"].as_str().unwrap().to_owned()
+    };
+    let post = new(editor.clone()).await;
+    let share = format!("/api/posts/{post}/share");
+
+    // An Editor's share key mints, and the row records the key.
+    let (key, id) = key_of(&editor, &["posts:share"], json!({})).await;
+    let res = with_key(&site, &key, "POST", &share, None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let via: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT api_key_id FROM preview_tokens WHERE id = $1::uuid")
+            .bind(res.json["id"].as_str().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(via.unwrap().to_string(), id);
+    // It still can't publish what it may share.
+    for action in ["publish", "unpublish"] {
+        let uri = format!("/api/posts/{post}/{action}");
+        assert_problem(&with_key(&site, &key, "POST", &uri, None).await, 403);
+    }
+
+    // An Author's share key: the owner can't publish, so it can't share.
+    let own = new(author.clone()).await;
+    let (key, _) = key_of(&author, &["posts:share"], json!({})).await;
+    let uri = format!("/api/posts/{own}/share");
+    let res = with_key(&site, &key, "POST", &uri, None).await;
+    assert_problem(&res, 403);
+    assert_eq!(
+        res.json["detail"],
+        "Only someone who can publish this document can share it."
+    );
+
+    // Writing isn't sharing; sharing elsewhere isn't sharing here.
+    for (scope, detail) in [
+        (
+            "posts:write",
+            "This API key can't share `posts`; it needs the posts:share scope.",
+        ),
+        (
+            "pages:share",
+            "This API key can't share `posts`; it needs the posts:share scope.",
+        ),
+    ] {
+        let (key, _) = key_of(&editor, &[scope], json!({})).await;
+        let res = with_key(&site, &key, "POST", &share, None).await;
+        assert_problem(&res, 403);
+        assert_eq!(res.json["detail"], detail, "{scope}");
+    }
+
+    // An `admin` key allows what any scope can.
+    let (key, _) = key_of(&admin, &["admin"], json!({})).await;
+    assert_eq!(
+        with_key(&site, &key, "POST", &share, None).await.status,
+        201
+    );
+
+    // A link never outlasts the key that minted it.
+    let ends = common::db_now(&pool).await + time::Duration::days(1);
+    let ends = ends
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let (key, _) = key_of(&editor, &["posts:share"], json!({"expiresAt": ends})).await;
+    let week = json!({"expiresIn": 604800});
+    let res = with_key(&site, &key, "POST", &share, Some(week)).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let parse = |v: &str| {
+        time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc3339).unwrap()
+    };
+    let stored: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT expires_at FROM api_keys WHERE expires_at IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(parse(res.json["expiresAt"].as_str().unwrap()), stored);
+}

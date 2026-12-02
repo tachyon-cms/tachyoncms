@@ -489,7 +489,7 @@ pub(crate) fn fill_upload_urls(
     let shared = u.filename_compound_index.is_some();
     // Read as a draft, a document's file is the draft's, which may share its name with the
     // published one's: its urls ask for the draft's.
-    let draft = access.drafts() && c.schema.drafts();
+    let draft = access.reads_draft_of(c, id);
     // The original's object keeps its key when a restore renames it; a size's sits beside it.
     let link = |name: &str, original: bool| -> Value {
         let direct = key.zip(storage).and_then(|(key, s)| match original {

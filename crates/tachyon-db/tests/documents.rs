@@ -1,10 +1,12 @@
+mod common;
+
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use tachyon_core::CollectionSchema;
 use tachyon_db::DocCopy;
 use tachyon_db::documents::{FileChange, Prepared, Relation};
 use tachyon_db::query::{self, ListQuery, Readable};
-use tachyon_db::{DbError, collections, documents};
+use tachyon_db::{DbError, auth, collections, documents};
 use uuid::Uuid;
 
 async fn collection(pool: &PgPool, slug: &str) -> Uuid {
@@ -803,4 +805,121 @@ async fn path_shapes_agree_in_sql_and_rust(pool: PgPool) {
         kept.sort_unstable();
         assert_eq!(left, kept, "hiding {shape}");
     }
+}
+
+/// A `read`, a `populate` and a `share` token of `doc` of `collection`, prefixed `{tag}r`,
+/// `{tag}p` and `{tag}s`, the first two in session `s` of `user`.
+async fn preview_rows(pool: &PgPool, s: Uuid, user: Uuid, collection: Uuid, doc: Uuid, tag: &str) {
+    for (scope, session) in [("read", Some(s)), ("populate", Some(s)), ("share", None)] {
+        sqlx::query(
+            "INSERT INTO preview_tokens
+               (id, tenant_id, session_id, user_id, scope, collection_id, document_id, prefix,
+                token_hash, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'h', now() + interval '1 hour')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(tachyon_db::DEFAULT_TENANT)
+        .bind(session)
+        .bind(user)
+        .bind(scope)
+        .bind(collection)
+        .bind(doc)
+        .bind(format!("{tag}{}", &scope[..1]))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn preview_prefixes(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT prefix FROM preview_tokens ORDER BY prefix")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// A signed-in editor, and their session.
+async fn editor_session(pool: &PgPool) -> (Uuid, Uuid) {
+    let ada = common::account(pool, "ada@example.com", "editor").await;
+    let s = auth::create_session(pool, ada, "hash", b"token", &common::limits(), None, None)
+        .await
+        .unwrap();
+    (ada, s)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn trash_purge_and_restore_delete_every_preview_token_of_the_document(pool: PgPool) {
+    let (ada, s) = editor_session(&pool).await;
+    let schema: CollectionSchema = serde_json::from_value(
+        json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .unwrap();
+    let c = collections::create(&pool, &schema).await.unwrap();
+    let mut docs = Vec::new();
+    for title in ["A", "B"] {
+        let doc = documents::insert(&pool, c.id, 1, None, &Prepared::plain(data(title)))
+            .await
+            .unwrap();
+        docs.push(doc.id);
+    }
+    let (a, b) = (docs[0], docs[1]);
+    // B's tokens, which nothing done to A touches.
+    preview_rows(&pool, s, ada, c.id, b, "b").await;
+    let b_only = ["bp", "br", "bs"];
+    preview_rows(&pool, s, ada, c.id, a, "a").await;
+
+    documents::delete(&pool, c.id, a).await.unwrap();
+    assert_eq!(preview_prefixes(&pool).await, b_only, "trash");
+
+    preview_rows(&pool, s, ada, c.id, a, "a").await;
+    let mut tx = pool.begin().await.unwrap();
+    let copies = [(DocCopy::Published, Prepared::plain(data("A")))];
+    documents::restore_in(&mut tx, &c, a, &copies, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(preview_prefixes(&pool).await, b_only, "restore");
+
+    documents::delete(&pool, c.id, a).await.unwrap();
+    preview_rows(&pool, s, ada, c.id, a, "a").await;
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(documents::purge_in(&mut tx, c.id, &[a]).await.unwrap(), 1);
+    tx.commit().await.unwrap();
+    assert_eq!(preview_prefixes(&pool).await, b_only, "purge");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn unpublishing_deletes_only_share_preview_tokens(pool: PgPool) {
+    let (ada, s) = editor_session(&pool).await;
+    let schema: CollectionSchema = serde_json::from_value(json!({"slug": "posts",
+        "versions": {"drafts": true}, "fields": [{"name": "title", "type": "text"}]}))
+    .unwrap();
+    let c = collections::create(&pool, &schema).await.unwrap();
+    let a = documents::insert(&pool, c.id, 1, None, &Prepared::plain(data("A")))
+        .await
+        .unwrap()
+        .id;
+    // Published, with a draft beside it.
+    sqlx::query("UPDATE documents SET draft = published WHERE id = $1")
+        .bind(a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    preview_rows(&pool, s, ada, c.id, a, "a").await;
+
+    let mut tx = pool.begin().await.unwrap();
+    documents::lock_in(
+        &mut tx,
+        c.id,
+        c.schema_version,
+        a,
+        DocCopy::Draft,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    documents::unpublish_in(&mut tx, &c, a, None).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(preview_prefixes(&pool).await, ["ap", "ar"]);
 }

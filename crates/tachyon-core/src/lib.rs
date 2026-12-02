@@ -16,9 +16,10 @@ pub mod virtuals;
 
 pub use schema::{
     Admin, Autosave, BlockDef, BlockSource, Breakpoint, CollectionAdmin, CollectionKind,
-    CollectionSchema, Condition, ConditionTest, Drafts, FOLDERS, Field, FieldKind, Labels,
-    LivePreview, Position, RelationTo, SchemaError, SelectOption, Tab, Versions, check_breakpoints,
-    check_preview_url, check_upload_referrers, data_fields, explain_parse_error,
+    CollectionSchema, Condition, ConditionTest, Drafts, FOLDERS, Field, FieldKind,
+    LIVE_PREVIEW_TOKEN, Labels, LivePreview, Position, RelationTo, SchemaError, SelectOption, Tab,
+    Versions, check_breakpoints, check_preview_url, check_upload_referrers, data_fields,
+    explain_parse_error,
 };
 pub use validate::{
     FieldError, RelationRef, defaults, is_email, map_relations, merged, normalize_date_time,

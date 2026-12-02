@@ -19,6 +19,7 @@ mod preview;
 mod request_id;
 mod schedule;
 mod schemas;
+mod share;
 mod trash;
 mod uploads;
 mod versions;
@@ -194,6 +195,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
     }
     let schemas = Arc::new(Schemas::load(&pool).await?);
     preview::warn_unknown(&options.live_preview, &schemas);
+    let all = schemas.all();
+    for warning in preview::token_warnings(all.iter().map(|c| &c.schema.0)) {
+        tracing::warn!("{warning}");
+    }
     schemas.fit_writes(pool.options().get_max_connections(), options.jobs.workers);
     // Builds any index a failed change left missing, in the background: a big build, or one
     // waiting on another server's, mustn't keep this one from answering.
@@ -252,6 +257,14 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .route("/api/globals/{slug}/diff", get(versions::diff_global))
         .route("/api/globals/{slug}/preview", post(preview::global))
         .route(
+            "/api/globals/{slug}/share",
+            post(share::mint_global).delete(share::revoke_global),
+        )
+        .route(
+            "/api/globals/{slug}/share/{share}",
+            delete(share::revoke_global_one),
+        )
+        .route(
             "/api/globals/{slug}/live-preview",
             post(preview::live_global),
         )
@@ -304,6 +317,14 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         )
         .route("/api/{collection}/{id}/diff", get(versions::diff))
         .route("/api/{collection}/{id}/preview", post(preview::document))
+        .route(
+            "/api/{collection}/{id}/share",
+            post(share::mint_document).delete(share::revoke_document),
+        )
+        .route(
+            "/api/{collection}/{id}/share/{share}",
+            delete(share::revoke_document_one),
+        )
         .route(
             "/api/{collection}/{id}/live-preview",
             post(preview::live_document),
@@ -979,6 +1000,15 @@ mod tests {
             assert_eq!(res.headers()["x-content-type-options"], "nosniff", "{uri}");
             assert_eq!(res.headers()["x-frame-options"], "DENY", "{uri}");
             assert_eq!(res.headers()["referrer-policy"], "no-referrer", "{uri}");
+            // Preview's opener must survive a cross-origin hop; the admin milestone (D17 f)
+            // changes this to expect `same-origin-allow-popups`.
+            assert_ne!(
+                res.headers()
+                    .get("cross-origin-opener-policy")
+                    .map(|v| v.as_bytes()),
+                Some(&b"same-origin"[..]),
+                "{uri}"
+            );
         }
     }
 }
