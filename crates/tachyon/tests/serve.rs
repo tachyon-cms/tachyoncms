@@ -167,7 +167,9 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
         by_header.starts_with("HTTP/1.1 200"),
         "{by_header}\n{stderr}"
     );
-    let secret_part = share.rsplit('_').next().unwrap();
+    let secret_part = share.splitn(3, '_').nth(2).unwrap();
+    // The base64url secret can hold `_`, so take everything after the second one.
+    assert_eq!(secret_part.len(), 43, "{share}");
     for secret in [secret_part, share.as_str(), session_token.as_str()] {
         assert!(
             !stderr.contains(secret),
