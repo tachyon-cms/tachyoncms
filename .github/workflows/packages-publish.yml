@@ -1,7 +1,16 @@
 name: Publish packages
 
-# Publishes the live preview packages in packages/ to npm, with provenance. Run by hand
-# once each package.json carries the version to publish; npm refuses one it already has.
+# Publishes the live preview packages in packages/ to npm, with provenance. Run by hand on
+# main once each package.json carries the version to publish.
+#
+# Two jobs, so no dependency code runs where the npm credential is. `build` installs, tests
+# and packs with no secrets. `publish` only uploads those tarballs: no checkout, no install,
+# no lifecycle scripts. It runs in the `npm` environment, which deploys from main only and
+# waits for a reviewer, and holds NPM_TOKEN.
+#
+# Once the first versions are out, set up trusted publishing (OIDC) for each package on
+# npmjs.com and delete NPM_TOKEN: `id-token: write` is then all `npm publish` needs. That
+# takes npm 11.5.1 or later, so add `npm install -g npm@11` before publishing.
 on:
   workflow_dispatch:
 
@@ -9,15 +18,17 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
-      # Signs the provenance statement.
-      id-token: write
     defaults:
       run:
         working-directory: packages
+    outputs:
+      node-version: ${{ steps.node.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,15 +37,56 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: packages/.nvmrc
-          registry-url: https://registry.npmjs.org
+      - id: node
+        run: echo "version=$(cat .nvmrc)" >> "$GITHUB_OUTPUT"
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      # The core first: the bindings depend on it.
+      - run: npx --no-install playwright install --with-deps chromium
+      - run: npm run e2e
+      - run: |
+          mkdir tarballs
+          npm pack --workspaces --pack-destination tarballs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarballs
+          path: packages/tarballs/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      # Signs the provenance statement.
+      id-token: write
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ needs.build.outputs.node-version }}
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarballs
+          path: tarballs
+      # The core first: the bindings depend on it. A version the registry already has is
+      # skipped, so a run that failed part-way can be run again.
       - run: |
           for pkg in live-preview live-preview-react live-preview-vue; do
-            npm publish --provenance --access public --workspace "$pkg"
+            tgz=$(ls tarballs/tachyoncms-"$pkg"-[0-9]*.tgz)
+            meta=$(tar -xzOf "$tgz" package/package.json)
+            name=$(node -p 'JSON.parse(process.argv[1]).name' "$meta")
+            version=$(node -p 'JSON.parse(process.argv[1]).version' "$meta")
+            if [ -n "$(npm view "$name@$version" version 2>/dev/null)" ]; then
+              echo "$name@$version is already on npm"
+              continue
+            fi
+            npm publish "$tgz" --ignore-scripts --provenance --access public
           done
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

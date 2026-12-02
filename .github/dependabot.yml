@@ -16,6 +16,9 @@ updates:
     directory: /packages
     schedule:
       interval: weekly
+    # Most malicious npm releases are pulled within days; wait a week before taking one.
+    cooldown:
+      default-days: 7
     groups:
       npm-minor:
         update-types: [minor, patch]
