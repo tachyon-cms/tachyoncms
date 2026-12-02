@@ -200,12 +200,18 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
     );
     let secret_part = share.splitn(3, '_').nth(2).unwrap();
     // The base64url secret can hold `_`, so take everything after the second one.
-    assert_eq!(secret_part.len(), 43, "{share}");
-    for secret in [secret_part, share.as_str(), session_token.as_str()] {
-        assert!(
-            !stderr.contains(secret),
-            "{secret} reached stderr:\n{stderr}"
-        );
+    assert_eq!(
+        secret_part.len(),
+        43,
+        "the share secret isn't 43 characters"
+    );
+    for (what, secret) in [
+        ("the share secret", secret_part),
+        ("the share token", share.as_str()),
+        ("the session token", session_token.as_str()),
+    ] {
+        // Name the leak, never print the secret itself.
+        assert!(!stderr.contains(secret), "{what} reached stderr");
     }
 }
 
