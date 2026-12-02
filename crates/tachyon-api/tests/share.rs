@@ -1260,6 +1260,11 @@ async fn links_stay_revocable_once_drafts_are_turned_off(pool: PgPool) {
         let res = call(&key, "DELETE", &format!("{share}/{l}"), None).await;
         assert_eq!(res.status, 204, "{}", res.json);
     }
+    // The Editor's session: its own, never the Admin's.
+    assert_problem(
+        &call(&editor, "DELETE", &format!("{share}/{l3}"), None).await,
+        404,
+    );
     // The Admin's own and the Editor's last.
     assert_eq!(ok(&admin, "DELETE", &share, None).await["revoked"], 2);
     ok(
