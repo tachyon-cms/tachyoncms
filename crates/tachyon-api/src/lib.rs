@@ -19,6 +19,7 @@ mod preview;
 mod request_id;
 mod schedule;
 mod schemas;
+mod share;
 mod trash;
 mod uploads;
 mod versions;
