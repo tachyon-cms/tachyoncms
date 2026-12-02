@@ -95,6 +95,7 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
             .env("TACHYON_JOBS__WORKERS", "0")
             .env("TACHYON_AUTH__BREACH_CHECK", "false")
             .env("RUST_LOG", "trace")
+            .env("TACHYON_LIVE_PREVIEW__SITE_URL", "https://site.example")
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap(),
@@ -104,6 +105,7 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
         std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
     });
     let mut session_token = String::new();
+    let mut shared = None;
     let sessions = up.then(|| {
         let password = "a long enough passphrase";
         post(
@@ -124,11 +126,29 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
                 "GET /api/auth/sessions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {session_token}\r\n\r\n"
             ),
         );
-        // A share token travels in the query and the header; neither may reach the log.
-        http(
-            port,
-            "GET /api/posts/00000000-0000-0000-0000-000000000000?draft=true&token=tcl_abcdefgh_secretinquery HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer tcl_abcdefgh_secretinheader\r\nTachyon-Share: 1\r\n\r\n",
-        );
+        // The real share path: a draft, a minted link, then read with the token in the header
+        // and again in the query. None of those secrets may reach the log.
+        let authed = |method: &str, path: &str, token: &str, extra: &str, body: &str| {
+            http(
+                port,
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+        let field = |res: &str, key: &str| {
+            res.split(&format!("\"{key}\":\"")).nth(1).and_then(|t| t.split('"').next()).unwrap_or_default().to_owned()
+        };
+        let schema = r#"{"slug":"posts","versions":{"drafts":true},"admin":{"preview":{"url":"/p/{path}","shareUrl":"/blog/{path}#token={token}"}},"fields":[{"name":"path","type":"text"}]}"#;
+        authed("POST", "/api/admin/collections", &session_token, "", schema);
+        let doc = authed("POST", "/api/posts", &session_token, "", r#"{"path":"a"}"#);
+        let id = field(&doc, "id");
+        let link = authed("POST", &format!("/api/posts/{id}/share"), &session_token, "", "{}");
+        let share = field(&link, "token");
+        let by_header = authed("GET", &format!("/api/posts/{id}?draft=true"), &share, "Tachyon-Share: 1\r\n", "");
+        let by_query = authed("GET", &format!("/api/posts/{id}?draft=true&token={share}"), "", "Tachyon-Share: 1\r\n", "");
+        shared = Some((share, by_header, by_query));
         sessions
     });
     drop(server);
@@ -141,7 +161,14 @@ async fn serve_knows_each_clients_address(pool: sqlx::PgPool) {
         "{sessions}\n{stderr}"
     );
     assert!(!session_token.is_empty(), "{sessions}");
-    for secret in ["secretinquery", "secretinheader", session_token.as_str()] {
+    let (share, by_header, by_query) = shared.unwrap();
+    assert!(share.starts_with("tcl_"), "no share token minted\n{stderr}");
+    assert!(
+        by_header.starts_with("HTTP/1.1 200"),
+        "{by_header}\n{stderr}"
+    );
+    let secret_part = share.rsplit('_').next().unwrap();
+    for secret in [secret_part, share.as_str(), session_token.as_str()] {
         assert!(
             !stderr.contains(secret),
             "{secret} reached stderr:\n{stderr}"
