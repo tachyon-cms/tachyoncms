@@ -39,6 +39,7 @@ enum Command {
         command: SchemaCommand,
     },
     /// Push a folder of Markdown and JSON files to a server. Uses TACHYON_API_KEY.
+    #[command(hide = true)] // a stub that pushes nothing until step 5
     Content {
         #[command(subcommand)]
         command: ContentCommand,

@@ -122,3 +122,14 @@ fn a_file_for_a_folder_stops_with_2() {
         .unwrap();
     stopped(&out, "tachyon.toml isn't a folder");
 }
+
+/// The stub pushes nothing yet, so help doesn't offer it.
+#[test]
+fn help_leaves_out_the_stub_content_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tachyon(dir.path()).arg("--help").output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("migrate"), "{stdout}");
+    assert!(!stdout.contains("content"), "{stdout}");
+}
