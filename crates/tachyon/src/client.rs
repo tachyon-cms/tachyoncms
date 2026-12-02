@@ -2,6 +2,13 @@
 //! key and never touch the database.
 #![allow(dead_code)] // until the first client command calls it
 
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+pub use reqwest::Method;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::{StatusCode, redirect};
+use serde_json::Value;
 use url::{Host, Url};
 
 /// Flattened into every client command. The key has no flag: it comes from `TACHYON_API_KEY`
@@ -68,10 +75,20 @@ pub fn is_loopback(url: &Url) -> bool {
 }
 
 /// An API URL under the server's base path. `path` has no leading `/`, as in `api/access`.
-pub fn api_url(base: &Url, path: &str) -> Url {
-    debug_assert!(!path.starts_with('/'), "{path}");
-    base.join(path)
-        .expect("a relative path joins onto an http(s) base")
+/// Refuses anything that would land on another origin, since the key goes wherever this points.
+pub fn api_url(base: &Url, path: &str) -> Result<Url, Fatal> {
+    match base.join(path) {
+        Ok(url) if url.origin() == base.origin() => Ok(url),
+        _ => Err(Fatal(format!(
+            "{path:?} isn't a path on {}",
+            server_name(base)
+        ))),
+    }
+}
+
+/// The server as messages name it: its address without the trailing `/`.
+fn server_name(base: &Url) -> &str {
+    base.as_str().trim_end_matches('/')
 }
 
 /// The checked server address and the API key, or what to set. The server is checked first.
@@ -85,6 +102,196 @@ pub fn key_and_server(args: &ClientArgs, key: Option<String>) -> Result<(Url, St
         .filter(|k| !k.is_empty())
         .ok_or_else(|| Fatal("set TACHYON_API_KEY to an API key (Settings > API keys)".into()))?;
     Ok((server, key))
+}
+
+/// Talks to one server with one key. Built by [`connect`].
+pub struct Client {
+    pub base: Url,
+    pub loopback: bool,
+    /// JSON requests: 120 s in total.
+    api: reqwest::Client,
+    /// Uploads and downloads: no total, 60 s idle.
+    long: reqwest::Client,
+    /// For a download's first request, which a later step sends without the default header.
+    key: String,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("base", &self.base.as_str())
+            .field("loopback", &self.loopback)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a request didn't give back a 2xx.
+#[derive(Debug)]
+pub enum Failure {
+    /// The run can't go on: the server is unreachable, or the path was refused.
+    Stopped(Fatal),
+    /// The server answered with this status; `body` is its JSON, else its text as a string.
+    Status { status: u16, body: Value },
+}
+
+/// Builds the clients for `base`, sending `key` on every request and following no redirects.
+pub fn connect(base: Url, key: &str) -> Result<Client, Fatal> {
+    let loopback = is_loopback(&base);
+    let mut auth = HeaderValue::from_str(&format!("Bearer {key}"))
+        .map_err(|_| Fatal("TACHYON_API_KEY has characters a request header can't carry".into()))?;
+    auth.set_sensitive(true);
+    let headers = HeaderMap::from_iter([(AUTHORIZATION, auth)]);
+    let build = |timeouts: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder| {
+        let mut b = reqwest::Client::builder()
+            .default_headers(headers.clone())
+            .redirect(redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10));
+        if loopback {
+            // No proxy may see the key in clear, and no DNS may move `localhost`.
+            let local = [
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+            ];
+            b = b.no_proxy().resolve_to_addrs("localhost", &local);
+        }
+        timeouts(b)
+            .build()
+            .map_err(|e| Fatal(format!("couldn't set up the HTTP client: {e}")))
+    };
+    Ok(Client {
+        api: build(|b| b.timeout(Duration::from_secs(120)))?,
+        long: build(|b| b.read_timeout(Duration::from_secs(60)))?,
+        base,
+        loopback,
+        key: key.to_owned(),
+    })
+}
+
+/// The pause before a GET is resent after a connect error or a 502/503/504.
+const RETRY_PAUSE: Duration = Duration::from_millis(500);
+
+impl Client {
+    /// `GET`s JSON; retried twice on connect errors and 502/503/504, and once after a 429.
+    pub async fn get_json(&self, path: &str) -> Result<Value, Failure> {
+        self.call(Method::GET, path, None).await
+    }
+
+    /// Sends `body` as JSON. Never retried: a re-run finds what a lost request made.
+    pub async fn send_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, Failure> {
+        self.call(method, path, Some(body)).await
+    }
+
+    /// A request on the uploads-and-downloads client, for multipart uploads.
+    pub fn request(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder, Fatal> {
+        Ok(self.long.request(method, api_url(&self.base, path)?))
+    }
+
+    /// `GET api/access`: the first request of a run, telling a refused key and a server that
+    /// isn't TachyonCMS apart. Returns the access JSON.
+    pub async fn first_contact(&self) -> Result<Value, Fatal> {
+        let server = server_name(&self.base);
+        let not_ours = |status: u16| {
+            Fatal(format!(
+                "{server} doesn't look like a TachyonCMS server (GET /api/access answered {status})"
+            ))
+        };
+        match self.get_json("api/access").await {
+            Ok(v) if v["collections"].is_object() && v["globals"].is_object() => Ok(v),
+            Ok(_) => Err(not_ours(200)),
+            Err(Failure::Status { status: 401, body })
+                if body["status"] == 401 && body["title"].is_string() =>
+            {
+                Err(Fatal(format!(
+                    "{server} refused the key (401); check TACHYON_API_KEY"
+                )))
+            }
+            Err(Failure::Status { status, .. }) => Err(not_ours(status)),
+            Err(Failure::Stopped(f)) => Err(f),
+        }
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, Failure> {
+        let url = api_url(&self.base, path).map_err(Failure::Stopped)?;
+        // Spec D15: only a GET is ever resent.
+        let get = method == Method::GET;
+        let (mut retries, mut waited) = (0, false);
+        loop {
+            let mut req = self.api.request(method.clone(), url.clone());
+            if let Some(body) = body {
+                req = req.json(body);
+            }
+            let res = match req.send().await {
+                Ok(res) => res,
+                Err(e) if get && e.is_connect() && retries < 2 => {
+                    retries += 1;
+                    tokio::time::sleep(RETRY_PAUSE).await;
+                    continue;
+                }
+                Err(e) => return Err(Failure::Stopped(self.unreachable(&e))),
+            };
+            let status = res.status();
+            if get && matches!(status.as_u16(), 502..=504) && retries < 2 {
+                retries += 1;
+                tokio::time::sleep(RETRY_PAUSE).await;
+                continue;
+            }
+            if get && status == StatusCode::TOO_MANY_REQUESTS && !waited {
+                waited = true;
+                tokio::time::sleep(retry_after(res.headers())).await;
+                continue;
+            }
+            let bytes = res
+                .bytes()
+                .await
+                .map_err(|e| Failure::Stopped(self.unreachable(&e)))?;
+            let body = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+            };
+            return if status.is_success() {
+                Ok(body)
+            } else {
+                Err(Failure::Status {
+                    status: status.as_u16(),
+                    body,
+                })
+            };
+        }
+    }
+
+    /// "couldn't reach <server>: <reason>", the reason being the innermost cause.
+    fn unreachable(&self, e: &reqwest::Error) -> Fatal {
+        let mut reason: &dyn std::error::Error = e;
+        while let Some(inner) = reason.source() {
+            reason = inner;
+        }
+        Fatal(format!(
+            "couldn't reach {}: {reason}",
+            server_name(&self.base)
+        ))
+    }
+}
+
+/// A 429's wait: `Retry-After` in seconds, at most 30; 1 s when absent or not a number.
+fn retry_after(headers: &HeaderMap) -> Duration {
+    let secs = headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(1, |s| s.min(30));
+    Duration::from_secs(secs)
 }
 
 #[cfg(test)]
@@ -118,9 +325,23 @@ mod tests {
         for base in ["https://example.com/cms", "https://example.com/cms/"] {
             let b = server_url(base).unwrap();
             assert_eq!(
-                api_url(&b, "api/access").as_str(),
+                api_url(&b, "api/access").unwrap().as_str(),
                 "https://example.com/cms/api/access"
             );
+        }
+    }
+
+    #[test]
+    fn api_paths_never_leave_the_server() {
+        let b = server_url("https://cms.example.com/base").unwrap();
+        for bad in [
+            "//evil.example",
+            "https://evil.example/x",
+            "/\\evil.example",
+            "http://cms.example.com/x",
+            "https://cms.example.com:8443/x",
+        ] {
+            assert!(api_url(&b, bad).is_err(), "{bad}");
         }
     }
 
@@ -138,5 +359,178 @@ mod tests {
             key_and_server(&some, None).unwrap_err().0,
             "set TACHYON_API_KEY to an API key (Settings > API keys)"
         );
+    }
+
+    use axum::Json;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::{Html, IntoResponse, Response};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Seen {
+        hits: AtomicUsize,
+        auth: Mutex<Vec<String>>,
+    }
+
+    impl Seen {
+        fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A server on 127.0.0.1 that answers the nth request (from 0) with `answer(n)`.
+    async fn stub(
+        answer: impl Fn(usize) -> Response + Clone + Send + Sync + 'static,
+    ) -> (Url, Arc<Seen>) {
+        let seen = Arc::new(Seen::default());
+        let s = seen.clone();
+        let app = axum::Router::new().fallback(move |headers: HeaderMap| {
+            let (s, answer) = (s.clone(), answer.clone());
+            async move {
+                if let Some(v) = headers.get(header::AUTHORIZATION) {
+                    s.auth.lock().unwrap().push(v.to_str().unwrap().to_owned());
+                }
+                answer(s.hits.fetch_add(1, Ordering::SeqCst))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = server_url(&format!("http://{addr}")).unwrap();
+        (base, seen)
+    }
+
+    fn client(base: Url) -> Client {
+        connect(base, "tcy_test").unwrap()
+    }
+
+    fn status(s: u16) -> Response {
+        StatusCode::from_u16(s).unwrap().into_response()
+    }
+
+    fn status_of(r: Result<Value, Failure>) -> u16 {
+        match r {
+            Err(Failure::Status { status, .. }) => status,
+            other => panic!("expected a status, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_key_header_is_sent_and_redirects_are_not_followed() {
+        let (base, seen) =
+            stub(|_| (StatusCode::FOUND, [(header::LOCATION, "/elsewhere")]).into_response()).await;
+        assert_eq!(status_of(client(base).get_json("api/access").await), 302);
+        assert_eq!(seen.hits(), 1);
+        assert_eq!(*seen.auth.lock().unwrap(), ["Bearer tcy_test"]);
+    }
+
+    #[tokio::test]
+    async fn gets_retry_twice_on_503_and_posts_never() {
+        let (base, seen) = stub(|n| {
+            if n < 2 {
+                status(503)
+            } else {
+                Json(json!({})).into_response()
+            }
+        })
+        .await;
+        assert!(client(base).get_json("api/x").await.is_ok());
+        assert_eq!(seen.hits(), 3);
+
+        let (base, seen) = stub(|_| status(503)).await;
+        assert_eq!(status_of(client(base.clone()).get_json("api/x").await), 503);
+        assert_eq!(seen.hits(), 3);
+
+        let (base, seen) = stub(|_| status(503)).await;
+        let posted = client(base)
+            .send_json(Method::POST, "api/x", &json!({}))
+            .await;
+        assert_eq!(status_of(posted), 503);
+        assert_eq!(seen.hits(), 1);
+    }
+
+    // Spec D15 wins over the plan: only a GET is resent; a POST is never retried.
+    #[tokio::test]
+    async fn a_429_is_waited_out_once() {
+        let busy = || (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")]).into_response();
+        let (base, seen) = stub(move |n| {
+            if n == 0 {
+                busy()
+            } else {
+                Json(json!({})).into_response()
+            }
+        })
+        .await;
+        assert!(client(base).get_json("api/x").await.is_ok());
+        assert_eq!(seen.hits(), 2);
+
+        let (base, seen) = stub(move |_| busy()).await;
+        assert_eq!(status_of(client(base).get_json("api/x").await), 429);
+        assert_eq!(seen.hits(), 2);
+
+        let (base, seen) = stub(move |_| busy()).await;
+        let posted = client(base)
+            .send_json(Method::POST, "api/x", &json!({}))
+            .await;
+        assert_eq!(status_of(posted), 429);
+        assert_eq!(seen.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn first_contact_names_what_answered() {
+        async fn contact(
+            answer: impl Fn(usize) -> Response + Clone + Send + Sync + 'static,
+        ) -> (String, Result<Value, Fatal>) {
+            let (base, _) = stub(answer).await;
+            let server = base.as_str().trim_end_matches('/').to_owned();
+            (server, client(base).first_contact().await)
+        }
+        let not_ours = |status| {
+            format!(" doesn't look like a TachyonCMS server (GET /api/access answered {status})")
+        };
+
+        let (server, r) =
+            contact(|_| (StatusCode::NOT_FOUND, Html("<h1>nope</h1>")).into_response()).await;
+        assert_eq!(r.unwrap_err().0, format!("{server}{}", not_ours(404)));
+
+        let problem = json!({"type": "about:blank", "title": "Unauthorized", "status": 401});
+        let (server, r) =
+            contact(move |_| (StatusCode::UNAUTHORIZED, Json(problem.clone())).into_response())
+                .await;
+        assert_eq!(
+            r.unwrap_err().0,
+            format!("{server} refused the key (401); check TACHYON_API_KEY")
+        );
+
+        let (server, r) = contact(|_| (StatusCode::UNAUTHORIZED, "go away").into_response()).await;
+        assert_eq!(r.unwrap_err().0, format!("{server}{}", not_ours(401)));
+
+        let (server, r) = contact(|_| Json(json!({"collections": []})).into_response()).await;
+        assert_eq!(r.unwrap_err().0, format!("{server}{}", not_ours(200)));
+
+        let access = json!({"collections": {}, "globals": {}});
+        let (_, r) = contact(move |_| Json(access.clone()).into_response()).await;
+        assert_eq!(r.unwrap()["globals"], json!({}));
+
+        // A port nobody listens on, once the listener is dropped.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let base = server_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let msg = client(base).first_contact().await.unwrap_err().0;
+        assert!(
+            msg.starts_with(&format!("couldn't reach http://127.0.0.1:{port}: ")),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn debug_output_never_shows_the_key() {
+        let client = client(server_url("https://cms.example.com").unwrap());
+        assert!(!format!("{client:?}").contains("tcy_test"));
     }
 }
