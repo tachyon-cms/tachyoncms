@@ -191,20 +191,27 @@ pub(crate) fn preview_refused() -> ApiError {
     ApiError::NotFound
 }
 
+/// Whether the request carries exactly one `Tachyon-Share` header and its value is exactly
+/// `1`, as a share link's must: a site's draft-mode trade never sends it, so a share token
+/// it's handed fails closed.
+pub(crate) fn share_header_ok(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all("tachyon-share").iter();
+    values.next().is_some_and(|v| v.as_bytes() == b"1") && values.next().is_none()
+}
+
 /// Whether a preview token may make this request, deny by default: a `read` token may
-/// `GET` its own document or global with `draft` and `depth` and no other parameter; a
-/// `populate` token may `POST` to its own document's or global's live preview, with no
-/// parameter at all.
+/// `GET` its own document or global with `draft` and `depth` and no other parameter, as
+/// may a `share` token whose request has `share_header_ok`'s header; a `populate` token
+/// may `POST` to its own document's or global's live preview, with no parameter at all.
 async fn preview_allows(state: &AppState, token: &PreviewToken, parts: &mut Parts) -> bool {
+    const READS: [&str; 2] = ["/api/{collection}/{id}", "/api/globals/{slug}"];
     let (method, [one, global], allowed): (_, _, &[&str]) = match token.scope {
-        PreviewScope::Read => (
-            Method::GET,
-            ["/api/{collection}/{id}", "/api/globals/{slug}"],
-            &["draft", "depth"],
-        ),
-        PreviewScope::Populate => (Method::POST, crate::preview::LIVE_ROUTES, &[]),
-        // Nothing yet: share links get their own allowlist with their routes.
+        PreviewScope::Read => (Method::GET, READS, &["draft", "depth"]),
+        PreviewScope::Share if share_header_ok(&parts.headers) => {
+            (Method::GET, READS, &["draft", "depth"])
+        }
         PreviewScope::Share => return false,
+        PreviewScope::Populate => (Method::POST, crate::preview::LIVE_ROUTES, &[]),
     };
     if parts.method != method {
         return false;
@@ -422,5 +429,58 @@ mod tests {
         }
         assert!(!preview.may_share("posts"));
         assert!(!Principal::Anonymous.may_share("posts"));
+    }
+
+    /// xorshift64: the same cases every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn n(&mut self, m: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % m as u64) as usize
+        }
+    }
+
+    const SHARE_VALUES: &[&str] = &[
+        "1", "0", "", "true", "01", "1 ", "1,1", "1, 1", "\u{31}", "\u{ff11}",
+    ];
+
+    /// A value from `SHARE_VALUES`, or random bytes a header value may hold.
+    fn share_value(r: &mut Rng) -> HeaderValue {
+        if r.n(4) != 0 {
+            return HeaderValue::from_str(SHARE_VALUES[r.n(SHARE_VALUES.len())]).unwrap();
+        }
+        loop {
+            let bytes: Vec<u8> = (0..r.n(4)).map(|_| r.n(256) as u8).collect();
+            if let Ok(v) = HeaderValue::from_bytes(&bytes) {
+                return v;
+            }
+        }
+    }
+
+    #[test]
+    fn only_one_share_header_of_exactly_1_lets_a_link_in() {
+        let mut r = Rng(0x5A4E_0001_7AC4_1E55);
+        let mut seen = [0usize; 2];
+        for _ in 0..2000 {
+            let mut headers = HeaderMap::new();
+            // Other headers around it, which never count.
+            if r.n(2) == 0 {
+                headers.append("tachyon-shared", HeaderValue::from_static("1"));
+            }
+            let values: Vec<HeaderValue> = (0..r.n(4)).map(|_| share_value(&mut r)).collect();
+            for v in &values {
+                headers.append("tachyon-share", v.clone());
+            }
+            let want = values.len() == 1 && values[0].as_bytes() == b"1";
+            seen[usize::from(want)] += 1;
+            assert_eq!(share_header_ok(&headers), want, "{values:?}");
+        }
+        assert!(
+            seen.iter().all(|n| *n > 50),
+            "both answers are tried: {seen:?}"
+        );
     }
 }
