@@ -11,6 +11,18 @@ updates:
       prefix: chore
       include: scope
 
+  # The live preview packages' dev dependencies.
+  - package-ecosystem: npm
+    directory: /packages
+    schedule:
+      interval: weekly
+    groups:
+      npm-minor:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: chore
+      include: scope
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

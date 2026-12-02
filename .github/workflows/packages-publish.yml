@@ -1,0 +1,40 @@
+name: Publish packages
+
+# Publishes the live preview packages in packages/ to npm, with provenance. Run by hand
+# once each package.json carries the version to publish; npm refuses one it already has.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Signs the provenance statement.
+      id-token: write
+    defaults:
+      run:
+        working-directory: packages
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No cache: what's published is built from a clean install.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: packages/.nvmrc
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      # The core first: the bindings depend on it.
+      - run: |
+          for pkg in live-preview live-preview-react live-preview-vue; do
+            npm publish --provenance --access public --workspace "$pkg"
+          done
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
