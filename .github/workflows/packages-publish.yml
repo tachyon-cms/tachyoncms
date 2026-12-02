@@ -72,10 +72,12 @@ jobs:
         with:
           name: tarballs
           path: tarballs
-      # The core first: the bindings depend on it. A version the registry already has is
-      # skipped, so a run that failed part-way can be run again.
+      # Every tarball is checked before any is published. The core goes first: the
+      # bindings depend on it. A version the registry already has is skipped, so a run
+      # that failed part-way can be run again.
       - run: |
-          for pkg in live-preview live-preview-react live-preview-vue; do
+          pkgs="live-preview live-preview-react live-preview-vue"
+          for pkg in $pkgs; do
             tgz=$(ls tarballs/tachyoncms-"$pkg"-[0-9]*.tgz)
             meta=$(tar -xzOf "$tgz" package/package.json)
             name=$(node -p 'JSON.parse(process.argv[1]).name' "$meta")
@@ -85,6 +87,11 @@ jobs:
               echo "$tgz holds $name@$version, not @tachyoncms/$pkg" >&2
               exit 1
             fi
+          done
+          for pkg in $pkgs; do
+            tgz=$(ls tarballs/tachyoncms-"$pkg"-[0-9]*.tgz)
+            name="@tachyoncms/$pkg"
+            version=$(node -p 'JSON.parse(process.argv[1]).version' "$(tar -xzOf "$tgz" package/package.json)")
             if [ -n "$(npm view "$name@$version" version 2>/dev/null)" ]; then
               echo "$name@$version is already on npm"
               continue
