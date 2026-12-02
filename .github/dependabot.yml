@@ -40,6 +40,11 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    # A new major starts an empty cluster beside the old data volume, so the dev
+    # database moves major by hand, after CI tests it.
+    ignore:
+      - dependency-name: postgres
+        update-types: [version-update:semver-major]
     commit-message:
       prefix: chore
 
