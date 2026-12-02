@@ -697,6 +697,7 @@ async fn a_link_reaches_nothing_but_its_document(pool: PgPool) {
         ("PATCH", doc.clone(), Some(json!({"path": "x"}))),
         ("POST", format!("{doc}/share"), None),
         ("DELETE", format!("{doc}/share"), None),
+        ("DELETE", format!("{doc}/share/{}", Uuid::now_v7()), None),
         ("GET", "/api/auth/me".into(), None),
         ("GET", format!("{doc}?select%5Bpath%5D=true"), None),
         (
@@ -923,4 +924,347 @@ async fn a_key_minted_link_reads_no_more_than_the_key(pool: PgPool) {
     assert_eq!(ok(&holder, "GET", &read, None).await["page"]["path"], "p");
     let refs = call(&holder, "GET", &format!("{a_doc}/references"), None).await;
     as_if_missing(&admin, &refs).await;
+}
+
+/// `config()` with a live preview for `posts`, so its Preview mints a `populate` token too.
+fn live_config() -> LivePreviewConfig {
+    LivePreviewConfig {
+        url: Some("/live/{path}".into()),
+        collections: vec!["posts".into()],
+        ..config()
+    }
+}
+
+/// `shared`, with the Admin's app on `live_config()`.
+async fn shared_live(pool: &PgPool) -> Router {
+    let _ = shared(pool).await;
+    app_with(pool, ADMIN, live_config()).await
+}
+
+/// A share link minted at `uri` by `app`: its id and token.
+async fn minted(app: &Router, uri: &str) -> (String, String) {
+    let res = call(app, "POST", uri, None).await;
+    assert_eq!(res.status, 201, "{uri}: {}", res.json);
+    let field = |k: &str| res.json[k].as_str().unwrap().to_owned();
+    (field("id"), field("token"))
+}
+
+/// The `read` and `populate` tokens Preview of post `id` hands `app`'s user.
+async fn previewed(app: &Router, id: &str) -> (String, String) {
+    let uri = format!("/api/posts/{id}/preview");
+    let read = ok(app, "POST", &uri, Some(json!({"previewToken": true}))).await;
+    let live = ok(app, "POST", &uri, None).await;
+    let token = |v: &Value| v["token"].as_str().unwrap().to_owned();
+    (token(&read["previewToken"]), token(&live["livePreview"]))
+}
+
+/// The status of reading post `id`'s draft with share link `token`.
+async fn share_reads(app: &Router, token: &str, id: &str) -> u16 {
+    let uri = format!("/api/posts/{id}?draft=true");
+    call(&as_link(app, token, &["1"]), "GET", &uri, None)
+        .await
+        .status
+        .as_u16()
+}
+
+/// The status of reading post `id`'s draft with `read` token `token`.
+async fn token_reads(app: &Router, token: &str, id: &str) -> u16 {
+    let uri = format!("/api/posts/{id}?draft=true");
+    call(&as_link(app, token, &[]), "GET", &uri, None)
+        .await
+        .status
+        .as_u16()
+}
+
+/// The status of a live preview of post `id` with `populate` token `token`.
+async fn populates(app: &Router, token: &str, id: &str) -> u16 {
+    let uri = format!("/api/posts/{id}/live-preview");
+    let body = Some(json!({"data": {}}));
+    call(&as_link(app, token, &[]), "POST", &uri, body)
+        .await
+        .status
+        .as_u16()
+}
+
+/// The id of the `scope` row of document `id`.
+async fn token_id(pool: &PgPool, scope: &str, id: &str) -> String {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM preview_tokens WHERE scope = $1 AND document_id = $2::uuid",
+    )
+    .bind(scope)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+    .to_string()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn revoking_one_or_all_ends_links_at_the_next_request(pool: PgPool) {
+    let admin = shared_live(&pool).await;
+    let editor = on(&admin, "editor").await;
+    let (a, b) = (post(&editor, "a").await, post(&editor, "b").await);
+    let share = |id: &str| format!("/api/posts/{id}/share");
+    let one = |id: &str, link: &str| format!("/api/posts/{id}/share/{link}");
+    let (l1, t1) = minted(&editor, &share(&a)).await;
+    let (_, t2) = minted(&editor, &share(&a)).await;
+    let (lb, tb) = minted(&editor, &share(&b)).await;
+    let (read, populate) = previewed(&admin, &a).await;
+
+    // One: that link ends, the other doesn't.
+    let res = call(&editor, "DELETE", &one(&a, &l1), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    assert_eq!(share_reads(&admin, &t1, &a).await, 401);
+    assert_eq!(share_reads(&admin, &t2, &a).await, 200);
+    // Gone already: 404.
+    assert_problem(&call(&editor, "DELETE", &one(&a, &l1), None).await, 404);
+
+    // All of A's: B's link and A's Preview tokens stay.
+    let res = ok(&editor, "DELETE", &share(&a), None).await;
+    assert_eq!(res, json!({"revoked": 1}));
+    assert_eq!(share_reads(&admin, &t2, &a).await, 401);
+    assert_eq!(share_reads(&admin, &tb, &b).await, 200);
+    assert_eq!(token_reads(&admin, &read, &a).await, 200);
+    assert_eq!(populates(&admin, &populate, &a).await, 200);
+    assert_eq!(ok(&editor, "DELETE", &share(&a), None).await["revoked"], 0);
+
+    // No path reaches another document's link, another collection's, or a Preview token.
+    assert_problem(&call(&editor, "DELETE", &one(&a, &lb), None).await, 404);
+    assert_eq!(share_reads(&admin, &tb, &b).await, 200);
+    let page = ok(&editor, "POST", "/api/pages", Some(json!({"path": "p"}))).await;
+    let page = page["id"].as_str().unwrap();
+    let (lp, tp) = minted(&editor, &format!("/api/pages/{page}/share")).await;
+    for id in [page, a.as_str()] {
+        assert_problem(&call(&editor, "DELETE", &one(id, &lp), None).await, 404);
+    }
+    let res = call(
+        &as_link(&admin, &tp, &["1"]),
+        "GET",
+        &format!("/api/pages/{page}?draft=true"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    for scope in ["read", "populate"] {
+        let row = token_id(&pool, scope, &a).await;
+        assert_problem(&call(&admin, "DELETE", &one(&a, &row), None).await, 404);
+    }
+    assert_eq!(token_reads(&admin, &read, &a).await, 200);
+    assert_eq!(populates(&admin, &populate, &a).await, 200);
+    for bad in ["not-a-uuid", "1"] {
+        assert_problem(&call(&editor, "DELETE", &one(&a, bad), None).await, 404);
+    }
+
+    // Can't read the draft: 404 on both, before any link is looked at.
+    let viewer = on(&admin, "viewer").await;
+    assert_problem(&call(&viewer, "DELETE", &share(&b), None).await, 404);
+    assert_problem(&call(&viewer, "DELETE", &one(&b, &lb), None).await, 404);
+    assert_eq!(share_reads(&admin, &tb, &b).await, 200);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn whose_links_a_revoke_reaches(pool: PgPool) {
+    let admin = shared_live(&pool).await;
+    let (editor, author) = (on(&admin, "editor").await, on(&admin, "author").await);
+    let schema = "/api/admin/collections/posts";
+    let authors = json!({"publish": {"role": ["admin", "editor", "author"]}});
+    let put = |access: Option<Value>| Some(json!({"schema": posts(access)}));
+    ok(&admin, "PUT", schema, put(Some(authors))).await;
+    let id = post(&author, "theirs").await;
+    let share = format!("/api/posts/{id}/share");
+    let (la, _) = minted(&author, &share).await;
+    let (le, te) = minted(&editor, &share).await;
+    ok(&admin, "PUT", schema, put(None)).await;
+
+    // An Author who may no longer publish: their own, never the Editor's.
+    let res = call(&author, "DELETE", &format!("{share}/{le}"), None).await;
+    assert_problem(&res, 404);
+    assert_eq!(ok(&author, "DELETE", &share, None).await["revoked"], 1);
+    assert_eq!(share_reads(&admin, &te, &id).await, 200);
+    let (_, ta) = minted(&admin, &share).await;
+    let res = call(&author, "DELETE", &format!("{share}/{la}"), None).await;
+    assert_problem(&res, 404);
+
+    // A `posts:share` key of the Editor's: only the Editor's.
+    let made = ok(
+        &editor,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "k", "scopes": ["posts:share"]})),
+    )
+    .await;
+    let key = common::with_key(admin.clone(), made["key"].as_str().unwrap());
+    let (lk, _) = minted(&key, &share).await;
+    let (la, ta2) = minted(&admin, &share).await;
+    let res = call(&key, "DELETE", &format!("{share}/{la}"), None).await;
+    assert_problem(&res, 404);
+    let res = call(&key, "DELETE", &format!("{share}/{lk}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    assert_eq!(ok(&key, "DELETE", &share, None).await["revoked"], 1);
+    assert_eq!(share_reads(&admin, &te, &id).await, 401);
+    assert_eq!(share_reads(&admin, &ta, &id).await, 200);
+    // A key without `share` is refused as the mint refuses it.
+    let made = ok(
+        &editor,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "w", "scopes": ["posts:write"]})),
+    )
+    .await;
+    let writer = common::with_key(admin.clone(), made["key"].as_str().unwrap());
+    assert_problem(&call(&writer, "DELETE", &share, None).await, 403);
+
+    // An Editor's takes everyone's.
+    let (_, te) = minted(&editor, &share).await;
+    assert_eq!(ok(&editor, "DELETE", &share, None).await["revoked"], 3);
+    for t in [&ta, &ta2, &te] {
+        assert_eq!(share_reads(&admin, t, &id).await, 401);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_globals_link_is_revoked_by_its_own_routes(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let editor = on(&admin, "editor").await;
+    let headline = Some(json!({"headline": "Soon"}));
+    ok(&editor, "PATCH", "/api/globals/home", headline).await;
+    let share = "/api/globals/home/share";
+    let read = "/api/globals/home?draft=true";
+    let (l1, t1) = minted(&editor, share).await;
+    let (_, t2) = minted(&editor, share).await;
+    let reads = |t: String| {
+        let admin = admin.clone();
+        async move {
+            call(&as_link(&admin, &t, &["1"]), "GET", read, None)
+                .await
+                .status
+        }
+    };
+    let res = call(&editor, "DELETE", &format!("{share}/{l1}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    assert_eq!(reads(t1).await, 401);
+    assert_eq!(reads(t2.clone()).await, 200);
+    let res = call(&editor, "DELETE", &format!("{share}/{l1}"), None).await;
+    assert_problem(&res, 404);
+    assert_eq!(
+        ok(&editor, "DELETE", share, None).await,
+        json!({"revoked": 1})
+    );
+    assert_eq!(reads(t2).await, 401);
+}
+
+/// Points share link `link` at post `id`, which is in the trash, where no mint can: what
+/// the next restore, purge or empty must still end.
+async fn stray(pool: &PgPool, link: &str, id: &str) {
+    sqlx::query("UPDATE preview_tokens SET document_id = $2::uuid WHERE id = $1::uuid")
+        .bind(link)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn rows_of(pool: &PgPool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM preview_tokens WHERE document_id = $1::uuid")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn what_happens_to_the_document_ends_its_links(pool: PgPool) {
+    let admin = shared_live(&pool).await;
+    let editor = on(&admin, "editor").await;
+    let share = |id: &str| format!("/api/posts/{id}/share");
+    let doc = |id: &str| format!("/api/posts/{id}");
+    let deleted = |res: Res| assert_eq!(res.status, 204, "{}", res.json);
+    let spare = post(&editor, "spare").await;
+
+    // Trash: every token of the document.
+    let a = post(&editor, "a").await;
+    let (_, link) = minted(&editor, &share(&a)).await;
+    let (read, _) = previewed(&admin, &a).await;
+    deleted(call(&editor, "DELETE", &doc(&a), None).await);
+    assert_eq!(share_reads(&admin, &link, &a).await, 401);
+    assert_eq!(token_reads(&admin, &read, &a).await, 401);
+    assert_eq!(rows_of(&pool, &a).await, 0);
+
+    // Restore, purge and empty trash each end any left.
+    for end in ["restore", "purge", "empty"] {
+        let (row, _) = minted(&editor, &share(&spare)).await;
+        stray(&pool, &row, &a).await;
+        assert_eq!(rows_of(&pool, &a).await, 1);
+        match end {
+            "restore" => {
+                ok(
+                    &editor,
+                    "POST",
+                    &format!("/api/posts/trash/{a}/restore"),
+                    None,
+                )
+                .await;
+                assert_eq!(rows_of(&pool, &a).await, 0, "{end}");
+                deleted(call(&editor, "DELETE", &doc(&a), None).await);
+            }
+            "purge" => {
+                deleted(call(&admin, "DELETE", &format!("/api/posts/trash/{a}"), None).await);
+                assert_eq!(rows_of(&pool, &a).await, 0, "{end}");
+            }
+            _ => {
+                let e = post(&editor, "e").await;
+                deleted(call(&editor, "DELETE", &doc(&e), None).await);
+                stray(&pool, &row, &e).await;
+                let res = call(&admin, "DELETE", "/api/posts/trash", None).await;
+                assert!(res.status.is_success(), "{}", res.json);
+                assert_eq!(rows_of(&pool, &e).await, 0, "{end}");
+            }
+        }
+    }
+
+    // Unpublish: the share link, not the open live preview or Preview's read token.
+    let b = post(&editor, "b").await;
+    ok(&editor, "POST", &format!("{}/publish", doc(&b)), None).await;
+    let (_, link) = minted(&editor, &share(&b)).await;
+    let (read, populate) = previewed(&admin, &b).await;
+    ok(&editor, "POST", &format!("{}/unpublish", doc(&b)), None).await;
+    assert_eq!(share_reads(&admin, &link, &b).await, 401);
+    assert_eq!(populates(&admin, &populate, &b).await, 200);
+    assert_eq!(token_reads(&admin, &read, &b).await, 200);
+
+    // Publish, save, version restore and schedule leave it reading, each save shown.
+    let d = post(&editor, "d1").await;
+    let (_, link) = minted(&editor, &share(&d)).await;
+    let holder = as_link(&admin, &link, &["1"]);
+    let draft = format!("{}?draft=true", doc(&d));
+    let shows = |path: &'static str| {
+        let (holder, draft) = (holder.clone(), draft.clone());
+        async move { assert_eq!(ok(&holder, "GET", &draft, None).await["path"], path) }
+    };
+    ok(&editor, "POST", &format!("{}/publish", doc(&d)), None).await;
+    shows("d1").await;
+    ok(&editor, "PATCH", &doc(&d), Some(json!({"path": "d2"}))).await;
+    shows("d2").await;
+    let versions = ok(&editor, "GET", &format!("{}/versions", doc(&d)), None).await;
+    let first = versions["docs"].as_array().unwrap().last().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let restore = format!("{}/versions/{first}/restore", doc(&d));
+    ok(&editor, "POST", &restore, None).await;
+    shows("d1").await;
+    let when = (OffsetDateTime::now_utc() + time::Duration::hours(1))
+        .replace_nanosecond(0)
+        .unwrap()
+        .format(&Rfc3339)
+        .unwrap();
+    let schedule = format!("{}/schedule", doc(&d));
+    ok(
+        &editor,
+        "PUT",
+        &schedule,
+        Some(json!({"unpublishAt": when})),
+    )
+    .await;
+    shows("d1").await;
 }

@@ -1,8 +1,10 @@
 //! `POST /api/{collection}/{id}/share` and `/api/globals/{slug}/share`: a share link, which
-//! shows one draft to someone without an account.
+//! shows one draft to someone without an account. `DELETE` on them revokes.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
@@ -196,7 +198,20 @@ pub async fn mint_document(
     no_params(raw.as_deref())?;
     let ask = ask(&body)?;
     let id = parse_id(&id)?;
-    let c = collection(&state, &slug)?;
+    let (c, doc) = document(&state, &access, &slug, id).await?;
+    access.share_right(&state.pool, &c, id).await?;
+    mint(&state, &access, caller, &c, id, doc, ask).await
+}
+
+/// Collection `slug` and the draft of its document `id`, as the share routes reach them:
+/// the auth collection, folders and a draft the caller can't read are 404s.
+async fn document(
+    state: &AppState,
+    access: &Access,
+    slug: &str,
+    id: Uuid,
+) -> Result<(Arc<Collection>, Value), ApiError> {
+    let c = collection(state, slug)?;
     if c.is_folders() {
         return Err(ApiError::NotFound);
     }
@@ -207,8 +222,7 @@ pub async fn mint_document(
         copy => copy?,
     };
     let doc = access.read_one(&state.pool, &c, id).await?;
-    access.share_right(&state.pool, &c, id).await?;
-    mint(&state, &access, caller, &c, id, to_value(&doc)?, ask).await
+    Ok((c, to_value(&doc)?))
 }
 
 /// `POST /api/globals/{slug}/share`: a global's draft, which is a 404 until it's saved.
@@ -224,14 +238,118 @@ pub async fn mint_global(
     let caller = minter(&principal, &slug)?;
     no_params(raw.as_deref())?;
     let ask = ask(&body)?;
-    let c = crate::globals::global(&state, Ok(Path(slug)))?;
+    let (c, doc) = global(&state, &access, slug).await?;
+    access.share_right(&state.pool, &c, c.id).await?;
+    mint(&state, &access, caller, &c, c.id, doc, ask).await
+}
+
+/// Global `slug` and its draft, as the share routes reach them.
+async fn global(
+    state: &AppState,
+    access: &Access,
+    slug: String,
+) -> Result<(Arc<Collection>, Value), ApiError> {
+    let c = crate::globals::global(state, Ok(Path(slug)))?;
     drafted(&c)?;
     // A global's existence isn't secret: refusals stay 403s.
     access.permit(Action::Read, &c)?;
     access.copy_for(&c, true)?;
-    let doc = crate::globals::read(&state, &access, &c).await?;
-    access.share_right(&state.pool, &c, c.id).await?;
-    mint(&state, &access, caller, &c, c.id, doc, ask).await
+    let doc = crate::globals::read(state, access, &c).await?;
+    Ok((c, doc))
+}
+
+/// Revokes the share links of document `id` of `c` (whose draft the caller has read) that
+/// the caller may reach: `share` alone, 204 or a 404, or all of them, `{"revoked": n}`. A
+/// key reaches only its owner's; a session with the right to share the document, every
+/// one; any other session, its own (D11).
+async fn revoke(
+    state: &AppState,
+    access: &Access,
+    (identity, via): (&Identity, ShareVia),
+    c: &Collection,
+    id: Uuid,
+    share: Option<Uuid>,
+) -> Result<Response, ApiError> {
+    let minted_by = match via {
+        ShareVia::Key(_) => Some(identity.user_id),
+        ShareVia::Session(_) => match access.share_right(&state.pool, c, id).await {
+            Ok(()) => None,
+            Err(ApiError::Forbidden(_)) => Some(identity.user_id),
+            Err(e) => return Err(e),
+        },
+    };
+    let Some(share) = share else {
+        let n = auth::revoke_shares(&state.pool, c.id, id, minted_by).await?;
+        return Ok(Json(json!({ "revoked": n })).into_response());
+    };
+    match auth::revoke_share(&state.pool, share, c.id, id, minted_by).await? {
+        true => Ok(StatusCode::NO_CONTENT.into_response()),
+        false => Err(ApiError::NotFound),
+    }
+}
+
+/// `DELETE /api/{collection}/{id}/share`: every link on the document the caller may reach.
+pub async fn revoke_document(
+    State(state): State<AppState>,
+    principal: Principal,
+    access: Access,
+    path: Result<Path<(String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
+    let caller = minter(&principal, &slug)?;
+    no_params(raw.as_deref())?;
+    let id = parse_id(&id)?;
+    let (c, _) = document(&state, &access, &slug, id).await?;
+    revoke(&state, &access, caller, &c, id, None).await
+}
+
+/// `DELETE /api/{collection}/{id}/share/{shareId}`: one link, which must be this
+/// document's and one the caller may reach, else 404.
+pub async fn revoke_document_one(
+    State(state): State<AppState>,
+    principal: Principal,
+    access: Access,
+    path: Result<Path<(String, String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let Path((slug, id, share)) = path.map_err(|_| ApiError::NotFound)?;
+    let caller = minter(&principal, &slug)?;
+    no_params(raw.as_deref())?;
+    let (id, share) = (parse_id(&id)?, parse_id(&share)?);
+    let (c, _) = document(&state, &access, &slug, id).await?;
+    revoke(&state, &access, caller, &c, id, Some(share)).await
+}
+
+/// `DELETE /api/globals/{slug}/share`.
+pub async fn revoke_global(
+    State(state): State<AppState>,
+    principal: Principal,
+    access: Access,
+    path: Result<Path<String>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
+    let caller = minter(&principal, &slug)?;
+    no_params(raw.as_deref())?;
+    let (c, _) = global(&state, &access, slug).await?;
+    revoke(&state, &access, caller, &c, c.id, None).await
+}
+
+/// `DELETE /api/globals/{slug}/share/{shareId}`.
+pub async fn revoke_global_one(
+    State(state): State<AppState>,
+    principal: Principal,
+    access: Access,
+    path: Result<Path<(String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let Path((slug, share)) = path.map_err(|_| ApiError::NotFound)?;
+    let caller = minter(&principal, &slug)?;
+    no_params(raw.as_deref())?;
+    let share = parse_id(&share)?;
+    let (c, _) = global(&state, &access, slug).await?;
+    revoke(&state, &access, caller, &c, c.id, Some(share)).await
 }
 
 #[cfg(test)]
