@@ -1644,6 +1644,22 @@ async fn what_waits_on_a_share_mint_then_deletes_its_link(pool: PgPool) {
     mint.commit().await.unwrap();
     assert!(rotate.await.unwrap().unwrap().is_some());
     assert!(prefixes(&pool).await.is_empty(), "the rotation");
+
+    let mint = mint_in_flight(&pool, ada, None, ada, c, "raceemai").await;
+    let change = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            auth::set_email(&mut tx, ada, "ada@example.net")
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    });
+    a_lock_is_waited_on(&pool).await;
+    mint.commit().await.unwrap();
+    change.await.unwrap();
+    assert!(prefixes(&pool).await.is_empty(), "the email change");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

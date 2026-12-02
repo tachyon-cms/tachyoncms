@@ -1236,7 +1236,10 @@ async fn links_stay_revocable_once_drafts_are_turned_off(pool: PgPool) {
     let share = format!("/api/posts/{id}/share");
     let (l1, t1) = minted(&editor, &share).await;
     let (_, t2) = minted(&editor, &share).await;
-    let (_, t3) = minted(&admin, &share).await;
+    let (l3, t3) = minted(&admin, &share).await;
+    let key = key_of(&admin, &editor, json!(["posts:share"])).await;
+    let (l4, t4) = minted(&editor, &share).await;
+    let (l5, t5) = minted(&key, &share).await;
     // Drafts go off only once nothing is left unpublished.
     ok(&editor, "POST", &format!("/api/posts/{id}/publish"), None).await;
     let mut schema = posts(None);
@@ -1248,8 +1251,17 @@ async fn links_stay_revocable_once_drafts_are_turned_off(pool: PgPool) {
     assert_eq!(share_reads(&admin, &t1, &id).await, 404);
     let res = call(&editor, "DELETE", &format!("{share}/{l1}"), None).await;
     assert_eq!(res.status, 204, "{}", res.json);
-    assert_eq!(ok(&editor, "DELETE", &share, None).await["revoked"], 1);
-    assert_eq!(ok(&admin, "DELETE", &share, None).await["revoked"], 1);
+    // The Editor's key: its owner's links, minted through it or not, never the Admin's.
+    assert_problem(
+        &call(&key, "DELETE", &format!("{share}/{l3}"), None).await,
+        404,
+    );
+    for l in [&l4, &l5] {
+        let res = call(&key, "DELETE", &format!("{share}/{l}"), None).await;
+        assert_eq!(res.status, 204, "{}", res.json);
+    }
+    // The Admin's own and the Editor's last.
+    assert_eq!(ok(&admin, "DELETE", &share, None).await["revoked"], 2);
     ok(
         &admin,
         "PUT",
@@ -1257,7 +1269,7 @@ async fn links_stay_revocable_once_drafts_are_turned_off(pool: PgPool) {
         Some(json!({"schema": posts(None)})),
     )
     .await;
-    for t in [&t1, &t2, &t3] {
+    for t in [&t1, &t2, &t3, &t4, &t5] {
         assert_eq!(share_reads(&admin, t, &id).await, 401);
     }
 
@@ -1266,6 +1278,8 @@ async fn links_stay_revocable_once_drafts_are_turned_off(pool: PgPool) {
     ok(&editor, "PATCH", home, Some(json!({"headline": "Hi"}))).await;
     let share = format!("{home}/share");
     let (l1, t1) = minted(&editor, &share).await;
+    let (_, t2) = minted(&admin, &share).await;
+    let (_, t3) = minted(&editor, &share).await;
     ok(&editor, "POST", &format!("{home}/publish"), None).await;
     let off = json!({"slug": "home", "kind": "global",
                      "fields": [{"name": "headline", "type": "text"}]});
@@ -1276,6 +1290,11 @@ async fn links_stay_revocable_once_drafts_are_turned_off(pool: PgPool) {
     as_if_missing(&admin, &res).await;
     let res = call(&editor, "DELETE", &format!("{share}/{l1}"), None).await;
     assert_eq!(res.status, 204, "{}", res.json);
+    assert_eq!(ok(&admin, "DELETE", &share, None).await["revoked"], 2);
+    for t in [&t2, &t3] {
+        let res = call(&as_link(&admin, t, &["1"]), "GET", &read, None).await;
+        assert_eq!(res.status, 401, "{}", res.json);
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -1622,8 +1641,9 @@ async fn a_documents_list_shows_each_caller_what_they_may_revoke(pool: PgPool) {
     let list = listed(&author, &share).await;
     assert_eq!(ids(&list), vec![la.clone()]);
     assert_eq!(list["totalDocs"], 1);
-    // Their own post with no links: nothing, and no refusal.
+    // Their own post with only someone else's link: nothing, and no refusal.
     let bare = post(&author, "bare").await;
+    minted(&editor, &format!("/api/posts/{bare}/share")).await;
     assert_eq!(
         listed(&author, &format!("/api/posts/{bare}/share")).await,
         json!({"docs": [], "totalDocs": 0, "limit": 100, "page": 1})
@@ -1636,6 +1656,8 @@ async fn a_documents_list_shows_each_caller_what_they_may_revoke(pool: PgPool) {
     let viewer = on(&admin, "viewer").await;
     as_if_missing(&admin, &call(&viewer, "GET", &share, None).await).await;
     as_if_missing(&admin, &call(&author, "GET", &b_share, None).await).await;
+    let theirs = key_of(&admin, &author, json!(["posts:share"])).await;
+    as_if_missing(&admin, &call(&theirs, "GET", &b_share, None).await).await;
 
     // A key without `share`: the mint's 403. Signed out: 401. A preview token: 404.
     let writer = key_of(&admin, &editor, json!(["posts:write"])).await;

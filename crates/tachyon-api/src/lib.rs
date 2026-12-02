@@ -733,7 +733,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_signed_in_wait_gets_the_upload_time_limit() {
-        let (_, _, abilities) = tachyon_core::auth::builtin_roles()[0].clone();
+        let abilities = tachyon_core::auth::builtin_roles()
+            .into_iter()
+            .find(|r| r.0 == "admin")
+            .unwrap()
+            .2;
         let user = auth::principal::Principal::User {
             identity: tachyon_db::auth::Identity {
                 user_id: uuid::Uuid::now_v7(),

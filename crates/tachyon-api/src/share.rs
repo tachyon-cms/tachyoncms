@@ -760,4 +760,28 @@ mod tests {
         }
         assert!(oks > 200, "only {oks} bodies were valid");
     }
+
+    #[test]
+    fn each_refused_note_character_is_refused_alone() {
+        let note = |n: String| ask(serde_json::json!({ "note": n }).to_string().as_bytes());
+        let controls = ('\0'..='\u{1f}')
+            .chain(['\u{7f}'])
+            .chain('\u{80}'..='\u{9f}');
+        for c in REFUSED_SENT.into_iter().chain(controls) {
+            for n in [format!("a{c}b"), c.to_string()] {
+                assert!(
+                    matches!(note(n), Err(ApiError::BadRequest(_))),
+                    "U+{:04X}",
+                    c as u32
+                );
+            }
+        }
+        // Their neighbours pass.
+        for c in [
+            '\u{061B}', '\u{200D}', '\u{202F}', '\u{2027}', '\u{2070}', '\u{a0}',
+        ] {
+            let n = format!("a{c}b");
+            assert_eq!(note(n.clone()).unwrap().note, Some(n), "U+{:04X}", c as u32);
+        }
+    }
 }

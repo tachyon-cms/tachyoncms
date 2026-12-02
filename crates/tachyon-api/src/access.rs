@@ -1758,7 +1758,11 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
         };
-        let viewer = builtin_roles()[3].2.clone();
+        let viewer = builtin_roles()
+            .into_iter()
+            .find(|r| r.0 == "viewer")
+            .unwrap()
+            .2;
         let principal = Principal::User {
             identity: Identity {
                 user_id: me,
@@ -1826,7 +1830,11 @@ mod tests {
             identity: Identity {
                 user_id: me,
                 role: "viewer".into(),
-                abilities: builtin_roles()[3].2.clone(),
+                abilities: builtin_roles()
+                    .into_iter()
+                    .find(|r| r.0 == "viewer")
+                    .unwrap()
+                    .2,
             },
             session: Uuid::now_v7(),
             cookie: false,
