@@ -1800,8 +1800,14 @@ async fn a_list_holds_only_live_links_newest_first(pool: PgPool) {
         assert_eq!((page.len(), total), (2, 6), "offset {offset}");
         seen.extend(page);
     }
-    seen.sort();
-    assert_eq!(seen, ["a1", "a2", "a3", "a4", "a5", "b1"]);
+    let by_id: Vec<String> = sqlx::query_scalar(
+        "SELECT prefix FROM preview_tokens
+         WHERE prefix IN ('a1', 'a2', 'a3', 'a4', 'a5', 'b1') ORDER BY id DESC",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(seen, by_id);
 
     assert_eq!(listed(&pool, &on_x(None), 2, 100).await, (vec![], 6));
 }

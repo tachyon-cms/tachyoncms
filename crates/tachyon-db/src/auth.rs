@@ -1569,8 +1569,7 @@ pub enum Shares<'a> {
     },
 }
 
-/// A page of the live share links `of` reaches, newest first with the id breaking ties,
-/// and how many there are in all, counted apart so a page past the end still has it.
+/// A page of the live share links `of` reaches, newest first, and how many in all.
 pub async fn list_shares(
     pool: &PgPool,
     of: &Shares<'_>,
@@ -1583,6 +1582,7 @@ pub async fn list_shares(
             document_id,
             minted_by,
         } => {
+            // The list's and the count's WHEREs must change together.
             let page = sqlx::query_as!(
                 ShareInfo,
                 r#"SELECT t.id, t.prefix, t.user_id, t.api_key_id IS NOT NULL AS "via_key!",
@@ -1620,6 +1620,7 @@ pub async fn list_shares(
             user_id,
             collections,
         } => {
+            // The list's and the count's WHEREs must change together.
             let page = sqlx::query_as!(
                 ShareInfo,
                 r#"SELECT t.id, t.prefix, t.user_id, t.api_key_id IS NOT NULL AS "via_key!",
@@ -1627,7 +1628,8 @@ pub async fn list_shares(
                           t.document_id
                    FROM preview_tokens t JOIN collections c ON c.id = t.collection_id
                    WHERE t.tenant_id = $1 AND t.scope = 'share' AND t.expires_at > now()
-                     AND t.user_id = $2 AND ($3::text[] IS NULL OR c.slug = ANY($3))
+                     AND c.tenant_id = $1 AND t.user_id = $2
+                     AND ($3::text[] IS NULL OR c.slug = ANY($3))
                    ORDER BY t.created_at DESC, t.id DESC LIMIT $4 OFFSET $5"#,
                 DEFAULT_TENANT,
                 user_id,
@@ -1641,7 +1643,8 @@ pub async fn list_shares(
                 r#"SELECT count(*) AS "n!"
                    FROM preview_tokens t JOIN collections c ON c.id = t.collection_id
                    WHERE t.tenant_id = $1 AND t.scope = 'share' AND t.expires_at > now()
-                     AND t.user_id = $2 AND ($3::text[] IS NULL OR c.slug = ANY($3))"#,
+                     AND c.tenant_id = $1 AND t.user_id = $2
+                     AND ($3::text[] IS NULL OR c.slug = ANY($3))"#,
                 DEFAULT_TENANT,
                 user_id,
                 collections,
@@ -1653,8 +1656,7 @@ pub async fn list_shares(
     })
 }
 
-/// Revokes the share links `of` reaches and returns how many went. Other scopes are kept;
-/// expiry isn't checked, as removing an expired link early is harmless.
+/// Revokes the share links `of` reaches, live or expired, and returns how many went.
 pub async fn revoke_shares(pool: &PgPool, of: &Shares<'_>) -> Result<u64, DbError> {
     let done = match *of {
         Shares::Of {
@@ -1682,7 +1684,8 @@ pub async fn revoke_shares(pool: &PgPool, of: &Shares<'_>) -> Result<u64, DbErro
             sqlx::query!(
                 "DELETE FROM preview_tokens t USING collections c
                  WHERE c.id = t.collection_id AND t.tenant_id = $1 AND t.scope = 'share'
-                   AND t.user_id = $2 AND ($3::text[] IS NULL OR c.slug = ANY($3))",
+                   AND c.tenant_id = $1 AND t.user_id = $2
+                     AND ($3::text[] IS NULL OR c.slug = ANY($3))",
                 DEFAULT_TENANT,
                 user_id,
                 collections,
@@ -1694,8 +1697,7 @@ pub async fn revoke_shares(pool: &PgPool, of: &Shares<'_>) -> Result<u64, DbErro
     Ok(done.rows_affected())
 }
 
-/// Revokes share link `id`, only when `of` reaches it. `false` when nothing matched, so no
-/// id reaches a link out of bounds or a `read` or `populate` token.
+/// Revokes share link `id` only when `of` reaches it; `false` when nothing matched.
 pub async fn revoke_share(pool: &PgPool, id: Uuid, of: &Shares<'_>) -> Result<bool, DbError> {
     let done = match *of {
         Shares::Of {
@@ -1723,7 +1725,7 @@ pub async fn revoke_share(pool: &PgPool, id: Uuid, of: &Shares<'_>) -> Result<bo
         } => {
             sqlx::query!(
                 "DELETE FROM preview_tokens t USING collections c
-                 WHERE t.id = $1 AND c.id = t.collection_id AND t.tenant_id = $2
+                 WHERE t.id = $1 AND c.id = t.collection_id AND c.tenant_id = $2 AND t.tenant_id = $2
                    AND t.scope = 'share' AND t.user_id = $3
                    AND ($4::text[] IS NULL OR c.slug = ANY($4))",
                 id,
