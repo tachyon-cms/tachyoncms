@@ -715,6 +715,31 @@ async fn a_single_user_read_takes_format(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_title_of_dots_gives_plain_text(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    create(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "posts", "url": "/blog/{title}", "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "body", "type": "richText", "relationTo": ["posts"]}
+        ]}),
+    )
+    .await;
+    // `/blog/..` would send the link to the site root, so it's the text alone.
+    let up = id(&create(&admin, "/api/posts", json!({"title": ".."})).await);
+    let post = id(&create(
+        &admin,
+        "/api/posts",
+        json!({"title": "Hi", "body": text(json!([doc_link("posts", &up)]))}),
+    )
+    .await);
+    let res = get(&admin, &format!("/api/posts/{post}?format=html")).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["body"], "<p>see</p>");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn doc_links_resolve_through_access(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     let ed = json!({"read": {"role": "editor"}});
