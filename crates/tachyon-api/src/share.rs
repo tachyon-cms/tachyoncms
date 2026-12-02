@@ -293,11 +293,16 @@ async fn revoke(
             Err(e) => return Err(e),
         },
     };
+    let of = auth::Shares::Of {
+        collection_id: c.id,
+        document_id: id,
+        minted_by,
+    };
     let Some(share) = share else {
-        let n = auth::revoke_shares(&state.pool, c.id, id, minted_by).await?;
+        let n = auth::revoke_shares(&state.pool, &of).await?;
         return Ok(Json(json!({ "revoked": n })).into_response());
     };
-    match auth::revoke_share(&state.pool, share, c.id, id, minted_by).await? {
+    match auth::revoke_share(&state.pool, share, &of).await? {
         true => Ok(StatusCode::NO_CONTENT.into_response()),
         false => Err(ApiError::NotFound),
     }

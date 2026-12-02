@@ -1536,50 +1536,205 @@ async fn delete_key_shares(conn: &mut PgConnection, id: Uuid) -> Result<(), DbEr
     Ok(())
 }
 
-/// Revokes the share links of document `document_id` of `collection_id`, only those
-/// `minted_by` minted when it's set, and returns how many went. Other scopes are kept.
-pub async fn revoke_shares(
-    pool: &PgPool,
-    collection_id: Uuid,
-    document_id: Uuid,
-    minted_by: Option<Uuid>,
-) -> Result<u64, DbError> {
-    Ok(sqlx::query!(
-        "DELETE FROM preview_tokens
-         WHERE tenant_id = $1 AND collection_id = $2 AND document_id = $3 AND scope = 'share'
-           AND ($4::uuid IS NULL OR user_id = $4)",
-        DEFAULT_TENANT,
-        collection_id,
-        document_id,
-        minted_by,
-    )
-    .execute(pool)
-    .await?
-    .rows_affected())
+/// One share link as a list shows it: never its token or hash.
+#[derive(Debug, Clone)]
+pub struct ShareInfo {
+    pub id: Uuid,
+    pub prefix: String,
+    pub user_id: Uuid,
+    /// Minted through an API key.
+    pub via_key: bool,
+    pub created_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
+    pub note: Option<String>,
+    /// The collection's slug.
+    pub collection: String,
+    pub document_id: Uuid,
 }
 
-/// Revokes share link `id`, only when it's one of document `document_id` of
-/// `collection_id` (and `minted_by`'s, when that's set). `false` when nothing matched, so
-/// no id reaches another document's link or a `read` or `populate` token.
-pub async fn revoke_share(
+/// Which share links a call reaches. No variant matches every row, so no call can reach
+/// the whole tenant's.
+#[derive(Debug, Clone, Copy)]
+pub enum Shares<'a> {
+    /// Document `document_id` of `collection_id`'s; only `minted_by`'s when set.
+    Of {
+        collection_id: Uuid,
+        document_id: Uuid,
+        minted_by: Option<Uuid>,
+    },
+    /// `user_id`'s, only on collections whose slug is in `collections` when set.
+    By {
+        user_id: Uuid,
+        collections: Option<&'a [String]>,
+    },
+}
+
+/// A page of the live share links `of` reaches, newest first with the id breaking ties,
+/// and how many there are in all, counted apart so a page past the end still has it.
+pub async fn list_shares(
     pool: &PgPool,
-    id: Uuid,
-    collection_id: Uuid,
-    document_id: Uuid,
-    minted_by: Option<Uuid>,
-) -> Result<bool, DbError> {
-    let done = sqlx::query!(
-        "DELETE FROM preview_tokens
-         WHERE id = $1 AND tenant_id = $2 AND collection_id = $3 AND document_id = $4
-           AND scope = 'share' AND ($5::uuid IS NULL OR user_id = $5)",
-        id,
-        DEFAULT_TENANT,
-        collection_id,
-        document_id,
-        minted_by,
-    )
-    .execute(pool)
-    .await?;
+    of: &Shares<'_>,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<ShareInfo>, i64), DbError> {
+    Ok(match *of {
+        Shares::Of {
+            collection_id,
+            document_id,
+            minted_by,
+        } => {
+            let page = sqlx::query_as!(
+                ShareInfo,
+                r#"SELECT t.id, t.prefix, t.user_id, t.api_key_id IS NOT NULL AS "via_key!",
+                          t.created_at, t.expires_at, t.note, c.slug AS collection,
+                          t.document_id
+                   FROM preview_tokens t JOIN collections c ON c.id = t.collection_id
+                   WHERE t.tenant_id = $1 AND t.scope = 'share' AND t.expires_at > now()
+                     AND t.collection_id = $2 AND t.document_id = $3
+                     AND ($4::uuid IS NULL OR t.user_id = $4)
+                   ORDER BY t.created_at DESC, t.id DESC LIMIT $5 OFFSET $6"#,
+                DEFAULT_TENANT,
+                collection_id,
+                document_id,
+                minted_by,
+                limit,
+                offset,
+            )
+            .fetch_all(pool)
+            .await?;
+            let total = sqlx::query_scalar!(
+                r#"SELECT count(*) AS "n!" FROM preview_tokens t
+                   WHERE t.tenant_id = $1 AND t.scope = 'share' AND t.expires_at > now()
+                     AND t.collection_id = $2 AND t.document_id = $3
+                     AND ($4::uuid IS NULL OR t.user_id = $4)"#,
+                DEFAULT_TENANT,
+                collection_id,
+                document_id,
+                minted_by,
+            )
+            .fetch_one(pool)
+            .await?;
+            (page, total)
+        }
+        Shares::By {
+            user_id,
+            collections,
+        } => {
+            let page = sqlx::query_as!(
+                ShareInfo,
+                r#"SELECT t.id, t.prefix, t.user_id, t.api_key_id IS NOT NULL AS "via_key!",
+                          t.created_at, t.expires_at, t.note, c.slug AS collection,
+                          t.document_id
+                   FROM preview_tokens t JOIN collections c ON c.id = t.collection_id
+                   WHERE t.tenant_id = $1 AND t.scope = 'share' AND t.expires_at > now()
+                     AND t.user_id = $2 AND ($3::text[] IS NULL OR c.slug = ANY($3))
+                   ORDER BY t.created_at DESC, t.id DESC LIMIT $4 OFFSET $5"#,
+                DEFAULT_TENANT,
+                user_id,
+                collections,
+                limit,
+                offset,
+            )
+            .fetch_all(pool)
+            .await?;
+            let total = sqlx::query_scalar!(
+                r#"SELECT count(*) AS "n!"
+                   FROM preview_tokens t JOIN collections c ON c.id = t.collection_id
+                   WHERE t.tenant_id = $1 AND t.scope = 'share' AND t.expires_at > now()
+                     AND t.user_id = $2 AND ($3::text[] IS NULL OR c.slug = ANY($3))"#,
+                DEFAULT_TENANT,
+                user_id,
+                collections,
+            )
+            .fetch_one(pool)
+            .await?;
+            (page, total)
+        }
+    })
+}
+
+/// Revokes the share links `of` reaches and returns how many went. Other scopes are kept;
+/// expiry isn't checked, as removing an expired link early is harmless.
+pub async fn revoke_shares(pool: &PgPool, of: &Shares<'_>) -> Result<u64, DbError> {
+    let done = match *of {
+        Shares::Of {
+            collection_id,
+            document_id,
+            minted_by,
+        } => {
+            sqlx::query!(
+                "DELETE FROM preview_tokens t
+                 WHERE t.tenant_id = $1 AND t.scope = 'share'
+                   AND t.collection_id = $2 AND t.document_id = $3
+                   AND ($4::uuid IS NULL OR t.user_id = $4)",
+                DEFAULT_TENANT,
+                collection_id,
+                document_id,
+                minted_by,
+            )
+            .execute(pool)
+            .await?
+        }
+        Shares::By {
+            user_id,
+            collections,
+        } => {
+            sqlx::query!(
+                "DELETE FROM preview_tokens t USING collections c
+                 WHERE c.id = t.collection_id AND t.tenant_id = $1 AND t.scope = 'share'
+                   AND t.user_id = $2 AND ($3::text[] IS NULL OR c.slug = ANY($3))",
+                DEFAULT_TENANT,
+                user_id,
+                collections,
+            )
+            .execute(pool)
+            .await?
+        }
+    };
+    Ok(done.rows_affected())
+}
+
+/// Revokes share link `id`, only when `of` reaches it. `false` when nothing matched, so no
+/// id reaches a link out of bounds or a `read` or `populate` token.
+pub async fn revoke_share(pool: &PgPool, id: Uuid, of: &Shares<'_>) -> Result<bool, DbError> {
+    let done = match *of {
+        Shares::Of {
+            collection_id,
+            document_id,
+            minted_by,
+        } => {
+            sqlx::query!(
+                "DELETE FROM preview_tokens t
+                 WHERE t.id = $1 AND t.tenant_id = $2 AND t.scope = 'share'
+                   AND t.collection_id = $3 AND t.document_id = $4
+                   AND ($5::uuid IS NULL OR t.user_id = $5)",
+                id,
+                DEFAULT_TENANT,
+                collection_id,
+                document_id,
+                minted_by,
+            )
+            .execute(pool)
+            .await?
+        }
+        Shares::By {
+            user_id,
+            collections,
+        } => {
+            sqlx::query!(
+                "DELETE FROM preview_tokens t USING collections c
+                 WHERE t.id = $1 AND c.id = t.collection_id AND t.tenant_id = $2
+                   AND t.scope = 'share' AND t.user_id = $3
+                   AND ($4::text[] IS NULL OR c.slug = ANY($4))",
+                id,
+                DEFAULT_TENANT,
+                user_id,
+                collections,
+            )
+            .execute(pool)
+            .await?
+        }
+    };
     Ok(done.rows_affected() > 0)
 }
 

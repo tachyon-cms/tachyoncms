@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM preview_tokens t\n                 WHERE t.id = $1 AND t.tenant_id = $2 AND t.scope = 'share'\n                   AND t.collection_id = $3 AND t.document_id = $4\n                   AND ($5::uuid IS NULL OR t.user_id = $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4bd09f540e39746619e0fa881db1eb82a1aa4481b10312ead704f4c194c0aafd"
+}

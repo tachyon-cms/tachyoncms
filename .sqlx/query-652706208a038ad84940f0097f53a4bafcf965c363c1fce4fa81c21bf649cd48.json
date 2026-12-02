@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\"\n                   FROM preview_tokens t JOIN collections c ON c.id = t.collection_id\n                   WHERE t.tenant_id = $1 AND t.scope = 'share' AND t.expires_at > now()\n                     AND t.user_id = $2 AND ($3::text[] IS NULL OR c.slug = ANY($3))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "652706208a038ad84940f0097f53a4bafcf965c363c1fce4fa81c21bf649cd48"
+}

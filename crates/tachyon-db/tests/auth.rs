@@ -6,7 +6,7 @@ use common::{account, limits};
 use sqlx::PgPool;
 use tachyon_core::auth::{Abilities, Content};
 use tachyon_db::DbError;
-use tachyon_db::auth::{self, Minted, NewAccount, NewShare, PreviewScope, ShareVia};
+use tachyon_db::auth::{self, Minted, NewAccount, NewShare, PreviewScope, ShareVia, Shares};
 use uuid::Uuid;
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -590,6 +590,22 @@ async fn share_row(
     prefix: &str,
     expires: &str,
 ) {
+    let t = tachyon_db::DEFAULT_TENANT;
+    share_row_in(pool, t, user, key, doc, collection, prefix, expires).await;
+}
+
+/// `share_row` in tenant `tenant`.
+#[allow(clippy::too_many_arguments)]
+async fn share_row_in(
+    pool: &PgPool,
+    tenant: Uuid,
+    user: Uuid,
+    key: Option<Uuid>,
+    doc: Uuid,
+    collection: Uuid,
+    prefix: &str,
+    expires: &str,
+) {
     sqlx::query(
         "INSERT INTO preview_tokens
            (id, tenant_id, user_id, api_key_id, scope, collection_id, document_id, prefix,
@@ -597,7 +613,7 @@ async fn share_row(
          VALUES ($1, $2, $3, $4, 'share', $5, $6, $7, 'h', now() + $8::interval)",
     )
     .bind(Uuid::now_v7())
-    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(tenant)
     .bind(user)
     .bind(key)
     .bind(collection)
@@ -1643,6 +1659,11 @@ async fn revoking_shares_matches_the_document_and_the_scope(pool: PgPool) {
     share_row(&pool, bob, None, bob, c, "bobshare", "1 hour").await;
     share_row(&pool, ada, None, ada, c, "elsewher", "1 hour").await;
     let all = ["adap", "adar", "adashare", "bobshare", "elsewher"];
+    let of = |minted_by| Shares::Of {
+        collection_id: c,
+        document_id: bob,
+        minted_by,
+    };
 
     // Another document's link, an editor's own tokens, another minter's link: none.
     for (prefix, by) in [
@@ -1653,32 +1674,215 @@ async fn revoking_shares_matches_the_document_and_the_scope(pool: PgPool) {
     ] {
         let id = token_id(&pool, prefix).await;
         assert!(
-            !auth::revoke_share(&pool, id, c, bob, by).await.unwrap(),
+            !auth::revoke_share(&pool, id, &of(by)).await.unwrap(),
             "{prefix}"
         );
     }
     assert_eq!(prefixes(&pool).await, all);
     let id = token_id(&pool, "adashare").await;
+    assert!(auth::revoke_share(&pool, id, &of(Some(ada))).await.unwrap());
     assert!(
-        auth::revoke_share(&pool, id, c, bob, Some(ada))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !auth::revoke_share(&pool, id, c, bob, None).await.unwrap(),
+        !auth::revoke_share(&pool, id, &of(None)).await.unwrap(),
         "gone"
     );
 
     share_row(&pool, ada, None, bob, c, "adashare", "1 hour").await;
-    assert_eq!(
-        auth::revoke_shares(&pool, c, bob, Some(ada)).await.unwrap(),
-        1
-    );
+    assert_eq!(auth::revoke_shares(&pool, &of(Some(ada))).await.unwrap(), 1);
     assert_eq!(
         prefixes(&pool).await,
         ["adap", "adar", "bobshare", "elsewher"]
     );
     share_row(&pool, ada, None, bob, c, "adashare", "1 hour").await;
-    assert_eq!(auth::revoke_shares(&pool, c, bob, None).await.unwrap(), 2);
+    assert_eq!(auth::revoke_shares(&pool, &of(None)).await.unwrap(), 2);
     assert_eq!(prefixes(&pool).await, ["adap", "adar", "elsewher"]);
+}
+
+/// The prefixes of a page of share links, in its order, and the total.
+async fn listed(pool: &PgPool, of: &Shares<'_>, limit: i64, offset: i64) -> (Vec<String>, i64) {
+    let (page, total) = auth::list_shares(pool, of, limit, offset).await.unwrap();
+    (page.into_iter().map(|s| s.prefix).collect(), total)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_list_holds_only_live_links_newest_first(pool: PgPool) {
+    let ada = account(&pool, "ada@example.com", "editor").await;
+    let bob = account(&pool, "bob@example.com", "editor").await;
+    let c = auth::ensure_users_collection(&pool).await.unwrap().id;
+    // X is Bob's user document, Y Ada's.
+    let (x, y) = (bob, ada);
+    let scopes = vec!["users:share".to_owned()];
+    let k = auth::create_api_key(&pool, ada, "site", "keyada01", b"k", &scopes, None)
+        .await
+        .unwrap()
+        .id;
+    for prefix in ["a1", "a2", "a4", "a5"] {
+        share_row(&pool, ada, None, x, c, prefix, "1 hour").await;
+    }
+    share_row(&pool, ada, Some(k), x, c, "a3", "1 hour").await;
+    share_row(&pool, ada, None, y, c, "a6", "1 hour").await;
+    share_row(&pool, ada, None, x, c, "aold", "-1 hour").await;
+    share_row(&pool, bob, None, x, c, "b1", "1 hour").await;
+    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    session_rows(&pool, s, ada, c, x, "ada").await;
+    // Minutes ago, so the newest-first order is known.
+    for (prefix, ago) in [
+        ("b1", 6),
+        ("a1", 5),
+        ("a2", 4),
+        ("a3", 3),
+        ("a4", 2),
+        ("a5", 1),
+    ] {
+        sqlx::query(
+            "UPDATE preview_tokens SET created_at = now() - make_interval(mins => $2)
+             WHERE prefix = $1",
+        )
+        .bind(prefix)
+        .bind(ago)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let on_x = |minted_by| Shares::Of {
+        collection_id: c,
+        document_id: x,
+        minted_by,
+    };
+
+    assert_eq!(
+        listed(&pool, &on_x(None), 50, 0).await,
+        (
+            vec!["a5", "a4", "a3", "a2", "a1", "b1"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            6
+        )
+    );
+    assert_eq!(listed(&pool, &on_x(Some(ada)), 50, 0).await.1, 5);
+
+    let by_ada = Shares::By {
+        user_id: ada,
+        collections: None,
+    };
+    let (page, total) = auth::list_shares(&pool, &by_ada, 50, 0).await.unwrap();
+    assert_eq!(total, 6);
+    assert_eq!(page.len(), 6);
+    for share in &page {
+        assert_eq!(share.collection, "users", "{}", share.prefix);
+        assert_eq!(share.user_id, ada);
+        let doc = if share.prefix == "a6" { y } else { x };
+        assert_eq!(share.document_id, doc, "{}", share.prefix);
+        assert_eq!(share.via_key, share.prefix == "a3", "{}", share.prefix);
+        assert_eq!(share.note, None);
+        assert!(share.expires_at > share.created_at);
+    }
+    let posts = ["posts".to_owned()];
+    let by_ada_posts = Shares::By {
+        user_id: ada,
+        collections: Some(&posts),
+    };
+    assert_eq!(listed(&pool, &by_ada_posts, 50, 0).await, (vec![], 0));
+
+    // One shared created_at: only the id breaks the tie, so pages neither repeat nor skip.
+    sqlx::query(
+        "UPDATE preview_tokens SET created_at = '2026-12-01T00:00:00Z'
+         WHERE prefix IN ('a1', 'a2', 'a3', 'a4', 'a5', 'b1')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut seen = Vec::new();
+    for offset in [0, 2, 4] {
+        let (page, total) = listed(&pool, &on_x(None), 2, offset).await;
+        assert_eq!((page.len(), total), (2, 6), "offset {offset}");
+        seen.extend(page);
+    }
+    seen.sort();
+    assert_eq!(seen, ["a1", "a2", "a3", "a4", "a5", "b1"]);
+
+    assert_eq!(listed(&pool, &on_x(None), 2, 100).await, (vec![], 6));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn one_users_links_are_revoked_only_where_asked(pool: PgPool) {
+    let ada = account(&pool, "ada@example.com", "editor").await;
+    let bob = account(&pool, "bob@example.com", "editor").await;
+    let c = auth::ensure_users_collection(&pool).await.unwrap().id;
+    let (x, y) = (bob, ada);
+    share_row(&pool, ada, None, x, c, "adax", "1 hour").await;
+    share_row(&pool, ada, None, y, c, "aday", "1 hour").await;
+    share_row(&pool, bob, None, x, c, "bobx", "1 hour").await;
+    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    session_rows(&pool, s, ada, c, x, "ada").await;
+    let all = ["adap", "adar", "adax", "aday", "bobx"];
+    let (posts, users) = (["posts".to_owned()], ["users".to_owned()]);
+    let by = |collections| Shares::By {
+        user_id: ada,
+        collections,
+    };
+
+    // Another user's link, Ada's own session token, a collection not asked for: none.
+    for (prefix, of) in [
+        ("bobx", by(None)),
+        ("adar", by(None)),
+        ("adax", by(Some(&posts[..]))),
+    ] {
+        let id = token_id(&pool, prefix).await;
+        assert!(
+            !auth::revoke_share(&pool, id, &of).await.unwrap(),
+            "{prefix}"
+        );
+    }
+    assert_eq!(prefixes(&pool).await, all);
+    let id = token_id(&pool, "adax").await;
+    assert!(
+        auth::revoke_share(&pool, id, &by(Some(&users)))
+            .await
+            .unwrap()
+    );
+
+    assert_eq!(auth::revoke_shares(&pool, &by(None)).await.unwrap(), 1);
+    assert_eq!(prefixes(&pool).await, ["adap", "adar", "bobx"]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn another_tenants_links_are_out_of_reach(pool: PgPool) {
+    let ada = account(&pool, "ada@example.com", "editor").await;
+    let bob = account(&pool, "bob@example.com", "editor").await;
+    let c = auth::ensure_users_collection(&pool).await.unwrap().id;
+    let x = bob;
+    let other = Uuid::from_u128(2);
+    sqlx::query("INSERT INTO tenants (id, name) VALUES ($1, 'other')")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    share_row_in(&pool, other, ada, None, x, c, "tenant2x", "1 hour").await;
+    share_row(&pool, ada, None, x, c, "adax", "1 hour").await;
+    let on_x = Shares::Of {
+        collection_id: c,
+        document_id: x,
+        minted_by: None,
+    };
+    let by_ada = Shares::By {
+        user_id: ada,
+        collections: None,
+    };
+
+    for of in [&on_x, &by_ada] {
+        assert_eq!(listed(&pool, of, 50, 0).await, (vec!["adax".to_owned()], 1));
+    }
+    let id = token_id(&pool, "tenant2x").await;
+    for of in [&on_x, &by_ada] {
+        assert!(!auth::revoke_share(&pool, id, of).await.unwrap());
+    }
+    assert_eq!(auth::revoke_shares(&pool, &on_x).await.unwrap(), 1);
+    share_row(&pool, ada, None, x, c, "adax", "1 hour").await;
+    assert_eq!(auth::revoke_shares(&pool, &by_ada).await.unwrap(), 1);
+    assert_eq!(prefixes(&pool).await, ["tenant2x"]);
 }
