@@ -23,11 +23,11 @@ export interface UseLivePreviewOptions<T extends Doc> {
 /**
  * The document with the admin's unsaved changes merged in, for a component's `setup`.
  * Until a merged answer for `initialData`'s `id` arrives, `data` is `initialData` and
- * `isLoading` is true. On a page the admin doesn't embed or open, nothing listens and
+ * `isLoading` is true. With no `id` in `initialData`, every answer counts. On a page the admin doesn't embed or open, nothing listens and
  * `isLoading` turns false once mounted, since no answer will come. Listens from mount to
  * unmount, and subscribes again when the value of `serverURL`, `depth` or `apiRoute`
  * changes. Never throws: a bad `serverURL` or `apiRoute` in the admin goes to `onError`, or
- * `console.error` without one, and nothing listens.
+ * `console.error` without one, once per mount, and nothing listens.
  */
 export function useLivePreview<T extends Doc>(
   options: UseLivePreviewOptions<T>,
@@ -70,10 +70,12 @@ export function useLivePreview<T extends Doc>(
   });
 
   // Only an answer for this document: a router that keeps the component mounted passes the
-  // next document's `initialData`. A global has no id on either side.
+  // next document's `initialData`. With no id in `initialData` (a global before its first
+  // save, or a query that leaves `id` out) there's nothing to compare.
   const live = computed(() => {
     const m = merged.value;
-    return m && m.id === toValue(options.initialData).id ? m : undefined;
+    const id = toValue(options.initialData).id;
+    return m && (id === undefined || m.id === id) ? m : undefined;
   });
   return {
     data: computed(() => live.value ?? toValue(options.initialData)),

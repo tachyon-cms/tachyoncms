@@ -192,6 +192,20 @@ for (const name of ["react", "vue"]) {
       await expect(site.locator("#loading")).toHaveText("true");
     });
 
+    test("shows every answer when initialData has no id", async ({ page }) => {
+      const { site, post } = await open(page, name);
+      // A global before its first save, or a query that leaves `id` out.
+      const { id: _, ...noId } = STORED;
+      await set(page, name, { initialData: { ...noId, title: "No id" } });
+      await expect(site.locator("#title")).toHaveText("No id");
+      await expect(site.locator("#loading")).toHaveText("true");
+      await post(token("tcp_good_1"));
+      // The answer carries the stored id, p1.
+      await post(change({ title: "Live without an id" }));
+      await expect(site.locator("#title")).toHaveText("Live without an id");
+      await expect(site.locator("#loading")).toHaveText("false");
+    });
+
     test("doesn't subscribe again when an option's value stays the same", async ({ page }) => {
       await open(page, name);
       await expect.poll(() => readies(page)).toBe(1);
@@ -223,6 +237,15 @@ for (const name of ["react", "vue"]) {
         .poll(() => siteFrame(page, name).evaluate(() => (window as any).reported as string[]))
         .toEqual([expect.stringContaining("apiRoute must be a path")]);
       await expect(site.locator("#title")).toHaveText("Stored title");
+      expect(errors).toHaveLength(name === "react" ? 2 : 1);
+
+      // Fixing the option listens again: loading until an answer, then the answer.
+      await set(page, name, { apiRoute: "/api" });
+      await expect(site.locator("#loading")).toHaveText("true");
+      await post(token("tcp_good_2"));
+      await post(change({ title: "Recovered" }));
+      await expect(site.locator("#title")).toHaveText("Recovered");
+      await expect(site.locator("#loading")).toHaveText("false");
       expect(errors).toHaveLength(name === "react" ? 2 : 1);
     });
 
