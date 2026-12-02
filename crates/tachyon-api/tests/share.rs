@@ -63,14 +63,14 @@ fn posts(access: Option<Value>) -> Value {
     schema
 }
 
-/// `posts`, `pages` (drafts, no share URL), `tokenless` (drafts, a share URL without
+/// `posts`, `pages` (drafts, folders, no share URL), `tokenless` (drafts, a share URL without
 /// `{token}`), `notes` (no drafts), the `home` global (drafts, a share URL) and the `plain`
 /// global (no drafts); an Editor, an Author and a Viewer. The Admin's app.
 async fn shared(pool: &PgPool) -> Router {
     let setup = admin_app(pool.clone()).await;
     for schema in [
         posts(None),
-        json!({"slug": "pages", "versions": {"drafts": true},
+        json!({"slug": "pages", "versions": {"drafts": true}, "folders": true,
                "admin": {"preview": {"url": "/pg/{path}"}},
                "fields": [{"name": "path", "type": "text"}]}),
         json!({"slug": "tokenless", "versions": {"drafts": true},
@@ -277,7 +277,8 @@ async fn sharing_refuses_what_it_cant_share(pool: PgPool) {
     let me = ok(&admin, "GET", "/api/auth/me", None).await;
     let uri = format!("/api/users/{}/share", me["id"].as_str().unwrap());
     assert_problem(&call(&admin, "POST", &uri, None).await, 404);
-    let uri = format!("/api/folders/{}/share", Uuid::now_v7());
+    let folder = ok(&admin, "POST", "/api/folders", Some(json!({"name": "F"}))).await;
+    let uri = format!("/api/folders/{}/share", folder["id"].as_str().unwrap());
     assert_problem(&call(&admin, "POST", &uri, None).await, 404);
 
     // A global never saved has nothing to share; once saved, it does.
