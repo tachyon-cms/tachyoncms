@@ -45,12 +45,13 @@ fn session_user(principal: &Principal) -> Result<&tachyon_db::auth::Identity, Ap
         Principal::Key { .. } => Err(ApiError::Forbidden(
             "Manage API keys from a signed-in session, not with another key.".into(),
         )),
+        Principal::Preview { .. } => Err(super::principal::preview_refused()),
         Principal::Anonymous => Err(ApiError::Unauthorized("Sign in first.".into())),
     }
 }
 
 /// A fresh prefix (shown, to tell keys apart) and secret (shown once).
-fn new_secret() -> (String, String) {
+pub(crate) fn new_secret() -> (String, String) {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let bytes: [u8; 8] = rand::random();
     let prefix = bytes

@@ -610,7 +610,9 @@ impl Access {
     fn by_role_in(&self, action: Action, slug: &str, scoped: bool) -> Decision {
         match &self.principal {
             Principal::Anonymous => decide_anonymous(action),
-            Principal::User { identity, .. } => decide(&identity.abilities, None, action, slug),
+            Principal::User { identity, .. } | Principal::Preview { identity, .. } => {
+                decide(&identity.abilities, None, action, slug)
+            }
             Principal::Key {
                 identity, scopes, ..
             } => decide(&identity.abilities, scoped.then_some(scopes), action, slug),
@@ -987,6 +989,12 @@ impl Access {
             .collect()
     }
 
+    /// Whether the caller is a preview token, which reads its one document and nothing
+    /// that links to it.
+    pub(crate) fn is_preview(&self) -> bool {
+        matches!(self.principal, Principal::Preview { .. })
+    }
+
     /// Whether the caller is an Admin whose credential no key scope narrows: a session, or
     /// a key with the `admin` scope. Only they may see everything, such as how many
     /// documents link to one.
@@ -994,6 +1002,7 @@ impl Access {
         self.caller().admin
             && match &self.principal {
                 Principal::Key { scopes, .. } => scopes.contains(&Scope::Admin),
+                Principal::Preview { .. } => false,
                 _ => true,
             }
     }

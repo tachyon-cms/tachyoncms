@@ -448,7 +448,7 @@ An Author's "own" means documents they created, which no global is. Each right t
 
 Since every write to a collection with drafts lands on the draft, changing or deleting a document needs `readDrafts` as well as `update` or `delete`. Creating one doesn't, though if you can't read the draft you just made, the answer holds only its `id`. If you can read what's published but not the draft, a write is a 403: you already know the document exists. If you can read neither, it's a 404, like any document you can't read.
 
-API keys have a third kind of scope. `posts:read` reads what's published and nothing else. `posts:write` adds drafts, versions, restoring and the trash, but it can't publish. That takes `posts:publish` (or `*:publish`, or `admin`), which can publish, unpublish and schedule, and nothing more: no reading, no writing. It checks what it publishes with its owner's rights, and its answers hold only the document's `id`. A deploy script that only ever presses the button is what it's for.
+API keys have a third kind of scope. `posts:read` reads what's published and nothing else. `posts:write` adds drafts, versions, restoring and the trash, but it can't publish. That takes `posts:publish` (or `*:publish`, or `admin`), which can publish, unpublish and schedule, and nothing more: no reading, no writing. It checks what it publishes with its owner's rights, and its answers hold only the document's `id`. A deploy script that only ever presses the button is what it's for. Then there's `posts:read:drafts` (or `*:read:drafts`), which reads drafts as well as what's published. That covers what comes with a draft, too: its files, its schedule, and the diff between it and what's published. Nothing past that, though: no versions, no writes. Give it to your site's server so it can show previews without holding a key that could change anything.
 
 `GET /api/access` answers `readDrafts` and `publish` for each collection and global with drafts, and `readVersions` for each with versions, as `true`, `false` or `"conditional"`, like every other answer there. Its `update` and `delete` follow the draft rule too. Where you can't read the drafts, they're `false`. Where a `readDrafts` rule lets only some through, or you may read only your own, they're `"conditional"`.
 
@@ -460,7 +460,7 @@ A draft is only half reviewed until you've seen it on the page. Tell the schema 
 
 ```json
 "admin": {
-  "preview": {"url": "/preview/{slug}"},
+  "preview": {"url": "/preview/{slug}?token={token}"},
   "livePreview": {
     "url": "/{slug}",
     "breakpoints": [{"name": "mobile", "label": "Mobile", "width": 375, "height": 667}]
@@ -477,18 +477,34 @@ site_url = "https://www.example.com"   # a path is kept: https://example.com/sit
 
 One `site_url` serves every collection on a server. `[live_preview]` can also hold a default `url` and `breakpoints` for the `collections` and `globals` it lists, and a schema's own `livePreview` wins key by key. List a slug that doesn't exist and the server starts anyway, with a warning: the defaults apply once you make it.
 
-A placeholder is `{id}`, `{collection}`, `{locale}` (empty until localization arrives) or a top-level text or slug field. Each value is percent-encoded as one segment, so `about/team` becomes `about%2Fteam`. A value that would fill in as `.` or `..`, on its own or next to a dot or another placeholder, gives no URL at all, since a browser would read it as a step up the path. `{collection}` and `{locale}` always mean the slug and the locale, so a template can't use them in a collection with a field of that name; rename the field to put it in a URL.
+A placeholder is `{id}`, `{collection}`, `{locale}` (empty until localization arrives), `{token}` (in `preview.url` only, more on that below) or a top-level text or slug field. Each value is percent-encoded as one segment, so `about/team` becomes `about%2Fteam`. A value that would fill in as `.` or `..`, on its own or next to a dot or another placeholder, gives no URL at all, since a browser would read it as a step up the path. `{collection}` and `{locale}` always mean the slug and the locale, so a template can't use them in a collection with a field of that name; rename the field to put it in a URL.
 
-The schema is refused when you save it if a template doesn't start with `/`, leaves a `{` open, holds a space, a control character or `\`, or has a `.` or `..` segment. `{token}` is refused for now too, until preview tokens land. Breakpoints come 1 to 20 at a time, each with a unique `name`, a `label`, and a `width` and `height` from 1 to 10000 pixels.
+The schema is refused when you save it if a template doesn't start with `/`, leaves a `{` open, holds a space, a control character or `\`, or has a `.` or `..` segment, and so is `{token}` anywhere but `preview.url`. Breakpoints come 1 to 20 at a time, each with a unique `name`, a `label`, and a `width` and `height` from 1 to 10000 pixels.
 
 `POST /api/posts/{id}/preview` (or `/api/globals/{slug}/preview`) answers with the filled URLs, from the draft:
 
 ```json
-{"preview": "https://www.example.com/preview/hello",
- "livePreview": {"url": "https://www.example.com/hello", "breakpoints": [...]}}
+{"preview": "https://www.example.com/preview/hello?token=tcp_...",
+ "livePreview": {"url": "https://www.example.com/hello", "breakpoints": [...],
+                 "token": "tcp_...", "expiresAt": "2026-12-01T17:10:00Z"}}
 ```
 
-A URL whose placeholder has no value is `null`, and so is a default naming a field this collection doesn't have. Only someone signed in may ask, and only for a draft they can read (what's published, in a collection without drafts). An API key gets a 403. Without a `site_url` it's a 409.
+A URL whose placeholder has no value is `null`, and so is a default naming a field this collection doesn't have. Only someone signed in may ask, and only for a draft they can read (what's published, in a collection without drafts). An API key or a preview token gets a 403. Without a `site_url` it's a 409.
+
+Your site can't read a draft on its own, and that's what `{token}` is for. Each answer fills it with a fresh preview token that reads this one document:
+
+```bash
+curl 'localhost:3000/api/posts/0196f0b2-...?draft=true&depth=1' \
+  -H "authorization: Bearer tcp_..."
+```
+
+That's the whole of it: a `GET` of that document (or that global), at the ID it was minted for, with `draft` and `depth`. Join fields come back unfilled, since the pages that link to this one aren't the token's to read. Another document, a list, a write, or any other query parameter (`select`, `populate`, `joins`, `format` and the rest) is a 403. It lasts five minutes, and anyone holding the link can use it until then, so have your preview route spend it straight away: read the draft once to check the editor may see it, set your own draft-mode cookie, and redirect. After that, your server reads drafts with its own `posts:read:drafts` key.
+
+Mind `depth`, though. It fills in what the document links to, drafts included, and it reads them with your rights, not the site's, so a field only you may see comes back too. Leave it out and you get the default depth. A link can leak, so pass `depth=0` on that check read unless you need the linked documents. And the file URLs in a populated answer are a 403 for the token, so fetch draft files with your server's `read:drafts` key instead.
+
+`livePreview.token` is a second kind, for live preview's own route, which isn't here yet; until it is, it reads nothing at all. It lasts ten minutes. Send `{"rotate": true}` as the body and the answer is just a fresh one, `{"livePreview": {"token": "tcp_...", "expiresAt": "..."}}`, with no new read token minted. Each token is `null` when there's no URL to use it with, and so is the rotate answer's `livePreview`: `{"livePreview": null}`.
+
+A token belongs to the session that asked for it. Sign out, end that session, leave it idle too long, change your password or have your account deleted, and its tokens stop working. They read with your rights as they are at that moment, too, so losing `readDrafts` stops them at once. Only a hash of each one is stored.
 
 #### Also changed since v0.2.0
 
