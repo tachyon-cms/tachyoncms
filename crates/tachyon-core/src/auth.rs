@@ -81,6 +81,8 @@ pub enum Scope {
     Write(String),
     /// `posts:publish`: publish and unpublish, and nothing else.
     Publish(String),
+    /// `posts:share`: read drafts and manage share links, and nothing more.
+    Share(String),
     /// Schemas, users and roles.
     Admin,
 }
@@ -93,7 +95,7 @@ pub fn parse_scopes(scopes: &[String]) -> Result<Vec<Scope>, String> {
     scopes
         .iter()
         .map(|s| {
-            let bad = || format!("`{s}` isn't a scope; use collection:read, collection:read:drafts, collection:write, collection:publish (or * for every collection) or admin");
+            let bad = || format!("`{s}` isn't a scope; use collection:read, collection:read:drafts, collection:write, collection:publish, collection:share (or * for every collection) or admin");
             if s == "admin" {
                 return Ok(Scope::Admin);
             }
@@ -109,6 +111,7 @@ pub fn parse_scopes(scopes: &[String]) -> Result<Vec<Scope>, String> {
                 (true, "read:drafts") => Ok(Scope::ReadDrafts(collection.to_owned())),
                 (true, "write") => Ok(Scope::Write(collection.to_owned())),
                 (true, "publish") => Ok(Scope::Publish(collection.to_owned())),
+                (true, "share") => Ok(Scope::Share(collection.to_owned())),
                 _ => Err(bad()),
             }
         })
@@ -207,6 +210,8 @@ fn scope_allows(scope: &Scope, action: Action, collection: &str) -> bool {
         (Scope::Write(c), _) => covers(c),
         (Scope::Publish(c), Action::Publish) => covers(c),
         (Scope::Publish(_), _) => false,
+        (Scope::Share(c), Action::Read | Action::ReadDrafts) => covers(c),
+        (Scope::Share(_), _) => false,
     }
 }
 
@@ -565,5 +570,46 @@ mod tests {
             decide(&role("viewer"), Some(&key), ReadDrafts, "posts"),
             Decision::Deny
         );
+    }
+
+    #[test]
+    fn share_scope_reads_drafts_and_nothing_more() {
+        use Action::*;
+        let roles = builtin_roles();
+        let admin = roles
+            .iter()
+            .find(|(s, _, _)| *s == "admin")
+            .unwrap()
+            .2
+            .clone();
+        let scopes = |v: &[&str]| parse_scopes(&owned(v)).unwrap();
+        assert_eq!(
+            scopes(&["posts:share", "*:share"]),
+            vec![Scope::Share("posts".into()), Scope::Share("*".into())]
+        );
+        for bad in ["posts:shares", "admin:share"] {
+            assert!(parse_scopes(&owned(&[bad])).is_err(), "{bad}");
+        }
+        let key = scopes(&["posts:share"]);
+        for a in [Read, ReadDrafts] {
+            assert_eq!(decide(&admin, Some(&key), a, "posts"), Decision::Allow);
+            assert_eq!(decide(&admin, Some(&key), a, "pages"), Decision::Deny);
+        }
+        for a in [
+            ReadVersions,
+            Create,
+            Update,
+            Delete,
+            UpdateGlobal,
+            Publish,
+            Schemas,
+            Users,
+        ] {
+            assert_eq!(
+                decide(&admin, Some(&key), a, "posts"),
+                Decision::Deny,
+                "{a:?}"
+            );
+        }
     }
 }
