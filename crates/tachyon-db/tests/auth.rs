@@ -603,6 +603,198 @@ async fn the_preview_sweep_passes_over_a_token_a_mint_holds(pool: PgPool) {
     held.rollback().await.unwrap();
 }
 
+/// A `share` row for `doc` of `collection`, minted by `user` (through `key` when set),
+/// ending `expires` from now (an interval, so `-1 second` is already over).
+async fn share_row(
+    pool: &PgPool,
+    user: Uuid,
+    key: Option<Uuid>,
+    doc: Uuid,
+    collection: Uuid,
+    prefix: &str,
+    expires: &str,
+) {
+    sqlx::query(
+        "INSERT INTO preview_tokens
+           (id, tenant_id, user_id, api_key_id, scope, collection_id, document_id, prefix,
+            token_hash, expires_at)
+         VALUES ($1, $2, $3, $4, 'share', $5, $6, $7, 'h', now() + $8::interval)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(user)
+    .bind(key)
+    .bind(collection)
+    .bind(doc)
+    .bind(prefix)
+    .bind(expires)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn share_rows_have_no_session_and_others_need_one(pool: PgPool) {
+    let id = account(&pool, "ada@example.com", "admin").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    let insert =
+        |prefix: &'static str, scope: &'static str, session: Option<Uuid>, note: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO preview_tokens
+                   (id, tenant_id, session_id, user_id, scope, collection_id, document_id,
+                    prefix, token_hash, expires_at, note)
+                 VALUES ($1, $2, $3, $4, $5, $6, $4, $7, 'h', now() + interval '1 hour', $8)",
+                )
+                .bind(Uuid::now_v7())
+                .bind(tachyon_db::DEFAULT_TENANT)
+                .bind(session)
+                .bind(id)
+                .bind(scope)
+                .bind(users.id)
+                .bind(prefix)
+                .bind(note)
+                .execute(&pool)
+                .await
+                .map(|_| ())
+            }
+        };
+    let check = |r: Result<(), sqlx::Error>| match r {
+        Err(sqlx::Error::Database(e)) => e.constraint().map(str::to_owned),
+        r => panic!("expected a check violation, got {r:?}"),
+    };
+    assert_eq!(
+        check(insert("a", "share", Some(s), String::new()).await).as_deref(),
+        Some("preview_tokens_share_sessionless")
+    );
+    assert_eq!(
+        check(insert("b", "read", None, String::new()).await).as_deref(),
+        Some("preview_tokens_share_sessionless")
+    );
+    assert_eq!(
+        check(insert("c", "share", None, "x".repeat(201)).await).as_deref(),
+        Some("preview_tokens_note_check")
+    );
+    // The cap counts characters, not bytes.
+    insert("d", "share", None, "é".repeat(200)).await.unwrap();
+    assert_eq!(
+        check(insert("e", "bogus", Some(s), String::new()).await).as_deref(),
+        Some("preview_tokens_scope_check")
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_share_link_is_found_only_while_everything_behind_it_is_live(pool: PgPool) {
+    let ada = account(&pool, "ada@example.com", "editor").await;
+    let bob = account(&pool, "bob@example.com", "editor").await;
+    // The shared document is Bob's user document, so it and Ada's can be deleted apart.
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let c = users.id;
+    let scopes = vec!["posts:share".to_owned()];
+    let key = |user: Uuid, prefix: &'static str| {
+        let (pool, scopes) = (pool.clone(), scopes.clone());
+        async move {
+            auth::create_api_key(&pool, user, "site", prefix, b"k", &scopes, None)
+                .await
+                .unwrap()
+                .id
+        }
+    };
+    let found = |prefix: &'static str| {
+        let pool = pool.clone();
+        async move { auth::share_link_by_prefix(&pool, prefix).await.unwrap() }
+    };
+    let exec = |sql: &'static str| {
+        let pool = pool.clone();
+        async move { sqlx::query(sql).execute(&pool).await.unwrap() }
+    };
+
+    share_row(&pool, ada, None, bob, c, "live0001", "1 hour").await;
+    let (token, hash, who) = found("live0001").await.unwrap();
+    assert_eq!(token.scope, PreviewScope::Share);
+    assert_eq!((token.collection_id, token.document_id), (c, bob));
+    assert_eq!((token.api_key_id, token.key_scopes), (None, None));
+    assert_eq!(hash, b"h");
+    assert_eq!(who.user_id, ada);
+    assert_eq!(who.role, "editor");
+
+    let k = key(ada, "keyada01").await;
+    share_row(&pool, ada, Some(k), bob, c, "keyed001", "1 hour").await;
+    let (token, _, _) = found("keyed001").await.unwrap();
+    assert_eq!(token.api_key_id, Some(k));
+    assert_eq!(token.key_scopes, Some(scopes.clone()));
+
+    // Each of these ends the link.
+    share_row(&pool, ada, None, bob, c, "expired1", "-1 second").await;
+    assert!(found("expired1").await.is_none());
+    let k2 = key(ada, "keyada02").await;
+    share_row(&pool, ada, Some(k2), bob, c, "revoked1", "1 hour").await;
+    assert!(auth::revoke_api_key(&pool, ada, k2).await.unwrap());
+    assert!(found("revoked1").await.is_none());
+    let k3 = key(ada, "keyada03").await;
+    share_row(&pool, ada, Some(k3), bob, c, "keyexp01", "1 hour").await;
+    exec("UPDATE api_keys SET expires_at = now() - interval '1 second' WHERE prefix = 'keyada03'")
+        .await;
+    assert!(found("keyexp01").await.is_none());
+    let kb = key(bob, "keybob01").await;
+    share_row(&pool, ada, Some(kb), bob, c, "otherkey", "1 hour").await;
+    assert!(found("otherkey").await.is_none());
+
+    // Neither lookup finds the other's rows.
+    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    auth::create_preview_token(
+        &pool,
+        s,
+        ada,
+        PreviewScope::Read,
+        c,
+        bob,
+        "read0001",
+        b"h",
+        Duration::from_secs(300),
+    )
+    .await
+    .unwrap();
+    assert!(found("read0001").await.is_none());
+    assert!(
+        auth::preview_token_by_prefix(&pool, "read0001", &limits())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        auth::preview_token_by_prefix(&pool, "live0001", &limits())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // The shared document gone, then the minter's.
+    let trash = |id: Uuid, at: Option<&'static str>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE documents SET deleted_at = $2::timestamptz WHERE id = $1")
+                .bind(id)
+                .bind(at)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    trash(bob, Some("now")).await;
+    assert!(found("live0001").await.is_none());
+    trash(bob, None).await;
+    assert!(found("live0001").await.is_some());
+    trash(ada, Some("now")).await;
+    assert!(found("live0001").await.is_none());
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_session_sweep_finds_ended_sessions_by_index(pool: PgPool) {
     let mut conn = pool.acquire().await.unwrap();

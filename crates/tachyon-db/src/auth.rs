@@ -143,20 +143,24 @@ pub struct KeyRow {
 }
 
 /// What a preview token reaches: `scope` on one document. A global's `document_id` is its
-/// collection's ID.
+/// collection's ID. A share link minted through a key carries the key and its scopes as
+/// they are now; any other token has neither.
 #[derive(Debug, Clone)]
 pub struct PreviewToken {
     pub scope: PreviewScope,
     pub collection_id: Uuid,
     pub document_id: Uuid,
+    pub api_key_id: Option<Uuid>,
+    pub key_scopes: Option<Vec<String>>,
 }
 
 /// A preview token's kind: `read`, the site's GETs of the document; `populate`, live
-/// preview of it.
+/// preview of it; `share`, a link to its draft for someone with no account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewScope {
     Read,
     Populate,
+    Share,
 }
 
 impl PreviewScope {
@@ -164,6 +168,7 @@ impl PreviewScope {
         match self {
             Self::Read => "read",
             Self::Populate => "populate",
+            Self::Share => "share",
         }
     }
 
@@ -172,6 +177,7 @@ impl PreviewScope {
         match s {
             "read" => Some(Self::Read),
             "populate" => Some(Self::Populate),
+            "share" => Some(Self::Share),
             _ => None,
         }
     }
@@ -1220,8 +1226,8 @@ pub async fn preview_token_by_prefix(
            JOIN accounts a ON a.user_id = s.user_id
            JOIN roles r ON r.tenant_id = a.tenant_id AND r.slug = a.role
            JOIN documents d ON d.id = s.user_id AND d.deleted_at IS NULL
-           WHERE t.prefix = $1 AND t.tenant_id = $2 AND t.expires_at > now()
-             AND s.tenant_id = $2 AND s.expires_at > now()
+           WHERE t.prefix = $1 AND t.tenant_id = $2 AND t.scope <> 'share'
+             AND t.expires_at > now() AND s.tenant_id = $2 AND s.expires_at > now()
              AND s.last_seen_at > now() - make_interval(secs => $3)"#,
         prefix,
         DEFAULT_TENANT,
@@ -1240,6 +1246,53 @@ pub async fn preview_token_by_prefix(
         scope,
         collection_id: row.collection_id,
         document_id: row.document_id,
+        api_key_id: None,
+        key_scopes: None,
+    };
+    let identity = Identity {
+        user_id: row.user_id,
+        role: row.role,
+        abilities: abilities(row.abilities)?,
+    };
+    Ok(Some((token, row.token_hash, identity)))
+}
+
+/// A live share link by its prefix: unexpired, its minter's account and the shared
+/// document live, and the key it was minted through, if any, unrevoked and unexpired.
+/// With the hash to check its secret against, and who minted it.
+pub async fn share_link_by_prefix(
+    pool: &PgPool,
+    prefix: &str,
+) -> Result<Option<(PreviewToken, Vec<u8>, Identity)>, DbError> {
+    let Some(row) = sqlx::query!(
+        r#"SELECT t.collection_id, t.document_id, t.token_hash, t.user_id, t.api_key_id,
+                  k.scopes AS "key_scopes?", a.role, r.abilities
+           FROM preview_tokens t
+           JOIN accounts a ON a.tenant_id = t.tenant_id AND a.user_id = t.user_id
+           JOIN roles r ON r.tenant_id = a.tenant_id AND r.slug = a.role
+           JOIN documents u ON u.id = t.user_id AND u.deleted_at IS NULL
+           JOIN documents d ON d.id = t.document_id AND d.collection_id = t.collection_id
+                           AND d.deleted_at IS NULL
+           LEFT JOIN api_keys k ON k.id = t.api_key_id AND k.user_id = t.user_id
+           WHERE t.prefix = $1 AND t.tenant_id = $2 AND t.scope = 'share'
+             AND t.expires_at > now()
+             AND (t.api_key_id IS NULL
+                  OR (k.id IS NOT NULL AND k.revoked_at IS NULL
+                      AND (k.expires_at IS NULL OR k.expires_at > now())))"#,
+        prefix,
+        DEFAULT_TENANT,
+    )
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let token = PreviewToken {
+        scope: PreviewScope::Share,
+        collection_id: row.collection_id,
+        document_id: row.document_id,
+        api_key_id: row.api_key_id,
+        key_scopes: row.key_scopes,
     };
     let identity = Identity {
         user_id: row.user_id,

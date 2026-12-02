@@ -122,6 +122,12 @@ async fn mint(
     let ttl = match scope {
         PreviewScope::Read => READ_TTL,
         PreviewScope::Populate => POPULATE_TTL,
+        // Share links have no session, so this session-bound mint never makes one.
+        PreviewScope::Share => {
+            return Err(ApiError::Internal(
+                "a share link isn't minted for a session".into(),
+            ));
+        }
     };
     // A prefix collision is very unlikely (36^8), but a fresh draw is cheaper than a 500.
     for _ in 0..3 {

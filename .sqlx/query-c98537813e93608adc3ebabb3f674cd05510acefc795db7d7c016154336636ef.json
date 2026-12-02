@@ -1,0 +1,113 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.collection_id, t.document_id, t.token_hash, t.user_id, t.api_key_id,\n                  k.scopes AS \"key_scopes?\", a.role, r.abilities\n           FROM preview_tokens t\n           JOIN accounts a ON a.tenant_id = t.tenant_id AND a.user_id = t.user_id\n           JOIN roles r ON r.tenant_id = a.tenant_id AND r.slug = a.role\n           JOIN documents u ON u.id = t.user_id AND u.deleted_at IS NULL\n           JOIN documents d ON d.id = t.document_id AND d.collection_id = t.collection_id\n                           AND d.deleted_at IS NULL\n           LEFT JOIN api_keys k ON k.id = t.api_key_id AND k.user_id = t.user_id\n           WHERE t.prefix = $1 AND t.tenant_id = $2 AND t.scope = 'share'\n             AND t.expires_at > now()\n             AND (t.api_key_id IS NULL\n                  OR (k.id IS NOT NULL AND k.revoked_at IS NULL\n                      AND (k.expires_at IS NULL OR k.expires_at > now())))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "collection_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "preview_tokens",
+            "name": "collection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "document_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "preview_tokens",
+            "name": "document_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "token_hash",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "preview_tokens",
+            "name": "token_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "user_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "preview_tokens",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "api_key_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "preview_tokens",
+            "name": "api_key_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "key_scopes?",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "api_keys",
+            "name": "scopes"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "accounts",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "abilities",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "roles",
+            "name": "abilities"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "c98537813e93608adc3ebabb3f674cd05510acefc795db7d7c016154336636ef"
+}

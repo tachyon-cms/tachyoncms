@@ -174,6 +174,8 @@ async fn preview_allows(state: &AppState, token: &PreviewToken, parts: &mut Part
             &["draft", "depth"],
         ),
         PreviewScope::Populate => (Method::POST, crate::preview::LIVE_ROUTES, &[]),
+        // Nothing yet: share links get their own allowlist with their routes.
+        PreviewScope::Share => return false,
     };
     if parts.method != method {
         return false;
