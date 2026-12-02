@@ -557,7 +557,12 @@ pub(crate) fn read_params(
         depth: depth(&params)?,
         select: select(&params, &access.readable_fields(c), c.schema.drafts())?,
         populate: populate(&params, access)?,
-        joins: joins(&params, c, access)?,
+        // A preview token's read fills no joins: they'd show documents beyond its one.
+        joins: if access.is_preview() {
+            Joins::Off
+        } else {
+            joins(&params, c, access)?
+        },
         format: format(&params)?,
     })
 }

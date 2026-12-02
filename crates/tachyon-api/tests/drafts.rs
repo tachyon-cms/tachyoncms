@@ -170,6 +170,77 @@ async fn drafts_are_private_until_published(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_read_drafts_key_reads_drafts_and_nothing_more(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let id = id_of(
+        &ok(
+            &admin,
+            "POST",
+            "/api/posts",
+            Some(json!({"title": "Secret"})),
+        )
+        .await,
+    );
+    let key = ok(
+        &admin,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "site", "scopes": ["posts:read:drafts"]})),
+    )
+    .await["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let one = format!("/api/posts/{id}");
+    for uri in [format!("{one}?draft=true"), "/api/posts?draft=true".into()] {
+        let res = with_key(&anon, &key, &uri).await;
+        assert_eq!(res.status, 200, "{uri}: {}", res.json);
+    }
+    assert_eq!(
+        with_key(&anon, &key, &format!("{one}?draft=true"))
+            .await
+            .json["title"],
+        "Secret"
+    );
+    // Drafts' own reads, each gated on `readDrafts`: the schedule, and the diff of the
+    // draft against what's published. Their files are pinned in `files.rs`.
+    publish(&pool, &id).await;
+    for uri in [
+        format!("{one}/schedule"),
+        format!("{one}/diff?from=draft&to=published"),
+    ] {
+        let res = with_key(&anon, &key, &uri).await;
+        assert_eq!(res.status, 200, "{uri}: {}", res.json);
+    }
+    let vid: Uuid = sqlx::query_scalar("SELECT id FROM versions WHERE document_id = $1")
+        .bind(id.parse::<Uuid>().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // No versions, no other collection, no writes, no publishing.
+    for uri in [
+        format!("{one}/versions"),
+        format!("{one}/diff?from={vid}&to=published"),
+        "/api/notes".into(),
+    ] {
+        assert_problem(&with_key(&anon, &key, &uri).await, 403);
+    }
+    for (method, uri, body) in [
+        ("PATCH", one.clone(), Some(r#"{"title": "x"}"#)),
+        ("DELETE", one.clone(), None),
+        ("POST", "/api/posts".into(), Some(r#"{"title": "x"}"#)),
+        ("POST", format!("{one}/publish"), None),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header("authorization", format!("Bearer {key}"));
+        assert_problem(&send_with(&anon, req, body).await, 403);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn draft_saves_skip_required(pool: PgPool) {
     let admin = blog(&pool).await;
     let res = call(&admin, "POST", "/api/posts", Some(json!({}))).await;

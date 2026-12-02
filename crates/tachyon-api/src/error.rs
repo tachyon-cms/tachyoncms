@@ -94,7 +94,10 @@ impl From<DbError> for ApiError {
             // A write into a collection that went after this server last loaded it, before
             // its reload: missing, as for any collection it doesn't know.
             DbError::Sqlx(sqlx::Error::Database(e))
-                if e.constraint() == Some("documents_collection_fkey") =>
+                if matches!(
+                    e.constraint(),
+                    Some("documents_collection_fkey" | "preview_tokens_collection_id_fkey")
+                ) =>
             {
                 Self::NotFound
             }

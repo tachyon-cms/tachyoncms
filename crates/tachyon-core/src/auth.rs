@@ -73,6 +73,9 @@ pub fn builtin_roles() -> [(&'static str, &'static str, Abilities); 4] {
 pub enum Scope {
     /// `posts:read`, or `*:read` for every collection.
     Read(String),
+    /// `posts:read:drafts`: reading, drafts too, and nothing more; for a site's server
+    /// showing previews.
+    ReadDrafts(String),
     /// `posts:write`: create, change and delete, which includes reading, drafts and
     /// versions too. Not publishing.
     Write(String),
@@ -90,7 +93,7 @@ pub fn parse_scopes(scopes: &[String]) -> Result<Vec<Scope>, String> {
     scopes
         .iter()
         .map(|s| {
-            let bad = || format!("`{s}` isn't a scope; use collection:read, collection:write, collection:publish (or * for every collection) or admin");
+            let bad = || format!("`{s}` isn't a scope; use collection:read, collection:read:drafts, collection:write, collection:publish (or * for every collection) or admin");
             if s == "admin" {
                 return Ok(Scope::Admin);
             }
@@ -103,6 +106,7 @@ pub fn parse_scopes(scopes: &[String]) -> Result<Vec<Scope>, String> {
                     && collection.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
             match (valid, verb) {
                 (true, "read") => Ok(Scope::Read(collection.to_owned())),
+                (true, "read:drafts") => Ok(Scope::ReadDrafts(collection.to_owned())),
                 (true, "write") => Ok(Scope::Write(collection.to_owned())),
                 (true, "publish") => Ok(Scope::Publish(collection.to_owned())),
                 _ => Err(bad()),
@@ -197,6 +201,8 @@ fn scope_allows(scope: &Scope, action: Action, collection: &str) -> bool {
         (_, Action::Schemas | Action::Users) => false,
         (Scope::Read(c), Action::Read) => covers(c),
         (Scope::Read(_), _) => false,
+        (Scope::ReadDrafts(c), Action::Read | Action::ReadDrafts) => covers(c),
+        (Scope::ReadDrafts(_), _) => false,
         (Scope::Write(_), Action::Publish) => false,
         (Scope::Write(c), _) => covers(c),
         (Scope::Publish(c), Action::Publish) => covers(c),
@@ -507,5 +513,57 @@ mod tests {
         for action in [Publish, Update] {
             assert_eq!(decide(&admin, Some(&all), action, "posts"), Decision::Allow);
         }
+    }
+
+    #[test]
+    fn read_drafts_scope_reads_drafts_and_nothing_more() {
+        use Action::*;
+        let roles = builtin_roles();
+        let role = |slug: &str| roles.iter().find(|(s, _, _)| *s == slug).unwrap().2.clone();
+        let scopes = |v: &[&str]| parse_scopes(&owned(v)).unwrap();
+        assert_eq!(
+            scopes(&["posts:read:drafts", "*:read:drafts"]),
+            vec![
+                Scope::ReadDrafts("posts".into()),
+                Scope::ReadDrafts("*".into())
+            ]
+        );
+        for bad in ["posts:drafts", "posts:read:draft", "admin:read:drafts"] {
+            assert!(parse_scopes(&owned(&[bad])).is_err(), "{bad}");
+        }
+        let key = scopes(&["posts:read:drafts"]);
+        for action in [Read, ReadDrafts] {
+            assert_eq!(
+                decide(&role("admin"), Some(&key), action, "posts"),
+                Decision::Allow,
+                "{action:?}"
+            );
+            assert_eq!(
+                decide(&role("admin"), Some(&key), action, "pages"),
+                Decision::Deny,
+                "{action:?}"
+            );
+        }
+        for action in [
+            ReadVersions,
+            Create,
+            Update,
+            Delete,
+            UpdateGlobal,
+            Publish,
+            Schemas,
+            Users,
+        ] {
+            assert_eq!(
+                decide(&role("admin"), Some(&key), action, "posts"),
+                Decision::Deny,
+                "{action:?}"
+            );
+        }
+        // Never more than its owner: a Viewer's key reads no drafts.
+        assert_eq!(
+            decide(&role("viewer"), Some(&key), ReadDrafts, "posts"),
+            Decision::Deny
+        );
     }
 }

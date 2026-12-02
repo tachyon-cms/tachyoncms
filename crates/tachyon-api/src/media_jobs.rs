@@ -1089,8 +1089,8 @@ async fn complete(state: &AppState, job: &Job, forget: Option<Uuid>) -> Result<(
 }
 
 /// Queues the next sweep, then each failed cleanup still worth trying and each failed size
-/// walk still its collection's latest, and deletes sessions that have ended and
-/// wrong-password counts that have run out. The next run
+/// walk still its collection's latest, and deletes sessions that have ended, preview
+/// tokens that have expired and wrong-password counts that have run out. The next run
 /// is queued first, in its own transaction, so it's there whatever happens to this one's
 /// work, which is safe to repeat.
 pub(crate) async fn run_cleanup_sweep(state: &AppState, job: &Job) -> Result<(), JobError> {
@@ -1111,6 +1111,13 @@ pub(crate) async fn run_cleanup_sweep(state: &AppState, job: &Job) -> Result<(),
         Ok(sessions) => tracing::info!(sessions, "deleted sessions that had ended"),
         Err(error) => {
             tracing::error!(%error, "couldn't delete ended sessions; the next sweep tries in an hour");
+        }
+    }
+    match tachyon_db::auth::delete_expired_preview_tokens(&state.pool).await {
+        Ok(0) => {}
+        Ok(tokens) => tracing::info!(tokens, "deleted preview tokens that had expired"),
+        Err(error) => {
+            tracing::error!(%error, "couldn't delete expired preview tokens; the next sweep tries in an hour");
         }
     }
     match tachyon_db::auth::delete_old_failures(&state.pool, &limits).await {

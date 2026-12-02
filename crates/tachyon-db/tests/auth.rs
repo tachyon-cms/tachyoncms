@@ -3,7 +3,7 @@ use std::time::Duration;
 use sqlx::PgPool;
 use tachyon_core::auth::{Abilities, Content};
 use tachyon_db::DbError;
-use tachyon_db::auth::{self, Limits, NewAccount};
+use tachyon_db::auth::{self, Limits, NewAccount, PreviewScope};
 use uuid::Uuid;
 
 fn limits() -> Limits {
@@ -411,6 +411,196 @@ async fn sessions_expire_idle_and_absolute(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(left, [b"token-3".to_vec()]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn preview_tokens_are_swept_once_expired_and_go_with_keys(pool: PgPool) {
+    let id = account(&pool, "ada@example.com", "admin").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    let ttl = Duration::from_secs(300);
+    let mint = |prefix: &'static str| {
+        let pool = pool.clone();
+        async move {
+            auth::create_preview_token(
+                &pool,
+                s,
+                id,
+                PreviewScope::Read,
+                users.id,
+                id,
+                prefix,
+                b"h",
+                ttl,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    for prefix in ["live", "dead"] {
+        mint(prefix).await;
+    }
+    let found = |prefix: &'static str| {
+        let pool = pool.clone();
+        async move {
+            auth::preview_token_by_prefix(&pool, prefix, &limits())
+                .await
+                .unwrap()
+                .is_some()
+        }
+    };
+    sqlx::query(
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE prefix = 'dead'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(!found("dead").await);
+    assert_eq!(auth::delete_expired_preview_tokens(&pool).await.unwrap(), 1);
+    assert!(found("live").await);
+    // Minting one clears its session's expired ones without waiting for the sweep.
+    sqlx::query(
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE prefix = 'live'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    mint("next").await;
+    let left: Vec<String> = sqlx::query_scalar("SELECT prefix FROM preview_tokens")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, ["next"]);
+    // A scope this build doesn't know grants nothing.
+    sqlx::query("ALTER TABLE preview_tokens DROP CONSTRAINT preview_tokens_scope_check")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE preview_tokens SET scope = 'reed'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!found("next").await);
+    sqlx::query("UPDATE preview_tokens SET scope = 'read'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(found("next").await);
+    // Wherever a user's keys are revoked (a new password, a reset, a delete), so are these.
+    auth::revoke_api_keys(&pool, id).await.unwrap();
+    assert!(!found("next").await);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_preview_mint_keeps_a_session_to_its_newest_200(pool: PgPool) {
+    let id = account(&pool, "ada@example.com", "admin").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    for n in 0..201 {
+        auth::create_preview_token(
+            &pool,
+            s,
+            id,
+            PreviewScope::Populate,
+            users.id,
+            id,
+            &format!("p{n}"),
+            b"h",
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+    }
+    let left: Vec<String> = sqlx::query_scalar("SELECT prefix FROM preview_tokens ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 200);
+    assert_eq!(left[0], "p1", "the oldest went");
+    assert_eq!(left[199], "p200");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_preview_mint_for_an_ended_session_is_not_found(pool: PgPool) {
+    let id = account(&pool, "ada@example.com", "admin").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    let mint = |session: Uuid, collection: Uuid| {
+        let pool = pool.clone();
+        async move {
+            auth::create_preview_token(
+                &pool,
+                session,
+                id,
+                PreviewScope::Read,
+                collection,
+                id,
+                "p",
+                b"h",
+                Duration::from_secs(300),
+            )
+            .await
+        }
+    };
+    // As when the editor signs out while the mint is under way.
+    assert!(auth::revoke_session(&pool, id, s).await.unwrap());
+    assert!(matches!(mint(s, users.id).await, Err(DbError::NotFound)));
+    // A collection that went meanwhile is left for the API to answer as missing.
+    let s = auth::create_session(&pool, id, "hash", b"token2", &limits(), None, None)
+        .await
+        .unwrap();
+    let err = mint(s, Uuid::now_v7()).await.unwrap_err();
+    let DbError::Sqlx(sqlx::Error::Database(e)) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(e.constraint(), Some("preview_tokens_collection_id_fkey"));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_preview_sweep_passes_over_a_token_a_mint_holds(pool: PgPool) {
+    let id = account(&pool, "ada@example.com", "admin").await;
+    let users = auth::ensure_users_collection(&pool).await.unwrap();
+    let s = auth::create_session(&pool, id, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    for prefix in ["a", "b"] {
+        auth::create_preview_token(
+            &pool,
+            s,
+            id,
+            PreviewScope::Read,
+            users.id,
+            id,
+            prefix,
+            b"h",
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE preview_tokens SET expires_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // A mint holding a row, as its delete of the session's expired ones does.
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM preview_tokens WHERE prefix = 'a' FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let sweep = auth::delete_expired_preview_tokens(&pool);
+    let gone = tokio::time::timeout(Duration::from_secs(5), sweep)
+        .await
+        .expect("the sweep waited on a held row")
+        .unwrap();
+    assert_eq!(gone, 1);
+    held.rollback().await.unwrap();
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
