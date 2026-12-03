@@ -1407,6 +1407,40 @@ mod preflight {
         admin.close().await;
     }
 
+    /// A post linking a slug a rename frees for a new document is updated to the new one,
+    /// so it needs the update right even though it reads as unchanged before the run.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_link_to_a_slug_a_rename_frees_needs_update(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+        put(
+            dir.path(),
+            "posts/p.md",
+            "---\ntitle: P\nauthor: ann\n---\n",
+        );
+        assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+        let old = by_slug(&admin, "authors", "ann").await;
+        let old_id = old["id"].as_str().unwrap();
+        put(
+            dir.path(),
+            "authors/anna.md",
+            &format!("---\nid: {old_id}\nname: Ann\n---\n"),
+        );
+        put(dir.path(), "authors/ann.md", "---\nname: New Ann\n---\n");
+        let key = support::key(&admin, &["authors:write", "posts:read:drafts"]).await;
+
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(2), "{run:?}");
+        assert_eq!(
+            run.stderr, "posts: this key can't update; give it posts:write (or *:write)\n",
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before);
+        admin.close().await;
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn missing_rights_are_one_line_per_collection(pool: PgPool) {
         let (port, admin, _) = site(pool.clone()).await;

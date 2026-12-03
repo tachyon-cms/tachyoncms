@@ -218,7 +218,13 @@ pub async fn run(
         Job::Doc(m) => Some((&inputs[*n], m)),
         Job::Links { .. } => None,
     });
-    preflight(site, &Plan::of(site, docs, &ids), publish)?;
+    // A slug a rename frees may name a new document by the time a link to it is written:
+    // left out, a link to it reads as changed, so its update right is checked.
+    let settled: HashMap<Key, String> = (ids.iter())
+        .filter(|(k, _)| !freeing.contains_key(*k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    preflight(site, &Plan::of(site, docs, &settled), publish)?;
     if publish {
         out.note("! --publish: publishing comes in this branch's next commit");
     }
