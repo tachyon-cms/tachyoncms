@@ -3387,8 +3387,10 @@ mod pull_twins {
         );
         assert!(!d.join("posts/welcome.md").exists(), "{run:?}");
         assert!(d.join("posts/intro.json").is_file() && d.join("posts/welcome.json").is_file());
+        // Kept, and pointed at where its document went.
         assert_eq!(
-            run.stderr, "? posts/intro.md: also named intro; not written by pull, left as it is\n",
+            run.stderr,
+            "? posts/intro.md: now written as posts/welcome.json; delete the old file\n",
             "{run:?}"
         );
         // Linked, not removed: the link itself and what it points at both stay.
@@ -3494,6 +3496,38 @@ mod pull_twins {
         assert_eq!(
             lines,
             ["? posts/old.md: its document failed to write this run; left as it is"],
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_twin_of_a_renamed_slug_says_where_it_went(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        let x = create(&admin, json!({"title": "X", "slug": "old-slug"})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mine = format!("---\nid: {x}\nslug: old-slug\ntitle: X\n---\n");
+        put(d, "posts/old-slug.md", &mine);
+        // X moves to new-slug, and Y takes old-slug.
+        let (status, res) = admin
+            .send(
+                Method::PATCH,
+                &format!("/api/posts/{x}"),
+                Some(json!({"slug": "new-slug"})),
+            )
+            .await;
+        assert_eq!(status, 200, "{res}");
+        create(&admin, json!({"title": "Y", "slug": "old-slug"})).await;
+        let run = pull(port, &key, d, &["--collection", "posts"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            std::fs::read_to_string(d.join("posts/old-slug.md")).unwrap(),
+            mine
+        );
+        assert_eq!(
+            run.stderr,
+            "? posts/old-slug.md: now written as posts/new-slug.json; delete the old file\n",
             "{run:?}"
         );
         admin.close().await;

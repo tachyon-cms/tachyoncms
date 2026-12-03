@@ -70,8 +70,9 @@ struct Run<'a> {
     failed: usize,
     /// Where each document was written.
     ids: HashMap<Uuid, PathBuf>,
-    /// Files already given a `?` line.
-    noted: HashSet<PathBuf>,
+    /// Twins left as they are, with the other document's id they carry: their `?` lines
+    /// wait for the end of the run, when every document has been written.
+    noted: HashMap<PathBuf, Option<Uuid>>,
     /// Documents whose write failed.
     lost: HashSet<Uuid>,
     /// A twin couldn't be removed: exit 1, but no document failed.
@@ -86,7 +87,7 @@ impl<'a> Run<'a> {
             written: 0,
             failed: 0,
             ids: HashMap::new(),
-            noted: HashSet::new(),
+            noted: HashMap::new(),
             lost: HashSet::new(),
             untidy: false,
         }
@@ -95,7 +96,7 @@ impl<'a> Run<'a> {
     /// The other-format file beside `rel`, just written for document `id` (spec I4, N4):
     /// removed only when it's a regular file push's reader reads back with that id, and
     /// never in an upload folder when it has a sidecar (it's an upload). Anything else
-    /// stays, with a `?` line.
+    /// stays, noted for a `?` line.
     fn twin(&mut self, site: &Site, rel: &Path, id: Uuid, upload: bool) {
         let other = match rel.extension().and_then(|e| e.to_str()) {
             Some("json") => "md",
@@ -112,11 +113,13 @@ impl<'a> Run<'a> {
             return;
         }
         let collection = rel.iter().next().and_then(|c| c.to_str()).unwrap_or("");
-        let same = before.is_file()
-            && files::read_text(self.dir, &twin)
-                .ok()
-                .and_then(|src| read_document(site, collection, &twin, &src).ok())
-                .is_some_and(|input| input.id == Some(id));
+        let read = before
+            .is_file()
+            .then(|| files::read_text(self.dir, &twin).ok())
+            .flatten()
+            .and_then(|src| read_document(site, collection, &twin, &src).ok())
+            .and_then(|input| input.id);
+        let same = read == Some(id);
         // Still the file just read: nothing swapped in since.
         // shortcut: (dev, ino) recheck narrows but can't close the swap window without
         // unlinkat; upgrade if libc is ever allowed
@@ -135,22 +138,31 @@ impl<'a> Run<'a> {
             }
             return;
         }
-        let stem = twin.file_stem().unwrap_or_default().to_string_lossy();
-        eprintln!(
-            "? {}",
-            shown(&format!(
-                "{}: also named {stem}; not written by pull, left as it is",
-                twin.display()
-            ))
-        );
-        self.noted.insert(twin);
+        self.noted.insert(twin, read.filter(|r| *r != id));
+    }
+
+    /// The `?` line of each twin left as it is: where its document went, when this run
+    /// wrote that elsewhere.
+    fn twins_left(&self) {
+        let mut noted: Vec<_> = self.noted.iter().collect();
+        noted.sort();
+        for (twin, read) in noted {
+            let why = match read.and_then(|r| self.ids.get(&r)) {
+                Some(at) => format!("now written as {}; delete the old file", at.display()),
+                None => {
+                    let stem = twin.file_stem().unwrap_or_default().to_string_lossy();
+                    format!("also named {stem}; not written by pull, left as it is")
+                }
+            };
+            eprintln!("? {}", shown(&format!("{}: {why}", twin.display())));
+        }
     }
 
     /// `rel`, a document file under a pulled folder: listed unless this run wrote it or
     /// already listed it (spec I4, q7).
     fn leftover(&self, site: &Site, collection: &str, rel: &Path) {
         let wrote = fs::symlink_metadata(self.dir.join(rel)).is_ok_and(|m| self.claims.has(&m));
-        if wrote || self.noted.contains(rel) {
+        if wrote || self.noted.contains_key(rel) {
             return;
         }
         let src = files::read_text(self.dir, rel).ok();
@@ -368,6 +380,7 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         );
     }
 
+    run.twins_left();
     // Only what was pulled whole: with one global named, another's file isn't a leftover.
     if args.globals {
         pulled.push("globals".to_owned());
