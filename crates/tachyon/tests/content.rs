@@ -2058,6 +2058,8 @@ mod publish {
             "{run:?}"
         );
         assert_eq!(writes(&pool).await, before);
+        let id = by_slug(&admin, "posts", "a").await["id"].clone();
+        let was = versions(&pool, &id).await;
         let run = push(port, &key, dir.path(), &["--publish"]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
         assert_eq!(
@@ -2070,6 +2072,8 @@ mod publish {
             ],
             "{run:?}"
         );
+        // The draft with `_published`, its publish, the draft written back.
+        assert_eq!(versions(&pool, &id).await - was, 3);
         assert_eq!(live(&admin, "posts", "a").await.unwrap()["title"], "Live 2");
         assert_eq!(by_slug(&admin, "posts", "a").await["title"], "Draft");
         admin.close().await;
