@@ -1400,11 +1400,12 @@ impl Out {
 enum Job {
     Doc(Matched),
     /// PATCH these fields of the document with this id, made without them; then say
-    /// `said` with its `+ create` line.
+    /// `said` with its `+ create` line, or, for an update, its `~ update` line of `diff`.
     Links {
         id: String,
         fields: Vec<String>,
         said: Option<String>,
+        diff: Option<Vec<String>>,
     },
 }
 
@@ -1485,6 +1486,8 @@ pub async fn run(
 
     let mut jobs: Vec<(usize, Job)> = Vec::new();
     let mut creating: HashSet<Key> = HashSet::new();
+    // The new slugs renames here give: rich text linking one waits for its rename.
+    let mut renaming: HashSet<Key> = HashSet::new();
     // Slugs a rename here takes from another document: why a link by one fails.
     let mut twice: HashMap<Key, String> = HashMap::new();
     for (n, (m, failure)) in matched.into_iter().zip(failures).enumerate() {
@@ -1498,7 +1501,10 @@ pub async fn run(
                     }
                     // A renamed document is linked by its new slug, unless another
                     // document here still holds it: then a link by it could mean either.
-                    (Matched::Existing { id, .. }, Some(k)) => {
+                    (Matched::Existing { id, stored, .. }, Some(k)) => {
+                        if renames(site, &inputs[n], stored) {
+                            renaming.insert(k.clone());
+                        }
                         let id = id.to_string();
                         match ids.get(&k) {
                             Some(other) if *other != id => {
@@ -1572,10 +1578,13 @@ pub async fn run(
             }
             false
         });
+        // Front matter has the renamed document's id already; rich text names it by the
+        // slug the server looks up as it writes. A file never waits on itself.
         let waits = |n: usize| {
             inputs[n].refs.iter().any(|r| {
                 let k = (r.collection.clone(), r.slug.clone());
-                creating.contains(&k) && !done.contains(&k)
+                let renamed = r.rich && renaming.contains(&k) && key(&inputs[n]) != Some(k.clone());
+                (creating.contains(&k) || renamed) && !done.contains(&k)
             })
         };
         let (mut ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut jobs)
@@ -1612,6 +1621,15 @@ pub async fn run(
             let (news, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut jobs)
                 .into_iter()
                 .partition(|(n, j)| matches!(j, Job::Doc(Matched::Create { .. })) && on_cycle(*n));
+            // Renames linking each other's new slugs: written anyway, renames first, and a
+            // link the server can't find yet fails its file.
+            let (news, rest): (Vec<_>, Vec<_>) = match news.is_empty() {
+                true => rest.into_iter().partition(|(n, j)| {
+                    matches!(j, Job::Doc(Matched::Existing { .. }))
+                        && key(&inputs[*n]).is_some_and(|k| renaming.contains(&k))
+                }),
+                false => (news, rest),
+            };
             if news.is_empty() {
                 for (n, _) in rest {
                     let why = "it links a document this run didn't write".to_owned();
@@ -1627,12 +1645,11 @@ pub async fn run(
         // create), then creates, then the links a cycle left out.
         ready.sort_by_key(|(n, j)| match j {
             Job::Doc(Matched::Existing { stored, .. }) => {
-                let r = w.site.collections.get(&inputs[*n].collection);
-                let slug = r.and_then(|r| r.schema.slug_field());
-                let renamed = slug.is_some_and(|f| {
-                    stored.get(&f.name).and_then(Value::as_str) != inputs[*n].slug.as_deref()
-                });
-                if renamed { 0 } else { 1 }
+                if renames(w.site, &inputs[*n], stored) {
+                    0
+                } else {
+                    1
+                }
             }
             Job::Doc(_) => 2,
             Job::Links { .. } => 3,
@@ -1644,19 +1661,69 @@ pub async fn run(
             match job {
                 Job::Doc(Matched::Existing {
                     id, stored, said, ..
-                }) => w.update(input, id, &stored, said).await?,
+                }) => {
+                    // Renames linking each other: rich text naming a new slug not given
+                    // yet is written after every rename.
+                    let hold: HashSet<&str> = match cycle {
+                        true => (input.refs.iter())
+                            .filter(|r| {
+                                let to = (r.collection.clone(), r.slug.clone());
+                                r.rich
+                                    && renaming.contains(&to)
+                                    && !done.contains(&to)
+                                    && k.as_ref() != Some(&to)
+                            })
+                            .filter_map(|r| r.at.split('.').next())
+                            .collect(),
+                        false => HashSet::new(),
+                    };
+                    let made = w.update(input, id, &stored, said, &hold).await?;
+                    if let Made::Without { fields, said, .. } = &made {
+                        let id = id.to_string();
+                        let (fields, diff) = (fields.clone(), said.clone().map(|d| vec![d]));
+                        jobs.push((
+                            n,
+                            Job::Links {
+                                id,
+                                fields,
+                                said: None,
+                                diff,
+                            },
+                        ));
+                    }
+                    if let Some(k) = k.filter(|k| renaming.contains(k)) {
+                        match made {
+                            Made::Failed => lost.insert(k),
+                            _ => done.insert(k),
+                        };
+                    }
+                }
                 Job::Doc(Matched::Create { send_id, said }) => {
                     match w.create(input, send_id, said, cycle && !dry_run).await? {
                         Made::Failed => lost.extend(k),
                         Made::Whole => done.extend(k),
                         Made::Without { id, fields, said } => {
                             done.extend(k);
-                            jobs.push((n, Job::Links { id, fields, said }));
+                            let diff = None;
+                            jobs.push((
+                                n,
+                                Job::Links {
+                                    id,
+                                    fields,
+                                    said,
+                                    diff,
+                                },
+                            ));
                         }
                     }
                 }
                 Job::Doc(Matched::Failed(_)) => unreachable!("failed matches never wait"),
-                Job::Links { id, fields, said } => w.links(input, &id, &fields, said).await?,
+                Job::Links {
+                    id,
+                    fields,
+                    said,
+                    diff,
+                } => w.links(input, &id, &fields, said, diff).await?,
             }
         }
     }
@@ -1689,6 +1756,13 @@ fn place(input: &mut Input, ids: &HashMap<Key, String>) {
             *v = id.clone().into();
         }
     }
+}
+
+/// Whether `input` gives its `stored` document a new slug.
+fn renames(site: &Site, input: &Input, stored: &Map<String, Value>) -> bool {
+    let r = site.collections.get(&input.collection);
+    r.and_then(|r| r.schema.slug_field())
+        .is_some_and(|f| stored.get(&f.name).and_then(Value::as_str) != input.slug.as_deref())
 }
 
 /// What a create left.
@@ -1724,14 +1798,17 @@ impl Writer<'_> {
         r.expect("read_document names only what the site has")
     }
 
-    /// PATCHes what differs of `stored` (spec D6), or says it's unchanged.
+    /// PATCHes what differs of `stored` (spec D6), or says it's unchanged. Fields in
+    /// `hold` that differ are left out, for a later PATCH: `Made::Without` says which, and
+    /// as its `said`, every field that differs.
     async fn update(
         &mut self,
         input: &Input,
         id: Uuid,
         stored: &Map<String, Value>,
         said: Option<String>,
-    ) -> Result<(), Fatal> {
+        hold: &HashSet<&str>,
+    ) -> Result<Made, Fatal> {
         let file = input.file.to_string_lossy();
         let global = input.collection == "globals";
         let name = name(input, &id.to_string());
@@ -1745,12 +1822,12 @@ impl Writer<'_> {
         if diff.is_empty() {
             self.out.line(&format!("= {name}"));
             self.out.unchanged += 1;
-            return Ok(());
+            return Ok(Made::Whole);
         }
         let refused = refused(r, &input.fields, &diff, "update");
         if !refused.is_empty() {
             self.out.fail(&file, &refused);
-            return Ok(());
+            return Ok(Made::Failed);
         }
         let path = match global {
             // A global never saved has no id: this PATCH makes it.
@@ -1763,14 +1840,25 @@ impl Writer<'_> {
                 client::segment(&input.collection)?
             ),
         };
+        let (held, now): (Vec<String>, Vec<String>) = diff
+            .iter()
+            .cloned()
+            .partition(|k| hold.contains(k.as_str()));
         let body = Value::Object(
-            diff.iter()
+            now.iter()
                 .map(|k| (k.clone(), input.fields[k].clone()))
                 .collect(),
         );
         if let Err((_, why)) = self.send(Method::PATCH, &path, &body).await? {
             self.out.fail(&file, &why);
-            return Ok(());
+            return Ok(Made::Failed);
+        }
+        if !held.is_empty() {
+            return Ok(Made::Without {
+                id: id.to_string(),
+                fields: held,
+                said: Some(diff.join(", ")),
+            });
         }
         if global && id.is_nil() {
             self.out.line(&format!("+ create {name:<28} ({file})"));
@@ -1780,7 +1868,7 @@ impl Writer<'_> {
                 .line(&format!("~ update {name}: {}", diff.join(", ")));
             self.out.updated += 1;
         }
-        Ok(())
+        Ok(Made::Whole)
     }
 
     /// POSTs the file's document (spec D5 step 3); with `link_free`, without its links,
@@ -1898,13 +1986,14 @@ impl Writer<'_> {
         Ok(Made::Whole)
     }
 
-    /// PATCHes the links a cycle left out of the create of `id`.
+    /// PATCHes the links a cycle left out of the create, or update (`diff`), of `id`.
     async fn links(
         &mut self,
         input: &Input,
         id: &str,
         fields: &[String],
         said: Option<String>,
+        diff: Option<Vec<String>>,
     ) -> Result<(), Fatal> {
         let refused = refused(self.remote(input), &input.fields, fields, "update");
         if !refused.is_empty() {
@@ -1922,9 +2011,15 @@ impl Writer<'_> {
                 .map(|k| (k.clone(), input.fields[k].clone()))
                 .collect(),
         );
-        match self.send(Method::PATCH, &path, &body).await? {
-            Ok(_) => self.created(input, said),
-            Err((_, mut why)) => {
+        match (self.send(Method::PATCH, &path, &body).await?, diff) {
+            (Ok(_), Some(diff)) => {
+                let name = name(input, id);
+                self.out
+                    .line(&format!("~ update {name}: {}", diff.join(", ")));
+                self.out.updated += 1;
+            }
+            (Ok(_), None) => self.created(input, said),
+            (Err((_, mut why)), _) => {
                 why.push(CYCLE.into());
                 self.out.fail(&input.file.to_string_lossy(), &why);
             }

@@ -540,6 +540,102 @@ async fn a_rich_text_link_waits_for_its_document(pool: PgPool) {
     admin.close().await;
 }
 
+/// A rich text link to the slug a rename gives waits for the rename, even when the rename
+/// itself waits for a new document.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rich_text_link_waits_for_a_rename(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    support::apply_schema(
+        &admin,
+        json!({"slug": "pages", "fields": [
+            {"name": "slug", "type": "slug"},
+            {"name": "author", "type": "relationship", "relationTo": "authors"},
+            {"name": "body", "type": "richText", "relationTo": ["pages"]},
+        ]}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "pages/old.md", "");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let page = get(&admin, "/api/pages?where[slug][equals]=old").await["docs"][0].clone();
+    let id = page["id"].as_str().unwrap();
+
+    std::fs::remove_file(dir.path().join("pages/old.md")).unwrap();
+    put(dir.path(), "authors/newbie.md", "---\nname: New\n---\n");
+    put(
+        dir.path(),
+        "pages/new.md",
+        &format!("---\nid: {id}\nauthor: newbie\n---\n"),
+    );
+    put(dir.path(), "pages/link.md", "See [it](doc:pages/new).\n");
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let lines = run.lines();
+    let at = |p: &str| lines.iter().position(|l| l.starts_with(p)).unwrap();
+    assert!(
+        at("~ update pages/new") < at("+ create pages/link"),
+        "{run:?}"
+    );
+    let link = get(&admin, "/api/pages?where[slug][equals]=link").await["docs"][0].clone();
+    assert!(link["body"].to_string().contains(id), "{link}");
+    admin.close().await;
+}
+
+/// Two renames whose rich text links each other's new slug: each is renamed without the
+/// link, which is written once both slugs are given.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn renames_linking_each_others_new_slugs_converge(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    support::apply_schema(
+        &admin,
+        json!({"slug": "pages", "fields": [
+            {"name": "slug", "type": "slug"},
+            {"name": "body", "type": "richText", "relationTo": ["pages"]},
+        ]}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "pages/a1.md", "");
+    put(dir.path(), "pages/b1.md", "");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let id = |slug: &'static str| {
+        let admin = &admin;
+        async move {
+            let res = get(admin, &format!("/api/pages?where[slug][equals]={slug}")).await;
+            res["docs"][0]["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let (a, b) = (id("a1").await, id("b1").await);
+    std::fs::remove_dir_all(dir.path().join("pages")).unwrap();
+    put(
+        dir.path(),
+        "pages/a2.md",
+        &format!("---\nid: {a}\n---\nSee [b](doc:pages/b2).\n"),
+    );
+    put(
+        dir.path(),
+        "pages/b2.md",
+        &format!("---\nid: {b}\n---\nSee [a](doc:pages/a2).\n"),
+    );
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    for page in ["a2", "b2"] {
+        let line = format!("~ update pages/{page}: body, slug");
+        assert!(run.lines().contains(&line.as_str()), "{run:?}");
+    }
+    let before = writes(&pool).await;
+    let again = push(port, &key, dir.path(), &[]).await;
+    assert!(
+        again.stdout.ends_with("2 unchanged, 0 failed\n"),
+        "{again:?}"
+    );
+    assert_eq!(writes(&pool).await, before);
+    let pages = get(&admin, "/api/pages?where[slug][in]=a2,b2&sort=slug").await;
+    assert!(pages["docs"][0]["body"].to_string().contains(&b), "{pages}");
+    assert!(pages["docs"][1]["body"].to_string().contains(&a), "{pages}");
+    admin.close().await;
+}
+
 /// A cycle member whose peer fails is left made without its links, and says so.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_cycle_whose_peer_fails_says_the_links_wait(pool: PgPool) {
