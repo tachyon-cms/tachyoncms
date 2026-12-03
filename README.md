@@ -767,7 +767,19 @@ Each document gets one line: `+` created, `~` updated with the fields that chang
 | 1 | At least one file failed. The rest went through. |
 | 2 | The run stopped: a bad flag or folder, no key, or a server it couldn't reach or that refused the key. |
 
-`--dry-run` prints the same lines and writes nothing, and it exits the way the real push would: 1 if a file would fail. `--collection posts` (repeatable) pushes only that folder. Images and upload folders come in a later release, and so does publishing: until then, push writes drafts where a collection has them.
+`--dry-run` prints the same lines and writes nothing, and it exits the way the real push would: 1 if a file would fail. `--collection posts` (repeatable) pushes only that folder. Images and upload folders come in a later release.
+
+Where a collection has drafts, push writes drafts. Add `--publish` and each one goes live after its write, marked `^ publish posts/hello-world`. The key needs publish on those collections too (`posts:publish`, or `*:publish`), and push checks that before it writes anything, so a missing right stops the run with one line saying which to add.
+
+What it won't do is publish someone else's work. Say an editor fixed a typo in the summary in the admin, and your file doesn't set `summary`. Publishing would ship their unreviewed edit, so push writes your change to the draft, leaves the live copy alone, and tells you why:
+
+```
+! posts/intro: not published; draft has edits not in your files (summary)
+```
+
+The same goes for a file that says `_status: draft`, a post somebody scheduled (their date wins), a draft edited while the push ran, and a post linking an author who isn't published yet. Each gets a `!` line, the summary counts it, and the exit code stays 0. Run `--dry-run --publish` first and you get the forecast: `^ publish posts/intro (forecast)`, or the `!` line it expects.
+
+A `.json` file can carry the live copy too, under `_published`. When that differs from what's live, `--publish` puts it live and keeps the rest of the file as the draft. Without `--publish`, you get a note that it wasn't restored.
 
 Give push a key that can read everything it writes. If yours reads a collection, or its drafts, only when a condition holds, push still updates what it can find there but won't create anything new. It couldn't find the new document on the next run, and you'd get another copy every time.
 
