@@ -761,11 +761,11 @@ Each document gets one line: `+` created, `~` updated with the fields that chang
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Every file was pushed or already up to date. `--dry-run` exits 0 too. |
+| 0 | Every file was pushed or already up to date. |
 | 1 | At least one file failed. The rest went through. |
 | 2 | The run stopped: a bad flag or folder, no key, or a server it couldn't reach or that refused the key. |
 
-`--dry-run` prints the same lines and writes nothing. `--collection posts` (repeatable) pushes only that folder. Images and upload folders come in a later release, and so does publishing: until then, push writes drafts where a collection has them.
+`--dry-run` prints the same lines and writes nothing, and it exits the way the real push would: 1 if a file would fail. `--collection posts` (repeatable) pushes only that folder. Images and upload folders come in a later release, and so does publishing: until then, push writes drafts where a collection has them.
 
 ## Roadmap
 
