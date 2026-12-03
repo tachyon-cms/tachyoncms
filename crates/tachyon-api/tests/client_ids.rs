@@ -12,6 +12,16 @@ use uuid::Uuid;
 
 const TAKEN: &str = "that id is taken; leave `id` out to get a new one";
 
+/// How long a step of a race test may take before it counts as hung.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `f`'s output, or a failed test if it takes longer than `LIMIT`.
+async fn within<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(LIMIT, f)
+        .await
+        .unwrap_or_else(|_| panic!("{what} hung"))
+}
+
 /// The API with `allow_id_on_create` set as given, set up and signed in as its first Admin,
 /// with `posts`, the `settings` global and the `media` upload collection.
 async fn admin(pool: &PgPool, on: bool) -> Router {
@@ -246,8 +256,8 @@ async fn purge_and_create_racing_never_yield_the_purged_id(pool: PgPool) {
         async move { send(&app, "DELETE", &format!("/api/posts/trash/{id}"), None).await }
     });
     pause.reached().await;
-    // Deleted, not committed.
-    assert_taken(&create_post(&app, Some(id)).await);
+    // Deleted, not committed: the check still sees the row, and answers without waiting.
+    assert_taken(&within("the create", create_post(&app, Some(id))).await);
     pause.resume();
     assert_eq!(purging.await.unwrap().status, 204);
     assert_taken(&create_post(&app, Some(id)).await);
@@ -278,6 +288,55 @@ async fn an_id_taken_between_the_check_and_the_insert_is_refused(pool: PgPool) {
         pause.resume();
         assert_taken(&creating.await.unwrap());
         assert_eq!(exists(&pool, id).await, !purge);
+    }
+}
+
+/// A create that passed its check, then met a purge of the same id held after its delete:
+/// its insert waits on the deleted row, goes in once the purge commits, and the check after
+/// it sees the retired id the purge's trigger wrote.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_create_waiting_on_a_purge_sees_the_retired_id(pool: PgPool) {
+    let app = admin(&pool, true).await;
+    let id = Uuid::new_v4();
+    let held = tachyon_api::pause_next_create(id);
+    let creating = tokio::spawn({
+        let app = app.clone();
+        async move { create_post(&app, Some(id)).await }
+    });
+    within("the create's check", held.reached()).await;
+    // Another create takes the id, and the document goes to the trash.
+    assert_eq!(id_of(&create_post(&app, Some(id)).await), id);
+    let res = send(&app, "DELETE", &format!("/api/posts/{id}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let purge = tachyon_api::pause_next_purge(id);
+    let purging = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, "DELETE", &format!("/api/posts/trash/{id}"), None).await }
+    });
+    within("the purge's delete", purge.reached()).await;
+    held.resume();
+    within("the create's insert to wait", wait_for_insert(&pool)).await;
+    purge.resume();
+    assert_eq!(within("the purge", purging).await.unwrap().status, 204);
+    assert_taken(&within("the create", creating).await.unwrap());
+    assert!(!exists(&pool, id).await);
+}
+
+/// Returns once a document insert in this database is waiting on a lock.
+async fn wait_for_insert(pool: &PgPool) {
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                            WHERE datname = current_database() AND wait_event_type = 'Lock'
+                              AND query LIKE 'INSERT INTO documents%')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
