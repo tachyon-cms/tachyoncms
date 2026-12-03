@@ -44,7 +44,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 
 pub use collections::check_upload;
 #[doc(hidden)]
-pub use documents::{Pause, pause_next_update};
+pub use documents::{Pause, pause_next_create, pause_next_update};
 pub use error::ApiError;
 pub use jobs::{JobsConfig, RunningJobs};
 #[doc(hidden)]

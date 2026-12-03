@@ -296,6 +296,25 @@ pub async fn insert_in(
     Ok(created)
 }
 
+/// Refuses `id`, a client's, before anything is inserted under it, if it's taken: nil, max,
+/// retired, a collection's, or any document's, live or trashed. Every taken id fails here,
+/// at one point, so no other error the insert could give (a unique field, a link) answers
+/// for some taken ids and not others. `claim_client_id_in` checks again after the insert,
+/// for what commits in between.
+pub async fn check_client_id_in(conn: &mut PgConnection, id: Uuid) -> Result<(), DbError> {
+    let taken = id.is_nil()
+        || id.is_max()
+        || sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM retired_ids WHERE id = $1)
+                   OR EXISTS (SELECT 1 FROM collections WHERE id = $1)
+                   OR EXISTS (SELECT 1 FROM documents WHERE id = $1) AS "taken!""#,
+            id,
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+    if taken { Err(DbError::IdTaken) } else { Ok(()) }
+}
+
 /// Refuses `id`, a client's, which the caller's transaction has just inserted a document
 /// under, if it's taken: retired, a collection's (a global's row takes its collection's id
 /// on first save), nil or max. Checked after the insert, never before: under READ COMMITTED

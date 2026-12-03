@@ -373,6 +373,10 @@ pub async fn create(
             if moves {
                 folders::lock(&mut tx).await?;
             }
+            if let Some(id) = sent {
+                documents::check_client_id_in(&mut tx, id).await?;
+                paused("create", id).await;
+            }
             let doc =
                 documents::insert_in(&mut tx, c.id, c.schema_version, sent, copy, &prepared, by)
                     .await
@@ -938,6 +942,13 @@ impl Pause {
 #[doc(hidden)]
 pub fn pause_next_update(id: Uuid) -> Arc<Pause> {
     pause_next("update", id)
+}
+
+/// Pauses the next create that sends `id`, just after its check that the id is free and
+/// before its insert.
+#[doc(hidden)]
+pub fn pause_next_create(id: Uuid) -> Arc<Pause> {
+    pause_next("create", id)
 }
 
 /// Pauses the next `kind` write of document `id` where it calls `paused`.

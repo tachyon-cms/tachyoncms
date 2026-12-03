@@ -487,7 +487,8 @@ pub(crate) async fn create(
     let decision = authorize(&principal, Action::Users, "users")?;
     let mine = my_profile(&state, &principal).await?;
     let mut body = json_body(body)?;
-    let sent = crate::documents::sent_id(&state, &mut body)?;
+    // A malformed id is told with the other field errors, below.
+    let sent = crate::documents::sent_id(&state, &mut body);
     let (account, profile) = split(body)?;
     let email = text(&account, "email")?
         .unwrap_or_default()
@@ -496,6 +497,14 @@ pub(crate) async fn create(
     let password = text(&account, "password")?.unwrap_or_default().to_owned();
     let role = text(&account, "role")?.unwrap_or("viewer").to_owned();
     let mut errors = Vec::new();
+    let sent = match sent {
+        Ok(sent) => sent,
+        Err(ApiError::Validation(more)) => {
+            errors.extend(more);
+            None
+        }
+        Err(e) => return Err(e),
+    };
     if !is_email(&email) {
         errors.push(field("email", "expected an email address"));
     }

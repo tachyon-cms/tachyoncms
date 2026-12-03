@@ -294,6 +294,9 @@ pub async fn create_account_in(
             return Err(DbError::Conflict("an account".into()));
         }
     }
+    if let Some(id) = sent {
+        crate::documents::check_client_id_in(&mut *tx, id).await?;
+    }
     let id = sent.unwrap_or_else(Uuid::now_v7);
     let creator = actor.unwrap_or(id);
     sqlx::query!(

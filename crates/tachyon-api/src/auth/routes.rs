@@ -131,6 +131,9 @@ struct SetupRequest {
     email: String,
     name: String,
     password: String,
+    /// Ignored, as a create's `id` is with `allow_id_on_create` off: setup never takes one.
+    #[serde(default, rename = "id")]
+    _id: Option<serde::de::IgnoredAny>,
 }
 
 async fn setup(

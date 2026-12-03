@@ -138,6 +138,15 @@ async fn on_a_sent_id_is_used_in_plain_auth_and_upload_collections(pool: PgPool)
     id_of(&create_post(&app, None).await);
     let res = post(&app, "/api/posts", json!({"title": "Hi", "id": "x"})).await;
     assert_problem(&res, 422);
+    // On the users create, it's told with the other field errors.
+    let body = json!({"id": "x", "email": "nope", "name": "Eve", "password": PASSWORD});
+    let res = post(&app, "/api/users", body).await;
+    assert_problem(&res, 422);
+    assert_eq!(
+        res.json["errors"],
+        json!([{"path": "id", "message": "expected a UUID"},
+               {"path": "email", "message": "expected an email address"}])
+    );
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -220,11 +229,10 @@ async fn a_deleted_collections_document_id_is_taken(pool: PgPool) {
     assert!(!exists(&pool, id).await);
 }
 
-/// Whichever commits first, the purged id is never handed out. A create that comes first
-/// meets the trashed row and clashes on the primary key. One that comes while the purge is
-/// held after its delete waits on that row's lock; once the purge commits, its insert goes
-/// in, and its check of `retired_ids` (a later statement, so a fresh snapshot under READ
-/// COMMITTED) sees the row the purge's trigger wrote.
+/// Whichever commits first, the purged id is never handed out. The row and its
+/// `retired_ids` entry commit together, in the purge's transaction, so a create's check
+/// before its insert sees one or the other: the row while the purge is open (its delete
+/// isn't committed), the retired id once it has committed.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn purge_and_create_racing_never_yield_the_purged_id(pool: PgPool) {
     let app = admin(&pool, true).await;
@@ -238,38 +246,39 @@ async fn purge_and_create_racing_never_yield_the_purged_id(pool: PgPool) {
         async move { send(&app, "DELETE", &format!("/api/posts/trash/{id}"), None).await }
     });
     pause.reached().await;
-    let creating = tokio::spawn({
-        let app = app.clone();
-        async move { create_post(&app, Some(id)).await }
-    });
-    wait_for_lock(&pool).await;
+    // Deleted, not committed.
+    assert_taken(&create_post(&app, Some(id)).await);
     pause.resume();
     assert_eq!(purging.await.unwrap().status, 204);
-    assert_taken(&creating.await.unwrap());
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM documents WHERE id = $1")
-        .bind(id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(left, 0);
+    assert_taken(&create_post(&app, Some(id)).await);
+    assert!(!exists(&pool, id).await);
 }
 
-/// Waits until some session of this database is blocked on a lock.
-async fn wait_for_lock(pool: &PgPool) {
-    for _ in 0..500 {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE datname = current_database() AND wait_event_type = 'Lock'",
-        )
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if waiting > 0 {
-            return;
+/// A create whose id was free when it checked, and taken before it inserted, is refused
+/// after the insert: by the primary key while the other document lives, and by
+/// `retired_ids` once it was purged (the insert then goes in; the check after it, a later
+/// statement under READ COMMITTED, sees the purge's committed retired id).
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_id_taken_between_the_check_and_the_insert_is_refused(pool: PgPool) {
+    let app = admin(&pool, true).await;
+    for purge in [false, true] {
+        let id = Uuid::new_v4();
+        let pause = tachyon_api::pause_next_create(id);
+        let creating = tokio::spawn({
+            let app = app.clone();
+            async move { create_post(&app, Some(id)).await }
+        });
+        pause.reached().await;
+        assert_eq!(id_of(&create_post(&app, Some(id)).await), id);
+        if purge {
+            for uri in [format!("/api/posts/{id}"), format!("/api/posts/trash/{id}")] {
+                assert_eq!(send(&app, "DELETE", &uri, None).await.status, 204);
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        pause.resume();
+        assert_taken(&creating.await.unwrap());
+        assert_eq!(exists(&pool, id).await, !purge);
     }
-    panic!("the create never waited on the purge");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -313,6 +322,39 @@ async fn every_taken_case_has_the_same_body(pool: PgPool) {
         bodies.push(body_of(&res));
     }
     assert!(bodies.windows(2).all(|w| w[0] == w[1]), "{bodies:#?}");
+    // Each refused upload gave its stored file up.
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM files WHERE state <> 'gone'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+}
+
+/// A taken id sent with a value another document holds in a unique field: the id is
+/// refused first, the same way, whatever took it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_taken_id_with_a_duplicate_unique_value_is_the_same_409(pool: PgPool) {
+    let app = admin(&pool, true).await;
+    let schema =
+        json!({"slug": "tags", "fields": [{"name": "name", "type": "text", "unique": true}]});
+    let res = post(&app, "/api/admin/collections", schema).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let live = id_of(&post(&app, "/api/tags", json!({"name": "rust"})).await);
+    let purged = id_of(&post(&app, "/api/tags", json!({"name": "gone"})).await);
+    for uri in [
+        format!("/api/tags/{purged}"),
+        format!("/api/tags/trash/{purged}"),
+    ] {
+        assert_eq!(send(&app, "DELETE", &uri, None).await.status, 204);
+    }
+    let global = collection_id(&pool, "settings").await;
+    let mut bodies = Vec::new();
+    for id in [live, purged, global, Uuid::nil(), Uuid::max()] {
+        let res = post(&app, "/api/tags", json!({"id": id, "name": "rust"})).await;
+        assert_taken(&res);
+        bodies.push(body_of(&res));
+    }
+    assert!(bodies.windows(2).all(|w| w[0] == w[1]), "{bodies:#?}");
 }
 
 /// Setup takes no id, whatever the setting.
@@ -328,6 +370,7 @@ async fn setup_never_takes_a_sent_id(pool: PgPool) {
     let sent = Uuid::new_v4();
     let body = json!({"id": sent, "email": ADMIN, "name": "Ada", "password": PASSWORD});
     let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
     let kept: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM documents WHERE id = $1)")
         .bind(sent)
         .fetch_one(&pool)
