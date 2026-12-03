@@ -54,6 +54,8 @@ fn take_one(n: &AtomicUsize) -> bool {
 struct Flaky {
     inner: LocalFileSystem,
     fails: AtomicUsize,
+    /// Every read refused, as by a store that's down.
+    reads_fail: bool,
 }
 
 impl fmt::Display for Flaky {
@@ -86,6 +88,12 @@ impl ObjectStore for Flaky {
         location: &Key,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        if self.reads_fail {
+            return Err(object_store::Error::Generic {
+                store: "flaky",
+                source: "storage is down".into(),
+            });
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -245,6 +253,7 @@ fn named(name: &str, fails: usize) -> (Arc<Storage>, Temp) {
     let store = Flaky {
         inner: LocalFileSystem::new_with_prefix(&*root).unwrap(),
         fails: AtomicUsize::new(fails),
+        reads_fail: false,
     };
     let storage = Storage::with_store(name, Arc::new(store), None, StorageConfig::local(&*root));
     (Arc::new(storage), root)
@@ -1126,12 +1135,17 @@ async fn api_on(pool: &PgPool, d: &Dirs, store: Arc<dyn ObjectStore>) -> Router 
 
 /// A job worker over a pool of its own; closing that pool stops it.
 async fn worker(pool: &PgPool, d: &Dirs) -> PgPool {
+    worker_with(pool, api_options(d, 1, None)).await
+}
+
+/// A job worker with `options`, over a pool of its own; closing that pool stops it.
+async fn worker_with(pool: &PgPool, options: Options) -> PgPool {
     let own = PgPoolOptions::new()
         .connect_with((*pool.connect_options()).clone())
         .await
         .unwrap();
     // Its workers run on their own; the router isn't needed.
-    let _ = tachyon_api::router_with(own.clone(), api_options(d, 1, None))
+    let _ = tachyon_api::router_with(own.clone(), options)
         .await
         .unwrap();
     own
@@ -2316,4 +2330,472 @@ async fn a_walk_that_cant_be_requeued_doesnt_stop_the_cleanups(pool: PgPool) {
         "its key has a walk going"
     );
     assert_eq!(job_state(&pool, running).await.0, "running");
+}
+
+// Hashing the files stored before they had hashes (`hash_files`).
+mod hash_walk {
+    use super::*;
+    use tachyon_media::sha256_hex as sha;
+
+    /// `media`, with drafts and versions, over `d`; the API has no workers.
+    async fn drafted(pool: &PgPool, d: &Dirs) -> Router {
+        let app = api(pool, d).await;
+        let versions = json!({"versions": {"drafts": true, "maxVersions": 10}});
+        ok(
+            &app,
+            "POST",
+            "/api/admin/collections",
+            Some(media(json!({}), versions)),
+        )
+        .await;
+        app
+    }
+
+    /// A new upload of a `w`×1 PNG named `name`, published when `publish` (draft and
+    /// published then hold the same file). Its ID and file.
+    async fn posted(
+        app: &Router,
+        pool: &PgPool,
+        name: &str,
+        w: u32,
+        publish: bool,
+    ) -> (String, Uuid) {
+        let res = upload(app, "POST", "/api/media", Some(&png(w, 1)), name, None).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+        let id = res.json["id"].as_str().unwrap().to_owned();
+        if publish {
+            ok(app, "POST", &format!("/api/media/{id}/publish"), None).await;
+        }
+        let file = sqlx::query_scalar("SELECT draft_file FROM documents WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        (id, file)
+    }
+
+    /// Forgets `file`'s hashes, in its row and every copy holding it, as for a file stored
+    /// before them.
+    async fn unhash(pool: &PgPool, file: Uuid) {
+        for sql in [
+            "UPDATE files SET sha256 = NULL, stored_sha256 = NULL WHERE id = $1",
+            "UPDATE documents SET draft = draft - 'sha256' - 'storedSha256' WHERE draft_file = $1",
+            "UPDATE documents SET published = published - 'sha256' - 'storedSha256'
+             WHERE published_file = $1",
+            "UPDATE versions SET data = data - 'sha256' - 'storedSha256' WHERE file_id = $1",
+        ] {
+            sqlx::query(sql).bind(file).execute(pool).await.unwrap();
+        }
+    }
+
+    /// The hash of `file`'s stored bytes, read off disk.
+    async fn stored_hash(pool: &PgPool, d: &Dirs, file: Uuid) -> String {
+        let row = files::get(pool, file).await.unwrap();
+        sha(&std::fs::read(d.store.join(&row.key)).unwrap())
+    }
+
+    /// Every copy holding `file`: drafts and published copies, trashed ones too, and versions.
+    async fn copies(pool: &PgPool, file: Uuid) -> Vec<Value> {
+        sqlx::query_scalar(
+            "SELECT draft FROM documents WHERE draft_file = $1
+             UNION ALL SELECT published FROM documents WHERE published_file = $1
+             UNION ALL SELECT data FROM versions WHERE file_id = $1",
+        )
+        .bind(file)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Asserts `file`'s row and every copy of it carry `hash` as both hashes.
+    async fn hashed_everywhere(pool: &PgPool, file: Uuid, hash: &str) {
+        let row = files::get(pool, file).await.unwrap();
+        assert_eq!(row.sha256.as_deref(), Some(hash));
+        assert_eq!(row.stored_sha256.as_deref(), Some(hash));
+        let copies = copies(pool, file).await;
+        assert!(!copies.is_empty());
+        for c in &copies {
+            assert_eq!(c["sha256"], hash, "{c}");
+            assert_eq!(c["storedSha256"], hash, "{c}");
+        }
+    }
+
+    /// Queues the walk, as the migration does. Its ID.
+    async fn walk(pool: &PgPool) -> Uuid {
+        let mut conn = pool.acquire().await.unwrap();
+        jobs::add(
+            &mut conn,
+            &NewJob {
+                kind: "hash_files",
+                document_id: None,
+                collection_id: None,
+                payload: json!({ "after": null }),
+                run_at: common::db_now(pool).await,
+                dedupe_key: Some("hash_files".into()),
+                created_by: None,
+                key_id: None,
+                max_attempts: Some(CLEANUP_ATTEMPTS),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Waits until walk `job` is done, its retries made due as they come.
+    async fn walked(pool: &PgPool, job: Uuid) {
+        until("the walk is done", async || {
+            due_now(pool, job).await;
+            job_state(pool, job).await.0 == "done"
+        })
+        .await;
+    }
+
+    /// Queues a walk and waits for it.
+    async fn walk_now(pool: &PgPool) {
+        let job = walk(pool).await;
+        walked(pool, job).await;
+    }
+
+    /// The release note's count: live files the walk has yet to hash.
+    async fn unhashed(pool: &PgPool) -> i64 {
+        count(
+            pool,
+            "SELECT count(*) FROM files
+             WHERE state = 'live' AND stored_sha256 IS NULL AND hash_skipped_at IS NULL",
+        )
+        .await
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn the_walk_hashes_and_patches_every_copy_without_touching_updated_at(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (id, file) = posted(&app, &pool, "a.png", 3, true).await;
+        ok(
+            &app,
+            "PATCH",
+            &format!("/api/media/{id}"),
+            Some(json!({"alt": "two"})),
+        )
+        .await;
+        // A trashed holder is patched too.
+        let (gone, gone_file) = posted(&app, &pool, "b.png", 4, true).await;
+        ok(&app, "DELETE", &format!("/api/media/{gone}"), None).await;
+        unhash(&pool, file).await;
+        unhash(&pool, gone_file).await;
+        let state = async || {
+            let at: Vec<(Uuid, OffsetDateTime)> =
+                sqlx::query_as("SELECT id, updated_at FROM documents ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            (at, count(&pool, "SELECT count(*) FROM versions").await)
+        };
+        let before = state().await;
+        assert!(
+            copies(&pool, file).await.len() >= 4,
+            "draft, published, versions"
+        );
+        let _w = worker(&pool, &d).await;
+        walk_now(&pool).await;
+        hashed_everywhere(&pool, file, &stored_hash(&pool, &d, file).await).await;
+        hashed_everywhere(&pool, gone_file, &stored_hash(&pool, &d, gone_file).await).await;
+        assert_eq!(
+            state().await,
+            before,
+            "no updatedAt changed, no version added"
+        );
+        assert_eq!(unhashed(&pool).await, 0);
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_missing_object_is_skipped_at_once(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (_, file) = posted(&app, &pool, "a.png", 3, true).await;
+        unhash(&pool, file).await;
+        std::fs::remove_file(d.store.join(files::get(&pool, file).await.unwrap().key)).unwrap();
+        let _w = worker(&pool, &d).await;
+        let job = walk(&pool).await;
+        walked(&pool, job).await;
+        assert_eq!(job_state(&pool, job).await.1, 1, "skipped on the first run");
+        let row = files::get(&pool, file).await.unwrap();
+        assert!(row.hash_skipped_at.is_some());
+        assert_eq!(row.stored_sha256, None);
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_storage_error_is_skipped_after_five_tries(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (_, file) = posted(&app, &pool, "a.png", 3, true).await;
+        unhash(&pool, file).await;
+        // A worker whose storage refuses every read.
+        let store = Flaky {
+            inner: LocalFileSystem::new_with_prefix(&d.store).unwrap(),
+            fails: AtomicUsize::new(0),
+            reads_fail: true,
+        };
+        let storage = Storage::with_store(
+            "default",
+            Arc::new(store),
+            None,
+            StorageConfig::local(&d.store),
+        );
+        let storages = Storages(std::collections::HashMap::from([(
+            "default".to_owned(),
+            Arc::new(storage),
+        )]));
+        let _w = worker_with(&pool, options_on(&d, storages, 1, None)).await;
+        let job = walk(&pool).await;
+        until("the walk fails a first time", async || {
+            job_state(&pool, job).await.1 >= 1
+        })
+        .await;
+        assert_eq!(files::get(&pool, file).await.unwrap().hash_skipped_at, None);
+        walked(&pool, job).await;
+        assert_eq!(job_state(&pool, job).await.1, 5);
+        assert!(
+            files::get(&pool, file)
+                .await
+                .unwrap()
+                .hash_skipped_at
+                .is_some()
+        );
+        assert_eq!(unhashed(&pool).await, 0);
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn the_count_query_reaches_zero_with_skipped_files_out(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (_, kept) = posted(&app, &pool, "a.png", 3, true).await;
+        let (_, lost) = posted(&app, &pool, "b.png", 4, false).await;
+        unhash(&pool, kept).await;
+        unhash(&pool, lost).await;
+        std::fs::remove_file(d.store.join(files::get(&pool, lost).await.unwrap().key)).unwrap();
+        assert_eq!(unhashed(&pool).await, 2);
+        let _w = worker(&pool, &d).await;
+        walk_now(&pool).await;
+        assert_eq!(unhashed(&pool).await, 0);
+        hashed_everywhere(&pool, kept, &stored_hash(&pool, &d, kept).await).await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn pending_files_are_left_alone(pool: PgPool) {
+        let d = dirs();
+        let _app = drafted(&pool, &d).await;
+        let c = seed(&pool).await;
+        let (s, _root) = storage(0);
+        let pending = stored(&pool, &c, &s, "p.png").await;
+        let _w = worker(&pool, &d).await;
+        walk_now(&pool).await;
+        let row = files::get(&pool, pending.id).await.unwrap();
+        assert_eq!(row.state, "pending");
+        assert_eq!((row.stored_sha256, row.hash_skipped_at), (None, None));
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_second_walk_is_a_no_op(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (_, file) = posted(&app, &pool, "a.png", 3, true).await;
+        unhash(&pool, file).await;
+        let _w = worker(&pool, &d).await;
+        walk_now(&pool).await;
+        let rows = async || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT xmin::text FROM files UNION ALL SELECT xmin::text FROM documents
+                 UNION ALL SELECT xmin::text FROM versions",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        let before = rows().await;
+        walk_now(&pool).await;
+        assert_eq!(rows().await, before, "no row written again");
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn killed_between_two_files_then_rerun_hashes_both(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (_, one) = posted(&app, &pool, "a.png", 3, true).await;
+        let (_, two) = posted(&app, &pool, "b.png", 4, true).await;
+        unhash(&pool, one).await;
+        unhash(&pool, two).await;
+        let (h1, h2) = (
+            stored_hash(&pool, &d, one).await,
+            stored_hash(&pool, &d, two).await,
+        );
+        // The first file's transaction commits; the run dies inside the second's.
+        let c = collections::get_by_slug(&pool, "media").await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        files::lock_for_size_in(&mut tx, c.id, one).await.unwrap();
+        files::fill_hashes_in(&mut tx, one, &h1).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        files::lock_for_size_in(&mut tx, c.id, two).await.unwrap();
+        files::fill_hashes_in(&mut tx, two, &h2).await.unwrap();
+        drop(tx);
+        assert_eq!(files::get(&pool, two).await.unwrap().stored_sha256, None);
+        let _w = worker(&pool, &d).await;
+        walk_now(&pool).await;
+        hashed_everywhere(&pool, one, &h1).await;
+        hashed_everywhere(&pool, two, &h2).await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_draft_replaced_between_hash_and_patch_keeps_the_new_hashes(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (id, old) = posted(&app, &pool, "a.png", 3, true).await;
+        let (_, new) = posted(&app, &pool, "b.png", 4, true).await;
+        unhash(&pool, old).await;
+        let new_hash = stored_hash(&pool, &d, new).await;
+        // The document held, the walk hashes the old file and waits to patch it.
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM documents WHERE id = $1::uuid FOR UPDATE")
+            .bind(&id)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let _w = worker(&pool, &d).await;
+        let job = walk(&pool).await;
+        until("the walk waits", async || {
+            count(
+                &pool,
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .await
+                >= 1
+        })
+        .await;
+        // Meanwhile a Save gives the draft the new file, with its hashes.
+        sqlx::query(
+            "UPDATE documents SET draft_file = $2,
+                 draft = draft || jsonb_build_object('sha256', $3::text, 'storedSha256', $3::text)
+             WHERE id = $1::uuid",
+        )
+        .bind(&id)
+        .bind(new)
+        .bind(&new_hash)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+        hold.commit().await.unwrap();
+        walked(&pool, job).await;
+        let (draft, published): (Value, Value) =
+            sqlx::query_as("SELECT draft, published FROM documents WHERE id = $1::uuid")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let old_hash = stored_hash(&pool, &d, old).await;
+        assert_ne!(old_hash, new_hash);
+        assert_eq!(draft["sha256"], new_hash, "{draft}");
+        assert_eq!(draft["storedSha256"], new_hash, "{draft}");
+        assert_eq!(published["sha256"], old_hash, "{published}");
+        assert_eq!(
+            files::get(&pool, old).await.unwrap().stored_sha256,
+            Some(old_hash)
+        );
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_busy_file_rolls_back_without_deadlock_and_is_hashed_next_walk(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (_, file) = posted(&app, &pool, "a.png", 3, true).await;
+        unhash(&pool, file).await;
+        // A Save holding one of the file's versions.
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM versions WHERE file_id = $1 LIMIT 1 FOR UPDATE")
+            .bind(file)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let _w = worker(&pool, &d).await;
+        let job = walk(&pool).await;
+        walked(&pool, job).await;
+        let errors: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT last_error FROM jobs WHERE kind = 'hash_files'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(
+            errors.iter().flatten().all(|e| !e.contains("deadlock")),
+            "{errors:?}"
+        );
+        let row = files::get(&pool, file).await.unwrap();
+        assert_eq!((row.stored_sha256, row.hash_skipped_at), (None, None));
+        assert!(
+            copies(&pool, file)
+                .await
+                .iter()
+                .all(|c| c.get("sha256").is_none())
+        );
+        hold.commit().await.unwrap();
+        walk_now(&pool).await;
+        hashed_everywhere(&pool, file, &stored_hash(&pool, &d, file).await).await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_hashed_draft_only_upload_is_found_by_stored_sha256_with_draft_true(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (id, file) = posted(&app, &pool, "a.png", 3, false).await;
+        unhash(&pool, file).await;
+        let hash = stored_hash(&pool, &d, file).await;
+        let uri = format!("/api/media?where[storedSha256][equals]={hash}&draft=true&depth=0");
+        let none = ok(&app, "GET", &uri, None).await;
+        assert_eq!(none["docs"], json!([]), "{none}");
+        let _w = worker(&pool, &d).await;
+        walk_now(&pool).await;
+        let found = ok(&app, "GET", &uri, None).await;
+        let docs = found["docs"].as_array().unwrap();
+        assert_eq!(docs.len(), 1, "{found}");
+        assert_eq!(docs[0]["id"], id.as_str());
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_old_schema_rejects_the_new_keys(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (id, file) = posted(&app, &pool, "a.png", 3, true).await;
+        unhash(&pool, file).await;
+        let _w = worker(&pool, &d).await;
+        walk_now(&pool).await;
+        // An old replica's fields: no hash built-ins. It validates from the stored copy.
+        let c = collections::get_by_slug(&pool, "media").await.unwrap();
+        let old: Vec<_> = c
+            .schema
+            .data()
+            .iter()
+            .filter(|f| f.name != "sha256" && f.name != "storedSha256")
+            .cloned()
+            .collect();
+        let stored: Value =
+            sqlx::query_scalar("SELECT published FROM documents WHERE id = $1::uuid")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let errors = tachyon_core::validate::validate_document(
+            &old,
+            &json!({"alt": "new"}),
+            stored.as_object(),
+        )
+        .unwrap_err();
+        for key in ["sha256", "storedSha256"] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == key && e.message == "unknown field"),
+                "{key}: {errors:?}"
+            );
+        }
+    }
 }

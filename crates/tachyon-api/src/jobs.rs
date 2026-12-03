@@ -226,6 +226,7 @@ async fn dispatch(state: &AppState, job: &Job) -> Result<(), JobError> {
         crate::media_jobs::IMAGE_SIZES => crate::media_jobs::run_sizes(state, job).await,
         tachyon_db::files::REGENERATE => crate::media_jobs::run_regenerate(state, job).await,
         crate::media_jobs::FILE_ATTRIBUTES => crate::media_jobs::run_attributes(state, job).await,
+        crate::media_jobs::HASH_FILES => crate::media_jobs::run_hashes(state, job).await,
         #[cfg(test)]
         "test-panic" => panic!("a handler panicked"),
         #[cfg(test)]

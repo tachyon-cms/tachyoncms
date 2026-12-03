@@ -954,6 +954,85 @@ pub async fn live_after(
     .await?)
 }
 
+/// Up to `limit` live files after file `after` (from the first without one), in ID order,
+/// that the `hash_files` walk has still to hash: no stored hash, and not passed over.
+pub async fn hashes_after(
+    pool: &PgPool,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<FileRow>, DbError> {
+    Ok(sqlx::query_as!(
+        FileRow,
+        r#"SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,
+                  height, focal_x, focal_y, blurhash, sha256, stored_sha256,
+                  hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names,
+                  state, created_at, issued_to, issued_key
+           FROM files
+           WHERE tenant_id = $1 AND state = 'live' AND stored_sha256 IS NULL
+             AND hash_skipped_at IS NULL AND ($2::uuid IS NULL OR id > $2)
+           ORDER BY id LIMIT $3"#,
+        DEFAULT_TENANT,
+        after,
+        limit,
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Writes `hex` as both hashes of file `id`, whose bytes as first sent are gone: in its row,
+/// each document copy still holding it, trashed ones too, and each version holding it. Only
+/// the two keys change: no `updated_at`, no version. Call it under `lock_for_size_in`.
+pub async fn fill_hashes_in(tx: &mut PgConnection, id: Uuid, hex: &str) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE files SET sha256 = $3, stored_sha256 = $3 WHERE tenant_id = $1 AND id = $2",
+        DEFAULT_TENANT,
+        id,
+        hex,
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query!(
+        r#"UPDATE documents SET
+               published = CASE WHEN published_file = $2
+                                THEN jsonb_set(jsonb_set(published, '{sha256}', to_jsonb($3::text)),
+                                               '{storedSha256}', to_jsonb($3::text))
+                                ELSE published END,
+               draft = CASE WHEN draft_file = $2
+                            THEN jsonb_set(jsonb_set(draft, '{sha256}', to_jsonb($3::text)),
+                                           '{storedSha256}', to_jsonb($3::text))
+                            ELSE draft END
+           WHERE tenant_id = $1 AND (published_file = $2 OR draft_file = $2)"#,
+        DEFAULT_TENANT,
+        id,
+        hex,
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query!(
+        r#"UPDATE versions SET data = jsonb_set(jsonb_set(data, '{sha256}', to_jsonb($3::text)),
+                                                '{storedSha256}', to_jsonb($3::text))
+           WHERE tenant_id = $1 AND file_id = $2"#,
+        DEFAULT_TENANT,
+        id,
+        hex,
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Marks file `id` passed over by the `hash_files` walk, which leaves it out from then on.
+pub async fn skip_hash(pool: &PgPool, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE files SET hash_skipped_at = now() WHERE tenant_id = $1 AND id = $2",
+        DEFAULT_TENANT,
+        id,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// What `lock_for_size_in` found.
 #[derive(Debug)]
 pub enum SizeLock {
