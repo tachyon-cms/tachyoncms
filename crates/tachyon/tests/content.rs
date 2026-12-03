@@ -2376,6 +2376,38 @@ mod publish {
         admin.close().await;
     }
 
+    /// A key that can create and publish but not update: a `_published` restore writes the
+    /// draft, so the preflight asks for update, before any write.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_restore_needs_the_update_right(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "notes", "versions": {"drafts": true},
+                   "access": {"update": {"role": "admin"}}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+            ]}),
+        )
+        .await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "notes/a.json",
+            r#"{"title": "A", "_published": {"title": "L", "slug": "a"}}"#,
+        );
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(2), "{run:?}");
+        assert_eq!(
+            run.stderr, "notes: this key can't update; give it notes:write (or *:write)\n",
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before);
+        admin.close().await;
+    }
+
     /// A draft edited and edited back is the published copy again: nothing to publish.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_draft_edited_back_isnt_published_again(pool: PgPool) {

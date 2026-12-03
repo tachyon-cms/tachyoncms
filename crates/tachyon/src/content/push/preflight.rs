@@ -8,6 +8,9 @@ pub struct Plan {
     pub creates: BTreeSet<String>,
     /// Only where a document changes: one that compares equal needs no update.
     pub updates: BTreeSet<String>,
+    /// Where a `.json` file's `_published` is written to the draft: with `--publish`, an
+    /// update (spec D11).
+    pub restores: BTreeSet<String>,
     /// Where the run creates or matches a document with drafts, changed or not: what
     /// `--publish` would publish in.
     pub touched_drafts: BTreeSet<String>,
@@ -40,6 +43,14 @@ impl Plan {
             match m {
                 Matched::Create { .. } => {
                     plan.creates.insert(c.to_owned());
+                    // A link to a document this run makes may close a cycle, whose links are
+                    // PATCHed after the create.
+                    if i.refs
+                        .iter()
+                        .any(|r| id_of(&r.collection, &r.slug).is_none())
+                    {
+                        plan.updates.insert(c.to_owned());
+                    }
                 }
                 Matched::Existing { stored, .. } => {
                     if !differing(&r.schema, stored, &i.fields, &id_of).is_empty() {
@@ -50,6 +61,9 @@ impl Plan {
             }
             if r.schema.drafts() {
                 plan.touched_drafts.insert(c.to_owned());
+            }
+            if i.published.is_some() {
+                plan.restores.insert(c.to_owned());
             }
             (plan.read_targets).extend(i.refs.iter().map(|r| r.collection.clone()));
         }
@@ -66,9 +80,13 @@ pub fn preflight(site: &Site, plan: &Plan, publish: bool) -> Result<(), Fatal> {
         let r = site.collections.get(c).or_else(|| site.globals.get(c));
         r.is_some_and(|r| r.access[right] == true || r.access[right] == "conditional")
     };
+    let updates: BTreeSet<String> = match publish {
+        true => plan.updates.union(&plan.restores).cloned().collect(),
+        false => plan.updates.clone(),
+    };
     let mut needs: Vec<(&str, &str, &BTreeSet<String>)> = vec![
         ("create", "write", &plan.creates),
-        ("update", "write", &plan.updates),
+        ("update", "write", &updates),
         ("read", "read", &plan.read_targets),
     ];
     if publish {
@@ -163,6 +181,7 @@ mod tests {
             updates: set(&["notes", "posts"]),
             touched_drafts: set(&["notes", "posts"]),
             read_targets: set(reads),
+            restores: set(&[]),
         };
         assert!(preflight(&site, &plan(&["posts"], &["posts"]), false).is_ok());
         // Without `--publish`, publish rights aren't asked for.
