@@ -301,7 +301,7 @@ async fn users_are_refused_with_one_line(pool: PgPool) {
     put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
 
     let run = push(port, &key, dir.path(), &[]).await;
-    assert_eq!(run.code, Some(1), "{run:?}");
+    assert_eq!(run.code, Some(0), "{run:?}");
     let refused: Vec<&str> = run
         .stderr
         .lines()
@@ -309,10 +309,15 @@ async fn users_are_refused_with_one_line(pool: PgPool) {
         .collect();
     assert_eq!(
         refused,
-        ["✗ users: users can't be pushed: passwords can't travel in files"],
+        ["! users: skipped; users can't be pushed: passwords can't travel in files"],
         "{run:?}"
     );
     assert!(run.stdout.contains("+ create authors/ann"), "{run:?}");
+    assert!(
+        run.stdout
+            .ends_with("pushed 1: 1 created, 0 updated, 0 unchanged, 0 failed\n"),
+        "{run:?}"
+    );
     by_slug(&admin, "authors", "ann").await;
     admin.close().await;
 }

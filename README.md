@@ -753,7 +753,7 @@ content/
   globals/settings.json
 ```
 
-Front matter keys are field names. The Markdown body goes to the collection's rich text field. A relationship can name a document by slug (`author: ann`), and push looks up its id. Names starting with `.` or `_` are skipped, so `_drafts/` stays local. `users` is refused: passwords can't travel in files.
+Front matter keys are field names. The Markdown body goes to the collection's rich text field. A relationship can name a document by slug (`author: ann`), and push looks up its id. Names starting with `.` or `_` are skipped, so `_drafts/` stays local. A `users/` folder is skipped with a note, since passwords can't travel in files; it doesn't fail the push.
 
 Push matches each file to a document by its `id`, then by its slug, and creates the ones it can't find. It compares before it writes, so it sends only the fields that changed. A second push of the same folder writes nothing. A key you remove from a file leaves the server's value alone; `summary: null` clears it. A file that links a document this run creates waits until that document exists. Two new documents that link to each other are created first without the link, and the link is added after.
 

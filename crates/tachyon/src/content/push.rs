@@ -1449,10 +1449,11 @@ pub async fn run(
                 "! {}: skipped; uploads are pushed in a later release",
                 file.display()
             )),
-            // One line for the folder, however many files it holds (spec D3).
+            // One line for the folder, however many files it holds (spec D3). Skipped, not
+            // failed: a repo holding a users/ folder would otherwise fail every push.
             Entry::Document { collection, .. } if collection == "users" => {
                 if !std::mem::replace(&mut users, true) {
-                    out.fail("users", &[NO_USERS.into()]);
+                    out.note(&format!("! users: skipped; {NO_USERS}"));
                 }
             }
             Entry::Document { collection, path } => {
