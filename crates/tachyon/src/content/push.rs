@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use tachyon_core::schema::{Field, FieldKind, RelationTo, data_fields};
-use tachyon_core::{is_slug, richtext, slugify};
+use tachyon_core::{is_slug, normalize_date_time, richtext, slugify};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
@@ -962,6 +962,204 @@ async fn lookup(
     Ok((out, too_long))
 }
 
+/// The top-level names of the fields `input` sets whose value differs from `stored`, the
+/// copy a write would replace (spec D6). It's compared as the server would store it:
+/// Markdown converted, each slug link named by `id_of(collection, slug)`, row and block
+/// node ids adopted by position where the file has none (D6a), groups merged and defaults
+/// filled. Then dates compare as instants, numbers by value, and rich text from Markdown
+/// in `markdown_normal` form. What the schema doesn't name inside a field (a field the key
+/// can't read, or a computed one) is passed over, since it can't be read back. Anything
+/// in doubt differs: `skipUnchanged` makes a needless write a no-op on the server, while
+/// a false "equal" would lose an edit.
+pub fn differing(
+    schema: &tachyon_core::CollectionSchema,
+    stored: &Map<String, Value>,
+    input: &Map<String, Value>,
+    id_of: &dyn Fn(&str, &str) -> Option<String>,
+) -> Vec<String> {
+    let fields = schema.data();
+    let mut sent = input.clone();
+    // paths of the rich text read from Markdown; top-level names of what didn't read
+    let (mut markdown, mut unsure) = (HashSet::new(), HashSet::new());
+    tachyon_core::rich_texts_mut(fields, &mut sent, &mut |path, kind, v| {
+        if v.get("format").is_none_or(|f| f != "markdown") {
+            return;
+        }
+        match v["value"]
+            .as_str()
+            .and_then(|s| local_markdown(s, kind, id_of))
+        {
+            Some(doc) => {
+                *v = doc;
+                markdown.insert(path.to_owned());
+            }
+            None => {
+                unsure.insert(path.split('.').next().unwrap_or(path).to_owned());
+            }
+        }
+    });
+    tachyon_core::adopt_ids(fields, &mut sent, stored);
+    let after = tachyon_core::merged(fields, &Value::Object(sent), Some(stored));
+    input
+        .keys()
+        .filter(|k| {
+            unsure.contains(*k)
+                || fields.iter().find(|f| &f.name == *k).is_none_or(|f| {
+                    !f.computed && !same(&f.kind, stored.get(*k), after.get(*k), k, &markdown)
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// `src`, Markdown for rich text of `kind`, as the server reads it, each slug link named
+/// by `id_of`; `None` when it doesn't read or a slug isn't named.
+fn local_markdown(
+    src: &str,
+    kind: &FieldKind,
+    id_of: &dyn Fn(&str, &str) -> Option<String>,
+) -> Option<Value> {
+    let mut doc = richtext::from_markdown(src, kind).ok()?;
+    let mut named = true;
+    richtext::slug_refs_mut(&mut doc, kind, &mut |_, link| {
+        let text = |k: &str| link.get(k).and_then(Value::as_str).unwrap_or_default();
+        let id = id_of(text("relationTo"), text("slug"));
+        named &= id.is_some();
+        link.remove("line");
+        link.remove("slug");
+        link.insert("value".into(), id.map_or(Value::Null, Value::String));
+    });
+    named.then_some(doc)
+}
+
+/// Whether `old`, stored, and `new`, as the write would store it, hold the same value of a
+/// field of `kind` at `path`. Absent is null.
+fn same(
+    kind: &FieldKind,
+    old: Option<&Value>,
+    new: Option<&Value>,
+    path: &str,
+    markdown: &HashSet<String>,
+) -> bool {
+    let (old, new) = (old.unwrap_or(&Value::Null), new.unwrap_or(&Value::Null));
+    match (kind, old, new) {
+        (FieldKind::Group { fields }, _, Value::Object(_)) => {
+            same_fields(fields, old, new, path, markdown)
+        }
+        (FieldKind::Array { .. } | FieldKind::Blocks { .. }, Value::Array(o), Value::Array(n)) => {
+            o.len() == n.len()
+                && o.iter().zip(n).enumerate().all(|(i, (o, n))| {
+                    // An array row's `id` is a field the schema names, if any (D6a).
+                    let (fields, own) = match kind {
+                        FieldKind::Array { fields, .. } => (fields.as_slice(), &[][..]),
+                        _ => (
+                            n.get("blockType")
+                                .and_then(Value::as_str)
+                                .and_then(|b| kind.block(b))
+                                .map_or(&[][..], |b| b.fields.as_slice()),
+                            &["id", "blockType", "blockName"][..],
+                        ),
+                    };
+                    let null = &Value::Null;
+                    o.is_object()
+                        && n.is_object()
+                        && own
+                            .iter()
+                            .all(|k| eq(o.get(*k).unwrap_or(null), n.get(*k).unwrap_or(null)))
+                        && same_fields(fields, o, n, &format!("{path}.{i}"), markdown)
+                })
+        }
+        (FieldKind::RichText { .. }, _, _) if markdown.contains(path) => eq(
+            &richtext::markdown_normal(old, &NORMAL),
+            &richtext::markdown_normal(new, &NORMAL),
+        ),
+        (FieldKind::Date { date_only: false }, Value::String(o), Value::String(n)) => {
+            match (normalize_date_time(o), normalize_date_time(n)) {
+                (Some(o), Some(n)) => o == n,
+                _ => o == n,
+            }
+        }
+        _ => eq(old, new),
+    }
+}
+
+/// `same` for each field of `fields` the schema shows, in objects `old` and `new`.
+fn same_fields(
+    fields: &[Field],
+    old: &Value,
+    new: &Value,
+    path: &str,
+    markdown: &HashSet<String>,
+) -> bool {
+    let at = |v: &Value, k: &str| v.as_object().and_then(|o| o.get(k)).cloned();
+    data_fields(fields).iter().filter(|f| !f.computed).all(|f| {
+        let (o, n) = (at(old, &f.name), at(new, &f.name));
+        same(
+            &f.kind,
+            o.as_ref(),
+            n.as_ref(),
+            &join(path, &f.name),
+            markdown,
+        )
+    })
+}
+
+// shortcut: duplicates tachyon_core::publish::same (step 6, #401); fold into it once #401 merges
+/// `a` and `b` as the same JSON, numbers compared by value, exactly (`3` is `3.0`).
+fn eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => {
+            let int =
+                |n: &serde_json::Number| n.as_i64().map(i128::from).or(n.as_u64().map(i128::from));
+            match (int(a), int(b)) {
+                (Some(a), Some(b)) => a == b,
+                // a float is whole and that integer, exactly: `as` saturates past i128
+                (Some(i), None) => b
+                    .as_f64()
+                    .is_some_and(|f| f.fract() == 0.0 && f as i128 == i),
+                (None, Some(i)) => a
+                    .as_f64()
+                    .is_some_and(|f| f.fract() == 0.0 && f as i128 == i),
+                (None, None) => a.as_f64() == b.as_f64(),
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| eq(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| eq(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
+/// How rich text renders for the compare: nothing populated is at hand (`depth=0`), so
+/// links show as their text and an upload as `<collection>/<id>`, which never reads the
+/// same for a different file.
+const NORMAL: richtext::RenderCtx<'static> = richtext::RenderCtx {
+    link_url: &no_answer,
+    title: &no_answer,
+    slug: &no_answer,
+    upload: &upload_by_id,
+};
+
+fn no_answer(_: &str, _: &Value) -> Option<String> {
+    None
+}
+
+fn upload_by_id(to: &str, id: &Value) -> Option<richtext::UploadView> {
+    Some(richtext::UploadView {
+        url: String::new(),
+        width: None,
+        height: None,
+        alt: None,
+        mime_type: String::new(),
+        filename: format!("{to}/{id}"),
+        srcset: Vec::new(),
+        sources: Vec::new(),
+    })
+}
+
 /// JSON whose objects may not repeat a key, at any depth: serde_json keeps the last one,
 /// and a reviewer reads the first (spec D4 refuses them in YAML for the same reason).
 struct Strict(Value);
@@ -1546,6 +1744,177 @@ mod tests {
             input.fields["content"]["value"],
             "See\n[intro](doc:posts/intro).\n"
         );
+    }
+
+    mod differing {
+        use super::*;
+
+        const A: &str = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f71";
+        const B: &str = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f72";
+
+        fn schema() -> CollectionSchema {
+            CollectionSchema::deserialize(&json!({"slug": "posts", "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "count", "type": "number"},
+                {"name": "when", "type": "date"},
+                {"name": "seo", "type": "group", "fields": [
+                    {"name": "title", "type": "text"},
+                    {"name": "summary", "type": "text"},
+                ]},
+                {"name": "rows", "type": "array", "fields": [
+                    {"name": "text", "type": "text"},
+                    {"name": "n", "type": "number"},
+                ]},
+                {"name": "layout", "type": "blocks", "blocks": [
+                    {"slug": "quote", "fields": [{"name": "text", "type": "text"}]},
+                ]},
+                {"name": "content", "type": "richText", "relationTo": ["posts"], "blocks": [
+                    {"slug": "callout", "fields": [
+                        {"name": "note", "type": "text"},
+                        {"name": "tone", "type": "text", "default": "info"},
+                    ]},
+                ]},
+            ]}))
+            .unwrap()
+        }
+
+        fn ids(to: &str, slug: &str) -> Option<String> {
+            (to == "posts" && slug == "intro").then(|| A.to_owned())
+        }
+
+        fn diff(stored: Value, input: Value) -> Vec<String> {
+            let (Value::Object(stored), Value::Object(input)) = (stored, input) else {
+                panic!("objects only")
+            };
+            differing(&schema(), &stored, &input, &ids)
+        }
+
+        #[test]
+        fn equal_rows_without_ids_are_equal() {
+            // Array rows have no id of their own here; block rows do.
+            let stored = json!({
+                "rows": [{"text": "a", "n": 1}, {"text": "b", "n": 2}],
+                "layout": [
+                    {"id": A, "blockType": "quote", "text": "q"},
+                    {"id": B, "blockType": "quote", "text": "r"},
+                ],
+            });
+            // `secret` isn't in the schema the key was shown: it can't be read back.
+            let same = json!({
+                "rows": [{"text": "a", "n": 1.0}, {"text": "b", "n": 2, "secret": "s"}],
+                "layout": [{"blockType": "quote", "text": "q"}, {"blockType": "quote", "text": "r"}],
+            });
+            assert_eq!(diff(stored.clone(), same), Vec::<String>::new());
+            let changed = json!({"rows": [{"text": "a", "n": 1}, {"text": "c", "n": 2}]});
+            assert_eq!(diff(stored.clone(), changed), ["rows"]);
+            let more = json!({"rows": [{"text": "a", "n": 1}, {"text": "b", "n": 2}, {}]});
+            assert_eq!(diff(stored.clone(), more), ["rows"]);
+            // An id the file does send is compared.
+            let swapped = json!({"layout": [
+                {"id": B, "blockType": "quote", "text": "q"},
+                {"id": A, "blockType": "quote", "text": "r"},
+            ]});
+            assert_eq!(diff(stored.clone(), swapped), ["layout"]);
+            let named = json!({"layout": [
+                {"blockType": "quote", "text": "q", "blockName": "x"},
+                {"blockType": "quote", "text": "r"},
+            ]});
+            assert_eq!(diff(stored, named), ["layout"]);
+        }
+
+        #[test]
+        fn dates_compare_as_instants() {
+            let stored = json!({"when": "2026-10-28T00:00:00Z"});
+            for same in [
+                "2026-10-28T00:00:00.000+00:00",
+                "2026-10-28T00:00:00Z",
+                "2026-10-28T01:00:00+01:00",
+            ] {
+                assert_eq!(
+                    diff(stored.clone(), json!({"when": same})),
+                    Vec::<String>::new()
+                );
+            }
+            let later = json!({"when": "2026-10-28T00:00:01Z"});
+            assert_eq!(diff(stored.clone(), later), ["when"]);
+            assert_eq!(diff(stored, json!({"when": "soon"})), ["when"]);
+        }
+
+        #[test]
+        fn numbers_compare_by_value() {
+            let stored = json!({"count": 3});
+            assert_eq!(
+                diff(stored.clone(), json!({"count": 3.0})),
+                Vec::<String>::new()
+            );
+            assert_eq!(diff(stored.clone(), json!({"count": 3.5})), ["count"]);
+            assert_eq!(diff(stored, json!({"count": "3"})), ["count"]);
+            // 2^53 + 1 isn't the float 2^53, though `as f64` would say so.
+            let big = json!({"count": 9_007_199_254_740_993_i64});
+            assert_eq!(
+                diff(big, json!({"count": 9_007_199_254_740_992.0})),
+                ["count"]
+            );
+        }
+
+        /// `md` as the server stores it: links by id, block ids given, defaults filled.
+        fn stored_markdown(md: &str) -> Value {
+            let kind = schema().data()[6].kind.clone();
+            let mut doc = richtext::from_markdown(md, &kind).unwrap();
+            richtext::slug_refs_mut(&mut doc, &kind, &mut |_, link| {
+                link.remove("line");
+                link.remove("slug");
+                link.insert("value".into(), A.into());
+            });
+            let content = doc["content"].as_array_mut().unwrap();
+            for node in content.iter_mut().filter(|n| n["type"] == "block") {
+                node["attrs"]["id"] = B.into();
+                node["attrs"]["fields"]["tone"] = "info".into();
+            }
+            // what Markdown can't say: an empty paragraph beside others
+            content.insert(1, json!({"type": "paragraph"}));
+            doc
+        }
+
+        #[test]
+        fn markdown_equal_after_normalisation() {
+            let md = "See [the intro](doc:posts/intro).\n\n:::callout{note=\"x\"}\n:::\n";
+            let stored = json!({"content": stored_markdown(md)});
+            let file = |md: &str| json!({"content": {"format": "markdown", "value": md}});
+            assert_eq!(diff(stored.clone(), file(md)), Vec::<String>::new());
+            let edited = md.replace("See", "Read");
+            assert_eq!(diff(stored.clone(), file(&edited)), ["content"]);
+            // A slug nothing can name never reads as equal.
+            let other = md.replace("intro)", "outro)");
+            assert_eq!(diff(stored.clone(), file(&other)), ["content"]);
+            assert_eq!(diff(stored.clone(), file(":::nope\n")), ["content"]);
+            assert_eq!(diff(json!({}), file(md)), ["content"]);
+        }
+
+        #[test]
+        fn unset_fields_never_differ() {
+            let stored = json!({"title": "Hi", "count": 2, "seo": {"title": "t", "summary": "s"}});
+            assert_eq!(diff(stored.clone(), json!({})), Vec::<String>::new());
+            assert_eq!(
+                diff(stored.clone(), json!({"title": "Hi"})),
+                Vec::<String>::new()
+            );
+            // A group merges: what the file leaves out of it stays as stored.
+            let part = json!({"seo": {"summary": "s"}});
+            assert_eq!(diff(stored.clone(), part), Vec::<String>::new());
+            assert_eq!(diff(stored.clone(), json!({"title": null})), ["title"]);
+            assert_eq!(
+                diff(json!({}), json!({"title": null})),
+                Vec::<String>::new()
+            );
+        }
+
+        #[test]
+        fn a_changed_group_is_named_once() {
+            let stored = json!({"title": "Hi", "seo": {"title": "t", "summary": "s"}});
+            let input = json!({"title": "Hi", "seo": {"title": "T", "summary": "S"}});
+            assert_eq!(diff(stored, input), ["seo"]);
+        }
     }
 }
 
