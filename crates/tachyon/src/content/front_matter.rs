@@ -120,7 +120,7 @@ pub fn typed(fm: &Fm, kind: &FieldKind) -> Result<Value, String> {
             text,
             quoted: false,
         } => {
-            let unsigned = text.trim_start_matches(['+', '-']);
+            let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
             if [".inf", ".Inf", ".INF", ".nan", ".NaN", ".NAN"].contains(&unsigned) {
                 return Err(NON_FINITE.into());
             }
@@ -204,6 +204,10 @@ fn number(text: &str) -> Result<Option<Value>, String> {
         return Ok(None);
     }
     if let Ok(n) = text.parse::<i64>() {
+        return Ok(Some(n.into()));
+    }
+    // JSON holds integers up to u64::MAX exactly; as a float they'd lose digits
+    if let Ok(n) = text.parse::<u64>() {
         return Ok(Some(n.into()));
     }
     let Ok(f) = text.parse::<f64>() else {
@@ -524,6 +528,23 @@ mod tests {
             Ok(json!([{"id": 5, "n": 1}]))
         );
         assert_eq!(read("{id: 5}", &FieldKind::Json), Ok(json!({"id": 5})));
+    }
+
+    #[test]
+    fn two_signs_make_a_string_not_infinity() {
+        for s in ["--.inf", "+-.Inf", "---.nan"] {
+            for k in [text(), number(), FieldKind::Json] {
+                assert_eq!(read(s, &k), Ok(json!(s)), "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_integer_past_i64_reads_exactly() {
+        for k in [number(), FieldKind::Json] {
+            assert_eq!(read("18446744073709551615", &k), Ok(json!(u64::MAX)));
+            assert_eq!(read("9223372036854775808", &k), Ok(json!(1u64 << 63)));
+        }
     }
 
     #[test]
