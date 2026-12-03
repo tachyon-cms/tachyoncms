@@ -2482,6 +2482,91 @@ mod publish {
         admin.close().await;
     }
 
+    /// An editor who cleared a subfield a file's group leaves out: publishing would clear it
+    /// live too, under the file's name.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_partial_group_doesnt_publish_a_cleared_subfield(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "cards", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+                {"name": "meta", "type": "group", "fields": [
+                    {"name": "a", "type": "text"},
+                    {"name": "b", "type": "text"},
+                ]},
+            ]}),
+        )
+        .await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "cards/x.json",
+            r#"{"title": "T", "meta": {"a": "A", "b": "B"}}"#,
+        );
+        assert_eq!(
+            push(port, &key, dir.path(), &["--publish"]).await.code,
+            Some(0)
+        );
+        edit(&admin, "cards", "x", json!({"meta": {"b": null}})).await;
+        put(
+            dir.path(),
+            "cards/x.json",
+            r#"{"title": "T2", "meta": {"a": "A"}}"#,
+        );
+
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.stderr, "! cards/x: not published; draft has edits not in your files (meta.b)\n",
+            "{run:?}"
+        );
+        let card = live(&admin, "cards", "x").await.unwrap();
+        assert_eq!(card["meta"], json!({"a": "A", "b": "B"}));
+        admin.close().await;
+    }
+
+    /// A restore with a link: the draft it leaves is read back unpopulated, so the link
+    /// doesn't read as changed when the top level is written.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_restore_with_a_link_updates_only_what_changed(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+        assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+        let ann =
+            get(&admin, "/api/authors?where[slug][equals]=ann&depth=0").await["docs"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let file = |live: &str| {
+            format!(
+                r#"{{"title": "Draft", "author": "ann",
+                     "_published": {{"title": "{live}", "slug": "a", "author": "{ann}"}}}}"#
+            )
+        };
+        put(dir.path(), "posts/a.json", &file("Live"));
+        assert_eq!(
+            push(port, &key, dir.path(), &["--publish"]).await.code,
+            Some(0)
+        );
+        put(dir.path(), "posts/a.json", &file("Live 2"));
+
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.lines().contains(&"^ publish posts/a (_published)"),
+            "{run:?}"
+        );
+        assert!(run.lines().contains(&"~ update posts/a: title"), "{run:?}");
+        assert!(run.stderr.is_empty(), "{run:?}");
+        assert_eq!(live(&admin, "posts", "a").await.unwrap()["title"], "Live 2");
+        admin.close().await;
+    }
+
     /// An editor's change, between push's read and its write, to a field the file sets but
     /// push didn't send (it was equal): publishing would ship it under the file's name.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

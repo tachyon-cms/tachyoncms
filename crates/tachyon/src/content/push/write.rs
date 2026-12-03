@@ -910,6 +910,7 @@ impl Writer<'_> {
     ) -> Result<Option<Published>, Fatal> {
         // The write's answer is populated, so the draft is read back as D6 reads it. A key
         // that can't read drafts can't tell; the `updatedAt` guard is all it has.
+        let mut back = None;
         if written.is_some_and(|w| !w.is_null()) && self.remote(input).drafts {
             let now = match copy(self.client, c, id, true).await? {
                 Ok(now) => now.unwrap_or_default(),
@@ -921,10 +922,15 @@ impl Writer<'_> {
             if !differing(&r.schema, &now, &input.fields, &id_of).is_empty() {
                 return Ok(Some(Published::Stale));
             }
+            back = Some(now);
         }
         let r = self.remote(input);
-        let Some(draft) = draft.filter(|d| !created && partial(r.schema.data(), &input.fields, d))
-        else {
+        if created || !partial(r.schema.data(), &input.fields) {
+            return Ok(None);
+        }
+        // The draft as it is now where it was read back: an editor may have changed a
+        // left-out subfield between read and write.
+        let Some(draft) = back.as_ref().or(draft) else {
             return Ok(None);
         };
         let live = match live(self.client, c, id).await? {
@@ -1127,6 +1133,12 @@ impl Writer<'_> {
             done => done,
         };
         self.report(input, &name, done, " (_published)");
+        // The answer is populated: the draft is read back as D6 reads it, so a link doesn't
+        // read as changed.
+        let now = match publishing::copy(self.client, &c, uuid, true).await? {
+            Ok(Some(back)) => back,
+            _ => now,
+        };
         if !back {
             return Ok(Some(now));
         }
