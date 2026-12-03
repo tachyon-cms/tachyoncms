@@ -608,7 +608,8 @@ async fn pages(
         }
         if out.len() > MAX_DOCS {
             return Err(format!(
-                "{slug} has more than 100 000 documents; pull it with --collection and a newer CLI"
+                "{slug} has more than 100 000 documents, more than pull takes from one \
+                 collection; name the others with --collection to pull without it"
             )
             .into());
         }
@@ -1194,7 +1195,8 @@ mod tests {
         };
         assert_eq!(
             why,
-            "posts has more than 100 000 documents; pull it with --collection and a newer CLI"
+            "posts has more than 100 000 documents, more than pull takes from one collection; \
+             name the others with --collection to pull without it"
         );
     }
 
