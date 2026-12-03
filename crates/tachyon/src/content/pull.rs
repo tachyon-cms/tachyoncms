@@ -248,6 +248,10 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
     let (mut collections, mut globals) = (Vec::new(), Vec::new());
     for given in &args.collections {
         let c = given.strip_suffix('/').unwrap_or(given);
+        // Named twice, pulled once: a second pass would write each document again.
+        if collections.contains(&c) || globals.contains(&c) {
+            continue;
+        }
         if site.collections.contains_key(c) {
             collections.push(c);
         } else if site.globals.contains_key(c) {
@@ -302,12 +306,17 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                 run.fail(&format!("{slug}: the server sent a document without an id"));
                 continue;
             };
+            if run.ids.contains_key(&id) || run.lost.contains(&id) {
+                run.fail(&format!("{slug}: the server sent {id} twice"));
+                continue;
+            }
             let name = slug_field
                 .and_then(|f| draft.get(f))
                 .and_then(Value::as_str);
             let mut rel = Path::new(folder).join(doc_name(name, id, "json"));
             if !run.claims.take(run.dir, &rel) {
-                // Only a slug names a file other than by id: taken by id, it came twice.
+                // Only a slug names a file other than by id, and the id wasn't written
+                // yet: taken by id, it came twice.
                 let by_id = Path::new(folder).join(format!("{id}.json"));
                 let took = match name {
                     Some(name) if rel != by_id && run.claims.take(run.dir, &by_id) => name,

@@ -401,3 +401,55 @@ async fn symlinks_planted_mid_run_are_refused() {
         ran.stdout
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_is_written_once() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    let schemas = json!([
+        {"slug": "posts", "fields": [
+            {"name": "title", "type": "text"}, {"name": "slug", "type": "slug"},
+        ]},
+    ]);
+    // A listing naming A twice.
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        page(json!([
+            {"id": A, "slug": "a", "title": "one"},
+            {"id": A, "slug": "a", "title": "again"},
+        ]))
+    })
+    .await;
+    let ran = pull(&out, port, &["--collection", "posts"]).await;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(
+        ran.stdout,
+        "+ posts/a.json\npulled 2: 1 written, 1 failed\n"
+    );
+    assert_eq!(ran.stderr, format!("✗ posts: the server sent {A} twice\n"));
+
+    // One collection named twice is pulled once.
+    let out = root.path().join("again");
+    let schemas = json!([{"slug": "pages", "fields": [{"name": "title", "type": "text"}]}]);
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        page(json!([{"id": B, "title": "b"}]))
+    })
+    .await;
+    let ran = pull(
+        &out,
+        port,
+        &["--collection", "pages", "--collection", "pages/"],
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(
+        ran.stdout,
+        format!("+ pages/{B}.json\npulled 1: 1 written, 0 failed\n")
+    );
+    assert_eq!(ran.stderr, "");
+}
