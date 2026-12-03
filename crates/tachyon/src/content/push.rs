@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
+use tachyon_core::publish;
 use tachyon_core::schema::{Field, FieldKind, RelationTo, data_fields};
 use tachyon_core::{is_slug, normalize_date_time, richtext, slugify};
 use unicode_normalization::UnicodeNormalization;
@@ -1142,13 +1143,13 @@ fn same(
                     let null = &Value::Null;
                     o.is_object()
                         && n.is_object()
-                        && own
-                            .iter()
-                            .all(|k| eq(o.get(*k).unwrap_or(null), n.get(*k).unwrap_or(null)))
+                        && own.iter().all(|k| {
+                            publish::same(o.get(*k).unwrap_or(null), n.get(*k).unwrap_or(null))
+                        })
                         && same_fields(fields, o, n, &format!("{path}.{i}"), markdown)
                 })
         }
-        (FieldKind::RichText { .. }, _, _) if markdown.contains(path) => eq(
+        (FieldKind::RichText { .. }, _, _) if markdown.contains(path) => publish::same(
             &richtext::markdown_normal(old, &NORMAL),
             &richtext::markdown_normal(new, &NORMAL),
         ),
@@ -1158,7 +1159,7 @@ fn same(
                 _ => o == n,
             }
         }
-        _ => eq(old, new),
+        _ => publish::same(old, new),
     }
 }
 
@@ -1181,35 +1182,6 @@ fn same_fields(
             markdown,
         )
     })
-}
-
-// shortcut: duplicates tachyon_core::publish::same (step 6, #401); fold into it once #401 merges
-/// `a` and `b` as the same JSON, numbers compared by value, exactly (`3` is `3.0`).
-fn eq(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(a), Value::Number(b)) => {
-            let int =
-                |n: &serde_json::Number| n.as_i64().map(i128::from).or(n.as_u64().map(i128::from));
-            match (int(a), int(b)) {
-                (Some(a), Some(b)) => a == b,
-                // a float is whole and that integer, exactly: `as` saturates past i128
-                (Some(i), None) => b
-                    .as_f64()
-                    .is_some_and(|f| f.fract() == 0.0 && f as i128 == i),
-                (None, Some(i)) => a
-                    .as_f64()
-                    .is_some_and(|f| f.fract() == 0.0 && f as i128 == i),
-                (None, None) => a.as_f64() == b.as_f64(),
-            }
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| eq(a, b))
-        }
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| eq(v, w)))
-        }
-        _ => a == b,
-    }
 }
 
 /// How rich text renders for the compare: nothing populated is at hand (`depth=0`), so
