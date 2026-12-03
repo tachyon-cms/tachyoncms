@@ -524,6 +524,11 @@ async fn field_rules_hold_under_skip(pool: PgPool) {
         "fields": [
             {"name": "title", "type": "text"},
             {"name": "locked", "type": "text", "access": {"update": {"role": "editor"}}},
+            {"name": "layout", "type": "blocks", "blocks": [{"slug": "hero", "fields": [
+                {"name": "heading", "type": "text"},
+                {"name": "secret", "type": "text", "access":
+                    {"read": {"role": "editor"}, "update": {"role": ["editor", "viewer"]}}}
+            ]}]},
             {"name": "secret", "type": "text",
              "access": {"read": {"role": "editor"}, "update": {"role": ["editor", "viewer"]}}}
         ]})),
@@ -533,7 +538,8 @@ async fn field_rules_hold_under_skip(pool: PgPool) {
         &admin,
         "POST",
         "/api/notes",
-        Some(json!({"title": "A", "locked": "L", "secret": "S"})),
+        Some(json!({"title": "A", "locked": "L", "secret": "S",
+            "layout": [{"blockType": "hero", "heading": "H", "secret": "S"}]})),
     )
     .await;
     let id = id_of(&created);
@@ -548,6 +554,16 @@ async fn field_rules_hold_under_skip(pool: PgPool) {
     // A field they may not change is refused even sent as it is.
     let same = json!({"locked": "L"});
     assert_problem(&call(&viewer, "PATCH", &skip(&one), Some(same)).await, 403);
+
+    // One inside a block row too.
+    let row = &created["layout"][0];
+    let same = json!({"layout": [
+        {"id": row["id"], "blockType": "hero", "heading": "H", "secret": "S"}
+    ]});
+    let before = versions(&pool, &id).await;
+    let res = call(&viewer, "PATCH", &skip(&one), Some(same)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(versions(&pool, &id).await, before + 1, "a nested field");
 
     // A global's too.
     ok(
