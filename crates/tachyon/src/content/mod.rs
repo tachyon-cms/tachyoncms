@@ -1,19 +1,25 @@
 //! `tachyon content`: a folder of Markdown and JSON files, kept on a server.
 
-#[allow(dead_code)] // push walks the folder from step 5 on
+#[allow(dead_code)] // `open_local` reads images, which arrive in step 10
 pub mod files;
-#[allow(dead_code)] // push reads files from step 5 on
+#[allow(dead_code)] // its writer is for pull (step 11)
 pub mod front_matter;
 #[cfg(test)]
 mod front_matter_fuzz;
+pub mod out;
+pub mod push;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::client::{self, ClientArgs, Exit, Fatal};
+use serde::Deserialize;
+use serde_json::Value;
+use tachyon_core::CollectionSchema;
+
+use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal};
 
 /// `tachyon content push`.
 #[derive(clap::Args)]
-#[allow(dead_code)] // the flags are read once push sends documents (step 5 on)
 pub struct PushArgs {
     /// The folder to push: one subfolder per collection.
     pub dir: PathBuf,
@@ -22,34 +28,271 @@ pub struct PushArgs {
     /// Show what would change, without changing anything.
     #[arg(long)]
     pub dry_run: bool,
-    /// Publish what's pushed.
-    #[arg(long)]
+    /// Publish what's pushed. Hidden and refused until it ships (step 7).
+    #[arg(long, hide = true)]
     pub publish: bool,
     /// Push only this collection. Repeat for more.
     #[arg(long = "collection")]
     pub collections: Vec<String>,
-    /// The upload collection new images go to.
-    #[arg(long)]
+    /// The upload collection new images go to. Hidden and refused until it ships (step 10).
+    #[arg(long, hide = true)]
     pub upload_to: Option<String>,
 }
 
-/// Pushes `args.dir`. For now it only checks the folder, the key and the server.
+/// Pushes `args.dir`: walk, read, match, resolve, compare, then write in rounds (spec D5,
+/// D6, D15). Exit 0 when every file went, 1 when some failed, 2 when the run stopped.
 pub async fn push(args: PushArgs) -> Exit {
-    match check(&args).await {
-        Ok(()) => Exit::Ok,
+    match run(&args).await {
+        Ok(exit) => exit,
         Err(Fatal(why)) => {
-            eprintln!("{why}");
+            eprintln!("{}", out::shown(&why));
             Exit::Stopped
         }
     }
 }
 
-async fn check(args: &PushArgs) -> Result<(), Fatal> {
+async fn run(args: &PushArgs) -> Result<Exit, Fatal> {
+    if args.publish {
+        return Err(Fatal(
+            "`--publish` arrives in a later release; push writes drafts".into(),
+        ));
+    }
+    if args.upload_to.is_some() {
+        return Err(Fatal(
+            "`--upload-to` arrives in a later release; push doesn't upload images yet".into(),
+        ));
+    }
     if !args.dir.is_dir() {
         return Err(Fatal(format!("{} isn't a folder", args.dir.display())));
     }
+    // One trailing slash, as a shell completes a folder name; anything else that isn't one
+    // plain folder name would match no folder the walk reads.
+    let only: Vec<String> = (args.collections.iter())
+        .map(|c| c.strip_suffix('/').unwrap_or(c).to_owned())
+        .collect();
+    for (c, given) in only.iter().zip(&args.collections) {
+        let plain = !c.contains(['/', '\\']) && !files::hidden(c.as_ref(), false);
+        if c.is_empty() || !plain {
+            return Err(Fatal(format!(
+                "--collection {given}: name one collection folder, like posts"
+            )));
+        }
+    }
+    // A misspelt name would push nothing and say nothing.
+    for c in &only {
+        let folder = std::fs::symlink_metadata(args.dir.join(c));
+        if !folder.is_ok_and(|m| m.is_dir()) {
+            return Err(Fatal(format!(
+                "--collection {c}: there's no folder {c} in {}",
+                args.dir.display()
+            )));
+        }
+    }
     let key = std::env::var("TACHYON_API_KEY").ok();
     let (server, key) = client::key_and_server(&args.client, key)?;
-    client::connect(server, &key)?.first_contact().await?;
-    Ok(())
+    let client = client::connect(server, &key)?;
+    let access = client.first_contact().await?;
+    let site = load_site(&client, access).await?;
+    let is_upload = |c: &str| {
+        site.collections
+            .get(c)
+            .is_some_and(|r| r.schema.upload.is_some())
+    };
+    let walked = files::walk(&args.dir, &only, &is_upload)?;
+    push::run(&client, &site, &args.dir, walked, args.dry_run).await
+}
+
+/// A collection or global the key can see.
+pub struct Remote {
+    pub schema: CollectionSchema,
+    /// The collection has drafts and the key may read them (`readDrafts` isn't false).
+    pub drafts: bool,
+    /// Its `/api/access` entry.
+    pub access: Value,
+}
+
+/// What the key sees on the server.
+pub struct Site {
+    pub collections: BTreeMap<String, Remote>,
+    pub globals: BTreeMap<String, Remote>,
+    /// `/api/access`'s `allowIDOnCreate`; false where the server doesn't say.
+    pub allow_id_on_create: bool,
+}
+
+/// The schemas of every collection and global in `access` (the key's `/api/access`).
+pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
+    let list = client
+        .get_json("api/admin/collections")
+        .await
+        .map_err(|e| match e {
+            Failure::Stopped(f) => f,
+            Failure::Status { status, body } => {
+                let why = body["detail"].as_str().or(body["title"].as_str());
+                Fatal(format!(
+                    "couldn't read the schemas (GET /api/admin/collections answered {status}{})",
+                    why.map(|w| format!(": {w}")).unwrap_or_default()
+                ))
+            }
+        })?;
+    let docs = list["docs"].as_array().ok_or_else(|| {
+        Fatal("couldn't read the schemas (GET /api/admin/collections answered without docs)".into())
+    })?;
+    let mut site = Site {
+        collections: BTreeMap::new(),
+        globals: BTreeMap::new(),
+        allow_id_on_create: access["allowIDOnCreate"] == true,
+    };
+    for doc in docs {
+        let raw = &doc["schema"];
+        // Picked on the raw JSON, so a schema this client can't read stops the run only
+        // when the key can see it.
+        let (to, kind) = match raw["kind"].as_str().unwrap_or("collection") {
+            "collection" => (&mut site.collections, "collections"),
+            "global" => (&mut site.globals, "globals"),
+            _ => continue,
+        };
+        let Some(slug) = raw["slug"].as_str() else {
+            continue;
+        };
+        // A schema the key can read but `/api/access` leaves out allows it nothing.
+        let Some(access) = access[kind].get(slug) else {
+            continue;
+        };
+        let schema = CollectionSchema::deserialize(raw)
+            .map_err(|e| Fatal(format!("couldn't read the schema of {slug}: {e}",)))?;
+        let drafts = schema.drafts()
+            && !matches!(access.get("readDrafts"), None | Some(&Value::Bool(false)));
+        to.insert(
+            schema.slug.clone(),
+            Remote {
+                drafts,
+                access: access.clone(),
+                schema,
+            },
+        );
+    }
+    Ok(site)
+}
+
+/// The query a read of `r` adds: `&draft=true` only where it has drafts the key may read,
+/// since `draft=true` on a collection without drafts is a 400 (spec s4).
+pub fn draft_param(r: &Remote) -> &'static str {
+    if r.drafts { "&draft=true" } else { "" }
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn site_reads_drafts_only_where_readable(pool: sqlx::PgPool) {
+        let (port, admin) = support::serve(pool).await;
+        let fields = json!([{"name": "title", "type": "text"}]);
+        let drafts = json!({"drafts": true});
+        for (slug, kind, versions) in [
+            ("posts", "collection", &drafts),
+            ("pages", "collection", &drafts),
+            ("notes", "collection", &Value::Null),
+            ("secrets", "collection", &drafts),
+            ("settings", "global", &drafts),
+        ] {
+            let mut schema = json!({"slug": slug, "kind": kind, "fields": fields});
+            if !versions.is_null() {
+                schema["versions"] = versions.clone();
+            }
+            support::apply_schema(&admin, schema).await;
+        }
+        // A slug that exists is changed in place.
+        let notes = json!({"slug": "notes", "fields": [
+            {"name": "title", "type": "text"}, {"name": "body", "type": "textarea"}
+        ]});
+        support::apply_schema(&admin, notes).await;
+        let key = support::key(
+            &admin,
+            &[
+                "posts:read:drafts",
+                "pages:read",
+                "notes:read",
+                "settings:read",
+            ],
+        )
+        .await;
+        let base = client::server_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let client = client::connect(base, &key).unwrap();
+        let access = client.first_contact().await.unwrap();
+        let site = load_site(&client, access).await.unwrap();
+
+        let seen: Vec<&str> = site.collections.keys().map(String::as_str).collect();
+        assert_eq!(seen, ["notes", "pages", "posts"]);
+        assert_eq!(site.globals.keys().collect::<Vec<_>>(), ["settings"]);
+        let posts = &site.collections["posts"];
+        assert_eq!(posts.schema.slug, "posts");
+        assert_eq!(posts.access["readDrafts"], true);
+        assert_eq!(draft_param(posts), "&draft=true");
+        // Drafts it can't read, and a collection with none, are read published.
+        assert_eq!(draft_param(&site.collections["pages"]), "");
+        assert_eq!(draft_param(&site.collections["notes"]), "");
+        assert_eq!(site.collections["notes"].schema.fields.len(), 2);
+        assert_eq!(draft_param(&site.globals["settings"]), "");
+        assert!(!site.allow_id_on_create);
+        admin.close().await;
+    }
+
+    /// A stub answering `/api/admin/collections` with `docs`: a client to it.
+    async fn schemas_stub(docs: Value) -> Client {
+        let app = axum::Router::new().route(
+            "/api/admin/collections",
+            axum::routing::get(move || async move { axum::Json(json!({"docs": docs})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        client::connect(client::server_url(&format!("http://{addr}")).unwrap(), "k").unwrap()
+    }
+
+    fn drafted(slug: &str) -> Value {
+        json!({"schema": {"slug": slug, "versions": {"drafts": true},
+            "fields": [{"name": "title", "type": "text"}]}})
+    }
+
+    #[tokio::test]
+    async fn conditional_drafts_are_read_as_drafts() {
+        let client = schemas_stub(json!([drafted("a"), drafted("b"), drafted("c")])).await;
+        let access = json!({"globals": {}, "collections": {
+            "a": {"read": true, "readDrafts": "conditional"},
+            "b": {"read": true, "readDrafts": false},
+            "c": {"read": true},
+        }});
+        let site = load_site(&client, access).await.unwrap();
+        assert_eq!(draft_param(&site.collections["a"]), "&draft=true");
+        assert_eq!(draft_param(&site.collections["b"]), "");
+        assert_eq!(draft_param(&site.collections["c"]), "");
+    }
+
+    #[tokio::test]
+    async fn a_schema_the_key_cant_see_is_never_parsed() {
+        let bad =
+            json!({"schema": {"slug": "secrets\n", "fields": [{"name": "x", "type": "hologram"}]}});
+        let client = schemas_stub(json!([drafted("posts"), bad])).await;
+        let mut access = json!({"globals": {}, "collections": {"posts": {"read": true}}});
+        let site = load_site(&client, access.clone()).await.unwrap();
+        assert_eq!(site.collections.keys().collect::<Vec<_>>(), ["posts"]);
+
+        // Seen, it stops the run, naming it; the line is escaped once, as it's printed.
+        access["collections"]["secrets\n"] = json!({"read": true});
+        let Err(Fatal(why)) = load_site(&client, access).await else {
+            panic!("an unreadable schema the key can see was let through");
+        };
+        assert!(why.contains("schema of secrets\n: "), "{why}");
+        assert!(
+            super::out::shown(&why).contains("schema of secrets\\n: "),
+            "{why}"
+        );
+    }
 }

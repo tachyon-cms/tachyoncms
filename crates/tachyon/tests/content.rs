@@ -1,0 +1,1315 @@
+//! `tachyon content push` as a process, against a real server on a test database (spec
+//! D16). "No writes" means no new `documents`, `versions` or `files` rows and every
+//! `updated_at` unchanged, read from the database before and after.
+
+mod support;
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use reqwest::Method;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+/// Writes `text` to `dir/rel`, making its folders.
+fn put(dir: &Path, rel: &str, text: &str) {
+    let path = dir.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// A finished push: its exit code and what it printed.
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn lines(&self) -> Vec<&str> {
+        self.stdout.lines().collect()
+    }
+}
+
+impl std::fmt::Debug for Run {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "exit {:?}\n--- stdout\n{}--- stderr\n{}",
+            self.code, self.stdout, self.stderr
+        )
+    }
+}
+
+/// `tachyon content push <dir> <extra>` against the server on `port` with `key`.
+async fn push(port: u16, key: &str, dir: &Path, extra: &[&str]) -> Run {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tachyon"));
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("TACHYON_") || name.ends_with("_PROXY") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.args(["content", "push"])
+        .arg(dir)
+        .args(extra)
+        .env("TACHYON_SERVER", format!("http://127.0.0.1:{port}"))
+        .env("TACHYON_API_KEY", key);
+    let out: Output = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    Run {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// Row counts of `documents`, `versions` and `files`, and every document's `updated_at`.
+async fn writes(pool: &PgPool) -> (i64, i64, i64, Vec<String>) {
+    let n = |q: &'static str| async move {
+        sqlx::query_scalar::<_, i64>(q)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    let stamps = sqlx::query_scalar::<_, String>(
+        "SELECT id::text || ' ' || updated_at::text FROM documents ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    (
+        n("SELECT count(*) FROM documents").await,
+        n("SELECT count(*) FROM versions").await,
+        n("SELECT count(*) FROM files").await,
+        stamps,
+    )
+}
+
+/// A server with `authors`, `posts` (drafts, linking authors), `parts` (drafts, linking
+/// each other) and a `settings` global never saved; its port, an Admin, and a `*:write` key.
+async fn site(pool: PgPool) -> (u16, support::Admin, String) {
+    let (port, admin) = support::serve(pool).await;
+    for schema in [
+        json!({"slug": "authors", "fields": [
+            {"name": "name", "type": "text"},
+            {"name": "slug", "type": "slug"},
+        ]}),
+        json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text", "maxLength": 40},
+            {"name": "slug", "type": "slug"},
+            {"name": "summary", "type": "text"},
+            {"name": "author", "type": "relationship", "relationTo": "authors"},
+            {"name": "content", "type": "richText", "relationTo": ["authors"]},
+        ]}),
+        json!({"slug": "parts", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text", "maxLength": 40},
+            {"name": "slug", "type": "slug"},
+            {"name": "next", "type": "relationship", "relationTo": "parts"},
+        ]}),
+        // No drafts, and a required link: a cycle here can't be made without its links.
+        json!({"slug": "chain", "fields": [
+            {"name": "slug", "type": "slug"},
+            {"name": "next", "type": "relationship", "relationTo": "chain", "required": true},
+        ]}),
+        json!({"slug": "settings", "kind": "global", "fields": [
+            {"name": "tagline", "type": "text"},
+        ]}),
+    ] {
+        support::apply_schema(&admin, schema).await;
+    }
+    let key = support::key(&admin, &["*:write"]).await;
+    (port, admin, key)
+}
+
+/// `GET path` as the Admin: the JSON answer.
+async fn get(admin: &support::Admin, path: &str) -> Value {
+    let (status, res) = admin.send(Method::GET, path, None).await;
+    assert_eq!(status, 200, "{path}: {res}");
+    res
+}
+
+/// The one document in `c` whose slug is `slug`, its draft where `c` has drafts.
+async fn by_slug(admin: &support::Admin, c: &str, slug: &str) -> Value {
+    let draft = if c == "authors" { "" } else { "&draft=true" };
+    let res = get(
+        admin,
+        &format!("/api/{c}?where[slug][equals]={slug}&depth=0{draft}"),
+    )
+    .await;
+    let docs = res["docs"].as_array().unwrap();
+    assert_eq!(docs.len(), 1, "{c}/{slug}: {res}");
+    docs[0].clone()
+}
+
+fn sample(dir: &Path) {
+    put(dir, "authors/ann.md", "---\nname: Ann\n---\n");
+    put(
+        dir,
+        "posts/hello-world.md",
+        "---\ntitle: Hello world\nauthor: ann\n---\nThe *first* post.\n",
+    );
+    put(
+        dir,
+        "posts/intro.json",
+        r#"{"title": "Intro", "summary": "Where to start"}"#,
+    );
+    put(dir, "globals/settings.json", r#"{"tagline": "Hi"}"#);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn push_twice_writes_nothing_the_second_time(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    sample(dir.path());
+
+    let first = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(first.code, Some(0), "{first:?}");
+    let lines = first.lines();
+    let at = |prefix: &str| {
+        lines
+            .iter()
+            .position(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no line {prefix:?}: {first:?}"))
+    };
+    // The post links the author made in this run, so it's written after it.
+    assert!(at("+ create authors/ann") < at("+ create posts/hello-world"));
+    at("+ create posts/intro");
+    at("+ create globals/settings");
+    assert!(first.stdout.contains("(posts/hello-world.md)"), "{first:?}");
+    assert_eq!(
+        lines.last(),
+        Some(&"pushed 4: 4 created, 0 updated, 0 unchanged, 0 failed"),
+        "{first:?}"
+    );
+    let ann = by_slug(&admin, "authors", "ann").await;
+    let post = by_slug(&admin, "posts", "hello-world").await;
+    assert_eq!(post["author"], ann["id"]);
+    assert_eq!(post["title"], "Hello world");
+    assert_eq!(get(&admin, "/api/globals/settings").await["tagline"], "Hi");
+
+    let before = writes(&pool).await;
+    let second = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(second.code, Some(0), "{second:?}");
+    let lines = second.lines();
+    let (summary, rest) = lines.split_last().unwrap();
+    assert_eq!(rest.len(), 4, "{second:?}");
+    assert!(rest.iter().all(|l| l.starts_with("= ")), "{second:?}");
+    assert_eq!(
+        *summary, "pushed 4: 0 created, 0 updated, 4 unchanged, 0 failed",
+        "{second:?}"
+    );
+    assert!(second.stderr.is_empty(), "{second:?}");
+    assert_eq!(writes(&pool).await, before);
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn dry_run_writes_nothing(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    sample(dir.path());
+    put(dir.path(), "posts/_draft.md", "---\ntitle: Hidden\n---\n");
+
+    let before = writes(&pool).await;
+    let run = push(port, &key, dir.path(), &["--dry-run"]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(run.stdout.contains("+ create posts/hello-world"), "{run:?}");
+    assert!(run.stdout.contains("+ create globals/settings"), "{run:?}");
+    assert!(
+        run.stdout
+            .ends_with("pushed 4: 4 created, 0 updated, 0 unchanged, 0 failed\n"),
+        "{run:?}"
+    );
+    // The hidden name is one count line.
+    assert!(run.stderr.contains("! 1 hidden name skipped"), "{run:?}");
+    assert_eq!(writes(&pool).await, before);
+
+    // Pushed for real, then changed: the dry run names the change and writes nothing.
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    put(
+        dir.path(),
+        "posts/intro.json",
+        r#"{"title": "Start here", "summary": "Where to start"}"#,
+    );
+    let before = writes(&pool).await;
+    let run = push(port, &key, dir.path(), &["--dry-run"]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(
+        run.lines().contains(&"~ update posts/intro: title"),
+        "{run:?}"
+    );
+    assert_eq!(writes(&pool).await, before);
+    assert_eq!(by_slug(&admin, "posts", "intro").await["title"], "Intro");
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_422_file_fails_and_the_rest_go(pool: PgPool) {
+    let (port, admin, key) = site(pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    sample(dir.path());
+    let long = "x".repeat(41);
+    put(
+        dir.path(),
+        "posts/long.md",
+        &format!("---\ntitle: {long}\n---\n"),
+    );
+    // A file that can't be read fails too, before any request.
+    put(dir.path(), "posts/typo.md", "---\ntitel: A\n---\n");
+    std::fs::write(dir.path().join("posts/bad.md"), b"\xff").unwrap();
+
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(
+        run.stderr
+            .lines()
+            .any(|l| l.starts_with("✗ posts/long.md: title: ")),
+        "{run:?}"
+    );
+    assert!(
+        run.stderr
+            .contains("✗ posts/typo.md: `titel` isn't a field of posts"),
+        "{run:?}"
+    );
+    // A read error names the file once.
+    assert!(
+        run.stderr
+            .lines()
+            .any(|l| l == "✗ posts/bad.md isn't UTF-8"),
+        "{run:?}"
+    );
+    assert!(run.stdout.contains("+ create posts/hello-world"), "{run:?}");
+    assert!(
+        run.stdout
+            .ends_with("pushed 7: 4 created, 0 updated, 0 unchanged, 3 failed\n"),
+        "{run:?}"
+    );
+    by_slug(&admin, "posts", "intro").await;
+    let none = get(&admin, "/api/posts?where[slug][equals]=long&draft=true").await;
+    assert_eq!(none["docs"], json!([]));
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn users_are_refused_with_one_line(pool: PgPool) {
+    let (port, admin, key) = site(pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "users/ann.md", "---\nname: Ann\n---\n");
+    put(dir.path(), "users/bob.json", r#"{"name": "Bob"}"#);
+    put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let refused: Vec<&str> = run
+        .stderr
+        .lines()
+        .filter(|l| l.contains("users can't be pushed"))
+        .collect();
+    assert_eq!(
+        refused,
+        ["! users: skipped; users can't be pushed: passwords can't travel in files"],
+        "{run:?}"
+    );
+    assert!(run.stdout.contains("+ create authors/ann"), "{run:?}");
+    assert!(
+        run.stdout
+            .ends_with("pushed 1: 1 created, 0 updated, 0 unchanged, 0 failed\n"),
+        "{run:?}"
+    );
+    by_slug(&admin, "authors", "ann").await;
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn link_cycles_between_new_documents_converge(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(
+        dir.path(),
+        "parts/part-1.md",
+        "---\ntitle: One\nnext: part-2\n---\n",
+    );
+    put(
+        dir.path(),
+        "parts/part-2.md",
+        "---\ntitle: Two\nnext: part-1\n---\n",
+    );
+
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(run.stdout.contains("+ create parts/part-1"), "{run:?}");
+    assert!(run.stdout.contains("+ create parts/part-2"), "{run:?}");
+    let one = by_slug(&admin, "parts", "part-1").await;
+    let two = by_slug(&admin, "parts", "part-2").await;
+    assert_eq!(one["next"], two["id"]);
+    assert_eq!(two["next"], one["id"]);
+    assert_eq!(one["title"], "One");
+
+    let before = writes(&pool).await;
+    let again = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(again.code, Some(0), "{again:?}");
+    assert_eq!(again.lines()[..2], ["= parts/part-1", "= parts/part-2"]);
+    assert_eq!(writes(&pool).await, before);
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_removed_key_leaves_the_server_value(pool: PgPool) {
+    let (port, admin, key) = site(pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = "posts/intro.md";
+    put(dir.path(), file, "---\ntitle: Intro\nsummary: Short\n---\n");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+
+    put(dir.path(), file, "---\ntitle: Intro again\n---\n");
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(
+        run.lines().contains(&"~ update posts/intro: title"),
+        "{run:?}"
+    );
+    let doc = by_slug(&admin, "posts", "intro").await;
+    assert_eq!(doc["title"], "Intro again");
+    assert_eq!(doc["summary"], "Short");
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn null_clears_it(pool: PgPool) {
+    let (port, admin, key) = site(pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = "posts/intro.md";
+    put(dir.path(), file, "---\ntitle: Intro\nsummary: Short\n---\n");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+
+    put(dir.path(), file, "---\ntitle: Intro\nsummary: null\n---\n");
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(
+        run.lines().contains(&"~ update posts/intro: summary"),
+        "{run:?}"
+    );
+    assert_eq!(
+        by_slug(&admin, "posts", "intro").await["summary"],
+        Value::Null
+    );
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn only_collection_folders_named_are_pushed(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    sample(dir.path());
+
+    let run = push(port, &key, dir.path(), &["--collection", "authors"]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert_eq!(
+        run.lines(),
+        [
+            "+ create authors/ann                  (authors/ann.md)",
+            "pushed 1: 1 created, 0 updated, 0 unchanged, 0 failed"
+        ],
+        "{run:?}"
+    );
+    by_slug(&admin, "authors", "ann").await;
+    let none = get(&admin, "/api/posts?draft=true").await;
+    assert_eq!(none["docs"], json!([]));
+
+    // A name no folder has stops the run before anything is written.
+    let before = writes(&pool).await;
+    let run = push(port, &key, dir.path(), &["--collection", "post"]).await;
+    assert_eq!(run.code, Some(2), "{run:?}");
+    assert!(run.stderr.contains("--collection post: "), "{run:?}");
+    assert_eq!(writes(&pool).await, before);
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn published_copies_wait_for_publish(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(
+        dir.path(),
+        "posts/intro.json",
+        r#"{"title": "Intro", "_published": {"title": "Old"}}"#,
+    );
+    let before = writes(&pool).await;
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(
+        run.stderr.contains(
+            "✗ posts/intro.json: `_published` is read in a later release; push writes drafts"
+        ),
+        "{run:?}"
+    );
+    assert_eq!(writes(&pool).await, before);
+    admin.close().await;
+}
+
+/// File names and server text are untrusted: control and bidi characters print escaped.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn printed_names_escape_control_and_bidi_characters(pool: PgPool) {
+    let (port, admin, key) = site(pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(
+        dir.path(),
+        "posts/evil\u{202e}gpj.md",
+        "---\ntitle: A\n---\n",
+    );
+    put(dir.path(), "posts/bell\u{7}.md", "---\ntitle: A\n---\n");
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(!run.stderr.contains('\u{202e}'), "{run:?}");
+    assert!(!run.stderr.contains('\u{7}'), "{run:?}");
+    assert!(run.stderr.contains("\\u{202e}"), "{run:?}");
+    assert!(run.stderr.contains("\\u{7}"), "{run:?}");
+    admin.close().await;
+}
+
+/// How many versions the document `id` has.
+async fn versions(pool: &PgPool, id: &Value) -> i64 {
+    let id: uuid::Uuid = id.as_str().unwrap().parse().unwrap();
+    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM versions WHERE document_id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_file_prints_at_most_20_errors(pool: PgPool) {
+    let (port, admin, key) = site(pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let keys: String = (1..=25).map(|n| format!("k{n}: x\n")).collect();
+    put(dir.path(), "posts/many.md", &format!("---\n{keys}---\n"));
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    let lines: Vec<&str> = run.stderr.lines().collect();
+    assert_eq!(lines.len(), 21, "{run:?}");
+    assert!(
+        lines[..20]
+            .iter()
+            .all(|l| l.starts_with("✗ posts/many.md: `k"))
+    );
+    assert_eq!(lines[20], "✗ posts/many.md: and 5 more");
+    assert!(run.stdout.ends_with("0 unchanged, 1 failed\n"), "{run:?}");
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_cycle_the_server_refuses_says_how_to_break_it(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "chain/a.md", "---\nnext: b\n---\n");
+    put(dir.path(), "chain/b.md", "---\nnext: a\n---\n");
+    let before = writes(&pool).await;
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    let hint = "these files link to each other; push one without the link first";
+    for file in ["chain/a.md", "chain/b.md"] {
+        assert!(run.stderr.contains(&format!("✗ {file}: next: ")), "{run:?}");
+        assert!(run.stderr.contains(&format!("✗ {file}: {hint}")), "{run:?}");
+    }
+    assert_eq!(writes(&pool).await, before);
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rich_text_link_waits_for_its_document(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+    put(
+        dir.path(),
+        "posts/a-post.md",
+        "---\ntitle: A post\n---\nBy [Ann](doc:authors/ann).\n",
+    );
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let lines = run.lines();
+    let at = |p: &str| lines.iter().position(|l| l.starts_with(p)).unwrap();
+    // `authors` sorts first anyway; the post is in a later round, not just later.
+    assert!(at("+ create authors/ann") < at("+ create posts/a-post"));
+    let ann = by_slug(&admin, "authors", "ann").await;
+    let post = by_slug(&admin, "posts", "a-post").await;
+    assert!(
+        post["content"]
+            .to_string()
+            .contains(ann["id"].as_str().unwrap()),
+        "{post}"
+    );
+
+    let before = writes(&pool).await;
+    let again = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(
+        again.lines()[..2],
+        ["= authors/ann", "= posts/a-post"],
+        "{again:?}"
+    );
+    assert_eq!(writes(&pool).await, before);
+    admin.close().await;
+}
+
+/// A rich text link to the slug a rename gives waits for the rename, even when the rename
+/// itself waits for a new document.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rich_text_link_waits_for_a_rename(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    support::apply_schema(
+        &admin,
+        json!({"slug": "pages", "fields": [
+            {"name": "slug", "type": "slug"},
+            {"name": "author", "type": "relationship", "relationTo": "authors"},
+            {"name": "body", "type": "richText", "relationTo": ["pages"]},
+        ]}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "pages/old.md", "");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let page = get(&admin, "/api/pages?where[slug][equals]=old").await["docs"][0].clone();
+    let id = page["id"].as_str().unwrap();
+
+    std::fs::remove_file(dir.path().join("pages/old.md")).unwrap();
+    put(dir.path(), "authors/newbie.md", "---\nname: New\n---\n");
+    put(
+        dir.path(),
+        "pages/new.md",
+        &format!("---\nid: {id}\nauthor: newbie\n---\n"),
+    );
+    put(dir.path(), "pages/link.md", "See [it](doc:pages/new).\n");
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let lines = run.lines();
+    let at = |p: &str| lines.iter().position(|l| l.starts_with(p)).unwrap();
+    assert!(
+        at("~ update pages/new") < at("+ create pages/link"),
+        "{run:?}"
+    );
+    let link = get(&admin, "/api/pages?where[slug][equals]=link").await["docs"][0].clone();
+    assert!(link["body"].to_string().contains(id), "{link}");
+    admin.close().await;
+}
+
+/// Two renames whose rich text links each other's new slug: each is renamed without the
+/// link, which is written once both slugs are given.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn renames_linking_each_others_new_slugs_converge(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    support::apply_schema(
+        &admin,
+        json!({"slug": "pages", "fields": [
+            {"name": "slug", "type": "slug"},
+            {"name": "body", "type": "richText", "relationTo": ["pages"]},
+        ]}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "pages/a1.md", "");
+    put(dir.path(), "pages/b1.md", "");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let id = |slug: &'static str| {
+        let admin = &admin;
+        async move {
+            let res = get(admin, &format!("/api/pages?where[slug][equals]={slug}")).await;
+            res["docs"][0]["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let (a, b) = (id("a1").await, id("b1").await);
+    std::fs::remove_dir_all(dir.path().join("pages")).unwrap();
+    put(
+        dir.path(),
+        "pages/a2.md",
+        &format!("---\nid: {a}\n---\nSee [b](doc:pages/b2).\n"),
+    );
+    put(
+        dir.path(),
+        "pages/b2.md",
+        &format!("---\nid: {b}\n---\nSee [a](doc:pages/a2).\n"),
+    );
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    for page in ["a2", "b2"] {
+        let line = format!("~ update pages/{page}: body, slug");
+        assert!(run.lines().contains(&line.as_str()), "{run:?}");
+    }
+    let before = writes(&pool).await;
+    let again = push(port, &key, dir.path(), &[]).await;
+    assert!(
+        again.stdout.ends_with("2 unchanged, 0 failed\n"),
+        "{again:?}"
+    );
+    assert_eq!(writes(&pool).await, before);
+    let pages = get(&admin, "/api/pages?where[slug][in]=a2,b2&sort=slug").await;
+    assert!(pages["docs"][0]["body"].to_string().contains(&b), "{pages}");
+    assert!(pages["docs"][1]["body"].to_string().contains(&a), "{pages}");
+    admin.close().await;
+}
+
+/// A cycle member whose peer fails is left made without its links, and says so.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_cycle_whose_peer_fails_says_the_links_wait(pool: PgPool) {
+    let (port, admin, key) = site(pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let long = "x".repeat(41);
+    put(
+        dir.path(),
+        "parts/part-1.md",
+        "---\ntitle: One\nnext: part-2\n---\n",
+    );
+    put(
+        dir.path(),
+        "parts/part-2.md",
+        &format!("---\ntitle: {long}\nnext: part-1\n---\n"),
+    );
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(
+        run.stderr.contains(
+            "✗ parts/part-1.md: next: `parts/part-2` wasn't written: its file failed; \
+             parts/part-1 is on the server without its links, and the next push adds them"
+        ),
+        "{run:?}"
+    );
+    assert_eq!(
+        by_slug(&admin, "parts", "part-1").await["next"],
+        Value::Null
+    );
+    admin.close().await;
+}
+
+/// Only the cycle is made without its links: a file that links into it waits, and is
+/// written once, whole.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_file_downstream_of_a_cycle_is_written_once(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(
+        dir.path(),
+        "parts/part-1.md",
+        "---\ntitle: One\nnext: part-2\n---\n",
+    );
+    put(
+        dir.path(),
+        "parts/part-2.md",
+        "---\ntitle: Two\nnext: part-1\n---\n",
+    );
+    put(
+        dir.path(),
+        "parts/part-3.md",
+        "---\ntitle: Three\nnext: part-1\n---\n",
+    );
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let one = by_slug(&admin, "parts", "part-1").await;
+    let three = by_slug(&admin, "parts", "part-3").await;
+    assert_eq!(three["next"], one["id"]);
+    assert_eq!(versions(&pool, &three["id"]).await, 1);
+    assert_eq!(versions(&pool, &one["id"]).await, 2);
+    admin.close().await;
+}
+
+/// A file renames a document to a slug another document here still holds: a link by
+/// that slug could mean either, so it fails rather than guess.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_link_to_a_slug_a_rename_takes_fails(pool: PgPool) {
+    let (port, admin, key) = site(pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+    put(dir.path(), "authors/bob.md", "---\nname: Bob\n---\n");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let ann = by_slug(&admin, "authors", "ann").await;
+    let bob = by_slug(&admin, "authors", "bob").await;
+    let ann_id = ann["id"].as_str().unwrap();
+
+    std::fs::remove_dir_all(dir.path().join("authors")).unwrap();
+    put(
+        dir.path(),
+        "authors/ann.md",
+        &format!("---\nid: {ann_id}\nslug: bob\nname: Ann\n---\n"),
+    );
+    put(
+        dir.path(),
+        "posts/p.md",
+        "---\ntitle: P\nauthor: bob\n---\n",
+    );
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    let line = format!(
+        "✗ posts/p.md: author: `authors/bob` names two documents: {} here, and {ann_id}, \
+         which authors/ann.md renames to it",
+        bob["id"].as_str().unwrap()
+    );
+    assert!(run.stderr.contains(&line), "{run:?}");
+    let none = get(&admin, "/api/posts?draft=true").await;
+    assert_eq!(none["docs"], json!([]));
+    admin.close().await;
+}
+
+/// A file renames a document away from a slug while a new file takes it: the rename goes
+/// first, the new document is made, and a link by the slug names the new one.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_slug_a_rename_frees_is_free_for_a_new_file(pool: PgPool) {
+    let (port, admin, key) = site(pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let old = by_slug(&admin, "authors", "ann").await;
+    let old_id = old["id"].as_str().unwrap();
+
+    put(
+        dir.path(),
+        "authors/anna.md",
+        &format!("---\nid: {old_id}\nname: Ann\n---\n"),
+    );
+    put(dir.path(), "authors/ann.md", "---\nname: New Ann\n---\n");
+    put(
+        dir.path(),
+        "posts/p.md",
+        "---\ntitle: P\nauthor: ann\n---\n",
+    );
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let lines = run.lines();
+    let at = |prefix: &str| {
+        lines
+            .iter()
+            .position(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no line {prefix:?}: {run:?}"))
+    };
+    assert!(
+        at("~ update authors/anna: slug") < at("+ create authors/ann "),
+        "{run:?}"
+    );
+    assert_eq!(by_slug(&admin, "authors", "anna").await["id"], old["id"]);
+    let new = by_slug(&admin, "authors", "ann").await;
+    assert_eq!(new["name"], "New Ann");
+    assert_eq!(by_slug(&admin, "posts", "p").await["author"], new["id"]);
+    admin.close().await;
+}
+
+/// A new file takes the slug a rename frees only once the rename is written: when the
+/// rename fails, the new file fails too, and nothing is created.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_slug_a_failed_rename_still_holds_isnt_taken(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "posts/ann.md", "---\ntitle: Ann\n---\n");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let old = by_slug(&admin, "posts", "ann").await;
+    let old_id = old["id"].as_str().unwrap();
+
+    // The rename is refused: the title is over its 40 characters.
+    let long = "x".repeat(41);
+    put(
+        dir.path(),
+        "posts/anna.md",
+        &format!("---\nid: {old_id}\ntitle: {long}\n---\n"),
+    );
+    put(dir.path(), "posts/ann.md", "---\ntitle: New Ann\n---\n");
+    let before = writes(&pool).await;
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(
+        run.stderr
+            .lines()
+            .any(|l| l.starts_with("✗ posts/anna.md: title: ")),
+        "{run:?}"
+    );
+    let held = format!(
+        "✗ posts/ann.md: `posts/ann` is still the slug of {old_id}, whose rename in \
+         posts/anna.md failed"
+    );
+    assert!(run.stderr.contains(&held), "{run:?}");
+    assert_eq!(writes(&pool).await, before);
+    admin.close().await;
+}
+
+/// A rename that fails before any write (a link it can't resolve, or another file naming
+/// the same document) still holds its slug: the new file taking it fails, nothing is
+/// written, and the slug names one document.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_slug_a_rename_that_cant_resolve_still_holds_isnt_taken(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "posts/ann.md", "---\ntitle: Ann\n---\n");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let old_id = by_slug(&admin, "posts", "ann").await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let held = format!(
+        "✗ posts/ann.md: `posts/ann` is still the slug of {old_id}, whose rename in \
+         posts/anna.md failed"
+    );
+    put(dir.path(), "posts/ann.md", "---\ntitle: New Ann\n---\n");
+    let slugs = || async {
+        let res = get(&admin, "/api/posts?where[slug][equals]=ann&draft=true").await;
+        res["docs"].as_array().unwrap().len()
+    };
+
+    // A link it can't resolve.
+    put(
+        dir.path(),
+        "posts/anna.md",
+        &format!("---\nid: {old_id}\ntitle: Ann\nauthor: nobody\n---\n"),
+    );
+    let before = writes(&pool).await;
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(run.stderr.contains("✗ posts/anna.md: author: "), "{run:?}");
+    assert!(run.stderr.contains(&held), "{run:?}");
+    assert_eq!(writes(&pool).await, before);
+    assert_eq!(slugs().await, 1);
+
+    // Another file naming the same document.
+    put(
+        dir.path(),
+        "posts/anna.md",
+        &format!("---\nid: {old_id}\ntitle: Ann\n---\n"),
+    );
+    put(
+        dir.path(),
+        "posts/twin.md",
+        &format!("---\nid: {old_id}\ntitle: Ann\n---\n"),
+    );
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(run.stderr.contains("names the same document"), "{run:?}");
+    // Both files rename it away from `ann`; either is named.
+    let held = format!("✗ posts/ann.md: `posts/ann` is still the slug of {old_id}, whose rename");
+    assert!(run.stderr.contains(&held), "{run:?}");
+    assert_eq!(writes(&pool).await, before);
+    assert_eq!(slugs().await, 1);
+    admin.close().await;
+}
+
+/// A rename whose rich text links a new document, which links the rename's new slug in
+/// turn: the rename goes first without that link, and every link lands in one push.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rename_and_a_new_document_linking_each_other_converge(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    support::apply_schema(
+        &admin,
+        json!({"slug": "pages", "fields": [
+            {"name": "slug", "type": "slug"},
+            {"name": "body", "type": "richText", "relationTo": ["pages"]},
+        ]}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "pages/old.md", "");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let page = get(&admin, "/api/pages?where[slug][equals]=old").await["docs"][0].clone();
+    let id = page["id"].as_str().unwrap();
+
+    std::fs::remove_file(dir.path().join("pages/old.md")).unwrap();
+    put(
+        dir.path(),
+        "pages/new.md",
+        &format!("---\nid: {id}\n---\nSee [c](doc:pages/c).\n"),
+    );
+    put(dir.path(), "pages/c.md", "Back to [new](doc:pages/new).\n");
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let c = get(&admin, "/api/pages?where[slug][equals]=c").await["docs"][0].clone();
+    let new = get(&admin, "/api/pages?where[slug][equals]=new").await["docs"][0].clone();
+    assert!(c["body"].to_string().contains(id), "{c}");
+    assert!(
+        new["body"].to_string().contains(c["id"].as_str().unwrap()),
+        "{new}"
+    );
+    let before = writes(&pool).await;
+    let again = push(port, &key, dir.path(), &[]).await;
+    assert!(
+        again.stdout.ends_with("2 unchanged, 0 failed\n"),
+        "{again:?}"
+    );
+    assert_eq!(writes(&pool).await, before);
+    admin.close().await;
+}
+
+/// A rename whose relationship links the new document taking its old slug: the rename
+/// goes first without the link, the new document follows, then the link.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rename_whose_relationship_links_the_create_at_its_old_slug_converges(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "parts/ann.md", "---\ntitle: Ann\n---\n");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let old = by_slug(&admin, "parts", "ann").await;
+    let old_id = old["id"].as_str().unwrap();
+
+    put(
+        dir.path(),
+        "parts/anna.md",
+        &format!("---\nid: {old_id}\ntitle: Ann\nnext: ann\n---\n"),
+    );
+    put(dir.path(), "parts/ann.md", "---\ntitle: New\n---\n");
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let new = by_slug(&admin, "parts", "ann").await;
+    assert_eq!(new["title"], "New");
+    let anna = by_slug(&admin, "parts", "anna").await;
+    assert_eq!(anna["id"], old["id"]);
+    assert_eq!(anna["next"], new["id"]);
+
+    let before = writes(&pool).await;
+    let again = push(port, &key, dir.path(), &[]).await;
+    assert!(
+        again.stdout.ends_with("2 unchanged, 0 failed\n"),
+        "{again:?}"
+    );
+    assert_eq!(writes(&pool).await, before);
+    admin.close().await;
+}
+
+/// A stand-in that takes ids on create but finds every one taken: what it was sent.
+async fn taken_stub() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    use axum::{body::Body, extract::Request, http::StatusCode, response::IntoResponse};
+    let posts = json!({"slug": "posts", "fields": [
+        {"name": "title", "type": "text"}, {"name": "slug", "type": "slug"}]});
+    let folders = json!({"slug": "things", "fields": [{"name": "title", "type": "text"}]});
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let app = axum::Router::new().fallback(move |req: Request<Body>| {
+        let (seen, posts, folders) = (seen.clone(), posts.clone(), folders.clone());
+        async move {
+            let (method, path) = (req.method().clone(), req.uri().path().to_owned());
+            let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let all = json!({"read": true, "create": true, "update": true});
+            let answer = match (method.as_str(), path.as_str()) {
+                ("GET", "/api/access") => json!({"allowIDOnCreate": true, "globals": {},
+                    "collections": {"posts": all, "things": all}}),
+                ("GET", "/api/admin/collections") => {
+                    json!({"docs": [{"schema": posts}, {"schema": folders}]})
+                }
+                ("GET", "/api/posts") => json!({"docs": [], "hasNextPage": false}),
+                ("GET", _) => return StatusCode::NOT_FOUND.into_response(),
+                ("POST", _) => {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    seen.lock().unwrap().push(v.clone());
+                    if v.get("id").is_some() {
+                        let taken = json!({"status": 409, "title": "Conflict",
+                            "detail": "that id is taken; leave `id` out to get a new one"});
+                        return (StatusCode::CONFLICT, axum::Json(taken)).into_response();
+                    }
+                    let made = json!({"id": "0190c5c8-7b5e-7c3a-9f1e-000000000001"});
+                    return (StatusCode::CREATED, axum::Json(made)).into_response();
+                }
+                _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            };
+            axum::Json(answer).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (port, sent)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_taken_id_is_left_out_only_where_a_slug_finds_the_document() {
+    let (port, sent) = taken_stub().await;
+    let dir = tempfile::tempdir().unwrap();
+    let id = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f70";
+    put(
+        dir.path(),
+        "posts/intro.json",
+        &format!(r#"{{"id": "{id}", "title": "Intro"}}"#),
+    );
+    put(
+        dir.path(),
+        "things/one.json",
+        &format!(r#"{{"id": "{id}", "title": "One"}}"#),
+    );
+    let run = push(port, "tcy_x", dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(
+        run.lines().contains(
+            &"+ create posts/intro (new id 0190c5c8-7b5e-7c3a-9f1e-000000000001; that id is taken here)"
+        ),
+        "{run:?}"
+    );
+    assert!(
+        run.stderr.contains(
+            "✗ things/one.json: that id is taken here (in use, trashed or deleted); \
+             give the file a new id or remove it"
+        ),
+        "{run:?}"
+    );
+    // posts: with the id, then once without; things: never without it.
+    let sent = sent.lock().unwrap();
+    let ids: Vec<bool> = sent.iter().map(|b| b.get("id").is_some()).collect();
+    assert_eq!(ids, [true, false, true], "{sent:?}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_that_cant_read_its_new_draft_doesnt_create_twice(pool: PgPool) {
+    let (port, admin, _) = site(pool.clone()).await;
+    // `memos`: no draft is readable; `notes`: only drafts titled "open" are.
+    for (slug, rule) in [
+        ("memos", json!(false)),
+        ("notes", json!({"title": {"equals": "open"}})),
+    ] {
+        support::apply_schema(
+            &admin,
+            json!({"slug": slug, "versions": {"drafts": true},
+                   "access": {"readDrafts": rule}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+            ]}),
+        )
+        .await;
+    }
+    // `logs`: no drafts, and only documents titled "open" are readable.
+    support::apply_schema(
+        &admin,
+        json!({"slug": "logs", "access": {"read": {"title": {"equals": "open"}}}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "slug", "type": "slug"},
+        ]}),
+    )
+    .await;
+    // Access rules never bind an Admin.
+    let key = support::user_key(&admin, "editor", &["*:write"]).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "memos/one.md", "---\ntitle: One\n---\n");
+
+    let before = writes(&pool).await;
+    for _ in 0..2 {
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr.contains(
+                "✗ memos/one.md: this key can't read the drafts it would create in memos; \
+                 it needs read:drafts"
+            ),
+            "{run:?}"
+        );
+    }
+    assert_eq!(writes(&pool).await, before);
+
+    // Conditional: the new draft may be hidden from the key, so creates are refused too,
+    // even with an `id`, and a document it can find is still updated.
+    put(dir.path(), "notes/shut.md", "---\ntitle: closed\n---\n");
+    put(
+        dir.path(),
+        "notes/known.md",
+        "---\nid: 0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f79\ntitle: closed\n---\n",
+    );
+    let line = "this key reads drafts in notes only conditionally, so push can't find what \
+                it would create; use a key with read:drafts for new files";
+    let before = writes(&pool).await;
+    for _ in 0..2 {
+        let run = push(port, &key, dir.path(), &["--collection", "notes"]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        for file in ["shut", "known"] {
+            let failed = format!("✗ notes/{file}.md: {line}");
+            assert!(run.stderr.contains(&failed), "{run:?}");
+        }
+    }
+    assert_eq!(writes(&pool).await, before);
+    std::fs::remove_file(dir.path().join("notes/shut.md")).unwrap();
+    std::fs::remove_file(dir.path().join("notes/known.md")).unwrap();
+
+    // Without drafts, a conditional read rule can hide a new document just the same.
+    put(dir.path(), "logs/shut.md", "---\ntitle: closed\n---\n");
+    let line = "this key reads logs only conditionally, so push can't find what it would \
+                create; use a key that reads all of logs for new files";
+    let before = writes(&pool).await;
+    for _ in 0..2 {
+        let run = push(port, &key, dir.path(), &["--collection", "logs"]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        let failed = format!("✗ logs/shut.md: {line}");
+        assert!(run.stderr.contains(&failed), "{run:?}");
+    }
+    assert_eq!(writes(&pool).await, before);
+    let (status, res) = admin
+        .send(
+            Method::POST,
+            "/api/notes",
+            Some(json!({"title": "open", "slug": "open"})),
+        )
+        .await;
+    assert_eq!(status, 201, "{res}");
+    put(dir.path(), "notes/open.md", "---\ntitle: open\n---\n");
+    let run = push(port, &key, dir.path(), &["--collection", "notes"]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(run.lines().contains(&"= notes/open"), "{run:?}");
+    admin.close().await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rich_document_pushed_twice_is_unchanged(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    support::apply_schema(
+        &admin,
+        json!({"slug": "pages", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "slug", "type": "slug"},
+            {"name": "body", "type": "richText", "relationTo": ["authors"], "blocks": [
+                {"slug": "callout", "fields": [
+                    {"name": "kind", "type": "text"},
+                    {"name": "body", "type": "richText"},
+                ]},
+            ]},
+            {"name": "tags", "type": "select", "multiple": true, "options": ["a", "b", "c"]},
+            {"name": "people", "type": "relationship", "relationTo": "authors", "hasMany": true},
+            {"name": "when", "type": "date"},
+            {"name": "score", "type": "number"},
+            {"name": "seo", "type": "group", "fields": [
+                {"name": "robots", "type": "text", "default": "index"},
+                {"name": "title", "type": "text"},
+            ]},
+            {"name": "links", "type": "array", "fields": [
+                {"name": "label", "type": "text"},
+                {"name": "url", "type": "text"},
+            ]},
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "hero", "fields": [
+                    {"name": "heading", "type": "text"},
+                    {"name": "size", "type": "number"},
+                ]},
+            ]},
+        ]}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+    put(dir.path(), "authors/bob.md", "---\nname: Bob\n---\n");
+    put(
+        dir.path(),
+        "pages/rich.md",
+        concat!(
+            "---\n",
+            "title: Rich\n",
+            "tags: [a, c]\n",
+            "people: [ann, bob]\n",
+            "when: 2026-12-03T10:00:00+01:00\n",
+            "score: 3.0\n",
+            "seo:\n",
+            "  title: Hi\n",
+            "links:\n",
+            "  - label: One\n",
+            "    url: https://example.com/1\n",
+            "  - label: Two\n",
+            "    url: https://example.com/2\n",
+            "layout:\n",
+            "  - blockType: hero\n",
+            "    heading: Big\n",
+            "    size: 2.0\n",
+            "---\n",
+            "## A heading\n",
+            "\n",
+            "Some *text* with a [link](doc:authors/ann) and `code`.\n",
+            "\n",
+            "- one\n",
+            "- two\n",
+            "  1. nested\n",
+            "\n",
+            "1. first\n",
+            "2. second\n",
+            "\n",
+            "- [ ] todo\n",
+            "- [x] done\n",
+            "\n",
+            "| a | b |\n",
+            "|---|---|\n",
+            "| 1 | 2 |\n",
+            "\n",
+            "```rust\n",
+            "fn main() {}\n",
+            "```\n",
+            "\n",
+            ":::callout{kind=\"note\"}\n",
+            "Inside **bold**.\n",
+            ":::\n",
+            "\n",
+            "> quoted\n",
+            "\n",
+            "---\n",
+        ),
+    );
+
+    let first = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(first.code, Some(0), "{first:?}");
+    assert!(first.stdout.contains("+ create pages/rich"), "{first:?}");
+
+    let unchanged = || async {
+        let before = writes(&pool).await;
+        let again = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(again.code, Some(0), "{again:?}");
+        let lines = again.lines();
+        let (summary, rest) = lines.split_last().unwrap();
+        assert!(rest.iter().all(|l| l.starts_with("= ")), "{again:?}");
+        assert_eq!(
+            *summary, "pushed 3: 0 created, 0 updated, 3 unchanged, 0 failed",
+            "{again:?}"
+        );
+        assert_eq!(writes(&pool).await, before);
+    };
+    unchanged().await;
+
+    // Written by an update this time, it reads back the same way.
+    let rich = dir.path().join("pages/rich.md");
+    let text = std::fs::read_to_string(&rich).unwrap();
+    std::fs::write(&rich, text.replace("title: Rich", "title: Richer")).unwrap();
+    let edit = push(port, &key, dir.path(), &[]).await;
+    assert!(
+        edit.lines().contains(&"~ update pages/rich: title"),
+        "{edit:?}"
+    );
+    unchanged().await;
+    admin.close().await;
+}
+
+/// A create answered without an `id` fails its file, alone and inside a link cycle, and
+/// never stops the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_answered_without_an_id_fails_its_file() {
+    use axum::{extract::Request, http::StatusCode, response::IntoResponse};
+    let parts = json!({"slug": "parts", "fields": [
+        {"name": "slug", "type": "slug"},
+        {"name": "next", "type": "relationship", "relationTo": "parts"}]});
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let parts = parts.clone();
+        async move {
+            let all = json!({"read": true, "create": true, "update": true});
+            let answer = match (req.method().as_str(), req.uri().path()) {
+                ("GET", "/api/access") => json!({"globals": {}, "collections": {"parts": all}}),
+                ("GET", "/api/admin/collections") => json!({"docs": [{"schema": parts}]}),
+                ("GET", "/api/parts") => json!({"docs": [], "hasNextPage": false}),
+                ("POST", "/api/parts") => {
+                    return (StatusCode::CREATED, axum::Json(json!({"slug": "x"}))).into_response();
+                }
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            };
+            axum::Json(answer).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "parts/solo.md", "");
+    put(dir.path(), "parts/a.md", "---\nnext: b\n---\n");
+    put(dir.path(), "parts/b.md", "---\nnext: a\n---\n");
+    let run = push(port, "tcy_x", dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    for file in ["solo", "a", "b"] {
+        let line = format!("✗ parts/{file}.md: POST /api/parts answered without an id");
+        assert!(run.stderr.contains(&line), "{run:?}");
+    }
+    assert!(
+        run.stdout
+            .ends_with("pushed 3: 0 created, 0 updated, 0 unchanged, 3 failed\n"),
+        "{run:?}"
+    );
+}

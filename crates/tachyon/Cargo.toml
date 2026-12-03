@@ -19,10 +19,12 @@ tachyon-api.workspace = true
 tachyon-core.workspace = true
 tachyon-db.workspace = true
 tachyon-media.workspace = true
+uuid.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 tracing-subscriber.workspace = true
+unicode-normalization.workspace = true
 reqwest = { workspace = true, features = ["json", "multipart", "stream"] }
 
 [dev-dependencies]

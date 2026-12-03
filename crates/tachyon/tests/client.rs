@@ -43,13 +43,18 @@ fn broken_config_dir() -> tempfile::TempDir {
 async fn access_stub() -> (u16, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
-    let app = axum::Router::new().route(
-        "/api/access",
-        axum::routing::get(move || {
-            h.fetch_add(1, Ordering::SeqCst);
-            async { Json(json!({"collections": {}, "globals": {}})) }
-        }),
-    );
+    let app = axum::Router::new()
+        .route(
+            "/api/access",
+            axum::routing::get(move || {
+                h.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({"collections": {}, "globals": {}})) }
+            }),
+        )
+        .route(
+            "/api/admin/collections",
+            axum::routing::get(|| async { Json(json!({"docs": []})) }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -127,6 +132,76 @@ fn client_help_hides_the_server_address() {
     );
 }
 
+/// What hasn't shipped is neither offered nor quietly ignored.
+#[test]
+fn flags_still_to_come_are_hidden_and_refused() {
+    let dir = broken_config_dir();
+    let help = tachyon(dir.path())
+        .args(["content", "push", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(!help.contains("--publish"), "{help}");
+    assert!(!help.contains("--upload-to"), "{help}");
+    for (args, message) in [
+        (
+            &["--publish"][..],
+            "`--publish` arrives in a later release; push writes drafts",
+        ),
+        (
+            &["--upload-to", "media"],
+            "`--upload-to` arrives in a later release; push doesn't upload images yet",
+        ),
+    ] {
+        let out = tachyon(dir.path())
+            .args(["content", "push", "."])
+            .args(args)
+            .env("TACHYON_SERVER", "http://127.0.0.1:1")
+            .env("TACHYON_API_KEY", "tcy_x")
+            .output()
+            .unwrap();
+        stopped(&out, message);
+    }
+}
+
+/// `--collection` names one collection folder: a path, or a name the walk hides, is
+/// refused before anything is sent. One trailing slash, as a shell completes it, is fine.
+#[test]
+fn a_collection_that_isnt_one_folder_name_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for folder in ["posts/sub", ".hidden", "_drafts"] {
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+    }
+    let push = |c: &str| {
+        tachyon(dir.path())
+            .args(["content", "push", ".", "--collection", c])
+            .env("TACHYON_SERVER", "http://127.0.0.1:1")
+            .env("TACHYON_API_KEY", "tcy_x")
+            .output()
+            .unwrap()
+    };
+    for c in [
+        "..",
+        ".",
+        "posts/sub",
+        "posts//",
+        "/posts",
+        ".hidden",
+        "_drafts",
+        "",
+    ] {
+        stopped(
+            &push(c),
+            &format!("--collection {c}: name one collection folder, like posts"),
+        );
+    }
+    // Past the check, it stops at the server it can't reach.
+    let out = push("posts/");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(!stderr.contains("--collection"), "{stderr}");
+}
+
 #[test]
 fn config_is_refused_for_client_commands() {
     let dir = broken_config_dir();
@@ -154,7 +229,8 @@ fn missing_key_stops_with_2() {
 
 #[test]
 fn a_server_nobody_answers_stops_with_2() {
-    // Port 1 is privileged and nothing listens there, so no other test can take it.
+    // Nothing listens on port 1 (tcpmux) on a dev or CI machine, and tests bind port 0, so
+    // no other test takes it.
     let dir = broken_config_dir();
     let out = tachyon(dir.path())
         .args(["content", "push", "."])
@@ -176,9 +252,9 @@ fn a_file_for_a_folder_stops_with_2() {
     stopped(&out, "tachyon.toml isn't a folder");
 }
 
-/// The stub pushes nothing yet, so help doesn't offer it.
+/// `content` pushes now, so help offers it, as a command line of its own.
 #[test]
-fn help_leaves_out_the_stub_content_command() {
+fn help_lists_the_content_command() {
     let dir = tempfile::tempdir().unwrap();
     let out = tachyon(dir.path()).arg("--help").output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -188,7 +264,7 @@ fn help_leaves_out_the_stub_content_command() {
         "{stdout}"
     );
     assert!(
-        !stdout.lines().any(|l| l.starts_with("  content")),
+        stdout.lines().any(|l| l.starts_with("  content ")),
         "{stdout}"
     );
 }

@@ -122,7 +122,7 @@ fn like_default(f: &Field, v: &Value, d: &Value) -> bool {
 
 /// Equal as Postgres `jsonb` judges stored data: numbers by value (`3` is `3.0`), object
 /// keys in any order.
-fn same(a: &Value, b: &Value) -> bool {
+pub fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
             let int =

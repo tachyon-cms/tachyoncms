@@ -25,7 +25,6 @@ pub struct ClientArgs {
 pub enum Exit {
     Ok = 0,
     /// Some file failed; the rest went on.
-    #[allow(dead_code)] // push reports failed files from step 5
     Failed = 1,
     /// The run stopped.
     Stopped = 2,
@@ -84,13 +83,35 @@ pub fn is_loopback(url: &Url) -> bool {
 /// `..`, `%2e%2e` and `\` are normalised), since the key goes wherever this points and the rest
 /// of the origin may belong to something else.
 pub fn api_url(base: &Url, path: &str) -> Result<Url, Fatal> {
+    // An encoded `/` or `\`, or a `;` parameter, can climb past the base path behind a proxy
+    // that decodes or strips them after this check (spec N1).
+    let route = path
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let sneaky = route.contains("%2f") || route.contains("%5c") || route.contains(';');
     match base.join(path) {
         // `base.path()` always ends in `/`, so `/base/` can't match `/basement/`.
-        Ok(url) if url.origin() == base.origin() && url.path().starts_with(base.path()) => Ok(url),
+        Ok(url)
+            if !sneaky && url.origin() == base.origin() && url.path().starts_with(base.path()) =>
+        {
+            Ok(url)
+        }
         _ => Err(Fatal(format!(
-            "{path:?} isn't a path on {}",
+            "`{path}` isn't a path on {}",
             server_name(base)
         ))),
+    }
+}
+
+/// `s` as one segment of an API path: a collection, slug or id that can't name another
+/// path (spec N1).
+pub fn segment(s: &str) -> Result<&str, Fatal> {
+    match matches!(s, "" | "." | "..") || s.contains(['/', '\\', ';', '%', '?', '#']) {
+        // Raw: a client command escapes every line once, as it prints it.
+        true => Err(Fatal(format!("`{s}` can't be part of a path"))),
+        false => Ok(s),
     }
 }
 
@@ -189,7 +210,6 @@ impl Client {
     }
 
     /// Sends `body` as JSON. Never retried: a re-run finds what a lost request made.
-    #[allow(dead_code)] // push's creates and updates (step 5) call it
     pub async fn send_json(
         &self,
         method: Method,
@@ -441,6 +461,41 @@ mod tests {
     }
 
     #[test]
+    fn api_paths_refuse_encoded_slashes_and_semicolons() {
+        let b = server_url("https://cms.example.com/base").unwrap();
+        for bad in [
+            "api/posts%2f..%2f..%2fx",
+            "api/posts%2F..",
+            "api/a%5c..",
+            "api/a%5Cb",
+            "api/posts;x=1",
+            "api/posts/..;/x",
+        ] {
+            assert!(api_url(&b, bad).is_err(), "{bad}");
+        }
+        // A query may hold anything encoded.
+        assert!(api_url(&b, "api/posts?where[slug][in]=a%2Fb,c%5C;d").is_ok());
+    }
+
+    #[test]
+    fn segments_refuse_what_could_change_the_path() {
+        for bad in [
+            "", ".", "..", "a/b", "a\\b", "a;b", "a%2fb", "%", "a?b", "a#b",
+        ] {
+            assert!(segment(bad).is_err(), "{bad}");
+        }
+        for ok in [
+            "posts",
+            "hello-world",
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f70",
+            "café",
+            "a.b",
+        ] {
+            assert_eq!(segment(ok).unwrap(), ok);
+        }
+    }
+
+    #[test]
     fn api_paths_stay_under_the_base_path() {
         let b = server_url("https://cms.example.com/base").unwrap();
         for (ok, want) in [
@@ -679,12 +734,31 @@ mod tests {
         let (_, r) = contact(move |_| Json(access.clone()).into_response()).await;
         assert_eq!(r.unwrap()["globals"], json!({}));
 
-        // Port 1 is privileged and nothing listens there, so no other test can take it.
+        // Nothing listens on port 1 (tcpmux) on a dev or CI machine, and tests bind port 0,
+        // so no other test takes it.
         let base = server_url("http://127.0.0.1:1").unwrap();
         let msg = client(base).first_contact().await.unwrap_err().0;
         assert!(
             msg.starts_with("couldn't reach http://127.0.0.1:1: "),
             "{msg}"
+        );
+    }
+
+    /// A segment holding a newline reads raw in the error, and escaped exactly once as
+    /// push prints it.
+    #[test]
+    fn a_refused_segment_is_escaped_once() {
+        let Fatal(why) = segment("a\nb/c").unwrap_err();
+        assert_eq!(why, "`a\nb/c` can't be part of a path");
+        assert_eq!(
+            crate::content::out::shown(&why),
+            "`a\\nb/c` can't be part of a path"
+        );
+        let base = server_url("https://cms.example.com").unwrap();
+        let Fatal(why) = api_url(&base, "a%2fb\n").unwrap_err();
+        assert_eq!(
+            crate::content::out::shown(&why),
+            "`a%2fb\\n` isn't a path on https://cms.example.com"
         );
     }
 
