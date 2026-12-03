@@ -48,7 +48,7 @@ pub use documents::{Pause, pause_next_update};
 pub use error::ApiError;
 pub use jobs::{JobsConfig, RunningJobs};
 #[doc(hidden)]
-pub use media_jobs::requeue_hashes;
+pub use media_jobs::{keep_requeuing_hashes, requeue_hashes};
 pub use preview::LivePreviewConfig;
 use schemas::Schemas;
 pub use uploads::decodes_peak;
@@ -217,12 +217,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             }
         }
     });
-    let hashes = pool.clone();
-    tokio::spawn(async move {
-        if let Err(error) = media_jobs::requeue_hashes(&hashes).await {
-            tracing::warn!(%error, "couldn't check for files left unhashed");
-        }
-    });
+    tokio::spawn(media_jobs::keep_requeuing_hashes(
+        pool.clone(),
+        media_jobs::REQUEUE_HASHES_EVERY,
+    ));
     schemas::spawn_listener(pool.clone(), schemas.clone());
     let routes = Router::new()
         .route(

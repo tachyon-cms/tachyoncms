@@ -2486,11 +2486,12 @@ mod hash_walk {
         unhash(&pool, file).await;
         unhash(&pool, gone_file).await;
         let state = async || {
-            let at: Vec<(Uuid, OffsetDateTime)> =
-                sqlx::query_as("SELECT id, updated_at FROM documents ORDER BY id")
-                    .fetch_all(&pool)
-                    .await
-                    .unwrap();
+            let at: Vec<(Uuid, OffsetDateTime, OffsetDateTime)> = sqlx::query_as(
+                "SELECT id, updated_at, published_updated_at FROM documents ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
             (at, count(&pool, "SELECT count(*) FROM versions").await)
         };
         let before = state().await;
@@ -2505,17 +2506,19 @@ mod hash_walk {
         assert_eq!(
             state().await,
             before,
-            "no updatedAt changed, no version added"
+            "no updatedAt or published_updated_at changed, no version added"
         );
         assert_eq!(unhashed(&pool).await, 0);
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-    async fn a_missing_object_is_skipped_at_once(pool: PgPool) {
+    async fn a_missing_object_beside_a_found_one_is_skipped_at_once(pool: PgPool) {
         let d = dirs();
         let app = drafted(&pool, &d).await;
         let (_, file) = posted(&app, &pool, "a.png", 3, true).await;
+        let (_, found) = posted(&app, &pool, "b.png", 4, true).await;
         unhash(&pool, file).await;
+        unhash(&pool, found).await;
         std::fs::remove_file(d.store.join(files::get(&pool, file).await.unwrap().key)).unwrap();
         let _w = worker(&pool, &d).await;
         let job = walk(&pool).await;
@@ -2524,6 +2527,72 @@ mod hash_walk {
         let row = files::get(&pool, file).await.unwrap();
         assert!(row.hash_skipped_at.is_some());
         assert_eq!(row.stored_sha256, None);
+        hashed_everywhere(&pool, found, &stored_hash(&pool, &d, found).await).await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_batch_with_every_object_missing_is_retried_before_skipping(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (_, file) = posted(&app, &pool, "a.png", 3, true).await;
+        unhash(&pool, file).await;
+        // As a wrong bucket or an unmounted volume looks: nothing the batch names is there.
+        std::fs::remove_file(d.store.join(files::get(&pool, file).await.unwrap().key)).unwrap();
+        let _w = worker(&pool, &d).await;
+        let job = walk(&pool).await;
+        until("the walk fails a first time", async || {
+            job_state(&pool, job).await.1 >= 1
+        })
+        .await;
+        assert_eq!(files::get(&pool, file).await.unwrap().hash_skipped_at, None);
+        walked(&pool, job).await;
+        assert_eq!(job_state(&pool, job).await.1, 5, "skipped after five tries");
+        let row = files::get(&pool, file).await.unwrap();
+        assert!(row.hash_skipped_at.is_some());
+        assert_eq!(row.stored_sha256, None);
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_download_shorter_than_the_row_says_is_retried(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (_, file) = posted(&app, &pool, "a.png", 3, true).await;
+        unhash(&pool, file).await;
+        // The row says one byte more than storage gives back, as a cut-short read does.
+        sqlx::query("UPDATE files SET filesize = filesize + 1 WHERE id = $1")
+            .bind(file)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let _w = worker(&pool, &d).await;
+        let job = walk(&pool).await;
+        walked(&pool, job).await;
+        assert_eq!(job_state(&pool, job).await.1, 5, "retried, then skipped");
+        let row = files::get(&pool, file).await.unwrap();
+        assert!(row.hash_skipped_at.is_some());
+        assert_eq!(row.stored_sha256, None, "no hash of the wrong bytes");
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_read_from_before_the_walk_writes_back_after_it(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (id, file) = posted(&app, &pool, "a.png", 3, true).await;
+        unhash(&pool, file).await;
+        let mut back = ok(&app, "GET", &format!("/api/media/{id}"), None).await;
+        // A read leaves out what the document doesn't hold; no `null` comes back to clash.
+        assert!(back.get("sha256").is_none(), "{back}");
+        assert!(back.get("storedSha256").is_none(), "{back}");
+        let _w = worker(&pool, &d).await;
+        walk_now(&pool).await;
+        for k in ["id", "createdAt", "updatedAt", "status"] {
+            back.as_object_mut().unwrap().remove(k);
+        }
+        back["alt"] = "edited".into();
+        let res = ok(&app, "PATCH", &format!("/api/media/{id}"), Some(back)).await;
+        assert_eq!(res["alt"], "edited");
+        // The write kept the hashes the walk gave it.
+        hashed_everywhere(&pool, file, &stored_hash(&pool, &d, file).await).await;
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -2952,6 +3021,29 @@ mod hash_walk {
             let _w = worker(&pool, &d).await;
             walked(&pool, walks[0].0).await;
             assert_eq!(unhashed(&pool).await, 0);
+        }
+
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_walk_failed_while_running_is_queued_again_on_a_later_tick(pool: PgPool) {
+            let d = dirs();
+            let app = drafted(&pool, &d).await;
+            let (_, file) = posted(&app, &pool, "a.png", 3, true).await;
+            unhash(&pool, file).await;
+            // Pending when the loop starts, so its first check adds none.
+            let old = walk(&pool).await;
+            let every = Duration::from_millis(100);
+            let looping = tokio::spawn(tachyon_api::keep_requeuing_hashes(pool.clone(), every));
+            tokio::time::sleep(every * 2).await;
+            assert_eq!(pending(&pool).await.len(), 1);
+            // An old replica fails it mid-deploy, with this server still running.
+            fail_unknown(&pool, old).await;
+            until("a later tick queues it again", async || {
+                pending(&pool).await.iter().any(|(id, _)| *id != old)
+            })
+            .await;
+            // Nothing left unhashed: the loop stops.
+            files::skip_hash(&pool, file).await.unwrap();
+            until("the loop ends", async || looping.is_finished()).await;
         }
 
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

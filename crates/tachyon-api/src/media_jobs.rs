@@ -238,7 +238,9 @@ pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), Jo
 /// them; walks as `run_attributes` does, a batch a run. Each file is downloaded and hashed
 /// first, then written in one short transaction of its own, so a cut leaves it whole or
 /// untouched. A file a user's write holds is left for a later walk; one whose object is gone
-/// is passed over at once, and one storage keeps refusing after `HASH_TRIES` runs.
+/// is passed over at once, unless every object of the batch is (a wrong bucket or an
+/// unmounted volume, more likely than a library lost whole), and one storage keeps refusing
+/// or answers short after `HASH_TRIES` runs.
 pub(crate) const HASH_FILES: &str = "hash_files";
 const HASH_BATCH: i64 = 50;
 const HASH_TRIES: i32 = 5;
@@ -253,18 +255,20 @@ pub(crate) async fn run_hashes(state: &AppState, job: &Job) -> Result<(), JobErr
         .await
         .map_err(retry)?;
     let leased = keep_leased(state, job, LEASE).await?;
+    let mut missing = Vec::new();
     for f in &batch {
         if leased.lost() {
             return Ok(());
         }
         let hex = match hash_of(state, f).await {
             Ok(hex) => hex,
-            Err((missing, error)) => {
-                if !missing && job.attempts < HASH_TRIES {
-                    return Err(JobError::Retry(error));
-                }
-                tracing::warn!(file = %f.id, storage = %f.storage, attempts = job.attempts, %error, "passed over a file the hash walk can't read");
-                files::skip_hash(&state.pool, f.id).await.map_err(retry)?;
+            Err((gone, error)) if gone => {
+                missing.push((f, error));
+                continue;
+            }
+            Err((_, error)) if job.attempts < HASH_TRIES => return Err(JobError::Retry(error)),
+            Err((_, error)) => {
+                skip(state, job, f, &error).await?;
                 skipped += 1;
                 continue;
             }
@@ -290,6 +294,17 @@ pub(crate) async fn run_hashes(state: &AppState, job: &Job) -> Result<(), JobErr
             SizeLock::Busy | SizeLock::Moved => drop(tx),
         }
     }
+    if !missing.is_empty() && missing.len() == batch.len() && job.attempts < HASH_TRIES {
+        let (f, error) = &missing[0];
+        return Err(JobError::Retry(format!(
+            "every file of the batch is missing from storage, `{}`'s too: {error}",
+            f.storage
+        )));
+    }
+    for (f, error) in &missing {
+        skip(state, job, f, error).await?;
+        skipped += 1;
+    }
     drop(leased);
     let mut tx = state.pool.begin().await.map_err(retry)?;
     if !jobs::complete_in(&mut tx, job).await.map_err(retry)? {
@@ -304,6 +319,17 @@ pub(crate) async fn run_hashes(state: &AppState, job: &Job) -> Result<(), JobErr
     }
     tx.commit().await.map_err(retry)?;
     Ok(())
+}
+
+/// Passes over file `f`, which the walk can't read, for good.
+async fn skip(
+    state: &AppState,
+    job: &Job,
+    f: &files::FileRow,
+    error: &str,
+) -> Result<(), JobError> {
+    tracing::warn!(file = %f.id, storage = %f.storage, attempts = job.attempts, %error, "passed over a file the hash walk can't read");
+    files::skip_hash(&state.pool, f.id).await.map_err(retry)
 }
 
 /// A `hash_files` walk with `payload`.
@@ -324,7 +350,7 @@ fn hash_walk(payload: Value) -> NewJob<'static> {
 
 /// Queues a walk from the start when files are left unhashed and none is pending: one cut
 /// short (failed on an older replica as an unknown kind, or out of attempts) never resumes
-/// otherwise. Whether it queued one.
+/// otherwise. Whether it queued one. Run at start and then on `keep_requeuing_hashes`'s tick.
 pub async fn requeue_hashes(pool: &PgPool) -> Result<bool, DbError> {
     // Two replicas racing between these checks and the add is benign: the unique index decides.
     if files::unhashed(pool).await? == 0 || jobs::pending_key(pool, HASH_FILES).await?.is_some() {
@@ -335,6 +361,26 @@ pub async fn requeue_hashes(pool: &PgPool) -> Result<bool, DbError> {
         &hash_walk(json!({ "after": null })),
     )
     .await
+}
+
+/// How often a running server checks again for a walk cut short while files are left
+/// unhashed: during a rolling deploy an older replica can fail the walk after this one
+/// started.
+pub const REQUEUE_HASHES_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// `requeue_hashes` now and every `every` after, until no file is left unhashed.
+pub async fn keep_requeuing_hashes(pool: PgPool, every: std::time::Duration) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if let Err(error) = requeue_hashes(&pool).await {
+            tracing::warn!(%error, "couldn't check for files left unhashed");
+        }
+        if matches!(files::unhashed(&pool).await, Ok(0)) {
+            return;
+        }
+    }
 }
 
 /// The SHA-256 of file `f`'s stored bytes, streamed down from its storage. Failing, whether
@@ -348,6 +394,11 @@ async fn hash_of(state: &AppState, f: &files::FileRow) -> Result<String, (bool, 
     };
     let dir = &state.media.temp_dir;
     match crate::uploads::download(storage, &f.key, dir, &f.filename, u64::MAX, true).await {
+        // A read cut short hashes the wrong bytes: retried like any storage error.
+        Ok(Some(spool)) if i64::try_from(spool.len).ok() != Some(f.filesize) => Err((
+            false,
+            format!("got {} bytes, not the {} stored", spool.len, f.filesize),
+        )),
         Ok(Some(spool)) => spool
             .sha256
             .ok_or_else(|| (false, "the download wasn't hashed".into())),
