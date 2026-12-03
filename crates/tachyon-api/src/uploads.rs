@@ -875,7 +875,14 @@ pub(crate) async fn check_and_process(
     let mime = sniff(&spool.head);
     type_allowed(u, mime, &spool.name)?;
     let (mut mime, mut width, mut height, mut blurhash) = (mime, None, None, None);
-    let mut stored_sha256 = spool.sha256.clone();
+    // Every spool a request checks is hashed as it's written; one that isn't would store a
+    // file no lookup by its bytes could find.
+    let Some(sent) = spool.sha256.clone() else {
+        return Err(ApiError::Internal(
+            "an upload was spooled without its hash".into(),
+        ));
+    };
+    let mut stored_sha256 = sent.clone();
     if mime == "image/svg+xml" {
         let path = spool.file.path().to_path_buf();
         // The file and what it's sanitised to are held whole, as a decode holds an image.
@@ -903,15 +910,15 @@ pub(crate) async fn check_and_process(
         .await?;
         spool = back;
         let (clean, hash) = clean?;
-        stored_sha256 = Some(hash);
+        stored_sha256 = hash;
         spool.len = clean.bytes.len() as u64;
         (width, height) = (clean.width, clean.height);
     } else if picture::decodes(mime) {
         let (back, done) =
             processed(state, u, spool, image_refused, picture::process_original).await?;
         spool = back;
-        if done.sha256.is_some() {
-            stored_sha256.clone_from(&done.sha256);
+        if let Some(hash) = &done.sha256 {
+            stored_sha256.clone_from(hash);
         }
         if done.mime != mime {
             spool.name = with_extension(&spool.name, done.mime);
@@ -926,8 +933,8 @@ pub(crate) async fn check_and_process(
     Ok(Checked {
         name: spool.name.clone(),
         filesize: spool.len,
-        sha256: spool.sha256.clone(),
-        stored_sha256,
+        sha256: Some(sent),
+        stored_sha256: Some(stored_sha256),
         source: Source::Spool(spool),
         mime: mime.to_owned(),
         width,
@@ -1876,7 +1883,7 @@ mod tests {
                 len: bytes.len() as u64,
                 head: bytes[..bytes.len().min(HEAD)].to_vec(),
                 name: name.into(),
-                sha256: None,
+                sha256: Some(tachyon_media::sha256_hex(bytes)),
             }
         };
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
@@ -1900,5 +1907,31 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A spool with no hash is never checked and stored with a null one: it's a 500.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_unhashed_spool_is_refused(pool: sqlx::PgPool) {
+        let state = AppState {
+            pool: pool.clone(),
+            schemas: Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
+            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
+            inline_rows: crate::collections::INLINE_ROWS,
+            media: Default::default(),
+            live_preview: Default::default(),
+            fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+        };
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+        let mut file = tachyon_media::spool_in(&std::env::temp_dir()).unwrap();
+        std::io::Write::write_all(&mut file, svg).unwrap();
+        let spool = Spool {
+            file,
+            len: svg.len() as u64,
+            head: svg.to_vec(),
+            name: "a.svg".into(),
+            sha256: None,
+        };
+        let got = check_and_process(&state, &Upload::default(), spool).await;
+        assert!(matches!(got, Err(ApiError::Internal(_))), "not refused");
     }
 }
