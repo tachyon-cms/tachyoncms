@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,\n                  height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                  hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names, state, created_at,\n                  issued_to, issued_key\n           FROM files\n           WHERE tenant_id = $1 AND state = 'live' AND ($2::uuid IS NULL OR id > $2)\n           ORDER BY id LIMIT $3",
+  "query": "INSERT INTO files (id, tenant_id, collection_id, storage, key, filename, scope,\n                              mime_type, filesize, width, height, focal_x, focal_y, blurhash,\n                              sha256, stored_sha256, names, state, issued_to, issued_key,\n                              document_id)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,\n                   ARRAY[$6], 'pending', $17, $18, $19)\n           RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,\n                     height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                     hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names,\n                     state, created_at, issued_to, issued_key",
   "describe": {
     "columns": [
       {
@@ -239,7 +239,23 @@
       "Left": [
         "Uuid",
         "Uuid",
-        "Int8"
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int4",
+        "Int4",
+        "Float4",
+        "Float4",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid"
       ]
     },
     "nullable": [
@@ -266,5 +282,5 @@
       true
     ]
   },
-  "hash": "a95837bb71fa0ec1e4bf9118f9f824bf6317a199a660c1184b59d120e69b618f"
+  "hash": "96925a8d5cdd9b10a78538dc86d495b1e0e95d3c032da0548f3d7f29c0a8d040"
 }

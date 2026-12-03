@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO files (id, tenant_id, collection_id, storage, key, filename, scope,\n                              mime_type, filesize, width, height, focal_x, focal_y, blurhash,\n                              sha256, stored_sha256, names, state, issued_to, issued_key,\n                              document_id)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,\n                   ARRAY[$6], 'pending', $17, $18, $19)\n           RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,\n                     height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                     hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names, state, created_at,\n                     issued_to, issued_key",
+  "query": "UPDATE files SET issued_to = NULL, issued_key = NULL\n           WHERE tenant_id = $1 AND state = 'pending' AND issued_to = $4\n             AND id = (SELECT id FROM files\n                       WHERE tenant_id = $1 AND collection_id = $2 AND filename = $3\n                         AND state = 'pending' AND issued_to = $4\n                         AND issued_key IS NOT DISTINCT FROM $5\n                         AND created_at + make_interval(secs => $6)\n                             > now() + make_interval(secs => $8)\n                         AND (document_id IS NULL OR document_id = $7)\n                       ORDER BY id LIMIT 1 FOR UPDATE)\n           RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,\n                     height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                     hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names,\n                     state, created_at, issued_to, issued_key",
   "describe": {
     "columns": [
       {
@@ -239,23 +239,12 @@
       "Left": [
         "Uuid",
         "Uuid",
-        "Uuid",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Int8",
-        "Int4",
-        "Int4",
-        "Float4",
-        "Float4",
-        "Text",
-        "Text",
         "Text",
         "Uuid",
         "Uuid",
-        "Uuid"
+        "Float8",
+        "Uuid",
+        "Float8"
       ]
     },
     "nullable": [
@@ -282,5 +271,5 @@
       true
     ]
   },
-  "hash": "d8a9feb84c9347390008262991e08dc2fc4103e6881d02886b73cdb6c75ca34b"
+  "hash": "92e74a8b2a5b1cf8386482e919baa237260cfb71db4b5b5b7a6e2f37543e5bc2"
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,\n                  height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                  hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names, state, created_at,\n                  issued_to, issued_key\n           FROM files WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE NOWAIT",
+  "query": "SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,\n                  height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                  hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names,\n                  state, created_at, issued_to, issued_key\n           FROM files WHERE tenant_id = $1 AND id = $2",
   "describe": {
     "columns": [
       {
@@ -265,5 +265,5 @@
       true
     ]
   },
-  "hash": "53eff3ba1846fd147e9a69de76c884599e32d1c38e5f510217da6bc337a3e725"
+  "hash": "4dc0e5ec74c7cb43266cb836f051f587d6a6c0f815df895116b602a09fb97cc0"
 }

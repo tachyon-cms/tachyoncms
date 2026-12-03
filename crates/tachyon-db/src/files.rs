@@ -328,8 +328,8 @@ async fn reserve_in(
                    ARRAY[$6], 'pending', $17, $18, $19)
            RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,
                      height, focal_x, focal_y, blurhash, sha256, stored_sha256,
-                     hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
-                     issued_to, issued_key"#,
+                     hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names,
+                     state, created_at, issued_to, issued_key"#,
         id,
         DEFAULT_TENANT,
         f.collection_id,
@@ -606,8 +606,8 @@ pub async fn settle_in(
            WHERE tenant_id = $1 AND id = $2
            RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,
                      height, focal_x, focal_y, blurhash, sha256, stored_sha256,
-                     hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
-                     issued_to, issued_key"#,
+                     hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names,
+                     state, created_at, issued_to, issued_key"#,
         DEFAULT_TENANT,
         id,
         filename,
@@ -920,8 +920,8 @@ pub async fn get<'e>(conn: impl sqlx::PgExecutor<'e>, id: Uuid) -> Result<FileRo
         FileRow,
         r#"SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,
                   height, focal_x, focal_y, blurhash, sha256, stored_sha256,
-                  hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
-                  issued_to, issued_key
+                  hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names,
+                  state, created_at, issued_to, issued_key
            FROM files WHERE tenant_id = $1 AND id = $2"#,
         DEFAULT_TENANT,
         id,
@@ -941,8 +941,8 @@ pub async fn live_after(
         FileRow,
         r#"SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,
                   height, focal_x, focal_y, blurhash, sha256, stored_sha256,
-                  hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
-                  issued_to, issued_key
+                  hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names,
+                  state, created_at, issued_to, issued_key
            FROM files
            WHERE tenant_id = $1 AND state = 'live' AND ($2::uuid IS NULL OR id > $2)
            ORDER BY id LIMIT $3"#,
@@ -1025,8 +1025,8 @@ pub async fn lock_for_size_in(
         FileRow,
         r#"SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,
                   height, focal_x, focal_y, blurhash, sha256, stored_sha256,
-                  hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
-                  issued_to, issued_key
+                  hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names,
+                  state, created_at, issued_to, issued_key
            FROM files WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE NOWAIT"#,
         DEFAULT_TENANT,
         id,
@@ -1317,8 +1317,8 @@ pub async fn claim_pending(
                        ORDER BY id LIMIT 1 FOR UPDATE)
            RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,
                      height, focal_x, focal_y, blurhash, sha256, stored_sha256,
-                     hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
-                     issued_to, issued_key"#,
+                     hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names,
+                     state, created_at, issued_to, issued_key"#,
         DEFAULT_TENANT,
         collection_id,
         filename,

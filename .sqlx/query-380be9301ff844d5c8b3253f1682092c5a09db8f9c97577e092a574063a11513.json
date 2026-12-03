@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE files SET issued_to = NULL, issued_key = NULL\n           WHERE tenant_id = $1 AND state = 'pending' AND issued_to = $4\n             AND id = (SELECT id FROM files\n                       WHERE tenant_id = $1 AND collection_id = $2 AND filename = $3\n                         AND state = 'pending' AND issued_to = $4\n                         AND issued_key IS NOT DISTINCT FROM $5\n                         AND created_at + make_interval(secs => $6)\n                             > now() + make_interval(secs => $8)\n                         AND (document_id IS NULL OR document_id = $7)\n                       ORDER BY id LIMIT 1 FOR UPDATE)\n           RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,\n                     height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                     hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names, state, created_at,\n                     issued_to, issued_key",
+  "query": "SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,\n                  height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                  hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names,\n                  state, created_at, issued_to, issued_key\n           FROM files\n           WHERE tenant_id = $1 AND state = 'live' AND ($2::uuid IS NULL OR id > $2)\n           ORDER BY id LIMIT $3",
   "describe": {
     "columns": [
       {
@@ -239,12 +239,7 @@
       "Left": [
         "Uuid",
         "Uuid",
-        "Text",
-        "Uuid",
-        "Uuid",
-        "Float8",
-        "Uuid",
-        "Float8"
+        "Int8"
       ]
     },
     "nullable": [
@@ -271,5 +266,5 @@
       true
     ]
   },
-  "hash": "d0c10757eb7cd2d06dd77ed19515320f2b446d85121bf63c54b3c3f9a84a7098"
+  "hash": "380be9301ff844d5c8b3253f1682092c5a09db8f9c97577e092a574063a11513"
 }

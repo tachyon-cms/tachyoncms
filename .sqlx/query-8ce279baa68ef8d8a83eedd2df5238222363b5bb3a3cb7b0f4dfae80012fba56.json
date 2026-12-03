@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE files SET filename = $3, key = $4, names = ARRAY[$3], scope = $5,\n                  mime_type = $6, filesize = $7, width = $8, height = $9, focal_x = $10,\n                  focal_y = $11, blurhash = $12, document_id = $13, sha256 = $14,\n                  stored_sha256 = $15, hash_skipped_at = NULL\n           WHERE tenant_id = $1 AND id = $2\n           RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,\n                     height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                     hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names, state, created_at,\n                     issued_to, issued_key",
+  "query": "SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,\n                  height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                  hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names,\n                  state, created_at, issued_to, issued_key\n           FROM files WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE NOWAIT",
   "describe": {
     "columns": [
       {
@@ -238,20 +238,7 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Int8",
-        "Int4",
-        "Int4",
-        "Float4",
-        "Float4",
-        "Text",
-        "Uuid",
-        "Text",
-        "Text"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -278,5 +265,5 @@
       true
     ]
   },
-  "hash": "2eb1c45191fc4c40b591e566253b072adca98c8f428d4e95d236a75b196fd792"
+  "hash": "8ce279baa68ef8d8a83eedd2df5238222363b5bb3a3cb7b0f4dfae80012fba56"
 }
