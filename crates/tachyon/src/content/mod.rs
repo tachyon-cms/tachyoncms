@@ -227,6 +227,7 @@ mod tests {
         assert_eq!(site.collections["notes"].schema.fields.len(), 2);
         assert_eq!(draft_param(&site.globals["settings"]), "");
         assert!(!site.allow_id_on_create);
+        admin.close().await;
     }
 
     /// A stub answering `/api/admin/collections` with `docs`: a client to it.

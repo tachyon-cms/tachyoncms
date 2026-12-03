@@ -14,9 +14,16 @@ pub const PASSWORD: &str = "a long enough passphrase";
 pub struct Admin {
     pub base: String,
     http: reqwest::Client,
+    /// The server's own pool.
+    pool: PgPool,
 }
 
 impl Admin {
+    /// Closes the server's pool, so `sqlx::test` can drop the test database. Call it last.
+    pub async fn close(self) {
+        self.pool.close().await;
+    }
+
     /// `method` on `path` (like `/api/posts`) with `body` as JSON: the status and the JSON
     /// answer (null when empty).
     pub async fn send(&self, method: Method, path: &str, body: Option<Value>) -> (u16, Value) {
@@ -41,9 +48,11 @@ impl Admin {
 pub async fn serve(pool: PgPool) -> (u16, Admin) {
     // `sqlx::test` pools share one 20-connection cap across every test running at once, and
     // each server's background work holds some, so a request could wait past its timeout.
-    // Its own pool, closed when the test's is, so the test database can still be dropped.
+    // So the server gets its own pool. A test closes it with `Admin::close`; one that
+    // panics first has it closed when sqlx closes the test's pool.
     let own = sqlx::postgres::PgPoolOptions::new()
         .max_connections(8)
+        .idle_timeout(std::time::Duration::from_secs(1))
         .connect_with((*pool.connect_options()).clone())
         .await
         .unwrap();
@@ -54,7 +63,7 @@ pub async fn serve(pool: PgPool) -> (u16, Admin) {
     });
     let pool = own;
     tachyon_db::MIGRATOR.run(&pool).await.unwrap();
-    let app = tachyon_api::router(pool).await.unwrap();
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     // The peer's address, as `tachyon serve` gives it.
@@ -65,6 +74,7 @@ pub async fn serve(pool: PgPool) -> (u16, Admin) {
     let anon = Admin {
         base: base.clone(),
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        pool: pool.clone(),
     };
     let (email, password) = ("admin@example.com", PASSWORD);
     let setup = json!({"email": email, "name": "Ada", "password": password});
@@ -85,7 +95,7 @@ pub async fn serve(pool: PgPool) -> (u16, Admin) {
         .default_headers(headers)
         .build()
         .unwrap();
-    (port, Admin { base, http })
+    (port, Admin { base, http, pool })
 }
 
 /// A new API key of `admin`'s with `scopes` (like `posts:read:drafts`): its secret.

@@ -197,6 +197,7 @@ async fn push_twice_writes_nothing_the_second_time(pool: PgPool) {
     );
     assert!(second.stderr.is_empty(), "{second:?}");
     assert_eq!(writes(&pool).await, before);
+    admin.close().await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -236,6 +237,7 @@ async fn dry_run_writes_nothing(pool: PgPool) {
     );
     assert_eq!(writes(&pool).await, before);
     assert_eq!(by_slug(&admin, "posts", "intro").await["title"], "Intro");
+    admin.close().await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -274,6 +276,7 @@ async fn a_422_file_fails_and_the_rest_go(pool: PgPool) {
     by_slug(&admin, "posts", "intro").await;
     let none = get(&admin, "/api/posts?where[slug][equals]=long&draft=true").await;
     assert_eq!(none["docs"], json!([]));
+    admin.close().await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -298,6 +301,7 @@ async fn users_are_refused_with_one_line(pool: PgPool) {
     );
     assert!(run.stdout.contains("+ create authors/ann"), "{run:?}");
     by_slug(&admin, "authors", "ann").await;
+    admin.close().await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -330,6 +334,7 @@ async fn link_cycles_between_new_documents_converge(pool: PgPool) {
     assert_eq!(again.code, Some(0), "{again:?}");
     assert_eq!(again.lines()[..2], ["= parts/part-1", "= parts/part-2"]);
     assert_eq!(writes(&pool).await, before);
+    admin.close().await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -350,6 +355,7 @@ async fn a_removed_key_leaves_the_server_value(pool: PgPool) {
     let doc = by_slug(&admin, "posts", "intro").await;
     assert_eq!(doc["title"], "Intro again");
     assert_eq!(doc["summary"], "Short");
+    admin.close().await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -371,6 +377,7 @@ async fn null_clears_it(pool: PgPool) {
         by_slug(&admin, "posts", "intro").await["summary"],
         Value::Null
     );
+    admin.close().await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -399,11 +406,12 @@ async fn only_collection_folders_named_are_pushed(pool: PgPool) {
     assert_eq!(run.code, Some(2), "{run:?}");
     assert!(run.stderr.contains("--collection post: "), "{run:?}");
     assert_eq!(writes(&pool).await, before);
+    admin.close().await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn published_copies_wait_for_publish(pool: PgPool) {
-    let (port, _admin, key) = site(pool.clone()).await;
+    let (port, admin, key) = site(pool.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     put(
         dir.path(),
@@ -419,12 +427,13 @@ async fn published_copies_wait_for_publish(pool: PgPool) {
         "{run:?}"
     );
     assert_eq!(writes(&pool).await, before);
+    admin.close().await;
 }
 
 /// File names and server text are untrusted: control and bidi characters print escaped.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn printed_names_escape_control_and_bidi_characters(pool: PgPool) {
-    let (port, _admin, key) = site(pool).await;
+    let (port, admin, key) = site(pool).await;
     let dir = tempfile::tempdir().unwrap();
     put(
         dir.path(),
@@ -438,4 +447,5 @@ async fn printed_names_escape_control_and_bidi_characters(pool: PgPool) {
     assert!(!run.stderr.contains('\u{7}'), "{run:?}");
     assert!(run.stderr.contains("\\u{202e}"), "{run:?}");
     assert!(run.stderr.contains("\\u{7}"), "{run:?}");
+    admin.close().await;
 }
