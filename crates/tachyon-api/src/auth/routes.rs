@@ -131,6 +131,9 @@ struct SetupRequest {
     email: String,
     name: String,
     password: String,
+    /// Ignored, as a create's `id` is with `allow_id_on_create` off: setup never takes one.
+    #[serde(default, rename = "id")]
+    _id: Option<serde::de::IgnoredAny>,
 }
 
 async fn setup(
@@ -440,6 +443,7 @@ mod tests {
             media: Default::default(),
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+            allow_id_on_create: false,
         };
         // Every turn taken, as by a flood of other checks.
         let cores = std::thread::available_parallelism().map_or(1, usize::from);

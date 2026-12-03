@@ -8,6 +8,9 @@ use tachyon_db::DbError;
 pub(crate) const TRY_AGAIN: &str =
     "Another change to the same documents got in the way; try again.";
 
+/// Every taken client id's answer, whatever took it, so it never says which.
+pub(crate) const ID_TAKEN: &str = "that id is taken; leave `id` out to get a new one";
+
 /// Every API error, rendered as RFC 9457 `application/problem+json`.
 #[derive(Debug)]
 pub enum ApiError {
@@ -91,6 +94,7 @@ impl From<DbError> for ApiError {
             DbError::Forbidden => {
                 Self::Forbidden("An access rule doesn't let you change this document.".into())
             }
+            DbError::IdTaken => Self::Conflict(ID_TAKEN.into()),
             DbError::SchemaChanged => Self::Conflict(
                 "This collection's fields just changed. Reload and try again.".into(),
             ),

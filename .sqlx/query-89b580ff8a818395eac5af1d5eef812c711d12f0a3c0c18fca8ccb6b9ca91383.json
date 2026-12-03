@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM retired_ids WHERE id = $1)\n                + (SELECT count(*) FROM collections WHERE id = $1)\n                + (SELECT count(*) FROM documents WHERE id = $1) AS \"holders!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "holders!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "89b580ff8a818395eac5af1d5eef812c711d12f0a3c0c18fca8ccb6b9ca91383"
+}

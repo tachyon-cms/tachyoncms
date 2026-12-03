@@ -549,6 +549,8 @@ async fn read_token(app: &Router, uri: &str) -> String {
 async fn bearer(pool: &PgPool, token: &str) -> Router {
     let options = Options {
         live_preview: config(),
+        // On, so a read token's 404 on `/api/access` shows the flag stays hidden from it.
+        allow_id_on_create: true,
         ..Options::default()
     };
     let app = tachyon_api::router_with(pool.clone(), options)

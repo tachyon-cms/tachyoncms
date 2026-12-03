@@ -34,6 +34,10 @@ pub struct Config {
     /// `fly-client-ip`. Only this one is read.
     #[serde(default = "default_client_ip_header")]
     pub client_ip_header: String,
+    /// A create that sends `id` keeps it, so content moves between servers with the same
+    /// ids. Off: a sent `id` is ignored.
+    #[serde(default)]
+    pub allow_id_on_create: bool,
     #[serde(default)]
     pub auth: AuthSettings,
     #[serde(default)]
@@ -1312,6 +1316,18 @@ mod tests {
     }
 
     #[test]
+    fn allow_id_on_create_comes_from_toml_and_env() {
+        assert!(!load("").allow_id_on_create);
+        assert!(load("allow_id_on_create = true").allow_id_on_create);
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            jail.set_env("TACHYON_ALLOW_ID_ON_CREATE", "true");
+            assert!(Config::load(None)?.allow_id_on_create);
+            Ok(())
+        });
+    }
+
+    #[test]
     fn unknown_keys_in_the_file_are_errors_but_not_in_the_environment() {
         Jail::expect_with(|jail| {
             jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
@@ -1319,7 +1335,7 @@ mod tests {
             let err = Config::load(None).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, auth, jobs, uploads, storage, live_preview"
+                "unknown key `publc_url` in tachyon.toml; the top-level keys are database_url, database_pool, listen, public_url, trusted_proxies, client_ip_header, allow_id_on_create, auth, jobs, uploads, storage, live_preview"
             );
             // A variable that isn't a setting, such as one for another tool, is left alone.
             jail.create_file(

@@ -296,6 +296,54 @@ pub async fn insert_in(
     Ok(created)
 }
 
+/// Refuses `id`, a client's, before anything is inserted under it, if it's taken: nil, max,
+/// retired, a collection's, or any document's, live or trashed. Every taken id fails here,
+/// at one point, so no other error the insert could give (a unique field, a link) answers
+/// for some taken ids and not others. `claim_client_id_in` checks again after the insert.
+pub async fn check_client_id_in(conn: &mut PgConnection, id: Uuid) -> Result<(), DbError> {
+    let holders = id_holders(conn, id).await?;
+    refuse_taken(id, holders > 0)
+}
+
+/// The second check of `id`, a client's, which the caller's transaction has just inserted a
+/// document under: refused if something took it between `check_client_id_in` and the
+/// insert, as a purge that retired it and committed while the insert waited on its row.
+/// Under READ COMMITTED this later statement sees that commit. The new row is one holder.
+pub async fn claim_client_id_in(tx: &mut PgConnection, id: Uuid) -> Result<(), DbError> {
+    let holders = id_holders(tx, id).await?;
+    refuse_taken(id, holders > 1)
+}
+
+/// How many of `retired_ids`, `collections` and `documents` hold `id`. All three are read
+/// every time, nil and max too, so no kind of taken id costs less time than another.
+async fn id_holders(conn: &mut PgConnection, id: Uuid) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT (SELECT count(*) FROM retired_ids WHERE id = $1)
+                + (SELECT count(*) FROM collections WHERE id = $1)
+                + (SELECT count(*) FROM documents WHERE id = $1) AS "holders!""#,
+        id,
+    )
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+fn refuse_taken(id: Uuid, held: bool) -> Result<(), DbError> {
+    if held || id.is_nil() || id.is_max() {
+        Err(DbError::IdTaken)
+    } else {
+        Ok(())
+    }
+}
+
+/// `e`, from inserting a document under a client's id: a clash on the primary key means
+/// the id is taken, like every other way it can be.
+pub fn clash_is_taken(e: DbError) -> DbError {
+    match e {
+        DbError::UniqueViolation(c) if c == "documents_pkey" => DbError::IdTaken,
+        e => e,
+    }
+}
+
 /// Locks the collection row for the rest of the transaction (shared with other writers,
 /// exclusive with schema changes) and confirms nobody changed its fields meanwhile.
 pub(crate) async fn check_schema(

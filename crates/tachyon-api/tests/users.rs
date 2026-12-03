@@ -1269,3 +1269,63 @@ async fn one_user_reads_as_the_list_reads_them(pool: PgPool) {
     let theirs = send(&viv, "GET", &format!("/api/users/{b}?depth=1"), None).await;
     assert_problem(&theirs, 403);
 }
+
+/// A clash on a unique profile field is that field's 422, as on any document; a clash on
+/// any other unique index of `documents` is the generic 409.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_unique_profile_clash_is_a_field_error_and_any_other_a_409(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let users = json!({"schema": {"slug": "users", "fields": [
+        {"name": "name", "type": "text", "required": true},
+        {"name": "handle", "type": "text", "unique": true}
+    ]}});
+    let res = send(
+        &admin,
+        "PUT",
+        "/api/admin/collections/users",
+        Some(&users.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let user = |email: &str, handle: &str| {
+        json!({"email": email, "name": "Ed", "password": PASSWORD, "handle": handle}).to_string()
+    };
+    let res = send(
+        &admin,
+        "POST",
+        "/api/users",
+        Some(&user("a@example.com", "ed")),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let res = send(
+        &admin,
+        "POST",
+        "/api/users",
+        Some(&user("b@example.com", "ed")),
+    )
+    .await;
+    assert_problem(&res, 422);
+    assert_eq!(
+        res.json["errors"],
+        json!([{"path": "handle",
+                "message": "must be unique; another document already uses this value"}])
+    );
+    // An index no field owns, as a schema change's leftovers could be.
+    sqlx::query("CREATE UNIQUE INDEX test_one_name ON documents ((published->>'name'))")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = send(
+        &admin,
+        "POST",
+        "/api/users",
+        Some(&user("c@example.com", "eve")),
+    )
+    .await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "a document with this value already exists"
+    );
+}

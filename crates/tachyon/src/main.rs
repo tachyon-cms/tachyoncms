@@ -159,6 +159,7 @@ async fn main() -> anyhow::Result<()> {
                 request_timeout: None,
                 uploads: config.uploads_config().map_err(anyhow::Error::msg)?,
                 live_preview: config.live_preview_config().map_err(anyhow::Error::msg)?,
+                allow_id_on_create: config.allow_id_on_create,
             };
             let app = tachyon_api::router_with(pool.clone(), options).await?;
             let listener = tokio::net::TcpListener::bind(config.listen).await?;
