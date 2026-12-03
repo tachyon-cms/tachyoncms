@@ -375,8 +375,14 @@ fn plain(src: &str, at: &str) -> Result<bool, String> {
     }
     let start = at.as_ptr() as usize - src.as_ptr() as usize;
     let before = src[..start].trim_end();
-    // `|- # see:` or `!!str # c:` ends in `:`, but the comment hides what's before it
-    if comment(before.rsplit('\n').next().unwrap_or(before)) {
+    // `|- # see:` or `!!str # c:` ends in `:`, but the comment hides what's before it.
+    // Strictly conservative: any `#` on the line (cut at `\n` or `\r`, both YAML line
+    // breaks) makes it not plain, inside quotes or a key or not; that keeps a string.
+    if before
+        .rsplit(['\n', '\r'])
+        .next()
+        .is_some_and(|l| l.contains('#'))
+    {
         return Ok(false);
     }
     let header = before.trim_end_matches(|c: char| c == '+' || c == '-' || c.is_ascii_digit());
@@ -384,13 +390,6 @@ fn plain(src: &str, at: &str) -> Result<bool, String> {
         return Ok(false);
     }
     Ok(before.is_empty() || before.ends_with([':', '-', '[', ',', '{', '?']))
-}
-
-/// Whether `line` may hold a comment: a `#` at its start or after whitespace. Quotes
-/// aren't tracked (a plain key can hold a lone `'`), so a `#` inside them counts too;
-/// that errs toward not plain, which keeps the value a string.
-fn comment(line: &str) -> bool {
-    line.starts_with('#') || line.contains(" #") || line.contains("\t#")
 }
 
 impl<'de> Deserialize<'de> for Node {
@@ -620,6 +619,22 @@ mod tests {
         // quotes aren't tracked, so a `#` inside them makes a later plain string read as
         // quoted; that errs toward a string, which is safe. An untagged number isn't a
         // string, so it stays plain.
+        // a bare `\r` breaks a line in YAML too
+        for y in [
+            "x: !!str\r# c:\r  123",
+            "x: [!!str\r# c:\r 123]",
+            "x: !!str\r\n# c:\r\n  123",
+        ] {
+            let fm = match front(y)
+                .unwrap_or_else(|e| panic!("{y:?}: {e}"))
+                .remove(0)
+                .1
+            {
+                Fm::Seq(mut items) => items.remove(0),
+                fm => fm,
+            };
+            assert_eq!(typed(&fm, &FieldKind::Json), Ok(json!("123")), "{y:?}");
+        }
         assert_eq!(
             one("['a #b:', abc, 123]"),
             Fm::Seq(vec![quoted("a #b:"), quoted("abc"), plain("123")])
