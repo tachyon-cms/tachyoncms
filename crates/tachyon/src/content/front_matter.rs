@@ -47,6 +47,9 @@ const NUMBER: FieldKind = FieldKind::Number {
     max_rows: None,
 };
 
+/// How deep front matter nests, counting its own top map; past it `split` refuses it.
+const MAX_DEPTH: usize = 32;
+
 const NON_FINITE: &str = "JSON can't hold infinity or NaN";
 
 /// Cuts `src` into front matter and body. Front matter is there only when line 1 is
@@ -86,14 +89,31 @@ pub fn split(src: &str) -> Result<Split<'_>, String> {
 }
 
 /// Front matter for `fields`, in their order, between `---` fences. `split` and `typed`
-/// read each value back as it is here, whatever the field's kind (spec D4).
-pub fn write(fields: &[(&str, &Value)]) -> String {
+/// read each value back as it is here, whatever the field's kind (spec D4). A value
+/// nested deeper than `split` reads is refused, so nothing is written that can't be read.
+pub fn write(fields: &[(&str, &Value)]) -> Result<String, String> {
+    if let Some((k, _)) = fields.iter().find(|(_, v)| depth(v) >= MAX_DEPTH) {
+        return Err(format!(
+            "`{}` is nested more than {} levels deep; front matter can't hold it",
+            k.escape_debug(),
+            MAX_DEPTH - 1
+        ));
+    }
     if fields.is_empty() {
         // serde-saphyr would write `{}`
-        return "---\n---\n".into();
+        return Ok("---\n---\n".into());
     }
     let map = Out::Map(fields.iter().map(|(k, v)| (*k, Out::Value(v))).collect());
-    format!("---\n{}---\n", yaml(&map))
+    Ok(format!("---\n{}---\n", yaml(&map)))
+}
+
+/// How many lists and objects deep `v` nests: 0 for a scalar.
+fn depth(v: &Value) -> usize {
+    match v {
+        Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+        Value::Object(map) => 1 + map.values().map(depth).max().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// What `write` serializes: values in the given key order, each string checked.
@@ -152,7 +172,7 @@ fn parse(yaml: &str) -> Result<Vec<(String, Fm)>, String> {
             max_aliases: 0,
             // guards the stack: a debug build overflows a 2 MiB thread (a tokio
             // worker's, or a test's) at about 55 levels, so the default 64 isn't enough
-            max_depth: 32,
+            max_depth: MAX_DEPTH,
         },
         duplicate_keys: DuplicateKeyPolicy::Error,
         merge_keys: MergeKeyPolicy::Error,
@@ -366,26 +386,11 @@ fn plain(src: &str, at: &str) -> Result<bool, String> {
     Ok(before.is_empty() || before.ends_with([':', '-', '[', ',', '{', '?']))
 }
 
-/// Whether `line` holds a comment: a `#` at its start or after whitespace, outside
-/// quotes.
+/// Whether `line` may hold a comment: a `#` at its start or after whitespace. Quotes
+/// aren't tracked (a plain key can hold a lone `'`), so a `#` inside them counts too;
+/// that errs toward not plain, which keeps the value a string.
 fn comment(line: &str) -> bool {
-    let (mut quote, mut escaped, mut prev) = (None, false, ' ');
-    for c in line.chars() {
-        match quote {
-            Some('"') if escaped => escaped = false,
-            Some('"') if c == '\\' => escaped = true,
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '#' && prev.is_whitespace() => return true,
-            // a quote opens a scalar only where one can start, so `don't` isn't one
-            None if matches!(c, '"' | '\'') && (prev.is_whitespace() || "[{,:".contains(prev)) => {
-                quote = Some(c)
-            }
-            None => {}
-        }
-        prev = c;
-    }
-    false
+    line.starts_with('#') || line.contains(" #") || line.contains("\t#")
 }
 
 impl<'de> Deserialize<'de> for Node {
@@ -506,7 +511,7 @@ mod tests {
             "",
         ] {
             let v = json!(s);
-            let src = write(&[("x", &v)]);
+            let src = write(&[("x", &v)]).unwrap();
             let front = split(&src).unwrap().front.unwrap();
             assert!(
                 matches!(&front[0].1, Fm::Scalar { quoted: true, .. }),
@@ -518,14 +523,32 @@ mod tests {
         }
         assert_eq!(
             write(&[("title", &json!("Hello world")), ("count", &json!(10))]),
-            "---\ntitle: Hello world\ncount: 10\n---\n"
+            Ok("---\ntitle: Hello world\ncount: 10\n---\n".into())
+        );
+    }
+
+    #[test]
+    fn write_refuses_what_split_would() {
+        let nest = |n: usize| (0..n).fold(json!(1), |v, _| json!([v]));
+        let ok = write(&[("x", &nest(MAX_DEPTH - 1))]).unwrap();
+        assert!(split(&ok).is_ok());
+        let e = write(&[("x", &nest(MAX_DEPTH))]).unwrap_err();
+        assert_eq!(
+            e,
+            "`x` is nested more than 31 levels deep; front matter can't hold it"
+        );
+        let deep = json!({"a": {"b": nest(MAX_DEPTH)}});
+        assert!(
+            write(&[("x", &json!(1)), ("y", &deep)])
+                .unwrap_err()
+                .starts_with("`y`")
         );
     }
 
     #[test]
     fn no_fields_write_an_empty_block() {
-        assert_eq!(write(&[]), "---\n---\n");
-        assert_eq!(split(&write(&[])).unwrap().front, Some(Vec::new()));
+        assert_eq!(write(&[]), Ok("---\n---\n".into()));
+        assert_eq!(split(&write(&[]).unwrap()).unwrap().front, Some(Vec::new()));
     }
 
     #[test]
@@ -580,10 +603,26 @@ mod tests {
             read("|- # see:\n  .inf", &FieldKind::Json),
             Ok(json!(".inf"))
         );
-        // a `#` inside quotes is no comment
+        // a phantom quote in a plain key mustn't hide the comment either
+        for y in [
+            "a 'b: |- # c:\n  123",
+            "a,'b: !!str # c:\n  123",
+            "a:'b: !!str # c:\n  123",
+            "x: [a 'b, !!str # c:\n  123]",
+        ] {
+            let f = front(y).unwrap_or_else(|e| panic!("{y}: {e}"));
+            let fm = match &f[0].1 {
+                Fm::Seq(items) => &items[1],
+                fm => fm,
+            };
+            assert_eq!(typed(fm, &FieldKind::Json), Ok(json!("123")), "{y}");
+        }
+        // quotes aren't tracked, so a `#` inside them makes a later plain string read as
+        // quoted; that errs toward a string, which is safe. An untagged number isn't a
+        // string, so it stays plain.
         assert_eq!(
-            one("['a #b:', 123]"),
-            Fm::Seq(vec![quoted("a #b:"), plain("123")])
+            one("['a #b:', abc, 123]"),
+            Fm::Seq(vec![quoted("a #b:"), quoted("abc"), plain("123")])
         );
     }
 
