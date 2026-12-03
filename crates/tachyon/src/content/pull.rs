@@ -20,7 +20,7 @@ use super::out::shown;
 use super::paths::{Claims, collection_dir, doc_name, upload_by_id, upload_name};
 use super::push::{Why, encode, failed, read_document};
 use super::{Remote, Site, as_id, draft_param, load_site};
-use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal};
+use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal, Lost};
 
 /// `tachyon content pull`.
 #[derive(clap::Args)]
@@ -238,7 +238,20 @@ impl<'a> Run<'a> {
     /// Writes document `id`'s `bytes` at `rel`, claimed first and recorded after (spec
     /// I3), then settles its twin.
     fn save(&mut self, site: &Site, rel: &Path, id: Uuid, upload: bool, bytes: &[u8]) {
-        match write_file(self.dir, rel, bytes) {
+        let written = write_file(self.dir, rel, bytes);
+        self.record(site, rel, id, upload, written);
+    }
+
+    /// Records the write of document `id` at `rel`, which `written` says how it went.
+    fn record(
+        &mut self,
+        site: &Site,
+        rel: &Path,
+        id: Uuid,
+        upload: bool,
+        written: Result<Metadata, String>,
+    ) {
+        match written {
             Ok(meta) => {
                 self.claims.wrote(&meta);
                 self.written += 1;
@@ -365,7 +378,7 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                         || (draft.get("filename").and_then(Value::as_str))
                             .is_some_and(|n| shared.contains(n)),
                 };
-                pull_file(&mut run, &client, &site, r, slug, file).await;
+                pull_file(&mut run, &client, &site, r, slug, file).await?;
                 continue;
             }
             let name = slug_field
@@ -509,11 +522,11 @@ async fn pull_file(
     r: &Remote,
     slug: &str,
     f: File<'_>,
-) {
+) -> Result<(), Fatal> {
     let (folder, id) = (Path::new(f.folder), f.id);
     let Some(filename) = f.draft.get("filename").and_then(Value::as_str) else {
         run.fail(&format!("{slug}: the server sent {id} without a filename"));
-        return;
+        return Ok(());
     };
     let mut name = upload_name(filename, id);
     if name != filename {
@@ -528,13 +541,14 @@ async fn pull_file(
     // The file and its sidecar, both: an upload named `a.png.json` would be another's
     // sidecar (spec D10).
     let mut take = |name: &str| {
-        run.claims.take(run.dir, &folder.join(name)) && run.claims.take(run.dir, &sidecar(name))
+        let pair = [&folder.join(name), &sidecar(name)];
+        run.claims.take_all(run.dir, &pair.map(PathBuf::as_path))
     };
     if !take(&name) {
         let by = upload_by_id(filename, id);
         if by == name || !take(&by) {
             run.fail(&format!("{slug}: the server sent {id} twice"));
-            return;
+            return Ok(());
         }
         name = by;
         let why = format!(
@@ -559,25 +573,22 @@ async fn pull_file(
         );
         eprintln!("! {}", shown(&why));
     }
-    let cap = match f.draft.get("filesize").and_then(Value::as_u64) {
-        Some(n) if n > MAX_FILE => {
-            run.lost.insert(id);
-            run.fail(&format!(
-                "{}: its file is over 1 GiB, more than pull downloads",
-                rel.display()
-            ));
-            return;
-        }
-        Some(n) => n,
-        None => MAX_FILE,
-    };
+    let filesize = f.draft.get("filesize").and_then(Value::as_u64);
+    if filesize.is_some_and(|n| n > MAX_FILE) {
+        run.lost.insert(id);
+        run.fail(&format!(
+            "{}: its file is over 1 GiB, more than pull downloads",
+            rel.display()
+        ));
+        return Ok(());
+    }
     let Ok(seg) = client::segment(filename) else {
         run.lost.insert(id);
         run.fail(&format!(
             "{}: its filename can't be part of a path",
             rel.display()
         ));
-        return;
+        return Ok(());
     };
     let mut query = Vec::new();
     if r.drafts {
@@ -591,40 +602,78 @@ async fn pull_file(
         path = format!("{path}?{}", query.join("&"));
     }
     let hash = f.draft.get("storedSha256").and_then(Value::as_str);
-    match fetch(run.dir, &rel, client, &path, cap, hash).await {
-        Ok(meta) => {
-            run.claims.wrote(&meta);
+    let side = sidecar(&name);
+    let json = to_json(&r.schema, f.draft, f.published, id);
+    let paths = (rel.as_path(), side.as_path());
+    match fetch(
+        run.dir,
+        paths,
+        json.as_bytes(),
+        client,
+        &path,
+        filesize,
+        hash,
+    )
+    .await
+    {
+        Ok((file, sidecar)) => {
+            run.claims.wrote(&file);
             println!("+ {}", shown(&rel.to_string_lossy()));
+            run.record(site, &side, id, true, sidecar);
         }
-        Err(why) => {
+        Err(Why::Stop(f)) => return Err(f),
+        Err(Why::File(why)) => {
             run.lost.insert(id);
-            run.fail(&format!("{}: {why}", rel.display()));
-            return;
+            run.fail(&why);
         }
     }
-    let json = to_json(&r.schema, f.draft, f.published, id);
-    run.save(site, &sidecar(&name), id, true, json.as_bytes());
+    Ok(())
 }
 
-/// Downloads `path` to `rel` under `dir` through a temp file, as [`write_file`] writes:
-/// renamed into place only when every byte came and they hash to `hash`, where the document
-/// gives one (spec s5).
+/// Downloads `path` to `rel` under `dir` through a temp file, as [`write_file`] writes, and
+/// writes `json` as its sidecar `side`. The file is renamed into place only when every byte
+/// came, no more than `filesize` (1 GiB without one), they hash to `hash` where the document
+/// gives one (spec s5), and the sidecar is ready beside it: a new file never sits beside an
+/// old sidecar describing other bytes. Returns the file's metadata and how the sidecar went.
 async fn fetch(
     dir: &Path,
-    rel: &Path,
+    (rel, side): (&Path, &Path),
+    json: &[u8],
     client: &Client,
     path: &str,
-    cap: u64,
+    filesize: Option<u64>,
     hash: Option<&str>,
-) -> Result<Metadata, String> {
-    let (temp, file) = Temp::open(dir, rel)?;
+) -> Result<(Metadata, Result<Metadata, String>), Why> {
+    let at = |p: &Path, why: String| Why::File(format!("{}: {why}", p.display()));
+    let (temp, file) = Temp::open(dir, rel).map_err(|w| at(rel, w))?;
     let mut file = tokio::fs::File::from_std(file);
-    let got = client.download(path, cap, &mut file).await?;
+    let got = match client
+        .download(path, filesize.unwrap_or(MAX_FILE), &mut file)
+        .await
+    {
+        Ok(got) => got,
+        Err(Lost::Stop(f)) => return Err(Why::Stop(f)),
+        Err(Lost::File(why)) => return Err(at(rel, why)),
+        Err(Lost::TooBig) => {
+            let why = match filesize {
+                Some(n) => format!("more than the {n} bytes its document gives as its filesize"),
+                None => "more than 1 GiB".to_owned(),
+            };
+            return Err(at(rel, format!("the server sent {why}")));
+        }
+    };
     drop(file);
     if hash.is_some_and(|h| !h.eq_ignore_ascii_case(&got)) {
-        return Err("the server sent a different file than the document describes".into());
+        let why = "the server sent a different file than the document describes";
+        return Err(at(rel, why.into()));
     }
-    temp.keep()
+    let (sidecar, mut f) = Temp::open(dir, side).map_err(|w| at(side, w))?;
+    f.write_all(json)
+        .map_err(|e| at(side, format!("couldn't write it: {e}")))?;
+    let meta = temp.keep().map_err(|w| at(rel, w))?;
+    // shortcut: a crash or a failed rename between these two renames leaves the new file
+    // beside the old sidecar; two files can't move in one rename. Upgrade if it's seen.
+    Ok((meta, sidecar.keep()))
 }
 
 /// `s` as one path segment: every byte but unreserved ones percent-encoded.

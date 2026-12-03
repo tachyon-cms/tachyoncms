@@ -824,9 +824,11 @@ async fn a_second_hop_isnt_followed() {
             "/api/media/file/card.png" => redirect(302, &format!("http://127.0.0.1:{bucket}/hop")),
             // Only a 302 is the file route's own.
             "/api/media/file/b.png" => redirect(301, &format!("http://127.0.0.1:{bucket}/moved")),
+            "/api/media/file/c.png" => axum::http::StatusCode::FOUND.into_response(),
             _ => page(json!([
                 upload_doc(A, "card.png", b"png"),
-                upload_doc(B, "b.png", b"png")
+                upload_doc(B, "b.png", b"png"),
+                upload_doc(C, "c.png", b"png")
             ])),
         }
     })
@@ -841,6 +843,7 @@ async fn a_second_hop_isnt_followed() {
         lines,
         [
             "✗ media/b.png: GET /api/media/file/b.png answered 301; only a 302 is followed",
+            "✗ media/c.png: the server sent a redirect with no Location; refused",
             "✗ media/card.png: the download link sent it elsewhere again; not followed",
         ],
         "{}",
@@ -962,7 +965,7 @@ async fn a_file_past_its_filesize_is_cut_and_deleted() {
     assert_eq!(ran.code, Some(1), "{}", ran.stderr);
     assert_eq!(
         ran.stderr,
-        "✗ media/card.png: the server sent more than 3 bytes\n\
+        "✗ media/card.png: the server sent more than the 3 bytes its document gives as its filesize\n\
          ✗ media/huge.png: its file is over 1 GiB, more than pull downloads\n"
     );
     assert_eq!(asked.load(Ordering::SeqCst), 0);
@@ -1017,4 +1020,105 @@ async fn a_filename_two_documents_share_is_downloaded_by_id() {
             "/api/media/file/solo.png".to_owned(),
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_refused_on_a_download_stops_the_run() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    let schemas = media();
+    let (port, seen) = stub_seen(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        match path.split('?').next().unwrap() {
+            p if p.starts_with("/api/media/file/") => (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(json!({"status": 401, "title": "Unauthorized"})),
+            )
+                .into_response(),
+            _ => page(json!([
+                upload_doc(A, "card.png", b"png"),
+                upload_doc(B, "b.png", b"png")
+            ])),
+        }
+    })
+    .await;
+
+    let ran = pull(&out, port, &["--files"]).await;
+
+    assert_eq!(ran.code, Some(2), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        format!("http://127.0.0.1:{port} refused the key (401); check TACHYON_API_KEY\n")
+    );
+    let files = (seen.lock().unwrap().iter())
+        .filter(|s| s.path.contains("/file/"))
+        .count();
+    assert_eq!(files, 1);
+    assert_eq!(files_under(&out), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_file_route_is_asked_again() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    let schemas = media();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let n = tries.clone();
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        match path {
+            "/api/media/file/card.png" => match n.fetch_add(1, Ordering::SeqCst) {
+                0 => (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "0")],
+                )
+                    .into_response(),
+                1 => axum::http::StatusCode::BAD_GATEWAY.into_response(),
+                _ => "png".into_response(),
+            },
+            _ => page(json!([upload_doc(A, "card.png", b"png")])),
+        }
+    })
+    .await;
+
+    let ran = pull(&out, port, &["--files"]).await;
+
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(tries.load(Ordering::SeqCst), 3);
+    assert_eq!(fs::read(out.join("media/card.png")).unwrap(), b"png");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sidecar_that_cant_be_written_keeps_the_old_file() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    // The last pull's file, and a folder where its sidecar goes.
+    fs::create_dir_all(out.join("media/card.png.json")).unwrap();
+    fs::write(out.join("media/card.png"), "old").unwrap();
+    let schemas = media();
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        match path {
+            "/api/media/file/card.png" => "png".into_response(),
+            _ => page(json!([upload_doc(A, "card.png", b"png")])),
+        }
+    })
+    .await;
+
+    let ran = pull(&out, port, &["--files"]).await;
+
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        "✗ media/card.png.json: something other than a file is there\n"
+    );
+    assert_eq!(fs::read(out.join("media/card.png")).unwrap(), b"old");
+    assert_eq!(files_under(&out), ["media/card.png"]);
+    assert_eq!(ran.stdout, "pulled 1: 0 written, 1 failed\n");
 }

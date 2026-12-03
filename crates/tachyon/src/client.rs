@@ -290,6 +290,23 @@ pub enum Failure {
     TooBig,
 }
 
+/// Why a download failed.
+#[derive(Debug)]
+pub enum Lost {
+    /// The server is unreachable or refused the key: the run stops.
+    Stop(Fatal),
+    /// This file failed; the rest go on.
+    File(String),
+    /// The server sent more than the cap.
+    TooBig,
+}
+
+impl From<String> for Lost {
+    fn from(why: String) -> Self {
+        Lost::File(why)
+    }
+}
+
 /// The most of a server's words an error line quotes.
 const QUOTED: usize = 1024;
 
@@ -409,20 +426,50 @@ impl Client {
         let url = api_url(&self.base, path).map_err(Failure::Stopped)?;
         // Spec D15: only a GET is ever resent.
         let get = method == Method::GET;
+        let req = || {
+            let req = self.api.request(method.clone(), url.clone());
+            match body {
+                Some(body) => req.json(body),
+                None => req,
+            }
+        };
+        let res = self.send(get, req).await.map_err(Failure::Stopped)?;
+        let status = res.status();
+        let bytes = self.capped(res).await?;
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        };
+        if status.is_success() {
+            Ok(body)
+        } else {
+            Err(Failure::Status {
+                status: status.as_u16(),
+                body,
+            })
+        }
+    }
+
+    /// Sends what `req` builds. A GET (`get`) is sent again twice on connect errors and
+    /// 502/503/504, and once after a 429, waiting out `Retry-After`; the server still
+    /// unreachable after that stops the run.
+    async fn send(
+        &self,
+        get: bool,
+        req: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, Fatal> {
         let (mut retries, mut waited) = (0, false);
         loop {
-            let mut req = self.api.request(method.clone(), url.clone());
-            if let Some(body) = body {
-                req = req.json(body);
-            }
-            let res = match req.send().await {
+            let res = match req().send().await {
                 Ok(res) => res,
                 Err(e) if get && e.is_connect() && retries < 2 => {
                     retries += 1;
                     tokio::time::sleep(RETRY_PAUSE).await;
                     continue;
                 }
-                Err(e) => return Err(Failure::Stopped(self.unreachable(&e))),
+                Err(e) => return Err(self.unreachable(&e)),
             };
             let status = res.status();
             if get && matches!(status.as_u16(), 502..=504) && retries < 2 {
@@ -436,21 +483,7 @@ impl Client {
                 tokio::time::sleep(retry_after(res.headers(), Duration::from_secs(1))).await;
                 continue;
             }
-            let bytes = self.capped(res).await?;
-            let body = if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes)
-                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
-            };
-            return if status.is_success() {
-                Ok(body)
-            } else {
-                Err(Failure::Status {
-                    status: status.as_u16(),
-                    body,
-                })
-            };
+            return Ok(res);
         }
     }
 
@@ -479,25 +512,43 @@ impl Client {
     }
 
     /// Streams the file at `path` (spec D10, D14) into `to`, flushed: its SHA-256 in hex.
-    /// The key goes on this request only. A 302 is followed once, to a target
+    /// The key goes on this request only, which is retried as any GET (spec D15); the server
+    /// unreachable or refusing the key stops the run. A 302 is followed once, to a target
     /// [`redirect_target`] allows, on a connection pinned to its addresses, with no key and
-    /// no cookie; any other 3xx, or a second one, fails. Past `cap` bytes it stops, and the
-    /// caller deletes what `to` got. No total time limit: 60 s without a byte fails it.
+    /// no cookie; any other 3xx, or a second one, fails the file. Past `cap` bytes it stops,
+    /// and the caller deletes what `to` got. No total time limit: 60 s without a byte fails it.
     pub async fn download(
         &self,
         path: &str,
         cap: u64,
         to: &mut (impl AsyncWrite + Unpin),
-    ) -> Result<String, String> {
-        let url = api_url(&self.base, path).map_err(|Fatal(why)| why)?;
+    ) -> Result<String, Lost> {
+        let url = api_url(&self.base, path).map_err(Lost::Stop)?;
+        let req = || (self.fetch.get(url.clone())).header(AUTHORIZATION, self.auth.clone());
+        let res = self.send(true, req).await.map_err(Lost::Stop)?;
+        if res.status() == StatusCode::UNAUTHORIZED {
+            return Err(Lost::Stop(Fatal(format!(
+                "{} refused the key (401); check TACHYON_API_KEY",
+                server_name(&self.base)
+            ))));
+        }
+        let res = self.followed(res, path).await?;
+        save(res, cap, to).await
+    }
+
+    /// The file route's answer `res` to `path`, or the bucket's where it redirected once.
+    async fn followed(
+        &self,
+        res: reqwest::Response,
+        path: &str,
+    ) -> Result<reqwest::Response, String> {
         let route = path.split('?').next().unwrap_or_default();
-        let req = self.fetch.get(url).header(AUTHORIZATION, self.auth.clone());
-        let res =
-            (req.send().await).map_err(|e| format!("GET /{route} failed: {}", innermost(&e)))?;
         let status = res.status();
-        let res = if status == StatusCode::FOUND {
-            let location = res.headers().get(LOCATION).map(|v| v.as_bytes());
-            let location = String::from_utf8_lossy(location.unwrap_or_default()).into_owned();
+        if status == StatusCode::FOUND {
+            let Some(location) = res.headers().get(LOCATION) else {
+                return Err("the server sent a redirect with no Location; refused".into());
+            };
+            let location = String::from_utf8_lossy(location.as_bytes()).into_owned();
             let refused = |_| {
                 format!(
                     "the server sent the download elsewhere ({}); refused",
@@ -510,18 +561,16 @@ impl Client {
                 .map_err(|e| format!("the download link failed: {}", innermost(&e)))?;
             match res.status() {
                 s if s.is_redirection() => {
-                    return Err("the download link sent it elsewhere again; not followed".into());
+                    Err("the download link sent it elsewhere again; not followed".into())
                 }
-                s if !s.is_success() => {
-                    return Err(format!("the download link answered {}", s.as_u16()));
-                }
-                _ => res,
+                s if !s.is_success() => Err(format!("the download link answered {}", s.as_u16())),
+                _ => Ok(res),
             }
         } else if status.is_redirection() {
-            return Err(format!(
+            Err(format!(
                 "GET /{route} answered {}; only a 302 is followed",
                 status.as_u16()
-            ));
+            ))
         } else if !status.is_success() {
             let body = self.capped(res).await.unwrap_or_default();
             let body = serde_json::from_slice(&body)
@@ -529,16 +578,15 @@ impl Client {
             let why = (body["detail"].as_str().or(body["title"].as_str()))
                 .or(body.as_str())
                 .filter(|w| !w.is_empty());
-            return Err(format!(
+            Err(format!(
                 "GET /{route} answered {}{}",
                 status.as_u16(),
                 why.map(|w| format!(": {}", self.their_words(w)))
                     .unwrap_or_default()
-            ));
+            ))
         } else {
-            res
-        };
-        save(res, cap, to).await
+            Ok(res)
+        }
     }
 
     /// "couldn't reach <server>: <reason>", the reason being the innermost cause.
@@ -554,6 +602,8 @@ impl Client {
 /// A client for one download link: pinned to `target`'s checked addresses, so no DNS answer
 /// can move it, with no key, no cookie and no redirects. A loopback target bypasses any
 /// proxy, which would otherwise reach it from elsewhere.
+// shortcut: one reqwest client per redirected download; cache by host+addrs if large sites
+// make it slow
 fn pinned(target: &Target) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .redirect(redirect::Policy::none())
@@ -575,7 +625,7 @@ async fn save(
     mut res: reqwest::Response,
     cap: u64,
     to: &mut (impl AsyncWrite + Unpin),
-) -> Result<String, String> {
+) -> Result<String, Lost> {
     let mut hash = tachyon_media::Hasher::default();
     let mut got = 0u64;
     let wrote = |e: std::io::Error| format!("couldn't write it: {e}");
@@ -584,7 +634,7 @@ async fn save(
     {
         got += chunk.len() as u64;
         if got > cap {
-            return Err(format!("the server sent more than {cap} bytes"));
+            return Err(Lost::TooBig);
         }
         hash.update(&chunk);
         to.write_all(&chunk).await.map_err(wrote)?;

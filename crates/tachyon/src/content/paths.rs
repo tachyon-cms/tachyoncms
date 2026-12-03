@@ -123,16 +123,22 @@ impl Claims {
     /// For any one path, `take`, the write and `wrote` must run in that order, one path at a
     /// time: the inode backstop only sees files already recorded.
     pub fn take(&mut self, dir: &Path, rel: &Path) -> bool {
-        let key = fold(&rel.to_string_lossy());
-        if self.folded.contains(&key) {
-            return false;
+        self.take_all(dir, &[rel])
+    }
+
+    /// [`Claims::take`] for every path of `rels` together: all of them, or none when any is
+    /// taken, so nothing stays claimed and unwritten.
+    pub fn take_all(&mut self, dir: &Path, rels: &[&Path]) -> bool {
+        let keys: Vec<String> = rels.iter().map(|r| fold(&r.to_string_lossy())).collect();
+        let free = keys.iter().zip(rels).all(|(key, rel)| {
+            !self.folded.contains(key)
+                && !fs::symlink_metadata(dir.join(rel)).is_ok_and(|m| self.has(&m))
+        });
+        let distinct = keys.iter().collect::<HashSet<_>>().len() == keys.len();
+        if free && distinct {
+            self.folded.extend(keys);
         }
-        if let Ok(m) = fs::symlink_metadata(dir.join(rel))
-            && self.has(&m)
-        {
-            return false;
-        }
-        self.folded.insert(key)
+        free && distinct
     }
 
     /// Records a file this run wrote, by device and inode.
@@ -257,6 +263,19 @@ mod tests {
         assert!(claims.take(dir.path(), Path::new("media/card.png")));
         assert!(!claims.take(dir.path(), Path::new("media/Card.png")));
         assert!(claims.take(dir.path(), Path::new("media/card.png.json")));
+    }
+
+    #[test]
+    fn a_pair_is_claimed_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut claims = Claims::default();
+        assert!(claims.take(dir.path(), Path::new("media/x.json")));
+        // `x.json` is taken, so `x` is left free too.
+        let (x, side) = (Path::new("media/x"), Path::new("media/x.json"));
+        assert!(!claims.take_all(dir.path(), &[x, side]));
+        assert!(claims.take(dir.path(), Path::new("media/X")));
+        assert!(claims.take_all(dir.path(), &[Path::new("a"), Path::new("a.json")]));
+        assert!(!claims.take_all(dir.path(), &[Path::new("b"), Path::new("B")]));
     }
 
     #[test]
