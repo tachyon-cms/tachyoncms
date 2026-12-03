@@ -341,7 +341,7 @@ fn hostile_front_matter_fails_cleanly() {
                 errors
                     .into_iter()
                     // escaped once, as push prints the line
-                    .filter(|e| crate::content::push::shown(e).contains(char::is_control))
+                    .filter(|e| crate::content::out::shown(e).contains(char::is_control))
                     .map(|e| format!("{e:?} from {src:?}")),
             ),
         }

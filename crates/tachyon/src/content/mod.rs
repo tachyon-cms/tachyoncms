@@ -6,6 +6,7 @@ pub mod files;
 pub mod front_matter;
 #[cfg(test)]
 mod front_matter_fuzz;
+pub mod out;
 pub mod push;
 
 use std::collections::BTreeMap;
@@ -44,7 +45,7 @@ pub async fn push(args: PushArgs) -> Exit {
     match run(&args).await {
         Ok(exit) => exit,
         Err(Fatal(why)) => {
-            eprintln!("{}", push::shown(&why));
+            eprintln!("{}", out::shown(&why));
             Exit::Stopped
         }
     }
@@ -290,7 +291,7 @@ mod tests {
         };
         assert!(why.contains("schema of secrets\n: "), "{why}");
         assert!(
-            super::push::shown(&why).contains("schema of secrets\\n: "),
+            super::out::shown(&why).contains("schema of secrets\\n: "),
             "{why}"
         );
     }

@@ -751,13 +751,13 @@ mod tests {
         let Fatal(why) = segment("a\nb/c").unwrap_err();
         assert_eq!(why, "`a\nb/c` can't be part of a path");
         assert_eq!(
-            crate::content::push::shown(&why),
+            crate::content::out::shown(&why),
             "`a\\nb/c` can't be part of a path"
         );
         let base = server_url("https://cms.example.com").unwrap();
         let Fatal(why) = api_url(&base, "a%2fb\n").unwrap_err();
         assert_eq!(
-            crate::content::push::shown(&why),
+            crate::content::out::shown(&why),
             "`a%2fb\\n` isn't a path on https://cms.example.com"
         );
     }
