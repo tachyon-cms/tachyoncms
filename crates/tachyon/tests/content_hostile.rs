@@ -55,7 +55,7 @@ fn site(path: &str, schemas: &Value) -> Option<Response> {
         } else {
             "collections"
         };
-        access[kind][s["slug"].as_str().unwrap()] = json!({"read": true});
+        access[kind][s["slug"].as_str().unwrap()] = json!({"read": true, "readDrafts": true});
     }
     match path {
         "/api/access" => Some(ok(access)),
@@ -452,4 +452,44 @@ async fn a_document_is_written_once() {
         format!("+ pages/{B}.json\npulled 1: 1 written, 0 failed\n")
     );
     assert_eq!(ran.stderr, "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_of_the_wrong_shape_fail_their_collection() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    let schemas = json!([
+        {"slug": "posts", "fields": [{"name": "title", "type": "text"}]},
+        {"slug": "site", "kind": "global", "versions": {"drafts": true},
+            "fields": [{"name": "title", "type": "text"}]},
+    ]);
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        match path.split('?').next().unwrap() {
+            // A listing that isn't an object.
+            "/api/posts" => ok(json!([1, 2])),
+            // A draft without an id, its published copy with one.
+            "/api/globals/site" if path.contains("draft=false") => {
+                ok(json!({"id": G, "title": "live"}))
+            }
+            "/api/globals/site" => ok(json!({"title": "draft"})),
+            _ => (axum::http::StatusCode::NOT_FOUND, "{}").into_response(),
+        }
+    })
+    .await;
+    let ran = pull(&out, port, &["--globals"]).await;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    let mut fails: Vec<&str> = ran.stderr.lines().collect();
+    fails.sort();
+    assert_eq!(
+        fails,
+        [
+            "✗ GET /api/globals/site answered a draft without an id",
+            "✗ GET /api/posts answered without docs",
+        ],
+        "{}",
+        ran.stderr
+    );
 }

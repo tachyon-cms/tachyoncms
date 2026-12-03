@@ -327,10 +327,11 @@ pub(super) async fn docs(client: &Client, path: &str) -> Result<Vec<Value>, Why>
 /// GETs one page of the list at `at`: its `docs`, and whether there's a next page.
 pub(super) async fn page(client: &Client, at: &str) -> Result<(Vec<Value>, bool), Why> {
     let mut v = (client.get_json(at).await).map_err(|e| failed(client, "GET", at, e))?;
-    let Value::Array(found) = v["docs"].take() else {
+    // `get`, never an index: an answer that isn't an object must not panic.
+    let Some(Value::Array(found)) = v.get_mut("docs").map(Value::take) else {
         return Err(format!("GET /{} answered without docs", route(at)).into());
     };
-    Ok((found, v["hasNextPage"] == true))
+    Ok((found, v.get("hasNextPage") == Some(&Value::Bool(true))))
 }
 
 /// `path` without its query.

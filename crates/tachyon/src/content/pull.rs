@@ -477,11 +477,13 @@ async fn pages(client: &Client, slug: &str, draft: &str) -> Result<Vec<Map<Strin
             }
             Err(e) => return Err(failed(client, "GET", &path, e)),
         };
-        let Value::Array(docs) = v["docs"].take() else {
+        // `get`, never an index: an answer that isn't an object must not panic.
+        let Some(Value::Array(docs)) = v.get_mut("docs").map(Value::take) else {
             return Err(format!("GET /api/{slug} answered without docs").into());
         };
+        let more = v.get("hasNextPage") == Some(&Value::Bool(true));
         // Empty pages, each with a new cursor, would page forever under the 100 000 cap.
-        if docs.is_empty() && v["hasNextPage"] == true {
+        if docs.is_empty() && more {
             return Err(format!("GET /api/{slug} answered an empty page with a next page").into());
         }
         for d in docs {
@@ -500,10 +502,10 @@ async fn pages(client: &Client, slug: &str, draft: &str) -> Result<Vec<Map<Strin
             )
             .into());
         }
-        if v["hasNextPage"] != true {
+        if !more {
             return Ok(out);
         }
-        let Some(next) = v["nextCursor"].as_str() else {
+        let Some(next) = v.get("nextCursor").and_then(Value::as_str) else {
             return Err(format!("GET /api/{slug} has a next page but no nextCursor").into());
         };
         // A server answering one cursor again would page forever.
@@ -532,9 +534,16 @@ async fn global(client: &Client, r: &Remote, slug: &str) -> Result<Option<Copies
         return Ok(None);
     };
     let published = match (r.drafts, r.schema.drafts()) {
-        (true, _) => get(format!("{base}&draft=false"))
-            .await?
-            .filter(|p| p.get("id").is_some_and(|id| *id == draft["id"])),
+        (true, _) => {
+            let p = get(format!("{base}&draft=false")).await?;
+            let id = |d: &Map<String, Value>| d.get("id").cloned();
+            if id(&draft).is_none() && p.as_ref().is_some_and(|p| id(p).is_some()) {
+                return Err(Why::File(format!(
+                    "GET /api/globals/{slug} answered a draft without an id"
+                )));
+            }
+            p.filter(|p| id(p) == id(&draft))
+        }
         (false, true) => Some(draft.clone()),
         (false, false) => None,
     };
@@ -562,7 +571,11 @@ fn prune(fields: &[Field], v: &mut Value) {
             }
             (kind @ FieldKind::Blocks { .. }, Some(Value::Array(rows))) => {
                 for row in rows {
-                    let b = row["blockType"].as_str().unwrap_or_default().to_owned();
+                    let b = row
+                        .get("blockType")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
                     if let Some(b) = kind.block(&b) {
                         prune(&b.fields, row);
                     }
