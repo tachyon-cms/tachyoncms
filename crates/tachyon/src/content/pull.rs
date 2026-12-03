@@ -29,10 +29,10 @@ pub struct PullArgs {
     pub dir: PathBuf,
     #[command(flatten)]
     pub client: ClientArgs,
-    /// Write Markdown where nothing would be lost. Refused until it ships.
+    /// Write Markdown where nothing would be lost. Not available yet.
     #[arg(long)]
     pub markdown: bool,
-    /// Download upload collections' files. Refused until it ships.
+    /// Download upload collections' files. Not available yet.
     #[arg(long)]
     pub files: bool,
     /// Pull only this collection or global. Repeat for more.
@@ -260,7 +260,7 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
     for (on, flag) in [(args.markdown, "--markdown"), (args.files, "--files")] {
         if on {
             return Err(Fatal(format!(
-                "`{flag}` arrives in the next release; pull writes JSON for now"
+                "`{flag}` isn't available yet; pull writes JSON for now"
             )));
         }
     }
@@ -311,7 +311,7 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         };
         if r.schema.upload.is_some() {
             eprintln!(
-                "! {}: upload collections are pulled with --files, which arrives in the next release",
+                "! {}: upload collections are pulled with --files, which isn't available yet",
                 shown(slug)
             );
             continue;
@@ -1216,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_and_files_are_refused_until_they_ship() {
+    fn markdown_and_files_are_refused_while_unavailable() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         for (markdown, files, flag) in [(true, false, "--markdown"), (false, true, "--files")] {
             let args = PullArgs {
@@ -1232,7 +1232,7 @@ mod tests {
             };
             assert_eq!(
                 why,
-                format!("`{flag}` arrives in the next release; pull writes JSON for now")
+                format!("`{flag}` isn't available yet; pull writes JSON for now")
             );
         }
     }
