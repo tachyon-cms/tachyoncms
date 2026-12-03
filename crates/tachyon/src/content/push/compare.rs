@@ -193,6 +193,28 @@ pub(super) fn left_out(
     out
 }
 
+/// Whether `input` names a group (at any depth) without a subfield `draft` holds a value
+/// for: then the draft's value of it would be published under the file's name.
+pub(super) fn partial(
+    fields: &[Field],
+    input: &Map<String, Value>,
+    draft: &Map<String, Value>,
+) -> bool {
+    data_fields(fields).iter().any(|f| {
+        let (FieldKind::Group { fields }, Some(Value::Object(i))) = (&f.kind, input.get(&f.name))
+        else {
+            return false;
+        };
+        let Some(Value::Object(d)) = draft.get(&f.name) else {
+            return false;
+        };
+        let subs = data_fields(fields);
+        subs.iter()
+            .any(|s| !i.contains_key(&s.name) && d.get(&s.name).is_some_and(|v| !v.is_null()))
+            || partial(fields, i, d)
+    })
+}
+
 /// Where field `k` of `a` and `b` differs, at `at`: inside a group, each subfield's path.
 fn paths(
     fields: &[Field],

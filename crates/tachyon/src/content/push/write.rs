@@ -419,10 +419,11 @@ pub async fn run(
                             true => stored.get("publishedAt").unwrap_or(&Value::Null),
                             false => &answer["publishedAt"],
                         };
-                        // A global never saved was made by this PATCH.
-                        let new = id.is_nil();
+                        // A global never saved was made by this PATCH: it still sends
+                        // `onlyFields`, as a matched document does.
                         let id = answer["id"].as_str().map_or(id.to_string(), str::to_owned);
-                        w.publish(input, &id, at, was, new, Some(&before)).await?;
+                        let written = Some(answer).filter(|a| !a.is_null());
+                        (w.publish(input, &id, at, was, false, Some(&before), written)).await?;
                     }
                     if let Some(k) = k.filter(|k| renaming.contains(k)) {
                         match made {
@@ -439,7 +440,7 @@ pub async fn run(
                             let (id, at) = (doc["id"].as_str(), doc["updatedAt"].as_str());
                             let (id, at) = (id.unwrap_or_default(), at.unwrap_or_default());
                             w.restore(input, id, &Map::new(), true).await?;
-                            w.publish(input, id, at, &doc["publishedAt"], true, None)
+                            (w.publish(input, id, at, &doc["publishedAt"], true, None, None))
                                 .await?;
                         }
                         Made::Without { id, fields, said } => {
@@ -472,8 +473,10 @@ pub async fn run(
                         if created {
                             w.restore(input, &id, &Map::new(), true).await?;
                         }
-                        let draft = draft.as_ref();
-                        w.publish(input, &id, at, &doc["publishedAt"], created, draft)
+                        // A cycle's create is published after its links PATCH, with
+                        // `onlyFields` like any document written twice.
+                        let (draft, written) = (draft.as_ref(), Some(&doc));
+                        (w.publish(input, &id, at, &doc["publishedAt"], false, draft, written))
                             .await?;
                     }
                 }
@@ -839,7 +842,9 @@ impl Writer<'_> {
     /// unchanged) with `updated_at`, and published at `published_at` then; one `created`
     /// this run is publishable outright, so it's sent without `onlyFields` (spec D13).
     /// Collections without drafts are live already, and a file with `_published` says
-    /// what's live itself. A dry run forecasts from `draft`, the draft as read.
+    /// what's live itself. `draft` is the draft as read and `written` the write's answer,
+    /// where there was one. A dry run forecasts from `draft`.
+    #[allow(clippy::too_many_arguments)]
     async fn publish(
         &mut self,
         input: &Input,
@@ -848,6 +853,7 @@ impl Writer<'_> {
         published_at: &Value,
         created: bool,
         draft: Option<&Map<String, Value>>,
+        written: Option<&Value>,
     ) -> Result<(), Fatal> {
         let r = self.remote(input);
         if !self.publish || !r.schema.drafts() || input.published.is_some() {
@@ -860,14 +866,19 @@ impl Writer<'_> {
         let name = name(input, id);
         let (c, id) = self.target(input, id);
         let skip = match input.status {
-            Some(Status::Draft) => Some("not published; its file says `_status: draft`".into()),
+            Some(Status::Draft) => Some(Published::Skipped(
+                "not published; its file says `_status: draft`".into(),
+            )),
             _ if created => None,
-            _ => (scheduled(self.client, &c, id).await?)
-                .map(|at| format!("not published; scheduled for {at}")),
+            _ => scheduled(self.client, &c, id).await?,
         };
         let done = match skip {
-            Some(why) => Published::Skipped(why),
+            Some(skip) => Some(skip),
             None if self.dry_run => self.forecast(input, &c, id, created, draft).await?,
+            None => self.check(input, &c, id, created, draft, written).await?,
+        };
+        let done = match done {
+            Some(done) => done,
             None => {
                 let mut body = json!({"updatedAt": updated_at, "skipUnchanged": true});
                 if !created {
@@ -881,9 +892,54 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// What holds a real publish back before it's sent, `None` when nothing does:
+    /// - a field the file sets that the write's answer (`written`) holds differently: an
+    ///   editor changed it between read and write, and publishing would ship their value
+    ///   under the file's name (D13a, amended);
+    /// - a group the file names only part of, whose left-out subfield the draft holds
+    ///   differently from the published copy: `onlyFields` names the whole group, so the
+    ///   server can't see it.
+    async fn check(
+        &mut self,
+        input: &Input,
+        c: &str,
+        id: Uuid,
+        created: bool,
+        draft: Option<&Map<String, Value>>,
+        written: Option<&Value>,
+    ) -> Result<Option<Published>, Fatal> {
+        // The write's answer is populated, so the draft is read back as D6 reads it. A key
+        // that can't read drafts can't tell; the `updatedAt` guard is all it has.
+        if written.is_some_and(|w| !w.is_null()) && self.remote(input).drafts {
+            let now = match copy(self.client, c, id, true).await? {
+                Ok(now) => now.unwrap_or_default(),
+                Err(why) => return Ok(Some(Published::Failed(why))),
+            };
+            let r = self.remote(input);
+            let ids = &*self.ids;
+            let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
+            if !differing(&r.schema, &now, &input.fields, &id_of).is_empty() {
+                return Ok(Some(Published::Stale));
+            }
+        }
+        let r = self.remote(input);
+        let Some(draft) = draft.filter(|d| !created && partial(r.schema.data(), &input.fields, d))
+        else {
+            return Ok(None);
+        };
+        let live = match live(self.client, c, id).await? {
+            Ok(live) => live,
+            Err(why) => return Ok(Some(Published::Failed(why))),
+        };
+        let r = self.remote(input);
+        let named = left_out(r.schema.data(), &input.fields, draft, live.as_ref());
+        Ok((!named.is_empty()).then_some(Published::Outside { named, hidden: 0 }))
+    }
+
     /// What publishing `input`'s document would do, by the server's rule on what the key
     /// reads (spec D13): every field outside the file that differs from the published copy
-    /// blocks it. `draft` is the draft as read; one `created` this run is publishable.
+    /// blocks it, and so does a subfield a group in the file leaves out. `draft` is the
+    /// draft as read; one `created` this run is publishable.
     async fn forecast(
         &mut self,
         input: &Input,
@@ -891,13 +947,13 @@ impl Writer<'_> {
         id: Uuid,
         created: bool,
         draft: Option<&Map<String, Value>>,
-    ) -> Result<Published, Fatal> {
+    ) -> Result<Option<Published>, Fatal> {
         if created {
-            return Ok(Published::Done);
+            return Ok(Some(Published::Done));
         }
         let live = match live(self.client, c, id).await? {
             Ok(live) => live,
-            Err(why) => return Ok(Published::Failed(why)),
+            Err(why) => return Ok(Some(Published::Failed(why))),
         };
         let r = self.remote(input);
         let draft = draft.cloned().unwrap_or_default();
@@ -908,21 +964,22 @@ impl Writer<'_> {
         // user): such a field can't be judged here, so it's left to the real publish.
         let fields = r.schema.data();
         let caller = |f: &String| (fields.iter()).any(|d| &d.name == f && d.defaults_to_caller());
-        let outside: Vec<String> = (changes.into_iter())
+        let mut named: Vec<String> = (changes.into_iter())
             .filter(|f| !input.fields.contains_key(f) && !caller(f))
             .collect();
-        if !outside.is_empty() {
-            return Ok(Published::Outside(outside.join(", ")));
+        named.extend(left_out(fields, &input.fields, &draft, live.as_ref()));
+        if !named.is_empty() {
+            return Ok(Some(Published::Outside { named, hidden: 0 }));
         }
         let ids = &*self.ids;
         let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
         let live = live.unwrap_or_default();
-        Ok(
+        Ok(Some(
             match differing(&r.schema, &live, &input.fields, &id_of).is_empty() {
                 true => Published::Same,
                 false => Published::Done,
             },
-        )
+        ))
     }
 
     /// A `.json` file's `_published` (spec D11): when it differs from the server's published
@@ -982,9 +1039,8 @@ impl Writer<'_> {
         }
         // An editor's schedule wins over CI here too (m5): nothing restored, and the top
         // level is still written by the caller.
-        if !back && let Some(at) = scheduled(self.client, &c, uuid).await? {
-            let why = format!("not published; scheduled for {at}");
-            self.report(input, &name, Published::Skipped(why), "");
+        if !back && let Some(held) = scheduled(self.client, &c, uuid).await? {
+            self.report(input, &name, held, "");
             return Ok(None);
         }
         // What the server's `onlyFields` check would refuse, where the key sees it: refused
@@ -1030,7 +1086,19 @@ impl Writer<'_> {
                 client::segment(&input.collection)?
             ),
         };
-        let body = Value::Object(published.clone());
+        let mut body = published.clone();
+        // A document this run made has the file's top level in its draft: a field
+        // `_published` lacks goes live empty, and the write-back below gives it back. The
+        // slug names the document, so it stays.
+        if back {
+            let slug = r.schema.slug_field().map(|f| f.name.clone());
+            for k in input.fields.keys() {
+                if !body.contains_key(k) && Some(k) != slug.as_ref() {
+                    body.insert(k.clone(), Value::Null);
+                }
+            }
+        }
+        let body = Value::Object(body);
         let now = match self.send(Method::PATCH, &path, &body).await? {
             Ok(Value::Object(now)) => now,
             Ok(_) => {
@@ -1052,8 +1120,9 @@ impl Writer<'_> {
             body["onlyFields"] = keys.into();
         }
         let done = match publish_one(self.client, &c, uuid, &body, &field("publishedAt")).await? {
-            Published::Outside(fields) => Published::Skipped(format!(
-                "_published not restored; the draft differs from the published copy outside it ({fields})"
+            Published::Outside { named, hidden } => Published::Skipped(format!(
+                "_published not restored; the draft differs from the published copy outside it ({})",
+                outside_list(&named, hidden)
             )),
             done => done,
         };
@@ -1091,8 +1160,20 @@ impl Writer<'_> {
                 self.out.note(&format!("! {name}: {why}"));
                 self.out.unpublished += 1;
             }
-            Published::Outside(fields) => {
-                let why = format!("not published; draft has edits not in your files ({fields})");
+            // Hidden fields only: that may be the file's own edit, so it isn't called the
+            // editor's.
+            Published::Outside { named, hidden } if named.is_empty() => {
+                let why = format!(
+                    "not published; the draft has edits in fields this key can't read ({hidden})"
+                );
+                self.out.note(&format!("! {name}: {why}"));
+                self.out.unpublished += 1;
+            }
+            Published::Outside { named, hidden } => {
+                let why = format!(
+                    "not published; draft has edits not in your files ({})",
+                    outside_list(&named, hidden)
+                );
                 self.out.note(&format!("! {name}: {why}"));
                 self.out.unpublished += 1;
             }

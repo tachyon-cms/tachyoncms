@@ -11,15 +11,32 @@ pub enum Published {
     Same,
     /// Not published, and that's no failure: the `!` line's text after the name.
     Skipped(String),
-    /// Not published: the draft differs from the published copy in these fields (names,
-    /// and a count of those the key can't read) outside `onlyFields`.
-    Outside(String),
+    /// Not published: the draft differs from the published copy outside `onlyFields`, in
+    /// the fields (or subfield paths) `named` and `hidden` more the key can't read.
+    Outside {
+        named: Vec<String>,
+        hidden: usize,
+    },
     /// Not published: the draft's `updatedAt` isn't the one sent (see [`STALE_SKIP`]).
     Stale,
     /// Not published: the `✗` line's text after the file.
     Failed(String),
     /// The key can't publish here any more: nothing more is published this run.
     ScopeLost,
+}
+
+/// `named`, then `hidden` more the key can't read, as a `!` line lists them.
+pub fn outside_list(named: &[String], hidden: usize) -> String {
+    let mut out = named.join(", ");
+    if hidden > 0 {
+        let s = if hidden == 1 { "" } else { "s" };
+        let more = format!("{hidden} field{s} you can't read");
+        out = match out.is_empty() {
+            true => more,
+            false => format!("{out}, and {more}"),
+        };
+    }
+    out
 }
 
 /// The server's word for a 409 on a stale `updatedAt`.
@@ -56,19 +73,15 @@ pub async fn publish_one(
     let skip = |s: &str| Ok(Published::Skipped(format!("not published; {s}")));
     match &e {
         Failure::Status { status: 409, body } if body["fields"].is_array() => {
-            let mut named: Vec<String> = (body["fields"].as_array().into_iter().flatten())
+            let named: Vec<String> = (body["fields"].as_array().into_iter().flatten())
                 .filter_map(|f| f.as_str().map(str::to_owned))
                 .collect();
             // "… outside onlyFields (and 1 field you can't read)": names it can't give.
             let detail = body["detail"].as_str().unwrap_or_default();
-            if let Some((_, hidden)) = detail.split_once(" (and ") {
-                let hidden = hidden.trim_end_matches(')');
-                named.push(match named.is_empty() {
-                    true => hidden.to_owned(),
-                    false => format!("and {hidden}"),
-                });
-            }
-            return Ok(Published::Outside(named.join(", ")));
+            let hidden = (detail.split_once(" (and ").map(|(_, h)| h))
+                .and_then(|h| h.split(' ').next()?.parse().ok())
+                .unwrap_or(0);
+            return Ok(Published::Outside { named, hidden });
         }
         Failure::Status { status: 409, body } if body["detail"] == STALE => {
             return Ok(Published::Stale);
@@ -137,9 +150,22 @@ pub async fn live(
     c: &str,
     id: Uuid,
 ) -> Result<Result<Option<Map<String, Value>>, String>, Fatal> {
+    copy(client, c, id, false).await
+}
+
+/// The draft (`draft`) or published copy of the document at `c`, as [`live`] reads it.
+pub async fn copy(
+    client: &Client,
+    c: &str,
+    id: Uuid,
+    draft: bool,
+) -> Result<Result<Option<Map<String, Value>>, String>, Fatal> {
     let path = match c.strip_prefix("globals/") {
-        Some(slug) => format!("api/globals/{}?depth=0&draft=false", client::segment(slug)?),
-        None => format!("api/{}/{id}?depth=0&draft=false", client::segment(c)?),
+        Some(slug) => format!(
+            "api/globals/{}?depth=0&draft={draft}",
+            client::segment(slug)?
+        ),
+        None => format!("api/{}/{id}?depth=0&draft={draft}", client::segment(c)?),
     };
     match find(client, &path).await {
         Ok(Some(Value::Object(doc))) => Ok(Ok(Some(doc))),
@@ -149,20 +175,25 @@ pub async fn live(
     }
 }
 
-/// When a publish of the document at `c` (as [`publish_one`] takes it) is scheduled: an
-/// editor's schedule wins over CI (spec m5). A key that can't read the schedule sees none.
-pub async fn scheduled(client: &Client, c: &str, id: Uuid) -> Result<Option<String>, Fatal> {
+/// Whether a publish of the document at `c` (as [`publish_one`] takes it) must wait: an
+/// editor's schedule wins over CI (spec m5). `None` when nothing is scheduled (a 404, or no
+/// `publishAt`); a schedule the key can't read, or a failed read, holds the publish back.
+pub async fn scheduled(client: &Client, c: &str, id: Uuid) -> Result<Option<Published>, Fatal> {
     let path = match c.strip_prefix("globals/") {
         Some(slug) => format!("api/globals/{}/schedule", client::segment(slug)?),
         None => format!("api/{}/{id}/schedule", client::segment(c)?),
     };
+    let skip = |s: String| Ok(Some(Published::Skipped(format!("not published; {s}"))));
     match client.get_json(&path).await {
-        Ok(v) => Ok(v["publishAt"].as_str().map(str::to_owned)),
-        Err(Failure::Stopped(f)) => Err(f),
-        Err(Failure::Status { status: 401, .. }) => Err(Fatal(format!(
-            "{} refused the key (401); check TACHYON_API_KEY",
-            client.base.as_str().trim_end_matches('/')
-        ))),
-        Err(Failure::Status { .. }) => Ok(None),
+        Ok(v) => match v["publishAt"].as_str() {
+            Some(at) => skip(format!("scheduled for {at}")),
+            None => Ok(None),
+        },
+        Err(Failure::Status { status: 404, .. }) => Ok(None),
+        Err(Failure::Status { status: 403, .. }) => skip("this key can't read its schedule".into()),
+        Err(e) => match failed(client, "GET", &path, e) {
+            Why::Stop(f) => Err(f),
+            Why::File(why) => Ok(Some(Published::Failed(why))),
+        },
     }
 }

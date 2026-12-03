@@ -991,6 +991,53 @@ async fn taken_stub() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
     (port, sent)
 }
 
+/// A schedule push can't read for a reason it doesn't know (here a 503) holds the publish
+/// back: no publish POST, and the file fails (spec m5, fail closed).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_schedule_holds_the_publish_back() {
+    use axum::{body::Body, extract::Request, http::StatusCode, response::IntoResponse};
+    let posts = json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+        {"name": "title", "type": "text"}, {"name": "slug", "type": "slug"}]});
+    let id = "0190c5c8-7b5e-7c3a-9f1e-000000000001";
+    let doc = json!({"id": id, "title": "A", "slug": "a", "status": "draft",
+        "updatedAt": "2026-12-01T00:00:00Z"});
+    let posted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = posted.clone();
+    let app = axum::Router::new().fallback(move |req: Request<Body>| {
+        let (seen, posts, doc) = (seen.clone(), posts.clone(), doc.clone());
+        async move {
+            let (method, path) = (req.method().clone(), req.uri().path().to_owned());
+            let all = json!({"read": true, "readDrafts": true, "create": true, "update": true,
+                "publish": true});
+            let answer = match (method.as_str(), path.as_str()) {
+                ("GET", "/api/access") => json!({"globals": {}, "collections": {"posts": all}}),
+                ("GET", "/api/admin/collections") => json!({"docs": [{"schema": posts}]}),
+                ("GET", "/api/posts") => json!({"docs": [doc], "hasNextPage": false}),
+                ("GET", p) if p.ends_with("/schedule") => {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                ("GET", _) => return StatusCode::NOT_FOUND.into_response(),
+                (_, p) => {
+                    seen.lock().unwrap().push(format!("{method} {p}"));
+                    return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                }
+            };
+            axum::Json(answer).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "posts/a.md", "---\ntitle: A\n---\n");
+
+    let run = push(port, "tcy_x", dir.path(), &["--publish"]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(run.lines().contains(&"= posts/a"), "{run:?}");
+    assert!(run.stderr.starts_with("✗ posts/a.md: "), "{run:?}");
+    assert_eq!(*posted.lock().unwrap(), Vec::<String>::new());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_taken_id_is_left_out_only_where_a_slug_finds_the_document() {
     let (port, sent) = taken_stub().await;
@@ -1621,7 +1668,7 @@ mod publish {
         assert_eq!(run.code, Some(0), "{run:?}");
         assert_eq!(
             run.stderr,
-            "! notes/a: not published; draft has edits not in your files (1 field you can't read)\n",
+            "! notes/a: not published; the draft has edits in fields this key can't read (1)\n",
             "{run:?}"
         );
         let note = live(&admin, "notes", "a").await.unwrap();
@@ -2376,6 +2423,132 @@ mod publish {
         admin.close().await;
     }
 
+    /// A file naming part of a group: `onlyFields` names the whole group, so push itself
+    /// checks the subfields it leaves out, as an `=` file and a `~` file, in a real run and
+    /// a dry run.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_partial_group_in_a_file_doesnt_publish_a_subfield_it_leaves_out(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "cards", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+                {"name": "meta", "type": "group", "fields": [
+                    {"name": "a", "type": "text"},
+                    {"name": "b", "type": "text"},
+                ]},
+            ]}),
+        )
+        .await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "cards/x.json",
+            r#"{"title": "T", "meta": {"a": "A", "b": "B"}}"#,
+        );
+        assert_eq!(
+            push(port, &key, dir.path(), &["--publish"]).await.code,
+            Some(0)
+        );
+        edit(&admin, "cards", "x", json!({"meta": {"b": "B2"}})).await;
+        let line = "! cards/x: not published; draft has edits not in your files (meta.b)\n";
+
+        for (file, said) in [
+            (r#"{"title": "T", "meta": {"a": "A"}}"#, "= cards/x"),
+            (
+                r#"{"title": "T2", "meta": {"a": "A"}}"#,
+                "~ update cards/x: title",
+            ),
+        ] {
+            put(dir.path(), "cards/x.json", file);
+            for extra in [&["--publish", "--dry-run"][..], &["--publish"]] {
+                let run = push(port, &key, dir.path(), extra).await;
+                assert_eq!(run.code, Some(0), "{run:?}");
+                assert_eq!(run.stderr, line, "{run:?}");
+                assert!(run.lines().contains(&said), "{run:?}");
+            }
+            let card = live(&admin, "cards", "x").await.unwrap();
+            assert_eq!(
+                (&card["title"], &card["meta"]),
+                (&json!("T"), &json!({"a": "A", "b": "B"}))
+            );
+        }
+        admin.close().await;
+    }
+
+    /// An editor's change, between push's read and its write, to a field the file sets but
+    /// push didn't send (it was equal): publishing would ship it under the file's name.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_edit_between_read_and_write_isnt_published(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "posts/a.md", "---\ntitle: A\nsummary: S\n---\n");
+        assert_eq!(
+            push(port, &key, dir.path(), &["--publish"]).await.code,
+            Some(0)
+        );
+        let id = by_slug(&admin, "posts", "a").await["id"].clone();
+        let id = id.as_str().unwrap().to_owned();
+        put(dir.path(), "posts/a.md", "---\ntitle: B\nsummary: S\n---\n");
+
+        let pause = tachyon_api::pause_next_update(id.parse().unwrap());
+        let path = dir.path().to_owned();
+        let pushing = tokio::spawn(async move { push(port, &key, &path, &["--publish"]).await });
+        pause.reached().await;
+        let (status, res) = (admin.send(
+            Method::PATCH,
+            &format!("/api/posts/{id}"),
+            Some(json!({"summary": "Editor"})),
+        ))
+        .await;
+        assert_eq!(status, 200, "{res}");
+        pause.resume();
+        let run = pushing.await.unwrap();
+
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(run.lines().contains(&"~ update posts/a: title"), "{run:?}");
+        assert_eq!(
+            run.stderr, "! posts/a: not published; the draft changed while pushing\n",
+            "{run:?}"
+        );
+        let post = live(&admin, "posts", "a").await.unwrap();
+        assert_eq!(
+            (&post["title"], &post["summary"]),
+            (&json!("A"), &json!("S"))
+        );
+        admin.close().await;
+    }
+
+    /// A new document's `_published` without a field the file's top level sets: that field
+    /// goes live empty, and the draft keeps the file's value.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_created_restore_leaves_out_what_published_lacks(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "posts/a.json",
+            r#"{"title": "Draft", "summary": "S", "_published": {"title": "Live", "slug": "a"}}"#,
+        );
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let post = live(&admin, "posts", "a").await.unwrap();
+        assert_eq!(
+            (&post["title"], &post["summary"]),
+            (&json!("Live"), &Value::Null)
+        );
+        let draft = by_slug(&admin, "posts", "a").await;
+        assert_eq!(
+            (&draft["title"], &draft["summary"]),
+            (&json!("Draft"), &json!("S"))
+        );
+        admin.close().await;
+    }
+
     /// A key that can create and publish but not update: a `_published` restore writes the
     /// draft, so the preflight asks for update, before any write.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -2405,6 +2578,36 @@ mod publish {
             "{run:?}"
         );
         assert_eq!(writes(&pool).await, before);
+        admin.close().await;
+    }
+
+    /// A global never saved is published with `onlyFields` too (it's a match, not a create).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_global_never_saved_is_published(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "banner", "kind": "global", "versions": {"drafts": true}, "fields": [
+                {"name": "text", "type": "text"},
+            ]}),
+        )
+        .await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "globals/banner.json", r#"{"text": "Hi"}"#);
+        let run = push(
+            port,
+            &key,
+            dir.path(),
+            &["--publish", "--collection", "globals"],
+        )
+        .await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(run.lines().contains(&"^ publish globals/banner"), "{run:?}");
+        assert_eq!(
+            get(&admin, "/api/globals/banner?depth=0").await["text"],
+            "Hi"
+        );
         admin.close().await;
     }
 
@@ -2441,8 +2644,9 @@ mod publish {
         admin.close().await;
     }
 
-    /// A key that can't read drafts matches the published copy, so its `updatedAt` can't
-    /// vouch for the draft: it says so rather than blame the run.
+    /// A key that can't read drafts can't read a document's schedule either (the route
+    /// needs drafts), so it can't tell an editor's schedule isn't there: it doesn't publish
+    /// over one, and says why.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_key_that_cant_read_drafts_says_it_cant_check_them(pool: PgPool) {
         let (port, admin, _) = site(pool.clone()).await;
@@ -2460,7 +2664,7 @@ mod publish {
         assert_eq!(run.code, Some(0), "{run:?}");
         assert!(run.lines().contains(&"= posts/a"), "{run:?}");
         assert_eq!(
-            run.stderr, "! posts/a: not published; this key can't read the draft to check it\n",
+            run.stderr, "! posts/a: not published; this key can't read its schedule\n",
             "{run:?}"
         );
         assert_eq!(
