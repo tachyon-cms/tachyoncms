@@ -190,7 +190,7 @@ pub fn read_document(
             (Some(p), _) => rich.iter().find(|f| f.name == p).copied().ok_or_else(|| {
                 format!(
                     "`_body` names {}, which isn't a rich text field of {name}",
-                    p.escape_debug()
+                    q(&p)
                 )
             }),
             (None, [f]) => Ok(*f),
@@ -280,28 +280,41 @@ pub fn read_document(
     }
 }
 
-/// `s` in backticks, shown as [`shown`] does: it comes from the file. Accents stay as
-/// written, so `café` reads as the name it is.
+/// `s` in backticks. It comes from the file, so it's escaped once, by [`shown`], when the
+/// line it's in is printed.
 fn q(s: &str) -> String {
-    format!("`{}`", shown(s))
+    format!("`{s}`")
 }
 
-/// `s` with its control characters (`\n`, `\u{7}`) and the format characters that reorder
-/// or hide text (bidi controls like U+202E, zero-width ones, the BOM) escaped. Every line a
-/// push prints goes through it: file names and server text are untrusted.
+/// `s` with every character that could hide or fake text escaped: controls (`\n`,
+/// `\u{7}`), every format character (Cf: bidi controls like U+202E, zero-width ones, the
+/// BOM, tag characters), and the line and paragraph separators. A `\` is written `\\`, so
+/// an escape can't be faked by text that spells one. Every line a push prints goes through
+/// it once: file names and server text are untrusted.
 pub fn shown(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        let format = matches!(c,
-            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}');
-        match (c.is_control(), format) {
-            (true, _) => out.extend(c.escape_debug()),
-            (_, true) => out.extend(c.escape_unicode()),
-            _ => out.push(c),
+        match c {
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.extend(c.escape_debug()),
+            c if hides(c) => out.extend(c.escape_unicode()),
+            c => out.push(c),
         }
     }
     out
+}
+
+/// Unicode's format characters (Cf, as of 15.1), and the line (Zl) and paragraph (Zp)
+/// separators. Hand-listed: the standard library has no general category, and a crate for
+/// it isn't worth adding for one list.
+fn hides(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+        | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
 
 fn as_markdown(src: &str) -> Value {
@@ -862,8 +875,7 @@ fn failed(client: &Client, method: &str, path: &str, e: Failure) -> Why {
             Why::File(format!(
                 "{method} /{} answered {status}{}",
                 route(path),
-                why.map(|w| format!(": {}", w.escape_debug()))
-                    .unwrap_or_default()
+                why.map(|w| format!(": {w}")).unwrap_or_default()
             ))
         }
     }
@@ -2000,6 +2012,15 @@ mod tests {
             shown("\u{200b}\u{2066}\u{feff}"),
             "\\u{200b}\\u{2066}\\u{feff}"
         );
+        // Line and paragraph separators, tag characters and the rest of Cf.
+        assert_eq!(shown("\u{2028}\u{2029}"), "\\u{2028}\\u{2029}");
+        assert_eq!(shown("\u{e0041}\u{e0001}"), "\\u{e0041}\\u{e0001}");
+        assert_eq!(shown("\u{600}\u{ad}\u{1d173}"), "\\u{600}\\u{ad}\\u{1d173}");
+        // A backslash is doubled, so text spelling an escape reads apart from one.
+        assert_eq!(shown("a\\nb"), "a\\\\nb");
+        assert_ne!(shown("a\\nb"), shown("a\nb"));
+        // Escaped once: quotes and apostrophes stay as they are.
+        assert_eq!(shown("can't \"x\""), "can't \"x\"");
         assert_eq!(shown("café ✗ posts/a"), "café ✗ posts/a");
     }
 
@@ -2048,7 +2069,8 @@ mod tests {
         let errors = fails("posts", "posts/a.json", r#"{"_body": "content"}"#);
         assert_eq!(errors, ["`_body` isn't a field of posts"]);
         let errors = fails("posts", "posts/a.json", r#"{"a\u0007b": 1}"#);
-        assert_eq!(errors, ["`a\\u{7}b` isn't a field of posts"]);
+        assert_eq!(errors, ["`a\u{7}b` isn't a field of posts"]);
+        assert_eq!(shown(&errors[0]), "`a\\u{7}b` isn't a field of posts");
         let errors = fails("nope", "nope/a.md", "");
         assert_eq!(errors, ["`nope` isn't a collection you can read"]);
     }
@@ -2212,7 +2234,7 @@ mod tests {
         let errors = fails("pages", "pages/a.md", "---\n_body: title\n---\nHello\n");
         assert_eq!(
             errors,
-            ["`_body` names title, which isn't a rich text field of pages"]
+            ["`_body` names `title`, which isn't a rich text field of pages"]
         );
     }
 

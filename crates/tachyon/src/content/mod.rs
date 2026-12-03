@@ -106,8 +106,7 @@ pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
                 let why = body["detail"].as_str().or(body["title"].as_str());
                 Fatal(format!(
                     "couldn't read the schemas (GET /api/admin/collections answered {status}{})",
-                    why.map(|w| format!(": {}", w.escape_debug()))
-                        .unwrap_or_default()
+                    why.map(|w| format!(": {w}")).unwrap_or_default()
                 ))
             }
         })?;
@@ -135,13 +134,8 @@ pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
         let Some(access) = access[kind].get(slug) else {
             continue;
         };
-        let schema = CollectionSchema::deserialize(raw).map_err(|e| {
-            Fatal(format!(
-                "couldn't read the schema of {}: {}",
-                slug.escape_debug(),
-                e.to_string().escape_debug()
-            ))
-        })?;
+        let schema = CollectionSchema::deserialize(raw)
+            .map_err(|e| Fatal(format!("couldn't read the schema of {slug}: {e}",)))?;
         let drafts = schema.drafts()
             && !matches!(access.get("readDrafts"), None | Some(&Value::Bool(false)));
         to.insert(
@@ -265,12 +259,15 @@ mod tests {
         let site = load_site(&client, access.clone()).await.unwrap();
         assert_eq!(site.collections.keys().collect::<Vec<_>>(), ["posts"]);
 
-        // Seen, it stops the run, naming it with its control character escaped.
+        // Seen, it stops the run, naming it; the line is escaped once, as it's printed.
         access["collections"]["secrets\n"] = json!({"read": true});
         let Err(Fatal(why)) = load_site(&client, access).await else {
             panic!("an unreadable schema the key can see was let through");
         };
-        assert!(why.contains("schema of secrets\\n: "), "{why}");
-        assert!(!why.contains('\n'), "{why}");
+        assert!(why.contains("schema of secrets\n: "), "{why}");
+        assert!(
+            super::push::shown(&why).contains("schema of secrets\\n: "),
+            "{why}"
+        );
     }
 }

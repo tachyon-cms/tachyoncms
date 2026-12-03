@@ -274,10 +274,10 @@ fn number(text: &str) -> Result<Option<Value>, String> {
     let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
     if digits.starts_with("0x") || digits.starts_with("0o") {
         if digits.len() != text.len() {
-            // escaped: a plain scalar can hold a control character such as U+0085
+            // a plain scalar can hold a control character such as U+0085: push escapes
+            // every line it prints
             return Err(format!(
-                "`{}` isn't a number: YAML puts no sign on 0x or 0o",
-                text.escape_debug()
+                "`{text}` isn't a number: YAML puts no sign on 0x or 0o"
             ));
         }
         let radix = if digits.starts_with("0x") { 16 } else { 8 };
