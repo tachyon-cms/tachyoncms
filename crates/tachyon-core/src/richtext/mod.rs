@@ -14,6 +14,7 @@ mod html;
 mod markdown_fuzz;
 mod markdown_in;
 mod markdown_out;
+mod normal;
 #[cfg(test)]
 mod scaling;
 mod text;
@@ -23,6 +24,7 @@ pub use html::{html_len, to_html};
 pub(crate) use markdown_in::from_markdown_at;
 pub use markdown_in::{from_markdown, slug_refs_mut};
 pub use markdown_out::{markdown_len, markdown_slug_len, to_markdown};
+pub use normal::markdown_normal;
 pub use text::to_text;
 pub use unseen::{Reads, restore_unseen, without_unseen};
 

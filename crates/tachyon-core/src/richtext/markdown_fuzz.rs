@@ -4,7 +4,10 @@
 
 use serde_json::{Map, Value, json};
 
-use super::{MAX_START, RenderCtx, UploadView, from_markdown, slug_refs_mut, to_markdown, to_text};
+use super::normal::{ORDER, br, empty, para};
+use super::{
+    MAX_START, RenderCtx, UploadView, from_markdown, markdown_normal, slug_refs_mut, to_markdown,
+};
 use crate::schema::{Field, FieldKind};
 
 /// A callout holding text (which may hold an aside holding text, and files) and a video
@@ -220,14 +223,6 @@ fn target(r: &mut Rng, rels: &[&str]) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn br() -> Value {
-    json!({"type": "hardBreak"})
-}
-
-fn para(content: Vec<Value>) -> Value {
-    json!({"type": "paragraph", "content": content})
-}
-
 /// Text nodes under random marks, with hard breaks anywhere.
 fn inline(r: &mut Rng, rels: &[&str], breaks: bool) -> Vec<Value> {
     let mut nodes = Vec::new();
@@ -309,11 +304,6 @@ impl In {
             In::Aside => &[],
         }
     }
-}
-
-/// An empty paragraph: an empty line in an editor, or a container's only block.
-fn empty() -> Value {
-    json!({"type": "paragraph"})
 }
 
 fn blocks(r: &mut Rng, at: In, depth: usize, max: usize) -> Vec<Value> {
@@ -484,211 +474,33 @@ fn list(r: &mut Rng, at: In, depth: usize) -> Value {
     n
 }
 
-/// The reader's mark order (W1-R37).
-const ORDER: [&str; 6] = ["bold", "italic", "underline", "strike", "link", "code"];
-
-/// `v` as Markdown gives it back: a line break in code text loses the code mark (R28);
-/// same-marked neighbours merge (R34); marks in one order (R37); a table cell is one
-/// paragraph, code blocks end lines with `\n`, `start: 1` and empty `fields` go, a
-/// table's first row is its header, and empty paragraphs go wherever a sibling sits
-/// beside them, a quote or item keeping one if that's all it holds (R39, R41). An upload
-/// node the caller can't read goes (R24); one alone in a cell loses its fields (R39).
-fn normal(v: &Value) -> Value {
+/// Drops the upload nodes the fuzz's context can't read (`FILES[1]`), as the writer
+/// leaves them out (R24): applied before `markdown_normal`. In a cell one becomes a node
+/// that says nothing instead, so a cell it shared with a readable file still reads as
+/// text, not as that file alone (R39, #325).
+fn strip_unreadable(v: &mut Value) {
+    let unreadable = |n: &Value| n["type"] == "upload" && n["attrs"]["value"] != FILES[0];
     let Value::Object(o) = v else {
-        return match v {
-            Value::Array(a) => Value::Array(a.iter().map(normal).collect()),
-            v => v.clone(),
-        };
+        if let Value::Array(a) = v {
+            a.retain(|n| !unreadable(n));
+            a.iter_mut().for_each(strip_unreadable);
+        }
+        return;
     };
-    let mut o = o.clone();
-    let kind = o
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let readable = |n: &Value| n["type"] != "upload" || n["attrs"]["value"] == FILES[0];
-    if matches!(kind.as_str(), "tableCell" | "tableHeader")
-        && let Some([only]) = o["content"].as_array().map(Vec::as_slice)
-        && only["type"] == "upload"
-        && readable(only)
-    {
-        let mut only = only.clone();
-        only["attrs"].as_object_mut().unwrap().remove("fields");
-        o.insert("content".into(), json!([only]));
-    } else if matches!(kind.as_str(), "tableCell" | "tableHeader") {
-        let line = cell_inline(&o["content"]);
-        let p = match line.is_empty() {
-            true => json!({"type": "paragraph"}),
-            false => para(line),
-        };
-        o.insert("content".into(), json!([p]));
-    }
-    if kind == "codeBlock"
-        && let Some(Value::String(t)) = o.get_mut("content").and_then(|c| c.pointer_mut("/0/text"))
-    {
-        *t = t.replace("\r\n", "\n").replace('\r', "\n");
-    }
-    for (_, x) in o.iter_mut() {
-        *x = normal(x);
-    }
-    if o.get("fields")
-        .is_some_and(|f| f.as_object().is_some_and(Map::is_empty))
-    {
-        o.remove("fields");
-    }
-    if kind == "orderedList"
-        && let Some(Value::Object(a)) = o.get_mut("attrs")
-    {
-        if a.get("start") == Some(&json!(1)) {
-            a.remove("start");
-        }
-        if a.is_empty() {
-            o.remove("attrs");
-        }
-    }
-    if kind == "table"
-        && let Some(Value::Array(rows)) = o.get_mut("content")
-    {
-        for (i, row) in rows.iter_mut().enumerate() {
-            let t = if i == 0 { "tableHeader" } else { "tableCell" };
-            for cell in row["content"].as_array_mut().into_iter().flatten() {
-                cell["type"] = t.into();
-            }
-        }
-    }
     if matches!(
-        kind.as_str(),
-        "doc" | "blockquote" | "listItem" | "taskItem"
+        o.get("type").and_then(Value::as_str),
+        Some("tableCell" | "tableHeader")
     ) && let Some(Value::Array(content)) = o.get_mut("content")
     {
-        content.retain(|b| {
-            *b != empty() && *b != json!({"type": "paragraph", "content": []}) && readable(b)
-        });
-        if content.is_empty() && kind != "doc" {
-            content.push(empty());
+        for n in content.iter_mut().filter(|n| unreadable(n)) {
+            *n = json!({"type": "relationship"});
         }
     }
-    if kind != "codeBlock"
-        && let Some(Value::Array(content)) = o.get("content").cloned()
-    {
-        o.insert("content".into(), Value::Array(merged(content)));
-    }
-    Value::Object(o)
-}
-
-/// A cell's blocks as one line of inline nodes, as Markdown writes a cell (R37, R39).
-fn cell_inline(content: &Value) -> Vec<Value> {
-    let mut out = Vec::new();
-    let mut first = true;
-    for block in content.as_array().into_iter().flatten() {
-        let line: Vec<Value> = match block["type"].as_str() {
-            Some("paragraph" | "heading") => block
-                .get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect(),
-            t => {
-                let none = |_: &str, _: &Value| None;
-                let ctx = RenderCtx {
-                    link_url: &none,
-                    title: &none,
-                    slug: &none,
-                    upload: &file,
-                };
-                let text = to_text(&json!({"type": "doc", "content": [block]}), &ctx);
-                // A node that says nothing takes no line (#325).
-                if text.is_empty() && matches!(t, Some("relationship" | "upload")) {
-                    continue;
-                }
-                vec![json!({"type": "text", "text": text})]
-            }
-        };
-        if !first {
-            out.push(br());
-        }
-        first = false;
-        out.extend(line);
-    }
-    out.retain(|n| n["type"] != "text" || n["text"] != "");
-    out
-}
-
-/// Inline nodes split where code text breaks a line, marks in order, neighbours merged.
-fn merged(content: Vec<Value>) -> Vec<Value> {
-    let mut split = Vec::new();
-    for node in content {
-        let code = node
-            .get("marks")
-            .and_then(Value::as_array)
-            .is_some_and(|m| m.iter().any(|m| m["type"] == "code"));
-        let text = node
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if !code || !text.contains(['\n', '\r']) {
-            split.push(node);
-            continue;
-        }
-        let mut run = String::new();
-        let flush = |run: &mut String, split: &mut Vec<Value>| {
-            if !run.is_empty() {
-                let mut n = node.clone();
-                n["text"] = std::mem::take(run).into();
-                split.push(n);
-            }
-        };
-        for ch in text.chars() {
-            if ch == '\n' || ch == '\r' {
-                flush(&mut run, &mut split);
-                let mut n = node.clone();
-                n["text"] = ch.to_string().into();
-                let marks: Vec<Value> = n["marks"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|m| m["type"] != "code")
-                    .cloned()
-                    .collect();
-                match marks.is_empty() {
-                    true => drop(n.as_object_mut().unwrap().remove("marks")),
-                    false => n["marks"] = marks.into(),
-                }
-                split.push(n);
-            } else {
-                run.push(ch);
-            }
-        }
-        flush(&mut run, &mut split);
-    }
-    let mut out: Vec<Value> = Vec::new();
-    for mut node in split {
-        if let Some(Value::Array(m)) = node.get_mut("marks") {
-            m.sort_by_key(|m| ORDER.iter().position(|o| m["type"] == *o));
-        }
-        match out.last_mut() {
-            Some(last)
-                if last["type"] == "text"
-                    && node["type"] == "text"
-                    && last.get("marks") == node.get("marks") =>
-            {
-                let joined = format!(
-                    "{}{}",
-                    last["text"].as_str().unwrap(),
-                    node["text"].as_str().unwrap()
-                );
-                last["text"] = joined.into();
-            }
-            _ => out.push(node),
-        }
-    }
-    out
+    o.values_mut().for_each(strip_unreadable);
 }
 
 /// Runs `cases` documents from `make` through Markdown and back, and fails with the first
-/// few that don't come back as `normal` says they should.
+/// few that don't come back as `markdown_normal` says they should.
 fn run(seed: u64, cases: usize, make: impl Fn(&mut Rng, usize) -> Value) {
     let kind: FieldKind = field().kind;
     let none = |_: &str, _: &Value| None;
@@ -721,7 +533,9 @@ fn run(seed: u64, cases: usize, make: impl Fn(&mut Rng, usize) -> Value) {
             });
             back
         });
-        let want = normal(&doc);
+        let mut want = doc.clone();
+        strip_unreadable(&mut want);
+        let want = markdown_normal(&want, &ctx);
         match &back {
             Ok(got) if *got == want => {}
             Ok(got) => failures.push(format!(
@@ -894,5 +708,24 @@ fn markdown_image_input_fuzz() {
         // `:::media:` holds a `::media:`, so each directive counts once.
         let named = src.matches("](media:").count() + src.matches("::media:").count();
         assert!(found <= named, "{src:?} read as {doc}");
+    }
+}
+
+/// Normalising twice changes nothing: the block fuzz's first 500 documents.
+#[test]
+fn markdown_normal_is_idempotent() {
+    let none = |_: &str, _: &Value| None;
+    let ctx = RenderCtx {
+        link_url: &none,
+        title: &none,
+        slug: &none,
+        upload: &file,
+    };
+    let mut r = Rng(0x5dee_ce66_d1ce_4e5b);
+    for _ in 0..500 {
+        let doc = json!({"type": "doc", "content": blocks(&mut r, In::Root, 0, 4)});
+        let once = markdown_normal(&doc, &ctx);
+        let twice = markdown_normal(&once, &ctx);
+        assert_eq!(once, twice, "{}", first_difference(&once, &twice, ""));
     }
 }
