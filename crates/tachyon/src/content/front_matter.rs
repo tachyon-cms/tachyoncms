@@ -1,0 +1,493 @@
+//! YAML front matter, read safely and by the field's own kind (spec D4).
+
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::Value;
+use serde_saphyr::Spanned;
+use tachyon_core::schema::FieldKind;
+
+/// Front matter as written: a scalar keeps its source text until the field it lands
+/// in says what it is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fm {
+    Null,
+    Bool(bool),
+    Scalar { text: String, quoted: bool },
+    Seq(Vec<Fm>),
+    Map(Vec<(String, Fm)>),
+}
+
+/// A file cut into its front matter and its body.
+#[derive(Debug, PartialEq)]
+pub struct Split<'a> {
+    pub front: Option<Vec<(String, Fm)>>,
+    pub body: &'a str,
+    /// The 1-based line the body starts on.
+    pub body_line: usize,
+}
+
+/// Front matter is at most this many bytes (spec D14).
+const CAP: usize = 64 * 1024;
+
+const NON_FINITE: &str = "JSON can't hold infinity or NaN";
+
+/// Cuts `src` into front matter and body. Front matter is there only when line 1 is
+/// `---` and a later line is exactly `---`; otherwise the whole file is the body.
+pub fn split(src: &str) -> Result<Split<'_>, String> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let all = Split {
+        front: None,
+        body: src,
+        body_line: 1,
+    };
+    let Some(rest) = src
+        .strip_prefix("---\n")
+        .or_else(|| src.strip_prefix("---\r\n"))
+    else {
+        return Ok(all);
+    };
+    let mut at = 0;
+    for (i, l) in rest.split_inclusive('\n').enumerate() {
+        let bare = l.strip_suffix('\n').unwrap_or(l);
+        if bare.strip_suffix('\r').unwrap_or(bare) == "---" {
+            let yaml = &rest[..at];
+            if yaml.len() > CAP {
+                return Err(format!("front matter is over {} KiB", CAP / 1024));
+            }
+            return Ok(Split {
+                front: Some(parse(yaml)?),
+                body: &rest[at + l.len()..],
+                // line 1 is the opening `---`, line i + 2 the closing one
+                body_line: i + 3,
+            });
+        }
+        at += l.len();
+    }
+    Ok(all)
+}
+
+fn parse(yaml: &str) -> Result<Vec<(String, Fm)>, String> {
+    use serde_saphyr::options::{DuplicateKeyPolicy, MergeKeyPolicy, NonFiniteFloatPolicy};
+    let options = serde_saphyr::options! {
+        budget: serde_saphyr::budget! {
+            max_reader_input_bytes: Some(CAP),
+            max_total_scalar_bytes: CAP,
+            max_documents: 1,
+            max_anchors: 0,
+            max_aliases: 0,
+        },
+        duplicate_keys: DuplicateKeyPolicy::Error,
+        merge_keys: MergeKeyPolicy::Error,
+        reject_unsupported_tags: true,
+        strict_booleans: true,
+        // `.inf` and `.nan` arrive as text, and `typed` refuses them by name
+        non_finite_float_policy: NonFiniteFloatPolicy::AsString,
+        alias_limits: serde_saphyr::alias_limits! {
+            max_total_replayed_events: 0,
+            max_replay_stack_depth: 0,
+            max_alias_expansions_per_anchor: 0,
+        },
+    };
+    let top: Option<Spanned<Node>> =
+        serde_saphyr::from_str_with_options(yaml, options).map_err(|e| e.to_string())?;
+    match top.map(|n| fm(n, yaml)).transpose()? {
+        None | Some(Fm::Null) => Ok(Vec::new()),
+        Some(Fm::Map(map)) => Ok(map),
+        Some(_) => Err("front matter must be `key: value` lines".into()),
+    }
+}
+
+/// Reads `fm` as the field `kind` takes it (spec D4): a plain scalar is a number only
+/// in a number field, and otherwise the string as written.
+pub fn typed(fm: &Fm, kind: &FieldKind) -> Result<Value, String> {
+    Ok(match fm {
+        Fm::Null => Value::Null,
+        Fm::Bool(b) => Value::Bool(*b),
+        Fm::Scalar { text, quoted: true } => Value::String(text.clone()),
+        Fm::Scalar {
+            text,
+            quoted: false,
+        } => {
+            let unsigned = text.trim_start_matches(['+', '-']);
+            if [".inf", ".Inf", ".INF", ".nan", ".NaN", ".NAN"].contains(&unsigned) {
+                return Err(NON_FINITE.into());
+            }
+            match kind {
+                FieldKind::Number { .. } => number(text).unwrap_or_else(|| text.as_str().into()),
+                _ => text.as_str().into(),
+            }
+        }
+        // a list is a hasMany field (or an array's rows): each item reads by the same kind
+        Fm::Seq(items) => items
+            .iter()
+            .map(|i| typed(i, kind))
+            .collect::<Result<_, _>>()?,
+        Fm::Map(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                // shortcut: only group and array fields name their children here; rows,
+                // tabs and blocks read as text until push maps nested fields.
+                let child = match kind {
+                    FieldKind::Group { fields } | FieldKind::Array { fields, .. } => {
+                        fields.iter().find(|f| f.name == *k).map(|f| &f.kind)
+                    }
+                    _ => None,
+                };
+                let v = match child {
+                    Some(c) => typed(v, c)?,
+                    None => typed(v, &FieldKind::Json)?,
+                };
+                out.insert(k.clone(), v);
+            }
+            Value::Object(out)
+        }
+    })
+}
+
+/// A YAML 1.2 core number: decimal (leading zeros allowed), `0x`, `0o`, or a float.
+fn number(text: &str) -> Option<Value> {
+    let (neg, digits) = match text.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let radix = |p: &str, r| {
+        let d = digits.strip_prefix(p)?;
+        let n = i64::from_str_radix(d, r)
+            .ok()
+            .filter(|_| !d.starts_with(['+', '-']))?;
+        Some(Value::from(if neg { -n } else { n }))
+    };
+    if let Some(v) = radix("0x", 16).or_else(|| radix("0o", 8)) {
+        return Some(v);
+    }
+    // Rust also reads `inf`, `nan` and `infinity`; YAML doesn't, so a digit is required.
+    if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        || !digits.contains(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
+    if let Ok(n) = text.parse::<i64>() {
+        return Some(n.into());
+    }
+    let f = text.parse::<f64>().ok().filter(|f| f.is_finite())?;
+    // `1e3` is 1000, as JSON writes it
+    if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
+        return Some((f as i64).into());
+    }
+    serde_json::Number::from_f64(f).map(Value::Number)
+}
+
+/// What serde-saphyr hands over; `fm` turns it into `Fm` with the source text.
+enum Node {
+    Null,
+    Bool(bool),
+    Str(String),
+    /// A number: its text is taken from the source, so `010` stays `010`.
+    Number,
+    Seq(Vec<Spanned<Node>>),
+    Map(Vec<(String, Spanned<Node>)>),
+}
+
+fn fm(node: Spanned<Node>, src: &str) -> Result<Fm, String> {
+    let span = node.referenced.span();
+    let at = || -> Result<&str, String> {
+        let start = span.byte_offset().ok_or("no source position")? as usize;
+        let len = span.byte_len().ok_or("no source position")? as usize;
+        src.get(start..start + len)
+            .ok_or_else(|| "no source position".into())
+    };
+    Ok(match node.value {
+        Node::Null => Fm::Null,
+        Node::Bool(b) => Fm::Bool(b),
+        Node::Str(text) => Fm::Scalar {
+            quoted: !plain(src, at()?)?,
+            text,
+        },
+        Node::Number => Fm::Scalar {
+            text: at()?.to_string(),
+            quoted: false,
+        },
+        Node::Seq(items) => Fm::Seq(
+            items
+                .into_iter()
+                .map(|i| fm(i, src))
+                .collect::<Result<_, _>>()?,
+        ),
+        Node::Map(map) => Fm::Map(
+            map.into_iter()
+                .map(|(k, v)| Ok((k, fm(v, src)?)))
+                .collect::<Result<_, String>>()?,
+        ),
+    })
+}
+
+/// Whether the scalar at `at` (a slice of `src`) is plain. A span starts after a tag or
+/// a block scalar's `|`/`>` header, so the text before it tells; anything unexpected
+/// there (a comment, say) reads as not plain, which keeps the value a string.
+fn plain(src: &str, at: &str) -> Result<bool, String> {
+    if at.starts_with(['"', '\'']) {
+        return Ok(false);
+    }
+    let start = at.as_ptr() as usize - src.as_ptr() as usize;
+    let before = src[..start].trim_end();
+    let header = before.trim_end_matches(|c: char| c == '+' || c == '-' || c.is_ascii_digit());
+    if header.ends_with(['|', '>']) {
+        return Ok(false);
+    }
+    Ok(before.is_empty() || before.ends_with([':', '-', '[', ',', '{', '?']))
+}
+
+impl<'de> Deserialize<'de> for Node {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(NodeVisitor)
+    }
+}
+
+struct NodeVisitor;
+
+impl<'de> Visitor<'de> for NodeVisitor {
+    type Value = Node;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a YAML value")
+    }
+    fn visit_unit<E>(self) -> Result<Node, E> {
+        Ok(Node::Null)
+    }
+    fn visit_none<E>(self) -> Result<Node, E> {
+        Ok(Node::Null)
+    }
+    fn visit_bool<E>(self, b: bool) -> Result<Node, E> {
+        Ok(Node::Bool(b))
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Node, E> {
+        Ok(Node::Number)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Node, E> {
+        Ok(Node::Number)
+    }
+    fn visit_i128<E>(self, _: i128) -> Result<Node, E> {
+        Ok(Node::Number)
+    }
+    fn visit_u128<E>(self, _: u128) -> Result<Node, E> {
+        Ok(Node::Number)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Node, E> {
+        Ok(Node::Number)
+    }
+    fn visit_str<E>(self, s: &str) -> Result<Node, E> {
+        Ok(Node::Str(s.into()))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Node, A::Error> {
+        let mut items = Vec::new();
+        while let Some(i) = seq.next_element()? {
+            items.push(i);
+        }
+        Ok(Node::Seq(items))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
+        let mut out: Vec<(String, Spanned<Node>)> = Vec::new();
+        while let Some((k, v)) = map.next_entry::<String, Spanned<Node>>()? {
+            out.push((k, v));
+        }
+        Ok(Node::Map(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn text() -> FieldKind {
+        serde_json::from_value(json!({"type": "text"})).unwrap()
+    }
+    fn number() -> FieldKind {
+        serde_json::from_value(json!({"type": "number"})).unwrap()
+    }
+    fn boolean() -> FieldKind {
+        serde_json::from_value(json!({"type": "boolean"})).unwrap()
+    }
+
+    /// Asserts `yaml` is refused, for the reason `why` names.
+    fn refused(yaml: &str, why: &str) {
+        let e = front(yaml).unwrap_err();
+        assert!(e.contains(why), "{yaml:?}: {e}");
+    }
+
+    fn front(src: &str) -> Result<Vec<(String, Fm)>, String> {
+        split(&format!("---\n{src}\n---\n")).map(|s| s.front.unwrap())
+    }
+
+    /// The one value `x:` holds in `x: <yaml>`.
+    fn one(yaml: &str) -> Fm {
+        let mut f = front(&format!("x: {yaml}")).unwrap_or_else(|e| panic!("{yaml}: {e}"));
+        f.remove(0).1
+    }
+
+    fn read(yaml: &str, kind: &FieldKind) -> Result<Value, String> {
+        typed(&one(yaml), kind)
+    }
+
+    fn plain(t: &str) -> Fm {
+        Fm::Scalar {
+            text: t.into(),
+            quoted: false,
+        }
+    }
+
+    #[test]
+    fn nested_scalars_keep_their_source_text() {
+        let f = front("a: [010, '010']\nb: {c: 1_000}").unwrap();
+        assert_eq!(
+            f,
+            vec![
+                (
+                    "a".into(),
+                    Fm::Seq(vec![
+                        plain("010"),
+                        Fm::Scalar {
+                            text: "010".into(),
+                            quoted: true
+                        }
+                    ])
+                ),
+                ("b".into(), Fm::Map(vec![("c".into(), plain("1_000"))])),
+            ]
+        );
+    }
+
+    #[test]
+    fn tagged_and_block_scalars_are_not_plain() {
+        let quoted = |t: &str| Fm::Scalar {
+            text: t.into(),
+            quoted: true,
+        };
+        assert_eq!(one("!!str 010"), quoted("010"));
+        assert_eq!(one("|-\n  010"), quoted("010"));
+        assert_eq!(one(">\n  a\n  b"), quoted("a b\n"));
+        assert_eq!(one("\"010\""), quoted("010"));
+        assert_eq!(
+            front("x:\n  - |-\n    010\n  - 010").unwrap()[0].1,
+            Fm::Seq(vec![quoted("010"), plain("010")])
+        );
+        assert_eq!(read("|-\n  010", &number()), Ok(json!("010")));
+        assert_eq!(one("hello\n  world"), plain("hello world"));
+    }
+
+    #[test]
+    fn scalar_pins() {
+        for s in ["no", "yes", "on", "off", "y", "n"] {
+            assert_eq!(read(s, &text()), Ok(json!(s)), "{s}");
+        }
+        for (s, b) in [
+            ("True", true),
+            ("TRUE", true),
+            ("true", true),
+            ("False", false),
+            ("FALSE", false),
+            ("false", false),
+        ] {
+            assert_eq!(read(s, &text()), Ok(json!(b)), "{s}");
+        }
+        assert_eq!(front("summary:").unwrap()[0].1, Fm::Null);
+        assert_eq!(typed(&Fm::Null, &text()), Ok(Value::Null));
+        for s in ["~", "null"] {
+            assert_eq!(read(s, &text()), Ok(Value::Null), "{s}");
+        }
+        for s in ["2026-10-28", "010", "1_000", "1.10", "0x10", "1e3"] {
+            assert_eq!(read(s, &text()), Ok(json!(s)), "{s}");
+        }
+        assert_eq!(read("010", &number()), Ok(json!(10)));
+        assert_eq!(read("1.10", &number()), Ok(json!(1.1)));
+        assert_eq!(read("1e3", &number()), Ok(json!(1000)));
+        assert_eq!(read("0x10", &number()), Ok(json!(16)));
+        assert_eq!(read("'010'", &number()), Ok(json!("010")));
+        for s in [".inf", "-.inf", ".nan"] {
+            for k in [text(), number(), boolean()] {
+                assert_eq!(
+                    read(s, &k),
+                    Err("JSON can't hold infinity or NaN".into()),
+                    "{s}"
+                );
+            }
+        }
+        // A bare `no` never becomes false, whatever the field.
+        for k in [text(), number(), boolean()] {
+            assert_eq!(read("no", &k), Ok(json!("no")));
+        }
+        assert_eq!(
+            read("[1, no]", &number()),
+            Ok(json!([1, "no"])),
+            "hasMany reads each item by the same kind"
+        );
+    }
+
+    #[test]
+    fn include_tag_fails() {
+        refused("x: !include /etc/passwd", "unsupported tag `!include`");
+        refused("x: !custom 1", "unsupported tag");
+    }
+
+    #[test]
+    fn anchors_and_aliases_fail() {
+        refused("a: &x 1\nb: *x", "Anchors");
+        refused("a: &x 1", "Anchors");
+    }
+
+    #[test]
+    fn duplicate_keys_fail() {
+        refused("slug: a\nslug: b", "duplicate mapping key: slug");
+    }
+
+    #[test]
+    fn merge_keys_fail() {
+        refused("base: {a: 1}\n<<: {a: 2}", "merge keys");
+    }
+
+    #[test]
+    fn a_second_document_fails() {
+        // A line that is exactly `---` ends the block, so these are the ways in.
+        refused("a: 1\n--- # two\nb: 2", "Documents");
+        refused("a: 1\n...\nb: 2", "Documents");
+    }
+
+    #[test]
+    fn crlf_and_bom_read_like_lf() {
+        let crlf = split("\u{feff}---\r\ntitle: Hi\r\n---\r\nBody\r\n\r\n---\r\n\r\nMore").unwrap();
+        let lf = split("---\ntitle: Hi\n---\nBody\n\n---\n\nMore").unwrap();
+        assert_eq!(crlf.front, lf.front);
+        assert_eq!(crlf.front, Some(vec![("title".into(), plain("Hi"))]));
+        assert_eq!(crlf.body.replace("\r\n", "\n"), lf.body);
+        assert!(lf.body.contains("\n---\n"), "the thematic break stays");
+        assert_eq!((crlf.body_line, lf.body_line), (4, 4));
+    }
+
+    #[test]
+    fn front_matter_over_64_kib_fails() {
+        let big = format!("x: \"{}\"", "a".repeat(64 * 1024));
+        refused(&big, "front matter is over 64 KiB");
+        let fits = format!("x: \"{}\"", "a".repeat(60 * 1024));
+        assert!(front(&fits).is_ok());
+    }
+
+    #[test]
+    fn no_front_matter_means_all_body() {
+        let s = split("Hello\n---\n").unwrap();
+        assert_eq!(
+            s,
+            Split {
+                front: None,
+                body: "Hello\n---\n",
+                body_line: 1
+            }
+        );
+        // An unclosed block is not front matter either.
+        let s = split("---\ntitle: x\n").unwrap();
+        assert_eq!((s.front, s.body_line), (None, 1));
+    }
+
+    #[test]
+    fn a_front_matter_that_is_not_a_map_fails() {
+        assert!(split("---\n- a\n---\n").is_err());
+    }
+}

@@ -1,5 +1,8 @@
 //! `tachyon content`: a folder of Markdown and JSON files, kept on a server.
 
+#[allow(dead_code)] // push reads files from step 5 on
+pub mod front_matter;
+
 use std::path::PathBuf;
 
 use crate::client::{self, ClientArgs, Exit, Fatal};
