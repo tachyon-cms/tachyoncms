@@ -1633,7 +1633,8 @@ pub fn slugify(s: &str) -> String {
     out
 }
 
-fn is_slug(s: &str) -> bool {
+/// `s` is a slug: `slugify(s) == s`, not empty, at most 200 bytes.
+pub fn is_slug(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_SLUG && slugify(s) == s
 }
 

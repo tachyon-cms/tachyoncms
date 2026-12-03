@@ -6,6 +6,8 @@ pub mod files;
 pub mod front_matter;
 #[cfg(test)]
 mod front_matter_fuzz;
+#[allow(dead_code)] // push writes documents with it once it sends them (task 5.5)
+pub mod push;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
