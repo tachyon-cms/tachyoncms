@@ -132,6 +132,38 @@ fn client_help_hides_the_server_address() {
     );
 }
 
+/// What hasn't shipped is neither offered nor quietly ignored.
+#[test]
+fn flags_still_to_come_are_hidden_and_refused() {
+    let dir = broken_config_dir();
+    let help = tachyon(dir.path())
+        .args(["content", "push", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(!help.contains("--publish"), "{help}");
+    assert!(!help.contains("--upload-to"), "{help}");
+    for (args, message) in [
+        (
+            &["--publish"][..],
+            "`--publish` arrives in a later release; push writes drafts",
+        ),
+        (
+            &["--upload-to", "media"],
+            "`--upload-to` arrives in a later release; push doesn't upload images yet",
+        ),
+    ] {
+        let out = tachyon(dir.path())
+            .args(["content", "push", "."])
+            .args(args)
+            .env("TACHYON_SERVER", "http://127.0.0.1:1")
+            .env("TACHYON_API_KEY", "tcy_x")
+            .output()
+            .unwrap();
+        stopped(&out, message);
+    }
+}
+
 #[test]
 fn config_is_refused_for_client_commands() {
     let dir = broken_config_dir();

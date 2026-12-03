@@ -27,14 +27,14 @@ pub struct PushArgs {
     /// Show what would change, without changing anything.
     #[arg(long)]
     pub dry_run: bool,
-    /// Publish what's pushed.
-    #[arg(long)]
+    /// Publish what's pushed. Hidden and refused until it ships (step 7).
+    #[arg(long, hide = true)]
     pub publish: bool,
     /// Push only this collection. Repeat for more.
     #[arg(long = "collection")]
     pub collections: Vec<String>,
-    /// The upload collection new images go to.
-    #[arg(long)]
+    /// The upload collection new images go to. Hidden and refused until it ships (step 10).
+    #[arg(long, hide = true)]
     pub upload_to: Option<String>,
 }
 
@@ -51,6 +51,16 @@ pub async fn push(args: PushArgs) -> Exit {
 }
 
 async fn run(args: &PushArgs) -> Result<Exit, Fatal> {
+    if args.publish {
+        return Err(Fatal(
+            "`--publish` arrives in a later release; push writes drafts".into(),
+        ));
+    }
+    if args.upload_to.is_some() {
+        return Err(Fatal(
+            "`--upload-to` arrives in a later release; push doesn't upload images yet".into(),
+        ));
+    }
     if !args.dir.is_dir() {
         return Err(Fatal(format!("{} isn't a folder", args.dir.display())));
     }
