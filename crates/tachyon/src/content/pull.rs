@@ -221,6 +221,14 @@ impl<'a> Run<'a> {
                 self.written += 1;
                 self.ids.insert(id, rel.to_path_buf());
                 println!("+ {}", shown(&rel.to_string_lossy()));
+                if meta.len() > files::TEXT_CAP {
+                    let why = format!(
+                        "{}: over {} MiB, so content push won't read it back",
+                        rel.display(),
+                        files::TEXT_CAP >> 20
+                    );
+                    eprintln!("! {}", shown(&why));
+                }
                 self.twin(site, rel, id, upload);
             }
             Err(why) => {

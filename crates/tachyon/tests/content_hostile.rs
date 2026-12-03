@@ -493,3 +493,31 @@ async fn answers_of_the_wrong_shape_fail_their_collection() {
         ran.stderr
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_too_big_for_push_says_so() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    let schemas = json!([{"slug": "posts", "fields": [
+        {"name": "title", "type": "text"}, {"name": "slug", "type": "slug"},
+    ]}]);
+    // Just past push's 2 MiB once written.
+    let title = "a".repeat(2 << 20);
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        page(json!([
+            {"id": A, "slug": "big", "title": title},
+            {"id": B, "slug": "small", "title": "s"},
+        ]))
+    })
+    .await;
+    let ran = pull(&out, port, &["--collection", "posts"]).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        "! posts/big.json: over 2 MiB, so content push won't read it back\n"
+    );
+    assert!(out.join("posts/big.json").is_file());
+}
