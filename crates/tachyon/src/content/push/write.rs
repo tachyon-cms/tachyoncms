@@ -147,6 +147,9 @@ pub async fn run(
     let mut creating: HashSet<Key> = HashSet::new();
     // The new slugs renames here give: rich text linking one waits for its rename.
     let mut renaming: HashSet<Key> = HashSet::new();
+    // Old slug to the rename freeing it: its new slug, file and id. A create taking that
+    // slug waits for the rename, and fails if the rename does.
+    let mut freeing: HashMap<Key, (Key, String, String)> = HashMap::new();
     // Slugs a rename here takes from another document: why a link by one fails.
     let mut twice: HashMap<Key, String> = HashMap::new();
     for (n, (m, failure)) in matched.into_iter().zip(failures).enumerate() {
@@ -163,6 +166,14 @@ pub async fn run(
                     (Matched::Existing { id, stored, .. }, Some(k)) => {
                         if renames(site, &inputs[n], stored) {
                             renaming.insert(k.clone());
+                            let field = site
+                                .collections
+                                .get(&k.0)
+                                .and_then(|r| r.schema.slug_field());
+                            if let Some(was) = field.and_then(|f| stored.get(&f.name)?.as_str()) {
+                                let at = (k.0.clone(), was.to_owned());
+                                freeing.insert(at, (k.clone(), file.clone(), id.to_string()));
+                            }
                         }
                         let id = id.to_string();
                         match ids.get(&k) {
@@ -212,10 +223,21 @@ pub async fn run(
                 ),
                 Job::Doc(_) => String::new(),
             };
-            let gone: Vec<String> = input
-                .refs
-                .iter()
-                .filter_map(|r| {
+            // A slug whose rename failed is still held.
+            let held = match (job, key(input).and_then(|k| Some((freeing.get(&k)?, k)))) {
+                (Job::Doc(Matched::Create { .. }), Some(((to, file, id), k)))
+                    if lost.contains(to) =>
+                {
+                    let named = q(&format!("{}/{}", k.0, k.1));
+                    Some(format!(
+                        "{named} is still the slug of {id}, whose rename in {file} failed"
+                    ))
+                }
+                _ => None,
+            };
+            let gone: Vec<String> = held
+                .into_iter()
+                .chain(input.refs.iter().filter_map(|r| {
                     let k = (r.collection.clone(), r.slug.clone());
                     let named = q(&format!("{}/{}", r.collection, r.slug));
                     match (twice.get(&k), lost.contains(&k)) {
@@ -226,7 +248,7 @@ pub async fn run(
                         )),
                         (None, false) => None,
                     }
-                })
+                }))
                 .collect();
             if gone.is_empty() {
                 return true;
@@ -239,16 +261,23 @@ pub async fn run(
         });
         // Front matter has the renamed document's id already; rich text names it by the
         // slug the server looks up as it writes. A file never waits on itself.
-        let waits = |n: usize| {
-            inputs[n].refs.iter().any(|r| {
-                let k = (r.collection.clone(), r.slug.clone());
-                let renamed = r.rich && renaming.contains(&k) && key(&inputs[n]) != Some(k.clone());
-                (creating.contains(&k) || renamed) && !done.contains(&k)
-            })
+        // A create taking a slug a rename frees waits for the rename.
+        let waits = |n: usize, job: &Job| {
+            let own = key(&inputs[n]);
+            let freed = match (job, own.as_ref().and_then(|k| freeing.get(k))) {
+                (Job::Doc(Matched::Create { .. }), Some((to, ..))) => !done.contains(to),
+                _ => false,
+            };
+            freed
+                || inputs[n].refs.iter().any(|r| {
+                    let k = (r.collection.clone(), r.slug.clone());
+                    let renamed = r.rich && renaming.contains(&k) && own != Some(k.clone());
+                    (creating.contains(&k) || renamed) && !done.contains(&k)
+                })
         };
         let (mut ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut jobs)
             .into_iter()
-            .partition(|(n, _)| !waits(*n));
+            .partition(|(n, j)| !waits(*n, j));
         jobs = waiting;
         let mut cycle = false;
         if ready.is_empty() {
@@ -321,14 +350,14 @@ pub async fn run(
                 Job::Doc(Matched::Existing {
                     id, stored, said, ..
                 }) => {
-                    // Renames linking each other: rich text naming a new slug not given
-                    // yet is written after every rename.
+                    // Renames linking each other, or a new document that links back: rich
+                    // text naming a slug not given or made yet is written after.
                     let hold: HashSet<&str> = match cycle {
                         true => (input.refs.iter())
                             .filter(|r| {
                                 let to = (r.collection.clone(), r.slug.clone());
                                 r.rich
-                                    && renaming.contains(&to)
+                                    && (renaming.contains(&to) || creating.contains(&to))
                                     && !done.contains(&to)
                                     && k.as_ref() != Some(&to)
                             })

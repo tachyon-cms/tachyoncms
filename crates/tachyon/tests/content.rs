@@ -791,6 +791,88 @@ async fn a_slug_a_rename_frees_is_free_for_a_new_file(pool: PgPool) {
     admin.close().await;
 }
 
+/// A new file takes the slug a rename frees only once the rename is written: when the
+/// rename fails, the new file fails too, and nothing is created.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_slug_a_failed_rename_still_holds_isnt_taken(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "posts/ann.md", "---\ntitle: Ann\n---\n");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let old = by_slug(&admin, "posts", "ann").await;
+    let old_id = old["id"].as_str().unwrap();
+
+    // The rename is refused: the title is over its 40 characters.
+    let long = "x".repeat(41);
+    put(
+        dir.path(),
+        "posts/anna.md",
+        &format!("---\nid: {old_id}\ntitle: {long}\n---\n"),
+    );
+    put(dir.path(), "posts/ann.md", "---\ntitle: New Ann\n---\n");
+    let before = writes(&pool).await;
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(
+        run.stderr
+            .lines()
+            .any(|l| l.starts_with("✗ posts/anna.md: title: ")),
+        "{run:?}"
+    );
+    let held = format!(
+        "✗ posts/ann.md: `posts/ann` is still the slug of {old_id}, whose rename in \
+         posts/anna.md failed"
+    );
+    assert!(run.stderr.contains(&held), "{run:?}");
+    assert_eq!(writes(&pool).await, before);
+    admin.close().await;
+}
+
+/// A rename whose rich text links a new document, which links the rename's new slug in
+/// turn: the rename goes first without that link, and every link lands in one push.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rename_and_a_new_document_linking_each_other_converge(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    support::apply_schema(
+        &admin,
+        json!({"slug": "pages", "fields": [
+            {"name": "slug", "type": "slug"},
+            {"name": "body", "type": "richText", "relationTo": ["pages"]},
+        ]}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "pages/old.md", "");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let page = get(&admin, "/api/pages?where[slug][equals]=old").await["docs"][0].clone();
+    let id = page["id"].as_str().unwrap();
+
+    std::fs::remove_file(dir.path().join("pages/old.md")).unwrap();
+    put(
+        dir.path(),
+        "pages/new.md",
+        &format!("---\nid: {id}\n---\nSee [c](doc:pages/c).\n"),
+    );
+    put(dir.path(), "pages/c.md", "Back to [new](doc:pages/new).\n");
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let c = get(&admin, "/api/pages?where[slug][equals]=c").await["docs"][0].clone();
+    let new = get(&admin, "/api/pages?where[slug][equals]=new").await["docs"][0].clone();
+    assert!(c["body"].to_string().contains(id), "{c}");
+    assert!(
+        new["body"].to_string().contains(c["id"].as_str().unwrap()),
+        "{new}"
+    );
+    let before = writes(&pool).await;
+    let again = push(port, &key, dir.path(), &[]).await;
+    assert!(
+        again.stdout.ends_with("2 unchanged, 0 failed\n"),
+        "{again:?}"
+    );
+    assert_eq!(writes(&pool).await, before);
+    admin.close().await;
+}
+
 /// A stand-in that takes ids on create but finds every one taken: what it was sent.
 async fn taken_stub() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
     use axum::{body::Body, extract::Request, http::StatusCode, response::IntoResponse};
@@ -891,6 +973,15 @@ async fn a_key_that_cant_read_its_new_draft_doesnt_create_twice(pool: PgPool) {
         )
         .await;
     }
+    // `logs`: no drafts, and only documents titled "open" are readable.
+    support::apply_schema(
+        &admin,
+        json!({"slug": "logs", "access": {"read": {"title": {"equals": "open"}}}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "slug", "type": "slug"},
+        ]}),
+    )
+    .await;
     // Access rules never bind an Admin.
     let key = support::user_key(&admin, "editor", &["*:write"]).await;
     let dir = tempfile::tempdir().unwrap();
@@ -913,19 +1004,38 @@ async fn a_key_that_cant_read_its_new_draft_doesnt_create_twice(pool: PgPool) {
     // Conditional: the new draft may be hidden from the key, so creates are refused too,
     // even with an `id`, and a document it can find is still updated.
     put(dir.path(), "notes/shut.md", "---\ntitle: closed\n---\n");
+    put(
+        dir.path(),
+        "notes/known.md",
+        "---\nid: 0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f79\ntitle: closed\n---\n",
+    );
     let line = "this key reads drafts in notes only conditionally, so push can't find what \
                 it would create; use a key with read:drafts for new files";
     let before = writes(&pool).await;
     for _ in 0..2 {
         let run = push(port, &key, dir.path(), &["--collection", "notes"]).await;
         assert_eq!(run.code, Some(1), "{run:?}");
-        assert!(
-            run.stderr.contains(&format!("✗ notes/shut.md: {line}")),
-            "{run:?}"
-        );
+        for file in ["shut", "known"] {
+            let failed = format!("✗ notes/{file}.md: {line}");
+            assert!(run.stderr.contains(&failed), "{run:?}");
+        }
     }
     assert_eq!(writes(&pool).await, before);
     std::fs::remove_file(dir.path().join("notes/shut.md")).unwrap();
+    std::fs::remove_file(dir.path().join("notes/known.md")).unwrap();
+
+    // Without drafts, a conditional read rule can hide a new document just the same.
+    put(dir.path(), "logs/shut.md", "---\ntitle: closed\n---\n");
+    let line = "this key reads logs only conditionally, so push can't find what it would \
+                create; use a key that reads all of logs for new files";
+    let before = writes(&pool).await;
+    for _ in 0..2 {
+        let run = push(port, &key, dir.path(), &["--collection", "logs"]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        let failed = format!("✗ logs/shut.md: {line}");
+        assert!(run.stderr.contains(&failed), "{run:?}");
+    }
+    assert_eq!(writes(&pool).await, before);
     let (status, res) = admin
         .send(
             Method::POST,

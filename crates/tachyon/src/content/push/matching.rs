@@ -91,16 +91,20 @@ pub async fn match_all(
         {
             *m = create(site, input);
         }
-        // A draft the key can't read, or may not (a conditional rule can hide it), the next
-        // push can't find, and would create again: even with an `id`, which misses, then
-        // 409s, then is retried without it.
-        let r = site.collections.get(c).filter(|r| r.schema.drafts());
-        let why = match r {
-            Some(r) if !r.drafts => Some(format!(
+        // A document the key can't read, or may not (a conditional rule can hide it), the
+        // next push can't find, and would create again: even with an `id`, which misses,
+        // then 409s, then is retried without it.
+        let why = match site.collections.get(c) {
+            Some(r) if r.schema.drafts() && !r.drafts => Some(format!(
                 "this key can't read the drafts it would create in {c}; it needs read:drafts"
             )),
-            Some(r) if r.access["readDrafts"] == "conditional" => Some(format!(
-                "this key reads drafts in {c} only conditionally, so push can't find what it would create; use a key with read:drafts for new files"
+            Some(r) if r.schema.drafts() && r.access["readDrafts"] == "conditional" => {
+                Some(format!(
+                    "this key reads drafts in {c} only conditionally, so push can't find what it would create; use a key with read:drafts for new files"
+                ))
+            }
+            Some(r) if r.access["read"] == "conditional" => Some(format!(
+                "this key reads {c} only conditionally, so push can't find what it would create; use a key that reads all of {c} for new files"
             )),
             _ => None,
         };
