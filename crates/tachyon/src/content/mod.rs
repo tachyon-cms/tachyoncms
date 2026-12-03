@@ -144,7 +144,8 @@ pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
                 let why = body["detail"].as_str().or(body["title"].as_str());
                 Fatal(format!(
                     "couldn't read the schemas (GET /api/admin/collections answered {status}{})",
-                    why.map(|w| format!(": {w}")).unwrap_or_default()
+                    why.map(|w| format!(": {}", client.their_words(w)))
+                        .unwrap_or_default()
                 ))
             }
         })?;

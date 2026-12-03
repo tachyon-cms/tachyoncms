@@ -1245,10 +1245,11 @@ impl Writer<'_> {
                 let errors = body["errors"].as_array().into_iter().flatten();
                 let errors = errors.map(|e| {
                     let message = e["message"].as_str().unwrap_or_default();
-                    match e["path"].as_str().unwrap_or_default() {
-                        "" => message.to_owned(),
-                        p => format!("{p}: {message}"),
-                    }
+                    self.client
+                        .their_words(&match e["path"].as_str().unwrap_or_default() {
+                            "" => message.to_owned(),
+                            p => format!("{p}: {message}"),
+                        })
                 });
                 Ok(Err((422, errors.collect())))
             }

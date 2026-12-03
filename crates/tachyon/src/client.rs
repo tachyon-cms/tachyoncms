@@ -143,8 +143,8 @@ pub struct Client {
     /// Uploads and downloads: no total, 60 s idle.
     #[allow(dead_code)] // read by `request`, which image uploads (step 10) call
     long: reqwest::Client,
-    /// For a download's first request, which a later step sends without the default header.
-    #[allow(dead_code)] // pull's downloads (step 12) read it
+    /// For a download's first request, which a later step sends without the default header,
+    /// and to hide the key in a server's words.
     key: String,
 }
 
@@ -167,6 +167,9 @@ pub enum Failure {
     /// The answer ran past [`MAX_JSON`]; it was cut off unread.
     TooBig,
 }
+
+/// The most of a server's words an error line quotes.
+const QUOTED: usize = 1024;
 
 /// The most a JSON answer may hold (spec M12): a hostile or broken server can't fill memory.
 pub const MAX_JSON: usize = 16 << 20;
@@ -209,6 +212,21 @@ pub fn connect(base: Url, key: &str) -> Result<Client, Fatal> {
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
 
 impl Client {
+    /// A server's own words, as an error line quotes them: the key replaced wherever it
+    /// appears (a server may echo the request), then cut to [`QUOTED`] bytes.
+    pub fn their_words(&self, text: &str) -> String {
+        let mut out = text.replace(&self.key, "[API key]");
+        if out.len() > QUOTED {
+            let mut at = QUOTED;
+            while !out.is_char_boundary(at) {
+                at -= 1;
+            }
+            out.truncate(at);
+            out.push_str(" … (cut)");
+        }
+        out
+    }
+
     /// `GET`s JSON; retried twice on connect errors and 502/503/504, and once after a 429.
     pub async fn get_json(&self, path: &str) -> Result<Value, Failure> {
         self.call(Method::GET, path, None).await.map(|(v, _)| v)
@@ -374,6 +392,25 @@ fn retry_after(headers: &HeaderMap, default: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_words_never_carry_the_key_and_are_cut() {
+        let client = connect(server_url("http://localhost").unwrap(), "tcy_secret").unwrap();
+        assert_eq!(
+            client.their_words("bad header Bearer tcy_secret, again tcy_secret"),
+            "bad header Bearer [API key], again [API key]"
+        );
+        // Cut at 1 KiB on a character boundary, and marked.
+        let long = format!("{}é{}", "a".repeat(1023), "b".repeat(5000));
+        let cut = client.their_words(&long);
+        assert_eq!(cut, format!("{} … (cut)", "a".repeat(1023)));
+        // The key is hidden before the cut, so no part of it is left at the end.
+        let edge = format!("{}tcy_secret", "a".repeat(1020));
+        assert_eq!(
+            client.their_words(&edge),
+            format!("{}[API … (cut)", "a".repeat(1020))
+        );
+    }
 
     #[test]
     fn server_url_rules() {

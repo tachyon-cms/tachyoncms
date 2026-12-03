@@ -74,7 +74,7 @@ pub async fn publish_one(
     match &e {
         Failure::Status { status: 409, body } if body["fields"].is_array() => {
             let named: Vec<String> = (body["fields"].as_array().into_iter().flatten())
-                .filter_map(|f| f.as_str().map(str::to_owned))
+                .filter_map(|f| f.as_str().map(|f| client.their_words(f)))
                 .collect();
             // "… outside onlyFields (and 1 field you can't read)": names it can't give.
             let detail = body["detail"].as_str().unwrap_or_default();
@@ -100,7 +100,7 @@ pub async fn publish_one(
                 fields.dedup();
                 return skip(&format!(
                     "{} links to a document that isn't published",
-                    fields.join(", ")
+                    client.their_words(&fields.join(", "))
                 ));
             }
             let why = errors.iter().map(|e| {
@@ -111,7 +111,8 @@ pub async fn publish_one(
                 }
             });
             if !errors.is_empty() {
-                return Ok(Published::Failed(why.collect::<Vec<_>>().join("; ")));
+                let why = why.collect::<Vec<_>>().join("; ");
+                return Ok(Published::Failed(client.their_words(&why)));
             }
         }
         // The preflight said the key may publish here: a rule refusing this document, or

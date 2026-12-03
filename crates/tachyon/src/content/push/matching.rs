@@ -360,7 +360,8 @@ pub(crate) fn failed(client: &Client, method: &str, path: &str, e: Failure) -> W
             Why::File(format!(
                 "{method} /{} answered {status}{}",
                 route(path),
-                why.map(|w| format!(": {w}")).unwrap_or_default()
+                why.map(|w| format!(": {}", client.their_words(w)))
+                    .unwrap_or_default()
             ))
         }
     }

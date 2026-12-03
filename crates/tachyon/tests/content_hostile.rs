@@ -521,3 +521,39 @@ async fn a_file_too_big_for_push_says_so() {
     );
     assert!(out.join("posts/big.json").is_file());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_echoing_the_key_never_prints_it() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    let schemas = json!([{"slug": "posts", "fields": [{"name": "title", "type": "text"}]}]);
+    // Every request's Authorization header, echoed in a 500's text, padded past 1 KiB.
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let schemas = schemas.clone();
+        async move {
+            let uri = req.uri().clone();
+            let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
+            if let Some(r) = site(path, &schemas) {
+                return r;
+            }
+            let auth = req.headers()["authorization"].to_str().unwrap().to_owned();
+            let body = format!("bad request with header {auth}{}", "x".repeat(20_000));
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let ran = pull(&out, port, &["--collection", "posts"]).await;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert!(!ran.stderr.contains("tcy_x"), "{}", ran.stderr);
+    let line = ran.stderr.lines().next().unwrap();
+    assert!(
+        line.starts_with(
+            "✗ GET /api/posts answered 500: bad request with header Bearer [API key]xxx"
+        ),
+        "{line}"
+    );
+    assert!(line.ends_with("x … (cut)") && line.len() < 1100, "{line}");
+}
