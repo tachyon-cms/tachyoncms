@@ -99,7 +99,7 @@ pub fn api_url(base: &Url, path: &str) -> Result<Url, Fatal> {
             Ok(url)
         }
         _ => Err(Fatal(format!(
-            "{path:?} isn't a path on {}",
+            "`{path}` isn't a path on {}",
             server_name(base)
         ))),
     }
@@ -109,7 +109,8 @@ pub fn api_url(base: &Url, path: &str) -> Result<Url, Fatal> {
 /// path (spec N1).
 pub fn segment(s: &str) -> Result<&str, Fatal> {
     match matches!(s, "" | "." | "..") || s.contains(['/', '\\', ';', '%', '?', '#']) {
-        true => Err(Fatal(format!("{s:?} can't be part of a path"))),
+        // Raw: a client command escapes every line once, as it prints it.
+        true => Err(Fatal(format!("`{s}` can't be part of a path"))),
         false => Ok(s),
     }
 }
@@ -740,6 +741,24 @@ mod tests {
         assert!(
             msg.starts_with("couldn't reach http://127.0.0.1:1: "),
             "{msg}"
+        );
+    }
+
+    /// A segment holding a newline reads raw in the error, and escaped exactly once as
+    /// push prints it.
+    #[test]
+    fn a_refused_segment_is_escaped_once() {
+        let Fatal(why) = segment("a\nb/c").unwrap_err();
+        assert_eq!(why, "`a\nb/c` can't be part of a path");
+        assert_eq!(
+            crate::content::push::shown(&why),
+            "`a\\nb/c` can't be part of a path"
+        );
+        let base = server_url("https://cms.example.com").unwrap();
+        let Fatal(why) = api_url(&base, "a%2fb\n").unwrap_err();
+        assert_eq!(
+            crate::content::push::shown(&why),
+            "`a%2fb\\n` isn't a path on https://cms.example.com"
         );
     }
 

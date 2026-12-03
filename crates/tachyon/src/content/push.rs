@@ -3044,6 +3044,7 @@ mod matching {
                 "published as hidden on {hidden}, whose draft is hidden from this key; push with `id:` to pick it"
             )
         );
+        admin.close().await;
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -3081,6 +3082,7 @@ mod matching {
                 "published as hello-world on {id}, whose draft is now hello-there; push with `id:` to pick it"
             )
         );
+        admin.close().await;
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -3105,6 +3107,7 @@ mod matching {
             why.starts_with("two documents here have the slug twin"),
             "{why}"
         );
+        admin.close().await;
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -3135,6 +3138,7 @@ mod matching {
         assert_eq!(failed(&found[2]), "`posts/new.md` names the same document");
         assert_eq!(failed(&found[3]), "`posts/c.md` names the same document");
         assert!(matches!(found[4], Matched::Create { .. }), "{:?}", found[4]);
+        admin.close().await;
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -3173,6 +3177,7 @@ mod matching {
             failed(&found[3]),
             "`posts/fresh.md` names the same document"
         );
+        admin.close().await;
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -3208,6 +3213,7 @@ mod matching {
             ids.get(&("posts".to_owned(), "old".to_owned())),
             Some(&moved)
         );
+        admin.close().await;
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -3239,6 +3245,7 @@ mod matching {
         assert_eq!(failed(&found[1]), "add a slug field to shelves, or an `id`");
         let (_, res) = admin.send(Method::GET, "/api/shelves", None).await;
         assert_eq!(res["docs"], json!([]), "no document was made");
+        admin.close().await;
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -3291,6 +3298,7 @@ mod matching {
             ids.get(&("authors".to_owned(), "ann".to_owned())),
             Some(&ann)
         );
+        admin.close().await;
     }
 
     /// A server answering every request `status` and `body`: its address, and each request

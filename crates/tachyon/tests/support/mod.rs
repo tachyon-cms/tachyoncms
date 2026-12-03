@@ -16,12 +16,24 @@ pub struct Admin {
     http: reqwest::Client,
     /// The server's own pool.
     pool: PgPool,
+    /// `close` ran, or there's nothing to close.
+    closed: bool,
+}
+
+/// Forgetting `close` would leave the test database to race its drop, so it fails the test.
+impl Drop for Admin {
+    fn drop(&mut self) {
+        if !self.closed && !std::thread::panicking() {
+            panic!("end the test with admin.close().await, so its database can be dropped");
+        }
+    }
 }
 
 impl Admin {
     /// Closes the server's pool, so `sqlx::test` can drop the test database. Call it last.
-    pub async fn close(self) {
+    pub async fn close(mut self) {
         self.pool.close().await;
+        self.closed = true;
     }
 
     /// `method` on `path` (like `/api/posts`) with `body` as JSON: the status and the JSON
@@ -75,6 +87,7 @@ pub async fn serve(pool: PgPool) -> (u16, Admin) {
         base: base.clone(),
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
         pool: pool.clone(),
+        closed: true,
     };
     let (email, password) = ("admin@example.com", PASSWORD);
     let setup = json!({"email": email, "name": "Ada", "password": password});
@@ -95,7 +108,15 @@ pub async fn serve(pool: PgPool) -> (u16, Admin) {
         .default_headers(headers)
         .build()
         .unwrap();
-    (port, Admin { base, http, pool })
+    (
+        port,
+        Admin {
+            base,
+            http,
+            pool,
+            closed: false,
+        },
+    )
 }
 
 /// A new API key of `admin`'s with `scopes` (like `posts:read:drafts`): its secret.

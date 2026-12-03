@@ -94,8 +94,7 @@ pub fn split(src: &str) -> Result<Split<'_>, String> {
 pub fn write(fields: &[(&str, &Value)]) -> Result<String, String> {
     if let Some((k, _)) = fields.iter().find(|(_, v)| depth(v) >= MAX_DEPTH) {
         return Err(format!(
-            "`{}` is nested more than {} levels deep; front matter can't hold it",
-            k.escape_debug(),
+            "`{k}` is nested more than {} levels deep; front matter can't hold it",
             MAX_DEPTH - 1
         ));
     }
