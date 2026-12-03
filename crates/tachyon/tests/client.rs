@@ -164,6 +164,44 @@ fn flags_still_to_come_are_hidden_and_refused() {
     }
 }
 
+/// `--collection` names one collection folder: a path, or a name the walk hides, is
+/// refused before anything is sent. One trailing slash, as a shell completes it, is fine.
+#[test]
+fn a_collection_that_isnt_one_folder_name_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for folder in ["posts/sub", ".hidden", "_drafts"] {
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+    }
+    let push = |c: &str| {
+        tachyon(dir.path())
+            .args(["content", "push", ".", "--collection", c])
+            .env("TACHYON_SERVER", "http://127.0.0.1:1")
+            .env("TACHYON_API_KEY", "tcy_x")
+            .output()
+            .unwrap()
+    };
+    for c in [
+        "..",
+        ".",
+        "posts/sub",
+        "posts//",
+        "/posts",
+        ".hidden",
+        "_drafts",
+        "",
+    ] {
+        stopped(
+            &push(c),
+            &format!("--collection {c}: name one collection folder, like posts"),
+        );
+    }
+    // Past the check, it stops at the server it can't reach.
+    let out = push("posts/");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(!stderr.contains("--collection"), "{stderr}");
+}
+
 #[test]
 fn config_is_refused_for_client_commands() {
     let dir = broken_config_dir();

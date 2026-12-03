@@ -361,7 +361,7 @@ impl Walker<'_> {
 }
 
 /// Dot-names and `_`-names, and `node_modules` (any case) below the first segment (spec D3).
-fn hidden(name: &OsStr, below_top: bool) -> bool {
+pub fn hidden(name: &OsStr, below_top: bool) -> bool {
     let b = name.as_bytes();
     // Any case, by Unicode's rules: on a case-insensitive filesystem `Node_Modules` is the
     // same folder, and on APFS so is `node_moduleſ` (U+017F). Nothing folds onto `.` or `_`.

@@ -64,8 +64,21 @@ async fn run(args: &PushArgs) -> Result<Exit, Fatal> {
     if !args.dir.is_dir() {
         return Err(Fatal(format!("{} isn't a folder", args.dir.display())));
     }
+    // One trailing slash, as a shell completes a folder name; anything else that isn't one
+    // plain folder name would match no folder the walk reads.
+    let only: Vec<String> = (args.collections.iter())
+        .map(|c| c.strip_suffix('/').unwrap_or(c).to_owned())
+        .collect();
+    for (c, given) in only.iter().zip(&args.collections) {
+        let plain = !c.contains(['/', '\\']) && !files::hidden(c.as_ref(), false);
+        if c.is_empty() || !plain {
+            return Err(Fatal(format!(
+                "--collection {given}: name one collection folder, like posts"
+            )));
+        }
+    }
     // A misspelt name would push nothing and say nothing.
-    for c in &args.collections {
+    for c in &only {
         let folder = std::fs::symlink_metadata(args.dir.join(c));
         if !folder.is_ok_and(|m| m.is_dir()) {
             return Err(Fatal(format!(
@@ -84,7 +97,7 @@ async fn run(args: &PushArgs) -> Result<Exit, Fatal> {
             .get(c)
             .is_some_and(|r| r.schema.upload.is_some())
     };
-    let walked = files::walk(&args.dir, &args.collections, &is_upload)?;
+    let walked = files::walk(&args.dir, &only, &is_upload)?;
     push::run(&client, &site, &args.dir, walked, args.dry_run).await
 }
 
