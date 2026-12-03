@@ -163,8 +163,12 @@ pub fn typed(fm: &Fm, kind: &FieldKind) -> Result<Value, String> {
                 let child = fields.iter().find(|f| f.name == *k).map(|f| &f.kind);
                 let kind = match child {
                     Some(c) => c,
-                    // a row's `id` and `blockType` are text, whatever they look like
-                    None if k == "id" || k == "blockType" => &TEXT,
+                    // a block row's `id` and `blockType` are text, whatever they look like
+                    None if matches!(kind, FieldKind::Blocks { .. })
+                        && (k == "id" || k == "blockType") =>
+                    {
+                        &TEXT
+                    }
                     // a key that isn't a field: the server refuses it, so json will do
                     None => &FieldKind::Json,
                 };
@@ -509,6 +513,17 @@ mod tests {
         ]}))
         .unwrap();
         assert_eq!(read("{n: 010}", &group), Ok(json!({"n": 10})));
+        // only a block row's id is text: elsewhere a key that isn't a field reads as json
+        assert_eq!(read("{n: 1, id: 5}", &group), Ok(json!({"n": 1, "id": 5})));
+        let array: FieldKind = serde_json::from_value(
+            json!({"type": "array", "fields": [{"name": "n", "type": "number"}]}),
+        )
+        .unwrap();
+        assert_eq!(
+            read("[{id: 5, n: 1}]", &array),
+            Ok(json!([{"id": 5, "n": 1}]))
+        );
+        assert_eq!(read("{id: 5}", &FieldKind::Json), Ok(json!({"id": 5})));
     }
 
     #[test]
