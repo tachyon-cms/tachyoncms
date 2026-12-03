@@ -658,17 +658,42 @@ pub async fn match_all(
     let mut out = Vec::with_capacity(inputs.len());
     // shortcut: one file at a time; run them concurrently if big pushes are slow
     for input in inputs {
-        let c = &input.collection;
-        // A draft the key can't read, the next push can't find, and would create again.
-        let blind = (site.collections.get(c)).is_some_and(|r| r.schema.drafts() && !r.drafts);
         out.push(match match_one(client, site, input).await {
-            Ok(Matched::Create { .. }) if blind => Matched::Failed(format!(
-                "this key can't read the drafts it would create in {c}; it needs read:drafts"
-            )),
             Ok(m) => m,
             Err(Why::File(why)) => Matched::Failed(why),
             Err(Why::Stop(f)) => return Err(f),
         });
+    }
+    // A slug that a file matched by id renames its document away from is free: another
+    // file whose slug found that document is a new one, made after the rename.
+    let freed: HashMap<Key, Uuid> = inputs
+        .iter()
+        .zip(&out)
+        .filter_map(|(i, m)| match m {
+            Matched::Existing { id, stored, .. } if i.id == Some(*id) => {
+                let field = site.collections.get(&i.collection)?.schema.slug_field()?;
+                let was = stored.get(&field.name)?.as_str()?;
+                (Some(was) != i.slug.as_deref()).then(|| ((i.collection.clone(), was.into()), *id))
+            }
+            _ => None,
+        })
+        .collect();
+    for (input, m) in inputs.iter().zip(out.iter_mut()) {
+        let c = &input.collection;
+        if let Matched::Existing { id, .. } = m
+            && input.id != Some(*id)
+            && let Some(slug) = &input.slug
+            && freed.get(&(c.clone(), slug.clone())) == Some(id)
+        {
+            *m = create(site, input);
+        }
+        // A draft the key can't read, the next push can't find, and would create again.
+        let blind = (site.collections.get(c)).is_some_and(|r| r.schema.drafts() && !r.drafts);
+        if blind && matches!(m, Matched::Create { .. }) {
+            *m = Matched::Failed(format!(
+                "this key can't read the drafts it would create in {c}; it needs read:drafts"
+            ));
+        }
     }
     // Two files naming one document, or giving two documents one slug, by any step, both
     // fail (spec D5).
@@ -793,11 +818,16 @@ async fn match_one(client: &Client, site: &Site, input: &Input) -> Result<Matche
         )
         .into());
     }
+    Ok(create(site, input))
+}
+
+/// A create of `input`'s document, with its `id` where the server takes ids.
+fn create(site: &Site, input: &Input) -> Matched {
     let off = input.id.is_some() && !site.allow_id_on_create;
-    Ok(Matched::Create {
+    Matched::Create {
         send_id: input.id.is_some() && site.allow_id_on_create,
         said: off.then(|| "this server doesn't take ids on create".into()),
-    })
+    }
 }
 
 fn existing(doc: Value, said: Option<String>) -> Result<Matched, Why> {
@@ -892,19 +922,24 @@ fn failed(client: &Client, method: &str, path: &str, e: Failure) -> Why {
 pub type Resolved = (Vec<Option<String>>, HashMap<(String, String), String>);
 
 /// Puts each front matter `SlugRef`'s id in its place, and checks every one, rich text's
-/// too, is a document here or one this run creates (`created`, as collection and slug).
-/// Returns each file's failure, and every slug found as collection and slug to id.
+/// too, is a document here or one this run creates or renames to (`created`, as collection
+/// and slug). Slugs in `fresh`, which this run creates, are never looked up: a document
+/// found holding one is being renamed away from it. Returns each file's failure, and
+/// every slug found as collection and slug to id.
 /// Lookups are `[in]` lists, as many slugs a request as fit in 4 KB of URL (spec M8).
 /// An unreachable server, a refused path or a refused key stops the run (spec D15).
 pub async fn resolve_refs(
     client: &Client,
     site: &Site,
     inputs: &mut [Input],
-    created: &HashSet<(String, String)>,
+    created: &HashSet<Key>,
+    fresh: &HashSet<Key>,
 ) -> Result<Resolved, Fatal> {
     let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for r in inputs.iter().flat_map(|i| &i.refs) {
-        wanted.entry(&r.collection).or_default().insert(&r.slug);
+        if !fresh.contains(&(r.collection.clone(), r.slug.clone())) {
+            wanted.entry(&r.collection).or_default().insert(&r.slug);
+        }
     }
     // collection and slug to every id it names; or why the collection couldn't be read
     let mut found: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
@@ -1440,7 +1475,13 @@ pub async fn run(
         .filter(|(_, m)| !matches!(m, Matched::Failed(_)))
         .filter_map(|(i, _)| key(i))
         .collect();
-    let (failures, mut ids) = resolve_refs(client, site, &mut inputs, &known).await?;
+    let fresh: HashSet<Key> = inputs
+        .iter()
+        .zip(&matched)
+        .filter(|(_, m)| matches!(m, Matched::Create { .. }))
+        .filter_map(|(i, _)| key(i))
+        .collect();
+    let (failures, mut ids) = resolve_refs(client, site, &mut inputs, &known, &fresh).await?;
 
     let mut jobs: Vec<(usize, Job)> = Vec::new();
     let mut creating: HashSet<Key> = HashSet::new();
@@ -3118,13 +3159,14 @@ mod matching {
         let (client, site) = connect(port, &key).await;
 
         let inputs = [
-            // One by slug, one by id: the same document.
+            // One by slug, one by id keeping that slug: the same document. (Renamed away
+            // from it, the slug would be free for a.md, a new document.)
             input(&site, "posts", "posts/a.md", ""),
             input(
                 &site,
                 "posts",
                 "posts/b.md",
-                &format!("---\nid: {id}\n---\n"),
+                &format!("---\nid: {id}\nslug: a\n---\n"),
             ),
             // Two new files with one slug would make it twice.
             input(&site, "posts", "posts/c.md", "---\nslug: new\n---\n"),
@@ -3202,9 +3244,15 @@ mod matching {
 
         let src = r#"{"related": ["fresh", "new", "old"]}"#;
         let mut inputs = [input(&site, "pages", "pages/a.json", src)];
-        let (failed, ids) = resolve_refs(&client, &site, &mut inputs, &HashSet::new())
-            .await
-            .unwrap();
+        let (failed, ids) = resolve_refs(
+            &client,
+            &site,
+            &mut inputs,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(failed, [None]);
         // fresh is only a draft; new is only the draft's slug; old only the published copy's.
         assert_eq!(inputs[0].fields["related"], json!([fresh, moved, moved]));
@@ -3275,7 +3323,7 @@ mod matching {
             ),
         ];
         let created = HashSet::from([("posts".to_owned(), "later".to_owned())]);
-        let (failed, ids) = resolve_refs(&client, &site, &mut inputs, &created)
+        let (failed, ids) = resolve_refs(&client, &site, &mut inputs, &created, &HashSet::new())
             .await
             .unwrap();
         assert_eq!(failed[0], None);
@@ -3404,7 +3452,14 @@ mod matching {
             panic!("match went on");
         };
         assert!(why.contains("refused the key (401)"), "{why}");
-        let Err(Fatal(why)) = resolve_refs(&client, &site, &mut inputs, &HashSet::new()).await
+        let Err(Fatal(why)) = resolve_refs(
+            &client,
+            &site,
+            &mut inputs,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .await
         else {
             panic!("resolve went on");
         };
@@ -3428,9 +3483,15 @@ mod matching {
             "posts/a.json",
             r#"{"related": ["b"]}"#,
         )];
-        let (failed, _) = resolve_refs(&client, &site, &mut inputs, &HashSet::new())
-            .await
-            .unwrap();
+        let (failed, _) = resolve_refs(
+            &client,
+            &site,
+            &mut inputs,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             failed[0].as_deref(),
             Some("related.0: GET /api/posts answered more than 100 pages")
@@ -3440,9 +3501,15 @@ mod matching {
         // An empty page ends the list, whatever it says comes next.
         let (addr, seen) = stub(200, json!({"docs": [], "hasNextPage": true})).await;
         let client = client_at(&format!("http://{addr}"));
-        let (failed, _) = resolve_refs(&client, &site, &mut inputs, &HashSet::new())
-            .await
-            .unwrap();
+        let (failed, _) = resolve_refs(
+            &client,
+            &site,
+            &mut inputs,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             failed[0].as_deref(),
             Some("related.0: `posts/b` isn't a document you can read")
@@ -3459,9 +3526,15 @@ mod matching {
         let long = "é".repeat(100);
         let src = json!({"related": ["short", long]}).to_string();
         let mut inputs = [input(&site, "posts", "posts/a.json", &src)];
-        let (failed, _) = resolve_refs(&client, &site, &mut inputs, &HashSet::new())
-            .await
-            .unwrap();
+        let (failed, _) = resolve_refs(
+            &client,
+            &site,
+            &mut inputs,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             failed[0].as_deref(),
             Some(
@@ -3497,6 +3570,7 @@ mod matching {
             &client,
             &site,
             std::slice::from_mut(&mut input),
+            &HashSet::new(),
             &HashSet::new(),
         )
         .await

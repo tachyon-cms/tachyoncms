@@ -640,6 +640,48 @@ async fn a_link_to_a_slug_a_rename_takes_fails(pool: PgPool) {
     admin.close().await;
 }
 
+/// A file renames a document away from a slug while a new file takes it: the rename goes
+/// first, the new document is made, and a link by the slug names the new one.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_slug_a_rename_frees_is_free_for_a_new_file(pool: PgPool) {
+    let (port, admin, key) = site(pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let old = by_slug(&admin, "authors", "ann").await;
+    let old_id = old["id"].as_str().unwrap();
+
+    put(
+        dir.path(),
+        "authors/anna.md",
+        &format!("---\nid: {old_id}\nname: Ann\n---\n"),
+    );
+    put(dir.path(), "authors/ann.md", "---\nname: New Ann\n---\n");
+    put(
+        dir.path(),
+        "posts/p.md",
+        "---\ntitle: P\nauthor: ann\n---\n",
+    );
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let lines = run.lines();
+    let at = |prefix: &str| {
+        lines
+            .iter()
+            .position(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no line {prefix:?}: {run:?}"))
+    };
+    assert!(
+        at("~ update authors/anna: slug") < at("+ create authors/ann "),
+        "{run:?}"
+    );
+    assert_eq!(by_slug(&admin, "authors", "anna").await["id"], old["id"]);
+    let new = by_slug(&admin, "authors", "ann").await;
+    assert_eq!(new["name"], "New Ann");
+    assert_eq!(by_slug(&admin, "posts", "p").await["author"], new["id"]);
+    admin.close().await;
+}
+
 /// A stand-in that takes ids on create but finds every one taken: what it was sent.
 async fn taken_stub() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
     use axum::{body::Body, extract::Request, http::StatusCode, response::IntoResponse};
