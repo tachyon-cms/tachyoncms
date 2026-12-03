@@ -379,6 +379,8 @@ Without drafts, saving is publishing. Fix a typo in a live post and the fix is l
 
 `"versions": true` keeps history and nothing more: every update goes live, and every update is recorded. `"drafts": true` adds the draft copy. The `autosave` form also allows `PATCH ?autosave=true`, which saves the draft without recording a version, so an editor that saves every couple of seconds doesn't bury your history; `interval` is kept with the schema, in milliseconds, for that editor to use. `maxVersions` is how many versions each document keeps, oldest dropped first. It's 100 unless you say otherwise, and 0 keeps every one. Globals take the same option.
 
+Sending the same document twice records two versions, because every update counts. Add `?skipUnchanged=true` to a `PATCH` and a save that changes nothing writes nothing: you get the stored document back with a `200`, no new version, and `updatedAt` left alone. Blocks you send without an `id`, in a blocks field or in rich text, keep the stored ids by position. A file upload or an image edit always writes, and so does a patch that names a field you can't read. On main, not in a release yet; collections and globals both take it.
+
 #### Writing a draft
 
 In a collection with drafts, every create and update writes the draft. `required` waits until you publish, so a post without a title yet still saves; every other check runs as usual. You get the draft back. Its `status` tells you whether anything is live, not what the draft holds: `draft` until the first publish, then `published` until you unpublish, however far the draft has moved on.
