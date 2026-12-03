@@ -173,6 +173,53 @@ pub(super) fn upload_by_id(to: &str, id: &Value) -> Option<richtext::UploadView>
     })
 }
 
+/// The paths (`meta.b`) where `published` laid over `draft` differs from it laid over
+/// `live`, as the server's PATCH merges: a group's subfields `published` leaves out keep the
+/// draft's value, and would go live with a restore. Computed fields, which the merge passes
+/// over, are passed over here too.
+pub(super) fn left_out(
+    fields: &[Field],
+    published: &Map<String, Value>,
+    draft: &Map<String, Value>,
+    live: Option<&Map<String, Value>>,
+) -> Vec<String> {
+    let body = Value::Object(published.clone());
+    let restored = tachyon_core::merged(fields, &body, Some(draft));
+    let meant = tachyon_core::merged(fields, &body, live);
+    let mut out = Vec::new();
+    for k in published.keys() {
+        paths(&data_fields(fields), k, k, (&restored, &meant), &mut out);
+    }
+    out
+}
+
+/// Where field `k` of `a` and `b` differs, at `at`: inside a group, each subfield's path.
+fn paths(
+    fields: &[Field],
+    k: &str,
+    at: &str,
+    (a, b): (&Map<String, Value>, &Map<String, Value>),
+    out: &mut Vec<String>,
+) {
+    let Some(f) = fields.iter().find(|f| f.name == k).filter(|f| !f.computed) else {
+        return;
+    };
+    let (x, y) = (
+        a.get(k).unwrap_or(&Value::Null),
+        b.get(k).unwrap_or(&Value::Null),
+    );
+    match (&f.kind, x, y) {
+        (FieldKind::Group { fields }, Value::Object(x), Value::Object(y)) => {
+            let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            for s in keys {
+                paths(&data_fields(fields), s, &join(at, s), (x, y), out);
+            }
+        }
+        _ if !publish::same(x, y) => out.push(at.to_owned()),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
@@ -184,6 +231,36 @@ mod tests {
     use super::*;
 
     const A: &str = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f71";
+
+    #[test]
+    fn left_out_names_group_subfields_and_passes_over_computed_ones() {
+        let mut schema = schema();
+        let obj = |v: Value| v.as_object().unwrap().clone();
+        let published = obj(json!({"title": "T", "seo": {"title": "S"}}));
+        let draft = obj(json!({"title": "D", "seo": {"title": "x", "summary": "edited"}}));
+        let live = obj(json!({"title": "L", "seo": {"title": "y", "summary": "old"}}));
+        assert_eq!(
+            left_out(&schema.fields, &published, &draft, Some(&live)),
+            ["seo.summary"]
+        );
+        // Nothing live: every subfield the draft holds that `published` doesn't name.
+        assert_eq!(
+            left_out(&schema.fields, &published, &draft, None),
+            ["seo.summary"]
+        );
+        let same = obj(json!({"title": "L", "seo": {"title": "y", "summary": "edited"}}));
+        assert!(left_out(&schema.fields, &published, &draft, Some(&same)).is_empty());
+        // A computed field isn't stored by the merge, so it never differs.
+        let title = schema
+            .fields
+            .iter_mut()
+            .find(|f| f.name == "title")
+            .unwrap();
+        title.computed = true;
+        let published = obj(json!({"title": "T"}));
+        assert!(left_out(&schema.fields, &published, &draft, Some(&live)).is_empty());
+    }
+
     const B: &str = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f72";
 
     fn schema() -> CollectionSchema {

@@ -2099,7 +2099,7 @@ mod publish {
             assert_eq!(run.code, Some(0), "{run:?}");
             assert_eq!(
                 run.stderr,
-                "! notes/a: _published not restored; the draft differs from live outside it (1 field you can't read)\n",
+                "! notes/a: _published not restored; the draft differs from the published copy outside it (1 field you can't read)\n",
                 "{run:?}"
             );
             assert!(run.lines().contains(&"~ update notes/a: title"), "{run:?}");
@@ -2143,7 +2143,7 @@ mod publish {
             assert_eq!(run.code, Some(0), "{run:?}");
             assert_eq!(
                 run.stderr,
-                "! posts/a: _published not restored; the draft differs from live outside it (summary)\n",
+                "! posts/a: _published not restored; the draft differs from the published copy outside it (summary)\n",
                 "{run:?}"
             );
             assert!(run.lines().contains(&"= posts/a"), "{run:?}");
@@ -2194,7 +2194,7 @@ mod publish {
         assert_eq!(run.code, Some(0), "{run:?}");
         assert_eq!(
             run.stderr,
-            "! cards/x: _published not restored; the draft differs from live outside it (meta)\n",
+            "! cards/x: _published not restored; the draft differs from the published copy outside it (meta.b)\n",
             "{run:?}"
         );
         assert_eq!(writes(&pool).await, before);
@@ -2243,8 +2243,8 @@ mod publish {
         let run = push(port, &key, dir.path(), &["--publish"]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
         for l in [
-            "! globals/banner: _published not restored; the draft differs from live outside it (note)",
-            "! posts/a: _published not restored; the draft differs from live outside it (summary)",
+            "! globals/banner: _published not restored; the draft differs from the published copy outside it (note)",
+            "! posts/a: _published not restored; the draft differs from the published copy outside it (summary)",
         ] {
             assert!(run.stderr.lines().any(|x| x == l), "{l}: {run:?}");
         }
