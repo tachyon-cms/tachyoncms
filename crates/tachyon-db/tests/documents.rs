@@ -923,3 +923,56 @@ async fn unpublishing_deletes_only_share_preview_tokens(pool: PgPool) {
     tx.commit().await.unwrap();
     assert_eq!(preview_prefixes(&pool).await, ["ap", "ar"]);
 }
+
+async fn retired(pool: &PgPool) -> Vec<Uuid> {
+    sqlx::query_scalar("SELECT id FROM retired_ids ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn purge_delete_and_collection_cascade_all_retire_ids(pool: PgPool) {
+    let posts = collection(&pool, "posts").await;
+    let pages = collection(&pool, "pages").await;
+    let mut ids = vec![];
+    for c in [posts, posts, pages] {
+        let doc = Prepared::plain(data("t"));
+        ids.push(documents::insert(&pool, c, 1, None, &doc).await.unwrap().id);
+    }
+    let [a, b, page] = ids[..] else {
+        unreachable!()
+    };
+
+    // The trash keeps the row, and its id stays taken there.
+    documents::delete(&pool, posts, a).await.unwrap();
+    assert!(retired(&pool).await.is_empty());
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(documents::purge_in(&mut tx, posts, &[a]).await.unwrap(), 1);
+    tx.commit().await.unwrap();
+    assert_eq!(retired(&pool).await, [a]);
+
+    // A collection's documents go by its foreign key's cascade.
+    sqlx::query("DELETE FROM collections WHERE id = $1")
+        .bind(posts)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut both = vec![a, b];
+    both.sort();
+    assert_eq!(retired(&pool).await, both);
+
+    // A plain DELETE, and a second one of an id already retired, is no error.
+    sqlx::query("DELETE FROM documents WHERE id = $1")
+        .bind(page)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO retired_ids (id) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(page)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(retired(&pool).await.contains(&page));
+}

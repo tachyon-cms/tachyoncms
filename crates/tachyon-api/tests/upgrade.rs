@@ -685,3 +685,138 @@ async fn a_second_hash_files_insert_violates_jobs_one_pending(pool: PgPool) {
     );
     assert_eq!(hash_walks(&pool).await.len(), 1);
 }
+
+/// The last migration before `retired_ids`.
+const BEFORE_RETIRED: i64 = 20261203000000;
+
+async fn retired(pool: &PgPool) -> Vec<Uuid> {
+    sqlx::query_scalar("SELECT id FROM retired_ids ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+fn sorted<const N: usize>(mut ids: [Uuid; N]) -> [Uuid; N] {
+    ids.sort();
+    ids
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_seed_retires_a_user_removed_before_the_trigger(pool: PgPool) {
+    MIGRATOR.run_to(BEFORE_RETIRED, &pool).await.unwrap();
+    let users = insert_collection(
+        &pool,
+        json!({"slug": "users", "fields": [{"name": "name", "type": "text"}]}),
+    )
+    .await;
+    let posts = insert_collection(
+        &pool,
+        json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let ada = insert_doc(&pool, users, json!({"name": "Ada"}), false).await;
+    let bob = insert_doc(&pool, users, json!({"name": "Bob"}), false).await;
+    let post = insert_doc(&pool, posts, json!({"title": "Hi"}), false).await;
+    sqlx::query("UPDATE documents SET created_by = $1, updated_by = $2 WHERE id = $3")
+        .bind(ada)
+        .bind(bob)
+        .bind(post)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Removed before the trigger existed, so only the seed can know it.
+    sqlx::query("DELETE FROM documents WHERE id = $1")
+        .bind(ada)
+        .execute(&pool)
+        .await
+        .unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    // Bob is still here: his id is taken by his row, not retired.
+    assert_eq!(retired(&pool).await, [ada]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn ids_only_in_files_issued_to_and_jobs_created_by_are_seeded(pool: PgPool) {
+    MIGRATOR.run_to(BEFORE_RETIRED, &pool).await.unwrap();
+    let media = insert_collection(
+        &pool,
+        json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]}),
+    )
+    .await;
+    let [issued, replaced, job_by] = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    sqlx::query(
+        "INSERT INTO files (id, tenant_id, collection_id, storage, key, filename, mime_type,
+                            filesize, names, state, issued_to, document_id)
+         VALUES ($1, $2, $3, 'local', 'k/a.png', 'a.png', 'image/png', 3, ARRAY['a.png'],
+                 'pending', $4, $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(DEFAULT_TENANT)
+    .bind(media)
+    .bind(issued)
+    .bind(replaced)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO jobs (id, tenant_id, kind, run_at, state, created_by)
+         VALUES ($1, $2, 'staging_sweep', now(), 'queued', $3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(DEFAULT_TENANT)
+    .bind(job_by)
+    .execute(&pool)
+    .await
+    .unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    assert_eq!(retired(&pool).await, sorted([issued, replaced, job_by]));
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_seed_reads_versions_login_failures_and_share_links(pool: PgPool) {
+    MIGRATOR.run_to(BEFORE_RETIRED, &pool).await.unwrap();
+    let posts = insert_collection(
+        &pool,
+        json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let post = insert_doc(&pool, posts, json!({"title": "Hi"}), false).await;
+    let [editor, locked, minter, shared] = [(); 4].map(|_| Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO versions (id, tenant_id, collection_id, document_id, kind, data, created_by)
+         VALUES ($1, $2, $3, $4, 'published', '{}', $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(DEFAULT_TENANT)
+    .bind(posts)
+    .bind(post)
+    .bind(editor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // A client's failures on every account are kept under nil, which names nobody.
+    sqlx::query("INSERT INTO login_failures (user_id, client) VALUES ($1, ''), ($2, '10.0.0.1')")
+        .bind(locked)
+        .bind(Uuid::nil())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO preview_tokens (id, tenant_id, user_id, scope, collection_id, document_id,
+                                     prefix, token_hash, expires_at)
+         VALUES ($1, $2, $3, 'share', $4, $5, 'p', '\\x00', now())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(DEFAULT_TENANT)
+    .bind(minter)
+    .bind(posts)
+    .bind(shared)
+    .execute(&pool)
+    .await
+    .unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    assert_eq!(
+        retired(&pool).await,
+        sorted([editor, locked, minter, shared])
+    );
+}
