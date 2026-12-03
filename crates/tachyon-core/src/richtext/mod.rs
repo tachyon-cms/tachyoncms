@@ -10,6 +10,9 @@ use crate::schema::{BlockSource, Field, FieldKind};
 use crate::validate::{Errors, FieldError, slugify};
 
 mod html;
+mod loss;
+#[cfg(test)]
+mod loss_fuzz;
 #[cfg(test)]
 mod markdown_fuzz;
 mod markdown_in;
@@ -21,6 +24,7 @@ mod text;
 mod unseen;
 
 pub use html::{html_len, to_html};
+pub use loss::markdown_round_trip_loss;
 pub(crate) use markdown_in::from_markdown_at;
 pub use markdown_in::{from_markdown, slug_refs_mut};
 pub use markdown_out::{markdown_len, markdown_slug_len, to_markdown};
