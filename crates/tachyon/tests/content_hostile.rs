@@ -644,3 +644,25 @@ async fn a_slug_saved_by_id_is_quoted_safely() {
         format!("! posts/{B}.json: its slug is empty; saved by id")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schema_that_cant_be_read_is_quoted_safely() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    // A field type carrying the key and running past 1 KiB: serde quotes it back.
+    let kind = format!("tcy_x{}", "y".repeat(3000));
+    let schemas = json!([{"slug": "posts", "fields": [{"name": "title", "type": kind}]}]);
+    let port = stub(move |path| site(path, &schemas).unwrap_or_else(|| page(json!([])))).await;
+    let ran = pull(&out, port, &["--collection", "posts"]).await;
+    assert_eq!(ran.code, Some(2), "{}", ran.stderr);
+    assert!(!ran.stderr.contains("tcy_x"), "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .starts_with("couldn't read the schema of posts: ")
+            && ran.stderr.contains("[API key]")
+            && ran.stderr.ends_with(" … (cut)\n")
+            && ran.stderr.len() < 1200,
+        "{}",
+        ran.stderr
+    );
+}

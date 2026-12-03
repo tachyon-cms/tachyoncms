@@ -174,7 +174,10 @@ pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
             continue;
         };
         let schema = CollectionSchema::deserialize(raw)
-            .map_err(|e| Fatal(format!("couldn't read the schema of {slug}: {e}",)))?;
+            // serde quotes the server's values back: hidden key, cut like any server text.
+            .map_err(|e| {
+                Fatal(client.their_words(&format!("couldn't read the schema of {slug}: {e}")))
+            })?;
         let drafts = schema.drafts()
             && !matches!(access.get("readDrafts"), None | Some(&Value::Bool(false)));
         to.insert(
