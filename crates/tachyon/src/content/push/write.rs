@@ -124,7 +124,6 @@ pub async fn run(
     }
 
     let matched = match_all(client, site, &inputs).await?;
-    preflight(site, &Plan::of(site, &inputs, &matched), publish)?;
     let key = |i: &Input| {
         (i.collection != "globals")
             .then(|| i.slug.clone().map(|s| (i.collection.clone(), s)))
@@ -213,6 +212,16 @@ pub async fn run(
         .cloned()
         .chain(dead)
         .collect();
+
+    // Before the first write; each document compared as the writer will (spec D13).
+    let docs = jobs.iter().filter_map(|(n, j)| match j {
+        Job::Doc(m) => Some((&inputs[*n], m)),
+        Job::Links { .. } => None,
+    });
+    preflight(site, &Plan::of(site, docs, &ids), publish)?;
+    if publish {
+        out.note("! --publish: publishing comes in this branch's next commit");
+    }
 
     let mut w = Writer {
         client,

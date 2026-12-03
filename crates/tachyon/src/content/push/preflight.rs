@@ -6,31 +6,49 @@ use super::*;
 #[derive(Default)]
 pub struct Plan {
     pub creates: BTreeSet<String>,
+    /// Only where a document changes: one that compares equal needs no update.
     pub updates: BTreeSet<String>,
-    /// Those of `creates` and `updates` with drafts: what `--publish` would publish in.
+    /// Where the run creates or matches a document with drafts, changed or not: what
+    /// `--publish` would publish in.
     pub touched_drafts: BTreeSet<String>,
     /// What links by slug, in relationships and rich text, point into.
     pub read_targets: BTreeSet<String>,
 }
 
 impl Plan {
-    /// The plan of `inputs` as matched; a file that already failed needs nothing.
-    pub fn of(site: &Site, inputs: &[Input], matched: &[Matched]) -> Plan {
+    /// The plan of the documents still to write, each a file's input and its match; `ids`
+    /// are the links found so far, which an update is compared with. A file that already
+    /// failed needs nothing.
+    pub fn of<'a>(
+        site: &Site,
+        docs: impl IntoIterator<Item = (&'a Input, &'a Matched)>,
+        ids: &HashMap<Key, String>,
+    ) -> Plan {
+        let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
         let mut plan = Plan::default();
-        for (i, m) in inputs.iter().zip(matched) {
-            let (c, r) = match i.collection.as_str() {
-                "globals" => {
-                    let slug = i.slug.as_deref().unwrap_or_default();
-                    (slug, site.globals.get(slug))
+        for (i, m) in docs {
+            let (c, r) = match (i.collection.as_str(), i.slug.as_deref()) {
+                ("globals", Some(slug)) => (slug, site.globals.get(slug)),
+                // `match_one` fails a global without a name, so it never gets here.
+                ("globals", None) => {
+                    debug_assert!(matches!(m, Matched::Failed(_)), "{:?}", i.file);
+                    continue;
                 }
-                c => (c, site.collections.get(c)),
+                (c, _) => (c, site.collections.get(c)),
             };
+            let Some(r) = r else { continue };
             match m {
-                Matched::Create { .. } => plan.creates.insert(c.to_owned()),
-                Matched::Existing { .. } => plan.updates.insert(c.to_owned()),
+                Matched::Create { .. } => {
+                    plan.creates.insert(c.to_owned());
+                }
+                Matched::Existing { stored, .. } => {
+                    if !differing(&r.schema, stored, &i.fields, &id_of).is_empty() {
+                        plan.updates.insert(c.to_owned());
+                    }
+                }
                 Matched::Failed(_) => continue,
-            };
-            if r.is_some_and(|r| r.schema.drafts()) {
+            }
+            if r.schema.drafts() {
                 plan.touched_drafts.insert(c.to_owned());
             }
             (plan.read_targets).extend(i.refs.iter().map(|r| r.collection.clone()));

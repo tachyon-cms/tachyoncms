@@ -1381,6 +1381,33 @@ mod preflight {
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_read_only_key_pushing_an_unchanged_folder_exits_0(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        sample(dir.path());
+        assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+        // Drafts read, nothing written: an unchanged document needs no update right.
+        let reader = support::key(&admin, &["*:read:drafts"]).await;
+
+        let before = writes(&pool).await;
+        for extra in [&[][..], &["--dry-run"]] {
+            let run = push(port, &reader, dir.path(), extra).await;
+            assert_eq!(run.code, Some(0), "{run:?}");
+            let lines = run.lines();
+            let (summary, rest) = lines.split_last().unwrap();
+            assert_eq!(rest.len(), 4, "{run:?}");
+            assert!(rest.iter().all(|l| l.starts_with("= ")), "{run:?}");
+            assert_eq!(
+                *summary, "pushed 4: 0 created, 0 updated, 4 unchanged, 0 failed",
+                "{run:?}"
+            );
+            assert!(run.stderr.is_empty(), "{run:?}");
+        }
+        assert_eq!(writes(&pool).await, before);
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn missing_rights_are_one_line_per_collection(pool: PgPool) {
         let (port, admin, _) = site(pool.clone()).await;
         let key = support::user_key(&admin, "editor", &["posts:read:drafts"]).await;
@@ -1403,6 +1430,21 @@ mod preflight {
             run.stderr,
             "posts: this key can't create, update or publish; give it posts:write and \
              posts:publish (or *:write and *:publish)\n",
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before);
+
+        // Two collections short: a line each, in order.
+        let key = support::key(&admin, &["posts:write", "authors:read"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+        put(dir.path(), "posts/new.md", "---\ntitle: New\n---\n");
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(2), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "authors: this key can't create; give it authors:write (or *:write)\n\
+             posts: this key can't publish; give it posts:publish (or *:publish)\n",
             "{run:?}"
         );
         assert_eq!(writes(&pool).await, before);
