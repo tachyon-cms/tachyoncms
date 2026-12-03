@@ -172,7 +172,8 @@ pub fn read_document(
     walk(
         remote.schema.data(),
         &mut input.fields,
-        "",
+        ("", ""),
+        (&remote.access, name),
         &mut input.refs,
         &mut errors,
     );
@@ -304,21 +305,29 @@ fn join(prefix: &str, name: &str) -> String {
 
 /// Reads the values in `obj` by their fields, at any depth: rich text strings become
 /// Markdown, links named by slug become `SlugRef`s, and `media:` uploads become ids.
+/// `(prefix, path)` is where `obj` is, with and without row indices (`rows.0`, `rows`);
+/// `(access, name)` the key's access entry and the collection's name. Below the top level
+/// (which `read_document` checks), keys go through `unread`: one that couldn't be read
+/// back would never be seen to change.
 fn walk(
     fields: &[Field],
     obj: &mut Map<String, Value>,
-    prefix: &str,
+    (prefix, path): (&str, &str),
+    (access, name): (&Value, &str),
     refs: &mut Vec<SlugRef>,
     errors: &mut Vec<String>,
 ) {
-    for f in data_fields(fields).iter() {
+    let fields = data_fields(fields);
+    for f in fields.iter() {
         let Some(v) = obj.get_mut(&f.name) else {
             continue;
         };
         let at = join(prefix, &f.name);
+        let p = join(path, &f.name);
         match (&f.kind, v) {
             (FieldKind::Group { fields }, Value::Object(inner)) => {
-                walk(fields, inner, &at, refs, errors)
+                unread(fields, inner, (&at, &p), &[], (access, name), errors);
+                walk(fields, inner, (&at, &p), (access, name), refs, errors)
             }
             (kind @ (FieldKind::Array { .. } | FieldKind::Blocks { .. }), Value::Array(rows)) => {
                 for (i, row) in rows.iter_mut().enumerate() {
@@ -331,7 +340,13 @@ fn walk(
                             .and_then(|b| kind.block(b))
                             .map_or(&[][..], |b| b.fields.as_slice()),
                     };
-                    walk(fields, inner, &format!("{at}.{i}"), refs, errors);
+                    let at = format!("{at}.{i}");
+                    let own = match kind {
+                        FieldKind::Blocks { .. } => tachyon_core::schema::BLOCK_ROW_KEYS,
+                        _ => &[],
+                    };
+                    unread(fields, inner, (&at, &p), own, (access, name), errors);
+                    walk(fields, inner, (&at, &p), (access, name), refs, errors);
                 }
             }
             (FieldKind::RichText { .. }, v @ Value::String(_)) => {
@@ -367,6 +382,33 @@ fn walk(
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Refuses each key of `obj`, a group or row inside the document at `(prefix, path)`, the
+/// schema doesn't name or the key can't read, as `read_document` does at the top level.
+/// `own` are the keys a row has besides its fields.
+fn unread(
+    fields: &[Field],
+    obj: &Map<String, Value>,
+    (prefix, path): (&str, &str),
+    own: &[&str],
+    (access, name): (&Value, &str),
+    errors: &mut Vec<String>,
+) {
+    let fields = data_fields(fields);
+    for k in obj.keys().filter(|k| !own.contains(&k.as_str())) {
+        let at = join(prefix, k);
+        // `/api/access` lists nested fields by path without row indices (`rows.text`)
+        let listed = access.get("fields").map(|a| &a[join(path, k)]);
+        match (fields.iter().any(|f| &f.name == k), listed) {
+            (true, None) => {}
+            (true, Some(a)) if a["read"] == true => {}
+            (false, None | Some(Value::Null)) => {
+                errors.push(format!("{} isn't a field of {name}", q(&at)))
+            }
+            _ => errors.push(format!("the key can't read {}", q(&at))),
         }
     }
 }
@@ -1154,7 +1196,7 @@ fn upload_by_id(to: &str, id: &Value) -> Option<richtext::UploadView> {
         height: None,
         alt: None,
         mime_type: String::new(),
-        filename: format!("{to}/{id}"),
+        filename: format!("{to}/{}", id.as_str()?),
         srcset: Vec::new(),
         sources: Vec::new(),
     })
@@ -1746,6 +1788,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nested_keys_are_checked_as_top_level_ones_are() {
+        let cards = json!({"slug": "cards", "fields": [
+            {"name": "meta", "type": "group", "fields": [{"name": "note", "type": "text"}]},
+            {"name": "rows", "type": "array", "fields": [{"name": "text", "type": "text"}]},
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "quote", "fields": [{"name": "text", "type": "text"}]},
+            ]},
+        ]});
+        let all = json!({"read": true, "create": true, "update": true});
+        // what the schema was pruned of, writable but unreadable
+        let hidden = json!({"read": false, "create": true, "update": true});
+        let access = json!({"read": true, "fields": {
+            "meta": all, "meta.note": all, "meta.secret": hidden,
+            "rows": all, "rows.text": all, "rows.hidden": hidden,
+            "layout": all, "layout.text": all,
+        }});
+        let site = Site {
+            collections: BTreeMap::from([("cards".to_owned(), remote(cards, access))]),
+            globals: BTreeMap::new(),
+            allow_id_on_create: false,
+        };
+        let read = |src: &str| read_document(&site, "cards", Path::new("cards/a.json"), src);
+        let ok = format!(
+            r#"{{"meta": {{"note": "n"}}, "rows": [{{"text": "a"}}],
+                "layout": [{{"id": "{ID}", "blockType": "quote", "text": "q"}}]}}"#
+        );
+        assert!(read(&ok).is_ok(), "{:?}", read(&ok));
+        let bad = r#"{"meta": {"note": "n", "titel": "x", "secret": "s"},
+            "rows": [{"text": "a"}, {"text": "b", "hidden": "h", "txet": "t"}],
+            "layout": [{"blockType": "quote", "text": "q", "blockName": "b"}]}"#;
+        let mut errors = read(bad).unwrap_err();
+        errors.sort();
+        assert_eq!(
+            errors,
+            [
+                "`layout.0.blockName` isn't a field of cards",
+                "`meta.titel` isn't a field of cards",
+                "`rows.1.txet` isn't a field of cards",
+                "the key can't read `meta.secret`",
+                "the key can't read `rows.1.hidden`",
+            ]
+        );
+        // front matter too
+        let errors = fails("posts", "posts/a.md", "---\nseo:\n  titel: x\n---\n");
+        assert_eq!(errors, ["`seo.titel` isn't a field of posts"]);
+    }
+
     mod differing {
         use super::*;
 
@@ -1760,10 +1850,13 @@ mod tests {
                 {"name": "seo", "type": "group", "fields": [
                     {"name": "title", "type": "text"},
                     {"name": "summary", "type": "text"},
+                    {"name": "body", "type": "richText"},
                 ]},
                 {"name": "rows", "type": "array", "fields": [
                     {"name": "text", "type": "text"},
                     {"name": "n", "type": "number"},
+                    {"name": "body", "type": "richText"},
+                    {"name": "at", "type": "date"},
                 ]},
                 {"name": "layout", "type": "blocks", "blocks": [
                     {"slug": "quote", "fields": [{"name": "text", "type": "text"}]},
@@ -1772,6 +1865,13 @@ mod tests {
                     {"slug": "callout", "fields": [
                         {"name": "note", "type": "text"},
                         {"name": "tone", "type": "text", "default": "info"},
+                    ]},
+                ]},
+                {"name": "extra", "type": "group", "fields": [
+                    {"type": "row", "fields": [
+                        {"type": "collapsible", "label": "More", "fields": [
+                            {"name": "note", "type": "richText"},
+                        ]},
                     ]},
                 ]},
             ]}))
@@ -1799,12 +1899,30 @@ mod tests {
                     {"id": B, "blockType": "quote", "text": "r"},
                 ],
             });
-            // `secret` isn't in the schema the key was shown: it can't be read back.
             let same = json!({
-                "rows": [{"text": "a", "n": 1.0}, {"text": "b", "n": 2, "secret": "s"}],
+                "rows": [{"text": "a", "n": 1.0}, {"text": "b", "n": 2}],
                 "layout": [{"blockType": "quote", "text": "q"}, {"blockType": "quote", "text": "r"}],
             });
             assert_eq!(diff(stored.clone(), same), Vec::<String>::new());
+            // A key the schema doesn't name couldn't be read back, so `differing` would
+            // pass it over: the reader refuses it first.
+            let site = Site {
+                collections: BTreeMap::from([(
+                    "posts".to_owned(),
+                    remote(
+                        serde_json::to_value(schema()).unwrap(),
+                        json!({"read": true}),
+                    ),
+                )]),
+                globals: BTreeMap::new(),
+                allow_id_on_create: false,
+            };
+            let src = r#"{"rows": [{"text": "a", "n": 1}, {"text": "b", "n": 2, "secret": "s"}]}"#;
+            let errors = read_document(&site, "posts", Path::new("posts/a.json"), src);
+            assert_eq!(
+                errors,
+                Err(vec!["`rows.1.secret` isn't a field of posts".into()])
+            );
             let changed = json!({"rows": [{"text": "a", "n": 1}, {"text": "c", "n": 2}]});
             assert_eq!(diff(stored.clone(), changed), ["rows"]);
             let more = json!({"rows": [{"text": "a", "n": 1}, {"text": "b", "n": 2}, {}]});
@@ -1889,6 +2007,58 @@ mod tests {
             assert_eq!(diff(stored.clone(), file(&other)), ["content"]);
             assert_eq!(diff(stored.clone(), file(":::nope\n")), ["content"]);
             assert_eq!(diff(json!({}), file(md)), ["content"]);
+        }
+
+        /// `md` as the server stores it in a plain rich text field, with an empty paragraph
+        /// Markdown can't say.
+        fn plain(md: &str) -> Value {
+            let field: Field =
+                serde_json::from_value(json!({"name": "b", "type": "richText"})).unwrap();
+            let mut doc = richtext::from_markdown(md, &field.kind).unwrap();
+            doc["content"]
+                .as_array_mut()
+                .unwrap()
+                .insert(1, json!({"type": "paragraph"}));
+            doc
+        }
+
+        fn file(md: &str) -> Value {
+            json!({"format": "markdown", "value": md})
+        }
+
+        const MD: &str = "Hello *there*.\n\nAgain.\n";
+
+        #[test]
+        fn markdown_in_a_group_compares_after_normalisation() {
+            let stored = json!({"seo": {"title": "t", "body": plain(MD)}});
+            let same = json!({"seo": {"body": file(MD)}});
+            assert_eq!(diff(stored.clone(), same), Vec::<String>::new());
+            let changed = json!({"seo": {"body": file("Bye.\n")}});
+            assert_eq!(diff(stored, changed), ["seo"]);
+        }
+
+        #[test]
+        fn markdown_and_dates_in_a_row_compare_as_stored() {
+            let stored = json!({"rows": [
+                {"text": "a", "body": plain(MD), "at": "2026-10-28T00:00:00.000Z"},
+            ]});
+            let row = |body: &str, at: &str| json!({"rows": [{"text": "a", "body": file(body), "at": at}]});
+            let same = row(MD, "2026-10-28T01:00:00+01:00");
+            assert_eq!(diff(stored.clone(), same), Vec::<String>::new());
+            let body = row("Bye.\n", "2026-10-28T00:00:00Z");
+            assert_eq!(diff(stored.clone(), body), ["rows"]);
+            let later = row(MD, "2026-10-28T00:00:01Z");
+            assert_eq!(diff(stored, later), ["rows"]);
+        }
+
+        #[test]
+        fn markdown_in_layout_fields_inside_a_group_is_read() {
+            // `note` sits in a collapsible in a row in a group: data_fields flattens them.
+            let stored = json!({"extra": {"note": plain(MD)}});
+            let same = json!({"extra": {"note": file(MD)}});
+            assert_eq!(diff(stored.clone(), same), Vec::<String>::new());
+            let changed = json!({"extra": {"note": file("Bye.\n")}});
+            assert_eq!(diff(stored, changed), ["extra"]);
         }
 
         #[test]
