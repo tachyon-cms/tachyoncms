@@ -27,7 +27,8 @@ pub(super) const ORDER: [&str; 6] = ["bold", "italic", "underline", "strike", "l
 /// table's first row is its header, and empty paragraphs go wherever a sibling sits
 /// beside them, a quote or item keeping one if that's all it holds (R39, R41). An upload
 /// node alone in a cell loses its fields (R39); among other blocks it's its text in `ctx`.
-/// Upload nodes the caller can't read are the caller's to drop first (R24).
+/// An upload the caller can't read (R24) is kept as a block, and alone in a cell, less
+/// its fields; among other blocks in a cell it's dropped, `ctx` giving it no text.
 pub fn markdown_normal(v: &Value, ctx: &RenderCtx) -> Value {
     let Value::Object(o) = v else {
         return match v {

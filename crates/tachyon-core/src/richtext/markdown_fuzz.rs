@@ -204,6 +204,25 @@ fn file(to: &str, v: &Value) -> Option<UploadView> {
     })
 }
 
+fn no_text(_: &str, _: &Value) -> Option<String> {
+    None
+}
+
+/// The slug of each of `DOCS`.
+fn slug(to: &str, v: &Value) -> Option<String> {
+    DOCS.iter()
+        .find(|d| d.0 == to && Some(d.1) == v.as_str())
+        .map(|d| d.2.to_owned())
+}
+
+/// The fuzz's render context: slugs from `DOCS`, files from `file`, nothing else.
+const CTX: RenderCtx<'static> = RenderCtx {
+    link_url: &no_text,
+    title: &no_text,
+    slug: &slug,
+    upload: &file,
+};
+
 fn text(r: &mut Rng) -> String {
     (0..1 + r.n(3)).map(|_| r.pick(FRAGS)).collect()
 }
@@ -503,18 +522,7 @@ fn strip_unreadable(v: &mut Value) {
 /// few that don't come back as `markdown_normal` says they should.
 fn run(seed: u64, cases: usize, make: impl Fn(&mut Rng, usize) -> Value) {
     let kind: FieldKind = field().kind;
-    let none = |_: &str, _: &Value| None;
-    let slug = |to: &str, v: &Value| {
-        DOCS.iter()
-            .find(|d| d.0 == to && Some(d.1) == v.as_str())
-            .map(|d| d.2.to_owned())
-    };
-    let ctx = RenderCtx {
-        link_url: &none,
-        title: &none,
-        slug: &slug,
-        upload: &file,
-    };
+    let ctx = CTX;
     let mut r = Rng(seed);
     let mut failures = Vec::new();
     for case in 0..cases {
@@ -714,13 +722,7 @@ fn markdown_image_input_fuzz() {
 /// Normalising twice changes nothing: the block fuzz's first 500 documents.
 #[test]
 fn markdown_normal_is_idempotent() {
-    let none = |_: &str, _: &Value| None;
-    let ctx = RenderCtx {
-        link_url: &none,
-        title: &none,
-        slug: &none,
-        upload: &file,
-    };
+    let ctx = CTX;
     let mut r = Rng(0x5dee_ce66_d1ce_4e5b);
     for _ in 0..500 {
         let doc = json!({"type": "doc", "content": blocks(&mut r, In::Root, 0, 4)});
