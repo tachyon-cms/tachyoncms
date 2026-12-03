@@ -1859,6 +1859,10 @@ async fn removing_upload_from_a_big_collection_runs_as_a_job(pool: PgPool) {
         Some(media(json!(true), json!({}))),
     )
     .await;
+    // An upload collection's hash indexes make its create a job too, at this limit.
+    let w = worker(&pool, &d).await;
+    until("the collection is made", async || !busy(&pool).await).await;
+    w.close().await;
     let res = upload(&app, "POST", "/api/media", Some(&png(4, 3)), "a.png", None).await;
     assert_eq!(res.status, 201, "{}", res.json);
     let file = files::get(&pool, held(&pool, &res.json["id"]).await)
