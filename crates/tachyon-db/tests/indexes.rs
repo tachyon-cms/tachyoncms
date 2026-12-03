@@ -398,7 +398,7 @@ async fn a_filterable_hash_field_gets_no_second_equality_index(pool: PgPool) {
         let name = index_name(c.id, "sha256", kind, ValueKind::Text);
         index_state(&pool, &name).await == Some(true)
     };
-    // The Filter pair serves equality on the published copy, or Equal does: never both.
+    // Holds because a built-in overrides a site's `filterable`, so a hash field never gets both.
     assert_eq!(has(IndexKind::Filter).await, filterable);
     assert_eq!(has(IndexKind::Equal).await, !filterable);
     assert!(has(IndexKind::EqualDraft).await);

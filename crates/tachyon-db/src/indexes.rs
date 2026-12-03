@@ -112,10 +112,7 @@ pub(crate) fn wanted_indexes(collection_id: Uuid, schema: &CollectionSchema) -> 
         }
         // `content push` finds an upload by hash on either copy, so both get an index.
         if schema.uploads().is_some() && HASHES.contains(&f.name.as_str()) {
-            // A filterable field's `Filter` index serves equality on this copy already.
-            if !f.filterable {
-                want(IndexKind::Equal, format!("ON documents (({expr})) {scope}"));
-            }
+            want(IndexKind::Equal, format!("ON documents (({expr})) {scope}"));
             if schema.drafts() {
                 let draft = field_expr_for(DocCopy::Draft, std::slice::from_ref(&f.name), value);
                 want(
