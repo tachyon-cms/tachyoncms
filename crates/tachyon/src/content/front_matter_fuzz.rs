@@ -97,10 +97,16 @@ const FRAGS: &[&str] = &[
     "12:30:00",
     "-7",
     "0",
+    "+0x",
+    "-0o",
+    "g",
+    "9",
 ];
 
+/// Mostly short; one in eight long enough for serde-saphyr to fold.
 fn string(r: &mut Rng) -> String {
-    (0..r.n(5)).map(|_| r.pick(FRAGS)).collect()
+    let n = if r.n(8) == 0 { 10 + r.n(51) } else { r.n(5) };
+    (0..n).map(|_| r.pick(FRAGS)).collect()
 }
 
 /// Integers and floats at the edges of what JSON and YAML write.
@@ -172,7 +178,17 @@ fn field(r: &mut Rng) -> (FieldKind, Value) {
             kind(json!({"type": "text", "hasMany": true})),
             (0..r.n(4)).map(|_| Value::from(string(r))).collect(),
         ),
-        2 => (kind(json!({"type": "number"})), or_null(r, number)),
+        // `write` doesn't know the kind, so a string must survive a number field too
+        2 => (
+            kind(json!({"type": "number"})),
+            or_null(r, |r| {
+                if r.n(4) == 0 {
+                    string(r).into()
+                } else {
+                    number(r)
+                }
+            }),
+        ),
         3 => (
             kind(json!({"type": "number", "hasMany": true})),
             (0..r.n(4)).map(|_| number(r)).collect(),

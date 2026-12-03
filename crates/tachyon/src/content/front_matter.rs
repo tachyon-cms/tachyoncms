@@ -88,6 +88,10 @@ pub fn split(src: &str) -> Result<Split<'_>, String> {
 /// Front matter for `fields`, in their order, between `---` fences. `split` and `typed`
 /// read each value back as it is here, whatever the field's kind (spec D4).
 pub fn write(fields: &[(&str, &Value)]) -> String {
+    if fields.is_empty() {
+        // serde-saphyr would write `{}`
+        return "---\n---\n".into();
+    }
     let map = Out::Map(fields.iter().map(|(k, v)| (*k, Out::Value(v))).collect());
     format!("---\n{}---\n", yaml(&map))
 }
@@ -459,6 +463,9 @@ mod tests {
             "2026-10-28",
             "1_000",
             "+0x1",
+            "+0x",
+            "-0o9",
+            "+0xg",
             "null",
             "",
         ] {
@@ -477,6 +484,12 @@ mod tests {
             write(&[("title", &json!("Hello world")), ("count", &json!(10))]),
             "---\ntitle: Hello world\ncount: 10\n---\n"
         );
+    }
+
+    #[test]
+    fn no_fields_write_an_empty_block() {
+        assert_eq!(write(&[]), "---\n---\n");
+        assert_eq!(split(&write(&[])).unwrap().front, Some(Vec::new()));
     }
 
     #[test]
