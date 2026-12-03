@@ -1,5 +1,6 @@
 //! Push: one local file read into the fields a document is written with (spec D4).
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -9,7 +10,8 @@ use tachyon_core::{is_slug, richtext, slugify};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
-use super::{Site, front_matter};
+use super::{Remote, Site, draft_param, front_matter};
+use crate::client::{self, Client, Failure, Fatal};
 
 /// What `users` (the auth collection) gets instead of a push (spec D3).
 pub const NO_USERS: &str = "users can't be pushed: passwords can't travel in files";
@@ -515,6 +517,397 @@ fn media(v: &mut Value, at: &str, to: &RelationTo, errors: &mut Vec<String>) {
         true => json!({"relationTo": collection, "value": id.to_string()}),
         false => id.to_string().into(),
     };
+}
+
+/// Which server document a file is (spec D5).
+#[derive(Debug)]
+pub enum Matched {
+    Existing {
+        id: Uuid,
+        /// As read: `depth=0`, the draft where the key reads drafts.
+        stored: Map<String, Value>,
+        updated_at: String,
+        status: String,
+        /// What to say about the match, like "matched by slug; its id here is …".
+        said: Option<String>,
+    },
+    Create {
+        /// Send the file's `id`: the server takes ids on create.
+        send_id: bool,
+        said: Option<String>,
+    },
+    Failed(String),
+}
+
+/// The longest URL a slug lookup sends (spec M8).
+const MAX_URL: usize = 4096;
+/// The most values the server takes in one `[in]`, and the most documents in a page.
+const MAX_IN: usize = 100;
+
+/// Matches each file to a server document, in D5's one order: its `id`, then its slug, else
+/// a create. Only reads: every file that can't be matched safely fails before any write.
+pub async fn match_all(client: &Client, site: &Site, inputs: &[Input]) -> Vec<Matched> {
+    let mut out = Vec::with_capacity(inputs.len());
+    // shortcut: one file at a time; run them concurrently if big pushes are slow
+    for input in inputs {
+        out.push(
+            match_one(client, site, input)
+                .await
+                .unwrap_or_else(Matched::Failed),
+        );
+    }
+    // Two files naming one document, by any step, both fail (spec D5).
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut twin: Vec<Option<usize>> = vec![None; inputs.len()];
+    for (n, (input, m)) in inputs.iter().zip(&out).enumerate() {
+        let c = &input.collection;
+        let keys: Vec<String> = match m {
+            Matched::Existing { .. } if c == "globals" => {
+                vec![format!("{c}:{}", input.slug.as_deref().unwrap_or_default())]
+            }
+            Matched::Existing { id, .. } => vec![format!("{c}/{id}")],
+            Matched::Create { .. } => (input.id.map(|id| format!("{c}/{id}")).into_iter())
+                .chain(input.slug.as_ref().map(|s| format!("{c}:{s}")))
+                .collect(),
+            Matched::Failed(_) => vec![],
+        };
+        for k in keys {
+            match seen.get(&k) {
+                Some(&first) => {
+                    twin[n] = Some(first);
+                    twin[first].get_or_insert(n);
+                }
+                None => {
+                    seen.insert(k, n);
+                }
+            }
+        }
+    }
+    for (n, other) in twin.into_iter().enumerate() {
+        if let Some(o) = other {
+            let file = inputs[o].file.to_string_lossy();
+            out[n] = Matched::Failed(format!("{} names the same document", q(&file)));
+        }
+    }
+    out
+}
+
+async fn match_one(client: &Client, site: &Site, input: &Input) -> Result<Matched, String> {
+    let c = input.collection.as_str();
+    if c == "globals" {
+        let name = input.slug.as_deref().unwrap_or_default();
+        let r = site
+            .globals
+            .get(name)
+            .ok_or("not a global the key can read")?;
+        let path = format!("api/globals/{}?depth=0{}", seg(name)?, draft_param(r));
+        let doc = find(client, &path).await?.ok_or("the global isn't there")?;
+        return existing(doc, None);
+    }
+    let r = (site.collections.get(c))
+        .ok_or_else(|| format!("{} isn't a collection you can read", q(c)))?;
+    let base = format!("api/{}", seg(c)?);
+
+    if let Some(id) = input.id {
+        let one = format!("{base}/{id}?depth=0");
+        let mut doc = find(client, &format!("{one}{}", draft_param(r))).await?;
+        // `readDrafts: conditional` hides some drafts outright; the published copy is still
+        // this document, and creating it again would be a second copy.
+        if doc.is_none() && r.drafts {
+            doc = find(client, &one).await?;
+        }
+        if let Some(doc) = doc {
+            return existing(doc, None);
+        }
+    }
+
+    if r.schema.upload.is_some() {
+        return Err(format!(
+            "{c} holds uploads, matched by their file from step 10 on"
+        ));
+    }
+    let Some(field) = r.schema.slug_field() else {
+        return match (input.id, site.allow_id_on_create) {
+            (Some(_), true) => Ok(Matched::Create {
+                send_id: true,
+                said: None,
+            }),
+            (Some(_), false) => Err(format!(
+                "this server doesn't take ids on create and {c} has no slug field; turn on allow_id_on_create, or add a slug field"
+            )),
+            (None, _) => Err(format!("add a slug field to {c}, or an `id`")),
+        };
+    };
+    // read_document always names a document in a slug collection
+    let slug = input.slug.as_deref().ok_or("the file names no slug")?;
+    let list = format!(
+        "{base}?where[{}][equals]={}&depth=0&limit=2",
+        field.name,
+        encode(slug)
+    );
+    match docs(client, &format!("{list}{}", draft_param(r)))
+        .await?
+        .as_slice()
+    {
+        [doc] => {
+            let found = doc["id"].as_str().unwrap_or_default();
+            let said = input
+                .id
+                .map(|_| format!("matched by slug; its id here is {found}"));
+            return existing(doc.clone(), said);
+        }
+        [a, b, ..] => {
+            return Err(format!(
+                "two documents here have the slug {slug}: {} and {}; push with `id:` to pick one",
+                a["id"].as_str().unwrap_or_default(),
+                b["id"].as_str().unwrap_or_default()
+            ));
+        }
+        [] => {}
+    }
+    // No draft has it: a published copy that does is a document whose draft was renamed.
+    if r.drafts
+        && let [doc, ..] = docs(client, &list).await?.as_slice()
+    {
+        let id = doc["id"].as_str().unwrap_or_default();
+        let draft = find(client, &format!("{base}/{}?depth=0&draft=true", seg(id)?)).await?;
+        let now = match draft.as_ref().and_then(|d| d[&field.name].as_str()) {
+            Some(s) => format!("is now {s}"),
+            None => "is hidden from this key".into(),
+        };
+        return Err(format!(
+            "published as {slug} on {id}, whose draft {now}; push with `id:` to pick it"
+        ));
+    }
+    let off = input.id.is_some() && !site.allow_id_on_create;
+    Ok(Matched::Create {
+        send_id: input.id.is_some() && site.allow_id_on_create,
+        said: off.then(|| "this server doesn't take ids on create".into()),
+    })
+}
+
+fn existing(doc: Value, said: Option<String>) -> Result<Matched, String> {
+    let Value::Object(stored) = doc else {
+        return Err("the server answered without a document".into());
+    };
+    let text = |k: &str| {
+        stored
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    // a global never saved has no id yet
+    let id = Uuid::try_parse(&text("id")).unwrap_or_default();
+    Ok(Matched::Existing {
+        id,
+        updated_at: text("updatedAt"),
+        status: text("status"),
+        stored,
+        said,
+    })
+}
+
+fn seg(s: &str) -> Result<&str, String> {
+    client::segment(s).map_err(|Fatal(why)| why)
+}
+
+fn encode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// GETs `path`: the answer, or `None` on a 404.
+async fn find(client: &Client, path: &str) -> Result<Option<Value>, String> {
+    match client.get_json(path).await {
+        Ok(v) => Ok(Some(v)),
+        Err(Failure::Status { status: 404, .. }) => Ok(None),
+        Err(e) => Err(failed(path, e)),
+    }
+}
+
+/// GETs the list at `path`: its `docs`, every page of them.
+async fn docs(client: &Client, path: &str) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for page in 1.. {
+        let at = format!("{path}&page={page}");
+        let mut v = client.get_json(&at).await.map_err(|e| failed(&at, e))?;
+        let Value::Array(found) = v["docs"].take() else {
+            return Err(failed(
+                &at,
+                Failure::Status {
+                    status: 200,
+                    body: "no docs".into(),
+                },
+            ));
+        };
+        out.extend(found);
+        if v["hasNextPage"] != true {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// A failed GET, as a file's error: the server's words escaped, since they're untrusted.
+fn failed(path: &str, e: Failure) -> String {
+    match e {
+        Failure::Stopped(Fatal(why)) => why,
+        Failure::Status { status, body } => {
+            let why = body["detail"]
+                .as_str()
+                .or(body["title"].as_str())
+                .or(body.as_str());
+            format!(
+                "GET /{} answered {status}{}",
+                path.split('?').next().unwrap_or_default(),
+                why.map(|w| format!(": {}", w.escape_debug()))
+                    .unwrap_or_default()
+            )
+        }
+    }
+}
+
+/// Puts each front matter `SlugRef`'s id in its place, and checks every one, rich text's
+/// too, is a document here or one this run creates (`created`, as collection and slug).
+/// Returns each file's failure, and every slug found as collection and slug to id.
+/// Lookups are `[in]` lists, as many slugs a request as fit in 4 KB of URL (spec M8).
+pub async fn resolve_refs(
+    client: &Client,
+    site: &Site,
+    inputs: &mut [Input],
+    created: &HashSet<(String, String)>,
+) -> (Vec<Option<String>>, HashMap<(String, String), String>) {
+    let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for r in inputs.iter().flat_map(|i| &i.refs) {
+        wanted.entry(&r.collection).or_default().insert(&r.slug);
+    }
+    // collection and slug to every id it names; or why the collection couldn't be read
+    let mut found: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+    let mut broken: HashMap<String, String> = HashMap::new();
+    for (c, slugs) in wanted {
+        // A collection the key can't read has no documents it can link.
+        let Some(r) = site.collections.get(c) else {
+            continue;
+        };
+        match lookup(client, c, r, slugs).await {
+            Ok(ids) => {
+                for (slug, id) in ids {
+                    found.entry((c.to_owned(), slug)).or_default().insert(id);
+                }
+            }
+            Err(why) => {
+                broken.insert(c.to_owned(), why);
+            }
+        }
+    }
+
+    let mut failures = Vec::with_capacity(inputs.len());
+    for input in inputs.iter_mut() {
+        let Input { refs, fields, .. } = input;
+        let mut why = Vec::new();
+        for r in refs.iter() {
+            let place = match r.line {
+                Some(l) => format!("{}: line {l}", r.at),
+                None => r.at.clone(),
+            };
+            let named = q(&format!("{}/{}", r.collection, r.slug));
+            let key = (r.collection.clone(), r.slug.clone());
+            match (broken.get(&r.collection), found.get(&key)) {
+                (Some(e), _) => why.push(format!("{place}: {e}")),
+                (_, Some(ids)) if ids.len() > 1 => {
+                    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    why.push(format!(
+                        "{place}: {named} names {} documents here ({}); link by {{id}}",
+                        ids.len(),
+                        ids.join(", ")
+                    ))
+                }
+                (_, Some(ids)) => {
+                    if !r.rich
+                        && let Some(v) = value_at(fields, &r.at)
+                    {
+                        *v = ids.first().cloned().unwrap_or_default().into();
+                    }
+                }
+                _ if created.contains(&key) => {}
+                _ => why.push(format!("{place}: {named} isn't a document you can read")),
+            }
+        }
+        failures.push((!why.is_empty()).then(|| why.join("; ")));
+    }
+    let ids = found
+        .into_iter()
+        .filter(|(_, ids)| ids.len() == 1)
+        .filter_map(|(k, ids)| Some((k, ids.into_iter().next()?)))
+        .collect();
+    (failures, ids)
+}
+
+/// The value at `at` (`author`, `related.1`, `editor.value`) in `fields`.
+fn value_at<'a>(fields: &'a mut Map<String, Value>, at: &str) -> Option<&'a mut Value> {
+    let (head, rest) = at.split_once('.').unwrap_or((at, ""));
+    let v = fields.get_mut(head)?;
+    match rest {
+        "" => Some(v),
+        // field names hold no `.`, `/` or `~` (they start with a letter, then letters, digits, _)
+        rest => v.pointer_mut(&format!("/{}", rest.replace('.', "/"))),
+    }
+}
+
+/// The ids of `slugs` in `c`: drafts first where the key reads them, then published copies
+/// for the rest, since `readDrafts: conditional` hides some drafts outright.
+async fn lookup(
+    client: &Client,
+    c: &str,
+    r: &Remote,
+    slugs: BTreeSet<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    let Some(field) = r.schema.slug_field() else {
+        return Err(format!("{c} has no slug field; link to it by {{id}}"));
+    };
+    let mut out = Vec::new();
+    let mut left: Vec<&str> = slugs.into_iter().collect();
+    let passes: &[&str] = if r.drafts {
+        &["&draft=true", ""]
+    } else {
+        &[""]
+    };
+    for draft in passes {
+        let head = format!(
+            "api/{}?depth=0&limit={MAX_IN}{draft}&where[{}][in]=",
+            seg(c)?,
+            field.name
+        );
+        // Room left for the slugs, with `&page=` and six digits on the end.
+        let room = MAX_URL.saturating_sub(client.base.as_str().len() + head.len() + 12);
+        let mut batch = String::new();
+        let mut count = 0;
+        let mut batches = Vec::new();
+        for s in &left {
+            let e = encode(s);
+            if count > 0 && (count == MAX_IN || batch.len() + 1 + e.len() > room) {
+                batches.push(std::mem::take(&mut batch));
+                count = 0;
+            }
+            if count > 0 {
+                batch.push(',');
+            }
+            batch.push_str(&e);
+            count += 1;
+        }
+        if count > 0 {
+            batches.push(batch);
+        }
+        for b in batches {
+            for doc in docs(client, &format!("{head}{b}")).await? {
+                if let (Some(slug), Some(id)) = (doc[&field.name].as_str(), doc["id"].as_str()) {
+                    out.push((slug.to_owned(), id.to_owned()));
+                }
+            }
+        }
+        left.retain(|s| !out.iter().any(|(f, _)| f == s));
+    }
+    Ok(out)
 }
 
 /// JSON whose objects may not repeat a key, at any depth: serde_json keeps the last one,
@@ -1101,5 +1494,455 @@ mod tests {
             input.fields["content"]["value"],
             "See\n[intro](doc:posts/intro).\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod matching {
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::{Arc, Mutex};
+
+    use reqwest::Method;
+    use serde::Deserialize;
+    use serde_json::json;
+    use tachyon_core::CollectionSchema;
+
+    use super::*;
+    use crate::client::{self, Client};
+    use crate::content::{Remote, load_site, support};
+
+    /// A client for `key` on the server at `port`, and the site it sees.
+    async fn connect(port: u16, key: &str) -> (Client, Site) {
+        let base = client::server_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let client = client::connect(base, key).unwrap();
+        let access = client.first_contact().await.unwrap();
+        let site = load_site(&client, access).await.unwrap();
+        (client, site)
+    }
+
+    fn input(site: &Site, collection: &str, file: &str, src: &str) -> Input {
+        read_document(site, collection, Path::new(file), src).unwrap()
+    }
+
+    /// Creates a document in `collection` as the Admin: its id.
+    async fn make(admin: &support::Admin, collection: &str, body: Value) -> String {
+        let (status, res) = admin
+            .send(Method::POST, &format!("/api/{collection}"), Some(body))
+            .await;
+        assert_eq!(status, 201, "{res}");
+        res["id"].as_str().unwrap().to_owned()
+    }
+
+    /// A new Editor's API key with `scopes`.
+    async fn editor_key(admin: &support::Admin, scopes: &[&str]) -> String {
+        let (email, password) = ("ed@example.com", support::PASSWORD);
+        let ed = json!({"email": email, "name": "Ed", "password": password, "role": "editor"});
+        let (status, res) = admin.send(Method::POST, "/api/users", Some(ed)).await;
+        assert_eq!(status, 201, "{res}");
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let login = json!({"email": email, "password": password, "bearer": true});
+        let res: Value = http
+            .post(format!("{}/api/auth/login", admin.base))
+            .json(&login)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = res["token"].as_str().unwrap();
+        let res: Value = http
+            .post(format!("{}/api/auth/keys", admin.base))
+            .bearer_auth(token)
+            .json(&json!({"name": "push", "scopes": scopes}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        res["key"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{res}"))
+            .to_owned()
+    }
+
+    fn existing(m: &Matched) -> (String, &Map<String, Value>, &str, Option<&str>) {
+        match m {
+            Matched::Existing {
+                id,
+                stored,
+                status,
+                said,
+                updated_at,
+            } => {
+                assert!(!updated_at.is_empty(), "{stored:?}");
+                (id.to_string(), stored, status, said.as_deref())
+            }
+            other => panic!("not matched: {other:?}"),
+        }
+    }
+
+    fn failed(m: &Matched) -> &str {
+        match m {
+            Matched::Failed(why) => why,
+            other => panic!("didn't fail: {other:?}"),
+        }
+    }
+
+    async fn posts(admin: &support::Admin) {
+        let schema = json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "slug", "type": "slug"},
+        ]});
+        support::apply_schema(admin, schema).await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn id_then_slug_then_create(pool: sqlx::PgPool) {
+        let (port, admin) = support::serve(pool).await;
+        posts(&admin).await;
+        // Drafts read only where the title is open: the rest are found by their published copy.
+        let notes = json!({"slug": "notes", "versions": {"drafts": true},
+            "access": {"readDrafts": {"title": "open"}},
+            "fields": [{"name": "title", "type": "text"}, {"name": "slug", "type": "slug"}]});
+        support::apply_schema(&admin, notes).await;
+        let site_schema = json!({"slug": "site", "kind": "global",
+            "fields": [{"name": "title", "type": "text"}]});
+        support::apply_schema(&admin, site_schema).await;
+        let first = make(&admin, "posts", json!({"title": "One", "slug": "first"})).await;
+        let second = make(&admin, "posts", json!({"title": "Two", "slug": "second"})).await;
+        let hidden = make(&admin, "notes", json!({"title": "shut", "slug": "hidden"})).await;
+        let (status, res) = admin
+            .send(Method::POST, &format!("/api/notes/{hidden}/publish"), None)
+            .await;
+        assert_eq!(status, 200, "{res}");
+        let (status, res) = admin
+            .send(
+                Method::PATCH,
+                "/api/globals/site",
+                Some(json!({"title": "S"})),
+            )
+            .await;
+        assert_eq!(status, 200, "{res}");
+        // An Admin reads every draft: the condition binds an Editor.
+        let key = editor_key(
+            &admin,
+            &["posts:read:drafts", "notes:read:drafts", "site:read"],
+        )
+        .await;
+        let (client, site) = connect(port, &key).await;
+        assert_eq!(
+            site.collections["notes"].access["readDrafts"],
+            "conditional"
+        );
+
+        let stray = Uuid::now_v7();
+        let inputs = [
+            input(
+                &site,
+                "posts",
+                "posts/first.md",
+                &format!("---\nid: {first}\n---\n"),
+            ),
+            input(
+                &site,
+                "posts",
+                "posts/second.md",
+                &format!("---\nid: {stray}\n---\n"),
+            ),
+            input(&site, "posts", "posts/third.md", "---\ntitle: Three\n---\n"),
+            input(
+                &site,
+                "posts",
+                "posts/fourth.md",
+                &format!("---\nid: {}\n---\n", Uuid::now_v7()),
+            ),
+            input(
+                &site,
+                "notes",
+                "notes/other.md",
+                &format!("---\nid: {hidden}\n---\n"),
+            ),
+            input(&site, "globals", "globals/site.md", "---\ntitle: T\n---\n"),
+        ];
+        let found = match_all(&client, &site, &inputs).await;
+
+        let (id, stored, status, said) = existing(&found[0]);
+        assert_eq!((id.as_str(), status, said), (first.as_str(), "draft", None));
+        assert_eq!(stored["title"], "One");
+        let (id, _, _, said) = existing(&found[1]);
+        assert_eq!(id, second);
+        let by_slug = format!("matched by slug; its id here is {second}");
+        assert_eq!(said, Some(by_slug.as_str()));
+        assert!(
+            matches!(
+                found[2],
+                Matched::Create {
+                    send_id: false,
+                    said: None
+                }
+            ),
+            "{:?}",
+            found[2]
+        );
+        match &found[3] {
+            Matched::Create {
+                send_id: false,
+                said: Some(s),
+            } => {
+                assert_eq!(s, "this server doesn't take ids on create")
+            }
+            other => panic!("{other:?}"),
+        }
+        // Its draft is hidden from the key, but it's this document all the same.
+        let (id, stored, status, _) = existing(&found[4]);
+        assert_eq!((id.as_str(), status), (hidden.as_str(), "published"));
+        assert_eq!(stored["slug"], "hidden");
+        let (_, stored, _, _) = existing(&found[5]);
+        assert_eq!(stored["title"], "S");
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_renamed_draft_fails_naming_the_published_slug(pool: sqlx::PgPool) {
+        let (port, admin) = support::serve(pool).await;
+        posts(&admin).await;
+        let id = make(
+            &admin,
+            "posts",
+            json!({"title": "Hi", "slug": "hello-world"}),
+        )
+        .await;
+        let (status, res) = admin
+            .send(Method::POST, &format!("/api/posts/{id}/publish"), None)
+            .await;
+        assert_eq!(status, 200, "{res}");
+        let rename = json!({"slug": "hello-there"});
+        let (status, res) = admin
+            .send(Method::PATCH, &format!("/api/posts/{id}"), Some(rename))
+            .await;
+        assert_eq!(status, 200, "{res}");
+        let key = support::key(&admin, &["posts:read:drafts"]).await;
+        let (client, site) = connect(port, &key).await;
+
+        let inputs = [input(
+            &site,
+            "posts",
+            "posts/hello-world.md",
+            "---\ntitle: Hi\n---\n",
+        )];
+        let found = match_all(&client, &site, &inputs).await;
+        assert_eq!(
+            failed(&found[0]),
+            format!(
+                "published as hello-world on {id}, whose draft is now hello-there; push with `id:` to pick it"
+            )
+        );
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn two_drafts_sharing_a_slug_fail_naming_both(pool: sqlx::PgPool) {
+        let (port, admin) = support::serve(pool).await;
+        posts(&admin).await;
+        let a = make(&admin, "posts", json!({"title": "A", "slug": "twin"})).await;
+        let b = make(&admin, "posts", json!({"title": "B", "slug": "twin"})).await;
+        let key = support::key(&admin, &["posts:read:drafts"]).await;
+        let (client, site) = connect(port, &key).await;
+
+        let found = match_all(
+            &client,
+            &site,
+            &[input(&site, "posts", "posts/twin.md", "")],
+        )
+        .await;
+        let why = failed(&found[0]);
+        assert!(why.contains(&a) && why.contains(&b), "{why}");
+        assert!(
+            why.starts_with("two documents here have the slug twin"),
+            "{why}"
+        );
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn two_files_naming_one_document_both_fail(pool: sqlx::PgPool) {
+        let (port, admin) = support::serve(pool).await;
+        posts(&admin).await;
+        let id = make(&admin, "posts", json!({"title": "A", "slug": "a"})).await;
+        let key = support::key(&admin, &["posts:read:drafts"]).await;
+        let (client, site) = connect(port, &key).await;
+
+        let inputs = [
+            // One by slug, one by id: the same document.
+            input(&site, "posts", "posts/a.md", ""),
+            input(
+                &site,
+                "posts",
+                "posts/b.md",
+                &format!("---\nid: {id}\n---\n"),
+            ),
+            // Two new files with one slug would make it twice.
+            input(&site, "posts", "posts/c.md", "---\nslug: new\n---\n"),
+            input(&site, "posts", "posts/new.md", ""),
+            input(&site, "posts", "posts/d.md", ""),
+        ];
+        let found = match_all(&client, &site, &inputs).await;
+        assert_eq!(failed(&found[0]), "`posts/b.md` names the same document");
+        assert_eq!(failed(&found[1]), "`posts/a.md` names the same document");
+        assert_eq!(failed(&found[2]), "`posts/new.md` names the same document");
+        assert_eq!(failed(&found[3]), "`posts/c.md` names the same document");
+        assert!(matches!(found[4], Matched::Create { .. }), "{:?}", found[4]);
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_id_only_collection_fails_before_any_write_when_ids_are_off(pool: sqlx::PgPool) {
+        let (port, admin) = support::serve(pool).await;
+        let shelves = json!({"slug": "shelves", "fields": [{"name": "title", "type": "text"}]});
+        support::apply_schema(&admin, shelves).await;
+        let key = support::key(&admin, &["shelves:read", "shelves:write"]).await;
+        let (client, site) = connect(port, &key).await;
+        assert!(!site.allow_id_on_create);
+
+        let id = Uuid::now_v7();
+        let inputs = [
+            input(
+                &site,
+                "shelves",
+                "shelves/x.json",
+                &format!(r#"{{"id": "{id}"}}"#),
+            ),
+            input(&site, "shelves", "shelves/y.json", r#"{"title": "Y"}"#),
+        ];
+        let found = match_all(&client, &site, &inputs).await;
+        assert_eq!(
+            failed(&found[0]),
+            "this server doesn't take ids on create and shelves has no slug field; turn on allow_id_on_create, or add a slug field"
+        );
+        assert_eq!(failed(&found[1]), "add a slug field to shelves, or an `id`");
+        let (_, res) = admin.send(Method::GET, "/api/shelves", None).await;
+        assert_eq!(res["docs"], json!([]), "no document was made");
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn refs_become_ids_and_a_missing_one_fails_its_file(pool: sqlx::PgPool) {
+        let (port, admin) = support::serve(pool).await;
+        let authors = json!({"slug": "authors", "fields": [
+            {"name": "name", "type": "text"}, {"name": "slug", "type": "slug"}]});
+        support::apply_schema(&admin, authors).await;
+        let posts = json!({"slug": "posts", "fields": [
+            {"name": "slug", "type": "slug"},
+            {"name": "author", "type": "relationship", "relationTo": "authors"},
+            {"name": "editor", "type": "relationship", "relationTo": ["authors", "posts"]},
+            {"name": "content", "type": "richText", "relationTo": ["posts"]},
+        ]});
+        support::apply_schema(&admin, posts).await;
+        let ann = make(&admin, "authors", json!({"name": "Ann", "slug": "ann"})).await;
+        let key = support::key(&admin, &["posts:read", "authors:read"]).await;
+        let (client, site) = connect(port, &key).await;
+
+        let ok = "---\nauthor: ann\neditor: authors/ann\n---\nSee [later](doc:posts/later).\n";
+        let mut inputs = [
+            input(&site, "posts", "posts/a.md", ok),
+            input(
+                &site,
+                "posts",
+                "posts/b.md",
+                "---\nauthor: nope\n---\n[x](doc:posts/gone)\n",
+            ),
+        ];
+        let created = HashSet::from([("posts".to_owned(), "later".to_owned())]);
+        let (failed, ids) = resolve_refs(&client, &site, &mut inputs, &created).await;
+        assert_eq!(failed[0], None);
+        assert_eq!(inputs[0].fields["author"], ann.as_str());
+        assert_eq!(
+            inputs[0].fields["editor"],
+            json!({"relationTo": "authors", "value": ann})
+        );
+        // Rich text stays Markdown: the server resolves its links.
+        assert_eq!(inputs[0].fields["content"]["format"], "markdown");
+        assert_eq!(
+            failed[1].as_deref(),
+            Some(
+                "author: `authors/nope` isn't a document you can read; \
+                 content: line 4: `posts/gone` isn't a document you can read"
+            )
+        );
+        assert_eq!(
+            ids.get(&("authors".to_owned(), "ann".to_owned())),
+            Some(&ann)
+        );
+    }
+
+    #[tokio::test]
+    async fn slug_lookups_stay_under_4kb() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let log = log.clone();
+            async move {
+                log.lock().unwrap().push(uri.to_string());
+                axum::Json(json!({"docs": [], "hasNextPage": false}))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}/");
+        let client = client::connect(client::server_url(&base).unwrap(), "k").unwrap();
+
+        let schema = json!({"slug": "posts", "fields": [
+            {"name": "slug", "type": "slug"},
+            {"name": "related", "type": "relationship", "relationTo": "posts", "hasMany": true}]});
+        let posts = Remote {
+            schema: CollectionSchema::deserialize(&schema).unwrap(),
+            drafts: false,
+            access: json!({"read": true}),
+        };
+        let site = Site {
+            collections: BTreeMap::from([("posts".to_owned(), posts)]),
+            globals: BTreeMap::new(),
+            allow_id_on_create: false,
+        };
+        // Long slugs, some needing percent-encoding, so the URL is what splits them.
+        let slugs: Vec<String> = (0..300)
+            .map(|n| format!("café-{n:03}-{}", "x".repeat(80)))
+            .collect();
+        let mut input = input(
+            &site,
+            "posts",
+            "posts/a.json",
+            &json!({"related": slugs}).to_string(),
+        );
+        assert_eq!(input.refs.len(), 300);
+        resolve_refs(
+            &client,
+            &site,
+            std::slice::from_mut(&mut input),
+            &HashSet::new(),
+        )
+        .await;
+
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() >= 8, "{} requests", seen.len());
+        let mut asked = Vec::new();
+        for uri in seen.iter() {
+            let url = format!("http://{addr}{uri}");
+            assert!(url.len() <= 4096, "{} bytes", url.len());
+            let list = url
+                .split("[in]=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap();
+            asked.extend(list.split(',').map(|s| {
+                url::form_urlencoded::parse(format!("s={s}").as_bytes())
+                    .next()
+                    .unwrap()
+                    .1
+                    .into_owned()
+            }));
+        }
+        asked.sort();
+        assert_eq!(asked, slugs);
     }
 }
