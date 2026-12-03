@@ -107,6 +107,18 @@ async fn off_a_sent_id_is_ignored(pool: PgPool) {
     let user = Uuid::new_v4();
     let body = json!({"id": user, "email": "e@example.com", "name": "Eve", "password": PASSWORD});
     assert_ne!(id_of(&post(&app, "/api/users", body).await), user);
+    let file = Uuid::new_v4();
+    let payload = json!({"id": file, "alt": "grey"});
+    let res = upload(
+        &app,
+        "POST",
+        "/api/media",
+        Some(&png(2, 2)),
+        "a.png",
+        Some(&payload),
+    )
+    .await;
+    assert_ne!(id_of(&res), file);
     // A PATCH still checks it against the document's own.
     let res = send(
         &app,
@@ -354,7 +366,30 @@ async fn every_taken_case_has_the_same_body(pool: PgPool) {
         assert_eq!(send(&app, "DELETE", &uri, None).await.status, 204);
     }
     let global = collection_id(&pool, "settings").await;
-    let ids = [live, trashed, purged, global, Uuid::nil(), Uuid::max()];
+    // Live in another collection, and retired when its collection went.
+    for slug in ["spare", "gone"] {
+        let schema = json!({"slug": slug, "fields": [{"name": "x", "type": "text"}]});
+        assert_eq!(
+            post(&app, "/api/admin/collections", schema).await.status,
+            201
+        );
+    }
+    let elsewhere = id_of(&post(&app, "/api/spare", json!({"x": "y"})).await);
+    let cascaded = id_of(&post(&app, "/api/gone", json!({"x": "y"})).await);
+    sqlx::query("DELETE FROM collections WHERE slug = 'gone'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ids = [
+        live,
+        trashed,
+        purged,
+        global,
+        Uuid::nil(),
+        Uuid::max(),
+        elsewhere,
+        cascaded,
+    ];
     let mut bodies = Vec::new();
     for id in ids {
         let res = create_post(&app, Some(id)).await;

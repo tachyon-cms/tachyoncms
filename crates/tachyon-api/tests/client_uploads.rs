@@ -2409,3 +2409,45 @@ async fn a_claimed_jpeg_with_exif_is_hashed_as_stored(pool: PgPool) {
     assert_eq!(row.sha256.as_deref(), Some(&*sha(&jpeg)));
     assert_eq!(row.stored_sha256.as_deref(), Some(&*sha(&kept)));
 }
+
+/// A create claiming a client's upload under an id that's taken gives the file up, as any
+/// refused claim does.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_claimed_upload_with_a_taken_id_is_given_up(pool: PgPool) {
+    let d = dirs();
+    let options = Options {
+        allow_id_on_create: true,
+        ..options(&d, 0)
+    };
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "setup: {}", res.json);
+    let app = signed_in(app, ADMIN).await;
+    collection(&app, "media", json!({})).await;
+    let me = send(&app, "GET", "/api/auth/me", None).await.json["id"].clone();
+    let image = png(3, 2);
+    let res = instructions(&app, "media", "a.png", "image/png", image.len() as u64).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let file = put_to(&d.bucket, &res.json, &image);
+    let res = call(&app, "POST", "/api/media", json!({"id": me, "file": file})).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "that id is taken; leave `id` out to get a new one"
+    );
+    let rows = file_states(&pool, "media").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "gone", "{rows:?}");
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = $1 AND state = 'queued' AND payload->>'file' = $2",
+    )
+    .bind(CLEANUP)
+    .bind(rows[0].0.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 1);
+}
