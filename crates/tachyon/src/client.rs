@@ -989,6 +989,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_download_from_an_unreachable_server_stops_the_run() {
+        // A port nothing listens on any more.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let c = client(server_url(&format!("http://127.0.0.1:{port}")).unwrap());
+        let mut sink = Vec::new();
+        match c.download("api/media/file/card.png", 10, &mut sink).await {
+            Err(Lost::Stop(Fatal(why))) => {
+                assert!(
+                    why.starts_with(&format!("couldn't reach http://127.0.0.1:{port}: ")),
+                    "{why}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(sink.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_reply_cut_off_says_the_server_stopped_answering() {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
