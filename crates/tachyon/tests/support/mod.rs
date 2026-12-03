@@ -1,6 +1,7 @@
 //! A TachyonCMS server in this process, on a `sqlx::test` database, for the client
 //! commands' tests. Integration tests take it with `mod support;`; the binary's own tests
-//! with `#[path = "../../tests/support/mod.rs"]`.
+//! with `#[path = "../../tests/support/mod.rs"]`. Callers pass
+//! `#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]`.
 #![allow(dead_code)] // each test uses a different subset of these helpers
 
 use reqwest::Method;

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::Value;
-use tachyon_core::{CollectionKind, CollectionSchema};
+use tachyon_core::CollectionSchema;
 
 use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal};
 
@@ -104,17 +104,28 @@ pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
         allow_id_on_create: access["allowIDOnCreate"] == true,
     };
     for doc in docs {
-        let schema = CollectionSchema::deserialize(&doc["schema"])
-            .map_err(|e| Fatal(format!("couldn't read a schema the server sent: {e}")))?;
-        let (to, kind) = match schema.kind {
-            CollectionKind::Collection => (&mut site.collections, "collections"),
-            CollectionKind::Global => (&mut site.globals, "globals"),
-            CollectionKind::Block => continue,
+        let raw = &doc["schema"];
+        // Picked on the raw JSON, so a schema this client can't read stops the run only
+        // when the key can see it.
+        let (to, kind) = match raw["kind"].as_str().unwrap_or("collection") {
+            "collection" => (&mut site.collections, "collections"),
+            "global" => (&mut site.globals, "globals"),
+            _ => continue,
         };
-        // A schema the key can read but `/api/access` leaves out allows it nothing.
-        let Some(access) = access[kind].get(&schema.slug) else {
+        let Some(slug) = raw["slug"].as_str() else {
             continue;
         };
+        // A schema the key can read but `/api/access` leaves out allows it nothing.
+        let Some(access) = access[kind].get(slug) else {
+            continue;
+        };
+        let schema = CollectionSchema::deserialize(raw).map_err(|e| {
+            Fatal(format!(
+                "couldn't read the schema of {}: {}",
+                slug.escape_debug(),
+                e.to_string().escape_debug()
+            ))
+        })?;
         let drafts = schema.drafts()
             && !matches!(access.get("readDrafts"), None | Some(&Value::Bool(false)));
         to.insert(
@@ -197,5 +208,54 @@ mod tests {
         assert_eq!(site.collections["notes"].schema.fields.len(), 2);
         assert_eq!(draft_param(&site.globals["settings"]), "");
         assert!(!site.allow_id_on_create);
+    }
+
+    /// A stub answering `/api/admin/collections` with `docs`: a client to it.
+    async fn schemas_stub(docs: Value) -> Client {
+        let app = axum::Router::new().route(
+            "/api/admin/collections",
+            axum::routing::get(move || async move { axum::Json(json!({"docs": docs})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        client::connect(client::server_url(&format!("http://{addr}")).unwrap(), "k").unwrap()
+    }
+
+    fn drafted(slug: &str) -> Value {
+        json!({"schema": {"slug": slug, "versions": {"drafts": true},
+            "fields": [{"name": "title", "type": "text"}]}})
+    }
+
+    #[tokio::test]
+    async fn conditional_drafts_are_read_as_drafts() {
+        let client = schemas_stub(json!([drafted("a"), drafted("b"), drafted("c")])).await;
+        let access = json!({"globals": {}, "collections": {
+            "a": {"read": true, "readDrafts": "conditional"},
+            "b": {"read": true, "readDrafts": false},
+            "c": {"read": true},
+        }});
+        let site = load_site(&client, access).await.unwrap();
+        assert_eq!(draft_param(&site.collections["a"]), "&draft=true");
+        assert_eq!(draft_param(&site.collections["b"]), "");
+        assert_eq!(draft_param(&site.collections["c"]), "");
+    }
+
+    #[tokio::test]
+    async fn a_schema_the_key_cant_see_is_never_parsed() {
+        let bad =
+            json!({"schema": {"slug": "secrets\n", "fields": [{"name": "x", "type": "hologram"}]}});
+        let client = schemas_stub(json!([drafted("posts"), bad])).await;
+        let mut access = json!({"globals": {}, "collections": {"posts": {"read": true}}});
+        let site = load_site(&client, access.clone()).await.unwrap();
+        assert_eq!(site.collections.keys().collect::<Vec<_>>(), ["posts"]);
+
+        // Seen, it stops the run, naming it with its control character escaped.
+        access["collections"]["secrets\n"] = json!({"read": true});
+        let Err(Fatal(why)) = load_site(&client, access).await else {
+            panic!("an unreadable schema the key can see was let through");
+        };
+        assert!(why.contains("schema of secrets\\n: "), "{why}");
+        assert!(!why.contains('\n'), "{why}");
     }
 }
