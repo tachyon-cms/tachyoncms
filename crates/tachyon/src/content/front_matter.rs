@@ -82,7 +82,7 @@ fn parse(yaml: &str) -> Result<Vec<(String, Fm)>, String> {
         merge_keys: MergeKeyPolicy::Error,
         reject_unsupported_tags: true,
         strict_booleans: true,
-        // `.inf` and `.nan` arrive as text, and `typed` refuses them by name
+        // non-finite floats reach the visitor, which takes their text from the source
         non_finite_float_policy: NonFiniteFloatPolicy::PassThrough,
         alias_limits: serde_saphyr::alias_limits! {
             max_total_replayed_events: 0,
@@ -116,9 +116,11 @@ pub fn typed(fm: &Fm, kind: &FieldKind) -> Result<Value, String> {
             }
             match kind {
                 // a json field holds any type, so it reads the YAML 1.2 core schema
-                FieldKind::Number { .. } | FieldKind::Json => {
-                    number(text).unwrap_or_else(|| text.as_str().into())
-                }
+                FieldKind::Number { .. } => number(text)?.unwrap_or_else(|| text.as_str().into()),
+                FieldKind::Json => number(text)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| text.as_str().into()),
                 _ => text.as_str().into(),
             }
         }
@@ -159,7 +161,8 @@ pub fn typed(fm: &Fm, kind: &FieldKind) -> Result<Value, String> {
 }
 
 /// A YAML 1.2 core number: decimal (leading zeros allowed), `0x`, `0o`, or a float.
-fn number(text: &str) -> Option<Value> {
+/// `None` when `text` isn't one; an error when it overflows to infinity (`1e999`).
+fn number(text: &str) -> Result<Option<Value>, String> {
     let (neg, digits) = match text.strip_prefix('-') {
         Some(d) => (true, d),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
@@ -172,23 +175,28 @@ fn number(text: &str) -> Option<Value> {
         Some(Value::from(if neg { -n } else { n }))
     };
     if let Some(v) = radix("0x", 16).or_else(|| radix("0o", 8)) {
-        return Some(v);
+        return Ok(Some(v));
     }
     // Rust also reads `inf`, `nan` and `infinity`; YAML doesn't, so a digit is required.
     if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.')
         || !digits.contains(|c: char| c.is_ascii_digit())
     {
-        return None;
+        return Ok(None);
     }
     if let Ok(n) = text.parse::<i64>() {
-        return Some(n.into());
+        return Ok(Some(n.into()));
     }
-    let f = text.parse::<f64>().ok().filter(|f| f.is_finite())?;
+    let Ok(f) = text.parse::<f64>() else {
+        return Ok(None);
+    };
+    if !f.is_finite() {
+        return Err(NON_FINITE.into());
+    }
     // `1e3` is 1000, as JSON writes it
     if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
-        return Some((f as i64).into());
+        return Ok(Some((f as i64).into()));
     }
-    serde_json::Number::from_f64(f).map(Value::Number)
+    Ok(serde_json::Number::from_f64(f).map(Value::Number))
 }
 
 /// What serde-saphyr hands over; `fm` turns it into `Fm` with the source text.
@@ -197,7 +205,9 @@ enum Node {
     Bool(bool),
     Str(String),
     /// A number: its text is taken from the source, so `010` stays `010`.
-    Number,
+    Number {
+        finite: bool,
+    },
     Seq(Vec<Spanned<Node>>),
     Map(Vec<(String, Spanned<Node>)>),
 }
@@ -217,7 +227,9 @@ fn fm(node: Spanned<Node>, src: &str) -> Result<Fm, String> {
             quoted: !plain(src, at()?)?,
             text,
         },
-        Node::Number => Fm::Scalar {
+        // a tagged one (`!!float .inf`) has no plain text that `typed` could refuse
+        Node::Number { finite: false } if !plain(src, at()?)? => return Err(NON_FINITE.into()),
+        Node::Number { .. } => Fm::Scalar {
             text: at()?.to_string(),
             quoted: false,
         },
@@ -275,19 +287,21 @@ impl<'de> Visitor<'de> for NodeVisitor {
         Ok(Node::Bool(b))
     }
     fn visit_i64<E>(self, _: i64) -> Result<Node, E> {
-        Ok(Node::Number)
+        Ok(Node::Number { finite: true })
     }
     fn visit_u64<E>(self, _: u64) -> Result<Node, E> {
-        Ok(Node::Number)
+        Ok(Node::Number { finite: true })
     }
     fn visit_i128<E>(self, _: i128) -> Result<Node, E> {
-        Ok(Node::Number)
+        Ok(Node::Number { finite: true })
     }
     fn visit_u128<E>(self, _: u128) -> Result<Node, E> {
-        Ok(Node::Number)
+        Ok(Node::Number { finite: true })
     }
-    fn visit_f64<E>(self, _: f64) -> Result<Node, E> {
-        Ok(Node::Number)
+    fn visit_f64<E>(self, f: f64) -> Result<Node, E> {
+        Ok(Node::Number {
+            finite: f.is_finite(),
+        })
     }
     fn visit_str<E>(self, s: &str) -> Result<Node, E> {
         Ok(Node::Str(s.into()))
@@ -491,6 +505,31 @@ mod tests {
         ] {
             assert_eq!(read(yaml, &j), Ok(want), "{yaml}");
         }
+    }
+
+    #[test]
+    fn non_finite_floats_fail_and_overflow_reads_as_written() {
+        let both = |yaml: &str, k: &FieldKind| {
+            front(&format!("x: {yaml}")).and_then(|f| typed(&f[0].1, k))
+        };
+        for y in [
+            "!!float .inf",
+            "!!float -.inf",
+            "!!float .nan",
+            "!!float '.inf'",
+            ".Inf",
+            "-.inf",
+        ] {
+            for k in [text(), number(), boolean(), FieldKind::Json] {
+                assert_eq!(both(y, &k), Err(NON_FINITE.into()), "{y}");
+            }
+        }
+        for k in [text(), FieldKind::Json] {
+            assert_eq!(both("1e999", &k), Ok(json!("1e999")));
+            assert_eq!(both("[-1e999]", &k), Ok(json!(["-1e999"])));
+        }
+        assert_eq!(both("1e999", &number()), Err(NON_FINITE.into()));
+        assert_eq!(both("'.inf'", &number()), Ok(json!(".inf")));
     }
 
     #[test]
