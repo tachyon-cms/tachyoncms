@@ -9,6 +9,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, RawQuery, State};
 use serde_json::{Map, Value};
 use tachyon_core::auth::Action;
+use tachyon_core::validate::adopt_ids;
 use tachyon_core::{CollectionKind, defaults, merged};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
@@ -18,7 +19,7 @@ use tachyon_db::query::get_many_readable;
 
 use crate::access::Access;
 use crate::documents::{json_body, mode_for, read_back, record, shaped, unique_error};
-use crate::params::{Format, autosave_param, read_params};
+use crate::params::{Format, global_update_params, read_params};
 use crate::populate::{
     Budget, Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown,
     link_ids, link_targets, or_smaller, populate, prepare_kept, to_value, vouched_links,
@@ -142,7 +143,7 @@ pub async fn update(
     let c = global(&state, path)?;
     access.scope(Action::UpdateGlobal, &c.schema.slug)?;
     let guard = access.global_guard(&c)?;
-    let autosave = autosave_param(raw.as_deref(), &c)?;
+    let (autosave, skip) = global_update_params(raw.as_deref(), &c)?;
     let copy = access.write_copy(&c)?;
     let who = access.actor(Action::UpdateGlobal, &c);
     let by = who.map(|a| a.id);
@@ -163,8 +164,14 @@ pub async fn update(
     let apply = |current: Option<&Map<String, Value>>| {
         let seen = unseen.seen(&c, current.unwrap_or(&nothing));
         access.writes(&c, &patch, Action::UpdateGlobal, Some(&seen))?;
+        let mut input = patch.clone();
+        // Rows and block nodes sent without ids take the stored ones, so a list sent back
+        // as it was compares as unchanged.
+        if skip && let (Some(current), Value::Object(input)) = (current, &mut input) {
+            adopt_ids(c.schema.data(), input, current);
+        }
         access
-            .validate(&c, mode_for(copy), &patch, current)
+            .validate(&c, mode_for(copy), &input, current)
             .map_err(ApiError::Validation)
             .and_then(|data| prepare_kept(&targets, &c, data, &unseen, current))
             .map_err(|e| access.hide(&c, e, Some(&merged(c.schema.data(), &patch, current))))
@@ -192,6 +199,11 @@ pub async fn update(
                 let (next, own) = apply(Some(current))?;
                 let own = own.as_ref().unwrap_or(&next);
                 vouched_links(&access, &c, own, &before(Some(current)), &vouched)?;
+                // Judged under the lock, on what would be stored. A global never saved
+                // isn't here: its first save always writes.
+                if skip && next.data == *current {
+                    return Err(ApiError::Unchanged);
+                }
                 Ok(next)
             },
         )
@@ -211,6 +223,12 @@ pub async fn update(
                 .await?;
                 record(&mut tx, &c, &doc, copy, by, autosave).await?;
                 tx.commit().await.map_err(DbError::from)?;
+                return respond(&state, &access, c.clone(), &doc, copy, 1).await;
+            }
+            // Nothing was written: answer with a fresh read of the stored copy.
+            Err(ApiError::Unchanged) => {
+                drop(tx);
+                let doc = documents::get(&state.pool, c.id, c.id, copy).await?;
                 return respond(&state, &access, c.clone(), &doc, copy, 1).await;
             }
             Err(ApiError::NotFound) if guard.is_some() => return Err(DbError::Forbidden.into()),

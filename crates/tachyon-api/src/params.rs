@@ -250,8 +250,15 @@ pub(crate) fn update_params(raw: Option<&str>, c: &Collection) -> Result<UpdateP
     })
 }
 
-pub(crate) fn autosave_param(raw: Option<&str>, c: &Collection) -> Result<bool, ApiError> {
-    autosave(&params(raw, &["autosave"])?, c)
+/// A global PATCH's `?autosave` and `?skipUnchanged`, as `update_params` reads them.
+pub(crate) fn global_update_params(
+    raw: Option<&str>,
+    c: &Collection,
+) -> Result<(bool, bool), ApiError> {
+    let params = params(raw, &["autosave", "skipUnchanged"])?;
+    let skip_unchanged =
+        flag(&params, "skipUnchanged").map_err(|_| bad("`skipUnchanged` must be true or false"))?;
+    Ok((autosave(&params, c)?, skip_unchanged))
 }
 
 fn autosave(params: &Map<String, Value>, c: &Collection) -> Result<bool, ApiError> {

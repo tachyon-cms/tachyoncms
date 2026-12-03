@@ -354,3 +354,72 @@ async fn an_unchanged_upload_document_is_a_no_op(pool: PgPool) {
     assert_eq!(res["updatedAt"], created["updatedAt"], "{res}");
     assert_eq!(versions(&pool, &id).await, before);
 }
+
+/// A `settings` global with drafts, `title` and a `rows` array, and its URL.
+async fn settings(pool: &PgPool) -> (Router, &'static str) {
+    let admin = admin_app(pool.clone()).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "settings", "kind": "global", "versions": {"drafts": true},
+            "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "rows", "type": "array", "fields": [{"name": "label", "type": "text"}]}
+            ]}),
+        ),
+    )
+    .await;
+    (admin, "/api/globals/settings")
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn global_identical_input_writes_nothing(pool: PgPool) {
+    let (admin, one) = settings(&pool).await;
+    let sent = json!({"title": "A", "rows": [{"label": "x"}, {"label": "y"}]});
+    // Never saved: the first save writes, whatever it holds.
+    let saved = ok(&admin, "PATCH", &skip(one), Some(sent.clone())).await;
+    let id = id_of(&saved);
+    let before = versions(&pool, &id).await;
+    assert_eq!(before, 1, "the first save records a version");
+    let same = json!({"title": saved["title"], "rows": saved["rows"]});
+    let res = ok(&admin, "PATCH", &skip(one), Some(same)).await;
+    assert_eq!(res["updatedAt"], saved["updatedAt"], "{res}");
+    assert_eq!(res["rows"], saved["rows"]);
+    // Rows sent without their ids take the stored ones.
+    let res = ok(&admin, "PATCH", &skip(one), Some(sent)).await;
+    assert_eq!(res["updatedAt"], saved["updatedAt"], "rows without ids");
+    let res = ok(&admin, "PATCH", &skip(one), Some(json!({}))).await;
+    assert_eq!(res["updatedAt"], saved["updatedAt"], "an empty patch too");
+    assert_eq!(versions(&pool, &id).await, before);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn global_one_change_records_one_version(pool: PgPool) {
+    let (admin, one) = settings(&pool).await;
+    let saved = ok(&admin, "PATCH", one, Some(json!({"title": "A"}))).await;
+    let id = id_of(&saved);
+    let before = versions(&pool, &id).await;
+    let res = ok(&admin, "PATCH", &skip(one), Some(json!({"title": "B"}))).await;
+    assert_eq!(res["title"], "B");
+    assert_ne!(res["updatedAt"], saved["updatedAt"]);
+    assert_eq!(versions(&pool, &id).await, before + 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn global_without_the_parameter_records_a_version(pool: PgPool) {
+    let (admin, one) = settings(&pool).await;
+    let saved = ok(&admin, "PATCH", one, Some(json!({"title": "A"}))).await;
+    let id = id_of(&saved);
+    let before = versions(&pool, &id).await;
+    let res = ok(&admin, "PATCH", one, Some(json!({"title": "A"}))).await;
+    assert_ne!(res["updatedAt"], saved["updatedAt"]);
+    assert_eq!(versions(&pool, &id).await, before + 1);
+    let off = format!("{one}?skipUnchanged=false");
+    ok(&admin, "PATCH", &off, Some(json!({}))).await;
+    assert_eq!(versions(&pool, &id).await, before + 2);
+    let res = call(&admin, "PATCH", &format!("{one}?skipUnchanged=yes"), None).await;
+    assert_problem(&res, 400);
+    assert_eq!(res.json["detail"], "`skipUnchanged` must be true or false");
+}
