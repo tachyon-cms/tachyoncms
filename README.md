@@ -777,9 +777,9 @@ What it won't do is publish someone else's work. Say an editor fixed a typo in t
 ! posts/intro: not published; draft has edits not in your files (summary)
 ```
 
-The same goes for a file that says `_status: draft`, a post somebody scheduled (their date wins), a draft edited while the push ran, and a post linking an author who isn't published yet. Each gets a `!` line, the summary counts it, and the exit code stays 0. Run `--dry-run --publish` first and you get the forecast: `^ publish posts/intro (forecast)`, or the `!` line it expects.
+The same goes for a file that says `_status: draft`, a post somebody scheduled (their date wins), a draft edited while the push ran, and a post linking an author who isn't published yet. Each gets a `!` line, the summary counts it, and the exit code stays 0. Run `--dry-run --publish` first and you get the forecast: `^ publish posts/intro (forecast)`, or the `!` line it expects. A forecast can miss a skip only the server decides, such as a link to an unpublished document.
 
-A `.json` file can carry the live copy too, under `_published`. When that differs from what's live, `--publish` puts it live and keeps the rest of the file as the draft. Without `--publish`, you get a note that it wasn't restored.
+A `.json` file can carry the live copy too, under `_published`. When that differs from what's live, `--publish` puts it live and keeps the rest of the file as the draft. Only the fields `_published` names go live: if the draft holds someone else's edit anywhere else, you get the same `!` line and nothing changes on the live copy. Without `--publish`, you get a note that it wasn't restored.
 
 Give push a key that can read everything it writes. If yours reads a collection, or its drafts, only when a condition holds, push still updates what it can find there but won't create anything new. It couldn't find the new document on the next run, and you'd get another copy every time.
 
