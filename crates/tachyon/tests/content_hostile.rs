@@ -574,3 +574,36 @@ async fn a_server_echoing_the_key_never_prints_it() {
     );
     assert!(line.ends_with("x … (cut)") && line.len() < 1100, "{line}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_named_like_a_built_in_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    let schemas = json!([
+        {"slug": "odd", "fields": [{"name": "_status", "type": "text"}]},
+        {"slug": "named", "kind": "global", "fields": [{"name": "id", "type": "text"}]},
+    ]);
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        match path.split('?').next().unwrap() {
+            "/api/odd" => page(json!([{"id": A, "_status": "x"}])),
+            "/api/globals/named" => ok(json!({"id": B})),
+            _ => (axum::http::StatusCode::NOT_FOUND, "{}").into_response(),
+        }
+    })
+    .await;
+    let ran = pull(&out, port, &["--globals"]).await;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        "✗ odd: it has a field named _status, which pull writes itself; not pulled\n\
+         ✗ globals/named: it has a field named id, which pull writes itself; not pulled\n"
+    );
+    assert_eq!(
+        ran.stdout,
+        "pulled 1: 0 written, 1 failed, 1 collection failed\n"
+    );
+    assert!(!out.join("odd").exists() && !out.join("globals/named.json").exists());
+}

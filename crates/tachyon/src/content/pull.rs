@@ -316,6 +316,10 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             );
             continue;
         }
+        if let Some(why) = built_in(&r.schema) {
+            run.fail_collection(&format!("{slug}: {why}"));
+            continue;
+        }
         let docs = match list(&client, r, slug).await {
             Ok(docs) => docs,
             Err(Why::Stop(f)) => return Err(f),
@@ -384,6 +388,10 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
     }
     for slug in globals {
         let r = &site.globals[slug];
+        if let Some(why) = built_in(&r.schema) {
+            run.fail(&format!("globals/{slug}: {why}"));
+            continue;
+        }
         let (draft, published) = match global(&client, r, slug).await {
             Ok(Some(pair)) => pair,
             Ok(None) => {
@@ -449,6 +457,16 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
 
     println!("{}", run.summary());
     Ok(run.exit())
+}
+
+/// Why `schema` can't be written: a field named like a key pull writes itself, which the
+/// file would carry twice. A TachyonCMS server refuses those names; another may not.
+fn built_in(schema: &CollectionSchema) -> Option<String> {
+    let mut names = schema.data().iter().map(|f| f.name.as_str());
+    let taken = names.find(|n| ["id", "_status", "_published"].contains(n))?;
+    Some(format!(
+        "it has a field named {taken}, which pull writes itself; not pulled"
+    ))
 }
 
 fn is_json(rel: &Path) -> bool {
