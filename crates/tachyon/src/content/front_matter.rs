@@ -31,7 +31,8 @@ const CAP: usize = 64 * 1024;
 const NON_FINITE: &str = "JSON can't hold infinity or NaN";
 
 /// Cuts `src` into front matter and body. Front matter is there only when line 1 is
-/// `---` and a later line is exactly `---`; otherwise the whole file is the body.
+/// `---`, and then a later line must be exactly `---`; otherwise the whole file is the
+/// body.
 pub fn split(src: &str) -> Result<Split<'_>, String> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let all = Split {
@@ -62,7 +63,7 @@ pub fn split(src: &str) -> Result<Split<'_>, String> {
         }
         at += l.len();
     }
-    Ok(all)
+    Err("front matter has no closing `---`".into())
 }
 
 fn parse(yaml: &str) -> Result<Vec<(String, Fm)>, String> {
@@ -80,7 +81,7 @@ fn parse(yaml: &str) -> Result<Vec<(String, Fm)>, String> {
         reject_unsupported_tags: true,
         strict_booleans: true,
         // `.inf` and `.nan` arrive as text, and `typed` refuses them by name
-        non_finite_float_policy: NonFiniteFloatPolicy::AsString,
+        non_finite_float_policy: NonFiniteFloatPolicy::PassThrough,
         alias_limits: serde_saphyr::alias_limits! {
             max_total_replayed_events: 0,
             max_replay_stack_depth: 0,
@@ -481,9 +482,19 @@ mod tests {
                 body_line: 1
             }
         );
-        // An unclosed block is not front matter either.
-        let s = split("---\ntitle: x\n").unwrap();
-        assert_eq!((s.front, s.body_line), (None, 1));
+        // Line 1 blank: a thematic break further down is the body's own.
+        let src = "\n---\ntitle: x\n---\n";
+        let s = split(src).unwrap();
+        assert_eq!((s.front, s.body, s.body_line), (None, src, 1));
+    }
+
+    #[test]
+    fn an_unclosed_block_fails() {
+        assert_eq!(
+            split("---\ntitle: x\n").unwrap_err(),
+            "front matter has no closing `---`"
+        );
+        assert!(split("\u{feff}---\r\ntitle: x\r\n--- \r\n").is_err());
     }
 
     #[test]
