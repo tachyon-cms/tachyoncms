@@ -969,8 +969,9 @@ pub fn adopt_ids(fields: &[Field], input: &mut Map<String, Value>, stored: &Map<
     /// `sent`: the ids the client sent in the list, which an adopted one must not repeat,
     /// or validation would find it used twice.
     fn adopt(obj: &mut Map<String, Value>, old: &Map<String, Value>, sent: &HashSet<Uuid>) {
-        // As `keep_or_give_id` reads it: an `id` that isn't a string is none.
-        if !matches!(obj.get("id"), Some(Value::String(_)))
+        // Only an absent `id`: one sent, even null, stays for validation to judge, so a
+        // body is valid or not whether or not ids are adopted.
+        if !obj.contains_key("id")
             && let Some(id @ Value::String(_)) = old.get("id")
             && uuid(old).is_none_or(|u| !sent.contains(&u))
         {
@@ -3488,15 +3489,14 @@ mod tests {
             let f = fields(json!([{"name": "seo", "type": "group", "fields": [
                 {"name": "rows", "type": "array", "fields": [{"name": "x", "type": "number"}]}
             ]}]));
-            let Value::Object(stored) = json!({"seo": {"rows": [{"id": "a"}, {"id": "b"}]}}) else {
-                unreachable!()
-            };
-            let Value::Object(mut sent) = json!({"seo": {"rows": [{"id": "z"}, {"id": null}]}})
-            else {
-                unreachable!()
-            };
+            let stored = obj(json!({"seo": {"rows": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}}));
+            let mut sent = obj(json!({"seo": {"rows": [{"id": "z"}, {"id": null}, {"id": 7}]}}));
             adopt_ids(&f, &mut sent, &stored);
-            assert_eq!(sent["seo"]["rows"], json!([{"id": "z"}, {"id": "b"}]));
+            assert_eq!(
+                sent["seo"]["rows"],
+                json!([{"id": "z"}, {"id": null}, {"id": 7}]),
+                "a present id stays as sent, even null, for validation to judge"
+            );
         }
     }
 
