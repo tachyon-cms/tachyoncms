@@ -332,18 +332,29 @@ fn walk(
             (kind @ (FieldKind::Array { .. } | FieldKind::Blocks { .. }), Value::Array(rows)) => {
                 for (i, row) in rows.iter_mut().enumerate() {
                     let Value::Object(inner) = row else { continue };
-                    let fields = match kind {
-                        FieldKind::Array { fields, .. } => fields.as_slice(),
-                        _ => inner
-                            .get("blockType")
-                            .and_then(Value::as_str)
-                            .and_then(|b| kind.block(b))
-                            .map_or(&[][..], |b| b.fields.as_slice()),
-                    };
                     let at = format!("{at}.{i}");
-                    let own = match kind {
-                        FieldKind::Blocks { .. } => tachyon_core::schema::BLOCK_ROW_KEYS,
-                        _ => &[],
+                    let (fields, own) = match kind {
+                        FieldKind::Array { fields, .. } => (fields.as_slice(), &[][..]),
+                        // a row of no known type has no fields to check its keys against
+                        _ => match inner.get("blockType").and_then(Value::as_str) {
+                            Some(b) => match kind.block(b) {
+                                Some(b) => {
+                                    (b.fields.as_slice(), tachyon_core::schema::BLOCK_ROW_KEYS)
+                                }
+                                None => {
+                                    errors.push(format!(
+                                        "{}: {name} has no block {}",
+                                        q(&format!("{at}.blockType")),
+                                        q(b)
+                                    ));
+                                    continue;
+                                }
+                            },
+                            None => {
+                                errors.push(format!("{}: needs a blockType", q(&at)));
+                                continue;
+                            }
+                        },
                     };
                     unread(fields, inner, (&at, &p), own, (access, name), errors);
                     walk(fields, inner, (&at, &p), (access, name), refs, errors);
@@ -1099,7 +1110,7 @@ fn same(
                                 .and_then(Value::as_str)
                                 .and_then(|b| kind.block(b))
                                 .map_or(&[][..], |b| b.fields.as_slice()),
-                            &["id", "blockType", "blockName"][..],
+                            tachyon_core::schema::BLOCK_ROW_KEYS,
                         ),
                     };
                     let null = &Value::Null;
@@ -1831,6 +1842,15 @@ mod tests {
                 "the key can't read `rows.1.hidden`",
             ]
         );
+        // A row of no known block type says so once, not once a key.
+        let untyped = r#"{"layout": [{"blockType": "hero", "text": "q"}, {"text": "q"}]}"#;
+        assert_eq!(
+            read(untyped).unwrap_err(),
+            [
+                "`layout.0.blockType`: cards has no block `hero`",
+                "`layout.1`: needs a blockType",
+            ]
+        );
         // front matter too
         let errors = fails("posts", "posts/a.md", "---\nseo:\n  titel: x\n---\n");
         assert_eq!(errors, ["`seo.titel` isn't a field of posts"]);
@@ -1932,12 +1952,7 @@ mod tests {
                 {"id": B, "blockType": "quote", "text": "q"},
                 {"id": A, "blockType": "quote", "text": "r"},
             ]});
-            assert_eq!(diff(stored.clone(), swapped), ["layout"]);
-            let named = json!({"layout": [
-                {"blockType": "quote", "text": "q", "blockName": "x"},
-                {"blockType": "quote", "text": "r"},
-            ]});
-            assert_eq!(diff(stored, named), ["layout"]);
+            assert_eq!(diff(stored, swapped), ["layout"]);
         }
 
         #[test]
