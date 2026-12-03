@@ -69,18 +69,15 @@ pub fn read_document(
     if collection == "users" {
         return Err(vec![NO_USERS.into()]);
     }
-    // NFC, so a name macOS spelled decomposed is the slug its letters spell
-    let stem: String = file
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .nfc()
-        .collect();
+    // NFC, so a name macOS spelled decomposed is the slug its letters spell; errors quote
+    // the name as it is on disk, so it can be found
+    let on_disk = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let stem: String = on_disk.nfc().collect();
     let stem = stem.as_str();
     let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("");
     let global = collection == "globals";
     let (remote, name) = if global {
-        (site.globals.get(stem), stem)
+        (site.globals.get(stem), on_disk)
     } else {
         (site.collections.get(collection), collection)
     };
@@ -265,7 +262,7 @@ pub fn read_document(
                 };
                 errors.push(format!(
                     "{} isn't a slug; {rename} or set {}:",
-                    q(stem),
+                    q(on_disk),
                     field.name
                 ));
             }
@@ -390,6 +387,12 @@ fn by_id(v: &mut Value, at: &str, to: &RelationTo, errors: &mut Vec<String>) -> 
     let id = id.to_string();
     match (to, o.get("relationTo")) {
         (RelationTo::One(_), None) if o.len() == 1 => *v = id.into(),
+        (RelationTo::One(t), Some(c)) if o.len() == 2 => match c.as_str() == Some(t.as_str()) {
+            true => *v = id.into(),
+            false => errors.push(format!(
+                "{at}: this field links only to {t}; drop relationTo"
+            )),
+        },
         (RelationTo::Many(_), Some(Value::String(c))) if o.len() == 2 && to.allows(c) => {
             *v = json!({"relationTo": c, "value": id})
         }
@@ -644,7 +647,9 @@ mod tests {
             {"name": "related", "type": "relationship", "relationTo": "posts", "hasMany": true},
             {"name": "cover", "type": "upload", "relationTo": "media"},
             {"name": "content", "type": "richText", "relationTo": ["posts"]},
-            {"name": "seo", "type": "group", "fields": [{"name": "summary", "type": "richText"}]},
+            {"name": "seo", "type": "group", "fields": [
+                {"name": "summary", "type": "richText", "relationTo": ["posts"]}
+            ]},
             {"name": "sections", "type": "array", "fields": [{"name": "text", "type": "richText"}]},
         ]});
         collections.insert("posts".into(), remote(posts, read.clone()));
@@ -797,6 +802,12 @@ mod tests {
         let cleared =
             "`slug` can't be cleared: it names the document; remove `slug:` to use the file name";
         assert_eq!(errors, [cleared]);
+        // An error quotes the name as it is on disk, not as NFC.
+        let errors = fails("posts", "posts/Cafe\u{301} Bar.md", "");
+        assert_eq!(
+            errors,
+            ["`Cafe\u{301} Bar` isn't a slug; rename the file to caf\u{e9}-bar.md or set slug:"]
+        );
         // A slug field the key can't read is matched by the name but never sent.
         let input = read("docs", "docs/intro.md", "").unwrap();
         assert_eq!(input.slug.as_deref(), Some("intro"));
@@ -926,6 +937,17 @@ mod tests {
             json!({"relationTo": "editors", "value": ID})
         );
         assert_eq!(input.fields["cover"], ID);
+        // A single-target field takes relationTo only when it names its own target.
+        let src = format!("---\nauthor: {{relationTo: authors, id: {ID}}}\n---\n");
+        assert_eq!(
+            read("posts", "posts/a.md", &src).unwrap().fields["author"],
+            ID
+        );
+        let src = format!("---\nauthor: {{relationTo: editors, id: {ID}}}\n---\n");
+        assert_eq!(
+            fails("posts", "posts/a.md", &src),
+            ["author: this field links only to authors; drop relationTo"]
+        );
         // Only the hyphenated form is an id: the same digits run together are a slug.
         let plain = ID.replace('-', "");
         let input = read(
@@ -1051,6 +1073,19 @@ mod tests {
                 collection: "posts".into(),
                 slug: "intro".into(),
                 line: Some(5),
+                rich: true,
+            }]
+        );
+        // A link in front matter rich text is marked rich, with no file line.
+        let src = "---\nseo:\n  summary: \"[intro](doc:posts/intro)\"\n---\n";
+        let front = read("posts", "posts/a.md", src).unwrap();
+        assert_eq!(
+            front.refs,
+            [SlugRef {
+                at: "seo.summary".into(),
+                collection: "posts".into(),
+                slug: "intro".into(),
+                line: None,
                 rich: true,
             }]
         );
