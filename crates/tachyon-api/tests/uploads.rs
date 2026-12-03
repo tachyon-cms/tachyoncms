@@ -623,6 +623,8 @@ async fn pending_uploads_expire(pool: PgPool) {
         height: None,
         focal: (50.0, 50.0),
         blurhash: None,
+        sha256: None,
+        stored_sha256: None,
         issued_to: None,
         document: None,
     };

@@ -1410,6 +1410,8 @@ pub(crate) async fn persist(
         height: dimension(f.height).map_err(|_| too_big("the height"))?,
         focal,
         blurhash: f.blurhash.as_deref(),
+        sha256: None,
+        stored_sha256: None,
         issued_to: None,
         document,
     };
@@ -1635,6 +1637,8 @@ async fn upload_instructions_in(
         height: None,
         focal: (50.0, 50.0),
         blurhash: None,
+        sha256: None,
+        stored_sha256: None,
         issued_to: Some((user, access.key_id())),
         document: replaces.map(|(id, _)| id),
     };

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO files (id, tenant_id, collection_id, storage, key, filename, scope,\n                              mime_type, filesize, width, height, focal_x, focal_y, blurhash,\n                              names, state, issued_to, issued_key, document_id)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,\n                   ARRAY[$6], 'pending', $15, $16, $17)\n           RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,\n                     height, focal_x, focal_y, blurhash,\n                     sizes AS \"sizes: Json<Map<String, Value>>\", names, state, created_at,\n                     issued_to, issued_key",
+  "query": "UPDATE files SET filename = $3, key = $4, names = ARRAY[$3], scope = $5,\n                  mime_type = $6, filesize = $7, width = $8, height = $9, focal_x = $10,\n                  focal_y = $11, blurhash = $12, document_id = $13, sha256 = $14,\n                  stored_sha256 = $15, hash_skipped_at = NULL\n           WHERE tenant_id = $1 AND id = $2\n           RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,\n                     height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                     hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names, state, created_at,\n                     issued_to, issued_key",
   "describe": {
     "columns": [
       {
@@ -137,6 +137,39 @@
       },
       {
         "ordinal": 12,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "stored_sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "stored_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "hash_skipped_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "hash_skipped_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
         "name": "sizes: Json<Map<String, Value>>",
         "type_info": "Jsonb",
         "origin": {
@@ -147,7 +180,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 16,
         "name": "names",
         "type_info": "TextArray",
         "origin": {
@@ -158,7 +191,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 17,
         "name": "state",
         "type_info": "Text",
         "origin": {
@@ -169,7 +202,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 18,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -180,7 +213,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 19,
         "name": "issued_to",
         "type_info": "Uuid",
         "origin": {
@@ -191,7 +224,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 20,
         "name": "issued_key",
         "type_info": "Uuid",
         "origin": {
@@ -206,8 +239,6 @@
       "Left": [
         "Uuid",
         "Uuid",
-        "Uuid",
-        "Text",
         "Text",
         "Text",
         "Text",
@@ -219,8 +250,8 @@
         "Float4",
         "Text",
         "Uuid",
-        "Uuid",
-        "Uuid"
+        "Text",
+        "Text"
       ]
     },
     "nullable": [
@@ -236,6 +267,9 @@
       false,
       false,
       true,
+      true,
+      true,
+      true,
       false,
       false,
       false,
@@ -244,5 +278,5 @@
       true
     ]
   },
-  "hash": "b1c2806726c53e5fecedacb315e35dbbecb12ac4251ccc889ee0321bfed9694a"
+  "hash": "2eb1c45191fc4c40b591e566253b072adca98c8f428d4e95d236a75b196fd792"
 }

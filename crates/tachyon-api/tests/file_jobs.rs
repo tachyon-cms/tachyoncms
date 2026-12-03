@@ -309,6 +309,8 @@ async fn stored(pool: &PgPool, c: &Collection, storage: &Storage, name: &str) ->
         height: Some(3),
         focal: (50.0, 50.0),
         blurhash: None,
+        sha256: None,
+        stored_sha256: None,
         issued_to: None,
         document: None,
     };
@@ -1434,6 +1436,8 @@ async fn many(pool: &PgPool, c: &Collection, n: usize) -> Vec<Uuid> {
             height: Some(3),
             focal: (50.0, 50.0),
             blurhash: None,
+            sha256: None,
+            stored_sha256: None,
             issued_to: None,
             document: None,
         };
@@ -1709,6 +1713,8 @@ async fn removing_upload_needs_confirm(pool: PgPool) {
             height: Some(3),
             focal: (50.0, 50.0),
             blurhash: None,
+            sha256: None,
+            stored_sha256: None,
             issued_to: None,
             document: None,
         },

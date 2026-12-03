@@ -62,6 +62,13 @@ pub struct FileRow {
     pub focal_x: f32,
     pub focal_y: f32,
     pub blurhash: Option<String>,
+    /// SHA-256 of the bytes as sent, lowercase hex; `None` until a file stored before
+    /// hashes is walked.
+    pub sha256: Option<String>,
+    /// SHA-256 of the bytes as stored, after any rewrite.
+    pub stored_sha256: Option<String>,
+    /// When the hash walk passed over it for good.
+    pub hash_skipped_at: Option<OffsetDateTime>,
     pub sizes: Json<Map<String, Value>>,
     /// Every name it's served under: the original's, then each size's.
     pub names: Vec<String>,
@@ -87,6 +94,8 @@ pub struct NewFile<'a> {
     pub height: Option<i32>,
     pub focal: (f32, f32),
     pub blurhash: Option<&'a str>,
+    pub sha256: Option<&'a str>,
+    pub stored_sha256: Option<&'a str>,
     /// The user, and their API key, a client upload is issued to.
     pub issued_to: Option<(Uuid, Option<Uuid>)>,
     /// The document being written; its own files don't count as clashes.
@@ -313,12 +322,13 @@ async fn reserve_in(
         FileRow,
         r#"INSERT INTO files (id, tenant_id, collection_id, storage, key, filename, scope,
                               mime_type, filesize, width, height, focal_x, focal_y, blurhash,
-                              names, state, issued_to, issued_key, document_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                   ARRAY[$6], 'pending', $15, $16, $17)
+                              sha256, stored_sha256, names, state, issued_to, issued_key,
+                              document_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                   ARRAY[$6], 'pending', $17, $18, $19)
            RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,
-                     height, focal_x, focal_y, blurhash,
-                     sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
+                     height, focal_x, focal_y, blurhash, sha256, stored_sha256,
+                     hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
                      issued_to, issued_key"#,
         id,
         DEFAULT_TENANT,
@@ -334,6 +344,8 @@ async fn reserve_in(
         f.focal.0,
         f.focal.1,
         f.blurhash,
+        f.sha256,
+        f.stored_sha256,
         f.issued_to.map(|(user, _)| user),
         f.issued_to.and_then(|(_, key)| key),
         f.document,
@@ -589,11 +601,12 @@ pub async fn settle_in(
         FileRow,
         r#"UPDATE files SET filename = $3, key = $4, names = ARRAY[$3], scope = $5,
                   mime_type = $6, filesize = $7, width = $8, height = $9, focal_x = $10,
-                  focal_y = $11, blurhash = $12, document_id = $13
+                  focal_y = $11, blurhash = $12, document_id = $13, sha256 = $14,
+                  stored_sha256 = $15, hash_skipped_at = NULL
            WHERE tenant_id = $1 AND id = $2
            RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,
-                     height, focal_x, focal_y, blurhash,
-                     sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
+                     height, focal_x, focal_y, blurhash, sha256, stored_sha256,
+                     hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
                      issued_to, issued_key"#,
         DEFAULT_TENANT,
         id,
@@ -608,6 +621,8 @@ pub async fn settle_in(
         f.focal.1,
         f.blurhash,
         f.document,
+        f.sha256,
+        f.stored_sha256,
     )
     .fetch_one(&mut *tx)
     .await?;
@@ -904,8 +919,8 @@ pub async fn get<'e>(conn: impl sqlx::PgExecutor<'e>, id: Uuid) -> Result<FileRo
     sqlx::query_as!(
         FileRow,
         r#"SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,
-                  height, focal_x, focal_y, blurhash,
-                  sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
+                  height, focal_x, focal_y, blurhash, sha256, stored_sha256,
+                  hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
                   issued_to, issued_key
            FROM files WHERE tenant_id = $1 AND id = $2"#,
         DEFAULT_TENANT,
@@ -925,8 +940,8 @@ pub async fn live_after(
     Ok(sqlx::query_as!(
         FileRow,
         r#"SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,
-                  height, focal_x, focal_y, blurhash,
-                  sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
+                  height, focal_x, focal_y, blurhash, sha256, stored_sha256,
+                  hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
                   issued_to, issued_key
            FROM files
            WHERE tenant_id = $1 AND state = 'live' AND ($2::uuid IS NULL OR id > $2)
@@ -1009,8 +1024,8 @@ pub async fn lock_for_size_in(
     let file = sqlx::query_as!(
         FileRow,
         r#"SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,
-                  height, focal_x, focal_y, blurhash,
-                  sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
+                  height, focal_x, focal_y, blurhash, sha256, stored_sha256,
+                  hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
                   issued_to, issued_key
            FROM files WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE NOWAIT"#,
         DEFAULT_TENANT,
@@ -1183,6 +1198,7 @@ pub async fn by_name(
     let rows = sqlx::query!(
         r#"SELECT f.id, f.collection_id, f.storage, f.key, f.filename, f.mime_type,
                   f.filesize, f.width, f.height, f.focal_x, f.focal_y, f.blurhash,
+                  f.sha256, f.stored_sha256, f.hash_skipped_at,
                   f.sizes AS "sizes: Json<Map<String, Value>>", f.names, f.state,
                   f.created_at, f.issued_to, f.issued_key,
                   COALESCE(h.docs, '{}') AS "docs!: Vec<Uuid>",
@@ -1236,6 +1252,9 @@ pub async fn by_name(
                 focal_x: r.focal_x,
                 focal_y: r.focal_y,
                 blurhash: r.blurhash,
+                sha256: r.sha256,
+                stored_sha256: r.stored_sha256,
+                hash_skipped_at: r.hash_skipped_at,
                 sizes: r.sizes,
                 names: r.names,
                 state: r.state,
@@ -1297,8 +1316,8 @@ pub async fn claim_pending(
                          AND (document_id IS NULL OR document_id = $7)
                        ORDER BY id LIMIT 1 FOR UPDATE)
            RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,
-                     height, focal_x, focal_y, blurhash,
-                     sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
+                     height, focal_x, focal_y, blurhash, sha256, stored_sha256,
+                     hash_skipped_at, sizes AS "sizes: Json<Map<String, Value>>", names, state, created_at,
                      issued_to, issued_key"#,
         DEFAULT_TENANT,
         collection_id,

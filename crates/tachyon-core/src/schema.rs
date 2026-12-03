@@ -6039,7 +6039,9 @@ mod tests {
                 "url",
                 "thumbnailURL",
                 "sizes",
-                "blurhash"
+                "blurhash",
+                "sha256",
+                "storedSha256"
             ]
         );
         let filename = &s.data()[1];

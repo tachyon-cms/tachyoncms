@@ -2060,7 +2060,8 @@ async fn an_uploads_built_ins_come_from_storage(pool: PgPool) {
         Some(json!({"data": {
             "alt": "typed", "filename": "b.png", "mimeType": "text/html", "filesize": 1,
             "width": 9, "height": 9, "focalX": 1, "focalY": 1, "url": "https://evil.example/x",
-            "thumbnailURL": "https://evil.example/t", "blurhash": "x",
+            "thumbnailURL": "https://evil.example/t", "blurhash": "x", "sha256": "x",
+            "storedSha256": "x",
             "sizes": {"thumb": {"url": "https://evil.example/s", "width": 1}},
         }})),
     )
@@ -2077,6 +2078,8 @@ async fn an_uploads_built_ins_come_from_storage(pool: PgPool) {
         "url",
         "thumbnailURL",
         "blurhash",
+        "sha256",
+        "storedSha256",
         "sizes",
     ] {
         assert_eq!(got[k], draft[k], "{k}: {got}");

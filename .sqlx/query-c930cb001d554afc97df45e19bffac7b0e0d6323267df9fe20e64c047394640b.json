@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE files SET filename = $3, key = $4, names = ARRAY[$3], scope = $5,\n                  mime_type = $6, filesize = $7, width = $8, height = $9, focal_x = $10,\n                  focal_y = $11, blurhash = $12, document_id = $13\n           WHERE tenant_id = $1 AND id = $2\n           RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,\n                     height, focal_x, focal_y, blurhash,\n                     sizes AS \"sizes: Json<Map<String, Value>>\", names, state, created_at,\n                     issued_to, issued_key",
+  "query": "SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,\n                  height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                  hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names, state, created_at,\n                  issued_to, issued_key\n           FROM files WHERE tenant_id = $1 AND id = $2",
   "describe": {
     "columns": [
       {
@@ -137,6 +137,39 @@
       },
       {
         "ordinal": 12,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "stored_sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "stored_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "hash_skipped_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "hash_skipped_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
         "name": "sizes: Json<Map<String, Value>>",
         "type_info": "Jsonb",
         "origin": {
@@ -147,7 +180,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 16,
         "name": "names",
         "type_info": "TextArray",
         "origin": {
@@ -158,7 +191,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 17,
         "name": "state",
         "type_info": "Text",
         "origin": {
@@ -169,7 +202,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 18,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -180,7 +213,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 19,
         "name": "issued_to",
         "type_info": "Uuid",
         "origin": {
@@ -191,7 +224,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 20,
         "name": "issued_key",
         "type_info": "Uuid",
         "origin": {
@@ -205,17 +238,6 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Int8",
-        "Int4",
-        "Int4",
-        "Float4",
-        "Float4",
-        "Text",
         "Uuid"
       ]
     },
@@ -232,6 +254,9 @@
       false,
       false,
       true,
+      true,
+      true,
+      true,
       false,
       false,
       false,
@@ -240,5 +265,5 @@
       true
     ]
   },
-  "hash": "8831704629586178c5cfcfdf911315f39d9ac474705279c5ba1d00f49de1dca3"
+  "hash": "c930cb001d554afc97df45e19bffac7b0e0d6323267df9fe20e64c047394640b"
 }
