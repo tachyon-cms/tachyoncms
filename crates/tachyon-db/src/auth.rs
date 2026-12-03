@@ -262,13 +262,14 @@ pub async fn create_account_with(
     actor: Option<Uuid>,
 ) -> Result<Uuid, DbError> {
     let mut tx = pool.begin().await?;
-    let id = create_account_in(&mut tx, users, new, profile, setup, actor).await?;
+    let id = create_account_in(&mut tx, users, new, profile, setup, actor, None).await?;
     tx.commit().await?;
     Ok(id)
 }
 
 /// `create_account_with` in the caller's transaction, which it leaves open, so the caller
-/// can check what the profile links to before committing.
+/// can check what the profile links to before committing. `sent` is a client's id for the
+/// user, refused with `IdTaken` when it's taken (`claim_client_id_in`).
 pub async fn create_account_in(
     tx: &mut PgConnection,
     users: &Collection,
@@ -276,6 +277,7 @@ pub async fn create_account_in(
     profile: &crate::documents::Prepared,
     setup: bool,
     actor: Option<Uuid>,
+    sent: Option<Uuid>,
 ) -> Result<Uuid, DbError> {
     if setup {
         // An arbitrary constant: the one lock every setup attempt shares.
@@ -292,7 +294,7 @@ pub async fn create_account_in(
             return Err(DbError::Conflict("an account".into()));
         }
     }
-    let id = Uuid::now_v7();
+    let id = sent.unwrap_or_else(Uuid::now_v7);
     let creator = actor.unwrap_or(id);
     sqlx::query!(
         r#"INSERT INTO documents (id, tenant_id, collection_id, status, published, published_at, created_by, updated_by)
@@ -304,7 +306,11 @@ pub async fn create_account_in(
         creator,
     )
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(|e| crate::documents::clash_is_taken(crate::map_unique(e)))?;
+    if sent.is_some() {
+        crate::documents::claim_client_id_in(&mut *tx, id).await?;
+    }
     crate::documents::sync_relations(
         &mut *tx,
         id,

@@ -86,6 +86,10 @@ pub enum DbError {
     /// The collection's schema changed after the caller validated against it.
     #[error("schema changed")]
     SchemaChanged,
+    /// A client's id for a new document that's taken: in use, retired, a collection's, nil
+    /// or max. Which of those is never said.
+    #[error("id taken")]
+    IdTaken,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
 }

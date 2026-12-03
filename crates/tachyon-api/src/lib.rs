@@ -51,6 +51,8 @@ pub use jobs::{JobsConfig, RunningJobs};
 pub use media_jobs::{keep_requeuing_hashes, requeue_hashes};
 pub use preview::LivePreviewConfig;
 use schemas::Schemas;
+#[doc(hidden)]
+pub use trash::pause_next_purge;
 pub use uploads::decodes_peak;
 #[doc(hidden)]
 pub use versions::pause_next_publish;

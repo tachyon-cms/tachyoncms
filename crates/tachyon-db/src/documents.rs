@@ -296,6 +296,32 @@ pub async fn insert_in(
     Ok(created)
 }
 
+/// Refuses `id`, a client's, which the caller's transaction has just inserted a document
+/// under, if it's taken: retired, a collection's (a global's row takes its collection's id
+/// on first save), nil or max. Checked after the insert, never before: under READ COMMITTED
+/// this later statement sees a purge that committed while the insert waited on its row.
+pub async fn claim_client_id_in(tx: &mut PgConnection, id: Uuid) -> Result<(), DbError> {
+    let taken = id.is_nil()
+        || id.is_max()
+        || sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM retired_ids WHERE id = $1)
+                   OR EXISTS (SELECT 1 FROM collections WHERE id = $1) AS "taken!""#,
+            id,
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+    if taken { Err(DbError::IdTaken) } else { Ok(()) }
+}
+
+/// `e`, from inserting a document under a client's id: a clash on the primary key means
+/// the id is taken, like every other way it can be.
+pub fn clash_is_taken(e: DbError) -> DbError {
+    match e {
+        DbError::UniqueViolation(c) if c == "documents_pkey" => DbError::IdTaken,
+        e => e,
+    }
+}
+
 /// Locks the collection row for the rest of the transaction (shared with other writers,
 /// exclusive with schema changes) and confirms nobody changed its fields meanwhile.
 pub(crate) async fn check_schema(

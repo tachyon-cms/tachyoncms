@@ -307,6 +307,8 @@ pub async fn create(
         UploadBody::Json(v) => (v, None),
         UploadBody::Upload { payload, file } => (payload, Some(file)),
     };
+    let mut body = body;
+    let sent = sent_id(&state, &mut body)?;
     let hide = |e, body: &Value| access.hide(&c, e, Some(&merged(c.schema.data(), body, None)));
     let mut body = settle_server_set(&c, &body, None).map_err(|e| hide(e, &body))?;
     folders::normalise(&c, &mut body);
@@ -372,9 +374,13 @@ pub async fn create(
                 folders::lock(&mut tx).await?;
             }
             let doc =
-                documents::insert_in(&mut tx, c.id, c.schema_version, None, copy, &prepared, by)
+                documents::insert_in(&mut tx, c.id, c.schema_version, sent, copy, &prepared, by)
                     .await
+                    .map_err(documents::clash_is_taken)
                     .map_err(|e| access.hide(&c, unique_error(&c, e.into()), None))?;
+            if let Some(id) = sent {
+                documents::claim_client_id_in(&mut tx, id).await?;
+            }
             if moves {
                 folders::check_place(&mut tx, doc.id).await?;
             }
@@ -535,6 +541,26 @@ pub(crate) async fn read_shaped(
     )
     .await?
     .remove(0))
+}
+
+/// The `id` a create sent, taken out of `body`: kept only with `allow_id_on_create` on, and
+/// then it must be a UUID (`null` is none). Off, it's dropped unread, well-formed or not.
+/// `id` is a reserved field name, so it's never a field of the collection.
+pub(crate) fn sent_id(state: &AppState, body: &mut Value) -> Result<Option<Uuid>, ApiError> {
+    let sent = body.as_object_mut().and_then(|b| b.remove("id"));
+    match sent {
+        Some(v) if state.allow_id_on_create && !v.is_null() => v
+            .as_str()
+            .and_then(|s| Uuid::try_parse(s).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                ApiError::Validation(vec![FieldError {
+                    path: "id".into(),
+                    message: "expected a UUID".into(),
+                }])
+            }),
+        _ => Ok(None),
+    }
 }
 
 /// What a read gives beside the fields, taken out of `sent`, so a read written back unchanged

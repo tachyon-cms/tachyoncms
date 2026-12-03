@@ -486,7 +486,9 @@ pub(crate) async fn create(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let decision = authorize(&principal, Action::Users, "users")?;
     let mine = my_profile(&state, &principal).await?;
-    let (account, profile) = split(json_body(body)?)?;
+    let mut body = json_body(body)?;
+    let sent = crate::documents::sent_id(&state, &mut body)?;
+    let (account, profile) = split(body)?;
     let email = text(&account, "email")?
         .unwrap_or_default()
         .trim()
@@ -569,6 +571,7 @@ pub(crate) async fn create(
         &prepared,
         false,
         actor(&principal, decision).map(|a| a.id),
+        sent,
     )
     .await
     .map_err(|e| hide_errors(&users, unique_error(&users, e.into()), &caller, None))?;

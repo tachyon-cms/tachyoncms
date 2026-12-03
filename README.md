@@ -707,6 +707,8 @@ A few honest limits. A signed upload URL can't carry a size, so the size is chec
 
 Set `public_url` to the address people use, such as `https://cms.example.com`, and serve it over HTTPS. Set it behind a reverse proxy too, even though the server itself listens on `127.0.0.1`: browser sign-ins compare against it. The server won't start on a public address without it, because browser sign-ins only accept changes coming from that address. Other settings live under `[auth]` in `tachyon.toml` (see `tachyon.example.toml`), or in the environment as `TACHYON_AUTH__SETTING`.
 
+Moving content from one server to another? Links only survive the trip if every document keeps its id. Set `allow_id_on_create = true` at the top of `tachyon.toml` (`TACHYON_ALLOW_ID_ON_CREATE`) and a create that sends a UUID `id`, on `POST /api/{collection}` or `POST /api/users`, keeps it. Some ids are never handed out: one in use, one in the trash, one a deleted document had (old links may still point at it), a collection's own, and the all-zeros and all-`f` UUIDs. They all get the same 409, so a caller can't tell which. Leave the setting off and a sent `id` is ignored, where it used to be a 422. Turn it on only where everyone who can create is trusted to pick ids. On main, not in a release yet.
+
 ## Changing your content types
 
 Fields change. Maybe "title" should have been "headline", or that "summary" field never earned its keep. Change the schema and TachyonCMS carries your documents across:
