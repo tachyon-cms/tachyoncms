@@ -108,7 +108,8 @@ pub struct Target {
 /// Judges one `Location` a download was redirected to (D14). A loopback server may send it to a
 /// loopback IP literal or `localhost`, `http` included, since that's the user's own machine;
 /// every other target must be `https` and every address it is or resolves to must be public.
-/// `localhost` is never sent to `resolver`. No setting relaxes this.
+/// `localhost` and `*.localhost` (any case, trailing dot too) are never sent to `resolver`: from
+/// any other server they're refused. No setting relaxes this.
 #[allow(dead_code)] // the download (step 12) uses it
 pub async fn redirect_target(
     server: &Url,
@@ -146,6 +147,9 @@ pub async fn redirect_target(
     let addrs: Vec<SocketAddr> = match url.host() {
         Some(Host::Ipv4(ip)) => vec![pin(ip.into())],
         Some(Host::Ipv6(ip)) => vec![pin(ip.into())],
+        Some(Host::Domain(name)) if is_localhost(name) => {
+            return Err("it points at this machine".into());
+        }
         Some(Host::Domain(name)) => resolver
             .resolve(name, port)
             .await
@@ -162,6 +166,12 @@ pub async fn redirect_target(
         return Err(format!("{} isn't a public address", a.ip()));
     }
     Ok(Target { url, addrs })
+}
+
+/// `localhost` or a name under it, which resolvers answer with this machine (RFC 6761).
+fn is_localhost(name: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name == "localhost" || name.ends_with(".localhost")
 }
 
 /// D14's address rule, for a canonical address: IPv4 by the server's fetch rule plus 6to4
@@ -993,6 +1003,8 @@ mod tests {
                 "cdn.example" => &["93.184.216.34", "2606:2800:220:1::1"],
                 "intranet.example" => &["10.0.0.1"],
                 "mixed.example" => &["93.184.216.34", "192.168.1.1"],
+                "empty.example" => &[],
+                "broken.example" => return Err(std::io::ErrorKind::NotFound.into()),
                 other => panic!("{other} was sent to the resolver"),
             };
             Ok(ips
@@ -1033,11 +1045,26 @@ mod tests {
             (remote, "https://[64:ff9b::808:808]/", true),
             (remote, "https://intranet.example/", false),
             (remote, "https://mixed.example/", false),
+            (remote, "https://empty.example/", false),
+            (remote, "https://broken.example/", false),
+            (remote, "https://localhost/", false),
+            (remote, "https://foo.localhost./", false),
+            (remote, "https://LocalHost./", false),
+            (remote, "https://0x7f.1/", false),
+            (remote, "https://10.0.0.1./", false),
+            (remote, "https://[::a00:1]/", false),
+            // Teredo carrying 8.8.8.8 as server and client.
+            (remote, "https://[2001:0:808:808::f7f7:f7f7]/", false),
             (remote, "https://user:pass@cdn.example/", false),
             (remote, "/files/card.png", false),
             (remote, &long, false),
             ("http://127.0.0.1:3000", "http://127.0.0.1:9000/", true),
             ("http://127.0.0.1:3000", "http://localhost:9000/", true),
+            (
+                "http://127.0.0.1:3000",
+                "http://[::ffff:127.0.0.1]:9000/",
+                true,
+            ),
             ("http://127.0.0.1:3000", "https://cdn.example", true),
             ("http://127.0.0.1:3000", "https://169.254.169.254/", false),
             ("http://127.0.0.1:3000", "http://cdn.example", false),
