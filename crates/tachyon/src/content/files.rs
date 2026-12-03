@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileType};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -112,7 +112,8 @@ pub fn open_local(dir: &Path, from: &Path, raw: &str) -> Result<(PathBuf, File),
     if raw.is_empty() {
         return Err("an image path can't be empty".into());
     }
-    if raw.starts_with("media:") || has_scheme(raw) {
+    debug_assert!(from.is_relative(), "{} isn't relative", from.display());
+    if raw.starts_with("media:") || tachyon_core::richtext::is_url(raw) {
         return Err(format!("{raw} isn't a local path"));
     }
     // Decoded once, before splitting, so `%2e%2e` and `%2f` meet the same checks as `..`
@@ -152,17 +153,6 @@ pub fn open_local(dir: &Path, from: &Path, raw: &str) -> Result<(PathBuf, File),
     }
     let (file, _) = open_checked(dir, &rel, raw, &format!("{raw} is a symlink"))?;
     Ok((rel, file))
-}
-
-/// A URL scheme, by the Markdown reader's own rule: two or more characters before a `:`.
-fn has_scheme(raw: &str) -> bool {
-    raw.split_once(':').is_some_and(|(scheme, _)| {
-        scheme.len() > 1
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    })
 }
 
 /// `%XX` to its byte; a `%` not followed by two hex digits stays as it is.
@@ -207,7 +197,10 @@ fn open_checked(
             return Err(format!("{shown} isn't a plain path inside the folder"));
         };
         path.push(part);
-        let m = fs::symlink_metadata(&path).map_err(|e| format!("{shown}: {e}"))?;
+        let m = fs::symlink_metadata(&path).map_err(|e| match e.kind() {
+            ErrorKind::NotFound | ErrorKind::NotADirectory => format!("{shown} doesn't exist"),
+            _ => format!("{shown}: {e}"),
+        })?;
         if m.file_type().is_symlink() {
             return Err(symlink.to_owned());
         }
@@ -343,10 +336,13 @@ impl Walker<'_> {
     }
 }
 
-/// Dot-names and `_`-names, and `node_modules` below the first segment (spec D3).
+/// Dot-names and `_`-names, and `node_modules` (any case) below the first segment (spec D3).
 fn hidden(name: &OsStr, below_top: bool) -> bool {
     let b = name.as_bytes();
-    b.starts_with(b".") || b.starts_with(b"_") || (below_top && b == b"node_modules")
+    // Any case: on a case-insensitive filesystem `Node_Modules` is the same folder.
+    b.starts_with(b".")
+        || b.starts_with(b"_")
+        || (below_top && b.eq_ignore_ascii_case(b"node_modules"))
 }
 
 /// The folder's entries by name, each typed from the entry itself, never through a link.
@@ -435,10 +431,11 @@ mod tests {
         put(t.path(), ".git/x", b"x");
         put(t.path(), "posts/_drafts/a.md", b"a");
         put(t.path(), "posts/node_modules/x.md", b"x");
+        put(t.path(), "pages/Node_Modules/x.md", b"x");
         put(t.path(), "node_modules/a.md", b"a");
         let w = run(t.path());
         assert_eq!(w.entries, [doc("node_modules", "node_modules/a.md")]);
-        assert_eq!(w.hidden, 3);
+        assert_eq!(w.hidden, 4);
     }
 
     #[test]
@@ -866,6 +863,10 @@ mod tests {
                 open(t.path(), "node_modules/a.png").unwrap_err(),
                 format!("`node_modules` {HIDDEN}")
             );
+            assert_eq!(
+                open(t.path(), "Node_Modules/a.png").unwrap_err(),
+                format!("`Node_Modules` {HIDDEN}")
+            );
             // The walk's rule: `node_modules` at the top is a collection's folder.
             assert_eq!(
                 open(t.path(), "../node_modules/a.png").unwrap().0,
@@ -880,7 +881,12 @@ mod tests {
                 open(t.path(), "").unwrap_err(),
                 "an image path can't be empty"
             );
-            for raw in ["https://example.com/a.png", "media:abc", "media:media/abc"] {
+            for raw in [
+                "https://example.com/a.png",
+                "//example.com/a.png",
+                "media:abc",
+                "media:media/abc",
+            ] {
                 assert_eq!(
                     open(t.path(), raw).unwrap_err(),
                     format!("{raw} isn't a local path")
@@ -897,8 +903,12 @@ mod tests {
                 open(t.path(), "pipe.png").unwrap_err(),
                 "pipe.png isn't a file"
             );
-            let missing = open(t.path(), "nope.png").unwrap_err();
-            assert!(missing.starts_with("nope.png: "), "{missing}");
+            for raw in ["nope.png", "img/a.png/x.png", "nope/x.png"] {
+                assert_eq!(
+                    open(t.path(), raw).unwrap_err(),
+                    format!("{raw} doesn't exist")
+                );
+            }
         }
     }
 }
