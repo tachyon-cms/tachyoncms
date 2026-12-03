@@ -81,6 +81,8 @@ fn parse(yaml: &str) -> Result<Vec<(String, Fm)>, String> {
         duplicate_keys: DuplicateKeyPolicy::Error,
         merge_keys: MergeKeyPolicy::Error,
         reject_unsupported_tags: true,
+        // one line, and the untrusted source isn't echoed to stderr
+        with_snippet: false,
         strict_booleans: true,
         // non-finite floats reach the visitor, which takes their text from the source
         non_finite_float_policy: NonFiniteFloatPolicy::PassThrough,
@@ -530,6 +532,13 @@ mod tests {
         }
         assert_eq!(both("1e999", &number()), Err(NON_FINITE.into()));
         assert_eq!(both("'.inf'", &number()), Ok(json!(".inf")));
+    }
+
+    #[test]
+    fn errors_are_one_line_without_the_source() {
+        let e = front("title: a secret line\nx: !custom 1").unwrap_err();
+        assert!(!e.contains('\n') && !e.contains("secret"), "{e}");
+        assert!(e.contains("line 2"), "{e}");
     }
 
     #[test]
