@@ -381,6 +381,14 @@ Without drafts, saving is publishing. Fix a typo in a live post and the fix is l
 
 Sending the same document twice records two versions, because every update counts. Add `?skipUnchanged=true` to a `PATCH` and a save that changes nothing writes nothing: you get the stored document back with a `200`, no new version, and `updatedAt` left alone. Blocks you send without an `id`, in a blocks field or in rich text, keep the stored ids by position. A file upload or an image edit always writes, and so does a patch that names a field you can't read. On main, not in a release yet; collections and globals both take it.
 
+Publishing makes the whole draft live, including an edit someone else made after you last looked. To publish only what you meant to, give `POST …/publish` a JSON body:
+
+- `updatedAt`: the draft's `updatedAt` as you read it. If the draft changed since, you get a `409` and nothing goes live.
+- `onlyFields`: the fields you changed. If the draft differs from the live copy anywhere else, you get a `409` whose `fields` lists those fields. A field you can't read, or one that holds a subfield you can't read, is counted in the message, never named, and always blocks. A file replaced in the draft counts as a change to its built-in fields.
+- `skipUnchanged`: `true` publishes nothing when the draft and the live copy already match. It never skips for a caller who can't read every field, since a skip would tell them a hidden field matches.
+
+With no body, publishing works as it always has. On main, not in a release yet; collections and globals both take it.
+
 #### Writing a draft
 
 In a collection with drafts, every create and update writes the draft. `required` waits until you publish, so a post without a title yet still saves; every other check runs as usual. You get the draft back. Its `status` tells you whether anything is live, not what the draft holds: `draft` until the first publish, then `published` until you unpublish, however far the draft has moved on.
