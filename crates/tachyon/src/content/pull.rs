@@ -18,7 +18,7 @@ use uuid::Uuid;
 use super::out::shown;
 use super::paths::{Claims, collection_dir, doc_name};
 use super::push::{Why, encode, failed};
-use super::{Remote, draft_param, load_site};
+use super::{Remote, as_id, draft_param, load_site};
 use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal};
 
 /// `tachyon content pull`.
@@ -157,7 +157,7 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         sweep(&args.dir.join(folder));
         let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
         for (draft, published) in docs {
-            let Some(id) = draft.get("id").and_then(Value::as_str).and_then(id_of) else {
+            let Some(id) = draft.get("id").and_then(Value::as_str).and_then(as_id) else {
                 run.fail(&format!("{slug}: the server sent a document without an id"));
                 continue;
             };
@@ -204,7 +204,7 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                 continue;
             }
         };
-        let Some(id) = draft.get("id").and_then(Value::as_str).and_then(id_of) else {
+        let Some(id) = draft.get("id").and_then(Value::as_str).and_then(as_id) else {
             eprintln!("! globals/{}: never saved; nothing to pull", shown(slug));
             continue;
         };
@@ -239,11 +239,6 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
     } else {
         Exit::Ok
     })
-}
-
-/// `s` as a document id, in the hyphenated form a server writes.
-fn id_of(s: &str) -> Option<Uuid> {
-    (s.len() == 36).then(|| Uuid::try_parse(s).ok()).flatten()
 }
 
 /// A document's copies: its working copy, and its published copy where there is one.

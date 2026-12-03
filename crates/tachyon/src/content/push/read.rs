@@ -127,7 +127,7 @@ pub fn read_document(
     let mut pick = None;
     for (k, v) in entries {
         match k.as_str() {
-            "id" => match v.as_str().and_then(uuid) {
+            "id" => match v.as_str().and_then(as_id) {
                 Some(id) => input.id = Some(id),
                 None => errors.push("`id` isn't a UUID".into()),
             },
@@ -259,7 +259,7 @@ pub fn read_document(
     {
         // An id-shaped name is how pull names a document with no slug (or one it can't
         // write): it's never the slug. The file's slug field, or null, says what is.
-        let by_id = Uuid::try_parse(stem).is_ok();
+        let by_id = as_id(stem).is_some();
         match input.fields.get(&field.name) {
             Some(Value::String(s)) if is_slug(s) => input.slug = Some(s.clone()),
             Some(Value::String(s)) => {
@@ -453,18 +453,13 @@ pub(super) fn unread(
     }
 }
 
-/// `s` as an id: only the hyphenated form a server writes (`0190c5c8-7b5e-…`).
-pub(super) fn uuid(s: &str) -> Option<Uuid> {
-    (s.len() == 36).then(|| Uuid::try_parse(s).ok()).flatten()
-}
-
 /// A link by id as the API takes it: `{id: <uuid>}` becomes the bare id, and where the
 /// field takes several collections `{relationTo, id}` becomes `{relationTo, value}`.
 /// `false` when `v` isn't an object with an `id`, which is left for the caller.
 pub(super) fn by_id(v: &mut Value, at: &str, to: &RelationTo, errors: &mut Vec<String>) -> bool {
     let Value::Object(o) = v else { return false };
     let Some(raw) = o.get("id") else { return false };
-    let Some(id) = raw.as_str().and_then(uuid) else {
+    let Some(id) = raw.as_str().and_then(as_id) else {
         errors.push(format!("{at}: `id` isn't a UUID"));
         return true;
     };
@@ -510,7 +505,7 @@ pub(super) fn link(
     let Value::String(s) = v else { return };
     // shortcut: a slug spelled as a hyphenated UUID reads as an id, since a .json pull
     // writes links as bare ids; such a slug can't be linked by name, only by {id}
-    if uuid(s).is_some() {
+    if as_id(s).is_some() {
         return;
     }
     let (collection, slug) = match (s.split_once('/'), to) {
@@ -559,7 +554,7 @@ pub(super) fn media(v: &mut Value, at: &str, to: &RelationTo, errors: &mut Vec<S
         return;
     }
     let Value::String(s) = v else { return };
-    if uuid(s).is_some() {
+    if as_id(s).is_some() {
         return;
     }
     let Some(rest) = s.strip_prefix("media:") else {
@@ -576,7 +571,7 @@ pub(super) fn media(v: &mut Value, at: &str, to: &RelationTo, errors: &mut Vec<S
         Some((c, id)) => (Some(c), id),
         None => (None, rest),
     };
-    let Some(id) = uuid(id) else {
+    let Some(id) = as_id(id) else {
         return errors.push(format!(
             "{at}: {} isn't media:<id> or media:<collection>/<id>",
             q(s)
@@ -981,6 +976,15 @@ pub(super) mod tests {
             fails("posts", &file, "{}"),
             [format!("`{ID}` is an id, not a slug; set slug: or id:")]
         );
+    }
+
+    #[test]
+    fn only_the_hyphenated_form_is_an_id_shaped_name() {
+        // The same digits run together are a slug, as pull's ids are only ever hyphenated.
+        let plain = ID.replace('-', "");
+        let input = read("posts", &format!("posts/{plain}.md"), "").unwrap();
+        assert_eq!(input.slug.as_deref(), Some(plain.as_str()));
+        assert!(input.slug_from_name);
     }
 
     #[test]

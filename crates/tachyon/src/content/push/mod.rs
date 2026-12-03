@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use super::files::{self, Entry, Walk};
 use super::out::shown;
-use super::{Remote, Site, draft_param, front_matter};
+use super::{Remote, Site, as_id, draft_param, front_matter};
 use crate::client::{self, Client, Exit, Failure, Fatal, Method};
 
 use compare::*;

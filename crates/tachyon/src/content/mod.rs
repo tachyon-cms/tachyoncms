@@ -188,6 +188,15 @@ pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
     Ok(site)
 }
 
+/// `s` as a document id: only the hyphenated form a server writes (`0190c5c8-7b5e-…`). Pull
+/// names a file by it and push reads it back, so both share this one rule; the same digits
+/// run together, braced or as a urn are text (a slug), not an id.
+pub fn as_id(s: &str) -> Option<uuid::Uuid> {
+    (s.len() == 36)
+        .then(|| uuid::Uuid::try_parse(s).ok())
+        .flatten()
+}
+
 /// The query a read of `r` adds: `&draft=true` only where it has drafts the key may read,
 /// since `draft=true` on a collection without drafts is a 400 (spec s4).
 pub fn draft_param(r: &Remote) -> &'static str {
