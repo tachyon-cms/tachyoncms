@@ -10,9 +10,8 @@ use crate::validate::defaults;
 /// value for the field (or there's no published copy), from the field's default: null
 /// where there's none, and `created_by` for a `$user.id` field, so publishing with
 /// another key than the creator's doesn't count it. A field the draft doesn't hold (added
-/// to the schema since) never differs, nor does an empty one (`[]`, or an object holding
-/// only empty values) where there's no value or default to compare with, since a field
-/// left untouched holds nothing either. The server and the CLI's forecast both judge so.
+/// to the schema since) never differs, nor does an empty one (see `empty`) where there's
+/// no value or default to compare with, since a field left untouched holds nothing either. The server and the CLI's forecast both judge so.
 pub fn differing_fields(
     fields: &[Field],
     draft: &Map<String, Value>,
@@ -32,8 +31,7 @@ pub fn differing_fields(
                 None if f.defaults_to_caller() => &creator,
                 None => match defaults.get(&f.name) {
                     Some(d) => d,
-                    // A JSON field's `{}` or `[]` is what someone wrote.
-                    None if empty(value) && !matches!(f.kind, FieldKind::Json) => return false,
+                    None if empty(f, value) => return false,
                     None => &Value::Null,
                 },
             };
@@ -43,12 +41,36 @@ pub fn differing_fields(
         .collect()
 }
 
-/// Null, `[]`, or an object of empty values: an array, a group or a list nobody filled in.
-fn empty(v: &Value) -> bool {
-    match v {
-        Value::Null => true,
-        Value::Array(items) => items.is_empty(),
-        Value::Object(obj) => obj.values().all(empty),
+/// Whether `v` is what field `f` holds when nobody filled it in, judged by its kind: null;
+/// `[]` for a list (rows, blocks or a `hasMany` field); `""` for a text-like field; a group
+/// whose every subfield is empty by its own kind. A JSON value other than null is never
+/// empty: its `{}` is what someone wrote.
+fn empty(f: &Field, v: &Value) -> bool {
+    use FieldKind as K;
+    match (&f.kind, v) {
+        (_, Value::Null) => true,
+        (K::Json, _) => false,
+        (_, Value::Array(items)) => items.is_empty(),
+        (
+            K::Text { .. }
+            | K::Textarea { .. }
+            | K::Email
+            | K::Url
+            | K::Code { .. }
+            | K::Slug { .. }
+            | K::Select { .. }
+            | K::Radio { .. },
+            Value::String(s),
+        ) => s.is_empty(),
+        (K::Group { fields }, Value::Object(obj)) => {
+            let fields = data_fields(fields);
+            obj.iter().all(|(k, v)| {
+                fields
+                    .iter()
+                    .find(|sub| sub.name == *k)
+                    .is_some_and(|sub| empty(sub, v))
+            })
+        }
         _ => false,
     }
 }
@@ -91,7 +113,8 @@ mod tests {
             {"name": "featured", "type": "checkbox", "default": false},
             {"type": "row", "fields": [{"name": "rating", "type": "number"}]},
             {"name": "seo", "type": "group", "fields": [
-                {"name": "title", "type": "text"}, {"name": "score", "type": "number"}
+                {"name": "title", "type": "text"}, {"name": "score", "type": "number"},
+                {"name": "meta", "type": "json"}
             ]},
             {"name": "author", "type": "relationship", "relationTo": "users",
              "default": "$user.id", "access": {"create": false, "update": false}},
@@ -217,14 +240,17 @@ mod tests {
 
     #[test]
     fn an_empty_list_or_group_with_nothing_to_compare_doesnt_differ() {
-        let draft = json!({"rows": [], "tags": [], "seo": {}});
+        let draft = json!({"rows": [], "tags": [], "seo": {}, "title": ""});
         assert_eq!(differ(draft, None, None), [] as [&str; 0]);
-        let draft = json!({"seo": {"title": null, "score": null}});
+        let draft = json!({"seo": {"title": "", "score": null, "meta": null}});
         assert_eq!(differ(draft, None, None), [] as [&str; 0]);
         let draft = json!({"rows": [{"label": "x"}], "seo": {"title": "Hi"}});
         assert_eq!(differ(draft, None, None), ["seo", "rows"]);
-        // A JSON field's empty value was written by someone.
+        // A JSON value's `{}` was written by someone, at any depth.
         assert_eq!(differ(json!({"data": {}}), None, None), ["data"]);
+        assert_eq!(differ(json!({"seo": {"meta": {}}}), None, None), ["seo"]);
+        // A number's 0 and a checkbox's false are values.
+        assert_eq!(differ(json!({"seo": {"score": 0}}), None, None), ["seo"]);
         // Against a published value, empty is a change like any other.
         let published = json!({"rows": [{"label": "x"}]});
         assert_eq!(differ(json!({"rows": []}), Some(published), None), ["rows"]);
