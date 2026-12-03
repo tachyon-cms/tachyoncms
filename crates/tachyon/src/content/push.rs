@@ -2,9 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use tachyon_core::schema::{Field, FieldKind, RelationTo, data_fields};
 use tachyon_core::{is_slug, richtext, slugify};
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use super::{Site, front_matter};
@@ -26,8 +28,10 @@ pub struct SlugRef {
     pub at: String,
     pub collection: String,
     pub slug: String,
-    /// The line of the file it's on, for a link inside rich text.
+    /// The line of the file it's on, for a link inside the body.
     pub line: Option<usize>,
+    /// It's inside rich text, which the server resolves: nothing is written at `at`.
+    pub rich: bool,
 }
 
 /// One file, read.
@@ -65,7 +69,14 @@ pub fn read_document(
     if collection == "users" {
         return Err(vec![NO_USERS.into()]);
     }
-    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    // NFC, so a name macOS spelled decomposed is the slug its letters spell
+    let stem: String = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .nfc()
+        .collect();
+    let stem = stem.as_str();
     let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("");
     let global = collection == "globals";
     let (remote, name) = if global {
@@ -104,8 +115,10 @@ pub fn read_document(
             (entries, split.body, split.body_line)
         }
         "json" => match serde_json::from_str(src) {
-            Ok(Value::Object(map)) => (map.into_iter().collect(), "", 1),
+            Ok(Strict(Value::Object(map))) => (map.into_iter().collect(), "", 1),
             Ok(_) => return Err(vec!["a .json document is one object".into()]),
+            // a repeated key is a data error; anything else is the syntax
+            Err(e) if e.is_data() => return Err(vec![e.to_string()]),
             Err(e) => return Err(vec![format!("isn't JSON: {e}")]),
         },
         _ => return Err(vec!["a document is a .md or .json file".into()]),
@@ -126,7 +139,7 @@ pub fn read_document(
     let mut pick = None;
     for (k, v) in entries {
         match k.as_str() {
-            "id" => match v.as_str().and_then(|s| Uuid::try_parse(s).ok()) {
+            "id" => match v.as_str().and_then(uuid) {
                 Some(id) => input.id = Some(id),
                 None => errors.push("`id` isn't a UUID".into()),
             },
@@ -149,6 +162,9 @@ pub fn read_document(
             },
             _ if readable(&k).is_some() => {
                 input.fields.insert(k, v);
+            }
+            _ if remote.schema.data().iter().any(|f| f.name == k) => {
+                errors.push(format!("the key can't read {}", q(&k)))
             }
             _ => errors.push(format!("{} isn't a field of {name}", q(&k))),
         }
@@ -199,7 +215,7 @@ pub fn read_document(
                     &f.name,
                     &f.kind,
                     body,
-                    body_line,
+                    Some(body_line),
                     &mut input.refs,
                     &mut errors,
                 );
@@ -218,18 +234,28 @@ pub fn read_document(
     {
         match input.fields.get(&field.name) {
             Some(Value::String(s)) if is_slug(s) => input.slug = Some(s.clone()),
-            Some(v) => {
-                let s = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
-                let fix = slugify(&s);
+            Some(Value::String(s)) => {
+                let fix = slugify(s);
                 errors.push(match fix.is_empty() {
-                    true => format!("{} isn't a slug", q(&s)),
-                    false => format!("{} isn't a slug; try {fix}", q(&s)),
+                    true => format!("{} isn't a slug", q(s)),
+                    false => format!("{} isn't a slug; try {fix}", q(s)),
                 });
             }
+            Some(Value::Null) => errors.push(format!(
+                "`{0}` can't be cleared: it names the document; remove `{0}:` to use the file name",
+                field.name
+            )),
+            Some(_) => errors.push(format!(
+                "`{}` is a slug: write it as text, like hello-world",
+                field.name
+            )),
             None if is_slug(stem) => {
                 input.slug = Some(stem.into());
                 input.slug_from_name = true;
-                input.fields.insert(field.name.clone(), stem.into());
+                // a slug field the key can't read isn't sent
+                if readable(&field.name).is_some() {
+                    input.fields.insert(field.name.clone(), stem.into());
+                }
             }
             None => {
                 let fix = slugify(stem);
@@ -311,7 +337,7 @@ fn walk(
             }
             (FieldKind::RichText { .. }, v @ Value::String(_)) => {
                 let src = v.as_str().unwrap_or_default();
-                markdown(&at, &f.kind, src, 1, refs, errors);
+                markdown(&at, &f.kind, src, None, refs, errors);
                 *v = as_markdown(src);
             }
             (
@@ -346,8 +372,44 @@ fn walk(
     }
 }
 
+/// `s` as an id: only the hyphenated form a server writes (`0190c5c8-7b5e-…`).
+fn uuid(s: &str) -> Option<Uuid> {
+    (s.len() == 36).then(|| Uuid::try_parse(s).ok()).flatten()
+}
+
+/// A link by id as the API takes it: `{id: <uuid>}` becomes the bare id, and where the
+/// field takes several collections `{relationTo, id}` becomes `{relationTo, value}`.
+/// `false` when `v` isn't an object with an `id`, which is left for the caller.
+fn by_id(v: &mut Value, at: &str, to: &RelationTo, errors: &mut Vec<String>) -> bool {
+    let Value::Object(o) = v else { return false };
+    let Some(raw) = o.get("id") else { return false };
+    let Some(id) = raw.as_str().and_then(uuid) else {
+        errors.push(format!("{at}: `id` isn't a UUID"));
+        return true;
+    };
+    let id = id.to_string();
+    match (to, o.get("relationTo")) {
+        (RelationTo::One(_), None) if o.len() == 1 => *v = id.into(),
+        (RelationTo::Many(_), Some(Value::String(c))) if o.len() == 2 && to.allows(c) => {
+            *v = json!({"relationTo": c, "value": id})
+        }
+        (RelationTo::Many(_), Some(c)) if o.len() == 2 => errors.push(format!(
+            "{at}: {}: it links to {to}",
+            q(&c.as_str().map_or_else(|| c.to_string(), str::to_owned))
+        )),
+        (RelationTo::Many(_), None) => errors.push(format!(
+            "{at}: `{{id}}` names no collection; write {{relationTo, value}}"
+        )),
+        (RelationTo::One(_), _) => errors.push(format!("{at}: a link by id is {{id: <uuid>}}")),
+        (RelationTo::Many(_), _) => {
+            errors.push(format!("{at}: a link by id is {{relationTo, id: <uuid>}}"))
+        }
+    }
+    true
+}
+
 /// A relationship value: a slug (`ann`, `authors/ann`) becomes a `SlugRef`; an id, as a
-/// string or `{id: …}`, stays as it is.
+/// string or `{id: …}`, is put the way the API takes it.
 fn link(
     v: &mut Value,
     at: String,
@@ -355,9 +417,13 @@ fn link(
     refs: &mut Vec<SlugRef>,
     errors: &mut Vec<String>,
 ) {
+    if by_id(v, &at, to, errors) {
+        return;
+    }
     let Value::String(s) = v else { return };
-    // shortcut: a slug shaped like a UUID reads as an id; pull writes such links as {id}
-    if Uuid::try_parse(s).is_ok() {
+    // shortcut: a slug spelled as a hyphenated UUID reads as an id, since a .json pull
+    // writes links as bare ids; such a slug can't be linked by name, only by {id}
+    if uuid(s).is_some() {
         return;
     }
     let (collection, slug) = match (s.split_once('/'), to) {
@@ -394,14 +460,19 @@ fn link(
         collection,
         slug,
         line: None,
+        rich: false,
     });
 }
 
 /// An upload value: `media:<id>` or `media:<collection>/<id>` becomes the id (a link, where
-/// the field takes several collections); an id, as a string or `{id: …}`, stays.
+/// the field takes several collections); an id, as a string or `{id: …}`, is put the way
+/// the API takes it.
 fn media(v: &mut Value, at: &str, to: &RelationTo, errors: &mut Vec<String>) {
+    if by_id(v, at, to, errors) {
+        return;
+    }
     let Value::String(s) = v else { return };
-    if Uuid::try_parse(s).is_ok() {
+    if uuid(s).is_some() {
         return;
     }
     let Some(rest) = s.strip_prefix("media:") else {
@@ -418,7 +489,7 @@ fn media(v: &mut Value, at: &str, to: &RelationTo, errors: &mut Vec<String>) {
         Some((c, id)) => (Some(c), id),
         None => (None, rest),
     };
-    let Ok(id) = Uuid::try_parse(id) else {
+    let Some(id) = uuid(id) else {
         return errors.push(format!(
             "{at}: {} isn't media:<id> or media:<collection>/<id>",
             q(s)
@@ -443,25 +514,87 @@ fn media(v: &mut Value, at: &str, to: &RelationTo, errors: &mut Vec<String>) {
     };
 }
 
-/// Reads `src`, the Markdown of the rich text field at `at` starting on line `first` of
-/// the file, as the server would, so its errors come before any request, on the file's
-/// lines. Its links by slug become `SlugRef`s; the value itself stays Markdown.
+/// JSON whose objects may not repeat a key, at any depth: serde_json keeps the last one,
+/// and a reviewer reads the first (spec D4 refuses them in YAML for the same reason).
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(StrictVisitor).map(Strict)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
+        Ok(b.into())
+    }
+    fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
+        Ok(n.into())
+    }
+    fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
+        Ok(n.into())
+    }
+    fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number))
+    }
+    fn visit_str<E>(self, s: &str) -> Result<Value, E> {
+        Ok(s.into())
+    }
+    fn visit_string<E>(self, s: String) -> Result<Value, E> {
+        Ok(s.into())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(Strict(v)) = seq.next_element()? {
+            out.push(v);
+        }
+        Ok(out.into())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = Map::new();
+        while let Some(k) = map.next_key::<String>()? {
+            if out.contains_key(&k) {
+                return Err(de::Error::custom(format!("{} is in the file twice", q(&k))));
+            }
+            let Strict(v) = map.next_value()?;
+            out.insert(k, v);
+        }
+        Ok(out.into())
+    }
+}
+
+/// Reads `src`, the Markdown of the rich text field at `at`, as the server would, so its
+/// errors come before any request. `first` is the line of the file it starts on (the
+/// body's); without it (a front matter value) lines are counted within the value. Its
+/// links by slug become `SlugRef`s; the value itself stays Markdown.
 fn markdown(
     at: &str,
     kind: &FieldKind,
     src: &str,
-    first: usize,
+    first: Option<usize>,
     refs: &mut Vec<SlugRef>,
     errors: &mut Vec<String>,
 ) {
-    let shift = |line: usize| line + first - 1;
     match richtext::from_markdown(src, kind) {
         Ok(mut doc) => richtext::slug_refs_mut(&mut doc, kind, &mut |_, r| {
             refs.push(SlugRef {
                 at: at.into(),
                 collection: r["relationTo"].as_str().unwrap_or_default().into(),
                 slug: r["slug"].as_str().unwrap_or_default().into(),
-                line: r["line"].as_u64().map(|l| shift(l as usize)),
+                line: first
+                    .zip(r["line"].as_u64())
+                    .map(|(f, l)| f + l as usize - 1),
+                rich: true,
             })
         }),
         Err(found) => errors.extend(found.into_iter().map(|e| {
@@ -470,9 +603,10 @@ fn markdown(
                 .strip_prefix("line ")
                 .and_then(|rest| rest.split_once(": "))
                 .and_then(|(n, m)| Some((n.parse::<usize>().ok()?, m)));
-            match lined {
-                Some((n, m)) => format!("{at}: line {}: {m}", shift(n)),
-                None => format!("{at}: {}", e.message),
+            match (lined, first) {
+                (Some((n, m)), Some(f)) => format!("{at}: line {}: {m}", f + n - 1),
+                (Some((n, m)), None) => format!("{at}: line {n} of its value: {m}"),
+                (None, _) => format!("{at}: {}", e.message),
             }
         })),
     }
@@ -530,6 +664,15 @@ mod tests {
             "secret": {"read": false, "create": true, "update": true},
         }});
         collections.insert("notes".into(), remote(notes, notes_access));
+        let docs = json!({"slug": "docs", "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "slug", "type": "slug"},
+        ]});
+        let docs_access = json!({"read": true, "fields": {
+            "title": {"read": true, "create": true, "update": true},
+            "slug": {"read": false, "create": true, "update": true},
+        }});
+        collections.insert("docs".into(), remote(docs, docs_access));
         Site {
             collections,
             globals: BTreeMap::new(),
@@ -549,9 +692,9 @@ mod tests {
     fn unknown_keys_fail_before_any_request() {
         let errors = fails("posts", "posts/a.md", "---\ntitle: A\nsubtitle: B\n---\n");
         assert_eq!(errors, ["`subtitle` isn't a field of posts"]);
-        // A field the key's access says it can't read is unknown too.
+        // A field the key's access says it can't read is named as such.
         let errors = fails("notes", "notes/a.md", "---\ntitle: A\nsecret: B\n---\n");
-        assert_eq!(errors, ["`secret` isn't a field of notes"]);
+        assert_eq!(errors, ["the key can't read `secret`"]);
         let errors = fails("posts", "posts/a.json", r#"{"_body": "content"}"#);
         assert_eq!(errors, ["`_body` isn't a field of posts"]);
         let errors = fails("posts", "posts/a.json", r#"{"a\u0007b": 1}"#);
@@ -620,11 +763,6 @@ mod tests {
                 "posts/Intro.json",
                 "`Intro` isn't a slug; rename the file to intro.json or set slug:",
             ),
-            // decomposed, as macOS may spell it: the combining accent isn't a letter
-            (
-                "posts/cafe\u{301}.md",
-                "`cafe\u{301}` isn't a slug; rename the file to cafe.md or set slug:",
-            ),
             (
                 "posts/!!.md",
                 "`!!` isn't a slug; rename the file or set slug:",
@@ -633,11 +771,36 @@ mod tests {
             let src = if file.ends_with(".json") { "{}" } else { "" };
             assert_eq!(fails("posts", file, src), [needs], "{file}");
         }
-        // Composed, it's a slug as it is: slugify keeps letters beyond ASCII.
-        let input = read("posts", "posts/caf\u{e9}.md", "").unwrap();
-        assert_eq!(input.slug.as_deref(), Some("caf\u{e9}"));
+        // Composed, it's a slug as it is: slugify keeps letters beyond ASCII. Decomposed,
+        // as macOS may spell it, it's read as NFC: the same slug.
+        for file in ["posts/caf\u{e9}.md", "posts/cafe\u{301}.md"] {
+            let input = read("posts", file, "").unwrap();
+            assert_eq!(input.slug.as_deref(), Some("caf\u{e9}"), "{file}");
+            assert_eq!(input.fields["slug"], "caf\u{e9}");
+        }
         let errors = fails("posts", "posts/a.md", "---\nslug: Hello\n---\n");
         assert_eq!(errors, ["`Hello` isn't a slug; try hello"]);
+        // In front matter `2026` is the slug "2026"; a JSON number is no slug.
+        assert_eq!(
+            read("posts", "posts/a.md", "---\nslug: 2026\n---\n")
+                .unwrap()
+                .slug
+                .as_deref(),
+            Some("2026")
+        );
+        let errors = fails("posts", "posts/a.json", r#"{"slug": 2026}"#);
+        assert_eq!(
+            errors,
+            ["`slug` is a slug: write it as text, like hello-world"]
+        );
+        let errors = fails("posts", "posts/a.md", "---\nslug:\n---\n");
+        let cleared =
+            "`slug` can't be cleared: it names the document; remove `slug:` to use the file name";
+        assert_eq!(errors, [cleared]);
+        // A slug field the key can't read is matched by the name but never sent.
+        let input = read("docs", "docs/intro.md", "").unwrap();
+        assert_eq!(input.slug.as_deref(), Some("intro"));
+        assert!(input.fields.is_empty());
     }
 
     #[test]
@@ -735,6 +898,7 @@ mod tests {
             collection: collection.into(),
             slug: slug.into(),
             line: None,
+            rich: false,
         };
         assert_eq!(
             input.refs,
@@ -749,10 +913,27 @@ mod tests {
             input.fields["editor"],
             json!({"relationTo": "editors", "value": "bo"})
         );
-        assert_eq!(input.fields["related"], json!(["intro", {"id": ID}]));
+        // {id} is put as the API takes it.
+        assert_eq!(input.fields["related"], json!(["intro", ID]));
         assert_eq!(input.fields["cover"], ID);
         let input = read("posts", "posts/a.md", "---\nauthor: ann\n---\n").unwrap();
         assert_eq!(input.refs, [slug_ref("author", "authors", "ann")]);
+        let src =
+            format!("---\neditor: {{relationTo: editors, id: {ID}}}\ncover: {{id: {ID}}}\n---\n");
+        let input = read("posts", "posts/a.md", &src).unwrap();
+        assert_eq!(
+            input.fields["editor"],
+            json!({"relationTo": "editors", "value": ID})
+        );
+        assert_eq!(input.fields["cover"], ID);
+        // Only the hyphenated form is an id: the same digits run together are a slug.
+        let plain = ID.replace('-', "");
+        let input = read(
+            "posts",
+            "posts/a.md",
+            &format!("---\nauthor: {plain}\n---\n"),
+        );
+        assert_eq!(input.unwrap().refs, [slug_ref("author", "authors", &plain)]);
 
         for (line, error) in [
             (
@@ -764,6 +945,15 @@ mod tests {
                 "author: `posts/ann`: it links to authors",
             ),
             ("author: Ann", "author: `Ann` isn't a slug"),
+            ("author: {id: nope}", "author: `id` isn't a UUID"),
+            (
+                "editor: {id: 0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f70}",
+                "editor: `{id}` names no collection; write {relationTo, value}",
+            ),
+            (
+                "editor: {relationTo: posts, id: 0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f70}",
+                "editor: `posts`: it links to authors, editors",
+            ),
             (
                 "cover: ./img/cover.png",
                 "cover: local files are uploaded from step 10 on",
@@ -819,6 +1009,20 @@ mod tests {
             fails("posts", "posts/a.json", "[]"),
             ["a .json document is one object"]
         );
+        // A repeated key is refused at any depth, naming it.
+        let errors = fails("posts", "posts/a.json", r#"{"slug": "a", "slug": "b"}"#);
+        assert!(
+            errors[0].starts_with("`slug` is in the file twice"),
+            "{errors:?}"
+        );
+        let src = r#"{"seo": {"summary": "a", "summary": "b"}}"#;
+        let errors = fails("posts", "posts/a.json", src);
+        assert!(
+            errors[0].starts_with("`summary` is in the file twice"),
+            "{errors:?}"
+        );
+        let errors = fails("posts", "posts/a.json", "{");
+        assert!(errors[0].starts_with("isn't JSON: "), "{errors:?}");
         assert_eq!(
             fails("posts", "posts/a.json", r#"{"_status": "live"}"#),
             ["`_status` is draft or published"]
@@ -847,7 +1051,15 @@ mod tests {
                 collection: "posts".into(),
                 slug: "intro".into(),
                 line: Some(5),
+                rich: true,
             }]
+        );
+        // Rich text in front matter counts lines within its value, and says so.
+        let src = "---\nseo:\n  summary: \"a\\n<div>\"\n---\n";
+        let errors = fails("posts", "posts/a.md", src);
+        assert!(
+            errors[0].starts_with("seo.summary: line 2 of its value: raw HTML"),
+            "{errors:?}"
         );
         // The body stays Markdown: the server resolves its links.
         assert_eq!(
