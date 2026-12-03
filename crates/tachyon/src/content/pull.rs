@@ -782,6 +782,10 @@ pub fn write_file(dir: &Path, rel: &Path, bytes: &[u8]) -> Result<Metadata, Stri
         Ok(m) if !m.is_file() => return Err("something other than a file is there".into()),
         _ => {}
     }
+    // Every folder was checked above, but by path: one swapped for a link between that
+    // check and the open below is followed, as with the twin's removal.
+    // shortcut: path checks narrow but can't close the swap window without openat on the
+    // checked folder; upgrade if libc is ever allowed
     let temp = folder.join(format!("{TEMP}{}", Uuid::new_v4().simple()));
     let written = OpenOptions::new()
         .write(true)
