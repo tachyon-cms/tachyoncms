@@ -41,7 +41,17 @@ pub fn differing_fields(
 fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
-            x == y || ((x.is_f64() || y.is_f64()) && x.as_f64() == y.as_f64())
+            let int =
+                |n: &serde_json::Number| n.as_i64().map(i128::from).or(n.as_u64().map(i128::from));
+            match (int(x), int(y)) {
+                (Some(i), Some(j)) => i == j,
+                // One integer, one float: through f64 an integer above 2^53 would round.
+                (Some(i), None) | (None, Some(i)) => {
+                    let f = x.as_f64().filter(|_| x.is_f64()).or(y.as_f64());
+                    f.is_some_and(|f| f.fract() == 0.0 && f as i128 == i)
+                }
+                (None, None) => x.as_f64() == y.as_f64(),
+            }
         }
         (Value::Array(x), Value::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same(a, b))
@@ -82,6 +92,24 @@ mod tests {
     fn differ(draft: Value, published: Option<Value>, created_by: Option<Uuid>) -> Vec<String> {
         let published = published.map(obj);
         differing_fields(&fields(), &obj(draft), published.as_ref(), created_by)
+    }
+
+    #[test]
+    fn an_explicit_null_published_value_isnt_replaced_by_the_default() {
+        let published = json!({"featured": null});
+        assert_eq!(
+            differ(json!({"featured": false}), Some(published), None),
+            ["featured"]
+        );
+    }
+
+    #[test]
+    fn a_large_integer_doesnt_round_to_a_float() {
+        let published = json!({"rating": 9007199254740992.0});
+        let draft = json!({"rating": 9007199254740993_u64});
+        assert_eq!(differ(draft, Some(published.clone()), None), ["rating"]);
+        let draft = json!({"rating": 9007199254740992_u64});
+        assert_eq!(differ(draft, Some(published), None), [] as [&str; 0]);
     }
 
     #[test]
