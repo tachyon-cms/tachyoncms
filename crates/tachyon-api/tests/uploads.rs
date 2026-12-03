@@ -20,6 +20,7 @@ use sqlx::PgPool;
 use tachyon_api::{JobsConfig, Options, UploadsConfig};
 use tachyon_db::files::{self, CLEANUP, NewFile};
 use tachyon_media::fixtures;
+use tachyon_media::sha256_hex as sha;
 use tachyon_media::storage::{StorageConfig, Storages, object_key};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -1826,11 +1827,6 @@ async fn paste_url_allow_list_and_cap(pool: PgPool) {
     assert_eq!(res.json["detail"], "this collection doesn't take URLs");
 }
 
-/// Lowercase hex SHA-256 of `bytes`, as a file's hashes are written.
-fn sha(bytes: &[u8]) -> String {
-    hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(bytes)[..])
-}
-
 /// The bytes `doc`'s file is served with.
 async fn served(app: &Router, doc: &Value) -> Vec<u8> {
     use http_body_util::BodyExt;
@@ -1954,4 +1950,42 @@ async fn a_pasted_url_is_hashed(pool: PgPool) {
         (sent.as_str(), kept.as_str()),
         (&*sha(&image), &*sha(&image))
     );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_resized_original_is_hashed_as_stored(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(
+        &app,
+        "images",
+        json!({"upload": {"resizeOptions": {"width": 100}}}),
+    )
+    .await;
+    let png = fixtures::encoded(&fixtures::gradient(300, 200), image::ImageFormat::Png);
+    let res = upload(&app, "POST", "/api/images", Some(&png), "a.png", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["width"], 100, "{}", res.json);
+    let (sent, kept) = hashes(&pool, &app, &res.json).await;
+    assert_eq!(sent, sha(&png));
+    assert_eq!(kept, sha(&stored(&d)));
+    assert_ne!(kept, sent, "resized");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_exif_rotated_image_is_hashed_as_stored(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({})).await;
+    let jpeg = fixtures::with_exif(
+        fixtures::encoded(&fixtures::gradient(40, 20), image::ImageFormat::Jpeg),
+        fixtures::exif(Some(6), false),
+    );
+    let res = upload(&app, "POST", "/api/images", Some(&jpeg), "turned.jpg", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["width"], 20, "turned upright: {}", res.json);
+    let (sent, kept) = hashes(&pool, &app, &res.json).await;
+    assert_eq!(sent, sha(&jpeg));
+    assert_eq!(kept, sha(&stored(&d)));
+    assert_ne!(kept, sent, "re-encoded upright");
 }

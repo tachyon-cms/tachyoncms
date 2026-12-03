@@ -174,7 +174,7 @@ pub(crate) async fn run_attributes(state: &AppState, job: &Job) -> Result<(), Jo
         let size = u64::try_from(f.filesize).unwrap_or_default();
         let dir = &state.media.temp_dir;
         let stored = async {
-            match crate::uploads::download(storage, &f.key, dir, &f.filename, size).await {
+            match crate::uploads::download(storage, &f.key, dir, &f.filename, size, false).await {
                 Ok(Some(spool)) => storage
                     .put_file(&f.key, spool.file.path(), &f.mime_type)
                     .await
@@ -323,6 +323,7 @@ pub(crate) async fn run_sizes(state: &AppState, job: &Job) -> Result<(), JobErro
             &state.media.temp_dir,
             &file.filename,
             size,
+            false,
         )
         .await
         .map_err(retry)?

@@ -22,6 +22,16 @@ pub fn spool_in(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         .tempfile_in(dir)
 }
 
+/// The SHA-256 of `bytes`, in lowercase hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    sha256_finish(<sha2::Sha256 as sha2::Digest>::new_with_prefix(bytes))
+}
+
+/// What `hash` was fed, as its SHA-256 in lowercase hex: for bytes hashed as they stream.
+pub fn sha256_finish(hash: sha2::Sha256) -> String {
+    hex::encode(&sha2::Digest::finalize(hash)[..])
+}
+
 /// The SHA-256 of the file at `path`, in lowercase hex, read in pieces.
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     use sha2::Digest;
@@ -30,7 +40,7 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut buf = vec![0; 64 * 1024];
     loop {
         match file.read(&mut buf)? {
-            0 => return Ok(hex::encode(&hash.finalize()[..])),
+            0 => return Ok(sha256_finish(hash)),
             n => hash.update(&buf[..n]),
         }
     }
@@ -58,6 +68,16 @@ pub fn sweep_spools(dir: &Path, age: Duration) -> std::io::Result<usize> {
 
 #[cfg(test)]
 mod spool_tests {
+    #[test]
+    fn hashes_are_lowercase_hex_sha256() {
+        // FIPS 180-2's "abc".
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(crate::sha256_hex(b"abc"), abc);
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut f, b"abc").unwrap();
+        assert_eq!(crate::sha256_file(f.path()).unwrap(), abc);
+    }
+
     use std::time::{Duration, SystemTime};
 
     #[test]

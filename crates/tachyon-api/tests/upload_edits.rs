@@ -20,6 +20,7 @@ use sqlx::PgPool;
 use tachyon_api::{JobsConfig, Options, UploadsConfig};
 use tachyon_db::files;
 use tachyon_media::fixtures;
+use tachyon_media::sha256_hex as sha;
 use tachyon_media::storage::{StorageConfig, Storages};
 use tower::ServiceExt;
 use url::Url;
@@ -1016,11 +1017,6 @@ async fn bad_focal_values_hide_like_other_errors(pool: PgPool) {
     assert_problem(&res, 422);
     assert_eq!(res.json["errors"][0]["path"], "", "{}", res.json);
     assert!(!res.json.to_string().contains("focalX"), "{}", res.json);
-}
-
-/// Lowercase hex SHA-256 of `bytes`.
-fn sha(bytes: &[u8]) -> String {
-    hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(bytes)[..])
 }
 
 /// An edit's new file is the server's own: `sha256` equals `storedSha256`, the hash of what

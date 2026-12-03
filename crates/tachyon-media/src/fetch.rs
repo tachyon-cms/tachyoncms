@@ -45,8 +45,9 @@ pub struct Spool {
     pub head: Vec<u8>,
     /// The name it came under, sanitised.
     pub name: String,
-    /// The SHA-256 of the bytes as they came, in lowercase hex.
-    pub sha256: String,
+    /// The SHA-256 of the bytes as they came, in lowercase hex; `None` when whoever
+    /// spooled them had no use for it.
+    pub sha256: Option<String>,
 }
 
 /// Why a fetch failed. None of them carry the resolved address or what the server sent.
@@ -187,7 +188,7 @@ impl SafeFetch {
             len,
             head,
             name: filename_of(url),
-            sha256: hex::encode(&hash.finalize()[..]),
+            sha256: Some(crate::sha256_finish(hash)),
         })
     }
 }
