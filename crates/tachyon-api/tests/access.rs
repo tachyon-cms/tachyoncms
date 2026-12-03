@@ -192,3 +192,75 @@ async fn created_by_and_updated_by_are_filled(pool: PgPool) {
     assert_eq!(row, (Some(admin_id), Some(editor_id)));
     let _: Value = me.json;
 }
+
+/// The API with `allow_id_on_create` set as given, signed in as `email` when one is named.
+async fn ids_app(pool: &PgPool, on: bool, email: Option<&str>) -> Router {
+    let options = tachyon_api::Options {
+        allow_id_on_create: on,
+        ..Default::default()
+    };
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    match email {
+        Some(email) => common::signed_in(app, email).await,
+        None => app,
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn access_shows_allow_id_on_create_both_ways_to_a_creator(pool: PgPool) {
+    let _ = site(&pool).await;
+    common::add_user(&pool, "e@example.com", "editor").await;
+    for on in [true, false] {
+        let editor = ids_app(&pool, on, Some("e@example.com")).await;
+        let res = send(&editor, "GET", "/api/access", None).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        assert_eq!(res.json["collections"]["posts"]["create"], true);
+        assert_eq!(res.json["allowIDOnCreate"], on, "{}", res.json);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn allow_id_on_create_is_omitted_for_signed_out_and_read_only_keys(pool: PgPool) {
+    let (admin, _) = site(&pool).await;
+    let key = send(
+        &admin,
+        "POST",
+        "/api/auth/keys",
+        Some(&json!({"name": "site", "scopes": ["posts:read"]}).to_string()),
+    )
+    .await;
+    assert_eq!(key.status, 201, "{}", key.json);
+    let key = key.json["key"].as_str().unwrap().to_owned();
+    common::add_user(&pool, "v@example.com", "viewer").await;
+    let callers = [
+        ids_app(&pool, true, None).await,
+        common::with_key(ids_app(&pool, true, None).await, &key),
+        ids_app(&pool, true, Some("v@example.com")).await,
+    ];
+    for app in &callers {
+        let res = send(app, "GET", "/api/access", None).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        let body = res.json.as_object().unwrap();
+        assert!(!body.contains_key("allowIDOnCreate"), "{}", res.json);
+    }
+}
+
+/// No key scope opens `users` without content create too (only `admin` does), so a role
+/// that manages users but only reads content is the caller whose one create is on users.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn allow_id_on_create_shows_where_the_only_create_is_on_users(pool: PgPool) {
+    let (admin, _) = site(&pool).await;
+    let role = json!({"slug": "people", "name": "People",
+        "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    common::add_user(&pool, "p@example.com", "people").await;
+    let people = ids_app(&pool, true, Some("p@example.com")).await;
+    let res = send(&people, "GET", "/api/access", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["collections"]["posts"]["create"], false);
+    assert_eq!(res.json["collections"]["users"]["create"], true);
+    assert_eq!(res.json["allowIDOnCreate"], true, "{}", res.json);
+}

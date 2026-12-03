@@ -330,6 +330,16 @@ async fn purge_where(
     let mut tx = state.pool.begin().await.map_err(DbError::from)?;
     let ids = query::lock_trash_in(&mut tx, c.id, c.schema_version, read, id).await?;
     let deleted = documents::purge_in(&mut tx, c.id, &ids).await?;
+    if let Some(id) = id {
+        crate::documents::paused("purge", id).await;
+    }
     tx.commit().await.map_err(DbError::from)?;
     Ok(deleted)
+}
+
+/// Holds the next purge of document `id` open after its delete, before it commits, as
+/// `pause_next_update` holds an update.
+#[doc(hidden)]
+pub fn pause_next_purge(id: Uuid) -> std::sync::Arc<crate::documents::Pause> {
+    crate::documents::pause_next("purge", id)
 }

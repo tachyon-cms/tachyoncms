@@ -18,6 +18,11 @@ listen = "127.0.0.1:3000"
 # client_ip_header = "x-forwarded-for"    # or forwarded, x-real-ip, cf-connecting-ip,
 #                                         # true-client-ip, fly-client-ip
 
+# Let a create keep the id it sends, so content moved from another server keeps its ids
+# and the links between them. Off, a sent id is ignored and the server picks one. Turn it
+# on only where everyone who can create is trusted to choose ids.
+# allow_id_on_create = false
+
 [auth]
 session_idle = "7d"         # signed out after this long without use
 session_absolute = "30d"    # and after this long whatever happens
