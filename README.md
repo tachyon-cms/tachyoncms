@@ -767,6 +767,8 @@ Each document gets one line: `+` created, `~` updated with the fields that chang
 
 `--dry-run` prints the same lines and writes nothing, and it exits the way the real push would: 1 if a file would fail. `--collection posts` (repeatable) pushes only that folder. Images and upload folders come in a later release, and so does publishing: until then, push writes drafts where a collection has them.
 
+Give push a key that can read everything it writes. If yours reads a collection, or its drafts, only when a condition holds, push still updates what it can find there but won't create anything new. It couldn't find the new document on the next run, and you'd get another copy every time.
+
 ## Roadmap
 
 Done: content types, validation and REST CRUD; filters, sorting, relationships and globals; sign-in, sessions, API keys and access rules; rich text and blocks; drafts, versions, scheduled publishing and the trash; uploads, image sizes and the media library. v0.3.0 ships all of it as signed binaries and a Docker image.
