@@ -74,6 +74,8 @@ struct Run<'a> {
     noted: HashSet<PathBuf>,
     /// Documents whose write failed.
     lost: HashSet<Uuid>,
+    /// A twin couldn't be removed: exit 1, but no document failed.
+    untidy: bool,
 }
 
 impl<'a> Run<'a> {
@@ -86,6 +88,7 @@ impl<'a> Run<'a> {
             ids: HashMap::new(),
             noted: HashSet::new(),
             lost: HashSet::new(),
+            untidy: false,
         }
     }
 
@@ -124,7 +127,11 @@ impl<'a> Run<'a> {
         if same && unchanged() {
             match fs::remove_file(&path) {
                 Ok(()) => println!("- {}", shown(&twin.to_string_lossy())),
-                Err(e) => self.fail(&format!("{}: couldn't remove it: {e}", twin.display())),
+                Err(e) => {
+                    let why = format!("{}: couldn't remove it: {e}", twin.display());
+                    eprintln!("✗ {}", shown(&why));
+                    self.untidy = true;
+                }
             }
             return;
         }
@@ -168,6 +175,24 @@ impl<'a> Run<'a> {
             None => "not written by this pull; left as it is".into(),
         };
         eprintln!("? {}", shown(&format!("{}: {why}", rel.display())));
+    }
+
+    /// The last line: documents pulled, written and failed.
+    fn summary(&self) -> String {
+        format!(
+            "pulled {}: {} written, {} failed",
+            self.written + self.failed,
+            self.written,
+            self.failed
+        )
+    }
+
+    fn exit(&self) -> Exit {
+        if self.failed > 0 || self.untidy {
+            Exit::Failed
+        } else {
+            Exit::Ok
+        }
     }
 
     fn fail(&mut self, why: &str) {
@@ -366,17 +391,8 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         }
     }
 
-    println!(
-        "pulled {}: {} written, {} failed",
-        run.written + run.failed,
-        run.written,
-        run.failed
-    );
-    Ok(if run.failed > 0 {
-        Exit::Failed
-    } else {
-        Exit::Ok
-    })
+    println!("{}", run.summary());
+    Ok(run.exit())
 }
 
 fn is_json(rel: &Path) -> bool {
@@ -1033,23 +1049,27 @@ mod tests {
         use super::*;
         use crate::content::{Remote, Site};
 
-        #[test]
-        fn an_uploaded_notes_md_with_a_sidecar_stays() {
-            let media = schema(json!({"slug": "media", "upload": true, "fields": [
-                {"name": "alt", "type": "text"},
-            ]}));
-            let site = Site {
+        /// A site of the one collection `schema`, readable whole.
+        fn site(schema: CollectionSchema) -> Site {
+            Site {
                 collections: BTreeMap::from([(
-                    "media".to_owned(),
+                    schema.slug.clone(),
                     Remote {
-                        schema: media,
+                        schema,
                         drafts: false,
                         access: json!({"read": true}),
                     },
                 )]),
                 globals: BTreeMap::new(),
                 allow_id_on_create: false,
-            };
+            }
+        }
+
+        #[test]
+        fn an_uploaded_notes_md_with_a_sidecar_stays() {
+            let site = site(schema(json!({"slug": "media", "upload": true, "fields": [
+                {"name": "alt", "type": "text"},
+            ]})));
             let dir = tempfile::tempdir().unwrap();
             let d = dir.path();
             fs::create_dir(d.join("media")).unwrap();
@@ -1068,6 +1088,24 @@ mod tests {
             fs::remove_file(d.join("media/notes.md.json")).unwrap();
             run.twin(&site, Path::new("media/notes.json"), ID, true);
             assert!(!d.join("media/notes.md").exists());
+        }
+
+        #[test]
+        fn a_twin_that_cant_be_removed_fails_the_run_but_not_a_document() {
+            let site = site(posts());
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            let mut run = Run::new(d);
+            run.save(&site, Path::new("posts/a.json"), ID, false, b"{}\n");
+            fs::write(d.join("posts/a.md"), format!("---\nid: {ID}\n---\n")).unwrap();
+            // A folder that can't be written to: the twin can't be removed.
+            let posts = d.join("posts");
+            fs::set_permissions(&posts, fs::Permissions::from_mode(0o555)).unwrap();
+            run.twin(&site, Path::new("posts/a.json"), ID, false);
+            fs::set_permissions(&posts, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(d.join("posts/a.md").is_file(), "running as root?");
+            assert_eq!(run.summary(), "pulled 1: 1 written, 0 failed");
+            assert_eq!(run.exit(), Exit::Failed);
         }
     }
 }
