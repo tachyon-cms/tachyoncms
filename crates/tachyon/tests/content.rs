@@ -3261,6 +3261,10 @@ mod pull_json {
             .execute(&pool)
             .await
             .unwrap();
+        let _scratch = Scratch {
+            name: name.clone(),
+            on: (*pool.connect_options()).clone(),
+        };
         let b = sqlx::postgres::PgPoolOptions::new()
             .max_connections(2)
             .connect_with((*pool.connect_options()).clone().database(&name))
@@ -3280,12 +3284,41 @@ mod pull_json {
         by_slug(&admin_b, "posts", "draft").await;
         admin_b.close().await;
         b.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE {name} WITH (FORCE)"
-        )))
-        .execute(&pool)
-        .await
-        .unwrap();
         admin.close().await;
+    }
+
+    /// A database a test makes beside its own, dropped however the test ends: a failed
+    /// assertion would otherwise leave it on the server.
+    struct Scratch {
+        name: String,
+        /// The test's own database, to drop it from.
+        on: sqlx::postgres::PgConnectOptions,
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            use sqlx::Connection;
+            let (name, on) = (self.name.clone(), self.on.clone());
+            // Drop can't await, and the test's runtime may be unwinding: use a runtime of
+            // its own, on a thread of its own.
+            let dropped = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(async {
+                    let mut c = sqlx::PgConnection::connect_with(&on).await?;
+                    let sql = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .execute(&mut c)
+                        .await?;
+                    c.close().await
+                })
+                .map_err(std::io::Error::other)
+            })
+            .join();
+            if !std::thread::panicking() {
+                dropped.unwrap().unwrap();
+            }
+        }
     }
 }
