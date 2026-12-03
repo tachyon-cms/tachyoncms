@@ -3008,6 +3008,13 @@ mod pull_json {
                 "fields": [{"name": "text", "type": "text"}, {"name": "note", "type": "text"}]}),
         )
         .await;
+        // A multi-word global: `_` is a global's word break, never `-`.
+        support::apply_schema(
+            &admin,
+            json!({"slug": "site_settings", "kind": "global",
+                "fields": [{"name": "motto", "type": "text"}]}),
+        )
+        .await;
         let ann = create(&admin, "authors", json!({"name": "Ann", "slug": "ann"})).await;
         let bob = create(&admin, "authors", json!({"name": "Bob", "slug": "bob"})).await;
         create(
@@ -3053,6 +3060,7 @@ mod pull_json {
         )
         .await;
         patch(&admin, "/api/globals/settings", json!({"tagline": "Hi"})).await;
+        patch(&admin, "/api/globals/site_settings", json!({"motto": "Go"})).await;
         patch(&admin, "/api/globals/banner", json!({"text": "Live"})).await;
         publish(&admin, "banner", "").await;
         patch(&admin, "/api/globals/banner", json!({"text": "Draft"})).await;
@@ -3098,6 +3106,7 @@ mod pull_json {
             "authors/bob.json",
             "globals/banner.json",
             "globals/settings.json",
+            "globals/site_settings.json",
             "pages/rich.json",
             "posts/draft-only.json",
             "posts/edited.json",
@@ -3109,7 +3118,7 @@ mod pull_json {
         assert_eq!(files(dir.path()), want, "{run:?}");
         assert_eq!(
             run.lines().last(),
-            Some(&"pulled 10: 10 written, 0 failed"),
+            Some(&"pulled 11: 11 written, 0 failed"),
             "{run:?}"
         );
         // The id fallback carries its slug, or push would read the id as one.

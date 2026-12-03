@@ -357,16 +357,16 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             eprintln!("! globals/{}: never saved; nothing to pull", shown(slug));
             continue;
         };
-        // A global's file is named by its slug: by id, push couldn't find it.
-        let name = doc_name(Some(slug), id, "json");
-        if name != format!("{slug}.json") {
+        // A global's file is named by its slug, which is an identifier like a
+        // collection's: by id, push couldn't find it.
+        let Some(name) = collection_dir(slug) else {
             eprintln!(
                 "! globals/{}: that name can't be a file; not pulled",
                 shown(slug)
             );
             continue;
-        }
-        let rel = Path::new("globals").join(name);
+        };
+        let rel = Path::new("globals").join(format!("{name}.json"));
         if !run.claims.take(run.dir, &rel) {
             run.fail(&format!("{}: already written by this run", rel.display()));
             continue;
