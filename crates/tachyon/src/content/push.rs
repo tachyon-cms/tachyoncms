@@ -782,8 +782,10 @@ async fn match_one(client: &Client, site: &Site, input: &Input) -> Result<Matche
         field.name,
         encode(slug)
     );
-    match docs(client, &format!("{list}{}", draft_param(r)))
+    // Two hits already decide, so one page of two is enough.
+    match page(client, &format!("{list}{}", draft_param(r)))
         .await?
+        .0
         .as_slice()
     {
         [doc] => {
@@ -805,7 +807,7 @@ async fn match_one(client: &Client, site: &Site, input: &Input) -> Result<Matche
     }
     // No draft has it: a published copy that does is a document whose draft was renamed.
     if r.drafts
-        && let [doc, ..] = docs(client, &list).await?.as_slice()
+        && let [doc, ..] = page(client, &list).await?.0.as_slice()
     {
         let id = doc["id"].as_str().unwrap_or_default();
         let draft = find(client, &format!("{base}/{}?depth=0&draft=true", seg(id)?)).await?;
@@ -872,22 +874,24 @@ async fn find(client: &Client, path: &str) -> Result<Option<Value>, Why> {
 /// GETs the list at `path`: its `docs`, every page of them, up to `MAX_PAGES`.
 async fn docs(client: &Client, path: &str) -> Result<Vec<Value>, Why> {
     let mut out = Vec::new();
-    for page in 1..=MAX_PAGES {
-        let at = format!("{path}&page={page}");
-        let mut v = client
-            .get_json(&at)
-            .await
-            .map_err(|e| failed(client, "GET", &at, e))?;
-        let Value::Array(found) = v["docs"].take() else {
-            return Err(format!("GET /{} answered without docs", route(&at)).into());
-        };
-        if found.is_empty() || v["hasNextPage"] != true {
-            out.extend(found);
+    for n in 1..=MAX_PAGES {
+        let (found, more) = page(client, &format!("{path}&page={n}")).await?;
+        let last = found.is_empty() || !more;
+        out.extend(found);
+        if last {
             return Ok(out);
         }
-        out.extend(found);
     }
     Err(format!("GET /{} answered more than {MAX_PAGES} pages", route(path)).into())
+}
+
+/// GETs one page of the list at `at`: its `docs`, and whether there's a next page.
+async fn page(client: &Client, at: &str) -> Result<(Vec<Value>, bool), Why> {
+    let mut v = (client.get_json(at).await).map_err(|e| failed(client, "GET", at, e))?;
+    let Value::Array(found) = v["docs"].take() else {
+        return Err(format!("GET /{} answered without docs", route(at)).into());
+    };
+    Ok((found, v["hasNextPage"] == true))
 }
 
 /// `path` without its query.
@@ -1170,7 +1174,9 @@ fn same(
         (FieldKind::Array { .. } | FieldKind::Blocks { .. }, Value::Array(o), Value::Array(n)) => {
             o.len() == n.len()
                 && o.iter().zip(n).enumerate().all(|(i, (o, n))| {
-                    // An array row's `id` is a field the schema names, if any (D6a).
+                    // An array row's `id` is a field the schema names, if any (D6a): this
+                    // server stores array rows without ids, so a change only to a row's
+                    // id isn't compared.
                     let (fields, own) = match kind {
                         FieldKind::Array { fields, .. } => (fields.as_slice(), &[][..]),
                         _ => (
