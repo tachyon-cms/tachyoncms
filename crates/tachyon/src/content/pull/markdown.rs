@@ -514,3 +514,124 @@ fn write_and_check(
     }
     Ok(src)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::response::{IntoResponse, Response};
+    use serde::Deserialize;
+
+    use super::*;
+    use crate::content::Remote;
+
+    const ANN: Uuid = Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_00a1);
+
+    /// A stub serving `api/authors`, each query answered by `answer`; the queries seen.
+    async fn stub(
+        answer: impl Fn(&str) -> Response + Clone + Send + Sync + 'static,
+    ) -> (Client, Arc<Mutex<Vec<String>>>) {
+        use axum::extract::RawQuery;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let app = axum::Router::new().route(
+            "/api/authors",
+            axum::routing::get(move |RawQuery(q): RawQuery| {
+                let (s, answer) = (s.clone(), answer.clone());
+                async move {
+                    let q = q.unwrap_or_default();
+                    s.lock().unwrap().push(q.clone());
+                    answer(&q)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = client::server_url(&format!("http://{addr}")).unwrap();
+        (client::connect(base, "k").unwrap(), seen)
+    }
+
+    fn site() -> Site {
+        let schema = json!({"slug": "authors", "fields": [{"name": "slug", "type": "slug"}]});
+        let remote = Remote {
+            schema: CollectionSchema::deserialize(schema).unwrap(),
+            drafts: false,
+            access: json!({"read": true}),
+        };
+        Site {
+            collections: BTreeMap::from([("authors".to_owned(), remote)]),
+            globals: BTreeMap::new(),
+            allow_id_on_create: false,
+        }
+    }
+
+    fn ann() -> BTreeMap<String, BTreeSet<Uuid>> {
+        BTreeMap::from([("authors".to_owned(), BTreeSet::from([ANN]))])
+    }
+
+    #[tokio::test]
+    async fn each_linked_document_is_asked_for_once_a_run() {
+        let (client, seen) = stub(|_| {
+            axum::Json(json!({"docs": [{"id": ANN.to_string(), "slug": "ann"}],
+                "hasNextPage": false}))
+            .into_response()
+        })
+        .await;
+        let mut known = Known::default();
+        known.lookup(&client, &site(), ann()).await.unwrap();
+        known.lookup(&client, &site(), ann()).await.unwrap();
+        assert_eq!(
+            known.slugs.get(&("authors".to_owned(), ANN)).unwrap(),
+            "ann"
+        );
+        // Once by id, once by slug as push asks.
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].contains("where[id][in]="), "{seen:?}");
+        assert!(seen[1].contains("where[slug][in]=ann"), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_collection_that_cant_be_looked_up_is_linked_by_id() {
+        let (client, seen) =
+            stub(|_| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()).await;
+        let mut known = Known::default();
+        known.lookup(&client, &site(), ann()).await.unwrap();
+        assert_eq!(
+            known.broken["authors"],
+            "GET /api/authors answered 500: boom"
+        );
+        assert!(known.slugs.is_empty() && known.ids.is_empty());
+        // Not asked again this run, for another document either.
+        let n = seen.lock().unwrap().len();
+        let other = BTreeMap::from([("authors".to_owned(), BTreeSet::from([Uuid::from_u128(7)]))]);
+        known.lookup(&client, &site(), other).await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), n);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_past_the_budget_links_by_id() {
+        let (client, _) = stub(|_| {
+            axum::Json(json!({"docs": [{"id": ANN.to_string(), "slug": "ann",
+                "bio": "a".repeat(1_200_000)}], "hasNextPage": false}))
+            .into_response()
+        })
+        .await;
+        let mut known = Known::default();
+        known
+            .lookup_within(&client, &site(), ann(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            known.broken["authors"].starts_with("authors: its documents need more than 1 MiB"),
+            "{:?}",
+            known.broken
+        );
+        assert!(known.slugs.is_empty());
+        // Under the budget, the same answer is taken.
+        let mut known = Known::default();
+        known.lookup(&client, &site(), ann()).await.unwrap();
+        assert_eq!(known.slugs.len(), 1);
+    }
+}

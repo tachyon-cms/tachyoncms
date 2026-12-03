@@ -3553,7 +3553,7 @@ mod pull_files {
 
     /// Uploads `bytes` as `name` to `c` with `data`, as `key`: the document. `at` is
     /// `POST api/<c>` or, with an id, `PATCH api/<c>/<id>`.
-    async fn upload(
+    pub(super) async fn upload(
         port: u16,
         key: &str,
         method: Method,
@@ -4032,6 +4032,164 @@ mod pull_markdown {
         let note = text(d, "notes/n.md");
         assert!(note.contains(&format!("\npost:\n  id: {a}\n")), "{note}");
         pushes_nothing(&pool, port, &key, d, &["--collection", "notes"]).await;
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_global_is_written_as_md(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "about", "kind": "global", "fields": [
+                {"name": "tagline", "type": "text"},
+                {"name": "body", "type": "richText"},
+            ]}),
+        )
+        .await;
+        let body = json!({"tagline": "Hi", "body": {"format": "markdown", "value": "We *write*."}});
+        send(&admin, Method::PATCH, "/api/globals/about", Some(body)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let run = pull(port, &key, d, &["--markdown", "--collection", "about"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(run.stderr, "", "{run:?}");
+        let md = text(d, "globals/about.md");
+        assert!(md.contains("\ntagline: Hi\n---\nWe *write*.\n"), "{md}");
+        pushes_nothing(&pool, port, &key, d, &[]).await;
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn nested_rich_text_is_written_as_block_scalars(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        // A second top-level rich text field would leave no body: nested ones only.
+        support::apply_schema(
+            &admin,
+            json!({"slug": "guides", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "body", "type": "richText"},
+                {"name": "seo", "type": "group", "fields": [{"name": "note", "type": "richText"}]},
+                {"name": "steps", "type": "array", "fields": [{"name": "text", "type": "richText"}]},
+                {"name": "layout", "type": "blocks", "blocks": [
+                    {"slug": "callout", "fields": [{"name": "text", "type": "richText"}]},
+                ]},
+            ]}),
+        )
+        .await;
+        let md = |s: &str| json!({"format": "markdown", "value": s});
+        let two = "Line *one*.\n\n- a\n- b\n\n---\n\nLast.";
+        create(
+            &admin,
+            "guides",
+            json!({"slug": "g", "body": md("Top."), "seo": {"note": md(two)},
+                "steps": [{"text": md(two)}],
+                "layout": [{"blockType": "callout", "text": md(two)}]}),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let run = pull(port, &key, d, &["--markdown", "--collection", "guides"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(run.stderr, "", "{run:?}");
+        let file = text(d, "guides/g.md");
+        // Each a block scalar: `|` then the Markdown, indented.
+        for at in ["\n  note: |", "\n- text: |", "\n  text: |"] {
+            assert!(file.contains(at), "{at}: {file}");
+        }
+        assert!(file.contains("\n    Line *one*.\n"), "{file}");
+        assert!(file.ends_with("---\nTop.\n"), "{file}");
+        pushes_nothing(&pool, port, &key, d, &[]).await;
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn hostile_values_read_back_or_fall_back_to_json(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        // Slugs YAML reads as something else.
+        let mut authors = Vec::new();
+        for slug in ["null", "true", "yes", "1e3", "010"] {
+            authors.push(create(&admin, "authors", json!({"name": slug, "slug": slug})).await);
+        }
+        let titles = [
+            "---",
+            "true",
+            "null",
+            "key: v\n_published: {}",
+            "# not a comment",
+            "- not a list",
+            "\"quoted\"",
+            "  padded  ",
+        ];
+        for (i, title) in titles.iter().enumerate() {
+            let body = json!({"title": title, "slug": format!("p{i}"),
+                "summary": "1e3", "author": authors[i % authors.len()],
+                "content": {"format": "markdown", "value": "a\n\n---\n\nb\n\n---\nid: x\n---"}});
+            create(&admin, "posts", body).await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let run = pull(port, &key, d, &["--markdown"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        for i in 0..titles.len() {
+            let (md, json) = (format!("posts/p{i}.md"), format!("posts/p{i}.json"));
+            assert!(
+                d.join(&md).is_file() != d.join(&json).is_file(),
+                "p{i}: {run:?}"
+            );
+        }
+        // Whatever form each took, push reads back every field as stored.
+        pushes_nothing(&pool, port, &key, d, &[]).await;
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_upload_field_is_written_as_media(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]}),
+        )
+        .await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "shots", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "cover", "type": "upload", "relationTo": "media"},
+                {"name": "body", "type": "richText", "relationTo": ["media"],
+                    "upload": {"collections": {"media": {}}}},
+            ]}),
+        )
+        .await;
+        let file = super::pull_files::upload(
+            port,
+            &key,
+            Method::POST,
+            "/api/media",
+            "a.txt",
+            b"bytes",
+            json!({"alt": "An A"}),
+        )
+        .await;
+        let id = file["id"].as_str().unwrap();
+        let body = format!("See:\n\n![x](media:media/{id})");
+        create(
+            &admin,
+            "shots",
+            json!({"slug": "s", "cover": id, "body": {"format": "markdown", "value": body}}),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let run = pull(port, &key, d, &["--markdown", "--collection", "shots"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(run.stderr, "", "{run:?}");
+        let md = text(d, "shots/s.md");
+        assert!(md.contains(&format!("\ncover: media:media/{id}\n")), "{md}");
+        assert!(
+            md.ends_with(&format!("![An A](media:media/{id})\n")),
+            "{md}"
+        );
+        pushes_nothing(&pool, port, &key, d, &[]).await;
         admin.close().await;
     }
 }
