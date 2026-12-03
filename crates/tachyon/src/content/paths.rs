@@ -102,10 +102,11 @@ pub fn fold(path: &str) -> String {
     for _ in 0..4 {
         let next: String = s.to_uppercase().to_lowercase().nfc().collect();
         if next == s {
-            break;
+            return s;
         }
         s = next;
     }
+    debug_assert!(false, "fold of {path:?} found no fixed point in 4 rounds");
     s
 }
 
@@ -231,6 +232,14 @@ mod tests {
             "\u{1100}\u{1161}",
         ] {
             assert_eq!(fold(&fold(x)), fold(x), "{x:?}");
+        }
+    }
+
+    #[test]
+    fn fold_is_idempotent_for_every_char() {
+        for c in char::MIN..=char::MAX {
+            let once = fold(c.encode_utf8(&mut [0; 4]));
+            assert_eq!(fold(&once), once, "{c:?}");
         }
     }
 
