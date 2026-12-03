@@ -142,7 +142,8 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         };
         if r.schema.upload.is_some() {
             eprintln!(
-                "! {slug}: upload collections are pulled with --files, which arrives in the next release"
+                "! {}: upload collections are pulled with --files, which arrives in the next release",
+                shown(slug)
             );
             continue;
         }
