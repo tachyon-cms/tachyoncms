@@ -385,6 +385,11 @@ mod tests {
                 ("b".into(), Fm::Map(vec![("c".into(), plain("1_000"))])),
             ]
         );
+
+        // spans are byte offsets: a multibyte character before a number mustn't shift it
+        let f = front("t: é\nn: [010]").unwrap();
+        assert_eq!(f[0].1, plain("é"));
+        assert_eq!(f[1].1, Fm::Seq(vec![plain("010")]));
     }
 
     #[test]
