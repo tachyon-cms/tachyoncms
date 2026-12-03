@@ -2,6 +2,7 @@
 //! `…/versions/{vid}`, `…/versions/{vid}/restore` and `…/diff`, and the same for globals
 //! under `/api/globals/{slug}/…`. Versions are read at depth 0: links stay IDs.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Json;
@@ -95,6 +96,9 @@ async fn answer(
     }
 }
 
+/// The most names `onlyFields` may hold.
+const MAX_ONLY_FIELDS: usize = 1000;
+
 /// What a publish may ask for: that the draft is still the one read at `updatedAt`, that
 /// it changes nothing outside `onlyFields`, and that a draft equal to the published copy
 /// is left as it is.
@@ -113,7 +117,18 @@ impl PublishBody {
         if body.is_empty() {
             return Ok(Self::default());
         }
-        serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(format!("body: {e}")))
+        let body: Self =
+            serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(format!("body: {e}")))?;
+        if body
+            .only_fields
+            .as_ref()
+            .is_some_and(|f| f.len() > MAX_ONLY_FIELDS)
+        {
+            return Err(ApiError::BadRequest(format!(
+                "onlyFields can name at most {MAX_ONLY_FIELDS} fields"
+            )));
+        }
+        Ok(body)
     }
 
     fn updated_at(&self) -> Result<Option<OffsetDateTime>, ApiError> {
@@ -169,22 +184,34 @@ async fn publish_doc(
         };
         let fields = c.schema.data();
         let copy = published.as_ref().map(|p| &p.data.0);
-        let differ = differing_fields(fields, &draft, copy, created_by);
+        let mut differ = differing_fields(fields, &draft, copy, created_by);
+        // A key the draft lost (a restored version without it, a file swap) differs too:
+        // publishing would take it off the live copy.
+        if let Some(p) = copy {
+            for f in differing_fields(fields, p, Some(&draft), created_by) {
+                if !differ.contains(&f) {
+                    differ.push(f);
+                }
+            }
+        }
         if body.skip_unchanged
             && let Some(p) = &published
             && differ.is_empty()
-            // Fields only the published copy holds differ too.
-            && differing_fields(fields, &p.data.0, Some(&draft), created_by).is_empty()
         {
             tx.rollback().await.map_err(DbError::from)?;
             return answer(state, access, &d, p, DocCopy::Published).await;
         }
         if let Some(only) = &body.only_fields {
+            let only: HashSet<&str> = only.iter().map(String::as_str).collect();
+            // A field the caller can't read blocks even when named, so naming hidden fields
+            // can't find out which of them changed.
             let (fields, hidden): (Vec<_>, Vec<_>) = differ
                 .into_iter()
-                .filter(|f| !only.contains(f))
-                .partition(|f| access.reads(c, f));
+                .map(|f| (access.reads(c, &f), f))
+                .filter(|(read, f)| !read || !only.contains(f.as_str()))
+                .partition(|(read, _)| *read);
             if !fields.is_empty() || !hidden.is_empty() {
+                let fields = fields.into_iter().map(|(_, f)| f).collect();
                 let hidden = hidden.len();
                 return Err(ApiError::OutsideFields { fields, hidden });
             }
