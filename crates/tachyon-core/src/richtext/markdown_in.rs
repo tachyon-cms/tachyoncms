@@ -20,7 +20,9 @@ const IMAGES: &str = "images must be media:<id>; local paths arrive with content
 const URLS: &str = "an image must be an upload, as media:<collection>/<id>, not a URL";
 
 /// `dest` names a URL: it starts `//` or with a scheme, which a one-letter drive isn't.
-fn is_url(dest: &str) -> bool {
+/// Content push uses it too, so what the reader calls a URL and what push reads as a local
+/// file can't drift apart.
+pub fn is_url(dest: &str) -> bool {
     dest.starts_with("//")
         || dest.split_once(':').is_some_and(|(scheme, _)| {
             scheme.len() > 1
@@ -192,7 +194,7 @@ fn join(path: &str, rest: &str) -> String {
 /// it. Of a block or upload node, only its own rich text fields are followed (and nodes in
 /// those), not rich text inside its groups or lists. `kind` is the text's field; a json
 /// value shaped like rich text is data, never walked (W1-R44).
-fn each_node_at(
+pub(super) fn each_node_at(
     node: &mut Value,
     kind: &FieldKind,
     path: &str,

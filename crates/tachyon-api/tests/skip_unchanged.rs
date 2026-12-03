@@ -544,6 +544,18 @@ async fn field_rules_hold_under_skip(pool: PgPool) {
     .await;
     let id = id_of(&created);
     let one = format!("/api/notes/{id}");
+    // Made before the viewer's server starts, which loads it then: one made after reaches
+    // that server only through NOTIFY, which can land after the viewer's request.
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "prefs", "kind": "global", "versions": true,
+            "access": {"update": {"role": ["editor", "viewer"]}},
+            "fields": [{"name": "secret", "type": "text",
+                "access": {"read": {"role": "editor"}, "update": {"role": ["editor", "viewer"]}}}]})),
+    )
+    .await;
     let viewer = app_as(&pool, "viewer@example.com", "viewer").await;
     let before = versions(&pool, &id).await;
     // A no-op would tell them their guess was right.
@@ -566,16 +578,6 @@ async fn field_rules_hold_under_skip(pool: PgPool) {
     assert_eq!(versions(&pool, &id).await, before + 1, "a nested field");
 
     // A global's too.
-    ok(
-        &admin,
-        "POST",
-        "/api/admin/collections",
-        Some(json!({"slug": "prefs", "kind": "global", "versions": true,
-            "access": {"update": {"role": ["editor", "viewer"]}},
-            "fields": [{"name": "secret", "type": "text",
-                "access": {"read": {"role": "editor"}, "update": {"role": ["editor", "viewer"]}}}]})),
-    )
-    .await;
     let prefs = "/api/globals/prefs";
     let saved = ok(&admin, "PATCH", prefs, Some(json!({"secret": "S"}))).await;
     let id = id_of(&saved);

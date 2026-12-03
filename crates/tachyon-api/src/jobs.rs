@@ -396,13 +396,14 @@ mod tests {
         };
         let job = jobs::claim(&pool, lease).await.unwrap().unwrap();
         let _held = keep_leased(&state, &job, lease).await.unwrap();
-        let mut busy = Vec::new();
-        while let Ok(Ok(conn)) =
-            tokio::time::timeout(Duration::from_millis(200), pool.acquire()).await
-        {
-            busy.push(conn);
-        }
-        assert_eq!(busy.len(), 1, "the heartbeats hold the other connection");
+        // Takes the free slot however long a new connection takes to open, then checks
+        // the pool's own count: a short acquire timeout fails when connecting is slow.
+        let _busy = pool.acquire().await.unwrap();
+        assert_eq!(
+            (pool.size(), pool.num_idle()),
+            (2, 0),
+            "the heartbeats hold the other connection"
+        );
         tokio::time::sleep(lease * 3).await;
         assert!(
             jobs::claim(&other, lease).await.unwrap().is_none(),
