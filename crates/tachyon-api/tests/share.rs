@@ -1585,6 +1585,7 @@ async fn only_the_shared_uploads_file_url_asks_for_its_draft(pool: PgPool) {
 async fn listed(app: &Router, uri: &str) -> Value {
     let res = call(app, "GET", uri, None).await;
     assert_eq!(res.status, 200, "GET {uri}: {}", res.json);
+    assert_eq!(res.headers["cache-control"], "no-store", "GET {uri}");
     res.json
 }
 
@@ -1701,8 +1702,9 @@ async fn a_documents_list_shows_each_caller_what_they_may_revoke(pool: PgPool) {
     ok(&editor, "PATCH", &no_doc, Some(json!({"path": "no"}))).await;
     let (ly, _) = minted(&admin, &y).await;
     minted(&admin, &n).await;
-    assert_eq!(listed(&editor, &y).await["totalDocs"], 1);
-    assert_eq!(ids(&listed(&editor, &y).await), vec![ly]);
+    let list = listed(&editor, &y).await;
+    assert_eq!(ids(&list), vec![ly]);
+    assert_eq!(list["totalDocs"], 1);
     // On `no`, their own and never the Admin's.
     let list = listed(&editor, &n).await;
     assert_eq!(ids(&list), vec![len]);
@@ -1890,9 +1892,9 @@ async fn your_own_links_are_listed_across_documents(pool: PgPool) {
         .as_str()
         .unwrap()
         .to_owned();
-    let (la, _) = minted(&editor, &format!("/api/posts/{a}/share")).await;
-    let (lb, _) = minted(&editor, &format!("/api/posts/{b}/share")).await;
-    let (lp, _) = minted(&editor, &format!("/api/pages/{page}/share")).await;
+    let (la, ta) = minted(&editor, &format!("/api/posts/{a}/share")).await;
+    let (lb, tb) = minted(&editor, &format!("/api/posts/{b}/share")).await;
+    let (lp, tp) = minted(&editor, &format!("/api/pages/{page}/share")).await;
     let (lh, th) = minted(&editor, "/api/globals/home/share").await;
     let (lad, _) = minted(&admin, &format!("/api/posts/{a}/share")).await;
     let mine = "/api/auth/shares";
@@ -1922,6 +1924,34 @@ async fn your_own_links_are_listed_across_documents(pool: PgPool) {
         ]
         .map(|(c, d)| (json!(c), json!(d)))
     );
+    let body = list.to_string();
+    for (row, token) in list["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([&th, &tp, &tb, &ta])
+    {
+        let mut keys: Vec<_> = row.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "collection",
+                "createdAt",
+                "createdBy",
+                "document",
+                "expiresAt",
+                "id",
+                "note",
+                "prefix",
+                "viaKey"
+            ]
+        );
+        let secret = token
+            .strip_prefix(&format!("tcl_{}_", row["prefix"].as_str().unwrap()))
+            .expect("the prefix is the token's");
+        assert!(!body.contains(token.as_str()) && !body.contains(secret));
+    }
     let list = listed(&editor, &format!("{mine}?limit=1&page=2")).await;
     assert_eq!(ids(&list), vec![lp.clone()]);
     assert_eq!(list["totalDocs"], 4);
@@ -1968,6 +1998,9 @@ async fn your_own_links_are_listed_across_documents(pool: PgPool) {
     let list = listed(&key, mine).await;
     assert_eq!(ids(&list), vec![lap, lad]);
     assert_eq!(list["docs"][1]["collection"], "posts");
+    for row in list["docs"].as_array().unwrap() {
+        assert_eq!(row["createdBy"]["email"], ADMIN, "{row}");
+    }
     let writer = key_of(&admin, &editor, json!(["posts:write"])).await;
     let res = call(&writer, "GET", mine, None).await;
     assert_problem(&res, 403);
