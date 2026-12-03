@@ -1,3 +1,6 @@
+-- Fails fast rather than queue every request touching `files` behind a long transaction.
+SET LOCAL lock_timeout = '30s';
+
 -- Two hashes on every stored file, so a client can find an upload by its bytes:
 -- `sha256` of the bytes as sent, `stored_sha256` of the bytes as stored after any rewrite.
 -- Files stored before this have neither; one walk over the live files hashes them (the

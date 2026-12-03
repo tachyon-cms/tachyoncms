@@ -768,6 +768,21 @@ async fn server_set_fields_are_refused(pool: PgPool) {
     assert_problem(&res, 422);
     assert_eq!(res.json["errors"][0]["path"], "filesize");
     assert_eq!(res.json["errors"][0]["message"], "set by the server");
+    // Nor can a create send either hash.
+    for k in ["sha256", "storedSha256"] {
+        let res = upload(
+            &app,
+            "POST",
+            "/api/images",
+            Some(&png(1, 1)),
+            "a.png",
+            Some(&json!({k: "0".repeat(64)})),
+        )
+        .await;
+        assert_problem(&res, 422);
+        assert_eq!(res.json["errors"][0]["path"], k);
+        assert_eq!(res.json["errors"][0]["message"], "set by the server");
+    }
     assert_eq!(file_rows(&pool).await, 0);
     let doc = upload(&app, "POST", "/api/images", Some(&png(1, 1)), "a.png", None).await;
     assert_eq!(doc.status, 201, "{}", doc.json);
@@ -778,6 +793,11 @@ async fn server_set_fields_are_refused(pool: PgPool) {
     let res = call(&app, "PATCH", &one, Some(json!({"mimeType": "text/html"}))).await;
     assert_problem(&res, 422);
     assert_eq!(res.json["errors"][0]["path"], "mimeType");
+    for k in ["sha256", "storedSha256"] {
+        let res = call(&app, "PATCH", &one, Some(json!({k: "0".repeat(64)}))).await;
+        assert_problem(&res, 422);
+        assert_eq!(res.json["errors"][0]["path"], k);
+    }
     // What a read gave back, unchanged, focal point included, writes fine; so do the values
     // filled on read, which are never stored. A focal point sent unchanged keeps the file
     // (a changed one remakes it: `upload_edits.rs`).
@@ -947,6 +967,51 @@ async fn restoring_a_version_brings_its_file_back(pool: PgPool) {
     assert_eq!(restored["sizes"], json!({"thumbnail": null}));
     assert_eq!(held(&pool, &id, "published_file").await, Some(old));
     assert_eq!(state_of(&pool, old).await, "live");
+    assert_eq!(restored["sha256"], sha(&image), "{restored}");
+    assert_eq!(restored["storedSha256"], sha(&image), "{restored}");
+}
+
+/// A version written before the hash walk reached its file, read by a restore just before
+/// the walk commits, still brings the file back with the hashes the walk gave it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restore_racing_the_hash_walk_keeps_the_files_hashes(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({"versions": {"maxVersions": 10}})).await;
+    let image = png(1, 1);
+    let doc = upload(&app, "POST", "/api/images", Some(&image), "a.png", None).await;
+    assert_eq!(doc.status, 201, "{}", doc.json);
+    let id = doc.json["id"].as_str().unwrap().to_owned();
+    let one = format!("/api/images/{id}");
+    let old = held(&pool, &id, "published_file").await.unwrap();
+    let res = upload(&app, "PATCH", &one, Some(&png(2, 2)), "b.png", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // The version as the restore read it: from before the walk, no hashes. The file row
+    // has them, as the walk committed them.
+    sqlx::query("UPDATE versions SET data = data - 'sha256' - 'storedSha256' WHERE file_id = $1")
+        .bind(old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let first = ok(&app, "GET", &format!("{one}/versions"), None).await["docs"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let restored = ok(
+        &app,
+        "POST",
+        &format!("{one}/versions/{first}/restore"),
+        None,
+    )
+    .await;
+    assert_eq!(held(&pool, &id, "published_file").await, Some(old));
+    assert_eq!(restored["sha256"], sha(&image), "{restored}");
+    assert_eq!(restored["storedSha256"], sha(&image), "{restored}");
+    hashes(&pool, &app, &restored).await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

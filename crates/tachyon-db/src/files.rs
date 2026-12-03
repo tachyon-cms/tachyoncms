@@ -602,7 +602,7 @@ pub async fn settle_in(
         r#"UPDATE files SET filename = $3, key = $4, names = ARRAY[$3], scope = $5,
                   mime_type = $6, filesize = $7, width = $8, height = $9, focal_x = $10,
                   focal_y = $11, blurhash = $12, document_id = $13, sha256 = $14,
-                  stored_sha256 = $15, hash_skipped_at = NULL
+                  stored_sha256 = $15
            WHERE tenant_id = $1 AND id = $2
            RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,
                      height, focal_x, focal_y, blurhash, sha256, stored_sha256,
@@ -631,7 +631,7 @@ pub async fn settle_in(
 
 /// Locks `ids` (`None`s skipped) for a write that moves a reference between them, in ID
 /// order, so two writes trading files wait for each other instead of deadlocking.
-pub(crate) async fn lock_in(tx: &mut PgConnection, ids: &[Option<Uuid>]) -> Result<(), DbError> {
+pub async fn lock_in(tx: &mut PgConnection, ids: &[Option<Uuid>]) -> Result<(), DbError> {
     let ids: Vec<Uuid> = ids.iter().flatten().copied().collect();
     if !ids.is_empty() {
         sqlx::query!(

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE files SET filename = $3, key = $4, names = ARRAY[$3], scope = $5,\n                  mime_type = $6, filesize = $7, width = $8, height = $9, focal_x = $10,\n                  focal_y = $11, blurhash = $12, document_id = $13, sha256 = $14,\n                  stored_sha256 = $15, hash_skipped_at = NULL\n           WHERE tenant_id = $1 AND id = $2\n           RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,\n                     height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                     hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names,\n                     state, created_at, issued_to, issued_key",
+  "query": "UPDATE files SET filename = $3, key = $4, names = ARRAY[$3], scope = $5,\n                  mime_type = $6, filesize = $7, width = $8, height = $9, focal_x = $10,\n                  focal_y = $11, blurhash = $12, document_id = $13, sha256 = $14,\n                  stored_sha256 = $15\n           WHERE tenant_id = $1 AND id = $2\n           RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,\n                     height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                     hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names,\n                     state, created_at, issued_to, issued_key",
   "describe": {
     "columns": [
       {
@@ -278,5 +278,5 @@
       true
     ]
   },
-  "hash": "51283523159a005513c292648f6cce1d596594abbad34b06a1f3ba69765fd17b"
+  "hash": "68bd14bb2b6560530f2cb66fbf38a23e364cf5faf12b905e4f67a7090c395841"
 }

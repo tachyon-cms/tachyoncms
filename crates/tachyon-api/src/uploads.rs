@@ -347,7 +347,8 @@ pub(crate) struct Checked {
     pub height: Option<u32>,
     pub blurhash: Option<String>,
     /// The SHA-256 of the bytes as sent, and of the bytes as stored after any rewrite, in
-    /// lowercase hex. An edit's file is the server's own, so both are its stored hash.
+    /// lowercase hex. A crop's file is the server's own, so both are its stored hash; a
+    /// focal copy has the bytes of the file it copies, and its two hashes.
     pub sha256: Option<String>,
     pub stored_sha256: Option<String>,
     /// For an edit, the file it was made from, which the document must still hold.
@@ -1356,8 +1357,9 @@ pub(crate) async fn edited(
         width: dimension(row.width),
         height: dimension(row.height),
         blurhash: row.blurhash.clone(),
-        // A focal point alone copies the stored file as it is.
-        sha256: row.stored_sha256.clone(),
+        // A focal point alone copies the stored bytes as they are, so it keeps the hash of
+        // the bytes as sent: `content push` still finds the copy by its local original.
+        sha256: row.sha256.clone(),
         stored_sha256: row.stored_sha256.clone(),
         edits: Some(from),
     };

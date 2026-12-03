@@ -333,8 +333,8 @@ async fn the_draft_hash_lookup_uses_its_index(pool: PgPool) {
     sqlx::query(
         "INSERT INTO documents (id, tenant_id, collection_id, status, published, draft)
          SELECT gen_random_uuid(), $1, $2, 'published',
-                jsonb_build_object('storedSha256', md5(i::text)),
-                jsonb_build_object('storedSha256', md5(i::text))
+                jsonb_build_object('sha256', md5(i::text), 'storedSha256', md5(i::text)),
+                jsonb_build_object('sha256', md5(i::text), 'storedSha256', md5(i::text))
          FROM generate_series(1, 2000) i",
     )
     .bind(tachyon_db::DEFAULT_TENANT)
@@ -346,11 +346,10 @@ async fn the_draft_hash_lookup_uses_its_index(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let filter = parse_filter(
-        schema.data(),
-        &parse_query("where[storedSha256][equals]=abc").unwrap()["where"],
-    )
-    .unwrap();
+    let filter = |q: &str| parse_filter(schema.data(), &parse_query(q).unwrap()["where"]).unwrap();
+    // One hash, and the `where[or]` of both that `content push` sends.
+    let one = filter("where[storedSha256][equals]=abc");
+    let either = filter("where[or][0][sha256][equals]=abc&where[or][1][storedSha256][equals]=abc");
     let mut conn = pool.acquire().await.unwrap();
     sqlx::query("SET enable_seqscan = off")
         .execute(&mut *conn)
@@ -360,22 +359,29 @@ async fn the_draft_hash_lookup_uses_its_index(pool: PgPool) {
         (DocCopy::Draft, IndexKind::EqualDraft),
         (DocCopy::Published, IndexKind::Equal),
     ] {
-        let name = index_name(c.id, "storedSha256", kind, ValueKind::Text);
-        let q = ListQuery {
-            filter: Some(&filter),
-            sort: None,
-            limit: 10,
-            offset: 0,
-            after: None,
-            count: false,
-            copy,
-            owner: None,
-        };
-        let lines = query::explain_list(&mut conn, c.id, &q).await.unwrap();
-        assert!(
-            lines.iter().any(|l| l.contains(&name)),
-            "{copy:?}: {lines:#?}"
-        );
+        for (f, fields) in [
+            (&one, &["storedSha256"][..]),
+            (&either, &["sha256", "storedSha256"][..]),
+        ] {
+            let q = ListQuery {
+                filter: Some(f),
+                sort: None,
+                limit: 10,
+                offset: 0,
+                after: None,
+                count: false,
+                copy,
+                owner: None,
+            };
+            let lines = query::explain_list(&mut conn, c.id, &q).await.unwrap();
+            for field in fields {
+                let name = index_name(c.id, field, kind, ValueKind::Text);
+                assert!(
+                    lines.iter().any(|l| l.contains(&name)),
+                    "{copy:?} {field}: {lines:#?}"
+                );
+            }
+        }
     }
 }
 
@@ -410,5 +416,13 @@ fn an_existing_index_name_never_changes() {
     assert_eq!(
         index_name(id, "slug", IndexKind::Unique, ValueKind::Text),
         "documents_uq_5d2aaae20672f4de"
+    );
+    assert_eq!(
+        index_name(id, "slug", IndexKind::Filter, ValueKind::Text),
+        "documents_ix_5d2aaae20672f4de"
+    );
+    assert_eq!(
+        index_name(id, "slug", IndexKind::FilterDesc, ValueKind::Text),
+        "documents_ix_c2755110f55638e9"
     );
 }
