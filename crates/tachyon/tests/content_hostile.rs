@@ -259,6 +259,17 @@ async fn hostile_slugs_and_cursors_write_nothing_outside() {
             ran.stderr
         );
     }
+    // Each slug that can't be a file name says its file is named by id (spec D14).
+    let line = format!("! posts/{B}.json: its slug con can't be a file name; saved by id");
+    assert!(ran.stderr.lines().any(|l| l == line), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr
+            .matches("can't be a file name; saved by id")
+            .count(),
+        5,
+        "{}",
+        ran.stderr
+    );
     assert_eq!(
         ran.stderr
             .matches("the server sent a document without an id")

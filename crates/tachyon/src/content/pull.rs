@@ -338,7 +338,16 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             let name = slug_field
                 .and_then(|f| draft.get(f))
                 .and_then(Value::as_str);
-            let mut rel = Path::new(folder).join(doc_name(name, id, "json"));
+            let file = doc_name(name, id, "json");
+            let mut rel = Path::new(folder).join(&file);
+            // A slug that can't be a file name is saved by id, and listed (spec D14).
+            if let Some(name) = name.filter(|n| file != format!("{n}.json")) {
+                let why = format!(
+                    "{}: its slug {name} can't be a file name; saved by id",
+                    rel.display()
+                );
+                eprintln!("! {}", shown(&why));
+            }
             if !run.claims.take(run.dir, &rel) {
                 // Only a slug names a file other than by id, and the id wasn't written
                 // yet: taken by id, it came twice.

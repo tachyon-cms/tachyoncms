@@ -3098,7 +3098,12 @@ mod pull_json {
         let dir = tempfile::tempdir().unwrap();
         let run = pull(port, &key, dir.path(), &["--globals"]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
-        assert!(run.stderr.is_empty(), "{run:?}");
+        // A device name is saved by id, and says so; no slug at all says nothing.
+        assert_eq!(
+            run.stderr,
+            format!("! posts/{con}.json: its slug con can't be a file name; saved by id\n"),
+            "{run:?}"
+        );
         let con_file = format!("posts/{con}.json");
         let nameless_file = format!("posts/{nameless}.json");
         let mut want = vec![
