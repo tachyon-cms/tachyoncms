@@ -1851,6 +1851,48 @@ mod publish {
         assert!(live(&admin, "parts", "b").await.is_none());
         admin.close().await;
     }
+    /// A link inside a `hasMany` field the server names by its path (`related.0`, `related.1`):
+    /// the line names the field, once.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_nested_link_to_a_draft_names_its_field_once(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+                {"name": "related", "type": "relationship", "relationTo": "parts", "hasMany": true},
+            ]}),
+        )
+        .await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        for p in ["a", "b"] {
+            put(
+                dir.path(),
+                &format!("parts/{p}.md"),
+                "---\ntitle: P\n_status: draft\n---\n",
+            );
+        }
+        put(
+            dir.path(),
+            "notes/n.md",
+            "---\ntitle: N\nrelated: [a, b]\n---\n",
+        );
+
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.stderr.ends_with(
+                "! notes/n: not published; related links to a document that isn't published\n"
+            ),
+            "{run:?}"
+        );
+        assert_eq!(run.stderr.matches("related").count(), 1, "{run:?}");
+        assert!(live(&admin, "notes", "n").await.is_none());
+        admin.close().await;
+    }
+
     /// A draft edited and edited back is the published copy again: nothing to publish.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_draft_edited_back_isnt_published_again(pool: PgPool) {

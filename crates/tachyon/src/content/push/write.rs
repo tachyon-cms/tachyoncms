@@ -850,16 +850,7 @@ impl Writer<'_> {
                 if !created {
                     body["onlyFields"] = input.fields.keys().cloned().collect();
                 }
-                match publish_one(self.client, &c, id, &body, published_at).await? {
-                    // The `updatedAt` sent was the published copy's: a key that can't read
-                    // drafts can't tell a draft changed while pushing from one it never saw.
-                    Published::Skipped(why) if why == STALE_SKIP && !r.drafts => {
-                        Published::Skipped(
-                            "not published; this key can't read the draft to check it".into(),
-                        )
-                    }
-                    done => done,
-                }
+                publish_one(self.client, &c, id, &body, published_at).await?
             }
         };
         let file = input.file.to_string_lossy();
@@ -867,6 +858,16 @@ impl Writer<'_> {
             Published::Done => self.out.line(&format!("^ publish {name}")),
             Published::Same => {}
             Published::Skipped(why) => {
+                self.out.note(&format!("! {name}: {why}"));
+                self.out.unpublished += 1;
+            }
+            // The `updatedAt` sent was the published copy's: a key that can't read drafts
+            // can't tell a draft changed while pushing from one it never saw.
+            Published::Stale => {
+                let why = match r.drafts {
+                    true => STALE_SKIP,
+                    false => "not published; this key can't read the draft to check it",
+                };
                 self.out.note(&format!("! {name}: {why}"));
                 self.out.unpublished += 1;
             }

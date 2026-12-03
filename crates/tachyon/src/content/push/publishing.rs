@@ -11,6 +11,8 @@ pub enum Published {
     Same,
     /// Not published, and that's no failure: the `!` line's text after the name.
     Skipped(String),
+    /// Not published: the draft's `updatedAt` isn't the one sent (see [`STALE_SKIP`]).
+    Stale,
     /// Not published: the `✗` line's text after the file.
     Failed(String),
     /// The key can't publish here any more: nothing more is published this run.
@@ -69,7 +71,7 @@ pub async fn publish_one(
             ));
         }
         Failure::Status { status: 409, body } if body["detail"] == STALE => {
-            return Ok(Published::Skipped(STALE_SKIP.into()));
+            return Ok(Published::Stale);
         }
         Failure::Status { status: 422, body } => {
             let errors = body["errors"].as_array().map(Vec::as_slice).unwrap_or(&[]);
