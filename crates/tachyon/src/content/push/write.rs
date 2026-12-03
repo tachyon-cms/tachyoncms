@@ -912,10 +912,7 @@ impl Writer<'_> {
             .filter(|f| !input.fields.contains_key(f) && !caller(f))
             .collect();
         if !outside.is_empty() {
-            return Ok(Published::Skipped(format!(
-                "not published; draft has edits not in your files ({})",
-                outside.join(", ")
-            )));
+            return Ok(Published::Outside(outside.join(", ")));
         }
         let ids = &*self.ids;
         let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
@@ -962,8 +959,8 @@ impl Writer<'_> {
         let r = self.remote(input);
         let ids = &*self.ids;
         let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
-        let live = live.unwrap_or_default();
-        if differing(&r.schema, &live, published, &id_of).is_empty() {
+        let copy = live.clone().unwrap_or_default();
+        if differing(&r.schema, &copy, published, &id_of).is_empty() {
             return Ok(None);
         }
         if !self.publish {
@@ -990,13 +987,33 @@ impl Writer<'_> {
             self.report(input, &name, Published::Skipped(why), "");
             return Ok(None);
         }
+        // What the server's `onlyFields` check would refuse, where the key sees it: refused
+        // here, before any write, so a blocked restore doesn't rewrite the draft on every
+        // push. A field the key can't read is left to the server's 409.
+        if !back {
+            let fields = self.remote(input).schema.data();
+            let caller =
+                |f: &String| (fields.iter()).any(|d| &d.name == f && d.defaults_to_caller());
+            let outside: Vec<String> = publish::changes(fields, draft, live.as_ref(), None)
+                .into_iter()
+                .filter(|f| !published.contains_key(f) && !caller(f))
+                .collect();
+            if !outside.is_empty() {
+                self.out.note(&format!(
+                    "! {name}: _published not restored; the draft differs from live outside it ({})",
+                    outside.join(", ")
+                ));
+                self.out.unpublished += 1;
+                return Ok(None);
+            }
+        }
         if self.dry_run {
             self.out
                 .line(&format!("^ publish {name} (_published, forecast)"));
-            // As the real run leaves it: `_published` over the draft, for the top level's
-            // line to compare with.
-            let mut now = draft.clone();
-            now.extend(published.clone());
+            // As the real run leaves it, groups merged as the server merges them: for the top
+            // level's line to compare with.
+            let fields = self.remote(input).schema.data();
+            let now = tachyon_core::merged(fields, &Value::Object(published.clone()), Some(draft));
             return Ok(Some(now));
         }
         let r = self.remote(input);
@@ -1031,7 +1048,12 @@ impl Writer<'_> {
         if !back {
             body["onlyFields"] = keys.into();
         }
-        let done = publish_one(self.client, &c, uuid, &body, &field("publishedAt")).await?;
+        let done = match publish_one(self.client, &c, uuid, &body, &field("publishedAt")).await? {
+            Published::Outside(fields) => Published::Skipped(format!(
+                "_published not restored; the draft has edits outside it ({fields})"
+            )),
+            done => done,
+        };
         self.report(input, &name, done, " (_published)");
         if !back {
             return Ok(Some(now));
@@ -1063,6 +1085,11 @@ impl Writer<'_> {
             Published::Done => self.out.line(&format!("^ publish {name}{how}")),
             Published::Same => {}
             Published::Skipped(why) => {
+                self.out.note(&format!("! {name}: {why}"));
+                self.out.unpublished += 1;
+            }
+            Published::Outside(fields) => {
+                let why = format!("not published; draft has edits not in your files ({fields})");
                 self.out.note(&format!("! {name}: {why}"));
                 self.out.unpublished += 1;
             }

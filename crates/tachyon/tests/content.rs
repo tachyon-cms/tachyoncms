@@ -2093,20 +2093,63 @@ mod publish {
         edit(&admin, "notes", "a", json!({"secret": "s"})).await;
         put(dir.path(), "notes/a.json", &file("Live 2"));
 
-        let run = push(port, &key, dir.path(), &["--publish"]).await;
-        assert_eq!(run.code, Some(0), "{run:?}");
-        assert_eq!(
-            run.stderr,
-            "! notes/a: not published; draft has edits not in your files (1 field you can't read)\n",
-            "{run:?}"
-        );
-        assert!(run.lines().contains(&"~ update notes/a: title"), "{run:?}");
+        // Only the server sees the hidden edit, so each push tries again (release notes).
+        for _ in 0..2 {
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!(run.code, Some(0), "{run:?}");
+            assert_eq!(
+                run.stderr,
+                "! notes/a: _published not restored; the draft has edits outside it (1 field you can't read)\n",
+                "{run:?}"
+            );
+            assert!(run.lines().contains(&"~ update notes/a: title"), "{run:?}");
+        }
         let note = live(&admin, "notes", "a").await.unwrap();
         assert_eq!(
             (&note["title"], &note["secret"]),
             (&json!("Live"), &Value::Null)
         );
         assert_eq!(by_slug(&admin, "notes", "a").await["title"], "Draft");
+        admin.close().await;
+    }
+
+    /// A draft edit the key can see outside `_published` blocks the restore before any
+    /// write: nothing is written, this push or the next, and a dry run says the same.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_restore_blocked_by_a_visible_edit_writes_nothing(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "posts/a.md", "---\ntitle: A\n---\n");
+        assert_eq!(
+            push(port, &key, dir.path(), &["--publish"]).await.code,
+            Some(0)
+        );
+        edit(&admin, "posts", "a", json!({"summary": "X"})).await;
+        std::fs::remove_file(dir.path().join("posts/a.md")).unwrap();
+        put(
+            dir.path(),
+            "posts/a.json",
+            r#"{"title": "A", "_published": {"title": "Live", "slug": "a"}}"#,
+        );
+
+        let before = writes(&pool).await;
+        for extra in [
+            &["--publish", "--dry-run"][..],
+            &["--publish"],
+            &["--publish"],
+        ] {
+            let run = push(port, &key, dir.path(), extra).await;
+            assert_eq!(run.code, Some(0), "{run:?}");
+            assert_eq!(
+                run.stderr,
+                "! posts/a: _published not restored; the draft differs from live outside it (summary)\n",
+                "{run:?}"
+            );
+            assert!(run.lines().contains(&"= posts/a"), "{run:?}");
+        }
+        assert_eq!(writes(&pool).await, before);
+        assert_eq!(live(&admin, "posts", "a").await.unwrap()["title"], "A");
         admin.close().await;
     }
 

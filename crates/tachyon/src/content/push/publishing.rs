@@ -11,6 +11,9 @@ pub enum Published {
     Same,
     /// Not published, and that's no failure: the `!` line's text after the name.
     Skipped(String),
+    /// Not published: the draft differs from the published copy in these fields (names,
+    /// and a count of those the key can't read) outside `onlyFields`.
+    Outside(String),
     /// Not published: the draft's `updatedAt` isn't the one sent (see [`STALE_SKIP`]).
     Stale,
     /// Not published: the `✗` line's text after the file.
@@ -65,10 +68,7 @@ pub async fn publish_one(
                     false => format!("and {hidden}"),
                 });
             }
-            return skip(&format!(
-                "draft has edits not in your files ({})",
-                named.join(", ")
-            ));
+            return Ok(Published::Outside(named.join(", ")));
         }
         Failure::Status { status: 409, body } if body["detail"] == STALE => {
             return Ok(Published::Stale);
