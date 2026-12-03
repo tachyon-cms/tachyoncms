@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT c.relname AS \"name!\",\n                  substring(pg_get_expr(i.indpred, i.indrelid)\n                            FROM 'collection_id = ''([0-9a-f-]{36})''::uuid')::uuid AS \"collection\"\n           FROM pg_index i\n           JOIN pg_class c ON c.oid = i.indexrelid\n           WHERE i.indrelid = 'documents'::regclass\n             AND left(c.relname, 13) IN ('documents_uq_', 'documents_ix_')",
+  "query": "SELECT c.relname AS \"name!\",\n                  substring(pg_get_expr(i.indpred, i.indrelid)\n                            FROM 'collection_id = ''([0-9a-f-]{36})''::uuid')::uuid AS \"collection\"\n           FROM pg_index i\n           JOIN pg_class c ON c.oid = i.indexrelid\n           WHERE i.indrelid = 'documents'::regclass\n             AND left(c.relname, 13) IN ('documents_uq_', 'documents_ix_', 'documents_eq_')",
   "describe": {
     "columns": [
       {
@@ -29,5 +29,5 @@
       null
     ]
   },
-  "hash": "ef2577faef2baf1edf70ed4ff7162af4577f430e3e93916bfb2259bf9f2c74d2"
+  "hash": "0be0adff0dce66325ce8c4a6c330d2883c32fa6f20f89120d992cfa4c470fbc2"
 }

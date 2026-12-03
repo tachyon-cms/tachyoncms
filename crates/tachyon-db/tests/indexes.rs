@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tachyon_core::CollectionSchema;
-use tachyon_core::query::ValueKind;
+use tachyon_core::query::{DocCopy, ValueKind};
 use tachyon_db::documents::{self, Prepared};
 use tachyon_db::indexes::{IndexKind, index_name, reconcile_indexes};
 use tachyon_db::{DbError, collections};
@@ -285,4 +285,66 @@ async fn a_cancelled_reconcile_releases_its_lock(pool: PgPool) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(free, "the lock outlived the cancelled reconcile");
+}
+
+fn images(drafts: bool) -> CollectionSchema {
+    let versions = if drafts {
+        json!({"drafts": true})
+    } else {
+        Value::Null
+    };
+    serde_json::from_value(
+        json!({"slug": "images", "upload": true, "versions": versions, "fields": []}),
+    )
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn upload_collections_get_four_hash_indexes_with_drafts_two_without(pool: PgPool) {
+    for drafts in [true, false] {
+        let mut schema = images(drafts);
+        schema.slug = format!("images{drafts}");
+        let c = collections::create(&pool, &schema).await.unwrap();
+        reconcile_indexes(&pool, c.id).await.unwrap();
+        for field in ["sha256", "storedSha256"] {
+            let published = index_name(c.id, field, IndexKind::Equal, ValueKind::Text);
+            let draft = index_name(c.id, field, IndexKind::EqualDraft, ValueKind::Text);
+            assert!(published.starts_with("documents_eq_"), "{published}");
+            assert_ne!(published, draft);
+            assert_eq!(index_state(&pool, &published).await, Some(true), "{field}");
+            let want_draft = drafts.then_some(true);
+            assert_eq!(
+                index_state(&pool, &draft).await,
+                want_draft,
+                "{field} draft"
+            );
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_draft_hash_lookup_uses_its_index(pool: PgPool) {
+    let c = collections::create(&pool, &images(true)).await.unwrap();
+    reconcile_indexes(&pool, c.id).await.unwrap();
+    let path = ["storedSha256".to_owned()];
+    for (copy, kind) in [
+        (DocCopy::Draft, IndexKind::EqualDraft),
+        (DocCopy::Published, IndexKind::Equal),
+    ] {
+        let name = index_name(c.id, "storedSha256", kind, ValueKind::Text);
+        let expr = tachyon_db::query::field_expr_for(copy, &path, ValueKind::Text);
+        let lines = plan(
+            &pool,
+            format!(
+                "SELECT id FROM documents WHERE collection_id = '{}' AND deleted_at IS NULL \
+                 AND {expr} = 'abc'",
+                c.id
+            ),
+        )
+        .await;
+        assert!(
+            lines.iter().any(|l| l.contains(&name)),
+            "{copy:?}: {lines:#?}"
+        );
+    }
 }
