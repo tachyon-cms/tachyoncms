@@ -31,7 +31,7 @@ pub(super) const MAX_IN: usize = 100;
 pub(super) const MAX_PAGES: usize = 100;
 
 /// Why a lookup gave no answer: the file's problem, or the run's (spec D15).
-pub(super) enum Why {
+pub(crate) enum Why {
     File(String),
     /// The server is unreachable, the path was refused, or the key was: exit 2.
     Stop(Fatal),
@@ -297,7 +297,7 @@ pub(super) fn seg(s: &str) -> Result<&str, String> {
     client::segment(s).map_err(|Fatal(why)| why)
 }
 
-pub(super) fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
@@ -327,10 +327,11 @@ pub(super) async fn docs(client: &Client, path: &str) -> Result<Vec<Value>, Why>
 /// GETs one page of the list at `at`: its `docs`, and whether there's a next page.
 pub(super) async fn page(client: &Client, at: &str) -> Result<(Vec<Value>, bool), Why> {
     let mut v = (client.get_json(at).await).map_err(|e| failed(client, "GET", at, e))?;
-    let Value::Array(found) = v["docs"].take() else {
+    // `get`, never an index: an answer that isn't an object must not panic.
+    let Some(Value::Array(found)) = v.get_mut("docs").map(Value::take) else {
         return Err(format!("GET /{} answered without docs", route(at)).into());
     };
-    Ok((found, v["hasNextPage"] == true))
+    Ok((found, v.get("hasNextPage") == Some(&Value::Bool(true))))
 }
 
 /// `path` without its query.
@@ -340,13 +341,17 @@ pub(super) fn route(path: &str) -> &str {
 
 /// A failed request: the run's when the server can't be reached or refused the key, else
 /// the file's, with the server's words escaped, since they're untrusted.
-pub(super) fn failed(client: &Client, method: &str, path: &str, e: Failure) -> Why {
+pub(crate) fn failed(client: &Client, method: &str, path: &str, e: Failure) -> Why {
     match e {
         Failure::Stopped(f) => Why::Stop(f),
         Failure::Status { status: 401, .. } => Why::Stop(Fatal(format!(
             "{} refused the key (401); check TACHYON_API_KEY",
             client.base.as_str().trim_end_matches('/')
         ))),
+        Failure::TooBig => Why::File(format!(
+            "{method} /{} answered more than 16 MiB",
+            route(path)
+        )),
         Failure::Status { status, body } => {
             let why = body["detail"]
                 .as_str()
@@ -355,7 +360,8 @@ pub(super) fn failed(client: &Client, method: &str, path: &str, e: Failure) -> W
             Why::File(format!(
                 "{method} /{} answered {status}{}",
                 route(path),
-                why.map(|w| format!(": {w}")).unwrap_or_default()
+                why.map(|w| format!(": {}", client.their_words(w)))
+                    .unwrap_or_default()
             ))
         }
     }

@@ -40,7 +40,7 @@ pub struct Walk {
 pub const MAX_DEPTH: usize = 32;
 
 /// `.md` and `.json` files are read only up to this many bytes (spec D14).
-const TEXT_CAP: u64 = 2 * 1024 * 1024;
+pub const TEXT_CAP: u64 = 2 * 1024 * 1024;
 
 const SYMLINK: &str = "a symlink; content push doesn't follow them";
 
@@ -88,7 +88,7 @@ pub fn walk(dir: &Path, only: &[String], is_upload: &dyn Fn(&str) -> bool) -> Re
 pub fn read_text(dir: &Path, rel: &Path) -> Result<String, String> {
     let shown = rel.display();
     let (file, meta) = open_inside(dir, rel)?;
-    let too_big = || format!("{shown} is over 2 MiB");
+    let too_big = || format!("{shown} is over {} MiB", TEXT_CAP >> 20);
     if meta.len() > TEXT_CAP {
         return Err(too_big());
     }

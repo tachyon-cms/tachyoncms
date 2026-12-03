@@ -1113,7 +1113,12 @@ impl Writer<'_> {
                 return Ok(None);
             }
             Err((_, why)) => {
-                self.report(input, &name, Published::Failed(why.join("; ")), "");
+                self.report(
+                    input,
+                    &name,
+                    Published::Failed(joined(self.client, &why)),
+                    "",
+                );
                 return Ok(None);
             }
         };
@@ -1245,17 +1250,18 @@ impl Writer<'_> {
                 let errors = body["errors"].as_array().into_iter().flatten();
                 let errors = errors.map(|e| {
                     let message = e["message"].as_str().unwrap_or_default();
-                    match e["path"].as_str().unwrap_or_default() {
-                        "" => message.to_owned(),
-                        p => format!("{p}: {message}"),
-                    }
+                    self.client
+                        .their_words(&match e["path"].as_str().unwrap_or_default() {
+                            "" => message.to_owned(),
+                            p => format!("{p}: {message}"),
+                        })
                 });
                 Ok(Err((422, errors.collect())))
             }
             Err(e) => {
                 let status = match &e {
                     Failure::Status { status, .. } => *status,
-                    Failure::Stopped(_) => 0,
+                    Failure::Stopped(_) | Failure::TooBig => 0,
                 };
                 match failed(self.client, method.as_str(), path, e) {
                     Why::Stop(f) => Err(f),

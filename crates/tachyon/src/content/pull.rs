@@ -1,0 +1,1384 @@
+//! Pull: a server's documents written to a folder as the JSON files push reads back (spec
+//! D10, D14). The server's answers are untrusted: every name written is derived by
+//! `paths`, and nothing is written outside the folder or through a link.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, Metadata, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use serde_json::{Map, Value};
+use tachyon_core::CollectionSchema;
+use tachyon_core::schema::{Field, FieldKind, data_fields};
+use tachyon_core::uploads::SERVER_SET;
+use uuid::Uuid;
+
+use super::files::{self, Entry};
+use super::out::shown;
+use super::paths::{Claims, collection_dir, doc_name};
+use super::push::{Why, encode, failed, read_document};
+use super::{Remote, Site, as_id, draft_param, load_site};
+use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal};
+
+/// `tachyon content pull`.
+#[derive(clap::Args)]
+pub struct PullArgs {
+    /// The folder to write: one subfolder per collection.
+    pub dir: PathBuf,
+    #[command(flatten)]
+    pub client: ClientArgs,
+    /// Write Markdown where nothing would be lost. Not available yet.
+    #[arg(long)]
+    pub markdown: bool,
+    /// Download upload collections' files. Not available yet.
+    #[arg(long)]
+    pub files: bool,
+    /// Pull only this collection or global. Repeat for more.
+    #[arg(long = "collection")]
+    pub collections: Vec<String>,
+    /// Pull the globals too.
+    #[arg(long)]
+    pub globals: bool,
+}
+
+/// The prefix of pull's temp files: a dot-file, so push's walk skips a leftover.
+const TEMP: &str = ".tachyon-pull-";
+/// The most documents one collection may list (spec M12).
+const MAX_DOCS: usize = 100_000;
+/// A listing's page size, halved while a page runs past the client's cap.
+const PAGE: usize = 100;
+/// The most memory one collection's documents may take once parsed, as [`weight`] counts
+/// it, both passes and any copy together: past it the collection fails, so a server can't
+/// make pull hold much more than this.
+const BUDGET: usize = 512 << 20;
+/// What a parsed JSON value costs beyond its text: a `serde_json::Value` is 32 bytes, so
+/// `0,` on the wire (2 bytes) takes 16 times that once parsed.
+const NODE: usize = 32;
+
+/// Pulls into `args.dir`. Exit 0 when every document was written, 1 when some failed, 2
+/// when the run stopped.
+pub async fn pull(args: PullArgs) -> Exit {
+    match run(&args).await {
+        Ok(exit) => exit,
+        Err(Fatal(why)) => {
+            eprintln!("{}", shown(&why));
+            Exit::Stopped
+        }
+    }
+}
+
+/// Counts and claims of one run.
+struct Run<'a> {
+    dir: &'a Path,
+    claims: Claims,
+    written: usize,
+    failed: usize,
+    /// Collections that couldn't be listed: not documents, so counted apart.
+    collections_failed: usize,
+    /// Where each document was written.
+    ids: HashMap<Uuid, PathBuf>,
+    /// Twins left as they are, with the other document's id they carry: their `?` lines
+    /// wait for the end of the run, when every document has been written.
+    noted: HashMap<PathBuf, Option<Uuid>>,
+    /// Documents whose write failed.
+    lost: HashSet<Uuid>,
+    /// A twin couldn't be removed: exit 1, but no document failed.
+    untidy: bool,
+}
+
+impl<'a> Run<'a> {
+    fn new(dir: &'a Path) -> Self {
+        Run {
+            dir,
+            claims: Claims::default(),
+            written: 0,
+            failed: 0,
+            collections_failed: 0,
+            ids: HashMap::new(),
+            noted: HashMap::new(),
+            lost: HashSet::new(),
+            untidy: false,
+        }
+    }
+
+    /// The other-format file beside `rel`, just written for document `id` (spec I4, N4):
+    /// removed only when it's a regular file push's reader reads back with that id, and
+    /// never in an upload folder when it has a sidecar (it's an upload). Anything else
+    /// stays, noted for a `?` line.
+    fn twin(&mut self, site: &Site, rel: &Path, id: Uuid, upload: bool) {
+        let other = match rel.extension().and_then(|e| e.to_str()) {
+            Some("json") => "md",
+            _ => "json",
+        };
+        let twin = rel.with_extension(other);
+        let path = self.dir.join(&twin);
+        let Ok(before) = fs::symlink_metadata(&path) else {
+            return;
+        };
+        let mut sidecar = path.clone().into_os_string();
+        sidecar.push(".json");
+        if upload && fs::symlink_metadata(sidecar).is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        let collection = rel.iter().next().and_then(|c| c.to_str()).unwrap_or("");
+        let read = before
+            .is_file()
+            .then(|| files::read_text(self.dir, &twin).ok())
+            .flatten()
+            .and_then(|src| read_document(site, collection, &twin, &src).ok())
+            .and_then(|input| input.id);
+        let same = read == Some(id);
+        // Still the file just read: nothing swapped in since.
+        // shortcut: (dev, ino) recheck narrows but can't close the swap window without
+        // unlinkat; upgrade if libc is ever allowed
+        let unchanged = || {
+            fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == (before.dev(), before.ino()))
+        };
+        if same && unchanged() {
+            match fs::remove_file(&path) {
+                Ok(()) => println!("- {}", shown(&twin.to_string_lossy())),
+                Err(e) => {
+                    let why = format!("{}: couldn't remove it: {e}", twin.display());
+                    eprintln!("✗ {}", shown(&why));
+                    self.untidy = true;
+                }
+            }
+            return;
+        }
+        self.noted.insert(twin, read.filter(|r| *r != id));
+    }
+
+    /// The `?` line of each twin left as it is: where its document went, when this run
+    /// wrote that elsewhere.
+    fn twins_left(&self) {
+        let mut noted: Vec<_> = self.noted.iter().collect();
+        noted.sort();
+        for (twin, read) in noted {
+            let why = match read.and_then(|r| self.ids.get(&r)) {
+                Some(at) => format!("now written as {}; delete the old file", at.display()),
+                None => {
+                    let stem = twin.file_stem().unwrap_or_default().to_string_lossy();
+                    format!("also named {stem}; not written by pull, left as it is")
+                }
+            };
+            eprintln!("? {}", shown(&format!("{}: {why}", twin.display())));
+        }
+    }
+
+    /// `rel`, a document file under a pulled folder: listed unless this run wrote it or
+    /// already listed it (spec I4, q7).
+    fn leftover(&self, site: &Site, collection: &str, rel: &Path) {
+        let wrote = fs::symlink_metadata(self.dir.join(rel)).is_ok_and(|m| self.claims.has(&m));
+        if wrote || self.noted.contains_key(rel) {
+            return;
+        }
+        let src = files::read_text(self.dir, rel).ok();
+        let (id, judged) = match src
+            .as_deref()
+            .map(|s| read_document(site, collection, rel, s))
+        {
+            Some(Ok(input)) => (input.id, true),
+            // Not judged (unreadable, or `users`, which push refuses): only a JSON file's
+            // own `id` is read.
+            _ => (
+                src.as_deref().filter(|_| is_json(rel)).and_then(json_id),
+                false,
+            ),
+        };
+        let why = match id.and_then(|id| self.ids.get(&id)) {
+            Some(at) => format!("now written as {}; delete the old file", at.display()),
+            None if id.is_some_and(|id| self.lost.contains(&id)) => {
+                "its document failed to write this run; left as it is".into()
+            }
+            None if judged => "not on the server (or not readable with this key)".into(),
+            None => "not written by this pull; left as it is".into(),
+        };
+        eprintln!("? {}", shown(&format!("{}: {why}", rel.display())));
+    }
+
+    /// The last line: documents pulled, written and failed, then collections that failed.
+    fn summary(&self) -> String {
+        let collections = match self.collections_failed {
+            0 => String::new(),
+            1 => ", 1 collection failed".into(),
+            n => format!(", {n} collections failed"),
+        };
+        format!(
+            "pulled {}: {} written, {} failed{collections}",
+            self.written + self.failed,
+            self.written,
+            self.failed
+        )
+    }
+
+    fn exit(&self) -> Exit {
+        if self.failed > 0 || self.collections_failed > 0 || self.untidy {
+            Exit::Failed
+        } else {
+            Exit::Ok
+        }
+    }
+
+    fn fail(&mut self, why: &str) {
+        eprintln!("✗ {}", shown(why));
+        self.failed += 1;
+    }
+
+    /// A collection that couldn't be pulled at all.
+    fn fail_collection(&mut self, why: &str) {
+        eprintln!("✗ {}", shown(why));
+        self.collections_failed += 1;
+    }
+
+    /// Writes document `id`'s `bytes` at `rel`, claimed first and recorded after (spec
+    /// I3), then settles its twin.
+    fn save(&mut self, site: &Site, rel: &Path, id: Uuid, upload: bool, bytes: &[u8]) {
+        match write_file(self.dir, rel, bytes) {
+            Ok(meta) => {
+                self.claims.wrote(&meta);
+                self.written += 1;
+                self.ids.insert(id, rel.to_path_buf());
+                println!("+ {}", shown(&rel.to_string_lossy()));
+                if meta.len() > files::TEXT_CAP {
+                    let why = format!(
+                        "{}: over {} MiB, so content push won't read it back",
+                        rel.display(),
+                        files::TEXT_CAP >> 20
+                    );
+                    eprintln!("! {}", shown(&why));
+                }
+                self.twin(site, rel, id, upload);
+            }
+            Err(why) => {
+                self.lost.insert(id);
+                self.fail(&format!("{}: {why}", rel.display()));
+            }
+        }
+    }
+}
+
+async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
+    for (on, flag) in [(args.markdown, "--markdown"), (args.files, "--files")] {
+        if on {
+            return Err(Fatal(format!(
+                "`{flag}` isn't available yet; pull writes JSON for now"
+            )));
+        }
+    }
+    let key = std::env::var("TACHYON_API_KEY").ok();
+    let (server, key) = client::key_and_server(&args.client, key)?;
+    let client = client::connect(server, &key)?;
+    let access = client.first_contact().await?;
+    let site = load_site(&client, access).await?;
+
+    let (mut collections, mut globals) = (Vec::new(), Vec::new());
+    for given in &args.collections {
+        let c = given.strip_suffix('/').unwrap_or(given);
+        // Named twice, pulled once: a second pass would write each document again.
+        if collections.contains(&c) || globals.contains(&c) {
+            continue;
+        }
+        if site.collections.contains_key(c) {
+            collections.push(c);
+        } else if site.globals.contains_key(c) {
+            globals.push(c);
+        } else {
+            return Err(Fatal(format!(
+                "--collection {given}: there's no collection or global {c} this key can read"
+            )));
+        }
+    }
+    if args.collections.is_empty() {
+        // Auth collections only when named (spec D3).
+        collections = (site.collections.keys())
+            .map(String::as_str)
+            .filter(|c| *c != "users")
+            .collect();
+    }
+    if args.globals {
+        globals = site.globals.keys().map(String::as_str).collect();
+    }
+    fs::create_dir_all(&args.dir)
+        .map_err(|e| Fatal(format!("couldn't make {}: {e}", args.dir.display())))?;
+
+    let mut run = Run::new(&args.dir);
+    // The folders listed whole, for leftovers.
+    let mut pulled = Vec::new();
+    for slug in collections {
+        let r = &site.collections[slug];
+        let Some(folder) = collection_dir(slug) else {
+            eprintln!("! {}: that name can't be a folder; not pulled", shown(slug));
+            continue;
+        };
+        if r.schema.upload.is_some() {
+            eprintln!(
+                "! {}: upload collections are pulled with --files, which isn't available yet",
+                shown(slug)
+            );
+            continue;
+        }
+        if let Some(why) = built_in(&r.schema) {
+            run.fail_collection(&format!("{slug}: {why}"));
+            continue;
+        }
+        let docs = match list(&client, r, slug).await {
+            Ok(docs) => docs,
+            Err(Why::Stop(f)) => return Err(f),
+            Err(Why::File(why)) => {
+                run.fail_collection(&why);
+                continue;
+            }
+        };
+        sweep(&args.dir.join(folder));
+        let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
+        for (draft, published) in docs {
+            let Some(id) = draft.get("id").and_then(Value::as_str).and_then(as_id) else {
+                run.fail(&format!("{slug}: the server sent a document without an id"));
+                continue;
+            };
+            if run.ids.contains_key(&id) || run.lost.contains(&id) {
+                run.fail(&format!("{slug}: the server sent {id} twice"));
+                continue;
+            }
+            let name = slug_field
+                .and_then(|f| draft.get(f))
+                .and_then(Value::as_str);
+            let file = doc_name(name, id, "json");
+            let mut rel = Path::new(folder).join(&file);
+            // A slug that can't be a file name is saved by id, and listed (spec D14).
+            // The slug is the server's words: quoted with the key hidden, and cut.
+            if let Some(name) = name.filter(|n| file != format!("{n}.json")) {
+                let why = match name {
+                    "" => "its slug is empty".to_owned(),
+                    name => format!("its slug {} can't be a file name", client.their_words(name)),
+                };
+                let why = format!("{}: {why}; saved by id", rel.display());
+                eprintln!("! {}", shown(&why));
+            }
+            if !run.claims.take(run.dir, &rel) {
+                // Only a slug names a file other than by id, and the id wasn't written
+                // yet: taken by id, it came twice.
+                let by_id = Path::new(folder).join(format!("{id}.json"));
+                let took = match name {
+                    Some(name) if rel != by_id && run.claims.take(run.dir, &by_id) => name,
+                    _ => {
+                        run.fail(&format!("{slug}: the server sent {id} twice"));
+                        continue;
+                    }
+                };
+                rel = by_id;
+                eprintln!(
+                    "! {}",
+                    shown(&format!(
+                        "{}: another document already took {took}",
+                        rel.display()
+                    ))
+                );
+            }
+            run.save(
+                &site,
+                &rel,
+                id,
+                r.schema.upload.is_some(),
+                to_json(&r.schema, &draft, published.as_ref(), id).as_bytes(),
+            );
+        }
+        pulled.push(folder.to_owned());
+    }
+
+    if !globals.is_empty() {
+        sweep(&args.dir.join("globals"));
+    }
+    for slug in globals {
+        let r = &site.globals[slug];
+        if let Some(why) = built_in(&r.schema) {
+            run.fail(&format!("globals/{slug}: {why}"));
+            continue;
+        }
+        let (draft, published) = match global(&client, r, slug).await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                eprintln!("! globals/{}: never saved; nothing to pull", shown(slug));
+                continue;
+            }
+            Err(Why::Stop(f)) => return Err(f),
+            Err(Why::File(why)) => {
+                run.fail(&why);
+                continue;
+            }
+        };
+        let Some(id) = draft.get("id").and_then(Value::as_str).and_then(as_id) else {
+            eprintln!("! globals/{}: never saved; nothing to pull", shown(slug));
+            continue;
+        };
+        // A global's file is named by its slug, which is an identifier like a
+        // collection's: by id, push couldn't find it.
+        let Some(name) = collection_dir(slug) else {
+            eprintln!(
+                "! globals/{}: that name can't be a file; not pulled",
+                shown(slug)
+            );
+            continue;
+        };
+        let rel = Path::new("globals").join(format!("{name}.json"));
+        if !run.claims.take(run.dir, &rel) {
+            run.fail(&format!("{}: already written by this run", rel.display()));
+            continue;
+        }
+        run.save(
+            &site,
+            &rel,
+            id,
+            false,
+            to_json(&r.schema, &draft, published.as_ref(), id).as_bytes(),
+        );
+    }
+
+    run.twins_left();
+    // Only what was pulled whole: with one global named, another's file isn't a leftover.
+    if args.globals {
+        pulled.push("globals".to_owned());
+    }
+    // An empty list walks every folder.
+    if !pulled.is_empty() {
+        let is_upload =
+            |c: &str| (site.collections.get(c)).is_some_and(|r| r.schema.upload.is_some());
+        match files::walk(&args.dir, &pulled, &is_upload) {
+            Ok(walked) => {
+                for e in walked.entries {
+                    if let Entry::Document { collection, path } = e {
+                        run.leftover(&site, &collection, &path);
+                    }
+                }
+            }
+            Err(Fatal(why)) => eprintln!(
+                "! {}",
+                shown(&format!("couldn't look for files pull didn't write: {why}"))
+            ),
+        }
+    }
+
+    println!("{}", run.summary());
+    Ok(run.exit())
+}
+
+/// Why `schema` can't be written: a field named like a key pull writes itself, which the
+/// file would carry twice. A TachyonCMS server refuses those names; another may not.
+fn built_in(schema: &CollectionSchema) -> Option<String> {
+    let mut names = schema.data().iter().map(|f| f.name.as_str());
+    let taken = names.find(|n| ["id", "_status", "_published"].contains(n))?;
+    Some(format!(
+        "it has a field named {taken}, which pull writes itself; not pulled"
+    ))
+}
+
+fn is_json(rel: &Path) -> bool {
+    rel.extension().is_some_and(|e| e == "json")
+}
+
+/// The `id` a JSON document carries, if it's an id.
+fn json_id(src: &str) -> Option<Uuid> {
+    let v: Value = serde_json::from_str(src).ok()?;
+    v.get("id")?.as_str().and_then(as_id)
+}
+
+/// A document's copies: its working copy, and its published copy where there is one.
+pub type Copies = (Map<String, Value>, Option<Map<String, Value>>);
+
+/// Every document of collection `slug`, listed whole before anything is written (spec q7):
+/// the working copy (drafts where the key reads them), joined by id with the published
+/// copy. Where the collection has drafts the key can't read, the copy listed is the
+/// published one.
+pub async fn list(client: &Client, r: &Remote, slug: &str) -> Result<Vec<Copies>, Why> {
+    list_within(client, r, slug, BUDGET).await
+}
+
+/// [`list`], holding at most `budget` bytes of documents.
+async fn list_within(
+    client: &Client,
+    r: &Remote,
+    slug: &str,
+    budget: usize,
+) -> Result<Vec<Copies>, Why> {
+    let mut held = 0;
+    let docs = pages(client, slug, draft_param(r), &mut held, budget).await?;
+    // Joined by the id parsed, so two spellings of one id meet.
+    let id = |d: &Map<String, Value>| d.get("id").and_then(Value::as_str).and_then(as_id);
+    let mut published: Option<HashMap<Uuid, Map<String, Value>>> = None;
+    if r.drafts {
+        let listed = pages(client, slug, "&draft=false", &mut held, budget).await?;
+        let by_id = listed.into_iter().filter_map(|d| Some((id(&d)?, d)));
+        published = Some(by_id.collect());
+    }
+    let mut out = Vec::with_capacity(docs.len());
+    for d in docs {
+        let p = match &mut published {
+            Some(p) => id(&d).and_then(|id| p.remove(&id)),
+            // The published copy is the one listed: a clone, held as well.
+            None if r.schema.drafts() => {
+                hold(&mut held, NODE + entries(&d), budget, slug)?;
+                Some(d.clone())
+            }
+            None => None,
+        };
+        out.push((d, p));
+    }
+    Ok(out)
+}
+
+/// About the memory `v` takes once parsed: [`NODE`] a value, plus string and key bytes.
+/// serde_json's nesting limit (128) bounds the recursion.
+fn weight(v: &Value) -> usize {
+    NODE + match v {
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().map(weight).sum(),
+        Value::Object(o) => entries(o),
+        _ => 0,
+    }
+}
+
+/// [`weight`] of an object's entries.
+fn entries(o: &Map<String, Value>) -> usize {
+    o.iter().map(|(k, v)| k.len() + weight(v)).sum()
+}
+
+/// Adds `n` to `held`: past `budget`, collection `slug` fails.
+fn hold(held: &mut usize, n: usize, budget: usize, slug: &str) -> Result<(), Why> {
+    *held += n;
+    if *held > budget {
+        return Err(format!(
+            "{slug}: its documents need more than {} MiB of memory, more than pull holds for \
+             one collection",
+            budget >> 20
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Every page of `api/<slug>` with `draft` (spec D10, M12), each answer's [`weight`] added
+/// to `held`, which may not pass `budget`.
+async fn pages(
+    client: &Client,
+    slug: &str,
+    draft: &str,
+    held: &mut usize,
+    budget: usize,
+) -> Result<Vec<Map<String, Value>>, Why> {
+    let seg = client::segment(slug).map_err(|Fatal(why)| Why::File(why))?;
+    let (mut out, mut limit, mut after) = (Vec::new(), PAGE, None::<String>);
+    let mut seen = HashSet::new();
+    loop {
+        let mut path = format!("api/{seg}?limit={limit}&depth=0{draft}");
+        if let Some(a) = &after {
+            path.push_str(&format!("&after={}", encode(a)));
+        }
+        let mut v = match client.get_json(&path).await {
+            Ok(v) => {
+                hold(held, weight(&v), budget, slug)?;
+                v
+            }
+            Err(Failure::TooBig) if limit > 1 => {
+                limit /= 2;
+                continue;
+            }
+            Err(e) => return Err(failed(client, "GET", &path, e)),
+        };
+        // `get`, never an index: an answer that isn't an object must not panic.
+        let Some(Value::Array(docs)) = v.get_mut("docs").map(Value::take) else {
+            return Err(format!("GET /api/{slug} answered without docs").into());
+        };
+        let more = v.get("hasNextPage") == Some(&Value::Bool(true));
+        // Empty pages, each with a new cursor, would page forever under the 100 000 cap.
+        if docs.is_empty() && more {
+            return Err(format!("GET /api/{slug} answered an empty page with a next page").into());
+        }
+        for d in docs {
+            match d {
+                Value::Object(m) => out.push(m),
+                _ => {
+                    return Err(
+                        format!("GET /api/{slug} answered a document that isn't one").into(),
+                    );
+                }
+            }
+        }
+        if out.len() > MAX_DOCS {
+            return Err(format!(
+                "{slug} has more than 100 000 documents, more than pull takes from one \
+                 collection; name the others with --collection to pull without it"
+            )
+            .into());
+        }
+        if !more {
+            return Ok(out);
+        }
+        let Some(next) = v.get("nextCursor").and_then(Value::as_str) else {
+            return Err(format!("GET /api/{slug} has a next page but no nextCursor").into());
+        };
+        // A server answering one cursor again would page forever.
+        if !seen.insert(next.to_owned()) {
+            return Err(format!("GET /api/{slug} answered the same nextCursor twice").into());
+        }
+        after = Some(next.to_owned());
+    }
+}
+
+/// Global `slug`'s copies, or `None` when there's nothing stored to pull.
+async fn global(client: &Client, r: &Remote, slug: &str) -> Result<Option<Copies>, Why> {
+    let seg = client::segment(slug).map_err(|Fatal(why)| Why::File(why))?;
+    let get = |path: String| async move {
+        match client.get_json(&path).await {
+            Ok(Value::Object(m)) => Ok(Some(m)),
+            Ok(_) => Err(Why::File(format!(
+                "GET /api/globals/{slug} answered without a document"
+            ))),
+            Err(Failure::Status { status: 404, .. }) => Ok(None),
+            Err(e) => Err(failed(client, "GET", &path, e)),
+        }
+    };
+    let base = format!("api/globals/{seg}?depth=0");
+    let Some(draft) = get(format!("{base}{}", draft_param(r))).await? else {
+        return Ok(None);
+    };
+    let published = match (r.drafts, r.schema.drafts()) {
+        (true, _) => {
+            let p = get(format!("{base}&draft=false")).await?;
+            let id = |d: &Map<String, Value>| d.get("id").and_then(Value::as_str).and_then(as_id);
+            if id(&draft).is_none() && p.as_ref().is_some_and(|p| id(p).is_some()) {
+                return Err(Why::File(format!(
+                    "GET /api/globals/{slug} answered a draft without an id"
+                )));
+            }
+            p.filter(|p| id(p) == id(&draft))
+        }
+        (false, true) => Some(draft.clone()),
+        (false, false) => None,
+    };
+    Ok(Some((draft, published)))
+}
+
+/// Whether `f` is input a file can carry: not computed, virtual or a join, which the server
+/// fills on read.
+fn is_input(f: &Field) -> bool {
+    !f.computed && f.virtual_path.is_none() && !matches!(f.kind, FieldKind::Join { .. })
+}
+
+/// `v` without what isn't input, at any depth.
+fn prune(fields: &[Field], v: &mut Value) {
+    let Value::Object(o) = v else { return };
+    for f in data_fields(fields).iter() {
+        if !is_input(f) {
+            o.remove(&f.name);
+            continue;
+        }
+        match (&f.kind, o.get_mut(&f.name)) {
+            (FieldKind::Group { fields }, Some(g)) => prune(fields, g),
+            (FieldKind::Array { fields, .. }, Some(Value::Array(rows))) => {
+                rows.iter_mut().for_each(|row| prune(fields, row))
+            }
+            (kind @ FieldKind::Blocks { .. }, Some(Value::Array(rows))) => {
+                for row in rows {
+                    let b = row
+                        .get("blockType")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if let Some(b) = kind.block(&b) {
+                        prune(&b.fields, row);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The input fields of `doc`, in schema order: built-ins and server-set upload fields left
+/// out, and what isn't input at any depth.
+fn input<'a>(schema: &'a CollectionSchema, doc: &Map<String, Value>) -> Vec<(&'a str, Value)> {
+    let upload = schema.upload.is_some();
+    let mut v = Value::Object(doc.clone());
+    prune(schema.data(), &mut v);
+    let Value::Object(mut o) = v else {
+        unreachable!("prune keeps an object an object")
+    };
+    let fields = schema.data().iter();
+    let fields = fields.filter(|f| !(upload && SERVER_SET.contains(&f.name.as_str())));
+    let mut out: Vec<(&str, Value)> = fields
+        .filter_map(|f| Some((f.name.as_str(), o.remove(&f.name)?)))
+        .collect();
+    // A user's email is an auth built-in, not a schema field; the copy keeps it.
+    if schema.slug == "users"
+        && let Some(email) = o.remove("email")
+    {
+        out.insert(0, ("email", email));
+    }
+    out
+}
+
+/// The `.json` file of document `id` (spec D10): `id`, `_status` where the collection has
+/// drafts, its input fields in schema order, then `_published` where the published copy
+/// differs; two-space indent and a trailing newline.
+pub fn to_json(
+    schema: &CollectionSchema,
+    draft: &Map<String, Value>,
+    published: Option<&Map<String, Value>>,
+    id: Uuid,
+) -> String {
+    let mut top: Vec<(&str, Value)> = vec![("id", id.to_string().into())];
+    if schema.drafts() {
+        let status = if published.is_some() {
+            "published"
+        } else {
+            "draft"
+        };
+        top.push(("_status", status.into()));
+    }
+    let fields = input(schema, draft);
+    // Whole: every field either copy has, nulls included, so a restore leaves nothing of
+    // the draft behind.
+    let whole = published.map(|published| {
+        let theirs = input(schema, published);
+        let names = (schema.data().iter().map(|f| f.name.as_str()))
+            .filter(|n| fields.iter().chain(&theirs).any(|(k, _)| k == n));
+        let value = |of: &[(&str, Value)], n: &str| {
+            let v = of.iter().find(|(k, _)| *k == n);
+            v.map_or(Value::Null, |(_, v)| v.clone())
+        };
+        names
+            .map(|n| (n, value(&theirs, n), value(&fields, n)))
+            .collect::<Vec<_>>()
+    });
+    top.extend(fields);
+    let mut out = object(&top, "");
+    if let Some(whole) = whole.filter(|w| w.iter().any(|(_, theirs, mine)| theirs != mine)) {
+        let whole: Vec<(&str, Value)> = whole.into_iter().map(|(n, v, _)| (n, v)).collect();
+        // `object` ends `\n}`: `_published` goes in before it.
+        out.truncate(out.len() - 2);
+        out.push_str(&format!(
+            ",\n  \"_published\": {}\n}}",
+            object(&whole, "  ")
+        ));
+    }
+    out + "\n"
+}
+
+/// `entries` as a JSON object in their order, its lines indented by `indent`; it ends
+/// `\n<indent>}`.
+fn object(entries: &[(&str, Value)], indent: &str) -> String {
+    let mut out = String::from("{\n");
+    for (i, (k, v)) in entries.iter().enumerate() {
+        let value = serde_json::to_string_pretty(v)
+            .expect("a JSON value always serialises")
+            .replace('\n', &format!("\n{indent}  "));
+        let key = serde_json::to_string(k).expect("a string always serialises");
+        let comma = if i + 1 < entries.len() { "," } else { "" };
+        out.push_str(&format!("{indent}  {key}: {value}{comma}\n"));
+    }
+    out.push_str(indent);
+    out.push('}');
+    out
+}
+
+/// Writes `bytes` to `rel` under `dir` (spec D14): each folder made under `dir` and checked
+/// to be a real folder, never a link; an existing link or non-file at the target refused;
+/// written to a temp file in the same folder, created exclusively with mode 0666 so the
+/// umask applies, then renamed over the target (a rename replaces a link, never follows it).
+pub fn write_file(dir: &Path, rel: &Path, bytes: &[u8]) -> Result<Metadata, String> {
+    let mut folder = dir.to_path_buf();
+    let parent = rel.parent().unwrap_or(Path::new(""));
+    for seg in parent.components() {
+        let std::path::Component::Normal(seg) = seg else {
+            return Err(format!("{} isn't a path inside the folder", rel.display()));
+        };
+        folder.push(seg);
+        if let Err(e) = fs::create_dir(&folder)
+            && e.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(format!("couldn't make {}: {e}", folder.display()));
+        }
+        match fs::symlink_metadata(&folder) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(format!("{} isn't a folder; not written", folder.display())),
+            Err(e) => return Err(format!("couldn't read {}: {e}", folder.display())),
+        }
+    }
+    let name = rel.file_name().ok_or("no file name")?;
+    let target = folder.join(name);
+    match fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err("a link is there; pull doesn't follow links".into());
+        }
+        Ok(m) if !m.is_file() => return Err("something other than a file is there".into()),
+        _ => {}
+    }
+    // Every folder was checked above, but by path: one swapped for a link between that
+    // check and the open below is followed, as with the twin's removal.
+    // shortcut: path checks narrow but can't close the swap window without openat on the
+    // checked folder; upgrade if libc is ever allowed
+    let temp = folder.join(format!("{TEMP}{}", Uuid::new_v4().simple()));
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o666)
+        .open(&temp)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| fs::rename(&temp, &target));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("couldn't write it: {e}"));
+    }
+    fs::symlink_metadata(&target).map_err(|e| format!("couldn't read it back: {e}"))
+}
+
+/// Removes pull's own temp files older than a day from `folder`: regular files only, by
+/// their one prefix, nothing else (spec D14). Errors are ignored: a leftover costs nothing.
+pub fn sweep(folder: &Path) {
+    // A link to a folder is followed by `read_dir`: sweep only a real one, as pull writes.
+    if !fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    let day_ago = SystemTime::now() - Duration::from_secs(24 * 60 * 60);
+    for e in entries.flatten() {
+        if !e.file_name().to_string_lossy().starts_with(TEMP) {
+            continue;
+        }
+        let path = e.path();
+        if let Ok(m) = fs::symlink_metadata(&path)
+            && m.is_file()
+            && m.modified().is_ok_and(|t| t < day_ago)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use serde::Deserialize;
+    use serde_json::json;
+
+    use super::*;
+
+    const ID: Uuid = Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0001);
+
+    fn schema(v: Value) -> CollectionSchema {
+        CollectionSchema::deserialize(v).unwrap()
+    }
+
+    fn map(v: Value) -> Map<String, Value> {
+        let Value::Object(m) = v else { panic!("{v}") };
+        m
+    }
+
+    fn posts() -> CollectionSchema {
+        schema(
+            json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+                {"name": "seo", "type": "group", "fields": [
+                    {"name": "robots", "type": "text"}, {"name": "about", "type": "text"},
+                ]},
+                {"name": "author", "type": "relationship", "relationTo": "authors"},
+                {"name": "authorName", "type": "text", "virtual": "author.name"},
+            ]}),
+        )
+    }
+
+    #[test]
+    fn keys_follow_schema_order_with_a_trailing_newline() {
+        let notes = schema(json!({"slug": "notes", "fields": [
+            {"name": "zeta", "type": "text"},
+            {"name": "alpha", "type": "number"},
+            {"name": "links", "type": "array", "fields": [{"name": "url", "type": "text"}]},
+        ]}));
+        let doc = map(json!({
+            "alpha": 1, "createdAt": "2026-12-03T00:00:00Z", "updatedAt": "x",
+            "publishedAt": "x", "_status": "published", "id": ID.to_string(),
+            "links": [{"id": "r1", "url": "https://example.com"}], "zeta": "z",
+        }));
+        assert_eq!(
+            to_json(&notes, &doc, None, ID),
+            format!(
+                "{{\n  \"id\": \"{ID}\",\n  \"zeta\": \"z\",\n  \"alpha\": 1,\n  \"links\": [\n    \
+                 {{\n      \"id\": \"r1\",\n      \"url\": \"https://example.com\"\n    }}\n  ]\n}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn pull_writes_status_and_published_in_json() {
+        let draft = map(json!({
+            "id": ID.to_string(), "title": "New", "slug": "hi", "seo": {"robots": "index"},
+            "author": null, "authorName": "Ann", "createdAt": "x", "updatedAt": "x",
+            "_status": "draft",
+        }));
+        // Never published: a draft, and no `_published`.
+        let text = to_json(&posts(), &draft, None, ID);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            v,
+            json!({"id": ID.to_string(), "_status": "draft", "title": "New", "slug": "hi",
+                "seo": {"robots": "index"}, "author": null})
+        );
+        // Published and the same: no `_published`.
+        let v: Value = serde_json::from_str(&to_json(&posts(), &draft, Some(&draft), ID)).unwrap();
+        assert_eq!(v["_status"], "published");
+        assert!(v.get("_published").is_none(), "{v}");
+
+        // Published and different: `_published` whole, built-ins and virtuals left out,
+        // a field only the draft has written as null.
+        let published = map(json!({
+            "id": ID.to_string(), "title": "Old", "slug": "hi",
+            "seo": {"robots": "index", "about": "a"}, "authorName": "Ann",
+            "createdAt": "x", "updatedAt": "x", "publishedAt": "x", "_status": "published",
+        }));
+        let text = to_json(&posts(), &draft, Some(&published), ID);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["_status"], "published");
+        assert_eq!(
+            v["_published"],
+            json!({"title": "Old", "slug": "hi", "seo": {"robots": "index", "about": "a"},
+                "author": null})
+        );
+        assert!(text.ends_with("  }\n}\n"), "{text}");
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        assert!(
+            !text.contains("createdAt") && !text.contains("authorName"),
+            "{text}"
+        );
+        assert_eq!(keys.len(), 7, "{text}");
+        // `_published` comes last, after the fields.
+        assert!(text.find("\"author\"").unwrap() < text.find("\"_published\"").unwrap());
+
+        // No drafts: no `_status`.
+        let plain = schema(json!({"slug": "n", "fields": [{"name": "title", "type": "text"}]}));
+        let v: Value = serde_json::from_str(&to_json(&plain, &draft, None, ID)).unwrap();
+        assert_eq!(v, json!({"id": ID.to_string(), "title": "New"}));
+    }
+
+    #[test]
+    fn upload_built_ins_and_joins_are_left_out() {
+        let media = schema(json!({"slug": "media", "upload": true, "fields": [
+            {"name": "alt", "type": "text"},
+            {"name": "posts", "type": "join", "collection": "posts", "on": "cover"},
+        ]}));
+        let doc = map(json!({
+            "id": ID.to_string(), "alt": "A", "filename": "a.png", "mimeType": "image/png",
+            "filesize": 3, "width": 1, "height": 1, "url": "/x", "sha256": "h",
+            "storedSha256": "h", "posts": {"docs": []},
+        }));
+        let v: Value = serde_json::from_str(&to_json(&media, &doc, None, ID)).unwrap();
+        assert_eq!(v, json!({"id": ID.to_string(), "alt": "A"}));
+    }
+
+    #[test]
+    fn temp_files_get_the_umask_and_old_ones_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = write_file(dir.path(), Path::new("posts/a.json"), b"{}\n").unwrap();
+        assert_eq!(fs::read(dir.path().join("posts/a.json")).unwrap(), b"{}\n");
+        // The mode a plain create gets (0666 less the umask): never executable.
+        let plain = dir.path().join("plain");
+        fs::File::create(&plain).unwrap();
+        let want = fs::metadata(&plain).unwrap().permissions().mode() & 0o777;
+        assert_eq!(meta.permissions().mode() & 0o777, want);
+        assert_eq!(want & 0o111, 0);
+        // Overwritten in place, and no temp file left behind.
+        write_file(dir.path(), Path::new("posts/a.json"), b"[]\n").unwrap();
+        assert_eq!(fs::read(dir.path().join("posts/a.json")).unwrap(), b"[]\n");
+        let names = |d: &Path| {
+            let mut n: Vec<String> = (fs::read_dir(d).unwrap().flatten())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(&dir.path().join("posts")), ["a.json"]);
+
+        let posts = dir.path().join("posts");
+        let old = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        for name in [
+            ".tachyon-pull-old",
+            ".tachyon-other",
+            ".tachyon-pull-new",
+            "keep.json",
+        ] {
+            let f = fs::File::create(posts.join(name)).unwrap();
+            if name != ".tachyon-pull-new" {
+                f.set_modified(old).unwrap();
+            }
+        }
+        // A folder and a link by that prefix are never touched.
+        fs::create_dir(posts.join(".tachyon-pull-dir")).unwrap();
+        std::os::unix::fs::symlink(posts.join("keep.json"), posts.join(".tachyon-pull-link"))
+            .unwrap();
+        sweep(&posts);
+        assert_eq!(
+            names(&posts),
+            [
+                ".tachyon-other",
+                ".tachyon-pull-dir",
+                ".tachyon-pull-link",
+                ".tachyon-pull-new",
+                "a.json",
+                "keep.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_symlinked_folder_is_never_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        let f = fs::File::create(outside.join(".tachyon-pull-old")).unwrap();
+        f.set_modified(old).unwrap();
+        let posts = dir.path().join("posts");
+        std::os::unix::fs::symlink(&outside, &posts).unwrap();
+        sweep(&posts);
+        assert!(outside.join(".tachyon-pull-old").exists());
+    }
+
+    #[test]
+    fn a_symlinked_folder_or_target_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("posts")).unwrap();
+        let err = write_file(dir.path(), Path::new("posts/a.json"), b"x").unwrap_err();
+        assert!(err.contains("isn't a folder"), "{err}");
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+
+        fs::create_dir(dir.path().join("pages")).unwrap();
+        let secret = outside.path().join("secret");
+        fs::write(&secret, "keep").unwrap();
+        std::os::unix::fs::symlink(&secret, dir.path().join("pages/a.json")).unwrap();
+        let err = write_file(dir.path(), Path::new("pages/a.json"), b"x").unwrap_err();
+        assert!(err.contains("link"), "{err}");
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "keep");
+        // Nothing left behind in the folder but the link.
+        assert_eq!(fs::read_dir(dir.path().join("pages")).unwrap().count(), 1);
+
+        // A folder where the file goes is refused too, and `..` never climbs out.
+        fs::create_dir(dir.path().join("pages/b.json")).unwrap();
+        assert!(write_file(dir.path(), Path::new("pages/b.json"), b"x").is_err());
+        assert!(write_file(dir.path(), Path::new("../x/a.json"), b"x").is_err());
+    }
+
+    /// A stub listing `api/posts`: each request's query goes to `answer`.
+    async fn listing(
+        answer: impl Fn(&str) -> axum::response::Response + Clone + Send + Sync + 'static,
+    ) -> (Client, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::extract::RawQuery;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let app = axum::Router::new().route(
+            "/api/posts",
+            axum::routing::get(move |RawQuery(q): RawQuery| {
+                let (s, answer) = (s.clone(), answer.clone());
+                async move {
+                    let q = q.unwrap_or_default();
+                    s.lock().unwrap().push(q.clone());
+                    answer(&q)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = client::server_url(&format!("http://{addr}")).unwrap();
+        (client::connect(base, "k").unwrap(), seen)
+    }
+
+    fn remote() -> Remote {
+        Remote {
+            schema: schema(json!({"slug": "posts", "fields": [{"name": "t", "type": "text"}]})),
+            drafts: false,
+            access: json!({"read": true}),
+        }
+    }
+
+    fn docs(n: usize, from: usize) -> Value {
+        (from..from + n)
+            .map(|i| json!({"id": Uuid::from_u128(i as u128).to_string()}))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_page_over_the_cap_halves_the_limit() {
+        use axum::response::IntoResponse;
+        let (client, seen) = listing(|q| {
+            if q.starts_with("limit=100&") || q.starts_with("limit=50&") {
+                // Over the client's cap.
+                vec![b' '; crate::client::MAX_JSON + 1].into_response()
+            } else if q.contains("after=") {
+                axum::Json(json!({"docs": docs(1, 25), "hasNextPage": false})).into_response()
+            } else {
+                axum::Json(json!({"docs": docs(25, 0), "hasNextPage": true, "nextCursor": "c+1/"}))
+                    .into_response()
+            }
+        })
+        .await;
+        let got = list(&client, &remote(), "posts").await.ok().unwrap();
+        assert_eq!(got.len(), 26);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "limit=100&depth=0",
+                "limit=50&depth=0",
+                "limit=25&depth=0",
+                "limit=25&depth=0&after=c%2B1%2F"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_cursor_ends_the_collection() {
+        let (client, _) = listing(|_| {
+            use axum::response::IntoResponse;
+            axum::Json(json!({"docs": docs(1, 0), "hasNextPage": true, "nextCursor": "same"}))
+                .into_response()
+        })
+        .await;
+        let Err(Why::File(why)) = list(&client, &remote(), "posts").await else {
+            panic!("a repeated cursor was paged");
+        };
+        assert_eq!(why, "GET /api/posts answered the same nextCursor twice");
+    }
+
+    #[tokio::test]
+    async fn empty_pages_with_new_cursors_end_the_collection() {
+        let page = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (client, _) = listing(move |_| {
+            use axum::response::IntoResponse;
+            let n = page.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::Json(json!({"docs": [], "hasNextPage": true, "nextCursor": n.to_string()}))
+                .into_response()
+        })
+        .await;
+        let r = remote();
+        let listed = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            list(&client, &r, "posts"),
+        );
+        let Ok(Err(Why::File(why))) = listed.await else {
+            panic!("empty pages were paged");
+        };
+        assert_eq!(
+            why,
+            "GET /api/posts answered an empty page with a next page"
+        );
+    }
+
+    #[tokio::test]
+    async fn past_100_000_documents_the_collection_fails() {
+        let page = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (client, _) = listing(move |_| {
+            use axum::response::IntoResponse;
+            let n = page.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::Json(json!({"docs": docs(100, n * 100), "hasNextPage": true,
+                "nextCursor": n.to_string()}))
+            .into_response()
+        })
+        .await;
+        let Err(Why::File(why)) = list(&client, &remote(), "posts").await else {
+            panic!("more than 100 000 documents were listed");
+        };
+        assert_eq!(
+            why,
+            "posts has more than 100 000 documents, more than pull takes from one collection; \
+             name the others with --collection to pull without it"
+        );
+    }
+
+    #[tokio::test]
+    async fn past_the_byte_budget_the_collection_fails() {
+        let page = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (client, _) = listing(move |_| {
+            use axum::response::IntoResponse;
+            let n = page.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = Uuid::from_u128(n as u128).to_string();
+            // About 600 KB a page: the second runs past a 1 MiB budget.
+            axum::Json(json!({"docs": [{"id": id, "t": "a".repeat(600_000)}],
+                "hasNextPage": n < 3, "nextCursor": n.to_string()}))
+            .into_response()
+        })
+        .await;
+        let Err(Why::File(why)) = list_within(&client, &remote(), "posts", 1 << 20).await else {
+            panic!("the budget was passed");
+        };
+        assert_eq!(
+            why,
+            "posts: its documents need more than 1 MiB of memory, more than pull holds for one \
+             collection"
+        );
+        // Under the budget, the same listing is pulled whole.
+        let r = remote();
+        assert_eq!(list(&client, &r, "posts").await.ok().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_budget_weighs_what_is_held_not_the_wire() {
+        // 100 000 zeros: 200 KB on the wire, over 3 MB once parsed.
+        let (client, _) = listing(|_| {
+            use axum::response::IntoResponse;
+            let id = Uuid::from_u128(1).to_string();
+            axum::Json(json!({"docs": [{"id": id, "t": vec![0; 100_000]}],
+                "hasNextPage": false}))
+            .into_response()
+        })
+        .await;
+        let Err(Why::File(why)) = list_within(&client, &remote(), "posts", 1 << 20).await else {
+            panic!("the parsed answer was weighed by its wire size");
+        };
+        assert!(
+            why.starts_with("posts: its documents need more than 1 MiB of memory"),
+            "{why}"
+        );
+
+        // Drafts the key can't read: each document is held twice, and both count.
+        let (client, _) = listing(|_| {
+            use axum::response::IntoResponse;
+            let id = Uuid::from_u128(1).to_string();
+            axum::Json(json!({"docs": [{"id": id, "t": "a".repeat(600_000)}],
+                "hasNextPage": false}))
+            .into_response()
+        })
+        .await;
+        let r = Remote {
+            schema: schema(json!({"slug": "posts", "versions": {"drafts": true},
+                "fields": [{"name": "t", "type": "text"}]})),
+            drafts: false,
+            access: json!({"read": true}),
+        };
+        let Err(Why::File(why)) = list_within(&client, &r, "posts", 1 << 20).await else {
+            panic!("the published copy, a clone, wasn't counted");
+        };
+        assert!(
+            why.starts_with("posts: its documents need more than 1 MiB of memory"),
+            "{why}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_published_copy_is_joined_by_id_not_its_spelling() {
+        let (client, _) = listing(|q| {
+            use axum::response::IntoResponse;
+            // The published pass spells the same id in upper case.
+            let id = "0193abcd-0000-7000-8000-00000000000f";
+            let id = match q.contains("draft=false") {
+                true => id.to_uppercase(),
+                false => id.to_owned(),
+            };
+            axum::Json(json!({"docs": [{"id": id, "t": "x"}], "hasNextPage": false}))
+                .into_response()
+        })
+        .await;
+        let r = Remote {
+            schema: schema(json!({"slug": "posts", "versions": {"drafts": true},
+                "fields": [{"name": "t", "type": "text"}]})),
+            drafts: true,
+            access: json!({"read": true}),
+        };
+        let got = list(&client, &r, "posts").await.ok().unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].1.is_some(), "the published copy wasn't joined");
+    }
+
+    #[test]
+    fn markdown_and_files_are_refused_while_unavailable() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (markdown, files, flag) in [(true, false, "--markdown"), (false, true, "--files")] {
+            let args = PullArgs {
+                dir: "x".into(),
+                client: ClientArgs { server: None },
+                markdown,
+                files,
+                collections: vec![],
+                globals: false,
+            };
+            let Err(Fatal(why)) = rt.block_on(run(&args)) else {
+                panic!("{flag} was let through");
+            };
+            assert_eq!(
+                why,
+                format!("`{flag}` isn't available yet; pull writes JSON for now")
+            );
+        }
+    }
+
+    mod twins {
+        use std::collections::BTreeMap;
+
+        use super::*;
+        use crate::content::{Remote, Site};
+
+        /// A site of the one collection `schema`, readable whole.
+        fn site(schema: CollectionSchema) -> Site {
+            Site {
+                collections: BTreeMap::from([(
+                    schema.slug.clone(),
+                    Remote {
+                        schema,
+                        drafts: false,
+                        access: json!({"read": true}),
+                    },
+                )]),
+                globals: BTreeMap::new(),
+                allow_id_on_create: false,
+            }
+        }
+
+        #[test]
+        fn an_uploaded_notes_md_with_a_sidecar_stays() {
+            let site = site(schema(json!({"slug": "media", "upload": true, "fields": [
+                {"name": "alt", "type": "text"},
+            ]})));
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            fs::create_dir(d.join("media")).unwrap();
+            // An upload: `notes.md` with its sidecar, carrying the id being written.
+            fs::write(d.join("media/notes.md"), format!("---\nid: {ID}\n---\n")).unwrap();
+            fs::write(
+                d.join("media/notes.md.json"),
+                format!("{{\"id\": \"{ID}\"}}"),
+            )
+            .unwrap();
+            let mut run = Run::new(d);
+            run.twin(&site, Path::new("media/notes.json"), ID, true);
+            assert!(d.join("media/notes.md").is_file());
+            assert!(run.noted.is_empty());
+            // Without its sidecar it's a document with that id, pull's own: removed.
+            fs::remove_file(d.join("media/notes.md.json")).unwrap();
+            run.twin(&site, Path::new("media/notes.json"), ID, true);
+            assert!(!d.join("media/notes.md").exists());
+        }
+
+        #[test]
+        fn a_twin_that_cant_be_removed_fails_the_run_but_not_a_document() {
+            let site = site(posts());
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            let mut run = Run::new(d);
+            run.save(&site, Path::new("posts/a.json"), ID, false, b"{}\n");
+            fs::write(d.join("posts/a.md"), format!("---\nid: {ID}\n---\n")).unwrap();
+            // A folder that can't be written to: the twin can't be removed.
+            let posts = d.join("posts");
+            fs::set_permissions(&posts, fs::Permissions::from_mode(0o555)).unwrap();
+            run.twin(&site, Path::new("posts/a.json"), ID, false);
+            fs::set_permissions(&posts, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(d.join("posts/a.md").is_file(), "running as root?");
+            assert_eq!(run.summary(), "pulled 1: 1 written, 0 failed");
+            assert_eq!(run.exit(), Exit::Failed);
+        }
+    }
+}

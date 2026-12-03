@@ -143,8 +143,8 @@ pub struct Client {
     /// Uploads and downloads: no total, 60 s idle.
     #[allow(dead_code)] // read by `request`, which image uploads (step 10) call
     long: reqwest::Client,
-    /// For a download's first request, which a later step sends without the default header.
-    #[allow(dead_code)] // pull's downloads (step 12) read it
+    /// For a download's first request, which a later step sends without the default header,
+    /// and to hide the key in a server's words.
     key: String,
 }
 
@@ -164,7 +164,15 @@ pub enum Failure {
     Stopped(Fatal),
     /// The server answered with this status; `body` is its JSON, else its text as a string.
     Status { status: u16, body: Value },
+    /// The answer ran past [`MAX_JSON`]; it was cut off unread.
+    TooBig,
 }
+
+/// The most of a server's words an error line quotes.
+const QUOTED: usize = 1024;
+
+/// The most a JSON answer may hold (spec M12): a hostile or broken server can't fill memory.
+pub const MAX_JSON: usize = 16 << 20;
 
 /// Builds the clients for `base`, sending `key` on every request and following no redirects.
 pub fn connect(base: Url, key: &str) -> Result<Client, Fatal> {
@@ -204,6 +212,21 @@ pub fn connect(base: Url, key: &str) -> Result<Client, Fatal> {
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
 
 impl Client {
+    /// A server's own words, as an error line quotes them: the key replaced wherever it
+    /// appears (a server may echo the request), then cut to [`QUOTED`] bytes.
+    pub fn their_words(&self, text: &str) -> String {
+        let mut out = text.replace(&self.key, "[API key]");
+        if out.len() > QUOTED {
+            let mut at = QUOTED;
+            while !out.is_char_boundary(at) {
+                at -= 1;
+            }
+            out.truncate(at);
+            out.push_str(" … (cut)");
+        }
+        out
+    }
+
     /// `GET`s JSON; retried twice on connect errors and 502/503/504, and once after a 429.
     pub async fn get_json(&self, path: &str) -> Result<Value, Failure> {
         self.call(Method::GET, path, None).await
@@ -245,6 +268,7 @@ impl Client {
                 )))
             }
             Err(Failure::Status { status, .. }) => Err(not_ours(status)),
+            Err(Failure::TooBig) => Err(not_ours(200)),
             Err(Failure::Stopped(f)) => Err(f),
         }
     }
@@ -285,13 +309,7 @@ impl Client {
                 tokio::time::sleep(retry_after(res.headers(), Duration::from_secs(1))).await;
                 continue;
             }
-            let bytes = res.bytes().await.map_err(|e| {
-                Failure::Stopped(Fatal(format!(
-                    "{} stopped answering mid-reply: {}",
-                    server_name(&self.base),
-                    innermost(&e)
-                )))
-            })?;
+            let bytes = self.capped(res).await?;
             let body = if bytes.is_empty() {
                 Value::Null
             } else {
@@ -306,6 +324,30 @@ impl Client {
                     body,
                 })
             };
+        }
+    }
+
+    /// The body of `res`, read up to [`MAX_JSON`]: past it, `TooBig`, without reading on.
+    async fn capped(&self, mut res: reqwest::Response) -> Result<Vec<u8>, Failure> {
+        if res.content_length().is_some_and(|n| n > MAX_JSON as u64) {
+            return Err(Failure::TooBig);
+        }
+        let mut bytes = Vec::new();
+        loop {
+            match res.chunk().await {
+                Ok(Some(chunk)) if bytes.len() + chunk.len() > MAX_JSON => {
+                    return Err(Failure::TooBig);
+                }
+                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+                Ok(None) => return Ok(bytes),
+                Err(e) => {
+                    return Err(Failure::Stopped(Fatal(format!(
+                        "{} stopped answering mid-reply: {}",
+                        server_name(&self.base),
+                        innermost(&e)
+                    ))));
+                }
+            }
         }
     }
 
@@ -345,6 +387,25 @@ fn retry_after(headers: &HeaderMap, default: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_words_never_carry_the_key_and_are_cut() {
+        let client = connect(server_url("http://localhost").unwrap(), "tcy_secret").unwrap();
+        assert_eq!(
+            client.their_words("bad header Bearer tcy_secret, again tcy_secret"),
+            "bad header Bearer [API key], again [API key]"
+        );
+        // Cut at 1 KiB on a character boundary, and marked.
+        let long = format!("{}é{}", "a".repeat(1023), "b".repeat(5000));
+        let cut = client.their_words(&long);
+        assert_eq!(cut, format!("{} … (cut)", "a".repeat(1023)));
+        // The key is hidden before the cut, so no part of it is left at the end.
+        let edge = format!("{}tcy_secret", "a".repeat(1020));
+        assert_eq!(
+            client.their_words(&edge),
+            format!("{}[API … (cut)", "a".repeat(1020))
+        );
+    }
 
     #[test]
     fn server_url_rules() {
@@ -760,6 +821,56 @@ mod tests {
             crate::content::out::shown(&why),
             "`a%2fb\\n` isn't a path on https://cms.example.com"
         );
+    }
+
+    #[tokio::test]
+    async fn an_answer_over_16_mib_fails_cleanly() {
+        // A JSON string exactly at the cap is read; one byte more isn't.
+        let at_cap = |extra: usize| {
+            let mut body = vec![b'"'; 1];
+            body.resize(MAX_JSON - 1 + extra, b'a');
+            body.push(b'"');
+            body
+        };
+        let (base, _) = stub(move |n| at_cap(n).into_response()).await;
+        let c = client(base);
+        assert_eq!(
+            c.get_json("api/x").await.unwrap().as_str().unwrap().len(),
+            MAX_JSON - 2
+        );
+        assert!(matches!(c.get_json("api/x").await, Err(Failure::TooBig)));
+        // Sent without a length, it's cut off as it arrives.
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            let chunk = [
+                format!("{:x}\r\n", 1 << 20).into_bytes(),
+                vec![b' '; 1 << 20],
+            ];
+            // 20 MiB with no length: the client must stop at the cap on its own.
+            for _ in 0..20 {
+                for part in &chunk {
+                    if sock.write_all(part).await.is_err() {
+                        return;
+                    }
+                }
+                if sock.write_all(b"\r\n").await.is_err() {
+                    return;
+                }
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+        let base = server_url(&format!("http://{addr}")).unwrap();
+        assert!(matches!(
+            client(base).get_json("api/x").await,
+            Err(Failure::TooBig)
+        ));
     }
 
     #[test]

@@ -38,7 +38,7 @@ enum Command {
         #[command(subcommand)]
         command: SchemaCommand,
     },
-    /// Push a folder of Markdown and JSON files to a server. Uses TACHYON_API_KEY.
+    /// Keep a server's content as a folder of Markdown and JSON files. Uses TACHYON_API_KEY.
     Content {
         #[command(subcommand)]
         command: ContentCommand,
@@ -49,6 +49,8 @@ enum Command {
 enum ContentCommand {
     /// Create and update documents from the files in a folder.
     Push(content::PushArgs),
+    /// Write a server's documents to a folder as files push reads back.
+    Pull(content::PullArgs),
 }
 
 #[derive(Subcommand)]
@@ -98,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
         }
         let exit = match command {
             ContentCommand::Push(args) => content::push(args).await,
+            ContentCommand::Pull(args) => content::pull(args).await,
         };
         std::process::exit(exit as i32);
     }

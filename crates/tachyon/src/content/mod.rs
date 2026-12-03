@@ -7,7 +7,14 @@ pub mod front_matter;
 #[cfg(test)]
 mod front_matter_fuzz;
 pub mod out;
+#[allow(dead_code)] // upload names are for pull --files (step 12)
+pub mod paths;
+#[cfg(test)]
+mod paths_fuzz;
+pub mod pull;
 pub mod push;
+
+pub use pull::{PullArgs, pull};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -129,11 +136,16 @@ pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
         .await
         .map_err(|e| match e {
             Failure::Stopped(f) => f,
+            Failure::TooBig => Fatal(
+                "couldn't read the schemas (GET /api/admin/collections answered more than 16 MiB)"
+                    .into(),
+            ),
             Failure::Status { status, body } => {
                 let why = body["detail"].as_str().or(body["title"].as_str());
                 Fatal(format!(
                     "couldn't read the schemas (GET /api/admin/collections answered {status}{})",
-                    why.map(|w| format!(": {w}")).unwrap_or_default()
+                    why.map(|w| format!(": {}", client.their_words(w)))
+                        .unwrap_or_default()
                 ))
             }
         })?;
@@ -162,7 +174,10 @@ pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
             continue;
         };
         let schema = CollectionSchema::deserialize(raw)
-            .map_err(|e| Fatal(format!("couldn't read the schema of {slug}: {e}",)))?;
+            // serde quotes the server's values back: hidden key, cut like any server text.
+            .map_err(|e| {
+                Fatal(client.their_words(&format!("couldn't read the schema of {slug}: {e}")))
+            })?;
         let drafts = schema.drafts()
             && !matches!(access.get("readDrafts"), None | Some(&Value::Bool(false)));
         to.insert(
@@ -175,6 +190,15 @@ pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
         );
     }
     Ok(site)
+}
+
+/// `s` as a document id: only the hyphenated form a server writes (`0190c5c8-7b5e-…`). Pull
+/// names a file by it and push reads it back, so both share this one rule; the same digits
+/// run together, braced or as a urn are text (a slug), not an id.
+pub fn as_id(s: &str) -> Option<uuid::Uuid> {
+    (s.len() == 36)
+        .then(|| uuid::Uuid::try_parse(s).ok())
+        .flatten()
 }
 
 /// The query a read of `r` adds: `&draft=true` only where it has drafts the key may read,
