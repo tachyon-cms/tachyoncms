@@ -7,9 +7,14 @@ pub mod front_matter;
 #[cfg(test)]
 mod front_matter_fuzz;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::client::{self, ClientArgs, Exit, Fatal};
+use serde::Deserialize;
+use serde_json::Value;
+use tachyon_core::{CollectionKind, CollectionSchema};
+
+use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal};
 
 /// `tachyon content push`.
 #[derive(clap::Args)]
@@ -52,4 +57,145 @@ async fn check(args: &PushArgs) -> Result<(), Fatal> {
     let (server, key) = client::key_and_server(&args.client, key)?;
     client::connect(server, &key)?.first_contact().await?;
     Ok(())
+}
+
+/// A collection or global the key can see.
+#[allow(dead_code)] // push matches and writes documents by it (step 5 on)
+pub struct Remote {
+    pub schema: CollectionSchema,
+    /// The collection has drafts and the key may read them (`readDrafts` isn't false).
+    pub drafts: bool,
+    /// Its `/api/access` entry.
+    pub access: Value,
+}
+
+/// What the key sees on the server.
+#[allow(dead_code)] // push matches and writes documents by it (step 5 on)
+pub struct Site {
+    pub collections: BTreeMap<String, Remote>,
+    pub globals: BTreeMap<String, Remote>,
+    /// `/api/access`'s `allowIDOnCreate`; false where the server doesn't say.
+    pub allow_id_on_create: bool,
+}
+
+/// The schemas of every collection and global in `access` (the key's `/api/access`).
+#[allow(dead_code)] // push calls it (step 5 on)
+pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
+    let list = client
+        .get_json("api/admin/collections")
+        .await
+        .map_err(|e| match e {
+            Failure::Stopped(f) => f,
+            Failure::Status { status, body } => {
+                let why = body["detail"].as_str().or(body["title"].as_str());
+                Fatal(format!(
+                    "couldn't read the schemas (GET /api/admin/collections answered {status}{})",
+                    why.map(|w| format!(": {}", w.escape_debug()))
+                        .unwrap_or_default()
+                ))
+            }
+        })?;
+    let docs = list["docs"].as_array().ok_or_else(|| {
+        Fatal("couldn't read the schemas (GET /api/admin/collections answered without docs)".into())
+    })?;
+    let mut site = Site {
+        collections: BTreeMap::new(),
+        globals: BTreeMap::new(),
+        allow_id_on_create: access["allowIDOnCreate"] == true,
+    };
+    for doc in docs {
+        let schema = CollectionSchema::deserialize(&doc["schema"])
+            .map_err(|e| Fatal(format!("couldn't read a schema the server sent: {e}")))?;
+        let (to, kind) = match schema.kind {
+            CollectionKind::Collection => (&mut site.collections, "collections"),
+            CollectionKind::Global => (&mut site.globals, "globals"),
+            CollectionKind::Block => continue,
+        };
+        // A schema the key can read but `/api/access` leaves out allows it nothing.
+        let Some(access) = access[kind].get(&schema.slug) else {
+            continue;
+        };
+        let drafts = schema.drafts()
+            && !matches!(access.get("readDrafts"), None | Some(&Value::Bool(false)));
+        to.insert(
+            schema.slug.clone(),
+            Remote {
+                drafts,
+                access: access.clone(),
+                schema,
+            },
+        );
+    }
+    Ok(site)
+}
+
+/// The query a read of `r` adds: `&draft=true` only where it has drafts the key may read,
+/// since `draft=true` on a collection without drafts is a 400 (spec s4).
+#[allow(dead_code)] // push's reads call it (step 5 on)
+pub fn draft_param(r: &Remote) -> &'static str {
+    if r.drafts { "&draft=true" } else { "" }
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn site_reads_drafts_only_where_readable(pool: sqlx::PgPool) {
+        let (port, admin) = support::serve(pool).await;
+        let fields = json!([{"name": "title", "type": "text"}]);
+        let drafts = json!({"drafts": true});
+        for (slug, kind, versions) in [
+            ("posts", "collection", &drafts),
+            ("pages", "collection", &drafts),
+            ("notes", "collection", &Value::Null),
+            ("secrets", "collection", &drafts),
+            ("settings", "global", &drafts),
+        ] {
+            let mut schema = json!({"slug": slug, "kind": kind, "fields": fields});
+            if !versions.is_null() {
+                schema["versions"] = versions.clone();
+            }
+            support::apply_schema(&admin, schema).await;
+        }
+        // A slug that exists is changed in place.
+        let notes = json!({"slug": "notes", "fields": [
+            {"name": "title", "type": "text"}, {"name": "body", "type": "textarea"}
+        ]});
+        support::apply_schema(&admin, notes).await;
+        let key = support::key(
+            &admin,
+            &[
+                "posts:read:drafts",
+                "pages:read",
+                "notes:read",
+                "settings:read",
+            ],
+        )
+        .await;
+        let base = client::server_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let client = client::connect(base, &key).unwrap();
+        let access = client.first_contact().await.unwrap();
+        let site = load_site(&client, access).await.unwrap();
+
+        let seen: Vec<&str> = site.collections.keys().map(String::as_str).collect();
+        assert_eq!(seen, ["notes", "pages", "posts"]);
+        assert_eq!(site.globals.keys().collect::<Vec<_>>(), ["settings"]);
+        let posts = &site.collections["posts"];
+        assert_eq!(posts.schema.slug, "posts");
+        assert_eq!(posts.access["readDrafts"], true);
+        assert_eq!(draft_param(posts), "&draft=true");
+        // Drafts it can't read, and a collection with none, are read published.
+        assert_eq!(draft_param(&site.collections["pages"]), "");
+        assert_eq!(draft_param(&site.collections["notes"]), "");
+        assert_eq!(site.collections["notes"].schema.fields.len(), 2);
+        assert_eq!(draft_param(&site.globals["settings"]), "");
+        assert!(!site.allow_id_on_create);
+    }
 }
