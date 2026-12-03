@@ -167,17 +167,21 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                 .and_then(Value::as_str);
             let mut rel = Path::new(folder).join(doc_name(name, id, "json"));
             if !run.claims.take(run.dir, &rel) {
-                rel = Path::new(folder).join(format!("{id}.json"));
-                if !run.claims.take(run.dir, &rel) {
-                    run.fail(&format!("{slug}: the server sent {id} twice"));
-                    continue;
-                }
+                // Only a slug names a file other than by id: taken by id, it came twice.
+                let by_id = Path::new(folder).join(format!("{id}.json"));
+                let took = match name {
+                    Some(name) if rel != by_id && run.claims.take(run.dir, &by_id) => name,
+                    _ => {
+                        run.fail(&format!("{slug}: the server sent {id} twice"));
+                        continue;
+                    }
+                };
+                rel = by_id;
                 eprintln!(
                     "! {}",
                     shown(&format!(
-                        "{}: another document already took {}",
-                        rel.display(),
-                        name.unwrap_or_default()
+                        "{}: another document already took {took}",
+                        rel.display()
                     ))
                 );
             }
