@@ -471,6 +471,10 @@ async fn pages(client: &Client, slug: &str, draft: &str) -> Result<Vec<Map<Strin
         let Value::Array(docs) = v["docs"].take() else {
             return Err(format!("GET /api/{slug} answered without docs").into());
         };
+        // Empty pages, each with a new cursor, would page forever under the 100 000 cap.
+        if docs.is_empty() && v["hasNextPage"] == true {
+            return Err(format!("GET /api/{slug} answered an empty page with a next page").into());
+        }
         for d in docs {
             match d {
                 Value::Object(m) => out.push(m),
@@ -1012,6 +1016,30 @@ mod tests {
             panic!("a repeated cursor was paged");
         };
         assert_eq!(why, "GET /api/posts answered the same nextCursor twice");
+    }
+
+    #[tokio::test]
+    async fn empty_pages_with_new_cursors_end_the_collection() {
+        let page = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (client, _) = listing(move |_| {
+            use axum::response::IntoResponse;
+            let n = page.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::Json(json!({"docs": [], "hasNextPage": true, "nextCursor": n.to_string()}))
+                .into_response()
+        })
+        .await;
+        let r = remote();
+        let listed = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            list(&client, &r, "posts"),
+        );
+        let Ok(Err(Why::File(why))) = listed.await else {
+            panic!("empty pages were paged");
+        };
+        assert_eq!(
+            why,
+            "GET /api/posts answered an empty page with a next page"
+        );
     }
 
     #[tokio::test]
