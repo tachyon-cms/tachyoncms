@@ -2567,6 +2567,46 @@ mod publish {
         admin.close().await;
     }
 
+    /// Never published, a left-out subfield holding `""` (as an admin form save leaves it)
+    /// is untouched, as the server judges it: the first publish goes ahead.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_empty_left_out_subfield_doesnt_block_a_first_publish(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "cards", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+                {"name": "meta", "type": "group", "fields": [
+                    {"name": "a", "type": "text"},
+                    {"name": "b", "type": "text"},
+                ]},
+            ]}),
+        )
+        .await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "cards/x.json",
+            r#"{"title": "T", "meta": {"a": "A", "b": ""}}"#,
+        );
+        assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+        assert_eq!(by_slug(&admin, "cards", "x").await["meta"]["b"], "");
+        put(
+            dir.path(),
+            "cards/x.json",
+            r#"{"title": "T", "meta": {"a": "A"}}"#,
+        );
+
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(run.lines().contains(&"^ publish cards/x"), "{run:?}");
+        assert!(run.stderr.is_empty(), "{run:?}");
+        assert_eq!(live(&admin, "cards", "x").await.unwrap()["title"], "T");
+        admin.close().await;
+    }
+
     /// An editor's change, between push's read and its write, to a field the file sets but
     /// push didn't send (it was equal): publishing would ship it under the file's name.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

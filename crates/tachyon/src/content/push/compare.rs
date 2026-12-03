@@ -229,6 +229,9 @@ fn paths(
                 paths(&data_fields(fields), s, &join(at, s), (x, y), out);
             }
         }
+        // Nothing live to compare with: an empty value is untouched, as the server's
+        // publish compare judges it (`publish::empty`).
+        _ if y.is_null() && publish::empty(f, x) => {}
         _ if !publish::same(x, y) => out.push(at.to_owned()),
         _ => {}
     }
@@ -262,6 +265,9 @@ mod tests {
             left_out(&schema.fields, &published, &draft, None),
             ["seo.summary"]
         );
+        // Nothing live: an empty subfield is untouched, as the server judges it.
+        let blank = obj(json!({"seo": {"title": "x", "summary": ""}}));
+        assert!(left_out(&schema.fields, &published, &blank, None).is_empty());
         let same = obj(json!({"title": "L", "seo": {"title": "y", "summary": "edited"}}));
         assert!(left_out(&schema.fields, &published, &draft, Some(&same)).is_empty());
         // A computed field isn't stored by the merge, so it never differs.
