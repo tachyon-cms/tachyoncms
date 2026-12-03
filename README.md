@@ -723,6 +723,42 @@ cargo run -p tachyon -- schema diff schema.json --rename posts:title=headline
 cargo run -p tachyon -- schema apply schema.json --rename posts:title=headline
 ```
 
+## Pushing content from files
+
+> On main, not in a release yet.
+
+Keep posts as Markdown in a repository, and `tachyon content push` puts them on a server. It works over HTTP with an API key, so it needs no database and no `tachyon.toml`:
+
+```bash
+export TACHYON_SERVER=https://cms.example.com
+export TACHYON_API_KEY=tcy_...   # a key with posts:write, or *:write
+tachyon content push content --dry-run
+tachyon content push content
+```
+
+Each folder under `content/` is a collection, and each `.md` or `.json` file in it is one document. Globals go in `globals/`, named by their slug:
+
+```
+content/
+  posts/hello-world.md     # slug from the file name
+  authors/ann.md
+  globals/settings.json
+```
+
+Front matter keys are field names. The Markdown body goes to the collection's rich text field. A relationship can name a document by slug (`author: ann`), and push looks up its id. Names starting with `.` or `_` are skipped, so `_drafts/` stays local. `users` is refused: passwords can't travel in files.
+
+Push matches each file to a document by its `id`, then by its slug, and creates the ones it can't find. It compares before it writes, so it sends only the fields that changed. A second push of the same folder writes nothing. A key you remove from a file leaves the server's value alone; `summary: null` clears it. A file that links a document this run creates waits until that document exists. Two new documents that link to each other are created first without the link, and the link is added after.
+
+Each document gets one line: `+` created, `~` updated with the fields that changed, `=` unchanged. A summary follows. Failures start with `✗` and go to stderr, with every validation error the server sent. A failed file doesn't stop the others.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Every file was pushed or already up to date. `--dry-run` exits 0 too. |
+| 1 | At least one file failed. The rest went through. |
+| 2 | The run stopped: a bad flag or folder, no key, or a server it couldn't reach or that refused the key. |
+
+`--dry-run` prints the same lines and writes nothing. `--collection posts` (repeatable) pushes only that folder. Images and upload folders come in a later release, and so does `--publish`: until then, push writes drafts where a collection has them.
+
 ## Roadmap
 
 Done: content types, validation and REST CRUD; filters, sorting, relationships and globals; sign-in, sessions, API keys and access rules; rich text and blocks; drafts, versions, scheduled publishing and the trash; uploads, image sizes and the media library. v0.3.0 ships all of it as signed binaries and a Docker image.
