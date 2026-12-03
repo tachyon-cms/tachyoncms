@@ -190,11 +190,22 @@ pub(crate) fn page_params(raw: Option<&str>) -> Result<(i64, i64), ApiError> {
 /// `limit` past 200 is refused, as is a `page` whose offset overflows.
 pub(crate) fn share_page(raw: Option<&str>) -> Result<(i64, i64, i64), ApiError> {
     let params = params(raw, &["limit", "page"])?;
-    let limit = number(&params, "limit")?.unwrap_or(100);
+    // Only a number as it prints: `parse` alone takes `+5` and `007`.
+    let whole = |name: &str| {
+        single(&params, name)?
+            .map(|s| {
+                s.parse::<i64>()
+                    .ok()
+                    .filter(|n| n.to_string() == s)
+                    .ok_or_else(|| bad(format!("{name} must be a whole number")))
+            })
+            .transpose()
+    };
+    let limit = whole("limit")?.unwrap_or(100);
     if !(1..=200).contains(&limit) {
         return Err(bad("limit must be between 1 and 200"));
     }
-    let page = number(&params, "page")?.unwrap_or(1);
+    let page = whole("page")?.unwrap_or(1);
     if page < 1 {
         return Err(bad("page must be at least 1"));
     }
@@ -610,6 +621,9 @@ mod tests {
         }
         for q in [
             "limit=1.5",
+            "limit=%2B5",
+            "limit=007",
+            "page=02",
             "limit=",
             "limit=1&limit=2",
             "page=x",
