@@ -25,6 +25,12 @@ pub enum Published {
     ScopeLost,
 }
 
+/// A server's refusals as one line: `why` joined by `; `, the key hidden and the whole cut
+/// to 1 KiB, however many there are.
+pub(super) fn joined(client: &Client, why: &[String]) -> String {
+    client.their_words(&why.join("; "))
+}
+
 /// `named`, then `hidden` more the key can't read, as a `!` line lists them.
 pub fn outside_list(named: &[String], hidden: usize) -> String {
     let mut out = named.join(", ");
@@ -73,9 +79,14 @@ pub async fn publish_one(
     let skip = |s: &str| Ok(Published::Skipped(format!("not published; {s}")));
     match &e {
         Failure::Status { status: 409, body } if body["fields"].is_array() => {
-            let named: Vec<String> = (body["fields"].as_array().into_iter().flatten())
-                .filter_map(|f| f.as_str().map(|f| client.their_words(f)))
+            let named: Vec<&str> = (body["fields"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
                 .collect();
+            // The server's names, cut as one list: however many, one short line.
+            let named = match named.is_empty() {
+                true => vec![],
+                false => vec![client.their_words(&named.join(", "))],
+            };
             // "… outside onlyFields (and 1 field you can't read)": names it can't give.
             let detail = body["detail"].as_str().unwrap_or_default();
             let hidden = (detail.split_once(" (and ").map(|(_, h)| h))
@@ -111,8 +122,7 @@ pub async fn publish_one(
                 }
             });
             if !errors.is_empty() {
-                let why = why.collect::<Vec<_>>().join("; ");
-                return Ok(Published::Failed(client.their_words(&why)));
+                return Ok(Published::Failed(joined(client, &why.collect::<Vec<_>>())));
             }
         }
         // The preflight said the key may publish here: a rule refusing this document, or
@@ -196,5 +206,65 @@ pub async fn scheduled(client: &Client, c: &str, id: Uuid) -> Result<Option<Publ
             Why::Stop(f) => Err(f),
             Why::File(why) => Ok(Some(Published::Failed(why))),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client of a stub answering every request with `status` and `body`.
+    async fn answering(status: u16, body: Value) -> Client {
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().fallback(move || {
+            let body = body.clone();
+            async move {
+                let status = axum::http::StatusCode::from_u16(status).unwrap();
+                (status, axum::Json(body)).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = client::server_url(&format!("http://{addr}")).unwrap();
+        client::connect(base, "tcy_x").unwrap()
+    }
+
+    #[tokio::test]
+    async fn many_short_refusals_are_cut_as_one_line() {
+        let id = Uuid::from_u128(1);
+        // A 409 naming 5 000 fields.
+        let names: Vec<String> = (0..5000).map(|i| format!("f{i}")).collect();
+        let client = answering(409, json!({"fields": names, "detail": "outside"})).await;
+        let done = publish_one(&client, "posts", id, &json!({}), &Value::Null).await;
+        let Ok(Published::Outside { named, hidden }) = done else {
+            panic!("{done:?}");
+        };
+        let line = outside_list(&named, hidden);
+        assert!(
+            line.starts_with("f0, f1, ") && line.ends_with(" … (cut)"),
+            "{line}"
+        );
+        assert!(line.len() < 1100, "{}", line.len());
+
+        // A 422 of 5 000 errors.
+        let errors: Vec<Value> = (0..5000)
+            .map(|i| json!({"path": format!("f{i}"), "message": "bad"}))
+            .collect();
+        let client = answering(422, json!({"errors": errors})).await;
+        let done = publish_one(&client, "posts", id, &json!({}), &Value::Null).await;
+        let Ok(Published::Failed(line)) = done else {
+            panic!("{done:?}");
+        };
+        assert!(
+            line.starts_with("f0: bad; f1: bad") && line.ends_with(" … (cut)"),
+            "{line}"
+        );
+        assert!(line.len() < 1100, "{}", line.len());
+
+        // Push's 422 on a write: the same cut on its one line.
+        assert_eq!(joined(&client, &["a".into(), "b".into()]), "a; b");
+        let many: Vec<String> = (0..5000).map(|i| format!("f{i}: bad")).collect();
+        assert!(joined(&client, &many).len() < 1100);
     }
 }

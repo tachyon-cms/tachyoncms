@@ -1113,7 +1113,12 @@ impl Writer<'_> {
                 return Ok(None);
             }
             Err((_, why)) => {
-                self.report(input, &name, Published::Failed(why.join("; ")), "");
+                self.report(
+                    input,
+                    &name,
+                    Published::Failed(joined(self.client, &why)),
+                    "",
+                );
                 return Ok(None);
             }
         };
