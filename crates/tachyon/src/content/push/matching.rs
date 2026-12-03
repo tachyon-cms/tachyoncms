@@ -9,7 +9,7 @@ pub enum Matched {
         id: Uuid,
         /// As read: `depth=0`, the draft where the key reads drafts.
         stored: Map<String, Value>,
-        #[allow(dead_code)] // --publish sends it as its precondition (step 7)
+        /// What `--publish` sends as its precondition, when the run didn't write it.
         updated_at: String,
         #[allow(dead_code)] // --publish skips a scheduled document (step 7)
         status: String,

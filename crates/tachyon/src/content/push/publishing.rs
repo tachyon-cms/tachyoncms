@@ -1,0 +1,140 @@
+//! `--publish`: each document with drafts published after its write, unless its draft
+//! holds what no file said (spec D13, D13a).
+
+use super::*;
+
+/// What one publish did.
+#[derive(Debug, PartialEq)]
+pub enum Published {
+    Done,
+    /// The draft equals the published copy: nothing written.
+    Same,
+    /// Not published, and that's no failure: the `!` line's text after the name.
+    Skipped(String),
+    /// Not published: the `✗` line's text after the file.
+    Failed(String),
+    /// The key can't publish here any more: nothing more is published this run.
+    ScopeLost,
+}
+
+/// The skip for a 409 on a stale `updatedAt`.
+const STALE: &str = "the draft changed since you read it";
+
+/// POSTs the D13a `body` to the publish route of document `id` in collection `c`, or of
+/// the global `<slug>` when `c` is `globals/<slug>` (`id` is unused then). Only a request
+/// that can't reach the server, or a refused key, stops the run.
+pub async fn publish_one(
+    client: &Client,
+    c: &str,
+    id: Uuid,
+    body: &Value,
+) -> Result<Published, Fatal> {
+    let path = match c.strip_prefix("globals/") {
+        Some(slug) => format!("api/globals/{}/publish", client::segment(slug)?),
+        None => format!("api/{}/{id}/publish", client::segment(c)?),
+    };
+    let e = match client.send_json(Method::POST, &path, body).await {
+        // Publishing writes the row, so an `updatedAt` as sent means `skipUnchanged` held.
+        Ok(doc) => {
+            return Ok(match doc["updatedAt"] == body["updatedAt"] {
+                true => Published::Same,
+                false => Published::Done,
+            });
+        }
+        Err(e) => e,
+    };
+    let skip = |s: &str| Ok(Published::Skipped(format!("not published; {s}")));
+    match &e {
+        Failure::Status { status: 409, body } if body["fields"].is_array() => {
+            let mut named: Vec<String> = (body["fields"].as_array().into_iter().flatten())
+                .filter_map(|f| f.as_str().map(str::to_owned))
+                .collect();
+            // "… outside onlyFields (and 1 field you can't read)": names it can't give.
+            let detail = body["detail"].as_str().unwrap_or_default();
+            if let Some((_, hidden)) = detail.split_once(" (and ") {
+                let hidden = hidden.trim_end_matches(')');
+                named.push(match named.is_empty() {
+                    true => hidden.to_owned(),
+                    false => format!("and {hidden}"),
+                });
+            }
+            return skip(&format!(
+                "draft has edits not in your files ({})",
+                named.join(", ")
+            ));
+        }
+        Failure::Status { status: 409, body } if body["detail"] == STALE => {
+            return skip("the draft changed while pushing");
+        }
+        Failure::Status { status: 422, body } => {
+            let errors = body["errors"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let missing =
+                |e: &Value| e["message"] == "doesn't match any document in the related collection";
+            if !errors.is_empty() && errors.iter().all(missing) {
+                let mut fields: Vec<&str> = errors
+                    .iter()
+                    .map(|e| e["path"].as_str().unwrap_or_default())
+                    .collect();
+                fields.dedup();
+                return skip(&format!(
+                    "{} links to a document that isn't published",
+                    fields.join(", ")
+                ));
+            }
+            let why = errors.iter().map(|e| {
+                let message = e["message"].as_str().unwrap_or_default();
+                match e["path"].as_str().unwrap_or_default() {
+                    "" => message.to_owned(),
+                    p => format!("{p}: {message}"),
+                }
+            });
+            if !errors.is_empty() {
+                return Ok(Published::Failed(why.collect::<Vec<_>>().join("; ")));
+            }
+        }
+        // The preflight said the key may publish here: a rule refusing this document, or
+        // the key's right gone since. `/api/access` tells them apart.
+        Failure::Status { status: 403, .. } => {
+            let access = match client.get_json("api/access").await {
+                Ok(access) => access,
+                Err(e) => {
+                    return match failed(client, "GET", "api/access", e) {
+                        Why::Stop(f) => Err(f),
+                        Why::File(why) => Ok(Published::Failed(why)),
+                    };
+                }
+            };
+            let right = match c.strip_prefix("globals/") {
+                Some(slug) => &access["globals"][slug]["publish"],
+                None => &access["collections"][c]["publish"],
+            };
+            return Ok(match *right == true || *right == "conditional" {
+                true => Published::Failed("a rule refused publishing it".into()),
+                false => Published::ScopeLost,
+            });
+        }
+        _ => {}
+    }
+    match failed(client, "POST", &path, e) {
+        Why::Stop(f) => Err(f),
+        Why::File(why) => Ok(Published::Failed(why)),
+    }
+}
+
+/// When a publish of the document at `c` (as [`publish_one`] takes it) is scheduled: an
+/// editor's schedule wins over CI (spec m5). A key that can't read the schedule sees none.
+pub async fn scheduled(client: &Client, c: &str, id: Uuid) -> Result<Option<String>, Fatal> {
+    let path = match c.strip_prefix("globals/") {
+        Some(slug) => format!("api/globals/{}/schedule", client::segment(slug)?),
+        None => format!("api/{}/{id}/schedule", client::segment(c)?),
+    };
+    match client.get_json(&path).await {
+        Ok(v) => Ok(v["publishAt"].as_str().map(str::to_owned)),
+        Err(Failure::Stopped(f)) => Err(f),
+        Err(Failure::Status { status: 401, .. }) => Err(Fatal(format!(
+            "{} refused the key (401); check TACHYON_API_KEY",
+            client.base.as_str().trim_end_matches('/')
+        ))),
+        Err(Failure::Status { .. }) => Ok(None),
+    }
+}
