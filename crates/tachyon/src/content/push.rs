@@ -1850,6 +1850,12 @@ impl Writer<'_> {
             }
         };
         let id = doc["id"].as_str().unwrap_or_default().to_owned();
+        // Nothing could link it, read it back or PATCH it, and the run must go on.
+        if !self.dry_run && client::segment(&id).is_err() {
+            self.out
+                .fail(&file, &[format!("POST /{path} answered without an id")]);
+            return Ok(Made::Failed);
+        }
         // `readDrafts: conditional` may hide the new draft, and a push that can't find it
         // creates it again.
         if !self.dry_run && r.access["readDrafts"] == "conditional" {

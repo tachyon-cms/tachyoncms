@@ -946,3 +946,48 @@ async fn a_rich_document_pushed_twice_is_unchanged(pool: PgPool) {
     unchanged().await;
     admin.close().await;
 }
+
+/// A create answered without an `id` fails its file, alone and inside a link cycle, and
+/// never stops the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_answered_without_an_id_fails_its_file() {
+    use axum::{extract::Request, http::StatusCode, response::IntoResponse};
+    let parts = json!({"slug": "parts", "fields": [
+        {"name": "slug", "type": "slug"},
+        {"name": "next", "type": "relationship", "relationTo": "parts"}]});
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let parts = parts.clone();
+        async move {
+            let all = json!({"read": true, "create": true, "update": true});
+            let answer = match (req.method().as_str(), req.uri().path()) {
+                ("GET", "/api/access") => json!({"globals": {}, "collections": {"parts": all}}),
+                ("GET", "/api/admin/collections") => json!({"docs": [{"schema": parts}]}),
+                ("GET", "/api/parts") => json!({"docs": [], "hasNextPage": false}),
+                ("POST", "/api/parts") => {
+                    return (StatusCode::CREATED, axum::Json(json!({"slug": "x"}))).into_response();
+                }
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            };
+            axum::Json(answer).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "parts/solo.md", "");
+    put(dir.path(), "parts/a.md", "---\nnext: b\n---\n");
+    put(dir.path(), "parts/b.md", "---\nnext: a\n---\n");
+    let run = push(port, "tcy_x", dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    for file in ["solo", "a", "b"] {
+        let line = format!("✗ parts/{file}.md: POST /api/parts answered without an id");
+        assert!(run.stderr.contains(&line), "{run:?}");
+    }
+    assert!(
+        run.stdout
+            .ends_with("pushed 3: 0 created, 0 updated, 0 unchanged, 3 failed\n"),
+        "{run:?}"
+    );
+}
