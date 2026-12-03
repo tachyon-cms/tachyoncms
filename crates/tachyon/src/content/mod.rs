@@ -28,8 +28,7 @@ pub struct PushArgs {
     /// Show what would change, without changing anything.
     #[arg(long)]
     pub dry_run: bool,
-    /// Check the key may publish what's pushed. Push still writes drafts: publishing them
-    /// arrives in a later release.
+    /// Publish what's pushed, where the collection has drafts.
     #[arg(long)]
     pub publish: bool,
     /// Push only this collection. Repeat for more.

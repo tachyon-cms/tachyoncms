@@ -11,8 +11,6 @@ pub enum Matched {
         stored: Map<String, Value>,
         /// What `--publish` sends as its precondition, when the run didn't write it.
         updated_at: String,
-        #[allow(dead_code)] // --publish skips a scheduled document (step 7)
-        status: String,
         /// What to say about the match, like "matched by slug; its id here is …".
         said: Option<String>,
     },
@@ -290,7 +288,6 @@ pub(super) fn existing(doc: Value, said: Option<String>) -> Result<Matched, Why>
     Ok(Matched::Existing {
         id,
         updated_at: text("updatedAt"),
-        status: text("status"),
         stored,
         said,
     })
@@ -605,11 +602,11 @@ mod tests {
             Matched::Existing {
                 id,
                 stored,
-                status,
                 said,
                 updated_at,
             } => {
                 assert!(!updated_at.is_empty(), "{stored:?}");
+                let status = stored.get("status").and_then(Value::as_str).unwrap_or("");
                 (id.to_string(), stored, status, said.as_deref())
             }
             other => panic!("not matched: {other:?}"),
