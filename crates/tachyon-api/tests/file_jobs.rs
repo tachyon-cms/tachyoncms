@@ -2427,7 +2427,7 @@ mod hash_walk {
     /// Queues the walk, as the migration does, unless a server's start already has. Its ID.
     async fn walk(pool: &PgPool) -> Uuid {
         let mut conn = pool.acquire().await.unwrap();
-        loop {
+        for _ in 0..5 {
             let job = NewJob {
                 kind: "hash_files",
                 document_id: None,
@@ -2445,6 +2445,7 @@ mod hash_walk {
                 return id;
             }
         }
+        panic!("a walk kept finishing before it could be read back");
     }
 
     /// Waits until walk `job` is done, its retries made due as they come.
@@ -2927,15 +2928,6 @@ mod hash_walk {
             .unwrap();
         }
 
-        /// Starts another server over `pool`, with no workers, and gives its startup a
-        /// moment to queue anything it would.
-        async fn start(pool: &PgPool, d: &Dirs) {
-            let _app = tachyon_api::router_with(pool.clone(), api_options(d, 0, None))
-                .await
-                .unwrap();
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
         async fn a_walk_failed_as_unknown_kind_is_queued_again_at_start(pool: PgPool) {
             let d = dirs();
@@ -2969,8 +2961,10 @@ mod hash_walk {
             let (_, file) = posted(&app, &pool, "a.png", 3, true).await;
             unhash(&pool, file).await;
             let queued = walk(&pool).await;
-            start(&pool, &d).await;
-            start(&pool, &d).await;
+            // What each start runs, called directly so nothing races it.
+            for _ in 0..2 {
+                assert!(!tachyon_api::requeue_hashes(&pool).await.unwrap());
+            }
             let walks = pending(&pool).await;
             assert_eq!(walks.len(), 1, "{walks:?}");
             assert_eq!(walks[0].0, queued, "the pending walk is left in place");
@@ -2989,7 +2983,7 @@ mod hash_walk {
             let old = walk(&pool).await;
             fail_unknown(&pool, old).await;
             assert_eq!(unhashed(&pool).await, 0);
-            start(&pool, &d).await;
+            assert!(!tachyon_api::requeue_hashes(&pool).await.unwrap());
             assert!(pending(&pool).await.is_empty());
         }
     }

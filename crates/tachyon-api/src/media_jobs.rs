@@ -325,7 +325,8 @@ fn hash_walk(payload: Value) -> NewJob<'static> {
 /// Queues a walk from the start when files are left unhashed and none is pending: one cut
 /// short (failed on an older replica as an unknown kind, or out of attempts) never resumes
 /// otherwise. Whether it queued one.
-pub(crate) async fn requeue_hashes(pool: &PgPool) -> Result<bool, DbError> {
+pub async fn requeue_hashes(pool: &PgPool) -> Result<bool, DbError> {
+    // Two replicas racing between these checks and the add is benign: the unique index decides.
     if files::unhashed(pool).await? == 0 || jobs::pending_key(pool, HASH_FILES).await?.is_some() {
         return Ok(false);
     }
