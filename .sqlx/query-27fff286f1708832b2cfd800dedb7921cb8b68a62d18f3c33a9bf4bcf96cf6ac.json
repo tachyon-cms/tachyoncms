@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM preview_tokens t\n                   WHERE t.tenant_id = $1 AND t.scope = 'share' AND t.expires_at > now()\n                     AND t.collection_id = $2 AND t.document_id = $3\n                     AND ($4::uuid IS NULL OR t.user_id = $4)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "27fff286f1708832b2cfd800dedb7921cb8b68a62d18f3c33a9bf4bcf96cf6ac"
+}

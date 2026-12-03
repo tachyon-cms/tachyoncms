@@ -186,6 +186,35 @@ pub(crate) fn page_params(raw: Option<&str>) -> Result<(i64, i64), ApiError> {
     Ok((limit.min(MAX_LIMIT), page))
 }
 
+/// `?limit&page` for a list of share links: `(limit, page, offset)`. Never clamped: a
+/// `limit` past 200 is refused, as is a `page` whose offset overflows.
+pub(crate) fn share_page(raw: Option<&str>) -> Result<(i64, i64, i64), ApiError> {
+    let params = params(raw, &["limit", "page"])?;
+    // Only a number as it prints: `parse` alone takes `+5` and `007`.
+    let whole = |name: &str| {
+        single(&params, name)?
+            .map(|s| {
+                s.parse::<i64>()
+                    .ok()
+                    .filter(|n| n.to_string() == s)
+                    .ok_or_else(|| bad(format!("{name} must be a whole number")))
+            })
+            .transpose()
+    };
+    let limit = whole("limit")?.unwrap_or(100);
+    if !(1..=200).contains(&limit) {
+        return Err(bad("limit must be between 1 and 200"));
+    }
+    let page = whole("page")?.unwrap_or(1);
+    if page < 1 {
+        return Err(bad("page must be at least 1"));
+    }
+    let offset = (page - 1)
+        .checked_mul(limit)
+        .ok_or_else(|| bad("page is too large"))?;
+    Ok((limit, page, offset))
+}
+
 /// `?from&to` for a diff, both required.
 pub(crate) fn diff_params(raw: Option<&str>) -> Result<(String, String), ApiError> {
     let params = params(raw, &["from", "to"])?;
@@ -567,4 +596,43 @@ pub(crate) fn read_params(
         },
         format: format(&params)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_share_page_is_in_range_or_refused() {
+        assert_eq!(share_page(None).unwrap(), (100, 1, 0));
+        assert_eq!(share_page(Some("limit=200&page=3")).unwrap(), (200, 3, 400));
+        assert_eq!(share_page(Some("limit=1")).unwrap(), (1, 1, 0));
+        for (q, msg) in [
+            ("limit=0", "limit must be between 1 and 200"),
+            ("limit=-1", "limit must be between 1 and 200"),
+            ("limit=201", "limit must be between 1 and 200"),
+            ("page=0", "page must be at least 1"),
+            ("page=9223372036854775807", "page is too large"),
+        ] {
+            match share_page(Some(q)) {
+                Err(ApiError::BadRequest(m)) => assert_eq!(m, msg, "{q}"),
+                other => panic!("{q}: {other:?}"),
+            }
+        }
+        for q in [
+            "limit=1.5",
+            "limit=%2B5",
+            "limit=007",
+            "page=02",
+            "limit=",
+            "limit=1&limit=2",
+            "page=x",
+            "depth=1",
+        ] {
+            assert!(
+                matches!(share_page(Some(q)), Err(ApiError::BadRequest(_))),
+                "{q}"
+            );
+        }
+    }
 }

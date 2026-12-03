@@ -578,9 +578,23 @@ Losing `read`, `readDrafts` or the right to publish through a rule or role edit 
 
 Signing out doesn't end a share link. A week-long link that died when you closed your laptop would be no use, so share links belong to no session, and ending every session you have leaves them working. If an account is compromised, reset its password: that ends its sessions, keys and share links together.
 
-`DELETE /api/posts/{id}/share/{shareId}` revokes one link (204), and `DELETE /api/posts/{id}/share` every one you can reach on the document, answering `{"revoked": 3}`. Globals use `/api/globals/{slug}/share`. You reach your own links, and someone with the right to publish the document reaches everyone's. A link that isn't on this document, or isn't yours to revoke, is a 404, and so is either route on a document you can't read. Turning a collection's drafts off refuses its links but doesn't strand them: you can still revoke your own, and an Admin can revoke everyone's. Revoking all leaves the editors' own preview tokens alone. Listing a document's live links comes later.
+`DELETE /api/posts/{id}/share/{shareId}` revokes one link (204), and `DELETE /api/posts/{id}/share` every one you can reach on the document, answering `{"revoked": 3}`. Globals use `/api/globals/{slug}/share`. You reach your own links, and someone with the right to publish the document reaches everyone's. A link that isn't on this document, or isn't yours to revoke, is a 404, and so is either route on a document you can't read. Turning a collection's drafts off refuses its links but doesn't strand them: you can still revoke your own, and an Admin can revoke everyone's. Revoking all leaves the editors' own preview tokens alone.
 
-Scripts mint with a `posts:share` key (or `*:share`). It reads drafts as `read:drafts` does and mints and revokes its owner's links, nothing more. Its owner still needs the right to publish, so an Editor's key mints and an Author's gets the 403, and the key itself can't publish. A `write` key can't share: a content-push key that leaks shouldn't be able to hand out week-long links, so give a script both scopes if it needs both. An `admin` key can.
+`GET /api/posts/{id}/share` (or `/api/globals/{slug}/share`) lists the document's live links, the same ones a revoke on it reaches: your own, or everyone's if you may publish the document. To see your own links across every document, call `GET /api/auth/shares`:
+
+```json
+{"docs": [{"id": "0196f0c4-...", "prefix": "...", "collection": "posts",
+           "document": "0196f0b2-...", "createdBy": {"id": "0196e8a0-...", "email": "you@example.com"},
+           "createdAt": "2026-12-02T17:00:00Z", "expiresAt": "2026-12-09T17:00:00Z",
+           "note": "for the freelancer", "viaKey": false}],
+ "totalDocs": 1, "limit": 100, "page": 1}
+```
+
+`collection` and `document` appear only in this list; for a global they're its slug and its own ID. Lists are newest first. `limit` is 100 by default and 200 at most, and `page` starts at 1; anything else is a 400, and a page past the end is empty. No list ever holds a token or its hash: the token starts `tcl_{prefix}_`, so `prefix` matches a link to the token you handed out. `createdBy` has an email only when you could read that user at `/api/users/{id}`, and otherwise just the ID. An expired or revoked link drops out of every list. A link stays in yours while a rule edit or drafts going off refuses it, so you can still revoke it.
+
+`DELETE /api/auth/shares/{shareId}` revokes one of your links (204, or 404 if it isn't yours), and `DELETE /api/auth/shares` revokes all of them, answering `{"revoked": 5}`. That count, like a document's, includes expired links, which no list shows. Neither route touches anyone else's links or your preview tokens.
+
+Scripts mint with a `posts:share` key (or `*:share`). It reads drafts as `read:drafts` does and mints, lists and revokes its owner's links, nothing more. On `/api/auth/shares` a key reaches only its owner's links on the collections it may share: a `pages:share` key never sees or revokes a `posts` link. A key with neither a `share` scope nor `admin` gets a 403 there. Its owner still needs the right to publish, so an Editor's key mints and an Author's gets the 403, and the key itself can't publish. A `write` key can't share: a content-push key that leaks shouldn't be able to hand out week-long links, so give a script both scopes if it needs both. An `admin` key can.
 
 ##### On your site
 

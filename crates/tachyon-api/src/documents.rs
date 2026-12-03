@@ -639,8 +639,9 @@ pub(crate) async fn may_update(
         .write_guard(&state.pool, Action::Update, c, id)
         .await?;
     let actor = access.actor(Action::Update, c);
-    // The update rule and ownership, judged on the stored document before a byte of the body
-    // is read, so a refused caller never has a file spooled or stored. The lock judges again.
+    // The update rule and ownership, judged on the stored document before a byte of the
+    // body is read, so a refused caller never has a file spooled or
+    // stored. The lock judges again.
     let own = actor.filter(|a| a.own_only).map(|a| a.id);
     if guard.is_some() || own.is_some() {
         let may = Readable {

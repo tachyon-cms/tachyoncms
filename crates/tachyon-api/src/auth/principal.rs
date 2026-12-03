@@ -96,6 +96,27 @@ impl Principal {
             Self::Preview { .. } | Self::Anonymous => false,
         }
     }
+
+    /// The collections this caller may share in, as `may_share` judges them: `None` for
+    /// every one, else those a key's `share` scopes name (none for anyone else).
+    pub(crate) fn share_slugs(&self) -> Option<Vec<String>> {
+        match self {
+            Self::User { .. } => None,
+            Self::Key { scopes, .. } => {
+                let mut slugs = Vec::new();
+                for s in scopes {
+                    match s {
+                        Scope::Admin => return None,
+                        Scope::Share(c) if c == "*" => return None,
+                        Scope::Share(c) => slugs.push(c.clone()),
+                        _ => {}
+                    }
+                }
+                Some(slugs)
+            }
+            Self::Preview { .. } | Self::Anonymous => Some(Vec::new()),
+        }
+    }
 }
 
 impl Principal {
@@ -412,9 +433,8 @@ mod tests {
     use super::*;
     use tachyon_core::auth::builtin_roles;
 
-    #[test]
-    fn only_a_session_or_a_share_or_admin_key_may_share() {
-        let identity = Identity {
+    fn identity() -> Identity {
+        Identity {
             user_id: Uuid::now_v7(),
             role: "admin".into(),
             abilities: builtin_roles()
@@ -422,20 +442,29 @@ mod tests {
                 .find(|r| r.0 == "admin")
                 .unwrap()
                 .2,
-        };
-        let key = |scopes: &[&str]| Principal::Key {
-            identity: identity.clone(),
+        }
+    }
+
+    fn key(scopes: &[&str]) -> Principal {
+        Principal::Key {
+            identity: identity(),
             key: Uuid::now_v7(),
             scopes: parse_scopes(&scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>())
                 .unwrap(),
-        };
-        let session = Principal::User {
-            identity: identity.clone(),
+        }
+    }
+
+    fn session() -> Principal {
+        Principal::User {
+            identity: identity(),
             session: Uuid::now_v7(),
             cookie: false,
-        };
-        let preview = Principal::Preview {
-            identity: identity.clone(),
+        }
+    }
+
+    fn preview() -> Principal {
+        Principal::Preview {
+            identity: identity(),
             token: PreviewToken {
                 scope: PreviewScope::Read,
                 collection_id: Uuid::now_v7(),
@@ -444,7 +473,12 @@ mod tests {
                 key_scopes: None,
             },
             scopes: None,
-        };
+        }
+    }
+
+    #[test]
+    fn only_a_session_or_a_share_or_admin_key_may_share() {
+        let (session, preview) = (session(), preview());
         assert!(session.may_share("posts"));
         for scopes in [["posts:share"], ["*:share"], ["admin"]] {
             assert!(key(&scopes).may_share("posts"), "{scopes:?}");
@@ -454,6 +488,33 @@ mod tests {
         }
         assert!(!preview.may_share("posts"));
         assert!(!Principal::Anonymous.may_share("posts"));
+    }
+
+    #[test]
+    fn share_slugs_agrees_with_may_share() {
+        let some = |s: &[&str]| Some(s.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for (principal, want) in [
+            (session(), None),
+            (
+                key(&["posts:share", "pages:share"]),
+                some(&["posts", "pages"]),
+            ),
+            (key(&["*:share"]), None),
+            (key(&["admin"]), None),
+            (key(&["posts:write"]), some(&[])),
+            (preview(), some(&[])),
+            (Principal::Anonymous, some(&[])),
+        ] {
+            let slugs = principal.share_slugs();
+            assert_eq!(slugs, want, "{principal:?}");
+            for c in ["posts", "pages", "notes"] {
+                assert_eq!(
+                    principal.may_share(c),
+                    slugs.as_ref().is_none_or(|s| s.iter().any(|s| s == c)),
+                    "{principal:?} {c}"
+                );
+            }
+        }
     }
 
     /// xorshift64: the same cases every run.

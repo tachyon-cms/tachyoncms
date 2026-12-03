@@ -1236,7 +1236,10 @@ async fn links_stay_revocable_once_drafts_are_turned_off(pool: PgPool) {
     let share = format!("/api/posts/{id}/share");
     let (l1, t1) = minted(&editor, &share).await;
     let (_, t2) = minted(&editor, &share).await;
-    let (_, t3) = minted(&admin, &share).await;
+    let (l3, t3) = minted(&admin, &share).await;
+    let key = key_of(&admin, &editor, json!(["posts:share"])).await;
+    let (l4, t4) = minted(&editor, &share).await;
+    let (l5, t5) = minted(&key, &share).await;
     // Drafts go off only once nothing is left unpublished.
     ok(&editor, "POST", &format!("/api/posts/{id}/publish"), None).await;
     let mut schema = posts(None);
@@ -1248,8 +1251,22 @@ async fn links_stay_revocable_once_drafts_are_turned_off(pool: PgPool) {
     assert_eq!(share_reads(&admin, &t1, &id).await, 404);
     let res = call(&editor, "DELETE", &format!("{share}/{l1}"), None).await;
     assert_eq!(res.status, 204, "{}", res.json);
-    assert_eq!(ok(&editor, "DELETE", &share, None).await["revoked"], 1);
-    assert_eq!(ok(&admin, "DELETE", &share, None).await["revoked"], 1);
+    // The Editor's key: its owner's links, minted through it or not, never the Admin's.
+    assert_problem(
+        &call(&key, "DELETE", &format!("{share}/{l3}"), None).await,
+        404,
+    );
+    for l in [&l4, &l5] {
+        let res = call(&key, "DELETE", &format!("{share}/{l}"), None).await;
+        assert_eq!(res.status, 204, "{}", res.json);
+    }
+    // The Editor's session: its own, never the Admin's.
+    assert_problem(
+        &call(&editor, "DELETE", &format!("{share}/{l3}"), None).await,
+        404,
+    );
+    // The Admin's own and the Editor's last.
+    assert_eq!(ok(&admin, "DELETE", &share, None).await["revoked"], 2);
     ok(
         &admin,
         "PUT",
@@ -1257,7 +1274,7 @@ async fn links_stay_revocable_once_drafts_are_turned_off(pool: PgPool) {
         Some(json!({"schema": posts(None)})),
     )
     .await;
-    for t in [&t1, &t2, &t3] {
+    for t in [&t1, &t2, &t3, &t4, &t5] {
         assert_eq!(share_reads(&admin, t, &id).await, 401);
     }
 
@@ -1266,6 +1283,8 @@ async fn links_stay_revocable_once_drafts_are_turned_off(pool: PgPool) {
     ok(&editor, "PATCH", home, Some(json!({"headline": "Hi"}))).await;
     let share = format!("{home}/share");
     let (l1, t1) = minted(&editor, &share).await;
+    let (_, t2) = minted(&admin, &share).await;
+    let (_, t3) = minted(&editor, &share).await;
     ok(&editor, "POST", &format!("{home}/publish"), None).await;
     let off = json!({"slug": "home", "kind": "global",
                      "fields": [{"name": "headline", "type": "text"}]});
@@ -1276,6 +1295,11 @@ async fn links_stay_revocable_once_drafts_are_turned_off(pool: PgPool) {
     as_if_missing(&admin, &res).await;
     let res = call(&editor, "DELETE", &format!("{share}/{l1}"), None).await;
     assert_eq!(res.status, 204, "{}", res.json);
+    assert_eq!(ok(&admin, "DELETE", &share, None).await["revoked"], 2);
+    for t in [&t2, &t3] {
+        let res = call(&as_link(&admin, t, &["1"]), "GET", &read, None).await;
+        assert_eq!(res.status, 401, "{}", res.json);
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -1555,4 +1579,542 @@ async fn only_the_shared_uploads_file_url_asks_for_its_draft(pool: PgPool) {
     )
     .await;
     assert!(asks_draft(&res["url"]), "{res}");
+}
+
+/// The list answer at `uri`, as `app` gets it.
+async fn listed(app: &Router, uri: &str) -> Value {
+    let res = call(app, "GET", uri, None).await;
+    assert_eq!(res.status, 200, "GET {uri}: {}", res.json);
+    assert_eq!(res.headers["cache-control"], "no-store", "GET {uri}");
+    res.json
+}
+
+/// The link ids of a list answer, in order.
+fn ids(list: &Value) -> Vec<String> {
+    list["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A key of `app`'s user with `scopes`, on `admin`'s server.
+async fn key_of(admin: &Router, app: &Router, scopes: Value) -> Router {
+    let made = ok(
+        app,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "k", "scopes": scopes})),
+    )
+    .await;
+    common::with_key(admin.clone(), made["key"].as_str().unwrap())
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_documents_list_shows_each_caller_what_they_may_revoke(pool: PgPool) {
+    let admin = shared_live(&pool).await;
+    let (editor, author) = (on(&admin, "editor").await, on(&admin, "author").await);
+    let schema = "/api/admin/collections/posts";
+    let put = |access: Option<Value>| Some(json!({"schema": posts(access)}));
+    let authors = json!({"publish": {"role": ["admin", "editor", "author"]}});
+    ok(&admin, "PUT", schema, put(Some(authors.clone()))).await;
+    let a = post(&author, "a").await;
+    let share = format!("/api/posts/{a}/share");
+    let (la, _) = minted(&author, &share).await;
+    let (le, _) = minted(&editor, &share).await;
+    let (lad, _) = minted(&admin, &share).await;
+    let key = key_of(&admin, &editor, json!(["posts:share"])).await;
+    let (lk, _) = minted(&key, &share).await;
+    let every = vec![lk.clone(), lad.clone(), le.clone(), la.clone()];
+
+    // A publisher of the document: every link, newest first.
+    let list = listed(&editor, &share).await;
+    assert_eq!(ids(&list), every);
+    assert_eq!(
+        (&list["totalDocs"], &list["limit"], &list["page"]),
+        (&json!(4), &json!(100), &json!(1))
+    );
+    // An own-only publisher, on their own post.
+    assert_eq!(ids(&listed(&author, &share).await), every);
+    // The key: its owner's, never the Admin's or the Author's.
+    assert_eq!(
+        ids(&listed(&key, &share).await),
+        vec![lk.clone(), le.clone()]
+    );
+    // An Author who may no longer publish: their own.
+    ok(&admin, "PUT", schema, put(None)).await;
+    let list = listed(&author, &share).await;
+    assert_eq!(ids(&list), vec![la.clone()]);
+    assert_eq!(list["totalDocs"], 1);
+    // Their own post with only someone else's link: nothing, and no refusal.
+    let bare = post(&author, "bare").await;
+    minted(&editor, &format!("/api/posts/{bare}/share")).await;
+    assert_eq!(
+        listed(&author, &format!("/api/posts/{bare}/share")).await,
+        json!({"docs": [], "totalDocs": 0, "limit": 100, "page": 1})
+    );
+
+    // A document they can't read is missing, links or not.
+    let b = post(&editor, "b").await;
+    let b_share = format!("/api/posts/{b}/share");
+    minted(&editor, &b_share).await;
+    let viewer = on(&admin, "viewer").await;
+    as_if_missing(&admin, &call(&viewer, "GET", &share, None).await).await;
+    as_if_missing(&admin, &call(&author, "GET", &b_share, None).await).await;
+    let theirs = key_of(&admin, &author, json!(["posts:share"])).await;
+    as_if_missing(&admin, &call(&theirs, "GET", &b_share, None).await).await;
+
+    // A key without `share`: the mint's 403. Signed out: 401. A preview token: 404.
+    let writer = key_of(&admin, &editor, json!(["posts:write"])).await;
+    let res = call(&writer, "GET", &share, None).await;
+    assert_problem(&res, 403);
+    assert_eq!(
+        res.json["detail"],
+        "This API key can't share `posts`; it needs the posts:share scope."
+    );
+    let anon = tachyon_api::router_with(
+        pool.clone(),
+        Options {
+            live_preview: config(),
+            ..Options::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_problem(&call(&anon, "GET", &share, None).await, 401);
+    let (read, _) = previewed(&editor, &b).await;
+    assert!(read.starts_with("tcp_"), "{read}");
+    let res = call(&as_link(&anon, &read, &[]), "GET", &b_share, None).await;
+    assert_problem(&res, 404);
+
+    // A publish rule that filters decides per document.
+    let rule = json!({"publish": {"path": "ok"}});
+    ok(&admin, "PUT", schema, put(Some(rule))).await;
+    let (yes, no) = (post(&editor, "ok").await, post(&editor, "ok").await);
+    let (y, n) = (
+        format!("/api/posts/{yes}/share"),
+        format!("/api/posts/{no}/share"),
+    );
+    // The Editor's link on `no` is minted while it matches, then the save stops the match.
+    let (len, _) = minted(&editor, &n).await;
+    let no_doc = format!("/api/posts/{no}");
+    ok(&editor, "PATCH", &no_doc, Some(json!({"path": "no"}))).await;
+    let (ly, _) = minted(&admin, &y).await;
+    minted(&admin, &n).await;
+    let list = listed(&editor, &y).await;
+    assert_eq!(ids(&list), vec![ly]);
+    assert_eq!(list["totalDocs"], 1);
+    // On `no`, their own and never the Admin's.
+    let list = listed(&editor, &n).await;
+    assert_eq!(ids(&list), vec![len]);
+    assert_eq!(list["totalDocs"], 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_list_row_names_its_minter_but_never_its_token(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let (editor, author) = (on(&admin, "editor").await, on(&admin, "author").await);
+    let a = post(&editor, "a").await;
+    let share = format!("/api/posts/{a}/share");
+    let res = call(
+        &editor,
+        "POST",
+        &share,
+        Some(json!({"note": "for the freelancer"})),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let (lnote, tnote) = (
+        res.json["id"].as_str().unwrap().to_owned(),
+        res.json["token"].as_str().unwrap().to_owned(),
+    );
+    let key = key_of(&admin, &editor, json!(["posts:share"])).await;
+    let (lkey, tkey) = minted(&key, &share).await;
+    let editor_id = editor_id(&pool).await.to_string();
+
+    let list = listed(&admin, &share).await;
+    let body = list.to_string();
+    for (row, (id, token)) in list["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([(&lkey, &tkey), (&lnote, &tnote)])
+    {
+        let mut keys: Vec<_> = row.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "createdAt",
+                "createdBy",
+                "expiresAt",
+                "id",
+                "note",
+                "prefix",
+                "viaKey"
+            ]
+        );
+        assert_eq!(row["id"], json!(id));
+        let prefix = row["prefix"].as_str().unwrap();
+        let secret = token
+            .strip_prefix(&format!("tcl_{prefix}_"))
+            .expect("the prefix is the token's");
+        assert!(!body.contains(token.as_str()) && !body.contains(secret));
+        assert_eq!(row["viaKey"], json!(id == &lkey));
+        // The Admin manages users: the minter's email.
+        assert_eq!(
+            row["createdBy"],
+            json!({"id": editor_id, "email": "editor@example.com"})
+        );
+        at(&row["createdAt"]);
+        about(&pool, &row["expiresAt"], 15 * 60).await;
+    }
+    assert_eq!(list["docs"][1]["note"], "for the freelancer");
+    assert_eq!(list["docs"][0]["note"], Value::Null);
+
+    // The Editor reads their own.
+    let list = listed(&editor, &share).await;
+    assert_eq!(list["docs"][0]["createdBy"]["email"], "editor@example.com");
+
+    // Those who can't read the user: the id alone.
+    let theirs = format!("/api/posts/{}/share", post(&author, "b").await);
+    let rule = json!({"publish": {"role": ["admin", "editor", "author"]}});
+    let put = Some(json!({"schema": posts(Some(rule))}));
+    ok(&admin, "PUT", "/api/admin/collections/posts", put).await;
+    minted(&editor, &theirs).await;
+    let list = listed(&author, &theirs).await;
+    assert_eq!(list["docs"][0]["createdBy"], json!({"id": editor_id}));
+    let list = listed(&key, &share).await;
+    assert_eq!(list["totalDocs"], 2);
+    for row in list["docs"].as_array().unwrap() {
+        assert_eq!(row["createdBy"], json!({"id": editor_id}));
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_documents_list_pages_and_drops_ended_links(pool: PgPool) {
+    let admin = shared(&pool).await;
+    let a = post(&admin, "a").await;
+    let share = format!("/api/posts/{a}/share");
+    let mut made = Vec::new();
+    for _ in 0..5 {
+        made.push(minted(&admin, &share).await.0);
+    }
+    made.reverse();
+    let mut seen = Vec::new();
+    for page in 1..=3 {
+        let list = listed(&admin, &format!("{share}?limit=2&page={page}")).await;
+        assert_eq!((&list["totalDocs"], &list["limit"]), (&json!(5), &json!(2)));
+        assert_eq!(list["page"], page);
+        seen.extend(ids(&list));
+    }
+    assert_eq!(seen, made, "each once, newest first");
+    let list = listed(&admin, &format!("{share}?page=4&limit=2")).await;
+    assert_eq!((&list["docs"], &list["totalDocs"]), (&json!([]), &json!(5)));
+    let res = call(&admin, "GET", &format!("{share}?limit=201"), None).await;
+    assert_problem(&res, 400);
+    assert_eq!(res.json["detail"], "limit must be between 1 and 200");
+    assert_problem(
+        &call(&admin, "GET", &format!("{share}?select=id"), None).await,
+        400,
+    );
+
+    // Expired: unlisted, then deleted.
+    sqlx::query(
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE id = $1::uuid",
+    )
+    .bind(&made[0])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let list = listed(&admin, &share).await;
+    assert_eq!(ids(&list), made[1..]);
+    assert_eq!(list["totalDocs"], 4);
+    auth::delete_expired_preview_tokens(&pool).await.unwrap();
+    assert_eq!(rows_of(&pool, &a).await, 4);
+    // Revoked: unlisted at the next request.
+    let res = call(&admin, "DELETE", &format!("{share}/{}", made[1]), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    assert_eq!(ids(&listed(&admin, &share).await), made[2..]);
+
+    // A global's.
+    let editor = on(&admin, "editor").await;
+    ok(
+        &editor,
+        "PATCH",
+        "/api/globals/home",
+        Some(json!({"headline": "Hi"})),
+    )
+    .await;
+    let (lh, _) = minted(&editor, "/api/globals/home/share").await;
+    assert_eq!(
+        ids(&listed(&editor, "/api/globals/home/share").await),
+        vec![lh]
+    );
+    // The plain global's link, minted while it had drafts, stays listed to its minter.
+    let plain = |drafts: bool| {
+        let mut s = json!({"slug": "plain", "kind": "global",
+                           "fields": [{"name": "headline", "type": "text"}]});
+        if drafts {
+            s["versions"] = json!({"drafts": true});
+        }
+        Some(json!({"schema": s, "confirm": true}))
+    };
+    ok(&admin, "PUT", "/api/admin/collections/plain", plain(true)).await;
+    ok(
+        &editor,
+        "PATCH",
+        "/api/globals/plain",
+        Some(json!({"headline": "Hi"})),
+    )
+    .await;
+    let (lp, _) = minted(&editor, "/api/globals/plain/share").await;
+    ok(&editor, "POST", "/api/globals/plain/publish", None).await;
+    ok(&admin, "PUT", "/api/admin/collections/plain", plain(false)).await;
+    assert_eq!(
+        ids(&listed(&editor, "/api/globals/plain/share").await),
+        vec![lp]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn your_own_links_are_listed_across_documents(pool: PgPool) {
+    let admin = shared_live(&pool).await;
+    let editor = on(&admin, "editor").await;
+    let (a, b) = (post(&editor, "a").await, post(&editor, "b").await);
+    let page = ok(&editor, "POST", "/api/pages", Some(json!({"path": "p"}))).await;
+    let page = page["id"].as_str().unwrap().to_owned();
+    let headline = Some(json!({"headline": "Hi"}));
+    ok(&editor, "PATCH", "/api/globals/home", headline).await;
+    // The global's own id, as its read answers it.
+    let home = ok(&editor, "GET", "/api/globals/home?draft=true", None).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (la, ta) = minted(&editor, &format!("/api/posts/{a}/share")).await;
+    let (lb, tb) = minted(&editor, &format!("/api/posts/{b}/share")).await;
+    let (lp, tp) = minted(&editor, &format!("/api/pages/{page}/share")).await;
+    let (lh, th) = minted(&editor, "/api/globals/home/share").await;
+    let (lad, _) = minted(&admin, &format!("/api/posts/{a}/share")).await;
+    let mine = "/api/auth/shares";
+
+    let list = listed(&editor, mine).await;
+    assert_eq!(
+        ids(&list),
+        vec![lh.clone(), lp.clone(), lb.clone(), la.clone()]
+    );
+    assert_eq!(
+        (&list["totalDocs"], &list["limit"], &list["page"]),
+        (&json!(4), &json!(100), &json!(1))
+    );
+    let wheres: Vec<_> = list["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["collection"].clone(), d["document"].clone()))
+        .collect();
+    assert_eq!(
+        wheres,
+        [
+            ("home", &home),
+            ("pages", &page),
+            ("posts", &b),
+            ("posts", &a)
+        ]
+        .map(|(c, d)| (json!(c), json!(d)))
+    );
+    let body = list.to_string();
+    for (row, token) in list["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([&th, &tp, &tb, &ta])
+    {
+        let mut keys: Vec<_> = row.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "collection",
+                "createdAt",
+                "createdBy",
+                "document",
+                "expiresAt",
+                "id",
+                "note",
+                "prefix",
+                "viaKey"
+            ]
+        );
+        let secret = token
+            .strip_prefix(&format!("tcl_{}_", row["prefix"].as_str().unwrap()))
+            .expect("the prefix is the token's");
+        assert!(!body.contains(token.as_str()) && !body.contains(secret));
+    }
+    let list = listed(&editor, &format!("{mine}?limit=1&page=2")).await;
+    assert_eq!(ids(&list), vec![lp.clone()]);
+    assert_eq!(list["totalDocs"], 4);
+    let res = call(&editor, "GET", &format!("{mine}?limit=201"), None).await;
+    assert_problem(&res, 400);
+    assert_eq!(res.json["detail"], "limit must be between 1 and 200");
+
+    // Still listed once posts' drafts go off, and once a rule hides them.
+    for id in [&a, &b] {
+        ok(&editor, "POST", &format!("/api/posts/{id}/publish"), None).await;
+    }
+    let mut off = posts(None);
+    off.as_object_mut().unwrap().remove("versions");
+    let schema = "/api/admin/collections/posts";
+    ok(
+        &admin,
+        "PUT",
+        schema,
+        Some(json!({"schema": off, "confirm": true})),
+    )
+    .await;
+    assert_eq!(listed(&editor, mine).await["totalDocs"], 4);
+    let hidden = posts(Some(json!({"readDrafts": {"role": ["admin"]}})));
+    ok(&admin, "PUT", schema, Some(json!({"schema": hidden}))).await;
+    let res = call(&editor, "GET", &format!("/api/posts/{a}?draft=true"), None).await;
+    assert_problem(&res, 403);
+    assert_eq!(
+        ids(&listed(&editor, mine).await),
+        vec![lh.clone(), lp.clone(), lb.clone(), la.clone()]
+    );
+
+    // A key: its owner's, on the collections it may share.
+    let key = key_of(&admin, &editor, json!(["posts:share"])).await;
+    assert_eq!(ids(&listed(&key, mine).await), vec![lb.clone(), la.clone()]);
+    let key = key_of(&admin, &editor, json!(["pages:share"])).await;
+    let list = listed(&key, mine).await;
+    assert_eq!(ids(&list), vec![lp.clone()]);
+    assert_eq!(list["totalDocs"], 1);
+    let key = key_of(&admin, &editor, json!(["*:share"])).await;
+    assert_eq!(listed(&key, mine).await["totalDocs"], 4);
+    // Only a user manager makes an `admin` key: the Admin's, with their own two.
+    let (lap, _) = minted(&admin, &format!("/api/pages/{page}/share")).await;
+    let key = key_of(&admin, &admin, json!(["admin"])).await;
+    let list = listed(&key, mine).await;
+    assert_eq!(ids(&list), vec![lap, lad]);
+    assert_eq!(list["docs"][1]["collection"], "posts");
+    for row in list["docs"].as_array().unwrap() {
+        assert_eq!(row["createdBy"]["email"], ADMIN, "{row}");
+    }
+    let writer = key_of(&admin, &editor, json!(["posts:write"])).await;
+    let res = call(&writer, "GET", mine, None).await;
+    assert_problem(&res, 403);
+    assert_eq!(
+        res.json["detail"],
+        "This API key can't share; it needs a share scope, like posts:share."
+    );
+
+    // Signed out: 401. A share link or a Preview token: 404.
+    let anon = tachyon_api::router_with(
+        pool.clone(),
+        Options {
+            live_preview: live_config(),
+            ..Options::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_problem(&call(&anon, "GET", mine, None).await, 401);
+    assert_problem(
+        &call(&as_link(&anon, &th, &["1"]), "GET", mine, None).await,
+        404,
+    );
+    let (read, _) = previewed(&admin, &b).await;
+    assert!(read.starts_with("tcp_"), "{read}");
+    assert_problem(
+        &call(&as_link(&anon, &read, &[]), "GET", mine, None).await,
+        404,
+    );
+
+    // Expired: unlisted.
+    sqlx::query(
+        "UPDATE preview_tokens SET expires_at = now() - interval '1 second' WHERE id = $1::uuid",
+    )
+    .bind(&lh)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let list = listed(&editor, mine).await;
+    assert_eq!(ids(&list), vec![lp, lb, la]);
+    assert_eq!(list["totalDocs"], 3);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn you_revoke_your_own_links_and_no_one_elses(pool: PgPool) {
+    let admin = shared_live(&pool).await;
+    let editor = on(&admin, "editor").await;
+    let a = post(&editor, "a").await;
+    let page = ok(&editor, "POST", "/api/pages", Some(json!({"path": "p"}))).await;
+    let page = page["id"].as_str().unwrap().to_owned();
+    let share = format!("/api/posts/{a}/share");
+    let (la, ta) = minted(&editor, &share).await;
+    let (lp, tp) = minted(&editor, &format!("/api/pages/{page}/share")).await;
+    let (lad, tad) = minted(&admin, &share).await;
+    let mine = "/api/auth/shares";
+    let one = |id: &str| format!("{mine}/{id}");
+    let page_reads = |t: String| {
+        let (admin, page) = (admin.clone(), page.clone());
+        async move {
+            let uri = format!("/api/pages/{page}?draft=true");
+            call(&as_link(&admin, &t, &["1"]), "GET", &uri, None)
+                .await
+                .status
+                .as_u16()
+        }
+    };
+
+    // Not theirs: 404, and it still reads.
+    assert_problem(&call(&editor, "DELETE", &one(&lad), None).await, 404);
+    assert_eq!(share_reads(&admin, &tad, &a).await, 200);
+    // Theirs: it ends at once; a second time, 404.
+    let res = call(&editor, "DELETE", &one(&la), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    assert_eq!(share_reads(&admin, &ta, &a).await, 401);
+    assert_problem(&call(&editor, "DELETE", &one(&la), None).await, 404);
+    assert_problem(
+        &call(&editor, "DELETE", &one("not-a-uuid"), None).await,
+        404,
+    );
+    let res = call(&editor, "DELETE", &format!("{}?x=1", one(&lp)), None).await;
+    assert_problem(&res, 400);
+    assert_problem(
+        &call(&editor, "DELETE", &format!("{mine}?x=1"), None).await,
+        400,
+    );
+    assert_eq!(page_reads(tp.clone()).await, 200);
+
+    // A `pages:share` key never reaches its owner's posts links.
+    let (la2, ta2) = minted(&editor, &share).await;
+    let key = key_of(&admin, &editor, json!(["pages:share"])).await;
+    assert_problem(&call(&key, "DELETE", &one(&la2), None).await, 404);
+    assert_eq!(share_reads(&admin, &ta2, &a).await, 200);
+    assert_eq!(ok(&key, "DELETE", mine, None).await, json!({"revoked": 1}));
+    assert_eq!(page_reads(tp).await, 401);
+    assert_eq!(share_reads(&admin, &ta2, &a).await, 200);
+
+    // All of theirs: never the Admin's, nor their own Preview tokens.
+    let (read, populate) = previewed(&editor, &a).await;
+    let headline = Some(json!({"headline": "Hi"}));
+    ok(&editor, "PATCH", "/api/globals/home", headline).await;
+    minted(&editor, "/api/globals/home/share").await;
+    assert_eq!(
+        ok(&editor, "DELETE", mine, None).await,
+        json!({"revoked": 2})
+    );
+    assert_eq!(share_reads(&admin, &ta2, &a).await, 401);
+    assert_eq!(share_reads(&admin, &tad, &a).await, 200);
+    assert_eq!(token_reads(&admin, &read, &a).await, 200);
+    assert_eq!(populates(&admin, &populate, &a).await, 200);
+    assert_eq!(listed(&editor, mine).await["totalDocs"], 0);
+    for scope in ["read", "populate"] {
+        let row = token_id(&pool, scope, &a).await;
+        assert_problem(&call(&editor, "DELETE", &one(&row), None).await, 404);
+    }
+    assert_eq!(token_reads(&admin, &read, &a).await, 200);
+    assert_eq!(populates(&admin, &populate, &a).await, 200);
 }

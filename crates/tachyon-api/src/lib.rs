@@ -258,12 +258,19 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .route("/api/globals/{slug}/preview", post(preview::global))
         .route(
             "/api/globals/{slug}/share",
-            post(share::mint_global).delete(share::revoke_global),
+            post(share::mint_global)
+                .delete(share::revoke_global)
+                .get(share::list_global),
         )
         .route(
             "/api/globals/{slug}/share/{share}",
             delete(share::revoke_global_one),
         )
+        .route(
+            "/api/auth/shares",
+            get(share::list_mine).delete(share::revoke_mine),
+        )
+        .route("/api/auth/shares/{share}", delete(share::revoke_mine_one))
         .route(
             "/api/globals/{slug}/live-preview",
             post(preview::live_global),
@@ -319,7 +326,9 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .route("/api/{collection}/{id}/preview", post(preview::document))
         .route(
             "/api/{collection}/{id}/share",
-            post(share::mint_document).delete(share::revoke_document),
+            post(share::mint_document)
+                .delete(share::revoke_document)
+                .get(share::list_document),
         )
         .route(
             "/api/{collection}/{id}/share/{share}",
@@ -724,7 +733,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_signed_in_wait_gets_the_upload_time_limit() {
-        let (_, _, abilities) = tachyon_core::auth::builtin_roles()[0].clone();
+        let abilities = tachyon_core::auth::builtin_roles()
+            .into_iter()
+            .find(|r| r.0 == "admin")
+            .unwrap()
+            .2;
         let user = auth::principal::Principal::User {
             identity: tachyon_db::auth::Identity {
                 user_id: uuid::Uuid::now_v7(),
