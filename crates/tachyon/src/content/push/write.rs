@@ -152,10 +152,24 @@ pub async fn run(
     let mut freeing: HashMap<Key, (Key, String, String)> = HashMap::new();
     // Slugs a rename here takes from another document: why a link by one fails.
     let mut twice: HashMap<Key, String> = HashMap::new();
+    // Renames that failed before any write: their old slugs stay held.
+    let mut dead: Vec<Key> = Vec::new();
     for (n, (m, failure)) in matched.into_iter().zip(failures).enumerate() {
         let file = inputs[n].file.to_string_lossy().into_owned();
         match (m, failure) {
-            (Matched::Failed(why), _) | (_, Some(why)) => out.fail(&file, &[why]),
+            (Matched::Failed(why), _) => out.fail(&file, &[why]),
+            (m, Some(why)) => {
+                if let (Matched::Existing { id, stored, .. }, Some(k)) = (&m, key(&inputs[n]))
+                    && let Some(was) = old_slug(site, &inputs[n], stored)
+                {
+                    freeing.insert(
+                        (k.0.clone(), was),
+                        (k.clone(), file.clone(), id.to_string()),
+                    );
+                    dead.push(k);
+                }
+                out.fail(&file, &[why]);
+            }
             (m, None) => {
                 match (&m, key(&inputs[n])) {
                     (Matched::Create { .. }, Some(k)) => {
@@ -164,16 +178,10 @@ pub async fn run(
                     // A renamed document is linked by its new slug, unless another
                     // document here still holds it: then a link by it could mean either.
                     (Matched::Existing { id, stored, .. }, Some(k)) => {
-                        if renames(site, &inputs[n], stored) {
+                        if let Some(was) = old_slug(site, &inputs[n], stored) {
                             renaming.insert(k.clone());
-                            let field = site
-                                .collections
-                                .get(&k.0)
-                                .and_then(|r| r.schema.slug_field());
-                            if let Some(was) = field.and_then(|f| stored.get(&f.name)?.as_str()) {
-                                let at = (k.0.clone(), was.to_owned());
-                                freeing.insert(at, (k.clone(), file.clone(), id.to_string()));
-                            }
+                            let at = (k.0.clone(), was);
+                            freeing.insert(at, (k.clone(), file.clone(), id.to_string()));
                         }
                         let id = id.to_string();
                         match ids.get(&k) {
@@ -201,6 +209,7 @@ pub async fn run(
         .iter()
         .filter(|k| !creating.contains(*k) && !ids.contains_key(*k))
         .cloned()
+        .chain(dead)
         .collect();
 
     let mut w = Writer {
@@ -224,14 +233,9 @@ pub async fn run(
                 Job::Doc(_) => String::new(),
             };
             // A slug whose rename failed is still held.
-            let held = match (job, key(input).and_then(|k| Some((freeing.get(&k)?, k)))) {
-                (Job::Doc(Matched::Create { .. }), Some(((to, file, id), k)))
-                    if lost.contains(to) =>
-                {
-                    let named = q(&format!("{}/{}", k.0, k.1));
-                    Some(format!(
-                        "{named} is still the slug of {id}, whose rename in {file} failed"
-                    ))
+            let held = match (job, key(input).and_then(|k| freeing.get(&k))) {
+                (Job::Doc(Matched::Create { .. }), Some((to, file, id))) if lost.contains(to) => {
+                    Some(held(input, id, file))
                 }
                 _ => None,
             };
@@ -446,6 +450,17 @@ pub(super) fn place(input: &mut Input, ids: &HashMap<Key, String>) {
     }
 }
 
+/// The slug `stored` has, where `input` gives it a new one.
+pub(super) fn old_slug(site: &Site, input: &Input, stored: &Map<String, Value>) -> Option<String> {
+    let field = site
+        .collections
+        .get(&input.collection)?
+        .schema
+        .slug_field()?;
+    let was = stored.get(&field.name)?.as_str()?;
+    (Some(was) != input.slug.as_deref()).then(|| was.to_owned())
+}
+
 /// Whether `input` gives its `stored` document a new slug.
 pub(super) fn renames(site: &Site, input: &Input, stored: &Map<String, Value>) -> bool {
     let r = site.collections.get(&input.collection);
@@ -539,7 +554,13 @@ impl Writer<'_> {
                 .map(|k| (k.clone(), input.fields[k].clone()))
                 .collect(),
         );
-        let answer = match self.send(Method::PATCH, &path, &body).await? {
+        // Everything that differs may be held (it can't be for a rename, whose slug is
+        // never held): then there's nothing to send yet.
+        let sent = match now.is_empty() {
+            true => Ok(Value::Null),
+            false => self.send(Method::PATCH, &path, &body).await?,
+        };
+        let answer = match sent {
             Ok(answer) => answer,
             Err((_, why)) => {
                 self.out.fail(&file, &why);

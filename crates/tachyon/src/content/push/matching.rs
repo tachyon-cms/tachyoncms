@@ -70,26 +70,29 @@ pub async fn match_all(
     }
     // A slug that a file matched by id renames its document away from is free: another
     // file whose slug found that document is a new one, made after the rename.
-    let freed: HashMap<Key, Uuid> = inputs
-        .iter()
-        .zip(&out)
-        .filter_map(|(i, m)| match m {
+    let freed: HashMap<Key, (Uuid, usize)> = (inputs.iter().zip(&out).enumerate())
+        .filter_map(|(n, (i, m))| match m {
             Matched::Existing { id, stored, .. } if i.id == Some(*id) => {
                 let field = site.collections.get(&i.collection)?.schema.slug_field()?;
                 let was = stored.get(&field.name)?.as_str()?;
-                (Some(was) != i.slug.as_deref()).then(|| ((i.collection.clone(), was.into()), *id))
+                let at = (i.collection.clone(), was.to_owned());
+                (Some(was) != i.slug.as_deref()).then_some((at, (*id, n)))
             }
             _ => None,
         })
         .collect();
-    for (input, m) in inputs.iter().zip(out.iter_mut()) {
+    // Each create taking a freed slug: the rename's id and file.
+    let mut taken: Vec<Option<(Uuid, usize)>> = vec![None; inputs.len()];
+    for (n, (input, m)) in inputs.iter().zip(out.iter_mut()).enumerate() {
         let c = &input.collection;
         if let Matched::Existing { id, .. } = m
             && input.id != Some(*id)
             && let Some(slug) = &input.slug
-            && freed.get(&(c.clone(), slug.clone())) == Some(id)
+            && let Some(&(by, r)) = freed.get(&(c.clone(), slug.clone()))
+            && by == *id
         {
             *m = create(site, input);
+            taken[n] = Some((by, r));
         }
         // A document the key can't read, or may not (a conditional rule can hide it), the
         // next push can't find, and would create again: even with an `id`, which misses,
@@ -145,7 +148,29 @@ pub async fn match_all(
             out[n] = Matched::Failed(format!("{} names the same document", q(&file)));
         }
     }
+    // A rename that failed here still holds its slug: the create taking it would make a
+    // second document with it. (One that fails later, `run` catches.)
+    for (n, t) in taken.into_iter().enumerate() {
+        if let Some((id, r)) = t
+            && matches!(out[r], Matched::Failed(_))
+            && matches!(out[n], Matched::Create { .. })
+        {
+            let i = &inputs[n];
+            out[n] = Matched::Failed(held(i, &id.to_string(), &inputs[r].file.to_string_lossy()));
+        }
+    }
     Ok(out)
+}
+
+/// Why `input`, a create taking the slug of document `id`, fails: `file` renaming that
+/// document away from it failed.
+pub(super) fn held(input: &Input, id: &str, file: &str) -> String {
+    let named = q(&format!(
+        "{}/{}",
+        input.collection,
+        input.slug.as_deref().unwrap_or_default()
+    ));
+    format!("{named} is still the slug of {id}, whose rename in {file} failed")
 }
 
 pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Result<Matched, Why> {

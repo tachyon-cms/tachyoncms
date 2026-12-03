@@ -828,6 +828,65 @@ async fn a_slug_a_failed_rename_still_holds_isnt_taken(pool: PgPool) {
     admin.close().await;
 }
 
+/// A rename that fails before any write (a link it can't resolve, or another file naming
+/// the same document) still holds its slug: the new file taking it fails, nothing is
+/// written, and the slug names one document.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_slug_a_rename_that_cant_resolve_still_holds_isnt_taken(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "posts/ann.md", "---\ntitle: Ann\n---\n");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let old_id = by_slug(&admin, "posts", "ann").await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let held = format!(
+        "✗ posts/ann.md: `posts/ann` is still the slug of {old_id}, whose rename in \
+         posts/anna.md failed"
+    );
+    put(dir.path(), "posts/ann.md", "---\ntitle: New Ann\n---\n");
+    let slugs = || async {
+        let res = get(&admin, "/api/posts?where[slug][equals]=ann&draft=true").await;
+        res["docs"].as_array().unwrap().len()
+    };
+
+    // A link it can't resolve.
+    put(
+        dir.path(),
+        "posts/anna.md",
+        &format!("---\nid: {old_id}\ntitle: Ann\nauthor: nobody\n---\n"),
+    );
+    let before = writes(&pool).await;
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(run.stderr.contains("✗ posts/anna.md: author: "), "{run:?}");
+    assert!(run.stderr.contains(&held), "{run:?}");
+    assert_eq!(writes(&pool).await, before);
+    assert_eq!(slugs().await, 1);
+
+    // Another file naming the same document.
+    put(
+        dir.path(),
+        "posts/anna.md",
+        &format!("---\nid: {old_id}\ntitle: Ann\n---\n"),
+    );
+    put(
+        dir.path(),
+        "posts/twin.md",
+        &format!("---\nid: {old_id}\ntitle: Ann\n---\n"),
+    );
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(run.stderr.contains("names the same document"), "{run:?}");
+    // Both files rename it away from `ann`; either is named.
+    let held = format!("✗ posts/ann.md: `posts/ann` is still the slug of {old_id}, whose rename");
+    assert!(run.stderr.contains(&held), "{run:?}");
+    assert_eq!(writes(&pool).await, before);
+    assert_eq!(slugs().await, 1);
+    admin.close().await;
+}
+
 /// A rename whose rich text links a new document, which links the rename's new slug in
 /// turn: the rename goes first without that link, and every link lands in one push.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
