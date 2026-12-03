@@ -1,5 +1,7 @@
 //! `tachyon content`: a folder of Markdown and JSON files, kept on a server.
 
+#[allow(dead_code)] // push walks the folder from step 5 on
+pub mod files;
 #[allow(dead_code)] // push reads files from step 5 on
 pub mod front_matter;
 #[cfg(test)]
