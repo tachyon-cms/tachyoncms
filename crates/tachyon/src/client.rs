@@ -109,7 +109,7 @@ pub fn api_url(base: &Url, path: &str) -> Result<Url, Fatal> {
 /// `s` as one segment of an API path: a collection, slug or id that can't name another
 /// path (spec N1).
 pub fn segment(s: &str) -> Result<&str, Fatal> {
-    match matches!(s, "" | "." | "..") || s.contains(['/', '\\', ';', '%']) {
+    match matches!(s, "" | "." | "..") || s.contains(['/', '\\', ';', '%', '?', '#']) {
         true => Err(Fatal(format!("{s:?} can't be part of a path"))),
         false => Ok(s),
     }
@@ -480,7 +480,9 @@ mod tests {
 
     #[test]
     fn segments_refuse_what_could_change_the_path() {
-        for bad in ["", ".", "..", "a/b", "a\\b", "a;b", "a%2fb", "%"] {
+        for bad in [
+            "", ".", "..", "a/b", "a\\b", "a;b", "a%2fb", "%", "a?b", "a#b",
+        ] {
             assert!(segment(bad).is_err(), "{bad}");
         }
         for ok in [
