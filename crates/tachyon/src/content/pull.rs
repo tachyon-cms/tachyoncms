@@ -49,9 +49,13 @@ const TEMP: &str = ".tachyon-pull-";
 const MAX_DOCS: usize = 100_000;
 /// A listing's page size, halved while a page runs past the client's cap.
 const PAGE: usize = 100;
-/// The most bytes of answers one collection's listing may hold, both passes together:
-/// a server can't have the CLI killed for memory.
+/// The most memory one collection's documents may take once parsed, as [`weight`] counts
+/// it, both passes and any copy together: past it the collection fails, so a server can't
+/// make pull hold much more than this.
 const BUDGET: usize = 512 << 20;
+/// What a parsed JSON value costs beyond its text: a `serde_json::Value` is 32 bytes, so
+/// `0,` on the wire (2 bytes) takes 16 times that once parsed.
+const NODE: usize = 32;
 
 /// Pulls into `args.dir`. Exit 0 when every document was written, 1 when some failed, 2
 /// when the run stopped.
@@ -490,7 +494,7 @@ pub async fn list(client: &Client, r: &Remote, slug: &str) -> Result<Vec<Copies>
     list_within(client, r, slug, BUDGET).await
 }
 
-/// [`list`], holding at most `budget` bytes of answers.
+/// [`list`], holding at most `budget` bytes of documents.
 async fn list_within(
     client: &Client,
     r: &Remote,
@@ -507,19 +511,54 @@ async fn list_within(
         let by_id = listed.into_iter().filter_map(|d| Some((id(&d)?, d)));
         published = Some(by_id.collect());
     }
-    let docs = docs.into_iter().map(|d| {
+    let mut out = Vec::with_capacity(docs.len());
+    for d in docs {
         let p = match &mut published {
             Some(p) => id(&d).and_then(|id| p.remove(&id)),
-            None if r.schema.drafts() => Some(d.clone()),
+            // The published copy is the one listed: a clone, held as well.
+            None if r.schema.drafts() => {
+                hold(&mut held, NODE + entries(&d), budget, slug)?;
+                Some(d.clone())
+            }
             None => None,
         };
-        (d, p)
-    });
-    Ok(docs.collect())
+        out.push((d, p));
+    }
+    Ok(out)
 }
 
-/// Every page of `api/<slug>` with `draft` (spec D10, M12), each answer's bytes added to
-/// `held`, which may not pass `budget`.
+/// About the memory `v` takes once parsed: [`NODE`] a value, plus string and key bytes.
+/// serde_json's nesting limit (128) bounds the recursion.
+fn weight(v: &Value) -> usize {
+    NODE + match v {
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().map(weight).sum(),
+        Value::Object(o) => entries(o),
+        _ => 0,
+    }
+}
+
+/// [`weight`] of an object's entries.
+fn entries(o: &Map<String, Value>) -> usize {
+    o.iter().map(|(k, v)| k.len() + weight(v)).sum()
+}
+
+/// Adds `n` to `held`: past `budget`, collection `slug` fails.
+fn hold(held: &mut usize, n: usize, budget: usize, slug: &str) -> Result<(), Why> {
+    *held += n;
+    if *held > budget {
+        return Err(format!(
+            "{slug}: its documents need more than {} MiB of memory, more than pull holds for \
+             one collection",
+            budget >> 20
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Every page of `api/<slug>` with `draft` (spec D10, M12), each answer's [`weight`] added
+/// to `held`, which may not pass `budget`.
 async fn pages(
     client: &Client,
     slug: &str,
@@ -535,17 +574,9 @@ async fn pages(
         if let Some(a) = &after {
             path.push_str(&format!("&after={}", encode(a)));
         }
-        let mut v = match client.get_json_sized(&path).await {
-            Ok((v, n)) => {
-                *held += n;
-                if *held > budget {
-                    return Err(format!(
-                        "{slug}: the server's answers ran past {} MiB, more than pull holds for \
-                         one collection",
-                        budget >> 20
-                    )
-                    .into());
-                }
+        let mut v = match client.get_json(&path).await {
+            Ok(v) => {
+                hold(held, weight(&v), budget, slug)?;
                 v
             }
             Err(Failure::TooBig) if limit > 1 => {
@@ -1183,11 +1214,55 @@ mod tests {
         };
         assert_eq!(
             why,
-            "posts: the server's answers ran past 1 MiB, more than pull holds for one collection"
+            "posts: its documents need more than 1 MiB of memory, more than pull holds for one \
+             collection"
         );
         // Under the budget, the same listing is pulled whole.
         let r = remote();
         assert_eq!(list(&client, &r, "posts").await.ok().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_budget_weighs_what_is_held_not_the_wire() {
+        // 100 000 zeros: 200 KB on the wire, over 3 MB once parsed.
+        let (client, _) = listing(|_| {
+            use axum::response::IntoResponse;
+            let id = Uuid::from_u128(1).to_string();
+            axum::Json(json!({"docs": [{"id": id, "t": vec![0; 100_000]}],
+                "hasNextPage": false}))
+            .into_response()
+        })
+        .await;
+        let Err(Why::File(why)) = list_within(&client, &remote(), "posts", 1 << 20).await else {
+            panic!("the parsed answer was weighed by its wire size");
+        };
+        assert!(
+            why.starts_with("posts: its documents need more than 1 MiB of memory"),
+            "{why}"
+        );
+
+        // Drafts the key can't read: each document is held twice, and both count.
+        let (client, _) = listing(|_| {
+            use axum::response::IntoResponse;
+            let id = Uuid::from_u128(1).to_string();
+            axum::Json(json!({"docs": [{"id": id, "t": "a".repeat(600_000)}],
+                "hasNextPage": false}))
+            .into_response()
+        })
+        .await;
+        let r = Remote {
+            schema: schema(json!({"slug": "posts", "versions": {"drafts": true},
+                "fields": [{"name": "t", "type": "text"}]})),
+            drafts: false,
+            access: json!({"read": true}),
+        };
+        let Err(Why::File(why)) = list_within(&client, &r, "posts", 1 << 20).await else {
+            panic!("the published copy, a clone, wasn't counted");
+        };
+        assert!(
+            why.starts_with("posts: its documents need more than 1 MiB of memory"),
+            "{why}"
+        );
     }
 
     #[tokio::test]
