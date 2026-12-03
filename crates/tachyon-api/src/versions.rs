@@ -347,7 +347,8 @@ async fn restore_version(
             Some(file) => {
                 // The hash walk may have hashed the file since `data` was read: its hashes
                 // come from the file row, read under the locks the write takes, in its
-                // order (the document, then the file), so the walk can't land in between.
+                // order (the document, then its old and new files together in ID order), so
+                // the walk can't land in between.
                 documents::lock_in(
                     &mut tx,
                     c.id,
@@ -359,7 +360,8 @@ async fn restore_version(
                 )
                 .await
                 .map_err(|e| access.hide(c, e.into(), None))?;
-                files::lock_in(&mut tx, &[Some(file)]).await?;
+                let held = documents::file_of(&mut *tx, c.id, d.id, copy).await?;
+                files::lock_in(&mut tx, &[held, Some(file)]).await?;
                 let row = files::get(&mut *tx, file).await?;
                 let mut data = data.clone();
                 if row.stored_sha256.is_some() {

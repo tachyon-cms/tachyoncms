@@ -3041,9 +3041,28 @@ mod hash_walk {
                 pending(&pool).await.iter().any(|(id, _)| *id != old)
             })
             .await;
-            // Nothing left unhashed: the loop stops.
+            let again = pending(&pool).await;
+            assert_eq!(again.len(), 1, "never a second walk: {again:?}");
+            // That one fails too, and the file is passed over: nothing left, nothing queued.
+            fail_unknown(&pool, again[0].0).await;
             files::skip_hash(&pool, file).await.unwrap();
-            until("the loop ends", async || looping.is_finished()).await;
+            assert_eq!(unhashed(&pool).await, 0);
+            tokio::time::sleep(every * 3).await;
+            assert!(pending(&pool).await.is_empty());
+            // The loop goes on past zero: a manual reset is picked up without a restart.
+            sqlx::query("UPDATE files SET hash_skipped_at = NULL WHERE id = $1")
+                .bind(file)
+                .execute(&pool)
+                .await
+                .unwrap();
+            until("a tick after zero queues it", async || {
+                !pending(&pool).await.is_empty()
+            })
+            .await;
+            tokio::time::sleep(every * 3).await;
+            assert_eq!(pending(&pool).await.len(), 1, "still one walk");
+            assert!(!looping.is_finished());
+            looping.abort();
         }
 
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

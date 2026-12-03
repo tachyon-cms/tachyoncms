@@ -992,6 +992,20 @@ pub async fn unhashed(pool: &PgPool) -> Result<i64, DbError> {
     Ok(n)
 }
 
+/// Whether any live file is left for the `hash_files` walk: `unhashed`'s filter, stopping at
+/// the first, so a periodic check stays cheap on a big library.
+pub async fn any_unhashed(pool: &PgPool) -> Result<bool, DbError> {
+    let any = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM files
+             WHERE tenant_id = $1 AND state = 'live' AND stored_sha256 IS NULL
+               AND hash_skipped_at IS NULL LIMIT 1) AS "any!""#,
+        DEFAULT_TENANT,
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(any)
+}
+
 /// Writes `hex` as both hashes of file `id`, whose bytes as first sent are gone: in its row,
 /// each document copy still holding it, trashed ones too, and each version holding it. Only
 /// the two keys change: no `updated_at`, no version. Call it under `lock_for_size_in`.

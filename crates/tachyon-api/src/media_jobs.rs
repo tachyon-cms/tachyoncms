@@ -353,7 +353,7 @@ fn hash_walk(payload: Value) -> NewJob<'static> {
 /// otherwise. Whether it queued one. Run at start and then on `keep_requeuing_hashes`'s tick.
 pub async fn requeue_hashes(pool: &PgPool) -> Result<bool, DbError> {
     // Two replicas racing between these checks and the add is benign: the unique index decides.
-    if files::unhashed(pool).await? == 0 || jobs::pending_key(pool, HASH_FILES).await?.is_some() {
+    if !files::any_unhashed(pool).await? || jobs::pending_key(pool, HASH_FILES).await?.is_some() {
         return Ok(false);
     }
     jobs::add_once(
@@ -363,22 +363,23 @@ pub async fn requeue_hashes(pool: &PgPool) -> Result<bool, DbError> {
     .await
 }
 
-/// How often a running server checks again for a walk cut short while files are left
-/// unhashed: during a rolling deploy an older replica can fail the walk after this one
-/// started.
+/// How often a running server checks again for files left unhashed with no walk pending:
+/// during a rolling deploy an older replica can fail the walk, or store files without
+/// hashes, after this one started, and an operator can clear `hash_skipped_at`.
 pub const REQUEUE_HASHES_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// `requeue_hashes` now and every `every` after, until no file is left unhashed.
+/// `requeue_hashes` now and every `every` after, until `pool` closes: a task left holding
+/// it would keep its connections' slots taken.
 pub async fn keep_requeuing_hashes(pool: PgPool, every: std::time::Duration) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = pool.close_event() => return,
+        }
         if let Err(error) = requeue_hashes(&pool).await {
             tracing::warn!(%error, "couldn't check for files left unhashed");
-        }
-        if matches!(files::unhashed(&pool).await, Ok(0)) {
-            return;
         }
     }
 }
