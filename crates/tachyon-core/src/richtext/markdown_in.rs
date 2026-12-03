@@ -20,7 +20,9 @@ const IMAGES: &str = "images must be media:<id>; local paths arrive with content
 const URLS: &str = "an image must be an upload, as media:<collection>/<id>, not a URL";
 
 /// `dest` names a URL: it starts `//` or with a scheme, which a one-letter drive isn't.
-fn is_url(dest: &str) -> bool {
+/// Content push uses it too, so what the reader calls a URL and what push reads as a local
+/// file can't drift apart.
+pub fn is_url(dest: &str) -> bool {
     dest.starts_with("//")
         || dest.split_once(':').is_some_and(|(scheme, _)| {
             scheme.len() > 1

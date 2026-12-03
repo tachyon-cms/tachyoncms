@@ -2,15 +2,19 @@
 //! `…/versions/{vid}`, `…/versions/{vid}/restore` and `…/diff`, and the same for globals
 //! under `/api/globals/{slug}/…`. Versions are read at depth 0: links stay IDs.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tachyon_core::CollectionKind;
 use tachyon_core::auth::Action;
 use tachyon_core::history::diff_documents;
+use tachyon_core::publish::changes;
 use tachyon_core::uploads::SERVER_SET;
 use tachyon_core::validate::Mode;
 use tachyon_db::DbError;
@@ -18,10 +22,14 @@ use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Document, FileChange, Prepared};
 use tachyon_db::{files, versions};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::access::Access;
-use crate::documents::{collection, mode_for, parse_id, record, unique_error};
+use crate::documents::{
+    Pause, collection, mode_for, parse_id, pause_next, paused, record, unique_error,
+};
 use crate::files::{direct_urls, fill_upload_urls};
 use crate::globals::global;
 use crate::params::{diff_params, no_params, page_params};
@@ -88,6 +96,50 @@ async fn answer(
     }
 }
 
+/// The most names `onlyFields` may hold.
+const MAX_ONLY_FIELDS: usize = 1000;
+
+/// What a publish may ask for: that the draft is still the one read at `updatedAt`, that
+/// it changes nothing outside `onlyFields`, and that a draft equal to the published copy
+/// is left as it is.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PublishBody {
+    updated_at: Option<String>,
+    only_fields: Option<Vec<String>>,
+    #[serde(default)]
+    skip_unchanged: bool,
+}
+
+impl PublishBody {
+    /// No body at all (or only whitespace) is none of it, as before there was one.
+    fn read(body: &[u8]) -> Result<Self, ApiError> {
+        if body.trim_ascii().is_empty() {
+            return Ok(Self::default());
+        }
+        let body: Self =
+            serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(format!("body: {e}")))?;
+        if body
+            .only_fields
+            .as_ref()
+            .is_some_and(|f| f.len() > MAX_ONLY_FIELDS)
+        {
+            return Err(ApiError::BadRequest(format!(
+                "onlyFields can name at most {MAX_ONLY_FIELDS} fields"
+            )));
+        }
+        Ok(body)
+    }
+
+    fn updated_at(&self) -> Result<Option<OffsetDateTime>, ApiError> {
+        self.updated_at
+            .as_deref()
+            .map(|at| OffsetDateTime::parse(at, &Rfc3339))
+            .transpose()
+            .map_err(|_| ApiError::BadRequest("`updatedAt` must be an RFC 3339 date-time".into()))
+    }
+}
+
 /// Publishes the draft: it must pass full validation, and link only to documents that are
 /// published and that the caller may read.
 async fn publish_doc(
@@ -95,6 +147,7 @@ async fn publish_doc(
     access: &Access,
     d: Doc,
     raw: Option<String>,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let c = &d.c;
     // A collection's handler checked it before reading the ID.
@@ -104,8 +157,12 @@ async fn publish_doc(
     no_params(raw.as_deref())?;
     let guard = access.publish_guard(&state.pool, c, d.id).await?;
     let targets = link_targets(state, c).await?;
+    // Read now, not under the lock; refused only once the lock says they may publish it,
+    // so whoever may not is refused whatever they sent.
+    let body = PublishBody::read(&body).and_then(|b| Ok((b.updated_at()?, b)));
+    paused("publish", d.id).await;
     let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    let draft = documents::lock_in(
+    let (draft, updated_at, created_by, other_file) = documents::lock_with_time_in(
         &mut tx,
         c.id,
         c.schema_version,
@@ -115,6 +172,55 @@ async fn publish_doc(
         guard.owner,
     )
     .await?;
+    let (at, body) = body?;
+    if at.is_some_and(|at| at != updated_at) {
+        return Err(ApiError::Conflict(
+            "the draft changed since you read it".into(),
+        ));
+    }
+    if body.skip_unchanged || body.only_fields.is_some() {
+        let published = match documents::get(&mut *tx, c.id, d.id, DocCopy::Published).await {
+            Ok(doc) => Some(doc),
+            Err(DbError::NotFound) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let fields = c.schema.data();
+        let copy = published.as_ref().map(|p| &p.data.0);
+        let mut differ = changes(fields, &draft, copy, created_by);
+        // A new file can look the same as the live one, down to its name and length.
+        if other_file && copy.is_some() {
+            for f in SERVER_SET {
+                if !differ.iter().any(|d| d == f) {
+                    differ.push(f.to_string());
+                }
+            }
+        }
+        // Skipping for a caller who can't read every field would tell them whether a
+        // hidden one matches the live copy, so for them it always publishes.
+        if body.skip_unchanged
+            && fields.iter().all(|f| access.reads_whole(c, &f.name))
+            && let Some(p) = &published
+            && differ.is_empty()
+        {
+            tx.rollback().await.map_err(DbError::from)?;
+            return answer(state, access, &d, p, DocCopy::Published).await;
+        }
+        if let Some(only) = &body.only_fields {
+            let only: HashSet<&str> = only.iter().map(String::as_str).collect();
+            // A field the caller can't read, or that holds one, blocks even when named, so
+            // naming hidden fields can't find out which of them changed.
+            let (fields, hidden): (Vec<_>, Vec<_>) = differ
+                .into_iter()
+                .map(|f| (access.reads_whole(c, &f), f))
+                .filter(|(read, f)| !read || !only.contains(f.as_str()))
+                .partition(|(read, _)| *read);
+            if !fields.is_empty() || !hidden.is_empty() {
+                let fields = fields.into_iter().map(|(_, f)| f).collect();
+                let hidden = hidden.len();
+                return Err(ApiError::OutsideFields { fields, hidden });
+            }
+        }
+    }
     let prepared = access
         .validate(c, Mode::Full, &json!({}), Some(&draft))
         .map_err(ApiError::Validation)
@@ -128,6 +234,13 @@ async fn publish_doc(
         .map_err(|e| access.hide(c, unique_error(c, e.into()), None))?;
     tx.commit().await.map_err(DbError::from)?;
     answer(state, access, &d, &doc, DocCopy::Published).await
+}
+
+/// Pauses the next publish of document `id` before it locks the draft, as
+/// `pause_next_update` does an update.
+#[doc(hidden)]
+pub fn pause_next_publish(id: Uuid) -> Arc<Pause> {
+    pause_next("publish", id)
 }
 
 /// Takes the published copy down; the draft stays.
@@ -473,10 +586,11 @@ pub async fn publish(
     access: Access,
     path: DocPath,
     RawQuery(raw): RawQuery,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     let d = in_collection(&state, &access, Action::Publish, &slug, &id)?;
-    publish_doc(&state, &access, d, raw).await
+    publish_doc(&state, &access, d, raw, body).await
 }
 
 pub async fn unpublish(
@@ -540,9 +654,10 @@ pub async fn publish_global(
     access: Access,
     path: GlobalPath,
     RawQuery(raw): RawQuery,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    publish_doc(&state, &access, of_global(&state, slug)?, raw).await
+    publish_doc(&state, &access, of_global(&state, slug)?, raw, body).await
 }
 
 pub async fn unpublish_global(

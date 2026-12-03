@@ -700,7 +700,7 @@ pub async fn update(
     let stored = documents::get(&state.pool, c.id, id, copy).await?;
     read_back(&c, &mut sent, id, Some(stored.created_at), &access.caller())?;
     let stored = stored.data.0;
-    paused(id).await;
+    paused("update", id).await;
     // Server-set fields are only compared, here and again against the locked document, and
     // never written from the patch: the stored ones, or the new file's, stay.
     let settle = |current: &Map<String, Value>| {
@@ -882,12 +882,13 @@ pub async fn update(
     respond(&state, &access, c, &doc, copy, 1).await
 }
 
-/// Updates to pause, by document, once each: how a test puts another write between an
-/// update's read of its document and its lock. `ARMED` keeps the lookup off every update.
-static PAUSES: std::sync::Mutex<Vec<(Uuid, Arc<Pause>)>> = std::sync::Mutex::new(Vec::new());
+/// Writes to pause, by kind and document, once each: how a test puts another write between
+/// an update's or a publish's read of its document and its lock. `ARMED` keeps the lookup
+/// off every write.
+static PAUSES: std::sync::Mutex<Vec<(&str, Uuid, Arc<Pause>)>> = std::sync::Mutex::new(Vec::new());
 static ARMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// An update held before it locks its document, until `resume`.
+/// A write held before it locks its document, until `resume`.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct Pause {
@@ -896,7 +897,7 @@ pub struct Pause {
 }
 
 impl Pause {
-    /// Waits until the update has read its stored document.
+    /// Waits until the write has reached its pause.
     pub async fn reached(&self) {
         self.reached.notified().await;
     }
@@ -910,20 +911,25 @@ impl Pause {
 /// before anything that follows: its checks, its file's work and its lock.
 #[doc(hidden)]
 pub fn pause_next_update(id: Uuid) -> Arc<Pause> {
+    pause_next("update", id)
+}
+
+/// Pauses the next `kind` write of document `id` where it calls `paused`.
+pub(crate) fn pause_next(kind: &'static str, id: Uuid) -> Arc<Pause> {
     let pause = Arc::new(Pause::default());
-    PAUSES.lock().unwrap().push((id, pause.clone()));
+    PAUSES.lock().unwrap().push((kind, id, pause.clone()));
     ARMED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     pause
 }
 
-async fn paused(id: Uuid) {
+pub(crate) async fn paused(kind: &str, id: Uuid) {
     if ARMED.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         return;
     }
     let found = {
         let mut all = PAUSES.lock().unwrap();
-        let at = all.iter().position(|(doc, _)| *doc == id);
-        at.map(|i| all.remove(i).1)
+        let at = all.iter().position(|(k, doc, _)| *k == kind && *doc == id);
+        at.map(|i| all.remove(i).2)
     };
     if let Some(p) = found {
         ARMED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);

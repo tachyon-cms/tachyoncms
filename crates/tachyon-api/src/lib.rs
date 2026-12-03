@@ -52,6 +52,8 @@ pub use media_jobs::{keep_requeuing_hashes, requeue_hashes};
 pub use preview::LivePreviewConfig;
 use schemas::Schemas;
 pub use uploads::decodes_peak;
+#[doc(hidden)]
+pub use versions::pause_next_publish;
 
 #[derive(Clone)]
 pub(crate) struct AppState {

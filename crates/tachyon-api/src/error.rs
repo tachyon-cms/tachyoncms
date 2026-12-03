@@ -50,6 +50,12 @@ pub enum ApiError {
     },
     /// The cause is logged, never sent to the client.
     Internal(String),
+    /// A publish whose draft differs from the published copy outside its `onlyFields`:
+    /// those the caller can read, and how many others.
+    OutsideFields {
+        fields: Vec<String>,
+        hidden: usize,
+    },
     /// A `skipUnchanged` update that would change nothing. Never sent: the update handler
     /// answers it with the stored copy.
     Unchanged,
@@ -122,6 +128,20 @@ impl ApiError {
                     Some(format!(
                         "{detail} Send it again with \"confirm\": true to go ahead."
                     )),
+                    None,
+                )
+            }
+            Self::OutsideFields { fields, hidden } => {
+                extra = Some(("fields", json!(fields)));
+                let unread = match hidden {
+                    0 => String::new(),
+                    1 => " (and 1 field you can't read)".to_owned(),
+                    n => format!(" (and {n} fields you can't read)"),
+                };
+                (
+                    StatusCode::CONFLICT,
+                    "Conflict",
+                    Some(format!("the draft has changes outside onlyFields{unread}")),
                     None,
                 )
             }

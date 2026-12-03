@@ -532,10 +532,28 @@ pub async fn lock_in(
     guard: Option<&Filter>,
     owner: Option<Uuid>,
 ) -> Result<Map<String, Value>, DbError> {
+    let (data, ..) =
+        lock_with_time_in(tx, collection_id, schema_version, id, copy, guard, owner).await?;
+    Ok(data)
+}
+
+/// `lock_in`, with when that copy last changed, who created the document, and whether
+/// the draft holds another file than the published copy.
+pub async fn lock_with_time_in(
+    tx: &mut PgConnection,
+    collection_id: Uuid,
+    schema_version: i32,
+    id: Uuid,
+    copy: DocCopy,
+    guard: Option<&Filter>,
+    owner: Option<Uuid>,
+) -> Result<(Map<String, Value>, OffsetDateTime, Option<Uuid>, bool), DbError> {
     check_schema(&mut *tx, collection_id, schema_version).await?;
     let row = sqlx::query!(
         r#"SELECT CASE WHEN $4 THEN draft ELSE published END AS "data!: Json<Map<String, Value>>",
-                  created_by
+                  CASE WHEN $4 THEN updated_at ELSE published_updated_at END AS "updated_at!",
+                  created_by,
+                  draft_file IS DISTINCT FROM published_file AS "other_file!"
            FROM documents
            WHERE tenant_id = $1 AND collection_id = $2 AND id = $3 AND deleted_at IS NULL
              AND CASE WHEN $4 THEN draft ELSE published END IS NOT NULL
@@ -552,7 +570,7 @@ pub async fn lock_in(
         return Err(DbError::Forbidden);
     }
     check_guard(&mut *tx, id, copy, guard).await?;
-    Ok(row.data.0)
+    Ok((row.data.0, row.updated_at, row.created_by, row.other_file))
 }
 
 /// Publishes document `id` of `c`, a collection with drafts, inside `tx`: `doc` (the
