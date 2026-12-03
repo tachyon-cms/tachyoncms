@@ -2099,7 +2099,7 @@ mod publish {
             assert_eq!(run.code, Some(0), "{run:?}");
             assert_eq!(
                 run.stderr,
-                "! notes/a: _published not restored; the draft has edits outside it (1 field you can't read)\n",
+                "! notes/a: _published not restored; the draft differs from live outside it (1 field you can't read)\n",
                 "{run:?}"
             );
             assert!(run.lines().contains(&"~ update notes/a: title"), "{run:?}");
@@ -2150,6 +2150,107 @@ mod publish {
         }
         assert_eq!(writes(&pool).await, before);
         assert_eq!(live(&admin, "posts", "a").await.unwrap()["title"], "A");
+        admin.close().await;
+    }
+
+    /// A `_published` naming part of a group: the PATCH merges groups, so the subfield it
+    /// leaves out would go live with the draft's value. An editor's edit there blocks it.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_partial_group_doesnt_publish_an_edit_it_leaves_out(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "cards", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+                {"name": "meta", "type": "group", "fields": [
+                    {"name": "a", "type": "text"},
+                    {"name": "b", "type": "text"},
+                ]},
+            ]}),
+        )
+        .await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "cards/x.json",
+            r#"{"title": "T", "meta": {"a": "A", "b": "B"}}"#,
+        );
+        assert_eq!(
+            push(port, &key, dir.path(), &["--publish"]).await.code,
+            Some(0)
+        );
+        edit(&admin, "cards", "x", json!({"meta": {"b": "B2"}})).await;
+        put(
+            dir.path(),
+            "cards/x.json",
+            r#"{"title": "T", "meta": {"a": "A", "b": "B2"},
+                "_published": {"title": "T2", "slug": "x", "meta": {"a": "A2"}}}"#,
+        );
+
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "! cards/x: _published not restored; the draft differs from live outside it (meta)\n",
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before);
+        admin.close().await;
+    }
+
+    /// The pre-check where nothing is live: a document pushed as a draft only, and a global
+    /// saved but never published. A draft edit outside `_published` blocks the restore.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_never_published_draft_edit_blocks_the_restore(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "banner", "kind": "global", "versions": {"drafts": true}, "fields": [
+                {"name": "text", "type": "text"},
+                {"name": "note", "type": "text"},
+            ]}),
+        )
+        .await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "posts/a.md", "---\ntitle: A\n---\n");
+        assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+        edit(&admin, "posts", "a", json!({"summary": "X"})).await;
+        let (status, res) = admin
+            .send(
+                Method::PATCH,
+                "/api/globals/banner",
+                Some(json!({"text": "D", "note": "X"})),
+            )
+            .await;
+        assert_eq!(status, 200, "{res}");
+        std::fs::remove_file(dir.path().join("posts/a.md")).unwrap();
+        put(
+            dir.path(),
+            "posts/a.json",
+            r#"{"title": "A", "_published": {"title": "Live", "slug": "a"}}"#,
+        );
+        put(
+            dir.path(),
+            "globals/banner.json",
+            r#"{"text": "D", "_published": {"text": "Live"}}"#,
+        );
+
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        for l in [
+            "! globals/banner: _published not restored; the draft differs from live outside it (note)",
+            "! posts/a: _published not restored; the draft differs from live outside it (summary)",
+        ] {
+            assert!(run.stderr.lines().any(|x| x == l), "{l}: {run:?}");
+        }
+        assert_eq!(run.stderr.lines().count(), 2, "{run:?}");
+        assert_eq!(writes(&pool).await, before);
+        assert!(live(&admin, "posts", "a").await.is_none());
         admin.close().await;
     }
 

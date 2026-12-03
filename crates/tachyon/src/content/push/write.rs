@@ -994,10 +994,25 @@ impl Writer<'_> {
             let fields = self.remote(input).schema.data();
             let caller =
                 |f: &String| (fields.iter()).any(|d| &d.name == f && d.defaults_to_caller());
-            let outside: Vec<String> = publish::changes(fields, draft, live.as_ref(), None)
+            let mut outside: Vec<String> = publish::changes(fields, draft, live.as_ref(), None)
                 .into_iter()
                 .filter(|f| !published.contains_key(f) && !caller(f))
                 .collect();
+            // The PATCH merges groups: a subfield `_published` leaves out keeps the draft's
+            // value, which would go live with it unless it's live already.
+            let body = Value::Object(published.clone());
+            let restored = tachyon_core::merged(fields, &body, Some(draft));
+            let meant = tachyon_core::merged(fields, &body, live.as_ref());
+            let null = Value::Null;
+            outside.extend(
+                published
+                    .keys()
+                    .filter(|k| {
+                        let at = |m: &Map<String, Value>| m.get(*k).unwrap_or(&null).clone();
+                        !publish::same(&at(&restored), &at(&meant))
+                    })
+                    .cloned(),
+            );
             if !outside.is_empty() {
                 self.out.note(&format!(
                     "! {name}: _published not restored; the draft differs from live outside it ({})",
@@ -1050,7 +1065,7 @@ impl Writer<'_> {
         }
         let done = match publish_one(self.client, &c, uuid, &body, &field("publishedAt")).await? {
             Published::Outside(fields) => Published::Skipped(format!(
-                "_published not restored; the draft has edits outside it ({fields})"
+                "_published not restored; the draft differs from live outside it ({fields})"
             )),
             done => done,
         };
