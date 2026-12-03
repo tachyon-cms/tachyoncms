@@ -607,3 +607,40 @@ async fn a_field_named_like_a_built_in_is_refused() {
     );
     assert!(!out.join("odd").exists() && !out.join("globals/named.json").exists());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slug_saved_by_id_is_quoted_safely() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    let schemas = json!([{"slug": "posts", "fields": [
+        {"name": "title", "type": "text"}, {"name": "slug", "type": "slug"},
+    ]}]);
+    // A slug carrying the key and running past 1 KiB, and an empty one.
+    let long = format!("tcy_x{}", "_".repeat(3000));
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        page(json!([
+            {"id": A, "slug": long, "title": "long"},
+            {"id": B, "slug": "", "title": "empty"},
+        ]))
+    })
+    .await;
+    let ran = pull(&out, port, &["--collection", "posts"]).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    let lines: Vec<&str> = ran.stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", ran.stderr);
+    assert!(!ran.stderr.contains("tcy_x"), "{}", ran.stderr);
+    let long = format!("! posts/{A}.json: its slug [API key]___");
+    assert!(lines[0].starts_with(&long), "{}", lines[0]);
+    assert!(
+        lines[0].ends_with(" … (cut) can't be a file name; saved by id") && lines[0].len() < 1200,
+        "{}",
+        lines[0]
+    );
+    assert_eq!(
+        lines[1],
+        format!("! posts/{B}.json: its slug is empty; saved by id")
+    );
+}

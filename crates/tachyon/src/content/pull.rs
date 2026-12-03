@@ -349,11 +349,13 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             let file = doc_name(name, id, "json");
             let mut rel = Path::new(folder).join(&file);
             // A slug that can't be a file name is saved by id, and listed (spec D14).
+            // The slug is the server's words: quoted with the key hidden, and cut.
             if let Some(name) = name.filter(|n| file != format!("{n}.json")) {
-                let why = format!(
-                    "{}: its slug {name} can't be a file name; saved by id",
-                    rel.display()
-                );
+                let why = match name {
+                    "" => "its slug is empty".to_owned(),
+                    name => format!("its slug {} can't be a file name", client.their_words(name)),
+                };
+                let why = format!("{}: {why}; saved by id", rel.display());
                 eprintln!("! {}", shown(&why));
             }
             if !run.claims.take(run.dir, &rel) {
