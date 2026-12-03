@@ -499,21 +499,17 @@ async fn list_within(
 ) -> Result<Vec<Copies>, Why> {
     let mut held = 0;
     let docs = pages(client, slug, draft_param(r), &mut held, budget).await?;
-    let mut published: Option<HashMap<String, Map<String, Value>>> = None;
+    // Joined by the id parsed, so two spellings of one id meet.
+    let id = |d: &Map<String, Value>| d.get("id").and_then(Value::as_str).and_then(as_id);
+    let mut published: Option<HashMap<Uuid, Map<String, Value>>> = None;
     if r.drafts {
         let listed = pages(client, slug, "&draft=false", &mut held, budget).await?;
-        let by_id = listed.into_iter().filter_map(|d| {
-            let id = d.get("id")?.as_str()?.to_owned();
-            Some((id, d))
-        });
+        let by_id = listed.into_iter().filter_map(|d| Some((id(&d)?, d)));
         published = Some(by_id.collect());
     }
     let docs = docs.into_iter().map(|d| {
         let p = match &mut published {
-            Some(p) => d
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| p.remove(id)),
+            Some(p) => id(&d).and_then(|id| p.remove(&id)),
             None if r.schema.drafts() => Some(d.clone()),
             None => None,
         };
@@ -617,7 +613,7 @@ async fn global(client: &Client, r: &Remote, slug: &str) -> Result<Option<Copies
     let published = match (r.drafts, r.schema.drafts()) {
         (true, _) => {
             let p = get(format!("{base}&draft=false")).await?;
-            let id = |d: &Map<String, Value>| d.get("id").cloned();
+            let id = |d: &Map<String, Value>| d.get("id").and_then(Value::as_str).and_then(as_id);
             if id(&draft).is_none() && p.as_ref().is_some_and(|p| id(p).is_some()) {
                 return Err(Why::File(format!(
                     "GET /api/globals/{slug} answered a draft without an id"
@@ -1188,6 +1184,31 @@ mod tests {
         // Under the budget, the same listing is pulled whole.
         let r = remote();
         assert_eq!(list(&client, &r, "posts").await.ok().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_published_copy_is_joined_by_id_not_its_spelling() {
+        let (client, _) = listing(|q| {
+            use axum::response::IntoResponse;
+            // The published pass spells the same id in upper case.
+            let id = "0193abcd-0000-7000-8000-00000000000f";
+            let id = match q.contains("draft=false") {
+                true => id.to_uppercase(),
+                false => id.to_owned(),
+            };
+            axum::Json(json!({"docs": [{"id": id, "t": "x"}], "hasNextPage": false}))
+                .into_response()
+        })
+        .await;
+        let r = Remote {
+            schema: schema(json!({"slug": "posts", "versions": {"drafts": true},
+                "fields": [{"name": "t", "type": "text"}]})),
+            drafts: true,
+            access: json!({"read": true}),
+        };
+        let got = list(&client, &r, "posts").await.ok().unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].1.is_some(), "the published copy wasn't joined");
     }
 
     #[test]
