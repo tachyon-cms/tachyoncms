@@ -154,7 +154,10 @@ pub fn read_document(
             _ if remote.schema.data().iter().any(|f| f.name == k) => {
                 errors.push(format!("the key can't read {}", q(&k)))
             }
-            _ => errors.push(format!("{} isn't a field of {name}", q(&k))),
+            _ => errors.push(format!(
+                "{} isn't a field of {name} this key can see",
+                q(&k)
+            )),
         }
     }
 
@@ -398,9 +401,10 @@ pub(super) fn unread(
         match (fields.iter().any(|f| &f.name == k), listed) {
             (true, None) => {}
             (true, Some(a)) if a["read"] == true => {}
-            (false, None | Some(Value::Null)) => {
-                errors.push(format!("{} isn't a field of {name}", q(&at)))
-            }
+            (false, None | Some(Value::Null)) => errors.push(format!(
+                "{} isn't a field of {name} this key can see",
+                q(&at)
+            )),
             _ => errors.push(format!("the key can't read {}", q(&at))),
         }
     }
@@ -768,15 +772,24 @@ pub(super) mod tests {
     #[test]
     fn unknown_keys_fail_before_any_request() {
         let errors = fails("posts", "posts/a.md", "---\ntitle: A\nsubtitle: B\n---\n");
-        assert_eq!(errors, ["`subtitle` isn't a field of posts"]);
+        assert_eq!(
+            errors,
+            ["`subtitle` isn't a field of posts this key can see"]
+        );
         // A field the key's access says it can't read is named as such.
         let errors = fails("notes", "notes/a.md", "---\ntitle: A\nsecret: B\n---\n");
         assert_eq!(errors, ["the key can't read `secret`"]);
         let errors = fails("posts", "posts/a.json", r#"{"_body": "content"}"#);
-        assert_eq!(errors, ["`_body` isn't a field of posts"]);
+        assert_eq!(errors, ["`_body` isn't a field of posts this key can see"]);
         let errors = fails("posts", "posts/a.json", r#"{"a\u0007b": 1}"#);
-        assert_eq!(errors, ["`a\u{7}b` isn't a field of posts"]);
-        assert_eq!(shown(&errors[0]), "`a\\u{7}b` isn't a field of posts");
+        assert_eq!(
+            errors,
+            ["`a\u{7}b` isn't a field of posts this key can see"]
+        );
+        assert_eq!(
+            shown(&errors[0]),
+            "`a\\u{7}b` isn't a field of posts this key can see"
+        );
         let errors = fails("nope", "nope/a.md", "");
         assert_eq!(errors, ["`nope` isn't a collection you can read"]);
     }
@@ -1099,7 +1112,10 @@ pub(super) mod tests {
         assert_eq!(input.body_field, None);
 
         let errors = fails("posts", "posts/a.md", "---\n_published: {title: x}\n---\n");
-        assert_eq!(errors, ["`_published` isn't a field of posts"]);
+        assert_eq!(
+            errors,
+            ["`_published` isn't a field of posts this key can see"]
+        );
         assert_eq!(
             fails("posts", "posts/a.json", "[]"),
             ["a .json document is one object"]
@@ -1212,9 +1228,9 @@ pub(super) mod tests {
         assert_eq!(
             errors,
             [
-                "`layout.0.blockName` isn't a field of cards",
-                "`meta.titel` isn't a field of cards",
-                "`rows.1.txet` isn't a field of cards",
+                "`layout.0.blockName` isn't a field of cards this key can see",
+                "`meta.titel` isn't a field of cards this key can see",
+                "`rows.1.txet` isn't a field of cards this key can see",
                 "the key can't read `meta.secret`",
                 "the key can't read `rows.1.hidden`",
             ]
@@ -1230,6 +1246,9 @@ pub(super) mod tests {
         );
         // front matter too
         let errors = fails("posts", "posts/a.md", "---\nseo:\n  titel: x\n---\n");
-        assert_eq!(errors, ["`seo.titel` isn't a field of posts"]);
+        assert_eq!(
+            errors,
+            ["`seo.titel` isn't a field of posts this key can see"]
+        );
     }
 }

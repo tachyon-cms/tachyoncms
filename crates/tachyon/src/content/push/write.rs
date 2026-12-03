@@ -75,6 +75,7 @@ pub async fn run(
     dir: &Path,
     walked: Walk,
     dry_run: bool,
+    publish: bool,
 ) -> Result<Exit, Fatal> {
     let mut out = Out::default();
     if dry_run && walked.hidden > 0 {
@@ -123,6 +124,7 @@ pub async fn run(
     }
 
     let matched = match_all(client, site, &inputs).await?;
+    preflight(site, &Plan::of(site, &inputs, &matched), publish)?;
     let key = |i: &Input| {
         (i.collection != "globals")
             .then(|| i.slug.clone().map(|s| (i.collection.clone(), s)))

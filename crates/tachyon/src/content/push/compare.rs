@@ -265,7 +265,9 @@ mod tests {
         let errors = read_document(&site, "posts", Path::new("posts/a.json"), src);
         assert_eq!(
             errors,
-            Err(vec!["`rows.1.secret` isn't a field of posts".into()])
+            Err(vec![
+                "`rows.1.secret` isn't a field of posts this key can see".into()
+            ])
         );
         let changed = json!({"rows": [{"text": "a", "n": 1}, {"text": "c", "n": 2}]});
         assert_eq!(diff(stored.clone(), changed), ["rows"]);

@@ -270,7 +270,7 @@ async fn a_422_file_fails_and_the_rest_go(pool: PgPool) {
     );
     assert!(
         run.stderr
-            .contains("✗ posts/typo.md: `titel` isn't a field of posts"),
+            .contains("✗ posts/typo.md: `titel` isn't a field of posts this key can see"),
         "{run:?}"
     );
     // A read error names the file once.
@@ -1312,4 +1312,100 @@ async fn a_create_answered_without_an_id_fails_its_file() {
             .ends_with("pushed 3: 0 created, 0 updated, 0 unchanged, 3 failed\n"),
         "{run:?}"
     );
+}
+
+/// Before any write, push checks the key holds every right the run needs (spec D13).
+mod preflight {
+    use super::*;
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_write_only_key_with_publish_stops_before_writing(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = support::user_key(&admin, "editor", &["*:write"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        sample(dir.path());
+
+        let before = writes(&pool).await;
+        for extra in [&["--publish"][..], &["--publish", "--dry-run"]] {
+            let run = push(port, &key, dir.path(), extra).await;
+            assert_eq!(run.code, Some(2), "{run:?}");
+            assert_eq!(
+                run.stderr, "posts: this key can't publish; give it posts:publish (or *:publish)\n",
+                "{run:?}"
+            );
+            assert!(run.stdout.is_empty(), "{run:?}");
+        }
+        assert_eq!(writes(&pool).await, before);
+
+        // Without `--publish` the same key pushes.
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_key_that_cant_read_a_link_target_fails_that_file(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        // The server hides links into authors from this key, so push can't tell them from
+        // a typo before reading: the file fails, and the run goes on.
+        let key = support::user_key(&admin, "editor", &["posts:write"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "posts/hello-world.md",
+            "---\ntitle: Hello\nauthor: ann\n---\nSee [Bo](doc:authors/bo).\n",
+        );
+        put(dir.path(), "posts/intro.md", "---\ntitle: Intro\n---\n");
+
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "✗ posts/hello-world.md: `author` isn't a field of posts this key can see\n\
+             ✗ posts/hello-world.md: content: line 5: this field can't link to documents\n",
+            "{run:?}"
+        );
+        assert!(
+            run.lines()
+                .contains(&"pushed 2: 1 created, 0 updated, 0 unchanged, 1 failed"),
+            "{run:?}"
+        );
+        let res = get(
+            &admin,
+            "/api/posts?where[slug][equals]=hello-world&draft=true",
+        )
+        .await;
+        assert_eq!(res["docs"], json!([]), "{res}");
+        by_slug(&admin, "posts", "intro").await;
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn missing_rights_are_one_line_per_collection(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = support::user_key(&admin, "editor", &["posts:read:drafts"]).await;
+        let (status, res) = admin
+            .send(
+                Method::POST,
+                "/api/posts",
+                Some(json!({"title": "Intro", "slug": "intro"})),
+            )
+            .await;
+        assert_eq!(status, 201, "{res}");
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "posts/intro.md", "---\ntitle: Start\n---\n");
+        put(dir.path(), "posts/new.md", "---\ntitle: New\n---\n");
+
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(2), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "posts: this key can't create, update or publish; give it posts:write and \
+             posts:publish (or *:write and *:publish)\n",
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before);
+        admin.close().await;
+    }
 }
