@@ -1721,6 +1721,14 @@ async fn markdown_writes_keep_what_the_writer_cant_read(pool: PgPool) {
     );
     assert_eq!(markdown(a.clone()).await, markdown(b.clone()).await);
 
+    // Pushed again as it is under `skipUnchanged`: what they can't read goes back in
+    // before the compare, so nothing changes.
+    let at = get(&admin, &a).await.json["updatedAt"].clone();
+    let same = md("Read [this](doc:posts/live) and that.\n\nThe end.");
+    let res = patch(&viewer, &format!("{a}?skipUnchanged=true"), same).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(get(&admin, &a).await.json["updatedAt"], at);
+
     // A global's text keeps them too.
     let footer = text(json!([p(json!([t("Hi")])), rel(&draft)]));
     let res = patch(&admin, "/api/globals/site", json!({ "footer": footer })).await;

@@ -38,7 +38,7 @@ async fn versions(pool: &PgPool, id: &str) -> i64 {
 }
 
 /// `posts` with drafts and autosave: `title`, a `body` rich text with a `callout` block,
-/// and a `rows` array.
+/// a `rows` array and a `layout` of blocks.
 async fn blog(pool: &PgPool) -> Router {
     let admin = admin_app(pool.clone()).await;
     ok(
@@ -52,7 +52,10 @@ async fn blog(pool: &PgPool) -> Router {
                 {"name": "body", "type": "richText", "blocks": [
                     {"slug": "callout", "fields": [{"name": "kind", "type": "text"}]}
                 ]},
-                {"name": "rows", "type": "array", "fields": [{"name": "label", "type": "text"}]}
+                {"name": "rows", "type": "array", "fields": [{"name": "label", "type": "text"}]},
+                {"name": "layout", "type": "blocks", "blocks": [
+                    {"slug": "hero", "fields": [{"name": "heading", "type": "text"}]}
+                ]}
             ]}),
         ),
     )
@@ -68,7 +71,8 @@ async fn post(admin: &Router) -> (Value, String) {
         "/api/posts",
         Some(json!({"title": "A",
             "body": {"format": "markdown", "value": "::callout{kind=\"a\"}\n\nHello"},
-            "rows": [{"label": "x"}, {"label": "y"}]})),
+            "rows": [{"label": "x"}, {"label": "y"}],
+            "layout": [{"blockType": "hero", "heading": "H"}, {"blockType": "hero"}]})),
     )
     .await;
     let one = format!("/api/posts/{}", id_of(&created));
@@ -192,14 +196,31 @@ async fn a_file_part_is_always_written(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn a_hand_written_array_without_ids_is_a_no_op(pool: PgPool) {
+async fn an_image_edit_is_always_written(pool: PgPool) {
+    let base = tempfile::tempdir().unwrap();
+    let (admin, created) = images(&pool, base.path()).await;
+    let id = id_of(&created);
+    let before = versions(&pool, &id).await;
+    // The focal point it already has: an edit all the same.
+    let edit = json!({"uploadEdits": {"focalPoint": {"x": 50, "y": 50}}});
+    let uri = format!("/api/images/{id}?skipUnchanged=true");
+    let res = ok(&admin, "PATCH", &uri, Some(edit)).await;
+    assert_ne!(res["updatedAt"], created["updatedAt"], "{res}");
+    assert_eq!(versions(&pool, &id).await, before + 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn hand_written_rows_without_ids_are_a_no_op(pool: PgPool) {
     let admin = blog(&pool).await;
     let (created, one) = post(&admin).await;
     let id = id_of(&created);
     let before = versions(&pool, &id).await;
-    let rows = json!({"rows": [{"label": "x"}, {"label": "y"}]});
+    let rows = json!({"rows": [{"label": "x"}, {"label": "y"}],
+        "layout": [{"blockType": "hero", "heading": "H"}, {"blockType": "hero"}]});
     let res = ok(&admin, "PATCH", &skip(&one), Some(rows)).await;
-    assert_eq!(res["rows"], created["rows"], "the stored ids stay");
+    assert_eq!(res["rows"], created["rows"]);
+    assert!(created["layout"][1]["id"].is_string(), "{created}");
+    assert_eq!(res["layout"], created["layout"], "the stored ids stay");
     assert_eq!(res["updatedAt"], created["updatedAt"]);
     assert_eq!(versions(&pool, &id).await, before);
 }
@@ -355,7 +376,8 @@ async fn an_unchanged_upload_document_is_a_no_op(pool: PgPool) {
     assert_eq!(versions(&pool, &id).await, before);
 }
 
-/// A `settings` global with drafts, `title` and a `rows` array, and its URL.
+/// A `settings` global with drafts, `title`, a `rows` array and a `layout` of blocks, and
+/// its URL.
 async fn settings(pool: &PgPool) -> (Router, &'static str) {
     let admin = admin_app(pool.clone()).await;
     ok(
@@ -366,7 +388,10 @@ async fn settings(pool: &PgPool) -> (Router, &'static str) {
             json!({"slug": "settings", "kind": "global", "versions": {"drafts": true},
             "fields": [
                 {"name": "title", "type": "text"},
-                {"name": "rows", "type": "array", "fields": [{"name": "label", "type": "text"}]}
+                {"name": "rows", "type": "array", "fields": [{"name": "label", "type": "text"}]},
+                {"name": "layout", "type": "blocks", "blocks": [
+                    {"slug": "hero", "fields": [{"name": "heading", "type": "text"}]}
+                ]}
             ]}),
         ),
     )
@@ -377,19 +402,22 @@ async fn settings(pool: &PgPool) -> (Router, &'static str) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn global_identical_input_writes_nothing(pool: PgPool) {
     let (admin, one) = settings(&pool).await;
-    let sent = json!({"title": "A", "rows": [{"label": "x"}, {"label": "y"}]});
+    let sent = json!({"title": "A", "rows": [{"label": "x"}, {"label": "y"}],
+        "layout": [{"blockType": "hero", "heading": "H"}, {"blockType": "hero"}]});
     // Never saved: the first save writes, whatever it holds.
     let saved = ok(&admin, "PATCH", &skip(one), Some(sent.clone())).await;
     let id = id_of(&saved);
     let before = versions(&pool, &id).await;
     assert_eq!(before, 1, "the first save records a version");
-    let same = json!({"title": saved["title"], "rows": saved["rows"]});
+    let same = json!({"title": saved["title"], "rows": saved["rows"], "layout": saved["layout"]});
     let res = ok(&admin, "PATCH", &skip(one), Some(same)).await;
     assert_eq!(res["updatedAt"], saved["updatedAt"], "{res}");
     assert_eq!(res["rows"], saved["rows"]);
-    // Rows sent without their ids take the stored ones.
+    // Block rows sent without their ids take the stored ones.
     let res = ok(&admin, "PATCH", &skip(one), Some(sent)).await;
     assert_eq!(res["updatedAt"], saved["updatedAt"], "rows without ids");
+    assert!(saved["layout"][1]["id"].is_string(), "{saved}");
+    assert_eq!(res["layout"], saved["layout"], "the stored ids stay");
     let res = ok(&admin, "PATCH", &skip(one), Some(json!({}))).await;
     assert_eq!(res["updatedAt"], saved["updatedAt"], "an empty patch too");
     assert_eq!(versions(&pool, &id).await, before);
@@ -446,4 +474,148 @@ async fn global_draft_equal_to_draft_is_a_no_op(pool: PgPool) {
     assert_eq!(versions(&pool, &id).await, before);
     let live = ok(&admin, "GET", one, None).await;
     assert_eq!(live["title"], "A", "the published copy is as it was");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_array_id_field_left_out_is_a_change(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "lists", "versions": true, "fields": [
+            {"name": "rows", "type": "array", "fields": [
+                {"name": "id", "type": "text"},
+                {"name": "label", "type": "text"}
+            ]}
+        ]})),
+    )
+    .await;
+    let created = ok(
+        &admin,
+        "POST",
+        "/api/lists",
+        Some(json!({"rows": [{"id": "mine", "label": "x"}]})),
+    )
+    .await;
+    let id = id_of(&created);
+    let before = versions(&pool, &id).await;
+    let one = format!("/api/lists/{id}");
+    let res = ok(
+        &admin,
+        "PATCH",
+        &skip(&one),
+        Some(json!({"rows": [{"label": "x"}]})),
+    )
+    .await;
+    assert_eq!(res["rows"], json!([{"label": "x"}]), "the field is cleared");
+    assert_eq!(versions(&pool, &id).await, before + 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn field_rules_hold_under_skip(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "notes", "versions": true,
+        "access": {"update": {"role": ["editor", "viewer"]}},
+        "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "locked", "type": "text", "access": {"update": {"role": "editor"}}},
+            {"name": "secret", "type": "text",
+             "access": {"read": {"role": "editor"}, "update": {"role": ["editor", "viewer"]}}}
+        ]})),
+    )
+    .await;
+    let created = ok(
+        &admin,
+        "POST",
+        "/api/notes",
+        Some(json!({"title": "A", "locked": "L", "secret": "S"})),
+    )
+    .await;
+    let id = id_of(&created);
+    let one = format!("/api/notes/{id}");
+    let viewer = app_as(&pool, "viewer@example.com", "viewer").await;
+    let before = versions(&pool, &id).await;
+    // A no-op would tell them their guess was right.
+    let res = call(&viewer, "PATCH", &skip(&one), Some(json!({"secret": "S"}))).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(versions(&pool, &id).await, before + 1);
+    assert_ne!(res.json["updatedAt"], created["updatedAt"]);
+    // A field they may not change is refused even sent as it is.
+    let same = json!({"locked": "L"});
+    assert_problem(&call(&viewer, "PATCH", &skip(&one), Some(same)).await, 403);
+
+    // A global's too.
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "prefs", "kind": "global", "versions": true,
+            "access": {"update": {"role": ["editor", "viewer"]}},
+            "fields": [{"name": "secret", "type": "text",
+                "access": {"read": {"role": "editor"}, "update": {"role": ["editor", "viewer"]}}}]})),
+    )
+    .await;
+    let prefs = "/api/globals/prefs";
+    let saved = ok(&admin, "PATCH", prefs, Some(json!({"secret": "S"}))).await;
+    let id = id_of(&saved);
+    let before = versions(&pool, &id).await;
+    let res = call(&viewer, "PATCH", &skip(prefs), Some(json!({"secret": "S"}))).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(versions(&pool, &id).await, before + 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_unchanged_link_out_of_its_filter_is_422_either_way(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let live = json!({"state": {"equals": "live"}});
+    let tag = json!({"name": "tag", "type": "relationship", "relationTo": "tags",
+        "filterOptions": live});
+    for schema in [
+        json!({"slug": "tags", "fields": [{"name": "state", "type": "text"}]}),
+        json!({"slug": "cards", "versions": true, "fields": [tag]}),
+        json!({"slug": "site", "kind": "global", "fields": [tag]}),
+    ] {
+        ok(&admin, "POST", "/api/admin/collections", Some(schema)).await;
+    }
+    let t = id_of(&ok(&admin, "POST", "/api/tags", Some(json!({"state": "live"}))).await);
+    let card = id_of(&ok(&admin, "POST", "/api/cards", Some(json!({"tag": t}))).await);
+    let card = format!("/api/cards/{card}");
+    let site = "/api/globals/site";
+    ok(&admin, "PATCH", site, Some(json!({"tag": t}))).await;
+    let tag_uri = format!("/api/tags/{t}");
+    ok(&admin, "PATCH", &tag_uri, Some(json!({"state": "gone"}))).await;
+    for one in [card.as_str(), site] {
+        for uri in [one.to_owned(), skip(one)] {
+            let res = call(&admin, "PATCH", &uri, Some(json!({"tag": t}))).await;
+            assert_problem(&res, 422);
+            assert_eq!(res.json["errors"][0]["path"], "tag", "{uri}: {}", res.json);
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_compare_is_made_under_the_lock(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let (created, one) = post(&admin).await;
+    let id = id_of(&created);
+    // Read while it holds A, then held until a write of B lands.
+    let pause = tachyon_api::pause_next_update(id.parse().unwrap());
+    let first = tokio::spawn({
+        let (admin, uri) = (admin.clone(), skip(&one));
+        async move { call(&admin, "PATCH", &uri, Some(json!({"title": "A"}))).await }
+    });
+    pause.reached().await;
+    let b = ok(&admin, "PATCH", &one, Some(json!({"title": "B"}))).await;
+    let before = versions(&pool, &id).await;
+    pause.resume();
+    let res = first.await.unwrap();
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["title"], "A", "B is changed back");
+    assert_ne!(res.json["updatedAt"], b["updatedAt"]);
+    assert_eq!(versions(&pool, &id).await, before + 1);
 }

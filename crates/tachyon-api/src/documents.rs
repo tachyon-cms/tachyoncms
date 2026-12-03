@@ -720,8 +720,9 @@ pub async fn update(
         unknown_first(&access, &c, &patch, Some(&stored))?;
     }
     let targets = link_targets(&state, &c).await?;
-    // A file part or an image edit is always written.
-    let skip = skip_unchanged && file.is_none() && edit.is_none();
+    // A file part or an image edit is always written, and so is a field the caller can't
+    // read: a no-op would tell them whether what they sent is what's stored.
+    let skip = skip_unchanged && file.is_none() && edit.is_none() && access.reads_all(&c, &patch);
     // Validated with the server-set fields the file brings; those are written in after, as
     // they are, `null`s included.
     let apply = |current: &Map<String, Value>, fields: Option<&Map<String, Value>>| {
@@ -733,7 +734,7 @@ pub async fn update(
         let file = file_writes(fields, Some(current));
         access.writes(&c, &file, Action::Update, Some(current))?;
         let mut input = with_fields(&patch, fields);
-        // Rows and block nodes sent without ids take the stored ones, so a list sent back
+        // Block rows and nodes sent without ids take the stored ones, so a list sent back
         // as it was compares as unchanged.
         if skip && let Value::Object(input) = &mut input {
             adopt_ids(c.schema.data(), input, current);
@@ -796,6 +797,8 @@ pub async fn update(
             }
             // The locked copy's folder, so only a change of it is judged.
             let mut filed_before = None;
+            // The locked copy, when the write would change nothing.
+            let mut unchanged = None;
             let doc = documents::update_in(
                 &mut tx,
                 c.id,
@@ -812,6 +815,7 @@ pub async fn update(
                     // Judged under the lock, on what would be stored: validated, with what
                     // the caller can't read put back, so it neither hides nor fakes a change.
                     if skip && next.data == *current {
+                        unchanged = Some(next.data);
                         return Err(ApiError::Unchanged);
                     }
                     let from = checked.as_ref().and_then(|(_, f)| f.edits);
@@ -832,8 +836,15 @@ pub async fn update(
                     Ok(next)
                 },
             )
-            .await
-            .map_err(|e| access.hide(&c, unique_error(&c, e), None))?;
+            .await;
+            // A body is valid or not whatever the parameter says: the links the write would
+            // check after it are checked before it's given up.
+            if let Some(current) = &unchanged {
+                let sent = Sent::Keys(&sent);
+                filtered_links(&mut tx, &state, &access, &c, current, sent, access.linked())
+                    .await?;
+            }
+            let doc = doc.map_err(|e| access.hide(&c, unique_error(&c, e), None))?;
             if moves {
                 folders::check_place(&mut tx, id).await?;
             }
