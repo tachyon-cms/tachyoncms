@@ -16,24 +16,50 @@ use crate::schema::FieldKind;
 /// you can't read is found in `doc` itself, at its own path: among other blocks in a cell
 /// both normal forms leave it out. Markdown that doesn't read back says so, with its first
 /// error.
+///
+/// A table cell the writer reshapes is found in `doc` too, as `a difference` at the cell,
+/// since the normal form reshapes it the same way: a cell holding anything but paragraphs,
+/// bar a lone upload with no fields; and a cell whose type isn't its row's, the first row
+/// all `tableHeader` and the rest `tableCell` (W1-R37, R39). A block node's `id` is
+/// ignored, as the file has none (D6). What is tolerated as lost: empty paragraphs, several
+/// paragraphs in a cell becoming one joined by hard breaks, `\r\n` in code blocks, and
+/// the code mark on a line break in code text (W1-R28, R39, R41).
 pub fn markdown_round_trip_loss(
     doc: &Value,
     kind: &FieldKind,
     ctx: &RenderCtx,
     id_of: &dyn Fn(&str, &str) -> Option<String>,
 ) -> Option<String> {
-    let mut unreadable = None;
-    each_node_at(&mut doc.clone(), kind, "", &mut |path, node| {
+    let mut src = doc.clone();
+    let (mut unreadable, mut reshaped) = (None, None);
+    each_node_at(&mut src, kind, "", &mut |path, node| {
+        let t = node.get("type").and_then(Value::as_str).map(str::to_owned);
+        let t = t.as_deref();
+        if t == Some("block")
+            && let Some(Value::Object(attrs)) = node.get_mut("attrs")
+        {
+            attrs.remove("id");
+        }
         if unreadable.is_none()
-            && node.get("type").and_then(Value::as_str) == Some("upload")
+            && t == Some("upload")
             && upload_of(&Value::Object(node.clone()), ctx).is_none()
         {
             unreadable = Some(path.to_owned());
+        }
+        if reshaped.is_none() && t == Some("table") {
+            reshaped = reshaped_cell(node).map(|at| match path {
+                "" => at,
+                path => format!("{path}.{at}"),
+            });
         }
     });
     if let Some(path) = unreadable {
         return Some(format!("an upload you can't read at {}", shown(&path)));
     }
+    if let Some(path) = reshaped {
+        return Some(format!("a difference at {path}"));
+    }
+    let doc = &src;
     let mut back = match from_markdown(&to_markdown(doc, kind, ctx), kind) {
         Ok(back) => back,
         Err(errors) => {
@@ -76,6 +102,32 @@ pub fn markdown_round_trip_loss(
         })
         .map_or("a difference", |(_, what)| what);
     Some(format!("{what} at {}", shown(&at.join("."))))
+}
+
+/// The first cell of `table` the writer reshapes, as its path from the table: one holding
+/// anything but paragraphs, bar a lone upload with no fields, or not of its row's type.
+fn reshaped_cell(table: &Map<String, Value>) -> Option<String> {
+    let rows = table.get("content").and_then(Value::as_array)?;
+    for (i, row) in rows.iter().enumerate() {
+        let cells = row.get("content").and_then(Value::as_array);
+        for (j, cell) in cells.into_iter().flatten().enumerate() {
+            let content = cell.get("content").and_then(Value::as_array);
+            let content = content.map_or(&[][..], Vec::as_slice);
+            let bare = |n: &Value| {
+                n.pointer("/attrs/fields")
+                    .is_none_or(|f| f.is_null() || f.as_object().is_some_and(Map::is_empty))
+            };
+            let kept = match content {
+                [only] if only["type"] == "upload" => bare(only),
+                blocks => blocks.iter().all(|b| b["type"] == "paragraph"),
+            };
+            let own = if i == 0 { "tableHeader" } else { "tableCell" };
+            if !kept || cell["type"] != own {
+                return Some(format!("content.{i}.content.{j}"));
+            }
+        }
+    }
+    None
 }
 
 /// A path as the reason shows it: the root is the document.
@@ -205,6 +257,36 @@ mod tests {
         json!({"type": "paragraph", "content": content})
     }
 
+    /// A paragraph holding `t` alone.
+    fn plain(t: &str) -> Value {
+        para(json!([{"type": "text", "text": t}]))
+    }
+
+    /// A cell of type `t` holding `content`, with `attrs` unless they're null.
+    fn cell(t: &str, attrs: Value, content: Value) -> Value {
+        let mut c = json!({"type": t, "content": content});
+        if !attrs.is_null() {
+            c["attrs"] = attrs;
+        }
+        c
+    }
+
+    /// A table of these rows of cells.
+    fn table(rows: Value) -> Value {
+        let rows: Vec<Value> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cells| json!({"type": "tableRow", "content": cells}))
+            .collect();
+        json!({"type": "table", "content": rows})
+    }
+
+    /// A one-cell table whose header holds `content`.
+    fn header_holding(content: Value) -> Value {
+        json!([table(json!([[cell("tableHeader", Value::Null, content)]]))])
+    }
+
     fn link(attrs: Value) -> Value {
         json!([{"type": "link", "attrs": attrs}])
     }
@@ -212,6 +294,8 @@ mod tests {
     fn upload(file: &str) -> Value {
         json!({"type": "upload", "attrs": {"relationTo": "media", "value": file}})
     }
+
+    const CELL: Option<&str> = Some("a difference at content.0.content.0.content.0");
 
     #[test]
     fn plain_text_is_lossless() {
@@ -228,22 +312,22 @@ mod tests {
     /// Attributes stored as sent that say only what Markdown reads back anyway.
     #[test]
     fn defaults_are_lossless() {
-        let text = |t: &str| para(json!([{"type": "text", "text": t}]));
-        let cell =
-            |attrs: Value| json!({"type": "tableCell", "attrs": attrs, "content": [text("c")]});
         let table = |attrs: Value| {
-            json!([{"type": "table", "content": [
-                {"type": "tableRow", "content": [{"type": "tableHeader", "content": [text("h")]}]},
-                {"type": "tableRow", "content": [cell(attrs)]}
-            ]}])
+            json!([table(json!([
+                [cell("tableHeader", Value::Null, json!([plain("h")]))],
+                [cell("tableCell", attrs, json!([plain("c")]))]
+            ]))])
         };
         let task = |attrs: Value| {
-            let mut item = json!({"type": "taskItem", "content": [text("t")]});
+            let mut item = json!({"type": "taskItem", "content": [plain("t")]});
             if !attrs.is_null() {
                 item["attrs"] = attrs;
             }
             json!([{"type": "taskList", "content": [item]}])
         };
+        let callout = json!({"type": "block", "attrs": {"blockType": "callout", "fields": null}});
+        let mut file = upload(FILES[0]);
+        file["attrs"]["fields"] = Value::Null;
         for content in [
             table(json!({"colspan": 1})),
             table(json!({"rowspan": 1})),
@@ -258,35 +342,133 @@ mod tests {
                 "a",
                 link(json!({"href": "/a", "newTab": null}))
             )]))]),
-            json!([{"type": "codeBlock", "attrs": {"language": null}, "content": [{"type": "text", "text": "x"}]}]),
+            json!([{"type": "codeBlock", "attrs": {"language": null},
+                "content": [{"type": "text", "text": "x"}]}]),
             task(Value::Null),
             task(json!({})),
             task(json!({"checked": false})),
             task(json!({"checked": true})),
+            json!([para(json!([marked("a", json!([]))]))]),
+            json!([callout]),
+            json!([file]),
         ] {
             assert_eq!(loss(content.clone()), None, "{content}");
         }
+        // A document with no `content` reads back with none.
+        let doc = json!({"type": "doc"});
+        assert_eq!(
+            markdown_round_trip_loss(&doc, &field().kind, &CTX, &id_of),
+            None
+        );
+    }
+
+    /// The server gives each block node an ID, which Markdown doesn't write (D6).
+    #[test]
+    fn a_block_id_is_lossless() {
+        let id = "0199d5c4-0000-7000-8000-0000000000e1";
+        let aside = json!({"type": "block", "attrs": {"id": id, "blockType": "aside",
+            "fields": {"text": {"type": "doc", "content": [plain("a")]}}}});
+        let callout = json!({"type": "block", "attrs": {"id": id, "blockType": "callout",
+            "fields": {"body": {"type": "doc", "content": [aside]}}}});
+        let video = json!({"type": "block", "attrs": {"id": id, "blockType": "video",
+            "fields": {"url": "u"}}});
+        assert_eq!(loss(json!([callout, video])), None);
     }
 
     /// A column width is the editor's own, and Markdown has none.
     #[test]
     fn a_column_width_is_a_difference() {
-        let cell = |t: &str, attrs: Value| json!({"type": t, "attrs": attrs, "content": [para(json!([{"type": "text", "text": "c"}]))]});
-        let table = json!({"type": "table", "content": [{"type": "tableRow", "content": [
-            cell("tableHeader", json!({"colwidth": [120]}))
-        ]}]});
+        let content = json!([plain("c")]);
+        let t = table(json!([[cell(
+            "tableHeader",
+            json!({"colwidth": [120]}),
+            content
+        )]]));
+        assert_eq!(loss(json!([t])), CELL.map(Into::into));
+    }
+
+    /// A cell is one line of Markdown, which a relationship node's directive can't sit in.
+    #[test]
+    fn a_relationship_in_a_cell_is_a_difference() {
+        let rel = json!({"type": "relationship",
+            "attrs": {"relationTo": "posts", "value": DOCS[0].1}});
+        assert_eq!(loss(header_holding(json!([rel]))), CELL.map(Into::into));
+    }
+
+    /// A list in a cell reads back as its text.
+    #[test]
+    fn a_list_in_a_cell_is_a_difference() {
+        let list = json!({"type": "bulletList",
+            "content": [{"type": "listItem", "content": [plain("a")]}]});
+        assert_eq!(loss(header_holding(json!([list]))), CELL.map(Into::into));
+        for block in [
+            json!({"type": "blockquote", "content": [plain("a")]}),
+            json!({"type": "codeBlock", "content": [{"type": "text", "text": "a"}]}),
+            json!({"type": "horizontalRule"}),
+            json!({"type": "block", "attrs": {"blockType": "video", "fields": {"url": "u"}}}),
+        ] {
+            assert_eq!(
+                loss(header_holding(json!([block]))),
+                CELL.map(Into::into),
+                "{block}"
+            );
+        }
+    }
+
+    /// A heading in a cell reads back as a paragraph.
+    #[test]
+    fn a_heading_in_a_cell_is_a_difference() {
+        let heading = json!({"type": "heading", "attrs": {"level": 2},
+            "content": [{"type": "text", "text": "a"}]});
+        assert_eq!(loss(header_holding(json!([heading]))), CELL.map(Into::into));
+    }
+
+    /// A cell holding only a file holds its image, but not its fields.
+    #[test]
+    fn an_upload_with_fields_in_a_cell_is_a_difference() {
+        let mut file = upload(FILES[0]);
+        file["attrs"]["fields"] = json!({"caption": "c"});
+        assert_eq!(loss(header_holding(json!([file]))), CELL.map(Into::into));
+        let mut bare = upload(FILES[0]);
+        bare["attrs"]["fields"] = json!({});
+        assert_eq!(loss(header_holding(json!([bare]))), None);
+    }
+
+    /// A file among other blocks in a cell reads back as its alt text.
+    #[test]
+    fn a_paragraph_and_an_upload_in_a_cell_is_a_difference() {
+        let content = json!([plain("a"), upload(FILES[0])]);
+        assert_eq!(loss(header_holding(content)), CELL.map(Into::into));
+    }
+
+    /// A table's first row is its header, and only that row (W1-R39).
+    #[test]
+    fn a_header_cell_below_the_first_row_is_a_difference() {
+        let c = |t: &str| cell(t, Value::Null, json!([plain("c")]));
         assert_eq!(
-            loss(json!([table])),
-            Some("a difference at content.0.content.0.content.0".into())
+            loss(json!([table(json!([
+                [c("tableHeader")],
+                [c("tableHeader")]
+            ]))])),
+            Some("a difference at content.0.content.1.content.0".into())
+        );
+        assert_eq!(
+            loss(json!([table(json!([[c("tableCell")], [c("tableCell")]]))])),
+            CELL.map(Into::into)
+        );
+        // Several paragraphs in a cell are one line, which is tolerated.
+        let two = cell("tableCell", Value::Null, json!([plain("a"), plain("b")]));
+        assert_eq!(
+            loss(json!([table(json!([[c("tableHeader")], [two]]))])),
+            None
         );
     }
 
     #[test]
     fn a_superscript_is_named() {
-        let p = para(json!([{"type": "text", "text": "x"}]));
         assert_eq!(
             loss(json!([
-                p,
+                plain("x"),
                 para(json!([marked("2", json!([{"type": "superscript"}]))]))
             ])),
             Some("a superscript at content.1.content.0".into())
@@ -309,13 +491,13 @@ mod tests {
 
     #[test]
     fn a_cell_span_is_named() {
-        let cell = |t: &str, attrs: Value| json!({"type": t, "attrs": attrs, "content": [para(json!([{"type": "text", "text": "c"}]))]});
-        let table = json!({"type": "table", "content": [
-            {"type": "tableRow", "content": [cell("tableHeader", json!({"colspan": 2}))]},
-            {"type": "tableRow", "content": [cell("tableCell", json!({})), cell("tableCell", json!({}))]}
-        ]});
+        let c = |t: &str, attrs: Value| cell(t, attrs, json!([plain("c")]));
+        let t = table(json!([
+            [c("tableHeader", json!({"colspan": 2}))],
+            [c("tableCell", json!({})), c("tableCell", json!({}))]
+        ]));
         assert_eq!(
-            loss(json!([table])),
+            loss(json!([t])),
             Some("a cell span at content.0.content.0.content.0".into())
         );
     }
@@ -331,9 +513,8 @@ mod tests {
 
     #[test]
     fn a_link_to_a_document_with_no_slug_is_named() {
-        let l = link(
-            json!({"doc": {"relationTo": "posts", "value": "0199d5c4-0000-7000-8000-00000000ffff"}}),
-        );
+        let no_such = "0199d5c4-0000-7000-8000-00000000ffff";
+        let l = link(json!({"doc": {"relationTo": "posts", "value": no_such}}));
         assert_eq!(
             loss(json!([para(json!([marked("a", l)]))])),
             Some("a link to a document with no slug at content.0.content.0".into())
@@ -354,24 +535,16 @@ mod tests {
     #[test]
     fn an_upload_you_cant_read_is_named() {
         assert_eq!(
-            loss(json!([
-                para(json!([{"type": "text", "text": "a"}])),
-                upload(FILES[1])
-            ])),
+            loss(json!([plain("a"), upload(FILES[1])])),
             Some("an upload you can't read at content.1".into())
         );
     }
 
-    /// Among other blocks in a cell, the normal form drops an unreadable upload as the
-    /// writer does, so both sides agree; the source still names it.
+    /// The writer leaves an unreadable upload out of a cell; the source still names it.
     #[test]
     fn an_upload_you_cant_read_among_blocks_in_a_cell_is_named() {
-        let cell = |t: &str, content: Value| json!({"type": t, "content": content});
-        let table = json!({"type": "table", "content": [{"type": "tableRow", "content": [
-            cell("tableHeader", json!([para(json!([{"type": "text", "text": "a"}])), upload(FILES[1])]))
-        ]}]});
         assert_eq!(
-            loss(json!([table])),
+            loss(header_holding(json!([plain("a"), upload(FILES[1])]))),
             Some("an upload you can't read at content.0.content.0.content.0.content.1".into())
         );
     }

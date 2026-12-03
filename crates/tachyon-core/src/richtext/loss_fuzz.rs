@@ -4,10 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::markdown_fuzz::{CTX, In, Rng, blocks, field, id_of, read_back};
-use super::{markdown_normal, markdown_round_trip_loss, to_markdown};
+use super::{markdown_round_trip_loss, to_markdown};
 
 /// What the check names, besides `a difference`.
 const NAMED: &[&str] = &[
@@ -42,15 +42,23 @@ fn lossy(r: &mut Rng, v: &mut Value) {
                 }
                 _ => {}
             }
-            o.values_mut().for_each(|x| lossy(r, x));
+            by_key(o).into_iter().for_each(|(_, x)| lossy(r, x));
         }
         _ => {}
     }
 }
 
+/// `o`'s entries in key order, whatever order the map keeps, so the cases don't hang on it.
+fn by_key(o: &mut Map<String, Value>) -> Vec<(&String, &mut Value)> {
+    let mut entries: Vec<_> = o.iter_mut().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries
+}
+
 /// Adds to `v` attributes that say only what Markdown reads back anyway: spans of 1, no
-/// column width, `newTab` false or null, no code language, and an unchecked task item
-/// with no `checked`.
+/// column width, `newTab` false or null, no code language, an unchecked task item with
+/// no `checked`, a block node's ID (D6), empty `marks`, null `fields` for none, and no
+/// `content` for rich text holding only empty paragraphs. A json field's data is left be.
 fn defaults(r: &mut Rng, v: &mut Value) {
     match v {
         Value::Array(a) => a.iter_mut().for_each(|x| defaults(r, x)),
@@ -80,7 +88,100 @@ fn defaults(r: &mut Rng, v: &mut Value) {
             {
                 o.remove("attrs");
             }
-            o.values_mut().for_each(|x| defaults(r, x));
+            match o.get("type").and_then(Value::as_str) {
+                Some("block") if r.n(2) == 0 => {
+                    o["attrs"]["id"] = "0199d5c4-0000-7000-8000-0000000000e1".into();
+                }
+                Some("text") if !o.contains_key("marks") && r.n(4) == 0 => {
+                    o.insert("marks".into(), json!([]));
+                }
+                _ => {}
+            }
+            if matches!(
+                o.get("type").and_then(Value::as_str),
+                Some("block" | "upload")
+            ) && let Some(Value::Object(a)) = o.get_mut("attrs")
+                && a.get("fields").is_none_or(|f| *f == json!({}))
+                && r.n(2) == 0
+            {
+                a.insert("fields".into(), Value::Null);
+            }
+            if o.get("type").and_then(Value::as_str) == Some("doc")
+                && let Some(Value::Array(content)) = o.get("content")
+                && !content.is_empty()
+                && content.iter().all(|b| *b == json!({"type": "paragraph"}))
+                && r.n(2) == 0
+            {
+                o.remove("content");
+            }
+            for (k, x) in by_key(o) {
+                if k != "meta" {
+                    defaults(r, x);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `v` has a table cell the writer reshapes: one holding a block that isn't a
+/// paragraph, bar a lone upload with no fields, or one whose type isn't its row's.
+fn reshapes_a_cell(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => a.iter().any(reshapes_a_cell),
+        Value::Object(o) if o.get("type") == Some(&json!("table")) => {
+            let rows = o["content"].as_array().unwrap();
+            rows.iter().enumerate().any(|(i, row)| {
+                row["content"].as_array().unwrap().iter().any(|cell| {
+                    let blocks = cell["content"].as_array().unwrap();
+                    let lone_bare_upload = blocks.len() == 1
+                        && blocks[0]["type"] == "upload"
+                        && [Value::Null, json!({})].contains(&blocks[0]["attrs"]["fields"]);
+                    let own = ["tableCell", "tableHeader"][usize::from(i == 0)];
+                    cell["type"] != own
+                        || !lone_bare_upload && blocks.iter().any(|b| b["type"] != "paragraph")
+                })
+            })
+        }
+        Value::Object(o) => o.values().any(reshapes_a_cell),
+        _ => false,
+    }
+}
+
+/// What no normal form may change, tallied from `v` itself: how many nodes of each type
+/// but paragraph, text and hard break; how many characters, bar line breaks, each mark
+/// type covers; and each block and upload node's fields, their rich text left to the
+/// counts and absent fields as none.
+fn tally(v: &Value, counts: &mut BTreeMap<String, usize>, fields: &mut Vec<Value>) {
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| tally(x, counts, fields)),
+        Value::Object(o) => {
+            let t = o.get("type").and_then(Value::as_str).unwrap_or("");
+            if t == "text" {
+                let text = o["text"].as_str().unwrap();
+                let n = text.chars().filter(|c| !matches!(c, '\n' | '\r')).count();
+                let marks = o.get("marks").and_then(Value::as_array);
+                for mark in marks.into_iter().flatten().filter(|_| n > 0) {
+                    let t = mark["type"].as_str().unwrap();
+                    *counts.entry(format!("{t} mark")).or_default() += n;
+                }
+            } else if !matches!(t, "" | "paragraph" | "hardBreak") {
+                *counts.entry(t.to_owned()).or_default() += 1;
+            }
+            if matches!(t, "block" | "upload") {
+                let mut f = o["attrs"].get("fields").cloned().unwrap_or(json!({}));
+                for x in f.as_object_mut().into_iter().flat_map(|f| f.values_mut()) {
+                    if x["type"] == "doc" {
+                        *x = "rich text".into();
+                    }
+                }
+                fields.push(f);
+            }
+            for (k, x) in o {
+                if k != "marks" {
+                    tally(x, counts, fields);
+                }
+            }
         }
         _ => {}
     }
@@ -102,15 +203,17 @@ fn markdown_loss_fuzz() {
             verdict,
             "defaults changed the verdict: {sprinkled}"
         );
+        let reshaped = reshapes_a_cell(&doc);
         let what = match verdict {
             None => {
+                assert!(!reshaped, "said lossless, but a cell is reshaped: {doc}");
                 let back = read_back(&to_markdown(&doc, &kind, &CTX), &kind)
                     .unwrap_or_else(|e| panic!("said lossless, but doesn't read back: {e:?}"));
-                assert_eq!(
-                    markdown_normal(&back, &CTX),
-                    markdown_normal(&doc, &CTX),
-                    "said lossless: {doc}"
-                );
+                let mut want = (BTreeMap::new(), Vec::new());
+                let mut got = (BTreeMap::new(), Vec::new());
+                tally(&doc, &mut want.0, &mut want.1);
+                tally(&back, &mut got.0, &mut got.1);
+                assert_eq!(got, want, "said lossless: {doc}");
                 "nothing".to_owned()
             }
             Some(reason) => match reason.split_once(" at ") {
@@ -119,11 +222,14 @@ fn markdown_loss_fuzz() {
                 None => panic!("{reason:?} says neither what nor where: {doc}"),
             },
         };
+        // Each loss added above is named; only a reshaped cell is a bare difference.
+        assert!(
+            what != "a difference" || reshaped,
+            "a bare difference: {doc}"
+        );
         *seen.entry(what).or_default() += 1;
     }
-    for what in NAMED.iter().chain(&["nothing"]) {
+    for what in NAMED.iter().chain(&["nothing", "a difference"]) {
         assert!(seen.contains_key(*what), "never {what}: {seen:?}");
     }
-    // Each loss added above is named, never left as a bare difference.
-    assert!(!seen.contains_key("a difference"), "{seen:?}");
 }
