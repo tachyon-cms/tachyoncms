@@ -222,7 +222,7 @@ async fn access_shows_allow_id_on_create_both_ways_to_a_creator(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn access_omits_it_for_signed_out_and_read_only_keys(pool: PgPool) {
+async fn allow_id_on_create_is_omitted_for_signed_out_and_read_only_keys(pool: PgPool) {
     let (admin, _) = site(&pool).await;
     let key = send(
         &admin,
@@ -245,4 +245,22 @@ async fn access_omits_it_for_signed_out_and_read_only_keys(pool: PgPool) {
         let body = res.json.as_object().unwrap();
         assert!(!body.contains_key("allowIDOnCreate"), "{}", res.json);
     }
+}
+
+/// No key scope opens `users` without content create too (only `admin` does), so a role
+/// that manages users but only reads content is the caller whose one create is on users.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn allow_id_on_create_shows_where_the_only_create_is_on_users(pool: PgPool) {
+    let (admin, _) = site(&pool).await;
+    let role = json!({"slug": "people", "name": "People",
+        "abilities": {"content": "read", "schemas": false, "users": true}});
+    let res = send(&admin, "POST", "/api/admin/roles", Some(&role.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    common::add_user(&pool, "p@example.com", "people").await;
+    let people = ids_app(&pool, true, Some("p@example.com")).await;
+    let res = send(&people, "GET", "/api/access", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["collections"]["posts"]["create"], false);
+    assert_eq!(res.json["collections"]["users"]["create"], true);
+    assert_eq!(res.json["allowIDOnCreate"], true, "{}", res.json);
 }
