@@ -225,6 +225,62 @@ mod tests {
         );
     }
 
+    /// Attributes stored as sent that say only what Markdown reads back anyway.
+    #[test]
+    fn defaults_are_lossless() {
+        let text = |t: &str| para(json!([{"type": "text", "text": t}]));
+        let cell =
+            |attrs: Value| json!({"type": "tableCell", "attrs": attrs, "content": [text("c")]});
+        let table = |attrs: Value| {
+            json!([{"type": "table", "content": [
+                {"type": "tableRow", "content": [{"type": "tableHeader", "content": [text("h")]}]},
+                {"type": "tableRow", "content": [cell(attrs)]}
+            ]}])
+        };
+        let task = |attrs: Value| {
+            let mut item = json!({"type": "taskItem", "content": [text("t")]});
+            if !attrs.is_null() {
+                item["attrs"] = attrs;
+            }
+            json!([{"type": "taskList", "content": [item]}])
+        };
+        for content in [
+            table(json!({"colspan": 1})),
+            table(json!({"rowspan": 1})),
+            table(json!({"colwidth": null})),
+            table(json!({"colspan": 1, "rowspan": 1, "colwidth": null})),
+            table(json!({})),
+            json!([para(json!([marked(
+                "a",
+                link(json!({"href": "/a", "newTab": false}))
+            )]))]),
+            json!([para(json!([marked(
+                "a",
+                link(json!({"href": "/a", "newTab": null}))
+            )]))]),
+            json!([{"type": "codeBlock", "attrs": {"language": null}, "content": [{"type": "text", "text": "x"}]}]),
+            task(Value::Null),
+            task(json!({})),
+            task(json!({"checked": false})),
+            task(json!({"checked": true})),
+        ] {
+            assert_eq!(loss(content.clone()), None, "{content}");
+        }
+    }
+
+    /// A column width is the editor's own, and Markdown has none.
+    #[test]
+    fn a_column_width_is_a_difference() {
+        let cell = |t: &str, attrs: Value| json!({"type": t, "attrs": attrs, "content": [para(json!([{"type": "text", "text": "c"}]))]});
+        let table = json!({"type": "table", "content": [{"type": "tableRow", "content": [
+            cell("tableHeader", json!({"colwidth": [120]}))
+        ]}]});
+        assert_eq!(
+            loss(json!([table])),
+            Some("a difference at content.0.content.0.content.0".into())
+        );
+    }
+
     #[test]
     fn a_superscript_is_named() {
         let p = para(json!([{"type": "text", "text": "x"}]));

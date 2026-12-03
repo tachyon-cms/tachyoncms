@@ -48,6 +48,44 @@ fn lossy(r: &mut Rng, v: &mut Value) {
     }
 }
 
+/// Adds to `v` attributes that say only what Markdown reads back anyway: spans of 1, no
+/// column width, `newTab` false or null, no code language, and an unchecked task item
+/// with no `checked`.
+fn defaults(r: &mut Rng, v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(|x| defaults(r, x)),
+        Value::Object(o) => {
+            let options: &[(&str, Value)] = match o.get("type").and_then(Value::as_str) {
+                Some("tableCell" | "tableHeader") => &[
+                    ("colspan", json!(1)),
+                    ("rowspan", json!(1)),
+                    ("colwidth", Value::Null),
+                ],
+                Some("link") => &[("newTab", json!(false)), ("newTab", Value::Null)],
+                Some("codeBlock") => &[("language", Value::Null)],
+                _ => &[],
+            };
+            let add = (!options.is_empty()).then(|| options[r.n(options.len())].clone());
+            if let Some((k, x)) = add
+                && r.n(2) == 0
+            {
+                let attrs = o.entry("attrs").or_insert_with(|| json!({}));
+                if let Value::Object(a) = attrs {
+                    a.entry(k).or_insert(x);
+                }
+            }
+            if o.get("type").and_then(Value::as_str) == Some("taskItem")
+                && o["attrs"]["checked"] == false
+                && r.n(2) == 0
+            {
+                o.remove("attrs");
+            }
+            o.values_mut().for_each(|x| defaults(r, x));
+        }
+        _ => {}
+    }
+}
+
 #[test]
 fn markdown_loss_fuzz() {
     let kind = field().kind;
@@ -56,7 +94,15 @@ fn markdown_loss_fuzz() {
     for _ in 0..5_000 {
         let mut doc = json!({"type": "doc", "content": blocks(&mut r, In::Root, 0, 4)});
         lossy(&mut r, &mut doc);
-        let what = match markdown_round_trip_loss(&doc, &kind, &CTX, &id_of) {
+        let verdict = markdown_round_trip_loss(&doc, &kind, &CTX, &id_of);
+        let mut sprinkled = doc.clone();
+        defaults(&mut r, &mut sprinkled);
+        assert_eq!(
+            markdown_round_trip_loss(&sprinkled, &kind, &CTX, &id_of),
+            verdict,
+            "defaults changed the verdict: {sprinkled}"
+        );
+        let what = match verdict {
             None => {
                 let back = read_back(&to_markdown(&doc, &kind, &CTX), &kind)
                     .unwrap_or_else(|e| panic!("said lossless, but doesn't read back: {e:?}"));

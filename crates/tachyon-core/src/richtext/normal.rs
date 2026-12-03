@@ -23,9 +23,10 @@ pub(super) const ORDER: [&str; 6] = ["bold", "italic", "underline", "strike", "l
 
 /// `v` as Markdown gives it back: a line break in code text loses the code mark (R28);
 /// same-marked neighbours merge (R34); marks in one order (R37); a table cell is one
-/// paragraph, code blocks end lines with `\n`, `start: 1` and empty `fields` go, a
-/// table's first row is its header, and empty paragraphs go wherever a sibling sits
-/// beside them, a quote or item keeping one if that's all it holds (R39, R41). An upload
+/// paragraph, code blocks end lines with `\n`, `start: 1` and empty `fields` go, as do
+/// spans of 1, a null `colwidth` or `language`, a false or null `newTab` and empty
+/// `attrs`, a task item's missing `checked` is false, a table's first row is its header,
+/// and empty paragraphs go wherever a sibling sits beside them, a quote or item keeping one if that's all it holds (R39, R41). An upload
 /// node alone in a cell loses its fields (R39); among other blocks it's its text in `ctx`.
 /// An upload the caller can't read (R24) is kept as a block, and alone in a cell, less
 /// its fields; among other blocks in a cell it's dropped, `ctx` giving it no text.
@@ -70,12 +71,23 @@ pub fn markdown_normal(v: &Value, ctx: &RenderCtx) -> Value {
     {
         o.remove("fields");
     }
-    if kind == "orderedList"
-        && let Some(Value::Object(a)) = o.get_mut("attrs")
-    {
-        if a.get("start") == Some(&json!(1)) {
-            a.remove("start");
+    if kind == "taskItem" {
+        // An item with no `checked` reads back unchecked (W1-R42).
+        let checked = o.get("attrs").and_then(|a| a.get("checked")) == Some(&json!(true));
+        match o.get_mut("attrs") {
+            Some(Value::Object(a)) => drop(a.insert("checked".into(), checked.into())),
+            _ => drop(o.insert("attrs".into(), json!({ "checked": checked }))),
         }
+    }
+    if let Some(Value::Object(a)) = o.get_mut("attrs") {
+        // What's stored as sent but says only what Markdown reads back anyway.
+        a.retain(|k, v| !match (kind.as_str(), k.as_str()) {
+            ("orderedList", "start") => *v == json!(1),
+            ("tableCell" | "tableHeader", "colspan" | "rowspan") => *v == json!(1),
+            ("tableCell" | "tableHeader", "colwidth") | ("codeBlock", "language") => v.is_null(),
+            ("link", "newTab") => v.is_null() || *v == json!(false),
+            _ => false,
+        });
         if a.is_empty() {
             o.remove("attrs");
         }
