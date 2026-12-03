@@ -2708,6 +2708,105 @@ mod hash_walk {
         );
     }
 
+    /// Sessions of this test's database waiting on a lock.
+    async fn lock_waiters(pool: &PgPool) -> i64 {
+        count(
+            pool,
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .await
+    }
+
+    /// Holds document `id` and starts a walk, which reads its batch, hashes the file and
+    /// waits on the document to patch it. The hold, and the walk's ID.
+    async fn walk_held_at(
+        pool: &PgPool,
+        d: &Dirs,
+        id: &str,
+    ) -> (sqlx::Transaction<'static, sqlx::Postgres>, Uuid, PgPool) {
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM documents WHERE id = $1::uuid FOR UPDATE")
+            .bind(id)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let w = worker(pool, d).await;
+        let job = walk(pool).await;
+        until("the walk waits", async || lock_waiters(pool).await >= 1).await;
+        (hold, job, w)
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_file_hashed_after_the_batch_was_read_keeps_its_hashes(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (id, file) = posted(&app, &pool, "a.png", 3, true).await;
+        unhash(&pool, file).await;
+        let (mut hold, job, _w) = walk_held_at(&pool, &d, &id).await;
+        // Hashed by something else between the batch and the lock.
+        sqlx::query("UPDATE files SET sha256 = 'sent', stored_sha256 = 'kept' WHERE id = $1")
+            .bind(file)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        hold.commit().await.unwrap();
+        walked(&pool, job).await;
+        let row = files::get(&pool, file).await.unwrap();
+        assert_eq!(row.sha256.as_deref(), Some("sent"));
+        assert_eq!(row.stored_sha256.as_deref(), Some("kept"));
+        assert!(
+            copies(&pool, file)
+                .await
+                .iter()
+                .all(|c| c.get("sha256").is_none())
+        );
+    }
+
+    /// A document taking the file after the walk locked its holders and before it locked the
+    /// file: `Moved`. A real version restore can't be placed in that window without a pause
+    /// in the job, so a plain write stands in for it: the walk is held on the one holder
+    /// (its holder set read), and the other document takes the file meanwhile.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_moved_file_rolls_back_without_deadlock_and_is_hashed_next_walk(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (id, file) = posted(&app, &pool, "a.png", 3, true).await;
+        let (other, _) = posted(&app, &pool, "b.png", 4, false).await;
+        unhash(&pool, file).await;
+        let (hold, job, _w) = walk_held_at(&pool, &d, &id).await;
+        sqlx::query(
+            "UPDATE documents SET draft_file = $2, draft = draft - 'sha256' - 'storedSha256'
+             WHERE id = $1::uuid",
+        )
+        .bind(&other)
+        .bind(file)
+        .execute(&pool)
+        .await
+        .unwrap();
+        hold.commit().await.unwrap();
+        walked(&pool, job).await;
+        let errors: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT last_error FROM jobs WHERE kind = 'hash_files'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(
+            errors.iter().flatten().all(|e| !e.contains("deadlock")),
+            "{errors:?}"
+        );
+        let row = files::get(&pool, file).await.unwrap();
+        assert_eq!((row.stored_sha256, row.hash_skipped_at), (None, None));
+        assert!(
+            copies(&pool, file)
+                .await
+                .iter()
+                .all(|c| c.get("sha256").is_none())
+        );
+        walk_now(&pool).await;
+        hashed_everywhere(&pool, file, &stored_hash(&pool, &d, file).await).await;
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_busy_file_rolls_back_without_deadlock_and_is_hashed_next_walk(pool: PgPool) {
         let d = dirs();

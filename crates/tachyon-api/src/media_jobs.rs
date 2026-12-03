@@ -245,7 +245,8 @@ const HASH_TRIES: i32 = 5;
 
 pub(crate) async fn run_hashes(state: &AppState, job: &Job) -> Result<(), JobError> {
     let after = cursor(job)?;
-    // What the walk did before this batch, for the line it logs when it ends.
+    // What the walk did before this batch, for the line it logs when it ends. A lower bound:
+    // what a run hashed before it failed and was retried is out of the batch, and uncounted.
     let so_far = |k: &str| job.payload.get(k).and_then(Value::as_i64).unwrap_or(0);
     let (mut hashed, mut skipped) = (so_far("hashed"), so_far("skipped"));
     let batch = files::hashes_after(&state.pool, after, HASH_BATCH)
@@ -273,6 +274,10 @@ pub(crate) async fn run_hashes(state: &AppState, job: &Job) -> Result<(), JobErr
             .await
             .map_err(retry)?
         {
+            // Hashed since the batch was read (a new upload's hashes, say): kept as they are.
+            SizeLock::Live { file, .. } if file.stored_sha256.is_some() => {
+                tx.commit().await.map_err(retry)?
+            }
             SizeLock::Live { .. } => {
                 files::fill_hashes_in(&mut tx, f.id, &hex)
                     .await
