@@ -257,6 +257,9 @@ pub fn read_document(
         // in an upload collection a slug field is just a field (spec D5, M7)
         && let Some(field) = remote.schema.slug_field()
     {
+        // An id-shaped name is how pull names a document with no slug (or one it can't
+        // write): it's never the slug. The file's slug field, or null, says what is.
+        let by_id = Uuid::try_parse(stem).is_ok();
         match input.fields.get(&field.name) {
             Some(Value::String(s)) if is_slug(s) => input.slug = Some(s.clone()),
             Some(Value::String(s)) => {
@@ -266,6 +269,7 @@ pub fn read_document(
                     false => format!("{} isn't a slug; try {fix}", q(s)),
                 });
             }
+            Some(Value::Null) if by_id => {}
             Some(Value::Null) => errors.push(format!(
                 "`{0}` can't be cleared: it names the document; remove `{0}:` to use the file name",
                 field.name
@@ -274,6 +278,12 @@ pub fn read_document(
                 "`{}` is a slug: write it as text, like hello-world",
                 field.name
             )),
+            None if by_id && input.id.is_none() => errors.push(format!(
+                "{} is an id, not a slug; set {}: or id:",
+                q(on_disk),
+                field.name
+            )),
+            None if by_id => {}
             None if is_slug(stem) => {
                 input.slug = Some(stem.into());
                 input.slug_from_name = true;
@@ -945,6 +955,32 @@ pub(super) mod tests {
         let input = read("docs", "docs/intro.md", "").unwrap();
         assert_eq!(input.slug.as_deref(), Some("intro"));
         assert!(input.fields.is_empty());
+    }
+
+    #[test]
+    fn an_id_shaped_name_is_never_the_slug() {
+        let file = format!("posts/{ID}.json");
+        // Pulled with no slug: matched by `id`, nothing sent for the slug.
+        for src in [
+            format!(r#"{{"id": "{ID}"}}"#),
+            format!(r#"{{"id": "{ID}", "slug": null}}"#),
+        ] {
+            let input = read("posts", &file, &src).unwrap();
+            assert_eq!((&input.slug, input.slug_from_name), (&None, false), "{src}");
+            let sent = src.contains("null").then_some(&Value::Null);
+            assert_eq!(input.fields.get("slug"), sent, "{src}");
+        }
+        // Its slug field wins.
+        let src = format!(r#"{{"id": "{ID}", "slug": "con"}}"#);
+        assert_eq!(
+            read("posts", &file, &src).unwrap().slug.as_deref(),
+            Some("con")
+        );
+        // With no `id` either, nothing could find it again.
+        assert_eq!(
+            fails("posts", &file, "{}"),
+            [format!("`{ID}` is an id, not a slug; set slug: or id:")]
+        );
     }
 
     #[test]

@@ -2975,7 +2975,7 @@ mod pull_json {
     /// `site`, plus `pages` (drafts, with groups, arrays, blocks, links and rich text) and
     /// a `banner` global with drafts, seeded with drafts, published documents, documents
     /// whose draft differs from their published copy, and one named by its id.
-    async fn seeded(pool: PgPool) -> (u16, support::Admin, String, String) {
+    async fn seeded(pool: PgPool) -> (u16, support::Admin, String, [String; 2]) {
         let (port, admin, key) = site(pool).await;
         support::apply_schema(
             &admin,
@@ -3031,6 +3031,9 @@ mod pull_json {
         // A device name: written by its id.
         let con = create(&admin, "posts", json!({"title": "Con", "slug": "con"})).await;
         publish(&admin, "posts", &con).await;
+        // No slug at all: written by its id too, and pushed back by it.
+        let nameless = create(&admin, "posts", json!({"title": "Nameless", "slug": null})).await;
+        publish(&admin, "posts", &nameless).await;
         let rich = json!({
             "title": "Rich", "slug": "rich", "people": [ann, bob],
             "body": {"format": "markdown", "value": "## Head\n\nSee [Ann](doc:authors/ann).\n\n- one\n- two\n"},
@@ -3053,7 +3056,7 @@ mod pull_json {
         patch(&admin, "/api/globals/banner", json!({"text": "Live"})).await;
         publish(&admin, "banner", "").await;
         patch(&admin, "/api/globals/banner", json!({"text": "Draft"})).await;
-        (port, admin, key, con)
+        (port, admin, key, [con, nameless])
     }
 
     /// A push of `dir` that writes nothing: every line `=`, no row or stamp changed.
@@ -3083,12 +3086,13 @@ mod pull_json {
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_pulled_folder_pushed_again_writes_nothing(pool: PgPool) {
-        let (port, admin, key, con) = seeded(pool.clone()).await;
+        let (port, admin, key, [con, nameless]) = seeded(pool.clone()).await;
         let dir = tempfile::tempdir().unwrap();
         let run = pull(port, &key, dir.path(), &["--globals"]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
         assert!(run.stderr.is_empty(), "{run:?}");
         let con_file = format!("posts/{con}.json");
+        let nameless_file = format!("posts/{nameless}.json");
         let mut want = vec![
             "authors/ann.json",
             "authors/bob.json",
@@ -3099,16 +3103,19 @@ mod pull_json {
             "posts/edited.json",
             "posts/live.json",
             &con_file,
+            &nameless_file,
         ];
         want.sort();
         assert_eq!(files(dir.path()), want, "{run:?}");
         assert_eq!(
             run.lines().last(),
-            Some(&"pulled 9: 9 written, 0 failed"),
+            Some(&"pulled 10: 10 written, 0 failed"),
             "{run:?}"
         );
         // The id fallback carries its slug, or push would read the id as one.
         assert_eq!(read(dir.path(), &con_file)["slug"], "con");
+        let slug = read(dir.path(), &nameless_file).get("slug").cloned();
+        assert!(slug.as_ref().is_none_or(Value::is_null), "{slug:?}");
 
         unchanged(&pool, port, &key, dir.path(), &[]).await;
         let publisher = support::user_key(&admin, "editor", &["*:write", "*:publish"]).await;
@@ -3146,7 +3153,7 @@ mod pull_json {
         assert_eq!(edited["title"], "New");
         // Whole, nulls included, and no built-ins.
         assert_eq!(edited["_published"]["title"], "Old");
-        assert_eq!(edited["_published"]["summary"], Value::Null);
+        assert_eq!(edited["_published"].get("summary"), Some(&Value::Null));
         for k in ["createdAt", "updatedAt", "publishedAt", "id", "_status"] {
             assert!(edited["_published"].get(k).is_none(), "{k}: {edited}");
         }
@@ -3188,6 +3195,7 @@ mod pull_json {
         let user = read(dir.path(), &users[0]);
         // Its schema fields: no password, hash or session travels.
         assert_eq!(user["name"], "Ada", "{user}");
+        assert_eq!(user["email"], "admin@example.com", "{user}");
         let text = std::fs::read_to_string(dir.path().join(&users[0])).unwrap();
         assert!(
             !text.contains("password") && !text.contains("hash"),

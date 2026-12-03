@@ -816,8 +816,8 @@ mod tests {
                 format!("{:x}\r\n", 1 << 20).into_bytes(),
                 vec![b' '; 1 << 20],
             ];
-            // Endless: the client must stop reading on its own.
-            loop {
+            // 20 MiB with no length: the client must stop at the cap on its own.
+            for _ in 0..20 {
                 for part in &chunk {
                     if sock.write_all(part).await.is_err() {
                         return;
@@ -827,6 +827,7 @@ mod tests {
                     return;
                 }
             }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
         });
         let base = server_url(&format!("http://{addr}")).unwrap();
         assert!(matches!(

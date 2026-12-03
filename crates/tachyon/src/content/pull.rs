@@ -399,9 +399,16 @@ fn input<'a>(schema: &'a CollectionSchema, doc: &Map<String, Value>) -> Vec<(&'a
     };
     let fields = schema.data().iter();
     let fields = fields.filter(|f| !(upload && SERVER_SET.contains(&f.name.as_str())));
-    fields
+    let mut out: Vec<(&str, Value)> = fields
         .filter_map(|f| Some((f.name.as_str(), o.remove(&f.name)?)))
-        .collect()
+        .collect();
+    // A user's email is an auth built-in, not a schema field; the copy keeps it.
+    if schema.slug == "users"
+        && let Some(email) = o.remove("email")
+    {
+        out.insert(0, ("email", email));
+    }
+    out
 }
 
 /// The `.json` file of document `id` (spec D10): `id`, `_status` where the collection has
