@@ -20,7 +20,7 @@ tachyon-core.workspace = true
 tachyon-db.workspace = true
 tachyon-media.workspace = true
 uuid.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
 tracing.workspace = true
 url.workspace = true
 tracing-subscriber.workspace = true

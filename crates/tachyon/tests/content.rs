@@ -3547,3 +3547,184 @@ mod pull_twins {
         admin.close().await;
     }
 }
+
+mod pull_files {
+    use super::*;
+
+    /// Uploads `bytes` as `name` to `c` with `data`, as `key`: the document. `at` is
+    /// `POST api/<c>` or, with an id, `PATCH api/<c>/<id>`.
+    async fn upload(
+        port: u16,
+        key: &str,
+        method: Method,
+        at: &str,
+        name: &str,
+        bytes: &[u8],
+        data: Value,
+    ) -> Value {
+        let file = reqwest::multipart::Part::bytes(bytes.to_vec()).file_name(name.to_owned());
+        let form = reqwest::multipart::Form::new()
+            .part("file", file)
+            .text("_data", data.to_string());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let res = (http.request(method, format!("http://127.0.0.1:{port}{at}")))
+            .bearer_auth(key)
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        let status = res.status();
+        let v: Value = res.json().await.unwrap();
+        assert!(status.is_success(), "{at}: {status} {v}");
+        v.get("doc").cloned().unwrap_or(v)
+    }
+
+    fn read(dir: &Path, rel: &str) -> Vec<u8> {
+        std::fs::read(dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn files_without_compound_index_send_no_id_and_with_it_send_id(pool: PgPool) {
+        let (port, admin) = support::serve(pool).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]}),
+        )
+        .await;
+        // Filenames unique per `alt`: two documents may share one.
+        support::apply_schema(
+            &admin,
+            json!({"slug": "album", "upload": {"filenameCompoundIndex": ["filename", "alt"]},
+                "fields": [{"name": "alt", "type": "text"}]}),
+        )
+        .await;
+        let key = support::key(&admin, &["*:write"]).await;
+        let post = |c: &str| format!("/api/{c}");
+        for (name, bytes) in [("a.txt", "first"), ("b.txt", "second")] {
+            let alt = json!({"alt": name});
+            upload(
+                port,
+                &key,
+                Method::POST,
+                &post("media"),
+                name,
+                bytes.as_bytes(),
+                alt,
+            )
+            .await;
+        }
+        let one = upload(
+            port,
+            &key,
+            Method::POST,
+            &post("album"),
+            "card.txt",
+            b"one",
+            json!({"alt": "one"}),
+        )
+        .await;
+        let two = upload(
+            port,
+            &key,
+            Method::POST,
+            &post("album"),
+            "card.txt",
+            b"two",
+            json!({"alt": "two"}),
+        )
+        .await;
+        assert_eq!(one["filename"], "card.txt", "{one}");
+        assert_eq!(two["filename"], "card.txt", "{two}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(
+            port,
+            &key,
+            dir.path(),
+            &["--files", "--collection", "media", "--collection", "album"],
+        )
+        .await;
+
+        // `?id=` where there's no compound index is a 400: none was sent.
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(read(dir.path(), "media/a.txt"), b"first");
+        assert_eq!(read(dir.path(), "media/b.txt"), b"second");
+        // The name alone would pick one document's file for both: each came by its id.
+        let (first, second) = (one["id"].as_str().unwrap(), two["id"].as_str().unwrap());
+        let by_name = read(dir.path(), "album/card.txt");
+        let by_id = |id: &str| read(dir.path(), &format!("album/{id}.txt"));
+        match by_name.as_slice() {
+            b"one" => assert_eq!(by_id(second), b"two"),
+            b"two" => assert_eq!(by_id(first), b"one"),
+            other => panic!("{}", String::from_utf8_lossy(other)),
+        }
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_replaced_unpublished_image_pulls_the_drafts_bytes(pool: PgPool) {
+        let (port, admin) = support::serve(pool).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "media", "upload": true, "versions": {"drafts": true},
+                "fields": [{"name": "alt", "type": "text"}]}),
+        )
+        .await;
+        let key = support::key(&admin, &["*:write"]).await;
+        let (old, new) = (
+            tachyon_media::fixtures::gif(2, 2, 1),
+            tachyon_media::fixtures::gif(3, 3, 1),
+        );
+        let doc = upload(
+            port,
+            &key,
+            Method::POST,
+            "/api/media",
+            "card.gif",
+            &old,
+            json!({"alt": "A card"}),
+        )
+        .await;
+        let id = doc["id"].as_str().unwrap().to_owned();
+        let (status, res) = admin
+            .send(Method::POST, &format!("/api/media/{id}/publish"), None)
+            .await;
+        assert_eq!(status, 200, "{res}");
+        // An editor replaces the file and doesn't publish.
+        let draft = upload(
+            port,
+            &key,
+            Method::PATCH,
+            &format!("/api/media/{id}"),
+            "card.gif",
+            &new,
+            json!({}),
+        )
+        .await;
+        let name = draft["filename"].as_str().unwrap().to_owned();
+
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(
+            port,
+            &key,
+            dir.path(),
+            &["--files", "--collection", "media"],
+        )
+        .await;
+
+        assert_eq!(run.code, Some(0), "{run:?}");
+        // The bytes as stored, which the server may have cleaned: the draft's, not the
+        // published copy's.
+        let pulled = tachyon_media::sha256_hex(&read(dir.path(), &format!("media/{name}")));
+        assert_eq!(pulled, draft["storedSha256"].as_str().unwrap());
+        assert_ne!(draft["storedSha256"], doc["storedSha256"]);
+        assert_eq!(
+            run.stderr,
+            format!(
+                "! media/{name}: its published file differs from the draft's and isn't pulled; \
+                 _published can't restore it on another server\n"
+            )
+        );
+        admin.close().await;
+    }
+}

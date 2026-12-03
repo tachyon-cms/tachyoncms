@@ -5,10 +5,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 pub use reqwest::Method;
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, LOCATION, RETRY_AFTER};
 use reqwest::{StatusCode, redirect};
 use serde_json::Value;
 use tachyon_core::net::is_public_addr;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use url::{Host, Url};
 
 /// Flattened into every client command. The key has no flag: it comes from `TACHYON_API_KEY`
@@ -89,7 +90,6 @@ pub trait Resolver {
 }
 
 /// The system's resolver.
-#[allow(dead_code)] // the download (step 12) uses it
 pub struct SystemResolver;
 
 impl Resolver for SystemResolver {
@@ -99,7 +99,6 @@ impl Resolver for SystemResolver {
 }
 
 /// Where a download may follow a redirect to, and every address its connection is pinned to.
-#[allow(dead_code)] // the download (step 12) reads it
 pub struct Target {
     pub url: Url,
     pub addrs: Vec<SocketAddr>,
@@ -110,7 +109,6 @@ pub struct Target {
 /// every other target must be `https` and every address it is or resolves to must be public.
 /// `localhost` and `*.localhost` (any case, trailing dot too) are never sent to `resolver`: from
 /// any other server they're refused. No setting relaxes this.
-#[allow(dead_code)] // the download (step 12) uses it
 pub async fn redirect_target(
     server: &Url,
     location: &str,
@@ -264,8 +262,11 @@ pub struct Client {
     /// Uploads and downloads: no total, 60 s idle.
     #[allow(dead_code)] // read by `request`, which image uploads (step 10) call
     long: reqwest::Client,
-    /// For a download's first request, which a later step sends without the default header,
-    /// and to hide the key in a server's words.
+    /// Downloads (spec D10): no default headers, so the key goes only where it's set.
+    fetch: reqwest::Client,
+    /// The key's header, for a download's first request.
+    auth: HeaderValue,
+    /// To hide the key in a server's words.
     key: String,
 }
 
@@ -301,10 +302,11 @@ pub fn connect(base: Url, key: &str) -> Result<Client, Fatal> {
     let mut auth = HeaderValue::from_str(&format!("Bearer {key}"))
         .map_err(|_| Fatal("TACHYON_API_KEY has characters a request header can't carry".into()))?;
     auth.set_sensitive(true);
-    let headers = HeaderMap::from_iter([(AUTHORIZATION, auth)]);
-    let build = |timeouts: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder| {
+    let headers = HeaderMap::from_iter([(AUTHORIZATION, auth.clone())]);
+    let build = |headers: HeaderMap,
+                 timeouts: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder| {
         let mut b = reqwest::Client::builder()
-            .default_headers(headers.clone())
+            .default_headers(headers)
             .redirect(redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10));
         if loopback {
@@ -320,8 +322,12 @@ pub fn connect(base: Url, key: &str) -> Result<Client, Fatal> {
             .map_err(|e| Fatal(format!("couldn't set up the HTTP client: {e}")))
     };
     Ok(Client {
-        api: build(|b| b.timeout(Duration::from_secs(120)))?,
-        long: build(|b| b.read_timeout(Duration::from_secs(60)))?,
+        api: build(headers.clone(), |b| b.timeout(Duration::from_secs(120)))?,
+        long: build(headers, |b| b.read_timeout(Duration::from_secs(60)))?,
+        fetch: build(HeaderMap::new(), |b| {
+            b.read_timeout(Duration::from_secs(60))
+        })?,
+        auth,
         base,
         loopback,
         key: key.to_owned(),
@@ -472,6 +478,69 @@ impl Client {
         }
     }
 
+    /// Streams the file at `path` (spec D10, D14) into `to`, flushed: its SHA-256 in hex.
+    /// The key goes on this request only. A 302 is followed once, to a target
+    /// [`redirect_target`] allows, on a connection pinned to its addresses, with no key and
+    /// no cookie; any other 3xx, or a second one, fails. Past `cap` bytes it stops, and the
+    /// caller deletes what `to` got. No total time limit: 60 s without a byte fails it.
+    pub async fn download(
+        &self,
+        path: &str,
+        cap: u64,
+        to: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<String, String> {
+        let url = api_url(&self.base, path).map_err(|Fatal(why)| why)?;
+        let route = path.split('?').next().unwrap_or_default();
+        let req = self.fetch.get(url).header(AUTHORIZATION, self.auth.clone());
+        let res =
+            (req.send().await).map_err(|e| format!("GET /{route} failed: {}", innermost(&e)))?;
+        let status = res.status();
+        let res = if status == StatusCode::FOUND {
+            let location = res.headers().get(LOCATION).map(|v| v.as_bytes());
+            let location = String::from_utf8_lossy(location.unwrap_or_default()).into_owned();
+            let refused = |_| {
+                format!(
+                    "the server sent the download elsewhere ({}); refused",
+                    self.their_words(&location)
+                )
+            };
+            let target =
+                (redirect_target(&self.base, &location, &SystemResolver).await).map_err(refused)?;
+            let res = (pinned(&target)?.get(target.url).send().await)
+                .map_err(|e| format!("the download link failed: {}", innermost(&e)))?;
+            match res.status() {
+                s if s.is_redirection() => {
+                    return Err("the download link sent it elsewhere again; not followed".into());
+                }
+                s if !s.is_success() => {
+                    return Err(format!("the download link answered {}", s.as_u16()));
+                }
+                _ => res,
+            }
+        } else if status.is_redirection() {
+            return Err(format!(
+                "GET /{route} answered {}; only a 302 is followed",
+                status.as_u16()
+            ));
+        } else if !status.is_success() {
+            let body = self.capped(res).await.unwrap_or_default();
+            let body = serde_json::from_slice(&body)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+            let why = (body["detail"].as_str().or(body["title"].as_str()))
+                .or(body.as_str())
+                .filter(|w| !w.is_empty());
+            return Err(format!(
+                "GET /{route} answered {}{}",
+                status.as_u16(),
+                why.map(|w| format!(": {}", self.their_words(w)))
+                    .unwrap_or_default()
+            ));
+        } else {
+            res
+        };
+        save(res, cap, to).await
+    }
+
     /// "couldn't reach <server>: <reason>", the reason being the innermost cause.
     fn unreachable(&self, e: &reqwest::Error) -> Fatal {
         Fatal(format!(
@@ -480,6 +549,48 @@ impl Client {
             innermost(e)
         ))
     }
+}
+
+/// A client for one download link: pinned to `target`'s checked addresses, so no DNS answer
+/// can move it, with no key, no cookie and no redirects. A loopback target bypasses any
+/// proxy, which would otherwise reach it from elsewhere.
+fn pinned(target: &Target) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .redirect(redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60));
+    // An IP literal is connected to as it is: `redirect_target` judged that address.
+    if let Some(Host::Domain(name)) = target.url.host() {
+        b = b.resolve_to_addrs(name, &target.addrs);
+    }
+    if target.addrs.iter().all(|a| a.ip().is_loopback()) {
+        b = b.no_proxy();
+    }
+    b.build()
+        .map_err(|e| format!("couldn't set up the HTTP client: {e}"))
+}
+
+/// Writes `res`'s body to `to`, hashing it: past `cap` bytes, it stops.
+async fn save(
+    mut res: reqwest::Response,
+    cap: u64,
+    to: &mut (impl AsyncWrite + Unpin),
+) -> Result<String, String> {
+    let mut hash = tachyon_media::Hasher::default();
+    let mut got = 0u64;
+    let wrote = |e: std::io::Error| format!("couldn't write it: {e}");
+    while let Some(chunk) =
+        (res.chunk().await).map_err(|e| format!("the download stopped: {}", innermost(&e)))?
+    {
+        got += chunk.len() as u64;
+        if got > cap {
+            return Err(format!("the server sent more than {cap} bytes"));
+        }
+        hash.update(&chunk);
+        to.write_all(&chunk).await.map_err(wrote)?;
+    }
+    to.flush().await.map_err(wrote)?;
+    Ok(hash.finish())
 }
 
 /// The innermost cause of `e`, which names what went wrong without reqwest's wrapping.

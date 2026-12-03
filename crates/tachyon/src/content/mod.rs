@@ -7,7 +7,6 @@ pub mod front_matter;
 #[cfg(test)]
 mod front_matter_fuzz;
 pub mod out;
-#[allow(dead_code)] // upload names are for pull --files (step 12)
 pub mod paths;
 #[cfg(test)]
 mod paths_fuzz;
