@@ -686,8 +686,10 @@ async fn a_second_hash_files_insert_violates_jobs_one_pending(pool: PgPool) {
     assert_eq!(hash_walks(&pool).await.len(), 1);
 }
 
-/// The last migration before `retired_ids`.
+/// The last migration before `retired_ids` and its trigger.
 const BEFORE_RETIRED: i64 = 20261203000000;
+/// The trigger's migration, the last before the seed.
+const BEFORE_SEED: i64 = 20261203000100;
 
 async fn retired(pool: &PgPool) -> Vec<Uuid> {
     sqlx::query_scalar("SELECT id FROM retired_ids ORDER BY id")
@@ -741,7 +743,7 @@ async fn the_seed_retires_a_user_removed_before_the_trigger(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn ids_only_in_files_issued_to_and_jobs_created_by_are_seeded(pool: PgPool) {
-    MIGRATOR.run_to(BEFORE_RETIRED, &pool).await.unwrap();
+    MIGRATOR.run_to(BEFORE_SEED, &pool).await.unwrap();
     let media = insert_collection(
         &pool,
         json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]}),
@@ -778,7 +780,7 @@ async fn ids_only_in_files_issued_to_and_jobs_created_by_are_seeded(pool: PgPool
 
 #[sqlx::test(migrations = false)]
 async fn the_seed_reads_versions_login_failures_and_share_links(pool: PgPool) {
-    MIGRATOR.run_to(BEFORE_RETIRED, &pool).await.unwrap();
+    MIGRATOR.run_to(BEFORE_SEED, &pool).await.unwrap();
     let posts = insert_collection(
         &pool,
         json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]}),
@@ -823,4 +825,32 @@ async fn the_seed_reads_versions_login_failures_and_share_links(pool: PgPool) {
         retired(&pool).await,
         sorted([editor, locked, minter, shared])
     );
+}
+
+/// A user deleted after the trigger exists and before the seed runs, whose id a post still
+/// names: the trigger retires it, and the seed, finding it too, skips it.
+#[sqlx::test(migrations = false)]
+async fn a_delete_between_the_trigger_and_the_seed_is_retired_once(pool: PgPool) {
+    MIGRATOR.run_to(BEFORE_SEED, &pool).await.unwrap();
+    let users = insert_collection(
+        &pool,
+        json!({"slug": "users", "fields": [{"name": "name", "type": "text"}]}),
+    )
+    .await;
+    let ada = insert_doc(&pool, users, json!({"name": "Ada"}), false).await;
+    let post = insert_doc(&pool, users, json!({"name": "Bob"}), false).await;
+    sqlx::query("UPDATE documents SET created_by = $1 WHERE id = $2")
+        .bind(ada)
+        .bind(post)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM documents WHERE id = $1")
+        .bind(ada)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(retired(&pool).await, [ada]);
+    MIGRATOR.run(&pool).await.unwrap();
+    assert_eq!(retired(&pool).await, [ada]);
 }
