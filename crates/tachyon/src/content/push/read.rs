@@ -170,6 +170,39 @@ pub fn read_document(
         &mut errors,
     );
 
+    // The published copy pull writes: read as the top level is, its links by id.
+    if let Some(published) = &mut input.published {
+        if !remote.schema.drafts() {
+            errors.push(format!("`_published`: {name} has no drafts"));
+        }
+        for k in published.keys() {
+            let at = q(&format!("_published.{k}"));
+            match readable(k) {
+                Some(_) => {}
+                None if remote.schema.data().iter().any(|f| &f.name == k) => {
+                    errors.push(format!("the key can't read {at}"))
+                }
+                None => errors.push(format!("{at} isn't a field of {name} this key can see")),
+            }
+        }
+        let mut refs = Vec::new();
+        walk(
+            remote.schema.data(),
+            published,
+            ("_published", ""),
+            (&remote.access, name),
+            &mut refs,
+            &mut errors,
+        );
+        for r in refs {
+            let at = r.at.trim_end_matches(".value");
+            errors.push(format!(
+                "{}: `_published` links by id, as pull writes it",
+                q(at)
+            ));
+        }
+    }
+
     if !body.trim().is_empty() {
         let rich: Vec<&Field> = remote
             .schema
@@ -680,7 +713,7 @@ pub(super) mod tests {
     fn site() -> Site {
         let read = json!({"read": true});
         let mut collections = BTreeMap::new();
-        let posts = json!({"slug": "posts", "fields": [
+        let posts = json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
             {"name": "title", "type": "text"},
             {"name": "slug", "type": "slug"},
             {"name": "author", "type": "relationship", "relationTo": "authors"},
@@ -1086,6 +1119,47 @@ pub(super) mod tests {
             &format!("---\ncover: media:media/{ID}\n---\n"),
         );
         assert_eq!(input.unwrap().fields["cover"], ID);
+    }
+
+    /// `_published` is read as the top level is: every key checked at any depth, values
+    /// read by their fields; links by id only, as pull writes them.
+    #[test]
+    fn published_is_checked_like_the_top_level() {
+        let src = format!(
+            r#"{{"title": "Hi", "_published": {{"title": "Old", "cover": "media:{ID}"}}}}"#
+        );
+        let input = read("posts", "posts/a.json", &src).unwrap();
+        assert_eq!(
+            input.published,
+            Some(
+                json!({"title": "Old", "cover": ID})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+        );
+
+        let src = r#"{"_published": {"id": "x", "seo": {"nope": 1}, "sections": [{"text": "a", "bad": 2}], "author": "ann"}}"#;
+        assert_eq!(
+            fails("posts", "posts/a.json", src),
+            [
+                "`_published.id` isn't a field of posts this key can see",
+                "`_published.seo.nope` isn't a field of posts this key can see",
+                "`_published.sections.0.bad` isn't a field of posts this key can see",
+                "`_published.author`: `_published` links by id, as pull writes it",
+            ]
+        );
+        assert_eq!(
+            fails(
+                "notes",
+                "notes/a.json",
+                r#"{"_published": {"secret": "s"}}"#
+            ),
+            [
+                "`_published`: notes has no drafts",
+                "the key can't read `_published.secret`"
+            ]
+        );
     }
 
     #[test]

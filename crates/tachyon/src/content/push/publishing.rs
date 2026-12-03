@@ -130,6 +130,25 @@ pub async fn publish_one(
     }
 }
 
+/// The published copy of the document at `c` (as [`publish_one`] takes it), if it has one;
+/// `Err` is the file's failure.
+pub async fn live(
+    client: &Client,
+    c: &str,
+    id: Uuid,
+) -> Result<Result<Option<Map<String, Value>>, String>, Fatal> {
+    let path = match c.strip_prefix("globals/") {
+        Some(slug) => format!("api/globals/{}?depth=0&draft=false", client::segment(slug)?),
+        None => format!("api/{}/{id}?depth=0&draft=false", client::segment(c)?),
+    };
+    match find(client, &path).await {
+        Ok(Some(Value::Object(doc))) => Ok(Ok(Some(doc))),
+        Ok(_) => Ok(Ok(None)),
+        Err(Why::Stop(f)) => Err(f),
+        Err(Why::File(why)) => Ok(Err(why)),
+    }
+}
+
 /// When a publish of the document at `c` (as [`publish_one`] takes it) is scheduled: an
 /// editor's schedule wins over CI (spec m5). A key that can't read the schedule sees none.
 pub async fn scheduled(client: &Client, c: &str, id: Uuid) -> Result<Option<String>, Fatal> {

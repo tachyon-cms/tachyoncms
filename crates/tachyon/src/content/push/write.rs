@@ -2,9 +2,6 @@
 
 use super::*;
 
-/// What a `.json` file's `_published` gets until `--publish` reads it.
-pub(super) const PUBLISHED: &str = "`_published` is read in a later release; push writes drafts";
-
 /// A 409 on a create with the file's id, where nothing else can find the document.
 pub(super) const TAKEN: &str =
     "that id is taken here (in use, trashed or deleted); give the file a new id or remove it";
@@ -120,7 +117,6 @@ pub async fn run(
                     }
                 };
                 match read_document(site, &collection, &path, &src) {
-                    Ok(input) if input.published.is_some() => out.fail(&file, &[PUBLISHED.into()]),
                     Ok(input) => inputs.push(input),
                     Err(errors) => out.fail(&file, &errors),
                 }
@@ -374,11 +370,16 @@ pub async fn run(
             match job {
                 Job::Doc(Matched::Existing {
                     id,
-                    stored,
+                    mut stored,
                     said,
                     updated_at,
                     ..
                 }) => {
+                    // `_published` first: the top level is then written over it (spec D11).
+                    let before = stored.clone();
+                    if let Some(now) = w.restore(input, &id.to_string(), false).await? {
+                        stored = now;
+                    }
                     // Renames linking each other, or a new document that waits on this one:
                     // rich text naming a slug not given yet, and any link to a document not
                     // made yet, are written after, in a PATCH of just those fields.
@@ -418,7 +419,7 @@ pub async fn run(
                         // A global never saved was made by this PATCH.
                         let new = id.is_nil();
                         let id = answer["id"].as_str().map_or(id.to_string(), str::to_owned);
-                        w.publish(input, &id, at, was, new).await?;
+                        w.publish(input, &id, at, was, new, Some(&before)).await?;
                     }
                     if let Some(k) = k.filter(|k| renaming.contains(k)) {
                         match made {
@@ -434,7 +435,9 @@ pub async fn run(
                             done.extend(k);
                             let (id, at) = (doc["id"].as_str(), doc["updatedAt"].as_str());
                             let (id, at) = (id.unwrap_or_default(), at.unwrap_or_default());
-                            w.publish(input, id, at, &doc["publishedAt"], true).await?;
+                            w.restore(input, id, true).await?;
+                            w.publish(input, id, at, &doc["publishedAt"], true, None)
+                                .await?;
                         }
                         Made::Without { id, fields, said } => {
                             done.extend(k);
@@ -461,7 +464,10 @@ pub async fn run(
                     let created = diff.is_none();
                     if let Some(doc) = w.links(input, &id, &fields, said, diff).await? {
                         let at = doc["updatedAt"].as_str().unwrap_or_default();
-                        w.publish(input, &id, at, &doc["publishedAt"], created)
+                        if created {
+                            w.restore(input, &id, true).await?;
+                        }
+                        w.publish(input, &id, at, &doc["publishedAt"], created, None)
                             .await?;
                     }
                 }
@@ -812,10 +818,22 @@ impl Writer<'_> {
         Ok(Some(doc))
     }
 
+    /// The collection and id [`publish_one`] takes for the document `id` of `input`.
+    fn target(&self, input: &Input, id: &str) -> (String, Uuid) {
+        match input.collection.as_str() {
+            "globals" => (
+                format!("globals/{}", self.remote(input).schema.slug),
+                Uuid::nil(),
+            ),
+            c => (c.to_owned(), Uuid::try_parse(id).unwrap_or_default()),
+        }
+    }
+
     /// With `--publish`, publishes the document `id` of `input`, just written (or found
     /// unchanged) with `updated_at`, and published at `published_at` then; one `created`
     /// this run is publishable outright, so it's sent without `onlyFields` (spec D13).
-    /// Collections without drafts are live already.
+    /// Collections without drafts are live already, and a file with `_published` says
+    /// what's live itself. A dry run forecasts from `draft`, the draft as read.
     async fn publish(
         &mut self,
         input: &Input,
@@ -823,9 +841,10 @@ impl Writer<'_> {
         updated_at: &str,
         published_at: &Value,
         created: bool,
+        draft: Option<&Map<String, Value>>,
     ) -> Result<(), Fatal> {
         let r = self.remote(input);
-        if !self.publish || self.dry_run || !r.schema.drafts() {
+        if !self.publish || !r.schema.drafts() || input.published.is_some() {
             return Ok(());
         }
         if self.scope_lost {
@@ -833,10 +852,7 @@ impl Writer<'_> {
             return Ok(());
         }
         let name = name(input, id);
-        let (c, id) = match input.collection.as_str() {
-            "globals" => (format!("globals/{}", r.schema.slug), Uuid::nil()),
-            c => (c.to_owned(), Uuid::try_parse(id).unwrap_or_default()),
-        };
+        let (c, id) = self.target(input, id);
         let skip = match input.status {
             Some(Status::Draft) => Some("not published; its file says `_status: draft`".into()),
             _ if created => None,
@@ -845,6 +861,7 @@ impl Writer<'_> {
         };
         let done = match skip {
             Some(why) => Published::Skipped(why),
+            None if self.dry_run => self.forecast(input, &c, id, created, draft).await?,
             None => {
                 let mut body = json!({"updatedAt": updated_at, "skipUnchanged": true});
                 if !created {
@@ -853,9 +870,168 @@ impl Writer<'_> {
                 publish_one(self.client, &c, id, &body, published_at).await?
             }
         };
+        let how = if self.dry_run { " (forecast)" } else { "" };
+        self.report(input, &name, done, how);
+        Ok(())
+    }
+
+    /// What publishing `input`'s document would do, by the server's rule on what the key
+    /// reads (spec D13): every field outside the file that differs from the published copy
+    /// blocks it. `draft` is the draft as read; one `created` this run is publishable.
+    async fn forecast(
+        &mut self,
+        input: &Input,
+        c: &str,
+        id: Uuid,
+        created: bool,
+        draft: Option<&Map<String, Value>>,
+    ) -> Result<Published, Fatal> {
+        if created {
+            return Ok(Published::Done);
+        }
+        let live = match live(self.client, c, id).await? {
+            Ok(live) => live,
+            Err(why) => return Ok(Published::Failed(why)),
+        };
+        let r = self.remote(input);
+        let draft = draft.cloned().unwrap_or_default();
+        // shortcut: no creator to judge a `$user.id` default by (the API doesn't show it), so
+        // such a field reads as differing; the real publish judges it right
+        // Step 10 (uploads) adds the server's file-identity check here: a draft whose file
+        // isn't the published copy's counts the upload built-ins as changed.
+        let changes = publish::changes(r.schema.data(), &draft, live.as_ref(), None);
+        let outside: Vec<String> = (changes.into_iter())
+            .filter(|f| !input.fields.contains_key(f))
+            .collect();
+        if !outside.is_empty() {
+            return Ok(Published::Skipped(format!(
+                "not published; draft has edits not in your files ({})",
+                outside.join(", ")
+            )));
+        }
+        let ids = &*self.ids;
+        let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
+        let live = live.unwrap_or_default();
+        Ok(
+            match differing(&r.schema, &live, &input.fields, &id_of).is_empty() {
+                true => Published::Same,
+                false => Published::Done,
+            },
+        )
+    }
+
+    /// A `.json` file's `_published` (spec D11): when it differs from the server's published
+    /// copy of the document `id` (m9), written to the draft and published with the
+    /// `updatedAt` of that write and no `onlyFields`. With `back`, the top level is then
+    /// written to the draft again; without, the draft the restore left is returned, for the
+    /// caller's write of the top level to compare with. Without `--publish`, a note.
+    async fn restore(
+        &mut self,
+        input: &Input,
+        id: &str,
+        back: bool,
+    ) -> Result<Option<Map<String, Value>>, Fatal> {
+        let Some(published) = &input.published else {
+            return Ok(None);
+        };
+        let name = name(input, id);
+        let (c, uuid) = self.target(input, id);
+        let global = input.collection == "globals";
+        // A document not made yet (a dry run's create) has no published copy.
+        let live = match global || !uuid.is_nil() {
+            true => match live(self.client, &c, uuid).await? {
+                Ok(live) => live,
+                Err(why) => {
+                    self.report(input, &name, Published::Failed(why), "");
+                    return Ok(None);
+                }
+            },
+            false => None,
+        };
+        let r = self.remote(input);
+        let ids = &*self.ids;
+        let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
+        let live = live.unwrap_or_default();
+        if differing(&r.schema, &live, published, &id_of).is_empty() {
+            return Ok(None);
+        }
+        if !self.publish {
+            self.out.note(&format!(
+                "! {name}: _published not restored; push with --publish"
+            ));
+            self.out.unpublished += 1;
+            return Ok(None);
+        }
+        if self.dry_run {
+            self.out
+                .line(&format!("^ publish {name} (_published, forecast)"));
+            return Ok(None);
+        }
+        if self.scope_lost {
+            self.out.unpublished += 1;
+            return Ok(None);
+        }
+        let keys: Vec<String> = published.keys().cloned().collect();
+        let refused = refused(r, published, &keys, "update");
+        if !refused.is_empty() {
+            self.report(input, &name, Published::Failed(refused.join("; ")), "");
+            return Ok(None);
+        }
+        let path = match global {
+            true => format!(
+                "api/globals/{}?skipUnchanged=true",
+                client::segment(&r.schema.slug)?
+            ),
+            false => format!(
+                "api/{}/{uuid}?skipUnchanged=true",
+                client::segment(&input.collection)?
+            ),
+        };
+        let body = Value::Object(published.clone());
+        let now = match self.send(Method::PATCH, &path, &body).await? {
+            Ok(Value::Object(now)) => now,
+            Ok(_) => {
+                let why = format!("PATCH /{} answered without a document", route(&path));
+                self.report(input, &name, Published::Failed(why), "");
+                return Ok(None);
+            }
+            Err((_, why)) => {
+                self.report(input, &name, Published::Failed(why.join("; ")), "");
+                return Ok(None);
+            }
+        };
+        let field = |k: &str| now.get(k).cloned().unwrap_or_default();
+        let body = json!({"updatedAt": field("updatedAt"), "skipUnchanged": true});
+        let done = publish_one(self.client, &c, uuid, &body, &field("publishedAt")).await?;
+        self.report(input, &name, done, " (_published)");
+        if !back {
+            return Ok(Some(now));
+        }
+        let r = self.remote(input);
+        let ids = &*self.ids;
+        let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
+        let diff = differing(&r.schema, &now, &input.fields, &id_of);
+        if diff.is_empty() {
+            return Ok(None);
+        }
+        let body = Value::Object(
+            (diff.iter())
+                .map(|k| (k.clone(), input.fields[k].clone()))
+                .collect(),
+        );
+        if let Err((_, why)) = self.send(Method::PATCH, &path, &body).await? {
+            self.out.fail(&input.file.to_string_lossy(), &why);
+        }
+        Ok(None)
+    }
+
+    /// Says what a publish of `input`'s document `name` did, and counts it; `how` follows
+    /// the `^` line.
+    fn report(&mut self, input: &Input, name: &str, done: Published, how: &str) {
+        let r = self.remote(input);
         let file = input.file.to_string_lossy();
         match done {
-            Published::Done => self.out.line(&format!("^ publish {name}")),
+            Published::Done => self.out.line(&format!("^ publish {name}{how}")),
             Published::Same => {}
             Published::Skipped(why) => {
                 self.out.note(&format!("! {name}: {why}"));
@@ -887,7 +1063,6 @@ impl Writer<'_> {
                 self.scope_lost = true;
             }
         }
-        Ok(())
     }
 
     fn created(&mut self, input: &Input, said: Option<String>) {

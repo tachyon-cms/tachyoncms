@@ -427,28 +427,6 @@ async fn only_collection_folders_named_are_pushed(pool: PgPool) {
     admin.close().await;
 }
 
-#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn published_copies_wait_for_publish(pool: PgPool) {
-    let (port, admin, key) = site(pool.clone()).await;
-    let dir = tempfile::tempdir().unwrap();
-    put(
-        dir.path(),
-        "posts/intro.json",
-        r#"{"title": "Intro", "_published": {"title": "Old"}}"#,
-    );
-    let before = writes(&pool).await;
-    let run = push(port, &key, dir.path(), &[]).await;
-    assert_eq!(run.code, Some(1), "{run:?}");
-    assert!(
-        run.stderr.contains(
-            "✗ posts/intro.json: `_published` is read in a later release; push writes drafts"
-        ),
-        "{run:?}"
-    );
-    assert_eq!(writes(&pool).await, before);
-    admin.close().await;
-}
-
 /// File names and server text are untrusted: control and bidi characters print escaped.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn printed_names_escape_control_and_bidi_characters(pool: PgPool) {
@@ -1890,6 +1868,197 @@ mod publish {
         );
         assert_eq!(run.stderr.matches("related").count(), 1, "{run:?}");
         assert!(live(&admin, "notes", "n").await.is_none());
+        admin.close().await;
+    }
+
+    /// `--dry-run --publish` reads each published copy and says what publishing would do,
+    /// as a forecast, and writes nothing (spec D13).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn dry_run_publish_forecasts_and_writes_nothing(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        sample(dir.path());
+        assert_eq!(
+            push(port, &key, dir.path(), &["--publish"]).await.code,
+            Some(0)
+        );
+        edit(
+            &admin,
+            "posts",
+            "hello-world",
+            json!({"summary": "Not in a file"}),
+        )
+        .await;
+        put(
+            dir.path(),
+            "posts/intro.json",
+            r#"{"title": "Start", "summary": "Where to start"}"#,
+        );
+        put(dir.path(), "posts/new.md", "---\ntitle: New\n---\n");
+        put(
+            dir.path(),
+            "posts/later.md",
+            "---\ntitle: Later\n_status: draft\n---\n",
+        );
+        // Written as a draft by an earlier push: publishing it is all that's left.
+        put(dir.path(), "parts/a.md", "---\ntitle: A\n---\n");
+        assert_eq!(
+            push(port, &key, dir.path(), &["--collection", "parts"])
+                .await
+                .code,
+            Some(0)
+        );
+
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &["--dry-run", "--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(writes(&pool).await, before);
+        let lines = run.lines();
+        for l in [
+            "~ update posts/intro: title",
+            "^ publish posts/intro (forecast)",
+            "^ publish posts/new (forecast)",
+            "^ publish parts/a (forecast)",
+        ] {
+            assert!(lines.contains(&l), "{l}: {run:?}");
+        }
+        assert_eq!(lines.iter().filter(|l| l.starts_with("^ ")).count(), 3);
+        assert_eq!(
+            run.stderr,
+            "! posts/hello-world: not published; draft has edits not in your files (summary)\n\
+             ! posts/later: not published; its file says `_status: draft`\n",
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
+    /// A `.json` file's `_published` is written to the draft and published, then the top
+    /// level is written to the draft (spec D11): a new document, then one already there.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn published_is_restored_then_the_draft(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |live: &str| {
+            // Whole, as pull writes it: a field the live copy hasn't is null.
+            format!(
+                r#"{{"title": "Draft", "summary": "S",
+                     "_published": {{"title": "{live}", "summary": null}}}}"#
+            )
+        };
+        put(dir.path(), "posts/a.json", &file("Live"));
+
+        // Without `--publish`, the draft is written and `_published` is left, with a note.
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.lines()
+                .contains(&"+ create posts/a                      (posts/a.json)"),
+            "{run:?}"
+        );
+        assert_eq!(
+            run.stderr, "! posts/a: _published not restored; push with --publish\n",
+            "{run:?}"
+        );
+        assert!(live(&admin, "posts", "a").await.is_none());
+
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.lines().contains(&"^ publish posts/a (_published)"),
+            "{run:?}"
+        );
+        assert!(run.stderr.is_empty(), "{run:?}");
+        let post = live(&admin, "posts", "a").await.unwrap();
+        assert_eq!(
+            (&post["title"], &post["summary"]),
+            (&json!("Live"), &Value::Null)
+        );
+        let draft = by_slug(&admin, "posts", "a").await;
+        assert_eq!(
+            (&draft["title"], &draft["summary"]),
+            (&json!("Draft"), &json!("S"))
+        );
+
+        // Pushed again, nothing is written.
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.lines(),
+            [
+                "= posts/a",
+                "pushed 1: 0 created, 0 updated, 1 unchanged, 0 failed"
+            ],
+            "{run:?}"
+        );
+        assert!(run.stderr.is_empty(), "{run:?}");
+        assert_eq!(writes(&pool).await, before);
+
+        // A new published copy, and a dry run that forecasts it.
+        put(dir.path(), "posts/a.json", &file("Live 2"));
+        let run = push(port, &key, dir.path(), &["--publish", "--dry-run"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.lines()
+                .contains(&"^ publish posts/a (_published, forecast)"),
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before);
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.lines(),
+            [
+                // The draft held `_published` for the publish: the top level is written back.
+                "^ publish posts/a (_published)",
+                "~ update posts/a: summary, title",
+                "pushed 1: 0 created, 1 updated, 0 unchanged, 0 failed"
+            ],
+            "{run:?}"
+        );
+        assert_eq!(live(&admin, "posts", "a").await.unwrap()["title"], "Live 2");
+        assert_eq!(by_slug(&admin, "posts", "a").await["title"], "Draft");
+        admin.close().await;
+    }
+
+    /// A `_published` equal to the server's published copy isn't restored (m9), with
+    /// `--publish` or without: nothing is written and nothing is said.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_equal_published_copy_isnt_restored(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "posts/a.md", "---\ntitle: Live\n---\n");
+        assert_eq!(
+            push(port, &key, dir.path(), &["--publish"]).await.code,
+            Some(0)
+        );
+        edit(&admin, "posts", "a", json!({"title": "Draft"})).await;
+        std::fs::remove_file(dir.path().join("posts/a.md")).unwrap();
+        put(
+            dir.path(),
+            "posts/a.json",
+            r#"{"title": "Draft", "_published": {"title": "Live", "slug": "a"}}"#,
+        );
+
+        let before = writes(&pool).await;
+        for extra in [&["--publish"][..], &[]] {
+            let run = push(port, &key, dir.path(), extra).await;
+            assert_eq!(run.code, Some(0), "{run:?}");
+            assert_eq!(
+                run.lines(),
+                [
+                    "= posts/a",
+                    "pushed 1: 0 created, 0 updated, 1 unchanged, 0 failed"
+                ],
+                "{run:?}"
+            );
+            assert!(run.stderr.is_empty(), "{run:?}");
+        }
+        assert_eq!(writes(&pool).await, before);
+        assert_eq!(live(&admin, "posts", "a").await.unwrap()["title"], "Live");
         admin.close().await;
     }
 
