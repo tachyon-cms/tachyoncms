@@ -112,9 +112,9 @@ struct PublishBody {
 }
 
 impl PublishBody {
-    /// No body at all is none of it, as before there was one.
+    /// No body at all (or only whitespace) is none of it, as before there was one.
     fn read(body: &[u8]) -> Result<Self, ApiError> {
-        if body.is_empty() {
+        if body.trim_ascii().is_empty() {
             return Ok(Self::default());
         }
         let body: Self =
@@ -157,9 +157,12 @@ async fn publish_doc(
     no_params(raw.as_deref())?;
     let guard = access.publish_guard(&state.pool, c, d.id).await?;
     let targets = link_targets(state, c).await?;
+    // Read now, not under the lock; refused only once the lock says they may publish it,
+    // so whoever may not is refused whatever they sent.
+    let body = PublishBody::read(&body).and_then(|b| Ok((b.updated_at()?, b)));
     paused("publish", d.id).await;
     let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    let (draft, updated_at, created_by) = documents::lock_with_time_in(
+    let (draft, updated_at, created_by, other_file) = documents::lock_with_time_in(
         &mut tx,
         c.id,
         c.schema_version,
@@ -169,9 +172,8 @@ async fn publish_doc(
         guard.owner,
     )
     .await?;
-    // Read only now, so whoever may not publish this document is refused whatever they sent.
-    let body = PublishBody::read(&body)?;
-    if body.updated_at()?.is_some_and(|at| at != updated_at) {
+    let (at, body) = body?;
+    if at.is_some_and(|at| at != updated_at) {
         return Err(ApiError::Conflict(
             "the draft changed since you read it".into(),
         ));
@@ -184,7 +186,15 @@ async fn publish_doc(
         };
         let fields = c.schema.data();
         let copy = published.as_ref().map(|p| &p.data.0);
-        let differ = changes(fields, &draft, copy, created_by);
+        let mut differ = changes(fields, &draft, copy, created_by);
+        // A new file can look the same as the live one, down to its name and length.
+        if other_file && copy.is_some() {
+            for f in SERVER_SET {
+                if !differ.iter().any(|d| d == f) {
+                    differ.push(f.to_string());
+                }
+            }
+        }
         if body.skip_unchanged
             && let Some(p) = &published
             && differ.is_empty()
@@ -194,11 +204,11 @@ async fn publish_doc(
         }
         if let Some(only) = &body.only_fields {
             let only: HashSet<&str> = only.iter().map(String::as_str).collect();
-            // A field the caller can't read blocks even when named, so naming hidden fields
-            // can't find out which of them changed.
+            // A field the caller can't read, or that holds one, blocks even when named, so
+            // naming hidden fields can't find out which of them changed.
             let (fields, hidden): (Vec<_>, Vec<_>) = differ
                 .into_iter()
-                .map(|f| (access.reads(c, &f), f))
+                .map(|f| (access.reads_whole(c, &f), f))
                 .filter(|(read, f)| !read || !only.contains(f.as_str()))
                 .partition(|(read, _)| *read);
             if !fields.is_empty() || !hidden.is_empty() {

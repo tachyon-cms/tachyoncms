@@ -39,7 +39,8 @@ async fn versions(pool: &PgPool, id: &str) -> i64 {
 }
 
 /// `posts` with drafts: `title`, `summary`, a `featured` checkbox defaulting to false, two
-/// fields only Admins read, `rows`, a `seo` group, `tags` and an `author` the server sets.
+/// fields only Admins read, `rows`, a `seo` group with one, `tags` and an `author` the
+/// server sets.
 async fn blog(pool: &PgPool) -> Router {
     let admin = admin_app(pool.clone()).await;
     let admins = json!({"read": {"role": "admin"}});
@@ -55,7 +56,10 @@ async fn blog(pool: &PgPool) -> Router {
             {"name": "secret", "type": "text", "access": admins},
             {"name": "note", "type": "text", "access": admins},
             {"name": "rows", "type": "array", "fields": [{"name": "label", "type": "text"}]},
-            {"name": "seo", "type": "group", "fields": [{"name": "title", "type": "text"}]},
+            {"name": "seo", "type": "group", "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "secret", "type": "text", "access": admins}
+            ]},
             {"name": "tags", "type": "text", "hasMany": true},
             {"name": "author", "type": "relationship", "relationTo": "users",
              "default": "$user.id", "access": {"create": false, "update": false}}
@@ -89,7 +93,10 @@ async fn draft(admin: &Router, one: &str) -> Value {
 async fn no_body_publishes_as_today(pool: PgPool) {
     let admin = blog(&pool).await;
     let one = published(&admin).await;
-    for (i, body) in [None, Some(""), Some("{}")].into_iter().enumerate() {
+    for (i, body) in [None, Some(""), Some(" \r\n\t"), Some("{}")]
+        .into_iter()
+        .enumerate()
+    {
         let title = format!("T{i}");
         ok(&admin, "PATCH", &one, Some(json!({"title": title}))).await;
         let uri = format!("{one}/publish");
@@ -340,18 +347,7 @@ async fn a_change_outside_only_fields_is_409_naming_it(pool: PgPool) {
 async fn a_hidden_field_edit_blocks_and_is_counted(pool: PgPool) {
     let admin = blog(&pool).await;
     let one = published(&admin).await;
-    let editor = app_as(&pool, "editor@example.com", "editor").await;
-    let made = ok(
-        &editor,
-        "POST",
-        "/api/auth/keys",
-        Some(json!({"name": "k", "scopes": ["posts:publish"]})),
-    )
-    .await;
-    let key = with_key(
-        tachyon_api::router(pool.clone()).await.unwrap(),
-        made["key"].as_str().unwrap(),
-    );
+    let key = publish_key(&pool).await;
     ok(
         &admin,
         "PATCH",
@@ -404,6 +400,80 @@ async fn a_hidden_field_edit_blocks_and_is_counted(pool: PgPool) {
     // Without `onlyFields` it publishes everything, as they asked.
     assert_eq!(publish(&key, &one, json!({})).await.status, 200);
     assert_eq!(live(&admin, &one).await["secret"], "s");
+}
+
+/// A key for `editor@example.com` with only `posts:publish`: it reads no Admin-only field.
+async fn publish_key(pool: &PgPool) -> Router {
+    let editor = app_as(pool, "editor@example.com", "editor").await;
+    let made = ok(
+        &editor,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "k", "scopes": ["posts:publish"]})),
+    )
+    .await;
+    with_key(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        made["key"].as_str().unwrap(),
+    )
+}
+
+/// A field holding a subfield the caller can't read is one they can't read: naming it
+/// can't let a hidden edit through, nor find out that it changed.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_subfield_edit_blocks_even_when_named(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    let key = publish_key(&pool).await;
+    let seo = json!({"seo": {"title": "", "secret": "x"}});
+    ok(&admin, "PATCH", &one, Some(seo)).await;
+    let hidden = "the draft has changes outside onlyFields (and 1 field you can't read)";
+    for named in [json!(["title"]), json!(["seo"]), json!(["title", "seo"])] {
+        let res = publish(&key, &one, json!({"onlyFields": named})).await;
+        assert_problem(&res, 409);
+        assert_eq!(res.json["detail"], hidden, "{named}");
+        assert_eq!(res.json["fields"], json!([]), "{named}");
+    }
+    assert!(live(&admin, &one).await["seo"].get("secret").is_none());
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn skip_unchanged_publishes_a_hidden_change(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    let key = publish_key(&pool).await;
+    ok(&admin, "PATCH", &one, Some(json!({"secret": "s"}))).await;
+    let res = publish(&key, &one, json!({"skipUnchanged": true})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(live(&admin, &one).await["secret"], "s");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn skip_unchanged_publishes_a_never_published_document(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let created = ok(&admin, "POST", "/api/posts", Some(json!({"title": "A"}))).await;
+    let one = format!("/api/posts/{}", id_of(&created));
+    let res = publish(&admin, &one, json!({"skipUnchanged": true})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["status"], "published");
+    assert_eq!(live(&admin, &one).await["title"], "A");
+}
+
+/// A key that may publish but not read Admin-only fields publishes with no body as it
+/// did before there was one: everything, hidden fields included.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restricted_key_without_a_body_publishes_as_today(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    let key = publish_key(&pool).await;
+    let edit = json!({"title": "B", "secret": "s", "seo": {"secret": "x"}});
+    ok(&admin, "PATCH", &one, Some(edit)).await;
+    let res = send(&key, "POST", &format!("{one}/publish"), None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert!(res.json.get("secret").is_none(), "{}", res.json);
+    let now = live(&admin, &one).await;
+    assert_eq!((&now["title"], &now["secret"]), (&json!("B"), &json!("s")));
+    assert_eq!(now["seo"]["secret"], "x");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -525,6 +595,20 @@ async fn images(pool: &PgPool, base: &std::path::Path) -> (Router, String, Route
     (admin, one, app)
 }
 
+/// Nothing the server fills in on publish (`sizes` among them) counts as a change.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn skip_unchanged_leaves_an_unchanged_upload(pool: PgPool) {
+    let base = tempfile::tempdir().unwrap();
+    let (admin, one, _) = images(&pool, base.path()).await;
+    let before = live(&admin, &one).await;
+    let id = id_of(&before);
+    let count = versions(&pool, &id).await;
+    let res = publish(&admin, &one, json!({"skipUnchanged": true})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["publishedAt"], before["publishedAt"]);
+    assert_eq!(versions(&pool, &id).await, count);
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn upload_built_ins_in_only_fields_let_a_draft_upload_publish(pool: PgPool) {
     let base = tempfile::tempdir().unwrap();
@@ -592,6 +676,37 @@ async fn a_restricted_key_names_upload_built_ins(pool: PgPool) {
     let res = publish(&key, &one, json!({"onlyFields": only})).await;
     assert_eq!(res.status, 200, "{}", res.json);
     assert_eq!(live(&admin, &one).await["width"], 4);
+}
+
+/// A new file with the same name, type and length gives the same fields as the published
+/// one: the file itself is the change.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_same_looking_file_swap_is_a_change(pool: PgPool) {
+    let base = tempfile::tempdir().unwrap();
+    let (admin, _, _) = images(&pool, base.path()).await;
+    let res = upload(&admin, "POST", "/api/images", Some(b"aaaa"), "a.txt", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let one = format!("/api/images/{}", id_of(&res.json));
+    ok(&admin, "POST", &format!("{one}/publish"), None).await;
+    let before = live(&admin, &one).await;
+    let res = upload(&admin, "PATCH", &one, Some(b"bbbb"), "a.txt", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    for f in tachyon_core::uploads::SERVER_SET {
+        assert_eq!(res.json[f], before[f], "{f}: the swap looks the same");
+    }
+    let res = publish(&admin, &one, json!({"onlyFields": []})).await;
+    assert_problem(&res, 409);
+    let named = res.json["fields"].as_array().unwrap().clone();
+    for f in tachyon_core::uploads::SERVER_SET {
+        assert!(named.contains(&json!(f)), "{f}: {}", res.json);
+    }
+    let res = publish(&admin, &one, json!({"skipUnchanged": true})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_ne!(
+        live(&admin, &one).await["publishedAt"],
+        before["publishedAt"],
+        "published, not skipped"
+    );
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

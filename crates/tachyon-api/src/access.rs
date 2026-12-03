@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use tachyon_core::access::{
     Caller, Compiled, Rule, UNKNOWN_MARK, all_rules, compile, error_visible, field_answers,
-    has_blocks, mark_unknown, path_exists, profile_names, reached_fields, readable_fields,
+    has_blocks, hides, mark_unknown, path_exists, profile_names, reached_fields, readable_fields,
     readable_rows, reads_profile, strip_to, unwritable, visible_errors,
 };
 use tachyon_core::auth::{Action, Decision, Scope, decide, decide_anonymous, scopes_allow};
@@ -515,6 +515,13 @@ impl Access {
     /// there once what they can't read is pruned.
     pub(crate) fn reads(&self, c: &Collection, path: &str) -> bool {
         path_exists(&self.readable_fields(c), path)
+    }
+
+    /// Whether the caller can read top-level field `name` of `c` and all it holds, at any
+    /// depth.
+    pub(crate) fn reads_whole(&self, c: &Collection, name: &str) -> bool {
+        let field = c.schema.data().iter().find(|f| f.name == name);
+        self.reads(c, name) && field.is_none_or(|f| !hides(std::slice::from_ref(f), &self.caller()))
     }
 
     /// Whether the caller can read everything `input`, a write to `c`, names: whether
