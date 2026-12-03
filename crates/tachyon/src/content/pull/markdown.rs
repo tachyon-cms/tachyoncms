@@ -282,7 +282,8 @@ impl Known {
                             }
                             by.entry(slug).or_default().insert(as_id(id));
                         }
-                        for s in &slugs {
+                        // A partial answer could show one id where push finds two.
+                        for s in slugs.iter().filter(|_| failed.is_none()) {
                             // Exactly one id, ours or not: settled against ours later.
                             let ids = by.get(s.as_str()).map(|ids| ids.iter().collect::<Vec<_>>());
                             let one = match ids.as_deref() {
@@ -633,5 +634,31 @@ mod tests {
         let mut known = Known::default();
         known.lookup(&client, &site(), ann()).await.unwrap();
         assert_eq!(known.slugs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_slug_answer_past_the_budget_records_nothing() {
+        let other = Uuid::from_u128(7);
+        let by_id = json!({"id": ANN.to_string(), "slug": "ann", "bio": "a".repeat(4000)});
+        let doc = by_id.clone();
+        // By slug, two documents hold `ann`: only the first fits.
+        let (client, _) = stub(move |q| {
+            let docs = if q.contains("where[id][in]") {
+                json!([doc])
+            } else {
+                json!([{"id": ANN.to_string(), "slug": "ann"},
+                    {"id": other.to_string(), "slug": "ann"}])
+            };
+            axum::Json(json!({"docs": docs, "hasNextPage": false})).into_response()
+        })
+        .await;
+        let budget = weight(&by_id) + "ann".len() + 36 + 10;
+        let mut known = Known::default();
+        known
+            .lookup_within(&client, &site(), ann(), budget)
+            .await
+            .unwrap();
+        assert!(known.broken.contains_key("authors"), "{:?}", known.broken);
+        assert!(known.pushed.is_empty(), "{:?}", known.pushed);
     }
 }
