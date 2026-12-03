@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileType};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::client::Fatal;
@@ -87,6 +87,27 @@ pub fn walk(dir: &Path, only: &[String], is_upload: &dyn Fn(&str) -> bool) -> Re
 /// Reads `dir/rel` as text: no symlink anywhere on the way, at most 2 MiB, UTF-8.
 pub fn read_text(dir: &Path, rel: &Path) -> Result<String, String> {
     let shown = rel.display();
+    let (file, meta) = open_inside(dir, rel)?;
+    let too_big = || format!("{shown} is over 2 MiB");
+    if meta.len() > TEXT_CAP {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    // One byte past the cap, so a file that grew since the check is still caught.
+    file.take(TEXT_CAP + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{shown}: {e}"))?;
+    if bytes.len() as u64 > TEXT_CAP {
+        return Err(too_big());
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{shown} isn't UTF-8"))
+}
+
+/// Opens the regular file `dir/rel` for reading, following no symlink on the way: every
+/// component is checked with `symlink_metadata`, and the opened file must be the one checked
+/// (device and inode). Returns the opened file's own metadata.
+pub fn open_inside(dir: &Path, rel: &Path) -> Result<(File, fs::Metadata), String> {
+    let shown = rel.display();
     let mut path = dir.to_path_buf();
     let mut meta = None;
     for part in rel.components() {
@@ -103,25 +124,47 @@ pub fn read_text(dir: &Path, rel: &Path) -> Result<String, String> {
     let Some(meta) = meta.filter(fs::Metadata::is_file) else {
         return Err(format!("{shown} isn't a file"));
     };
-    let too_big = || format!("{shown} is over 2 MiB");
-    if meta.len() > TEXT_CAP {
-        return Err(too_big());
-    }
-    let file = File::open(&path).map_err(|e| format!("{shown}: {e}"))?;
+    let file = open_nonblocking(&path).map_err(|e| format!("{shown}: {e}"))?;
     let opened = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
-    // What was opened must be the file just checked, not a link swapped in since.
-    if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+    // What was opened must be the file just checked, not something swapped in since.
+    if !opened.is_file() || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
         return Err(format!("{shown} changed while it was being read"));
     }
-    let mut bytes = Vec::new();
-    // One byte past the cap, so a file that grew since the check is still caught.
-    file.take(TEXT_CAP + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{shown}: {e}"))?;
-    if bytes.len() as u64 > TEXT_CAP {
-        return Err(too_big());
+    Ok((file, opened))
+}
+
+/// `O_NONBLOCK`, so a FIFO swapped in after the check can't hang the open; it doesn't change
+/// reads of a regular file. Written out per platform, since `libc` is off limits.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x4;
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+const O_NONBLOCK: i32 = 0;
+
+fn open_nonblocking(path: &Path) -> std::io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+}
+
+/// How many sidecars deep `name` is: 0 for a file, 1 for `X.json` beside `X`, 2 or more for
+/// a sidecar's own sidecar, which nothing pairs with.
+fn sidecar_depth(name: &str, files: &HashSet<&str>) -> usize {
+    match name.strip_suffix(".json") {
+        Some(stem) if files.contains(stem) => 1 + sidecar_depth(stem, files),
+        _ => 0,
     }
-    String::from_utf8(bytes).map_err(|_| format!("{shown} isn't UTF-8"))
 }
 
 struct Walker<'a> {
@@ -141,7 +184,8 @@ impl Walker<'_> {
 
     fn folder(&mut self, rel: &Path, collection: &str, depth: usize) -> Result<(), Fatal> {
         if depth > MAX_DEPTH {
-            self.skip(rel, "more than 32 folders deep; content push stops there");
+            let why = format!("more than {MAX_DEPTH} folders deep; content push stops there");
+            self.skip(rel, &why);
             return Ok(());
         }
         let items = read_folder(self.dir, rel, false)?;
@@ -183,11 +227,13 @@ impl Walker<'_> {
                 continue;
             }
             // Spec M4: `X.json` beside `X` is always `X`'s sidecar.
-            if name
-                .strip_suffix(".json")
-                .is_some_and(|x| files.contains(x))
-            {
-                continue;
+            match sidecar_depth(name, &files) {
+                0 => {}
+                1 => continue,
+                _ => {
+                    self.skip(&path, "a sidecar of a sidecar; only X.json beside X pairs");
+                    continue;
+                }
             }
             let sidecar = format!("{name}.json");
             let sidecar = files.contains(sidecar.as_str()).then(|| rel.join(sidecar));
@@ -449,5 +495,130 @@ mod tests {
     #[test]
     fn an_unreadable_folder_is_fatal() {
         assert!(walk(Path::new("/nonexistent-tachyon-walk"), &[], &none).is_err());
+    }
+
+    fn mkfifo(path: &Path) {
+        let ok = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+
+    #[test]
+    fn a_fifo_is_not_a_file_or_a_folder() {
+        let t = tempfile::tempdir().unwrap();
+        put(t.path(), "posts/a.md", b"a");
+        mkfifo(&t.path().join("posts/pipe.md"));
+        let w = run(t.path());
+        assert_eq!(
+            w.entries,
+            [
+                doc("posts", "posts/a.md"),
+                skipped("posts/pipe.md", "not a file or a folder")
+            ]
+        );
+        assert_eq!(
+            read_text(t.path(), Path::new("posts/pipe.md")).unwrap_err(),
+            "posts/pipe.md isn't a file"
+        );
+    }
+
+    #[test]
+    fn opening_a_fifo_does_not_block() {
+        // What a FIFO swapped in after the check meets: the open returns at once, and
+        // open_inside's identity check then refuses it.
+        let t = tempfile::tempdir().unwrap();
+        let pipe = t.path().join("pipe");
+        mkfifo(&pipe);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(open_nonblocking(&pipe).map(|_| ())).unwrap());
+        let opened = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(matches!(opened, Ok(Ok(()))), "{opened:?}");
+    }
+
+    #[test]
+    fn an_unreadable_subfolder_is_fatal() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        put(t.path(), "posts/locked/a.md", b"a");
+        let locked = t.path().join("posts/locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_dir(&locked).is_ok(); // root reads it anyway
+        let result = walk(t.path(), &[], &none);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return;
+        }
+        let Err(Fatal(why)) = result else {
+            panic!("{result:?}")
+        };
+        assert!(why.starts_with("can't read posts/locked:"), "{why}");
+    }
+
+    #[test]
+    fn upload_folder_odd_pairs() {
+        let t = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        put(outside.path(), "x.json", b"{}");
+        put(t.path(), "media/card.png", b"png");
+        put(t.path(), "media/card.png.json", b"{}");
+        put(t.path(), "media/card.png.json.json", b"{}");
+        put(t.path(), "media/lone.json", b"{}");
+        put(t.path(), "media/pic.png", b"png");
+        std::os::unix::fs::symlink(
+            outside.path().join("x.json"),
+            t.path().join("media/pic.png.json"),
+        )
+        .unwrap();
+        let w = walk(t.path(), &[], &|c| c == "media").unwrap();
+        assert_eq!(
+            w.entries,
+            [
+                Entry::Upload {
+                    collection: "media".into(),
+                    file: "media/card.png".into(),
+                    sidecar: Some("media/card.png.json".into())
+                },
+                skipped(
+                    "media/card.png.json.json",
+                    "a sidecar of a sidecar; only X.json beside X pairs"
+                ),
+                doc("media", "media/lone.json"),
+                Entry::Upload {
+                    collection: "media".into(),
+                    file: "media/pic.png".into(),
+                    sidecar: None
+                },
+                skipped(
+                    "media/pic.png.json",
+                    "a symlink; content push doesn't follow them"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_counts_hidden_names_in_its_collections() {
+        let t = tempfile::tempdir().unwrap();
+        put(t.path(), ".git/x", b"x");
+        put(t.path(), "posts/_drafts/a.md", b"a");
+        put(t.path(), "pages/_drafts/a.md", b"a");
+        let w = walk(t.path(), &["posts".into()], &none).unwrap();
+        assert_eq!(w.hidden, 1);
+        assert_eq!(run(t.path()).hidden, 3);
+    }
+
+    #[test]
+    fn the_depth_line_names_the_cap() {
+        let t = tempfile::tempdir().unwrap();
+        put(
+            t.path(),
+            &format!("posts/{}a.md", "d/".repeat(MAX_DEPTH)),
+            b"a",
+        );
+        let w = run(t.path());
+        let why = format!("more than {MAX_DEPTH} folders deep; content push stops there");
+        assert!(matches!(&w.entries[..], [Entry::Skipped { why: w, .. }] if *w == why));
     }
 }
