@@ -1,13 +1,14 @@
 //! Shared by the client commands: commands that talk to a running server over HTTP with an API
 //! key and never touch the database.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 pub use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
 use reqwest::{StatusCode, redirect};
 use serde_json::Value;
+use tachyon_core::net::is_public_addr;
 use url::{Host, Url};
 
 /// Flattened into every client command. The key has no flag: it comes from `TACHYON_API_KEY`
@@ -76,6 +77,116 @@ pub fn is_loopback(url: &Url) -> bool {
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     }
+}
+
+/// Looks up the addresses a name points at; a fake in tests.
+pub trait Resolver {
+    fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> impl Future<Output = std::io::Result<Vec<SocketAddr>>> + Send;
+}
+
+/// The system's resolver.
+#[allow(dead_code)] // the download (step 12) uses it
+pub struct SystemResolver;
+
+impl Resolver for SystemResolver {
+    async fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        Ok(tokio::net::lookup_host((host, port)).await?.collect())
+    }
+}
+
+/// Where a download may follow a redirect to, and every address its connection is pinned to.
+#[allow(dead_code)] // the download (step 12) reads it
+pub struct Target {
+    pub url: Url,
+    pub addrs: Vec<SocketAddr>,
+}
+
+/// Judges one `Location` a download was redirected to (D14). A loopback server may send it to a
+/// loopback IP literal or `localhost`, `http` included, since that's the user's own machine;
+/// every other target must be `https` and every address it is or resolves to must be public.
+/// `localhost` is never sent to `resolver`. No setting relaxes this.
+#[allow(dead_code)] // the download (step 12) uses it
+pub async fn redirect_target(
+    server: &Url,
+    location: &str,
+    resolver: &impl Resolver,
+) -> Result<Target, String> {
+    if location.len() > 2048 {
+        return Err("its address is over 2048 bytes".into());
+    }
+    let url = Url::parse(location).map_err(|_| "it isn't an absolute address".to_owned())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("its address carries a user name or password".into());
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or("its address has no port")?;
+    let pin = |ip: IpAddr| SocketAddr::new(ip.to_canonical(), port);
+    if is_loopback(server) && matches!(url.scheme(), "http" | "https") {
+        let local = match url.host() {
+            Some(Host::Domain("localhost")) => vec![
+                pin(Ipv4Addr::LOCALHOST.into()),
+                pin(Ipv6Addr::LOCALHOST.into()),
+            ],
+            Some(Host::Ipv4(ip)) => vec![pin(ip.into())],
+            Some(Host::Ipv6(ip)) => vec![pin(ip.into())],
+            _ => vec![],
+        };
+        if !local.is_empty() && local.iter().all(|a| a.ip().is_loopback()) {
+            return Ok(Target { url, addrs: local });
+        }
+    }
+    if url.scheme() != "https" {
+        return Err("it isn't https".into());
+    }
+    let addrs: Vec<SocketAddr> = match url.host() {
+        Some(Host::Ipv4(ip)) => vec![pin(ip.into())],
+        Some(Host::Ipv6(ip)) => vec![pin(ip.into())],
+        Some(Host::Domain(name)) => resolver
+            .resolve(name, port)
+            .await
+            .map_err(|e| format!("its host didn't resolve: {e}"))?
+            .into_iter()
+            .map(|a| pin(a.ip()))
+            .collect(),
+        None => vec![],
+    };
+    if addrs.is_empty() {
+        return Err("its host has no address".into());
+    }
+    if let Some(a) = addrs.iter().find(|a| !public_target(a.ip())) {
+        return Err(format!("{} isn't a public address", a.ip()));
+    }
+    Ok(Target { url, addrs })
+}
+
+/// D14's address rule, for a canonical address: IPv4 by the server's fetch rule plus 6to4
+/// relays; NAT64 (`64:ff9b::/96`) by its IPv4, checked first as it lies outside the allow-list;
+/// other IPv6 only inside global unicast, minus Teredo and special-purpose, documentation and
+/// 6to4 space.
+fn public_target(ip: IpAddr) -> bool {
+    let v4 = |ip: Ipv4Addr| is_public_addr(ip.into()) && ip.octets()[..3] != [192, 88, 99];
+    let v6 = u128::from(match ip {
+        IpAddr::V4(ip) => return v4(ip),
+        IpAddr::V6(ip) => ip,
+    });
+    let within = |net: u128, len: u32| v6 >> (128 - len) == net >> (128 - len);
+    if within(0x0064_ff9b << 96, 96) {
+        return v4(Ipv4Addr::from(v6 as u32));
+    }
+    within(0x2000 << 112, 3)
+        && ![
+            (0x2001 << 112, 23),
+            (0x2001_0db8 << 96, 32),
+            (0x2002 << 112, 16),
+            (0x3fff << 112, 20),
+        ]
+        .iter()
+        .any(|&(net, len)| within(net, len))
 }
 
 /// An API URL under the server's base path. `path` has no leading `/`, as in `api/access`.
@@ -871,6 +982,195 @@ mod tests {
             client(base).get_json("api/x").await,
             Err(Failure::TooBig)
         ));
+    }
+
+    /// Names the redirect tests resolve; anything else, `localhost` included, must never reach it.
+    struct FakeDns;
+
+    impl Resolver for FakeDns {
+        async fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+            let ips: &[&str] = match host {
+                "cdn.example" => &["93.184.216.34", "2606:2800:220:1::1"],
+                "intranet.example" => &["10.0.0.1"],
+                "mixed.example" => &["93.184.216.34", "192.168.1.1"],
+                other => panic!("{other} was sent to the resolver"),
+            };
+            Ok(ips
+                .iter()
+                .map(|ip| SocketAddr::new(ip.parse().unwrap(), port))
+                .collect())
+        }
+    }
+
+    async fn follows(server: &str, location: &str) -> bool {
+        let server = server_url(server).unwrap();
+        redirect_target(&server, location, &FakeDns).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn redirect_target_table() {
+        let remote = "https://cms.example.com";
+        let long = format!("https://cdn.example/{}", "a".repeat(2049 - 20));
+        assert_eq!(long.len(), 2049);
+        let rows: &[(&str, &str, bool)] = &[
+            (remote, "https://cdn.example", true),
+            (remote, "http://cdn.example", false),
+            (remote, "https://[::ffff:169.254.169.254]/", false),
+            (remote, "https://[::ffff:10.0.0.5]/", false),
+            (remote, "https://[64:ff9b::a00:1]/", false),
+            (remote, "https://[2002:a00:1::]/", false),
+            (remote, "https://0.0.0.1/", false),
+            (remote, "https://224.0.0.1/", false),
+            (remote, "https://2130706433/", false),
+            (remote, "https://[64:ff9b:1::a00:1]/", false),
+            (remote, "https://[2001::1]/", false),
+            (remote, "https://[2001:db8::1]/", false),
+            (remote, "https://[100::1]/", false),
+            (remote, "https://[3fff::1]/", false),
+            (remote, "https://203.0.113.5/", false),
+            (remote, "https://192.88.99.1/", false),
+            (remote, "https://[2600::1]/", true),
+            (remote, "https://[64:ff9b::808:808]/", true),
+            (remote, "https://intranet.example/", false),
+            (remote, "https://mixed.example/", false),
+            (remote, "https://user:pass@cdn.example/", false),
+            (remote, "/files/card.png", false),
+            (remote, &long, false),
+            ("http://127.0.0.1:3000", "http://127.0.0.1:9000/", true),
+            ("http://127.0.0.1:3000", "http://localhost:9000/", true),
+            ("http://127.0.0.1:3000", "https://cdn.example", true),
+            ("http://127.0.0.1:3000", "https://169.254.169.254/", false),
+            ("http://127.0.0.1:3000", "http://cdn.example", false),
+        ];
+        for (server, location, ok) in rows {
+            assert_eq!(
+                follows(server, location).await,
+                *ok,
+                "{server} -> {location}"
+            );
+        }
+        // Every checked address comes back, for the download to pin.
+        let server = server_url(remote).unwrap();
+        let t = redirect_target(&server, "https://cdn.example/a.png", &FakeDns)
+            .await
+            .unwrap();
+        assert_eq!(t.url.as_str(), "https://cdn.example/a.png");
+        assert_eq!(
+            t.addrs,
+            ["93.184.216.34:443", "[2606:2800:220:1::1]:443"].map(|a| a.parse().unwrap())
+        );
+    }
+
+    /// The allowed set, written out from D14 independently of the code: IPv4 outside every listed
+    /// range; IPv6 as its mapped or NAT64 IPv4, else inside 2000::/3 minus four ranges.
+    fn d14_allows(ip: IpAddr) -> bool {
+        fn within(addr: u128, cidr: &str) -> bool {
+            let (net, len) = cidr.split_once('/').unwrap();
+            let len: u32 = len.parse().unwrap();
+            let (net, bits) = match net.parse::<IpAddr>().unwrap() {
+                IpAddr::V4(n) => (u128::from(u32::from(n)), 32),
+                IpAddr::V6(n) => (u128::from(n), 128),
+            };
+            len == 0 || addr >> (bits - len) == net >> (bits - len)
+        }
+        const V4: &[&str] = &[
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "168.63.129.16/32",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.0.0.0/24",
+            "192.0.2.0/24",
+            "192.88.99.0/24",
+            "192.168.0.0/16",
+            "198.18.0.0/15",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
+        ];
+        let v4 = |a: u32| !V4.iter().any(|c| within(u128::from(a), c));
+        match ip {
+            IpAddr::V4(a) => v4(u32::from(a)),
+            IpAddr::V6(a) => {
+                let a = u128::from(a);
+                if within(a, "::ffff:0:0/96") || within(a, "64:ff9b::/96") {
+                    return v4(a as u32);
+                }
+                within(a, "2000::/3")
+                    && !["2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"]
+                        .iter()
+                        .any(|c| within(a, c))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_target_sweep() {
+        let mut state: u64 = 0x0bad_c0de_dead_beef;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Prefixes a uniform draw would almost never hit.
+        const V6: &[u128] = &[
+            0,
+            0xffff << 32,
+            0x0064_ff9b << 96,
+            0x0064_ff9b_0001 << 80,
+            0x0100 << 112,
+            0x2001 << 112,
+            0x2001_0db8 << 96,
+            0x2002 << 112,
+            0x2600 << 112,
+            0x3fff << 112,
+            0xfc00 << 112,
+            0xfe80 << 112,
+            0xff02 << 112,
+        ];
+        let server = server_url("https://cms.example.com").unwrap();
+        let (mut accepted, mut refused) = (0, 0);
+        for _ in 0..50_000 {
+            let r = next();
+            let ip = match r % 3 {
+                0 => IpAddr::V4(Ipv4Addr::from((r >> 32) as u32)),
+                1 => IpAddr::V6(Ipv6Addr::from(
+                    (u128::from(next()) << 64) | u128::from(next()),
+                )),
+                _ => {
+                    let prefix = V6[(r >> 8) as usize % V6.len()];
+                    let tail = if r & 0x10 == 0 {
+                        u128::from(next() as u32)
+                    } else {
+                        (u128::from(next()) << 64 | u128::from(next())) >> 16
+                    };
+                    IpAddr::V6(Ipv6Addr::from(prefix | tail))
+                }
+            };
+            let location = match ip {
+                IpAddr::V4(a) => format!("https://{a}/"),
+                IpAddr::V6(a) => format!("https://[{a}]/"),
+            };
+            match redirect_target(&server, &location, &FakeDns).await {
+                Ok(t) => {
+                    accepted += 1;
+                    assert!(d14_allows(ip), "{location} was accepted");
+                    assert!(t.addrs.iter().all(|a| d14_allows(a.ip())), "{location}");
+                }
+                Err(_) => {
+                    refused += 1;
+                    assert!(!d14_allows(ip), "{location} was refused");
+                }
+            }
+        }
+        assert!(
+            accepted > 10_000 && refused > 10_000,
+            "{accepted} {refused}"
+        );
     }
 
     #[test]
