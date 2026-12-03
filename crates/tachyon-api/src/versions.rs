@@ -416,7 +416,7 @@ async fn restore_version(
     // As an update checks it: against the stored copy, then again against the locked one.
     let stored = documents::get(&state.pool, c.id, d.id, copy).await?.data.0;
     let targets = link_targets(state, c).await?;
-    let apply = |current: &Map<String, Value>| {
+    let apply = |current: &Map<String, Value>, data: &Map<String, Value>| {
         // The version's file writes back what it sets, so the field rules judge what that
         // changes, as they judge a replacement's.
         if c.schema.upload.is_some() {
@@ -427,7 +427,7 @@ async fn restore_version(
             let file = file_writes(Some(&sets), Some(current));
             access.writes(c, &file, action, Some(current))?;
         }
-        let next = restored(access, c, action, &data, current);
+        let next = restored(access, c, action, data, current);
         // Replaces the copy whole: what the version lacks, the copy loses. Text it shares
         // with the copy, unchanged, is carried over as a write that doesn't send it is.
         access
@@ -436,12 +436,19 @@ async fn restore_version(
             .and_then(|data| prepare(&targets, c, data, Some(current)))
             .map(|mut p| {
                 // The version's file comes back, so what describes it does too, as stored.
-                keep_server_set(c, &data, &mut p.data);
+                keep_server_set(c, data, &mut p.data);
                 Prepared { file, ..p }
             })
             .map_err(|e| access.hide(c, e, Some(&next)))
     };
-    let vouched = check_links(state, access, c, &apply(&stored)?, &link_ids(c, &stored)).await?;
+    let vouched = check_links(
+        state,
+        access,
+        c,
+        &apply(&stored, &data)?,
+        &link_ids(c, &stored),
+    )
+    .await?;
     let actor = access.actor(action, c);
     // The version's file comes back under a free name, as a trash restore's does: a write
     // that renames its sizes is rolled back, their objects copied with nothing locked, and
@@ -449,6 +456,35 @@ async fn restore_version(
     let mut copied = crate::media_jobs::Copied::default();
     for _ in 0..crate::media_jobs::RESTORE_TRIES {
         let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+        let data = match v.file_id.filter(|_| c.schema.upload.is_some()) {
+            Some(file) => {
+                // The hash walk may have hashed the file since `data` was read: its hashes
+                // come from the file row, read under the locks the write takes, in its
+                // order (the document, then its old and new files together in ID order), so
+                // the walk can't land in between.
+                documents::lock_in(
+                    &mut tx,
+                    c.id,
+                    c.schema_version,
+                    d.id,
+                    copy,
+                    guard.as_ref(),
+                    None,
+                )
+                .await
+                .map_err(|e| access.hide(c, e.into(), None))?;
+                let held = documents::file_of(&mut *tx, c.id, d.id, copy).await?;
+                files::lock_in(&mut tx, &[held, Some(file)]).await?;
+                let row = files::get(&mut *tx, file).await?;
+                let mut data = data.clone();
+                if row.stored_sha256.is_some() {
+                    data.insert("sha256".into(), row.sha256.into());
+                    data.insert("storedSha256".into(), row.stored_sha256.into());
+                }
+                data
+            }
+            None => data.clone(),
+        };
         let mut doc = documents::update_in(
             &mut tx,
             c.id,
@@ -458,7 +494,7 @@ async fn restore_version(
             actor,
             guard.as_ref(),
             |current| {
-                let next = apply(current)?;
+                let next = apply(current, &data)?;
                 vouched_links(access, c, &next, &link_ids(c, current), &vouched)?;
                 Ok(next)
             },

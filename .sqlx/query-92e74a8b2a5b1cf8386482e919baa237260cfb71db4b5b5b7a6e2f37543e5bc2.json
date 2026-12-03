@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,\n                  height, focal_x, focal_y, blurhash,\n                  sizes AS \"sizes: Json<Map<String, Value>>\", names, state, created_at,\n                  issued_to, issued_key\n           FROM files WHERE tenant_id = $1 AND id = $2",
+  "query": "UPDATE files SET issued_to = NULL, issued_key = NULL\n           WHERE tenant_id = $1 AND state = 'pending' AND issued_to = $4\n             AND id = (SELECT id FROM files\n                       WHERE tenant_id = $1 AND collection_id = $2 AND filename = $3\n                         AND state = 'pending' AND issued_to = $4\n                         AND issued_key IS NOT DISTINCT FROM $5\n                         AND created_at + make_interval(secs => $6)\n                             > now() + make_interval(secs => $8)\n                         AND (document_id IS NULL OR document_id = $7)\n                       ORDER BY id LIMIT 1 FOR UPDATE)\n           RETURNING id, collection_id, storage, key, filename, mime_type, filesize, width,\n                     height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                     hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names,\n                     state, created_at, issued_to, issued_key",
   "describe": {
     "columns": [
       {
@@ -137,6 +137,39 @@
       },
       {
         "ordinal": 12,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "stored_sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "stored_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "hash_skipped_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "hash_skipped_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
         "name": "sizes: Json<Map<String, Value>>",
         "type_info": "Jsonb",
         "origin": {
@@ -147,7 +180,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 16,
         "name": "names",
         "type_info": "TextArray",
         "origin": {
@@ -158,7 +191,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 17,
         "name": "state",
         "type_info": "Text",
         "origin": {
@@ -169,7 +202,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 18,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -180,7 +213,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 19,
         "name": "issued_to",
         "type_info": "Uuid",
         "origin": {
@@ -191,7 +224,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 20,
         "name": "issued_key",
         "type_info": "Uuid",
         "origin": {
@@ -205,7 +238,13 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Float8",
+        "Uuid",
+        "Float8"
       ]
     },
     "nullable": [
@@ -221,6 +260,9 @@
       false,
       false,
       true,
+      true,
+      true,
+      true,
       false,
       false,
       false,
@@ -229,5 +271,5 @@
       true
     ]
   },
-  "hash": "db5a9e0c1225521cbd26cdecb945ff382e7d3dc2a972309ce20ead4b917278ca"
+  "hash": "92e74a8b2a5b1cf8386482e919baa237260cfb71db4b5b5b7a6e2f37543e5bc2"
 }

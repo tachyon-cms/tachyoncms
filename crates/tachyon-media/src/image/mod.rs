@@ -87,6 +87,8 @@ pub struct Processed {
     pub height: u32,
     pub filesize: u64,
     pub blurhash: Option<String>,
+    /// The SHA-256 of a new file, from the bytes written; `None` when it's the input.
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -802,9 +804,13 @@ fn process_unguarded(
         },
         |f| (f.image.width(), f.image.height()),
     );
-    let (path, filesize) = match stripped {
-        Some(b) => write_new(out_dir, &b)?,
-        None if changed => write_new(out_dir, &bytes)?,
+    let new = match &stripped {
+        Some(b) => Some(&b[..]),
+        None if changed => Some(&bytes[..]),
+        None => None,
+    };
+    let (path, filesize) = match new {
+        Some(b) => write_new(out_dir, b)?,
         None => (input.to_path_buf(), bytes.len() as u64),
     };
     Ok(Processed {
@@ -814,6 +820,7 @@ fn process_unguarded(
         height,
         filesize,
         blurhash: hash,
+        sha256: new.map(crate::sha256_hex),
     })
 }
 
@@ -967,6 +974,7 @@ fn transform_and_encode(
         height,
         filesize,
         blurhash: hash,
+        sha256: Some(crate::sha256_hex(&encoded)),
     })
 }
 

@@ -20,6 +20,7 @@ use sqlx::PgPool;
 use tachyon_api::{JobsConfig, Options, UploadsConfig};
 use tachyon_db::files::{self, CLEANUP, NewFile};
 use tachyon_media::fixtures;
+use tachyon_media::sha256_hex as sha;
 use tachyon_media::storage::{StorageConfig, Storages, object_key};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -623,6 +624,8 @@ async fn pending_uploads_expire(pool: PgPool) {
         height: None,
         focal: (50.0, 50.0),
         blurhash: None,
+        sha256: None,
+        stored_sha256: None,
         issued_to: None,
         document: None,
     };
@@ -765,6 +768,21 @@ async fn server_set_fields_are_refused(pool: PgPool) {
     assert_problem(&res, 422);
     assert_eq!(res.json["errors"][0]["path"], "filesize");
     assert_eq!(res.json["errors"][0]["message"], "set by the server");
+    // Nor can a create send either hash.
+    for k in ["sha256", "storedSha256"] {
+        let res = upload(
+            &app,
+            "POST",
+            "/api/images",
+            Some(&png(1, 1)),
+            "a.png",
+            Some(&json!({k: "0".repeat(64)})),
+        )
+        .await;
+        assert_problem(&res, 422);
+        assert_eq!(res.json["errors"][0]["path"], k);
+        assert_eq!(res.json["errors"][0]["message"], "set by the server");
+    }
     assert_eq!(file_rows(&pool).await, 0);
     let doc = upload(&app, "POST", "/api/images", Some(&png(1, 1)), "a.png", None).await;
     assert_eq!(doc.status, 201, "{}", doc.json);
@@ -775,6 +793,11 @@ async fn server_set_fields_are_refused(pool: PgPool) {
     let res = call(&app, "PATCH", &one, Some(json!({"mimeType": "text/html"}))).await;
     assert_problem(&res, 422);
     assert_eq!(res.json["errors"][0]["path"], "mimeType");
+    for k in ["sha256", "storedSha256"] {
+        let res = call(&app, "PATCH", &one, Some(json!({k: "0".repeat(64)}))).await;
+        assert_problem(&res, 422);
+        assert_eq!(res.json["errors"][0]["path"], k);
+    }
     // What a read gave back, unchanged, focal point included, writes fine; so do the values
     // filled on read, which are never stored. A focal point sent unchanged keeps the file
     // (a changed one remakes it: `upload_edits.rs`).
@@ -944,6 +967,51 @@ async fn restoring_a_version_brings_its_file_back(pool: PgPool) {
     assert_eq!(restored["sizes"], json!({"thumbnail": null}));
     assert_eq!(held(&pool, &id, "published_file").await, Some(old));
     assert_eq!(state_of(&pool, old).await, "live");
+    assert_eq!(restored["sha256"], sha(&image), "{restored}");
+    assert_eq!(restored["storedSha256"], sha(&image), "{restored}");
+}
+
+/// A version written before the hash walk reached its file, read by a restore just before
+/// the walk commits, still brings the file back with the hashes the walk gave it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_restore_racing_the_hash_walk_keeps_the_files_hashes(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({"versions": {"maxVersions": 10}})).await;
+    let image = png(1, 1);
+    let doc = upload(&app, "POST", "/api/images", Some(&image), "a.png", None).await;
+    assert_eq!(doc.status, 201, "{}", doc.json);
+    let id = doc.json["id"].as_str().unwrap().to_owned();
+    let one = format!("/api/images/{id}");
+    let old = held(&pool, &id, "published_file").await.unwrap();
+    let res = upload(&app, "PATCH", &one, Some(&png(2, 2)), "b.png", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    // The version as the restore read it: from before the walk, no hashes. The file row
+    // has them, as the walk committed them.
+    sqlx::query("UPDATE versions SET data = data - 'sha256' - 'storedSha256' WHERE file_id = $1")
+        .bind(old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let first = ok(&app, "GET", &format!("{one}/versions"), None).await["docs"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let restored = ok(
+        &app,
+        "POST",
+        &format!("{one}/versions/{first}/restore"),
+        None,
+    )
+    .await;
+    assert_eq!(held(&pool, &id, "published_file").await, Some(old));
+    assert_eq!(restored["sha256"], sha(&image), "{restored}");
+    assert_eq!(restored["storedSha256"], sha(&image), "{restored}");
+    hashes(&pool, &app, &restored).await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -1822,4 +1890,167 @@ async fn paste_url_allow_list_and_cap(pool: PgPool) {
     .await;
     assert_problem(&res, 400);
     assert_eq!(res.json["detail"], "this collection doesn't take URLs");
+}
+
+/// The bytes `doc`'s file is served with.
+async fn served(app: &Router, doc: &Value) -> Vec<u8> {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let url = url::Url::parse(doc["url"].as_str().unwrap()).unwrap();
+    let req = Request::get(url.path()).body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), 200, "{}", doc["url"]);
+    res.into_body().collect().await.unwrap().to_bytes().to_vec()
+}
+
+/// `doc`'s two hashes, checked against its file row's and against what's served:
+/// `storedSha256` is the hash of the bytes served. Returns (`sha256`, `storedSha256`).
+async fn hashes(pool: &PgPool, app: &Router, doc: &Value) -> (String, String) {
+    let (sent, kept) = (doc["sha256"].clone(), doc["storedSha256"].clone());
+    for h in [&sent, &kept] {
+        let h = h.as_str().unwrap_or_else(|| panic!("no hash: {doc}"));
+        assert_eq!(h.len(), 64, "{h}");
+        assert!(
+            h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+    }
+    let row = files::get(
+        pool,
+        held(pool, doc["id"].as_str().unwrap(), "published_file")
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(row.sha256.as_deref(), sent.as_str(), "the row's sha256");
+    assert_eq!(
+        row.stored_sha256.as_deref(),
+        kept.as_str(),
+        "the row's storedSha256"
+    );
+    assert_eq!(
+        kept,
+        sha(&served(app, doc).await),
+        "storedSha256 is what's served"
+    );
+    (sent.as_str().unwrap().into(), kept.as_str().unwrap().into())
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_untouched_png_has_equal_hashes(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({})).await;
+    let image = png(3, 2);
+    let res = upload(&app, "POST", "/api/images", Some(&image), "a.png", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let (sent, kept) = hashes(&pool, &app, &res.json).await;
+    assert_eq!(sent, sha(&image));
+    assert_eq!(kept, sent, "stored as sent");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_jpeg_with_exif_stores_a_different_hash(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({})).await;
+    let jpeg = fixtures::with_exif(
+        fixtures::encoded(&fixtures::gradient(16, 8), image::ImageFormat::Jpeg),
+        fixtures::exif(None, true),
+    );
+    let res = upload(&app, "POST", "/api/images", Some(&jpeg), "gps.jpg", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let (sent, kept) = hashes(&pool, &app, &res.json).await;
+    assert_eq!(sent, sha(&jpeg), "the bytes as sent");
+    assert_ne!(kept, sent, "the EXIF was stripped");
+    // A sanitised SVG too is hashed as stored.
+    let dirty = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><script>alert(2)</script></svg>"#;
+    let res = upload(&app, "POST", "/api/images", Some(dirty), "a.svg", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let (sent, kept) = hashes(&pool, &app, &res.json).await;
+    assert_eq!(sent, sha(dirty));
+    assert_ne!(kept, sent, "the script was taken out");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_replaced_file_brings_both_hashes(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({})).await;
+    let doc = upload(&app, "POST", "/api/images", Some(&png(1, 1)), "a.png", None).await;
+    assert_eq!(doc.status, 201, "{}", doc.json);
+    let id = doc.json["id"].as_str().unwrap();
+    let bigger = png(4, 4);
+    let res = upload(
+        &app,
+        "PATCH",
+        &format!("/api/images/{id}"),
+        Some(&bigger),
+        "a.png",
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let (sent, kept) = hashes(&pool, &app, &res.json).await;
+    assert_eq!(
+        (sent.as_str(), kept.as_str()),
+        (&*sha(&bigger), &*sha(&bigger))
+    );
+    assert_ne!(res.json["sha256"], doc.json["sha256"], "not the old file's");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_pasted_url_is_hashed(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({"upload": {"skipSafeFetch": true}})).await;
+    let image = png(3, 2);
+    let addr = file_server("cat.png", image.clone()).await;
+    let url = format!("http://{addr}/cat.png");
+    let res = call(&app, "POST", "/api/images", Some(pasted(&url, "x"))).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let (sent, kept) = hashes(&pool, &app, &res.json).await;
+    assert_eq!(
+        (sent.as_str(), kept.as_str()),
+        (&*sha(&image), &*sha(&image))
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_resized_original_is_hashed_as_stored(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(
+        &app,
+        "images",
+        json!({"upload": {"resizeOptions": {"width": 100}}}),
+    )
+    .await;
+    let png = fixtures::encoded(&fixtures::gradient(300, 200), image::ImageFormat::Png);
+    let res = upload(&app, "POST", "/api/images", Some(&png), "a.png", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["width"], 100, "{}", res.json);
+    let (sent, kept) = hashes(&pool, &app, &res.json).await;
+    assert_eq!(sent, sha(&png));
+    assert_eq!(kept, sha(&stored(&d)));
+    assert_ne!(kept, sent, "resized");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_exif_rotated_image_is_hashed_as_stored(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({})).await;
+    let jpeg = fixtures::with_exif(
+        fixtures::encoded(&fixtures::gradient(40, 20), image::ImageFormat::Jpeg),
+        fixtures::exif(Some(6), false),
+    );
+    let res = upload(&app, "POST", "/api/images", Some(&jpeg), "turned.jpg", None).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["width"], 20, "turned upright: {}", res.json);
+    let (sent, kept) = hashes(&pool, &app, &res.json).await;
+    assert_eq!(sent, sha(&jpeg));
+    assert_eq!(kept, sha(&stored(&d)));
+    assert_ne!(kept, sent, "re-encoded upright");
 }

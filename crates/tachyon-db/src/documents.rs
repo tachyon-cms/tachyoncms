@@ -130,8 +130,8 @@ impl FileChange {
 
 /// The file `copy` of live document `id` of `collection_id` holds, if any; `NotFound`
 /// without that copy.
-pub async fn file_of(
-    pool: &PgPool,
+pub async fn file_of<'e>(
+    conn: impl sqlx::PgExecutor<'e>,
     collection_id: Uuid,
     id: Uuid,
     copy: DocCopy,
@@ -146,7 +146,7 @@ pub async fn file_of(
         id,
         copy == DocCopy::Draft,
     )
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?
     .ok_or(DbError::NotFound)
 }

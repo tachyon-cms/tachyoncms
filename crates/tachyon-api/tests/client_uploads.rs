@@ -2360,3 +2360,52 @@ async fn removing_upload_stops_client_uploads(pool: PgPool) {
         "nothing new was reserved"
     );
 }
+
+/// A claimed file is hashed from the bytes the server downloaded to check it: its row and
+/// its document both hold the hashes, and `storedSha256` is the stored object's.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_claimed_upload_is_hashed_in_row_and_json(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "media", json!({})).await;
+    let image = png(3, 2);
+    let res = instructions(&app, "media", "a.png", "image/png", image.len() as u64).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let file = put_to(&d.bucket, &res.json, &image);
+    let doc = ok(&app, "POST", "/api/media", json!({"file": file})).await;
+    let want = tachyon_media::sha256_hex(&image);
+    assert_eq!(doc["sha256"], want, "{doc}");
+    assert_eq!(doc["storedSha256"], want, "{doc}");
+    let rows = file_states(&pool, "media").await;
+    let row = files::get(&pool, rows[0].0).await.unwrap();
+    assert_eq!(row.sha256.as_deref(), Some(&*want));
+    assert_eq!(row.stored_sha256.as_deref(), Some(&*want));
+    // This bucket's downloads redirect: the stored object is what's served.
+    assert_eq!(std::fs::read(d.bucket.join(&row.key)).unwrap(), image);
+}
+
+/// A claimed file the server rewrites (its EXIF stripped) is hashed both ways: as the
+/// client put it, and as stored.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_claimed_jpeg_with_exif_is_hashed_as_stored(pool: PgPool) {
+    use tachyon_media::{fixtures, sha256_hex as sha};
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "media", json!({})).await;
+    let jpeg = fixtures::with_exif(
+        fixtures::encoded(&fixtures::gradient(16, 8), image::ImageFormat::Jpeg),
+        fixtures::exif(None, true),
+    );
+    let res = instructions(&app, "media", "a.jpg", "image/jpeg", jpeg.len() as u64).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let file = put_to(&d.bucket, &res.json, &jpeg);
+    let doc = ok(&app, "POST", "/api/media", json!({"file": file})).await;
+    let rows = file_states(&pool, "media").await;
+    let row = files::get(&pool, rows[0].0).await.unwrap();
+    let kept = std::fs::read(d.bucket.join(&row.key)).unwrap();
+    assert_ne!(kept, jpeg, "rewritten");
+    assert_eq!(doc["sha256"], sha(&jpeg), "{doc}");
+    assert_eq!(doc["storedSha256"], sha(&kept), "{doc}");
+    assert_eq!(row.sha256.as_deref(), Some(&*sha(&jpeg)));
+    assert_eq!(row.stored_sha256.as_deref(), Some(&*sha(&kept)));
+}

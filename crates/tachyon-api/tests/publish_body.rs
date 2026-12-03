@@ -679,20 +679,37 @@ async fn a_restricted_key_names_upload_built_ins(pool: PgPool) {
 }
 
 /// A new file with the same name, type and length gives the same fields as the published
-/// one: the file itself is the change.
-#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn a_same_looking_file_swap_is_a_change(pool: PgPool) {
+/// one, bar its hashes: the file itself is the change. `unhashed` strips the hashes from
+/// both copies first, as for a file stored before hashing, so only the file's identity
+/// can catch the swap.
+async fn same_looking_swap(pool: &PgPool, unhashed: bool) {
+    const HASHES: [&str; 2] = ["sha256", "storedSha256"];
     let base = tempfile::tempdir().unwrap();
-    let (admin, _, _) = images(&pool, base.path()).await;
+    let (admin, _, _) = images(pool, base.path()).await;
     let res = upload(&admin, "POST", "/api/images", Some(b"aaaa"), "a.txt", None).await;
     assert_eq!(res.status, 201, "{}", res.json);
-    let one = format!("/api/images/{}", id_of(&res.json));
+    let id = id_of(&res.json);
+    let one = format!("/api/images/{id}");
     ok(&admin, "POST", &format!("{one}/publish"), None).await;
     let before = live(&admin, &one).await;
     let res = upload(&admin, "PATCH", &one, Some(b"bbbb"), "a.txt", None).await;
     assert_eq!(res.status, 200, "{}", res.json);
     for f in tachyon_core::uploads::SERVER_SET {
-        assert_eq!(res.json[f], before[f], "{f}: the swap looks the same");
+        if HASHES.contains(f) {
+            assert_ne!(res.json[f], before[f], "{f}: the hashes see the swap");
+        } else {
+            assert_eq!(res.json[f], before[f], "{f}: the swap looks the same");
+        }
+    }
+    if unhashed {
+        sqlx::query(
+            "UPDATE documents SET draft = draft - 'sha256' - 'storedSha256',
+                    published = published - 'sha256' - 'storedSha256' WHERE id = $1",
+        )
+        .bind(id.parse::<Uuid>().unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
     }
     let res = publish(&admin, &one, json!({"onlyFields": []})).await;
     assert_problem(&res, 409);
@@ -707,6 +724,16 @@ async fn a_same_looking_file_swap_is_a_change(pool: PgPool) {
         before["publishedAt"],
         "published, not skipped"
     );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_same_looking_file_swap_is_a_change(pool: PgPool) {
+    same_looking_swap(&pool, false).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_same_looking_swap_of_an_unhashed_file_is_a_change(pool: PgPool) {
+    same_looking_swap(&pool, true).await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

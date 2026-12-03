@@ -604,3 +604,84 @@ async fn a_folders_made_just_before_the_upgrade_stays_yours(pool: PgPool) {
     MIGRATOR.run(&pool).await.unwrap();
     assert!(!row(&pool, "folders").await.2);
 }
+
+/// The last migration before the file hashes.
+const BEFORE_HASHES: i64 = 20261202235959;
+
+/// The `hash_files` jobs queued, as (state, payload, max attempts).
+async fn hash_walks(pool: &PgPool) -> Vec<(String, Value, i32)> {
+    sqlx::query_as(
+        "SELECT state, payload, max_attempts FROM jobs
+         WHERE kind = 'hash_files' AND dedupe_key = 'hash_files'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// A live file of a new upload collection, as a server before the hashes stored one.
+async fn insert_live_file(pool: &PgPool) {
+    let media = insert_collection(
+        pool,
+        json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]}),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO files (id, tenant_id, collection_id, storage, key, filename, mime_type,
+                            filesize, names, state)
+         VALUES ($1, $2, $3, 'local', 'k/a.png', 'a.png', 'image/png', 3, ARRAY['a.png'],
+                 'live')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(DEFAULT_TENANT)
+    .bind(media)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrations = false)]
+async fn hash_migration_queues_one_walk_only_with_live_files(pool: PgPool) {
+    MIGRATOR.run_to(BEFORE_HASHES, &pool).await.unwrap();
+    insert_live_file(&pool).await;
+    MIGRATOR.run(&pool).await.unwrap();
+    assert_eq!(
+        hash_walks(&pool).await,
+        [("queued".into(), json!({"after": null}), 20)]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn hash_migration_queues_nothing_on_an_empty_database(pool: PgPool) {
+    MIGRATOR.run_to(BEFORE_HASHES, &pool).await.unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    assert_eq!(hash_walks(&pool).await, []);
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_second_hash_files_insert_violates_jobs_one_pending(pool: PgPool) {
+    MIGRATOR.run_to(BEFORE_HASHES, &pool).await.unwrap();
+    insert_live_file(&pool).await;
+    MIGRATOR.run(&pool).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let again = tachyon_db::jobs::add(
+        &mut conn,
+        &tachyon_db::jobs::NewJob {
+            kind: "hash_files",
+            document_id: None,
+            collection_id: None,
+            payload: json!({"after": null}),
+            run_at: time::OffsetDateTime::now_utc(),
+            dedupe_key: Some("hash_files".into()),
+            created_by: None,
+            key_id: None,
+            max_attempts: Some(20),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&again, Err(tachyon_db::DbError::UniqueViolation(c)) if c == "jobs_one_pending"),
+        "{again:?}"
+    );
+    assert_eq!(hash_walks(&pool).await.len(), 1);
+}

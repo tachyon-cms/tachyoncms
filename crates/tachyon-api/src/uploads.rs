@@ -20,6 +20,7 @@ use axum::http::header::CONTENT_TYPE;
 use futures_util::{Stream, StreamExt as _};
 use multer::{Constraints, Multipart, SizeLimit};
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 use tachyon_core::uploads::{
     CropRect, PasteUrl, SERVER_SET, UPLOAD_EDITS, Upload, UploadEdits, mime_allowed, restricted,
     sanitize_filename,
@@ -262,14 +263,21 @@ async fn checked_claim(
     if let Some(limit) = limit {
         limit.lengthen();
     }
-    let spool = download(storage, staging, &state.media.temp_dir, &row.filename, cap)
-        .await
-        .map_err(|e| match e.is_not_found() {
-            // Swept between its `head` and its download: gone, like any other.
-            true => unclaimed(),
-            false => unread(e),
-        })?
-        .ok_or_else(too_big)?;
+    let spool = download(
+        storage,
+        staging,
+        &state.media.temp_dir,
+        &row.filename,
+        cap,
+        true,
+    )
+    .await
+    .map_err(|e| match e.is_not_found() {
+        // Swept between its `head` and its download: gone, like any other.
+        true => unclaimed(),
+        false => unread(e),
+    })?
+    .ok_or_else(too_big)?;
     let mut checked = check_and_process(state, u, spool).await?;
     checked.source = match checked.source {
         Source::Spool(spool) => Source::Claimed {
@@ -281,19 +289,21 @@ async fn checked_claim(
     Ok(checked)
 }
 
-/// The object at `key`, streamed into a new spool file in `dir` named `name`; `None`, and
-/// the spool deleted, once it's past `cap` bytes.
+/// The object at `key`, streamed into a new spool file in `dir` named `name`, and hashed
+/// when `hashed`; `None`, and the spool deleted, once it's past `cap` bytes.
 pub(crate) async fn download(
     storage: &Storage,
     key: &str,
     dir: &Path,
     name: &str,
     cap: u64,
+    hashed: bool,
 ) -> Result<Option<Spool>, StorageError> {
     let got = storage.get_range(key, None).await?;
     let file = tachyon_media::spool_in(dir)?;
     let mut out = tokio::fs::File::from_std(file.reopen()?);
     let (mut head, mut len) = (Vec::with_capacity(HEAD), 0u64);
+    let mut hash = hashed.then(Sha256::new);
     let mut chunks = got.into_stream();
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk?;
@@ -303,6 +313,9 @@ pub(crate) async fn download(
         }
         let room = HEAD - head.len();
         head.extend_from_slice(&chunk[..room.min(chunk.len())]);
+        if let Some(hash) = &mut hash {
+            hash.update(&chunk);
+        }
         out.write_all(&chunk).await?;
     }
     out.flush().await?;
@@ -311,6 +324,7 @@ pub(crate) async fn download(
         len,
         head,
         name: name.to_owned(),
+        sha256: hash.map(tachyon_media::sha256_finish),
     }))
 }
 
@@ -332,6 +346,11 @@ pub(crate) struct Checked {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub blurhash: Option<String>,
+    /// The SHA-256 of the bytes as sent, and of the bytes as stored after any rewrite, in
+    /// lowercase hex. A crop's file is the server's own, so both are its stored hash; a
+    /// focal copy has the bytes of the file it copies, and its two hashes.
+    pub sha256: Option<String>,
+    pub stored_sha256: Option<String>,
     /// For an edit, the file it was made from, which the document must still hold.
     pub edits: Option<Uuid>,
 }
@@ -679,11 +698,13 @@ async fn spool_part(part: &mut multer::Field<'_>, temp_dir: &Path) -> Result<Spo
     let file = tachyon_media::spool_in(temp_dir).map_err(internal)?;
     let mut out = tokio::fs::File::from_std(file.as_file().try_clone().map_err(internal)?);
     let (mut head, mut len) = (Vec::with_capacity(HEAD), 0u64);
+    let mut hash = Sha256::new();
     // On any error `file` is dropped, which deletes it.
     while let Some(chunk) = part.chunk().await.map_err(refused)? {
         let room = HEAD - head.len();
         head.extend_from_slice(&chunk[..room.min(chunk.len())]);
         len += chunk.len() as u64;
+        hash.update(&chunk);
         out.write_all(&chunk).await.map_err(internal)?;
     }
     out.flush().await.map_err(internal)?;
@@ -692,6 +713,7 @@ async fn spool_part(part: &mut multer::Field<'_>, temp_dir: &Path) -> Result<Spo
         len,
         head,
         name,
+        sha256: Some(tachyon_media::sha256_finish(hash)),
     })
 }
 
@@ -854,6 +876,14 @@ pub(crate) async fn check_and_process(
     let mime = sniff(&spool.head);
     type_allowed(u, mime, &spool.name)?;
     let (mut mime, mut width, mut height, mut blurhash) = (mime, None, None, None);
+    // Every spool a request checks is hashed as it's written; one that isn't would store a
+    // file no lookup by its bytes could find.
+    let Some(sent) = spool.sha256.clone() else {
+        return Err(ApiError::Internal(
+            "an upload was spooled without its hash".into(),
+        ));
+    };
+    let mut stored_sha256 = sent.clone();
     if mime == "image/svg+xml" {
         let path = spool.file.path().to_path_buf();
         // The file and what it's sanitised to are held whole, as a decode holds an image.
@@ -873,19 +903,24 @@ pub(crate) async fn check_and_process(
                 std::fs::write(&path, &clean.bytes).map_err(|e| {
                     ApiError::Internal(format!("can't write a spooled upload: {e}"))
                 })?;
-                Ok::<_, ApiError>(clean)
+                let hash = tachyon_media::sha256_hex(&clean.bytes);
+                Ok::<_, ApiError>((clean, hash))
             })();
             (spool, clean)
         })
         .await?;
         spool = back;
-        let clean = clean?;
+        let (clean, hash) = clean?;
+        stored_sha256 = hash;
         spool.len = clean.bytes.len() as u64;
         (width, height) = (clean.width, clean.height);
     } else if picture::decodes(mime) {
         let (back, done) =
             processed(state, u, spool, image_refused, picture::process_original).await?;
         spool = back;
+        if let Some(hash) = &done.sha256 {
+            stored_sha256.clone_from(hash);
+        }
         if done.mime != mime {
             spool.name = with_extension(&spool.name, done.mime);
         }
@@ -899,6 +934,8 @@ pub(crate) async fn check_and_process(
     Ok(Checked {
         name: spool.name.clone(),
         filesize: spool.len,
+        sha256: Some(sent),
+        stored_sha256: Some(stored_sha256),
         source: Source::Spool(spool),
         mime: mime.to_owned(),
         width,
@@ -987,6 +1024,8 @@ pub(crate) fn server_fields(u: &Upload, f: &Checked, filename: &str) -> Map<Stri
     out.insert("height".into(), f.height.into());
     out.insert("sizes".into(), sizes.into());
     out.insert("blurhash".into(), f.blurhash.clone().into());
+    out.insert("sha256".into(), f.sha256.clone().into());
+    out.insert("storedSha256".into(), f.stored_sha256.clone().into());
     out
 }
 
@@ -1318,6 +1357,10 @@ pub(crate) async fn edited(
         width: dimension(row.width),
         height: dimension(row.height),
         blurhash: row.blurhash.clone(),
+        // A focal point alone copies the stored bytes as they are, so it keeps the hash of
+        // the bytes as sent: `content push` still finds the copy by its local original.
+        sha256: row.sha256.clone(),
+        stored_sha256: row.stored_sha256.clone(),
         edits: Some(from),
     };
     let Some(crop) = &e.crop else {
@@ -1355,6 +1398,8 @@ pub(crate) async fn edited(
     checked.filesize = done.filesize;
     (checked.width, checked.height) = (Some(done.width), Some(done.height));
     checked.blurhash = done.blurhash;
+    // A cut is always a new file, hashed as it was written.
+    (checked.sha256, checked.stored_sha256) = (done.sha256.clone(), done.sha256);
     checked.source = Source::Spool(spool);
     Ok(Some(checked))
 }
@@ -1366,7 +1411,8 @@ async fn fetch_spool(
     dir: &Path,
     name: &str,
 ) -> Result<Spool, ApiError> {
-    download(storage, key, dir, name, u64::MAX)
+    // Only ever cut, so its hash is the cut file's.
+    download(storage, key, dir, name, u64::MAX, false)
         .await
         .map_err(|e| match e.is_not_found() {
             true => gone_meanwhile(),
@@ -1410,6 +1456,8 @@ pub(crate) async fn persist(
         height: dimension(f.height).map_err(|_| too_big("the height"))?,
         focal,
         blurhash: f.blurhash.as_deref(),
+        sha256: f.sha256.as_deref(),
+        stored_sha256: f.stored_sha256.as_deref(),
         issued_to: None,
         document,
     };
@@ -1635,6 +1683,8 @@ async fn upload_instructions_in(
         height: None,
         focal: (50.0, 50.0),
         blurhash: None,
+        sha256: None,
+        stored_sha256: None,
         issued_to: Some((user, access.key_id())),
         document: replaces.map(|(id, _)| id),
     };
@@ -1835,6 +1885,7 @@ mod tests {
                 len: bytes.len() as u64,
                 head: bytes[..bytes.len().min(HEAD)].to_vec(),
                 name: name.into(),
+                sha256: Some(tachyon_media::sha256_hex(bytes)),
             }
         };
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
@@ -1858,5 +1909,31 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A spool with no hash is never checked and stored with a null one: it's a 500.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_unhashed_spool_is_refused(pool: sqlx::PgPool) {
+        let state = AppState {
+            pool: pool.clone(),
+            schemas: Arc::new(crate::schemas::Schemas::load(&pool).await.unwrap()),
+            auth: Arc::new(crate::auth::AuthState::new(Default::default()).unwrap()),
+            inline_rows: crate::collections::INLINE_ROWS,
+            media: Default::default(),
+            live_preview: Default::default(),
+            fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+        };
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+        let mut file = tachyon_media::spool_in(&std::env::temp_dir()).unwrap();
+        std::io::Write::write_all(&mut file, svg).unwrap();
+        let spool = Spool {
+            file,
+            len: svg.len() as u64,
+            head: svg.to_vec(),
+            name: "a.svg".into(),
+            sha256: None,
+        };
+        let got = check_and_process(&state, &Upload::default(), spool).await;
+        assert!(matches!(got, Err(ApiError::Internal(_))), "not refused");
     }
 }

@@ -1,9 +1,10 @@
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tachyon_core::CollectionSchema;
-use tachyon_core::query::ValueKind;
+use tachyon_core::query::{DocCopy, ValueKind, parse_filter, parse_query};
 use tachyon_db::documents::{self, Prepared};
 use tachyon_db::indexes::{IndexKind, index_name, reconcile_indexes};
+use tachyon_db::query::{self, ListQuery};
 use tachyon_db::{DbError, collections};
 
 fn schema(price: Value) -> CollectionSchema {
@@ -285,4 +286,143 @@ async fn a_cancelled_reconcile_releases_its_lock(pool: PgPool) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(free, "the lock outlived the cancelled reconcile");
+}
+
+fn images(drafts: bool) -> CollectionSchema {
+    let versions = if drafts {
+        json!({"drafts": true})
+    } else {
+        Value::Null
+    };
+    serde_json::from_value(
+        json!({"slug": "images", "upload": true, "versions": versions, "fields": []}),
+    )
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn upload_collections_get_four_hash_indexes_with_drafts_two_without(pool: PgPool) {
+    for drafts in [true, false] {
+        let mut schema = images(drafts);
+        schema.slug = format!("images{drafts}");
+        let c = collections::create(&pool, &schema).await.unwrap();
+        reconcile_indexes(&pool, c.id).await.unwrap();
+        for field in ["sha256", "storedSha256"] {
+            let published = index_name(c.id, field, IndexKind::Equal, ValueKind::Text);
+            let draft = index_name(c.id, field, IndexKind::EqualDraft, ValueKind::Text);
+            assert!(published.starts_with("documents_eq_"), "{published}");
+            assert_ne!(published, draft);
+            assert_eq!(index_state(&pool, &published).await, Some(true), "{field}");
+            let want_draft = drafts.then_some(true);
+            assert_eq!(
+                index_state(&pool, &draft).await,
+                want_draft,
+                "{field} draft"
+            );
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_draft_hash_lookup_uses_its_index(pool: PgPool) {
+    let schema = images(true);
+    let c = collections::create(&pool, &schema).await.unwrap();
+    reconcile_indexes(&pool, c.id).await.unwrap();
+    // With rows and stats, a hash lookup is selective: the planner then picks the hash
+    // index over walking the collection's id order.
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published, draft)
+         SELECT gen_random_uuid(), $1, $2, 'published',
+                jsonb_build_object('sha256', md5(i::text), 'storedSha256', md5(i::text)),
+                jsonb_build_object('sha256', md5(i::text), 'storedSha256', md5(i::text))
+         FROM generate_series(1, 2000) i",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(c.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let filter = |q: &str| parse_filter(schema.data(), &parse_query(q).unwrap()["where"]).unwrap();
+    // One hash, and the `where[or]` of both that `content push` sends.
+    let one = filter("where[storedSha256][equals]=abc");
+    let either = filter("where[or][0][sha256][equals]=abc&where[or][1][storedSha256][equals]=abc");
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    for (copy, kind) in [
+        (DocCopy::Draft, IndexKind::EqualDraft),
+        (DocCopy::Published, IndexKind::Equal),
+    ] {
+        for (f, fields) in [
+            (&one, &["storedSha256"][..]),
+            (&either, &["sha256", "storedSha256"][..]),
+        ] {
+            let q = ListQuery {
+                filter: Some(f),
+                sort: None,
+                limit: 10,
+                offset: 0,
+                after: None,
+                count: false,
+                copy,
+                owner: None,
+            };
+            let lines = query::explain_list(&mut conn, c.id, &q).await.unwrap();
+            for field in fields {
+                let name = index_name(c.id, field, kind, ValueKind::Text);
+                assert!(
+                    lines.iter().any(|l| l.contains(&name)),
+                    "{copy:?} {field}: {lines:#?}"
+                );
+            }
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_filterable_hash_field_gets_no_second_equality_index(pool: PgPool) {
+    let schema: CollectionSchema = serde_json::from_value(json!({
+        "slug": "images", "upload": true, "versions": {"drafts": true},
+        "fields": [{"name": "sha256", "type": "text", "filterable": true}]
+    }))
+    .unwrap();
+    let filterable = schema
+        .data()
+        .iter()
+        .find(|f| f.name == "sha256")
+        .unwrap()
+        .filterable;
+    let c = collections::create(&pool, &schema).await.unwrap();
+    reconcile_indexes(&pool, c.id).await.unwrap();
+    let has = async |kind| {
+        let name = index_name(c.id, "sha256", kind, ValueKind::Text);
+        index_state(&pool, &name).await == Some(true)
+    };
+    // Holds because a built-in overrides a site's `filterable`, so a hash field never gets both.
+    assert_eq!(has(IndexKind::Filter).await, filterable);
+    assert_eq!(has(IndexKind::Equal).await, !filterable);
+    assert!(has(IndexKind::EqualDraft).await);
+}
+
+#[test]
+fn an_existing_index_name_never_changes() {
+    let id = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+    assert_eq!(
+        index_name(id, "slug", IndexKind::Unique, ValueKind::Text),
+        "documents_uq_5d2aaae20672f4de"
+    );
+    assert_eq!(
+        index_name(id, "slug", IndexKind::Filter, ValueKind::Text),
+        "documents_ix_5d2aaae20672f4de"
+    );
+    assert_eq!(
+        index_name(id, "slug", IndexKind::FilterDesc, ValueKind::Text),
+        "documents_ix_c2755110f55638e9"
+    );
 }
