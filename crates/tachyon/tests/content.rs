@@ -1944,7 +1944,7 @@ mod publish {
             // Whole, as pull writes it: a field the live copy hasn't is null.
             format!(
                 r#"{{"title": "Draft", "summary": "S",
-                     "_published": {{"title": "{live}", "summary": null}}}}"#
+                     "_published": {{"title": "{live}", "slug": "a", "summary": null}}}}"#
             )
         };
         put(dir.path(), "posts/a.json", &file("Live"));
@@ -2000,9 +2000,14 @@ mod publish {
         put(dir.path(), "posts/a.json", &file("Live 2"));
         let run = push(port, &key, dir.path(), &["--publish", "--dry-run"]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
-        assert!(
-            run.lines()
-                .contains(&"^ publish posts/a (_published, forecast)"),
+        // The same lines as the real run below.
+        assert_eq!(
+            run.lines(),
+            [
+                "^ publish posts/a (_published, forecast)",
+                "~ update posts/a: summary, title",
+                "pushed 1: 0 created, 1 updated, 0 unchanged, 0 failed"
+            ],
             "{run:?}"
         );
         assert_eq!(writes(&pool).await, before);
@@ -2059,6 +2064,171 @@ mod publish {
         }
         assert_eq!(writes(&pool).await, before);
         assert_eq!(live(&admin, "posts", "a").await.unwrap()["title"], "Live");
+        admin.close().await;
+    }
+
+    /// The restore publishes only `_published`'s fields (amended q8): an editor's draft edit
+    /// in a field the key can't read blocks it, and the top level is still written back.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_restore_doesnt_publish_a_hidden_draft_edit(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+                {"name": "secret", "type": "text", "access": {"read": {"role": "admin"}}},
+            ]}),
+        )
+        .await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |live: &str| {
+            format!(r#"{{"title": "Draft", "_published": {{"title": "{live}", "slug": "a"}}}}"#)
+        };
+        put(dir.path(), "notes/a.json", &file("Live"));
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(live(&admin, "notes", "a").await.unwrap()["title"], "Live");
+        edit(&admin, "notes", "a", json!({"secret": "s"})).await;
+        put(dir.path(), "notes/a.json", &file("Live 2"));
+
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "! notes/a: not published; draft has edits not in your files (1 field you can't read)\n",
+            "{run:?}"
+        );
+        assert!(run.lines().contains(&"~ update notes/a: title"), "{run:?}");
+        let note = live(&admin, "notes", "a").await.unwrap();
+        assert_eq!(
+            (&note["title"], &note["secret"]),
+            (&json!("Live"), &Value::Null)
+        );
+        assert_eq!(by_slug(&admin, "notes", "a").await["title"], "Draft");
+        admin.close().await;
+    }
+
+    /// A restore the key can't write fails the same way in a dry run as in the real one.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_dry_run_restore_fails_as_the_real_run_does(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+                {"name": "locked", "type": "text", "access": {"update": {"role": "admin"}}},
+            ]}),
+        )
+        .await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "notes/a.json",
+            r#"{"title": "A", "_published": {"title": "A", "locked": "x"}}"#,
+        );
+        for extra in [&["--publish", "--dry-run"][..], &["--publish"]] {
+            let run = push(port, &key, dir.path(), extra).await;
+            assert_eq!(run.code, Some(1), "{run:?}");
+            assert_eq!(
+                run.stderr, "✗ notes/a.json: this key can't update `locked` in notes\n",
+                "{run:?}"
+            );
+        }
+        admin.close().await;
+    }
+
+    /// An editor's schedule wins over a restore too (m5); the top level is still written.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_scheduled_document_isnt_restored(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "posts/a.md", "---\ntitle: A\n---\n");
+        assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+        let id = by_slug(&admin, "posts", "a").await["id"].clone();
+        let at = format!("/api/posts/{}/schedule", id.as_str().unwrap());
+        let when = json!({"publishAt": "2030-01-01T09:00:00Z"});
+        let (status, res) = admin.send(Method::PUT, &at, Some(when)).await;
+        assert_eq!(status, 200, "{res}");
+        let date = res["publishAt"].as_str().unwrap().to_owned();
+        std::fs::remove_file(dir.path().join("posts/a.md")).unwrap();
+        put(
+            dir.path(),
+            "posts/a.json",
+            r#"{"title": "B", "_published": {"title": "Live", "slug": "a"}}"#,
+        );
+
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            format!("! posts/a: not published; scheduled for {date}\n"),
+            "{run:?}"
+        );
+        assert!(run.lines().contains(&"~ update posts/a: title"), "{run:?}");
+        assert!(live(&admin, "posts", "a").await.is_none());
+        assert_eq!(by_slug(&admin, "posts", "a").await["title"], "B");
+        admin.close().await;
+    }
+
+    /// A global's `_published` is restored, from a global never saved (nothing live, so
+    /// `draft=false` finds no published copy) and again from one that's live.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_global_is_restored(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "banner", "kind": "global", "versions": {"drafts": true}, "fields": [
+                {"name": "text", "type": "text"},
+            ]}),
+        )
+        .await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file =
+            |live: &str| format!(r#"{{"text": "Draft", "_published": {{"text": "{live}"}}}}"#);
+        put(dir.path(), "globals/banner.json", &file("Live"));
+        let only = ["--publish", "--collection", "globals"];
+
+        let run = push(port, &key, dir.path(), &only).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.lines()
+                .contains(&"^ publish globals/banner (_published)"),
+            "{run:?}"
+        );
+        assert!(run.stderr.is_empty(), "{run:?}");
+        assert_eq!(
+            get(&admin, "/api/globals/banner?depth=0").await["text"],
+            "Live"
+        );
+        assert_eq!(
+            get(&admin, "/api/globals/banner?depth=0&draft=true").await["text"],
+            "Draft"
+        );
+
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &only).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(run.lines().contains(&"= globals/banner"), "{run:?}");
+        assert_eq!(writes(&pool).await, before);
+
+        put(dir.path(), "globals/banner.json", &file("Live 2"));
+        let run = push(port, &key, dir.path(), &only).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(run.stderr.is_empty(), "{run:?}");
+        assert_eq!(
+            get(&admin, "/api/globals/banner?depth=0").await["text"],
+            "Live 2"
+        );
+        assert_eq!(
+            get(&admin, "/api/globals/banner?depth=0&draft=true").await["text"],
+            "Draft"
+        );
         admin.close().await;
     }
 

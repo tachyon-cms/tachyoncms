@@ -752,6 +752,20 @@ pub(super) mod tests {
             "slug": {"read": false, "create": true, "update": true},
         }});
         collections.insert("docs".into(), remote(docs, docs_access));
+        let vault = json!({"slug": "vault", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "meta", "type": "group", "fields": [
+                {"name": "open", "type": "text"},
+                {"name": "hidden", "type": "text"},
+            ]},
+        ]});
+        let vault_access = json!({"read": true, "fields": {
+            "title": {"read": true, "create": true, "update": true},
+            "meta": {"read": true, "create": true, "update": true},
+            "meta.open": {"read": true, "create": true, "update": true},
+            "meta.hidden": {"read": false, "create": true, "update": true},
+        }});
+        collections.insert("vault".into(), remote(vault, vault_access));
         Site {
             collections,
             globals: BTreeMap::new(),
@@ -1148,6 +1162,12 @@ pub(super) mod tests {
                 "`_published.sections.0.bad` isn't a field of posts this key can see",
                 "`_published.author`: `_published` links by id, as pull writes it",
             ]
+        );
+        // A field the key can't read is refused inside a group too.
+        let src = r#"{"_published": {"meta": {"open": "o", "hidden": "h"}}}"#;
+        assert_eq!(
+            fails("vault", "vault/a.json", src),
+            ["the key can't read `_published.meta.hidden`"]
         );
         assert_eq!(
             fails(

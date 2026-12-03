@@ -60,6 +60,8 @@ pub(super) enum Job {
         fields: Vec<String>,
         said: Option<String>,
         diff: Option<Vec<String>>,
+        /// An update's draft as read, for the dry run's publish forecast.
+        draft: Option<Map<String, Value>>,
     },
 }
 
@@ -377,7 +379,7 @@ pub async fn run(
                 }) => {
                     // `_published` first: the top level is then written over it (spec D11).
                     let before = stored.clone();
-                    if let Some(now) = w.restore(input, &id.to_string(), false).await? {
+                    if let Some(now) = w.restore(input, &id.to_string(), &before, false).await? {
                         stored = now;
                     }
                     // Renames linking each other, or a new document that waits on this one:
@@ -406,6 +408,7 @@ pub async fn run(
                                 fields,
                                 said: None,
                                 diff,
+                                draft: Some(before.clone()),
                             },
                         ));
                     }
@@ -435,7 +438,7 @@ pub async fn run(
                             done.extend(k);
                             let (id, at) = (doc["id"].as_str(), doc["updatedAt"].as_str());
                             let (id, at) = (id.unwrap_or_default(), at.unwrap_or_default());
-                            w.restore(input, id, true).await?;
+                            w.restore(input, id, &Map::new(), true).await?;
                             w.publish(input, id, at, &doc["publishedAt"], true, None)
                                 .await?;
                         }
@@ -449,6 +452,7 @@ pub async fn run(
                                     fields,
                                     said,
                                     diff,
+                                    draft: None,
                                 },
                             ));
                         }
@@ -460,14 +464,16 @@ pub async fn run(
                     fields,
                     said,
                     diff,
+                    draft,
                 } => {
                     let created = diff.is_none();
                     if let Some(doc) = w.links(input, &id, &fields, said, diff).await? {
                         let at = doc["updatedAt"].as_str().unwrap_or_default();
                         if created {
-                            w.restore(input, &id, true).await?;
+                            w.restore(input, &id, &Map::new(), true).await?;
                         }
-                        w.publish(input, &id, at, &doc["publishedAt"], created, None)
+                        let draft = draft.as_ref();
+                        w.publish(input, &id, at, &doc["publishedAt"], created, draft)
                             .await?;
                     }
                 }
@@ -895,13 +901,15 @@ impl Writer<'_> {
         };
         let r = self.remote(input);
         let draft = draft.cloned().unwrap_or_default();
-        // shortcut: no creator to judge a `$user.id` default by (the API doesn't show it), so
-        // such a field reads as differing; the real publish judges it right
         // Step 10 (uploads) adds the server's file-identity check here: a draft whose file
         // isn't the published copy's counts the upload built-ins as changed.
         let changes = publish::changes(r.schema.data(), &draft, live.as_ref(), None);
+        // No creator to judge a `$user.id` default by (the API doesn't show the key's
+        // user): such a field can't be judged here, so it's left to the real publish.
+        let fields = r.schema.data();
+        let caller = |f: &String| (fields.iter()).any(|d| &d.name == f && d.defaults_to_caller());
         let outside: Vec<String> = (changes.into_iter())
-            .filter(|f| !input.fields.contains_key(f))
+            .filter(|f| !input.fields.contains_key(f) && !caller(f))
             .collect();
         if !outside.is_empty() {
             return Ok(Published::Skipped(format!(
@@ -922,13 +930,16 @@ impl Writer<'_> {
 
     /// A `.json` file's `_published` (spec D11): when it differs from the server's published
     /// copy of the document `id` (m9), written to the draft and published with the
-    /// `updatedAt` of that write and no `onlyFields`. With `back`, the top level is then
-    /// written to the draft again; without, the draft the restore left is returned, for the
-    /// caller's write of the top level to compare with. Without `--publish`, a note.
+    /// `updatedAt` of that write and `_published`'s keys as `onlyFields`. `back` is for a
+    /// document this run made: no `onlyFields`, and the top level is then written to the
+    /// draft again. Without it, the draft the restore left (on a dry run, `_published` over
+    /// `draft`) is returned for the caller's write of the top level to compare with.
+    /// Without `--publish`, a note.
     async fn restore(
         &mut self,
         input: &Input,
         id: &str,
+        draft: &Map<String, Value>,
         back: bool,
     ) -> Result<Option<Map<String, Value>>, Fatal> {
         let Some(published) = &input.published else {
@@ -962,11 +973,6 @@ impl Writer<'_> {
             self.out.unpublished += 1;
             return Ok(None);
         }
-        if self.dry_run {
-            self.out
-                .line(&format!("^ publish {name} (_published, forecast)"));
-            return Ok(None);
-        }
         if self.scope_lost {
             self.out.unpublished += 1;
             return Ok(None);
@@ -977,6 +983,23 @@ impl Writer<'_> {
             self.report(input, &name, Published::Failed(refused.join("; ")), "");
             return Ok(None);
         }
+        // An editor's schedule wins over CI here too (m5): nothing restored, and the top
+        // level is still written by the caller.
+        if !back && let Some(at) = scheduled(self.client, &c, uuid).await? {
+            let why = format!("not published; scheduled for {at}");
+            self.report(input, &name, Published::Skipped(why), "");
+            return Ok(None);
+        }
+        if self.dry_run {
+            self.out
+                .line(&format!("^ publish {name} (_published, forecast)"));
+            // As the real run leaves it: `_published` over the draft, for the top level's
+            // line to compare with.
+            let mut now = draft.clone();
+            now.extend(published.clone());
+            return Ok(Some(now));
+        }
+        let r = self.remote(input);
         let path = match global {
             true => format!(
                 "api/globals/{}?skipUnchanged=true",
@@ -1001,7 +1024,13 @@ impl Writer<'_> {
             }
         };
         let field = |k: &str| now.get(k).cloned().unwrap_or_default();
-        let body = json!({"updatedAt": field("updatedAt"), "skipUnchanged": true});
+        let mut body = json!({"updatedAt": field("updatedAt"), "skipUnchanged": true});
+        // Only what `_published` says goes live: an edit anywhere else, a field it leaves out
+        // or one the key can't read, makes the server refuse (spec D11, amended q8). A
+        // document this run made has no one else's edits.
+        if !back {
+            body["onlyFields"] = keys.into();
+        }
         let done = publish_one(self.client, &c, uuid, &body, &field("publishedAt")).await?;
         self.report(input, &name, done, " (_published)");
         if !back {
