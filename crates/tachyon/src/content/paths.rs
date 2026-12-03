@@ -10,13 +10,14 @@ use std::path::Path;
 
 use tachyon_core::schema::is_identifier;
 use tachyon_core::validate::is_slug;
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 use uuid::Uuid;
 
 use super::files::hidden;
 
 /// A Windows device name: the stem before any extension, trailing spaces dropped, in any
-/// case. Windows opens the device for `con.txt` and `COM1 .md` alike (spec M15).
+/// case. Windows opens the device for `con.txt` and `COM1 .md` alike (spec M15). `COM0` and
+/// `LPT0` aren't devices everywhere, but refusing them costs only a name by id.
 pub(crate) fn device_name(seg: &str) -> bool {
     let stem = seg
         .split('.')
@@ -29,7 +30,7 @@ pub(crate) fn device_name(seg: &str) -> bool {
             let mut d = d.chars();
             matches!(
                 (d.next(), d.next()),
-                (Some('1'..='9' | '¹' | '²' | '³'), None)
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
             )
         })
     });
@@ -43,19 +44,25 @@ fn id_shaped(seg: &str) -> bool {
 }
 
 /// A collection's folder: its slug, when it's a collection slug and not a device name.
+/// Collection slugs are ASCII, so they are NFC already.
 pub fn collection_dir(slug: &str) -> Option<&str> {
     (is_identifier(slug, false) && !device_name(slug)).then_some(slug)
 }
 
-/// A document's file name: its slug when that's a slug, else its id.
+/// A document's file name: its slug when that's a slug, else its id. Slugs aren't
+/// normalised on the server, and push reads a file's name as NFC, so a slug that isn't NFC
+/// already would push back as a different slug: it's written by id.
 pub fn doc_name(slug: Option<&str>, id: Uuid, ext: &str) -> String {
     match slug {
-        Some(s) if is_slug(s) && !device_name(s) && !id_shaped(s) => format!("{s}.{ext}"),
+        Some(s) if is_slug(s) && is_nfc(s) && !device_name(s) && !id_shaped(s) => {
+            format!("{s}.{ext}")
+        }
         _ => format!("{id}.{ext}"),
     }
 }
 
 /// An upload's file name: its filename when that's safe, else its id and a clean extension.
+/// A safe filename is ASCII, so it is NFC already.
 pub fn upload_name(filename: &str, id: Uuid) -> String {
     let ok = (1..=200).contains(&filename.len())
         && filename.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -86,11 +93,20 @@ pub fn upload_by_id(filename: &str, id: Uuid) -> String {
     }
 }
 
-/// A path as a case-insensitive, normalising filesystem sees it: `σ`/`ς`/`Σ`, `ß`/`SS`
-/// and NFC/NFD spellings all come out the same.
+/// A path as a case-insensitive, normalising filesystem sees it: `σ`/`ς`/`Σ`, `ß`/`ẞ`/`SS`
+/// and NFC/NFD spellings all come out the same, and `fold(fold(x)) == fold(x)`.
 pub fn fold(path: &str) -> String {
-    let nfc: String = path.nfc().collect();
-    nfc.to_uppercase().to_lowercase().nfc().collect()
+    let mut s: String = path.nfc().collect();
+    // One round can leave more to fold (`ẞ` lowercases to `ß`, which uppercases to `SS`),
+    // so repeat to a fixed point; a few rounds always reach it.
+    for _ in 0..4 {
+        let next: String = s.to_uppercase().to_lowercase().nfc().collect();
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+    s
 }
 
 /// The paths this run has written, each claimed by one document.
@@ -103,6 +119,8 @@ pub struct Claims {
 impl Claims {
     /// Claims `rel` under `dir`; false when this run already took it, by its folded path or,
     /// for a filesystem that folds differently, by the file already there (spec m6).
+    /// For any one path, `take`, the write and `wrote` must run in that order, one path at a
+    /// time: the inode backstop only sees files already recorded.
     pub fn take(&mut self, dir: &Path, rel: &Path) -> bool {
         let key = fold(&rel.to_string_lossy());
         if self.folded.contains(&key) {
@@ -153,12 +171,15 @@ mod tests {
         ] {
             assert_eq!(upload_name(name, ID), format!("{ID}{ext}"), "{name}");
         }
+        // `COM0` and `LPT0` too: not devices everywhere, but cheap to refuse.
+        assert_eq!(collection_dir("com0"), None);
+        assert_eq!(doc_name(Some("lpt0"), ID, "md"), format!("{ID}.md"));
+        assert_eq!(upload_name("com0.png", ID), format!("{ID}.png"));
         // Not device names: a longer stem, or a number past the list.
         assert_eq!(collection_dir("console"), Some("console"));
         assert_eq!(collection_dir("com10"), Some("com10"));
         assert_eq!(doc_name(Some("con-tact"), ID, "md"), "con-tact.md");
         assert_eq!(upload_name("conf.png", ID), "conf.png");
-        assert_eq!(upload_name("com0.png", ID), "com0.png");
     }
 
     #[test]
@@ -181,6 +202,39 @@ mod tests {
     }
 
     #[test]
+    fn non_nfc_slugs_are_written_by_id() {
+        // Valid slugs the server keeps as sent, which push would read back NFC'd: `ά` with
+        // oxia (NFC is U+03AC), conjoining jamo (NFC is `가`), a CJK compatibility ideograph.
+        for slug in ["\u{1f71}", "\u{1100}\u{1161}", "\u{f900}"] {
+            assert!(is_slug(slug) && !is_nfc(slug), "{slug:?}");
+            assert_eq!(
+                doc_name(Some(slug), ID, "md"),
+                format!("{ID}.md"),
+                "{slug:?}"
+            );
+        }
+        assert_eq!(doc_name(Some("\u{3ac}"), ID, "md"), "\u{3ac}.md");
+        assert_eq!(doc_name(Some("\u{ac00}"), ID, "md"), "\u{ac00}.md");
+    }
+
+    #[test]
+    fn fold_is_idempotent() {
+        assert_eq!(fold("ẞ"), fold("ss"));
+        for x in [
+            "ẞ",
+            "Straße",
+            "ΣΟΦΊΑΣ",
+            "ǅ",
+            "ﬃ",
+            "İ",
+            "\u{1f71}",
+            "\u{1100}\u{1161}",
+        ] {
+            assert_eq!(fold(&fold(x)), fold(x), "{x:?}");
+        }
+    }
+
+    #[test]
     fn card_png_and_card_png_upper_fold_together() {
         assert_eq!(fold("media/Card.png"), fold("media/card.png"));
         assert_eq!(fold("media/CARD.PNG"), fold("media/card.png"));
@@ -193,8 +247,8 @@ mod tests {
 
     #[test]
     fn a_file_this_run_wrote_is_taken_under_any_name() {
-        // A filesystem that folds differently (NTFS upcases `ı` to `I`) shows the same file
-        // under a name our fold keeps apart; a hard link stands in for it here.
+        // A filesystem whose fold differs from ours can show one file under two names our
+        // fold keeps apart; a hard link stands in for that here.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "x").unwrap();
         std::fs::hard_link(dir.path().join("a.md"), dir.path().join("b.md")).unwrap();
