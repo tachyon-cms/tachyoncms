@@ -231,10 +231,24 @@ pub(crate) fn diff_params(raw: Option<&str>) -> Result<(String, String), ApiErro
 /// `PATCH ?autosave=true`: save the draft without recording a version, for a collection
 /// that turns autosave on.
 /// An update's `?autosave` and `?wait` (see `create_params`).
-pub(crate) fn update_params(raw: Option<&str>, c: &Collection) -> Result<(bool, bool), ApiError> {
-    let params = params(raw, &["autosave", "wait"])?;
+/// A collection PATCH's parameters. `skip_unchanged`: a write that changes nothing writes
+/// nothing and records no version.
+pub(crate) struct UpdateParams {
+    pub autosave: bool,
+    pub wait: bool,
+    pub skip_unchanged: bool,
+}
+
+pub(crate) fn update_params(raw: Option<&str>, c: &Collection) -> Result<UpdateParams, ApiError> {
+    let params = params(raw, &["autosave", "wait", "skipUnchanged"])?;
     let wait = flag(&params, "wait").map_err(|_| bad("`wait` must be true or false"))?;
-    Ok((autosave(&params, c)?, wait))
+    let skip_unchanged =
+        flag(&params, "skipUnchanged").map_err(|_| bad("`skipUnchanged` must be true or false"))?;
+    Ok(UpdateParams {
+        autosave: autosave(&params, c)?,
+        wait,
+        skip_unchanged,
+    })
 }
 
 pub(crate) fn autosave_param(raw: Option<&str>, c: &Collection) -> Result<bool, ApiError> {
