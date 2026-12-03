@@ -150,6 +150,9 @@ fn parse(yaml: &str) -> Result<Vec<(String, Fm)>, String> {
             max_documents: 1,
             max_anchors: 0,
             max_aliases: 0,
+            // guards the stack: a debug build overflows a 2 MiB thread (a tokio
+            // worker's, or a test's) at about 55 levels, so the default 64 isn't enough
+            max_depth: 32,
         },
         duplicate_keys: DuplicateKeyPolicy::Error,
         merge_keys: MergeKeyPolicy::Error,
@@ -251,8 +254,10 @@ fn number(text: &str) -> Result<Option<Value>, String> {
     let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
     if digits.starts_with("0x") || digits.starts_with("0o") {
         if digits.len() != text.len() {
+            // escaped: a plain scalar can hold a control character such as U+0085
             return Err(format!(
-                "`{text}` isn't a number: YAML puts no sign on 0x or 0o"
+                "`{}` isn't a number: YAML puts no sign on 0x or 0o",
+                text.escape_debug()
             ));
         }
         let radix = if digits.starts_with("0x") { 16 } else { 8 };
@@ -318,6 +323,11 @@ fn fm(node: Spanned<Node>, src: &str) -> Result<Fm, String> {
         },
         // a tagged one (`!!float .inf`) has no plain text that `typed` could refuse
         Node::Number { finite: false } if !plain(src, at()?)? => return Err(NON_FINITE.into()),
+        // `!!int "12"`: its span keeps the quotes, so read the quoted scalar again
+        Node::Number { .. } if at()?.starts_with(['"', '\'']) => Fm::Scalar {
+            text: serde_saphyr::from_str(at()?).map_err(|e| e.to_string())?,
+            quoted: true,
+        },
         Node::Number { .. } => Fm::Scalar {
             text: at()?.to_string(),
             quoted: false,
@@ -345,11 +355,37 @@ fn plain(src: &str, at: &str) -> Result<bool, String> {
     }
     let start = at.as_ptr() as usize - src.as_ptr() as usize;
     let before = src[..start].trim_end();
+    // `|- # see:` or `!!str # c:` ends in `:`, but the comment hides what's before it
+    if comment(before.rsplit('\n').next().unwrap_or(before)) {
+        return Ok(false);
+    }
     let header = before.trim_end_matches(|c: char| c == '+' || c == '-' || c.is_ascii_digit());
     if header.ends_with(['|', '>']) {
         return Ok(false);
     }
     Ok(before.is_empty() || before.ends_with([':', '-', '[', ',', '{', '?']))
+}
+
+/// Whether `line` holds a comment: a `#` at its start or after whitespace, outside
+/// quotes.
+fn comment(line: &str) -> bool {
+    let (mut quote, mut escaped, mut prev) = (None, false, ' ');
+    for c in line.chars() {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '#' && prev.is_whitespace() => return true,
+            // a quote opens a scalar only where one can start, so `don't` isn't one
+            None if matches!(c, '"' | '\'') && (prev.is_whitespace() || "[{,:".contains(prev)) => {
+                quote = Some(c)
+            }
+            None => {}
+        }
+        prev = c;
+    }
+    false
 }
 
 impl<'de> Deserialize<'de> for Node {
@@ -534,6 +570,46 @@ mod tests {
         );
         assert_eq!(read("|-\n  010", &number()), Ok(json!("010")));
         assert_eq!(one("hello\n  world"), plain("hello world"));
+
+        // a comment after the header or tag mustn't hide it
+        for y in ["|- # see:\n  123", "!!str # c:\n  123"] {
+            assert_eq!(one(y), quoted("123"), "{y}");
+            assert_eq!(read(y, &FieldKind::Json), Ok(json!("123")), "{y}");
+        }
+        assert_eq!(
+            read("|- # see:\n  .inf", &FieldKind::Json),
+            Ok(json!(".inf"))
+        );
+        // a `#` inside quotes is no comment
+        assert_eq!(
+            one("['a #b:', 123]"),
+            Fm::Seq(vec![quoted("a #b:"), plain("123")])
+        );
+    }
+
+    #[test]
+    fn a_quoted_number_tag_reads_as_its_unquoted_text() {
+        let quoted = |t: &str| Fm::Scalar {
+            text: t.into(),
+            quoted: true,
+        };
+        assert_eq!(one("!!int \"12\""), quoted("12"));
+        assert_eq!(one("!!int '12'"), quoted("12"));
+        assert_eq!(one("!!int \"1\\x32\""), quoted("12"));
+        assert_eq!(read("!!int \"12\"", &number()), Ok(json!("12")));
+    }
+
+    #[test]
+    fn deep_nesting_fails_in_one_line() {
+        let flow = format!("x: {}{}", "[".repeat(100), "]".repeat(100));
+        let block: String = (0..100).map(|i| format!("{}k:\n", " ".repeat(i))).collect();
+        for y in [flow, block] {
+            let e = front(&y).unwrap_err();
+            assert!(!e.contains('\n') && e.contains("Depth"), "{e}");
+        }
+        // as deep as the guard allows still reads, on a test's 2 MiB stack
+        let flow = format!("x: {}{}", "[".repeat(31), "]".repeat(31));
+        assert!(front(&flow).is_ok());
     }
 
     #[test]

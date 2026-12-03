@@ -1,5 +1,7 @@
-//! Seeded round-trip fuzz for front matter: random values for each field kind through
+//! Seeded fuzz for front matter. Round trip: random values for each field kind through
 //! `write`, then `split` and `typed` with that kind, must come back as they went in.
+//! Hostile input: random bytes and YAML-ish fragments through `split` and `typed` must
+//! never panic, and every error is one line with no raw control character.
 
 use serde_json::{Map, Value, json};
 use tachyon_core::schema::FieldKind;
@@ -302,5 +304,51 @@ fn front_matter_round_trips() {
         "{} of {CASES} failed; first:\n{}",
         failures.len(),
         failures[..failures.len().min(3)].join("\n\n")
+    );
+}
+
+#[test]
+fn hostile_front_matter_fails_cleanly() {
+    const CASES: usize = 50_000;
+    let mut r = Rng(0x5eed_0bad_f00d_cafe);
+    let mut failures = Vec::new();
+    for _ in 0..CASES {
+        let yaml = if r.n(4) == 0 {
+            let bytes: Vec<u8> = (0..r.n(64)).map(|_| r.n(256) as u8).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            (0..r.n(40)).map(|_| r.pick(FRAGS)).collect()
+        };
+        let src = format!("---\n{yaml}\n---\nbody\n");
+        let kinds: Vec<FieldKind> = (0..3).map(|_| field(&mut r).0).collect();
+        let run = std::panic::catch_unwind(|| {
+            let mut errors = Vec::new();
+            match split(&src) {
+                Err(e) => errors.push(e),
+                Ok(s) => {
+                    for (_, fm) in s.front.into_iter().flatten() {
+                        for k in kinds.iter().chain([&FieldKind::Json]) {
+                            errors.extend(typed(&fm, k).err());
+                        }
+                    }
+                }
+            }
+            errors
+        });
+        match run {
+            Err(_) => failures.push(format!("panicked on {src:?}")),
+            Ok(errors) => failures.extend(
+                errors
+                    .into_iter()
+                    .filter(|e| e.contains(char::is_control))
+                    .map(|e| format!("{e:?} from {src:?}")),
+            ),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {CASES} failed; first:\n{}",
+        failures.len(),
+        failures[..failures.len().min(5)].join("\n\n")
     );
 }
