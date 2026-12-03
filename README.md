@@ -757,7 +757,7 @@ content/
 
 Front matter keys are field names. The Markdown body goes to the collection's rich text field. A relationship can name a document by slug (`author: ann`), and push looks up its id. Names starting with `.` or `_` are skipped, so `_drafts/` stays local. A `users/` folder is skipped with a note, since passwords can't travel in files; it doesn't fail the push.
 
-Push matches each file to a document by its `id`, then by its slug, and creates the ones it can't find. It compares before it writes, so it sends only the fields that changed. A second push of the same folder writes nothing. A key you remove from a file leaves the server's value alone; `summary: null` clears it. A file that links a document this run creates waits until that document exists. Two new documents that link to each other are created first without the link, and the link is added after.
+Push matches each file to a document by its `id`, then by its slug, and creates the ones it can't find. It compares before it writes, so it sends only the fields that changed. A second push of the same folder writes nothing (with `--publish`, as long as the key can read every field; more on that below). A key you remove from a file leaves the server's value alone; `summary: null` clears it. A file that links a document this run creates waits until that document exists. Two new documents that link to each other are created first without the link, and the link is added after.
 
 Each document gets one line: `+` created, `~` updated with the fields that changed, `=` unchanged. A summary follows. Failures start with `✗` and go to stderr, one line per error, up to 20 for a file and then a count of the rest. A failed file doesn't stop the others.
 
@@ -769,7 +769,7 @@ Each document gets one line: `+` created, `~` updated with the fields that chang
 
 `--dry-run` prints the same lines and writes nothing, and it exits the way the real push would: 1 if a file would fail. `--collection posts` (repeatable) pushes only that folder. Images and upload folders come in a later release.
 
-Where a collection has drafts, push writes drafts. Add `--publish` and each one goes live after its write, marked `^ publish posts/hello-world`. The key needs publish on those collections too (`posts:publish`, or `*:publish`), and push checks that before it writes anything, so a missing right stops the run with one line saying which to add.
+Where a collection has drafts, push writes drafts. Add `--publish` and each one goes live after its write, marked `^ publish posts/hello-world`. The key needs to publish and to read drafts there too (`posts:publish` and `posts:read:drafts`, or the same with `*`), since push judges the draft before it publishes it. It checks both before it writes anything, so a missing right stops the run with one line saying which to add.
 
 What it won't do is publish someone else's work. Say an editor fixed a typo in the summary in the admin, and your file doesn't set `summary`. Publishing would ship their unreviewed edit, so push writes your change to the draft, leaves the live copy alone, and tells you why:
 
@@ -787,7 +787,7 @@ A `.json` file can carry the live copy too, under `_published`. When that differ
 
 Without `--publish`, you get a note that it wasn't restored.
 
-Give push a key that can read everything it writes. If yours reads a collection, or its drafts, only when a condition holds, push still updates what it can find there but won't create anything new. It couldn't find the new document on the next run, and you'd get another copy every time. With `--publish`, give it every field too: an edit in a field your key can't read holds the publish back on every push, and push can't tell you which field it is.
+Give push a key that can read everything it writes. If yours reads a collection, or its drafts, only when a condition holds, push still updates what it can find there but won't create anything new. It couldn't find the new document on the next run, and you'd get another copy every time. With `--publish`, give it every field too. If it can't read one, the server can't treat the document as unchanged, so every push publishes every document again: a `^ publish` line and a new version each time. And an edit in that field holds the publish back without push being able to name it.
 
 ## Roadmap
 
