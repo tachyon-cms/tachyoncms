@@ -658,7 +658,13 @@ pub async fn match_all(
     let mut out = Vec::with_capacity(inputs.len());
     // shortcut: one file at a time; run them concurrently if big pushes are slow
     for input in inputs {
+        let c = &input.collection;
+        // A draft the key can't read, the next push can't find, and would create again.
+        let blind = (site.collections.get(c)).is_some_and(|r| r.schema.drafts() && !r.drafts);
         out.push(match match_one(client, site, input).await {
+            Ok(Matched::Create { .. }) if blind => Matched::Failed(format!(
+                "this key can't read the drafts it would create in {c}; it needs read:drafts"
+            )),
             Ok(m) => m,
             Err(Why::File(why)) => Matched::Failed(why),
             Err(Why::Stop(f)) => return Err(f),
@@ -1803,6 +1809,27 @@ impl Writer<'_> {
             }
         };
         let id = doc["id"].as_str().unwrap_or_default().to_owned();
+        // `readDrafts: conditional` may hide the new draft, and a push that can't find it
+        // creates it again.
+        if !self.dry_run && r.access["readDrafts"] == "conditional" {
+            let back = format!(
+                "api/{}/{}?depth=0&draft=true",
+                client::segment(&input.collection)?,
+                client::segment(&id)?
+            );
+            let why = match find(self.client, &back).await {
+                Ok(Some(_)) => None,
+                Ok(None) => Some(format!(
+                    "created {id}, but this key can't read it back; the next push would create it again"
+                )),
+                Err(Why::File(why)) => Some(format!("created {id}, but {why}")),
+                Err(Why::Stop(f)) => return Err(f),
+            };
+            if let Some(why) = why {
+                self.out.fail(&file, &[why]);
+                return Ok(Made::Failed);
+            }
+        }
         if let Some(slug) = &input.slug
             && !id.is_empty()
         {

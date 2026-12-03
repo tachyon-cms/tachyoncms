@@ -720,3 +720,62 @@ async fn a_taken_id_is_left_out_only_where_a_slug_finds_the_document() {
     let ids: Vec<bool> = sent.iter().map(|b| b.get("id").is_some()).collect();
     assert_eq!(ids, [true, false, true], "{sent:?}");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_that_cant_read_its_new_draft_doesnt_create_twice(pool: PgPool) {
+    let (port, admin, _) = site(pool.clone()).await;
+    // `memos`: no draft is readable; `notes`: only drafts titled "open" are.
+    for (slug, rule) in [
+        ("memos", json!(false)),
+        ("notes", json!({"title": {"equals": "open"}})),
+    ] {
+        support::apply_schema(
+            &admin,
+            json!({"slug": slug, "versions": {"drafts": true},
+                   "access": {"readDrafts": rule}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+            ]}),
+        )
+        .await;
+    }
+    // Access rules never bind an Admin.
+    let key = support::user_key(&admin, "editor", &["*:write"]).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "memos/one.md", "---\ntitle: One\n---\n");
+
+    let before = writes(&pool).await;
+    for _ in 0..2 {
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr.contains(
+                "✗ memos/one.md: this key can't read the drafts it would create in memos; \
+                 it needs read:drafts"
+            ),
+            "{run:?}"
+        );
+    }
+    assert_eq!(writes(&pool).await, before);
+
+    // Conditional: the create goes, the read back finds nothing, and the file says so.
+    put(dir.path(), "notes/shut.md", "---\ntitle: closed\n---\n");
+    let run = push(port, &key, dir.path(), &["--collection", "notes"]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    let id = sqlx::query_scalar::<_, String>(
+        "SELECT d.id::text FROM documents d JOIN collections c ON c.id = d.collection_id \
+         WHERE c.slug = 'notes'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        run.stderr.contains(&format!(
+            "✗ notes/shut.md: created {id}, but this key can't read it back; \
+             the next push would create it again"
+        )),
+        "{run:?}"
+    );
+    assert!(!run.stdout.contains("+ create notes/shut"), "{run:?}");
+    admin.close().await;
+}

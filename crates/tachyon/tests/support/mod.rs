@@ -131,6 +131,43 @@ pub async fn key(admin: &Admin, scopes: &[&str]) -> String {
     res["key"].as_str().unwrap().to_owned()
 }
 
+/// A key with `scopes` of a new user with `role` (`editor`, `author`, `viewer`), whom
+/// collection access rules bind, as they never bind an Admin: its secret.
+pub async fn user_key(admin: &Admin, role: &str, scopes: &[&str]) -> String {
+    let email = format!("{role}@example.com");
+    let user = json!({"email": email, "name": role, "password": PASSWORD, "role": role});
+    let (status, res) = admin.send(Method::POST, "/api/users", Some(user)).await;
+    assert_eq!(status, 201, "user {role}: {res}");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let login = json!({"email": email, "password": PASSWORD, "bearer": true});
+    let res: Value = (http
+        .post(format!("{}/api/auth/login", admin.base))
+        .json(&login))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let token = res["token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("login: {res}"));
+    let body = json!({"name": "push", "scopes": scopes});
+    let res: Value = (http.post(format!("{}/api/auth/keys", admin.base)))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    res["key"]
+        .as_str()
+        .unwrap_or_else(|| panic!("key: {res}"))
+        .to_owned()
+}
+
 /// Creates the collection or global `schema` describes, or changes it to `schema` when its
 /// slug exists, confirming whatever the change asks to confirm.
 pub async fn apply_schema(admin: &Admin, schema: Value) {
