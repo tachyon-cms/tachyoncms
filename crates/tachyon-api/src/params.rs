@@ -241,12 +241,10 @@ pub(crate) struct UpdateParams {
 pub(crate) fn update_params(raw: Option<&str>, c: &Collection) -> Result<UpdateParams, ApiError> {
     let params = params(raw, &["autosave", "wait", "skipUnchanged"])?;
     let wait = flag(&params, "wait").map_err(|_| bad("`wait` must be true or false"))?;
-    let skip_unchanged =
-        flag(&params, "skipUnchanged").map_err(|_| bad("`skipUnchanged` must be true or false"))?;
     Ok(UpdateParams {
         autosave: autosave(&params, c)?,
         wait,
-        skip_unchanged,
+        skip_unchanged: skip_unchanged(&params)?,
     })
 }
 
@@ -256,9 +254,11 @@ pub(crate) fn global_update_params(
     c: &Collection,
 ) -> Result<(bool, bool), ApiError> {
     let params = params(raw, &["autosave", "skipUnchanged"])?;
-    let skip_unchanged =
-        flag(&params, "skipUnchanged").map_err(|_| bad("`skipUnchanged` must be true or false"))?;
-    Ok((autosave(&params, c)?, skip_unchanged))
+    Ok((autosave(&params, c)?, skip_unchanged(&params)?))
+}
+
+fn skip_unchanged(params: &Map<String, Value>) -> Result<bool, ApiError> {
+    flag(params, "skipUnchanged").map_err(|_| bad("`skipUnchanged` must be true or false"))
 }
 
 fn autosave(params: &Map<String, Value>, c: &Collection) -> Result<bool, ApiError> {

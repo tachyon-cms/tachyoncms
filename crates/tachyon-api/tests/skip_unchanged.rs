@@ -423,3 +423,27 @@ async fn global_without_the_parameter_records_a_version(pool: PgPool) {
     assert_problem(&res, 400);
     assert_eq!(res.json["detail"], "`skipUnchanged` must be true or false");
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn global_skip_still_checks_access(pool: PgPool) {
+    let (admin, one) = settings(&pool).await;
+    let saved = ok(&admin, "PATCH", one, Some(json!({"title": "A"}))).await;
+    let viewer = app_as(&pool, "viewer@example.com", "viewer").await;
+    let same = json!({"title": saved["title"]});
+    assert_problem(&call(&viewer, "PATCH", &skip(one), Some(same)).await, 403);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn global_draft_equal_to_draft_is_a_no_op(pool: PgPool) {
+    let (admin, one) = settings(&pool).await;
+    let saved = ok(&admin, "PATCH", one, Some(json!({"title": "A"}))).await;
+    let id = id_of(&saved);
+    ok(&admin, "POST", &format!("{one}/publish"), None).await;
+    let changed = ok(&admin, "PATCH", one, Some(json!({"title": "B"}))).await;
+    let before = versions(&pool, &id).await;
+    let res = ok(&admin, "PATCH", &skip(one), Some(json!({"title": "B"}))).await;
+    assert_eq!(res["updatedAt"], changed["updatedAt"], "{res}");
+    assert_eq!(versions(&pool, &id).await, before);
+    let live = ok(&admin, "GET", one, None).await;
+    assert_eq!(live["title"], "A", "the published copy is as it was");
+}

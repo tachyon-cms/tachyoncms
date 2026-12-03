@@ -1,6 +1,7 @@
 //! `/api/globals/{slug}`: singletons such as site settings. A global's single document uses
 //! the collection's own ID, so there can only ever be one.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -164,17 +165,20 @@ pub async fn update(
     let apply = |current: Option<&Map<String, Value>>| {
         let seen = unseen.seen(&c, current.unwrap_or(&nothing));
         access.writes(&c, &patch, Action::UpdateGlobal, Some(&seen))?;
-        let mut input = patch.clone();
         // Rows and block nodes sent without ids take the stored ones, so a list sent back
-        // as it was compares as unchanged.
-        if skip && let (Some(current), Value::Object(input)) = (current, &mut input) {
-            adopt_ids(c.schema.data(), input, current);
+        // as it was compares as unchanged. Copied only then.
+        let mut input = Cow::Borrowed(&patch);
+        if skip
+            && let Some(current) = current
+            && let Value::Object(sent) = input.to_mut()
+        {
+            adopt_ids(c.schema.data(), sent, current);
         }
         access
             .validate(&c, mode_for(copy), &input, current)
             .map_err(ApiError::Validation)
             .and_then(|data| prepare_kept(&targets, &c, data, &unseen, current))
-            .map_err(|e| access.hide(&c, e, Some(&merged(c.schema.data(), &patch, current))))
+            .map_err(|e| access.hide(&c, e, Some(&merged(c.schema.data(), &input, current))))
     };
     let before = |current: Option<&Map<String, Value>>| {
         current.map_or_else(Held::new, |data| link_ids(&c, data))
