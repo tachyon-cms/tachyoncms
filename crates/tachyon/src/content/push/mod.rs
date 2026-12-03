@@ -25,6 +25,7 @@ use crate::client::{self, Client, Exit, Failure, Fatal, Method};
 
 use compare::*;
 use matching::*;
+pub(crate) use matching::{Why, encode, failed};
 use preflight::*;
 use publishing::*;
 use read::*;

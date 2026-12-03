@@ -1255,7 +1255,7 @@ impl Writer<'_> {
             Err(e) => {
                 let status = match &e {
                     Failure::Status { status, .. } => *status,
-                    Failure::Stopped(_) => 0,
+                    Failure::Stopped(_) | Failure::TooBig => 0,
                 };
                 match failed(self.client, method.as_str(), path, e) {
                     Why::Stop(f) => Err(f),

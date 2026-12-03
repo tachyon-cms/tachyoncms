@@ -43,6 +43,16 @@ impl std::fmt::Debug for Run {
 
 /// `tachyon content push <dir> <extra>` against the server on `port` with `key`.
 async fn push(port: u16, key: &str, dir: &Path, extra: &[&str]) -> Run {
+    content("push", port, key, dir, extra).await
+}
+
+/// `tachyon content pull <dir> <extra>` against the server on `port` with `key`.
+async fn pull(port: u16, key: &str, dir: &Path, extra: &[&str]) -> Run {
+    content("pull", port, key, dir, extra).await
+}
+
+/// `tachyon content <command> <dir> <extra>` against the server on `port` with `key`.
+async fn content(command: &str, port: u16, key: &str, dir: &Path, extra: &[&str]) -> Run {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tachyon"));
     for (k, _) in std::env::vars_os() {
         let name = k.to_string_lossy().to_ascii_uppercase();
@@ -50,7 +60,7 @@ async fn push(port: u16, key: &str, dir: &Path, extra: &[&str]) -> Run {
             cmd.env_remove(k);
         }
     }
-    cmd.args(["content", "push"])
+    cmd.args(["content", command])
         .arg(dir)
         .args(extra)
         .env("TACHYON_SERVER", format!("http://127.0.0.1:{port}"))
@@ -2906,6 +2916,368 @@ mod publish {
             assert_eq!(by_slug(&admin, "posts", p).await["title"], "Two");
             assert!(live(&admin, "posts", p).await.is_none(), "{p}");
         }
+        admin.close().await;
+    }
+}
+
+/// `tachyon content pull`, JSON only (spec D10, D11, I2, I3).
+mod pull_json {
+    use super::*;
+
+    /// Creates a document in `c` as the Admin: its id.
+    async fn create(admin: &support::Admin, c: &str, body: Value) -> String {
+        let (status, res) = admin
+            .send(Method::POST, &format!("/api/{c}"), Some(body))
+            .await;
+        assert_eq!(status, 201, "{res}");
+        res["id"].as_str().unwrap().to_owned()
+    }
+
+    /// Publishes `c`'s document `id` (or global `c` when `id` is empty) as the Admin.
+    async fn publish(admin: &support::Admin, c: &str, id: &str) {
+        let at = match id {
+            "" => format!("/api/globals/{c}/publish"),
+            id => format!("/api/{c}/{id}/publish"),
+        };
+        let (status, res) = admin.send(Method::POST, &at, None).await;
+        assert_eq!(status, 200, "{res}");
+    }
+
+    async fn patch(admin: &support::Admin, at: &str, body: Value) {
+        let (status, res) = admin.send(Method::PATCH, at, Some(body)).await;
+        assert_eq!(status, 200, "{res}");
+    }
+
+    fn read(dir: &Path, rel: &str) -> Value {
+        let text = std::fs::read_to_string(dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        assert!(text.ends_with("}\n"), "{rel}: {text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Every file under `dir`, relative, sorted.
+    fn files(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push(p.strip_prefix(dir).unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// `site`, plus `pages` (drafts, with groups, arrays, blocks, links and rich text) and
+    /// a `banner` global with drafts, seeded with drafts, published documents, documents
+    /// whose draft differs from their published copy, and one named by its id.
+    async fn seeded(pool: PgPool) -> (u16, support::Admin, String, String) {
+        let (port, admin, key) = site(pool).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "pages", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+                {"name": "body", "type": "richText", "relationTo": ["authors"]},
+                {"name": "people", "type": "relationship", "relationTo": "authors",
+                    "hasMany": true},
+                {"name": "seo", "type": "group", "fields": [
+                    {"name": "robots", "type": "text", "default": "index"},
+                    {"name": "title", "type": "text"},
+                ]},
+                {"name": "links", "type": "array", "fields": [
+                    {"name": "label", "type": "text"},
+                    {"name": "url", "type": "text"},
+                ]},
+                {"name": "layout", "type": "blocks", "blocks": [
+                    {"slug": "hero", "fields": [
+                        {"name": "heading", "type": "text"},
+                        {"name": "size", "type": "number"},
+                    ]},
+                ]},
+            ]}),
+        )
+        .await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "banner", "kind": "global", "versions": {"drafts": true},
+                "fields": [{"name": "text", "type": "text"}, {"name": "note", "type": "text"}]}),
+        )
+        .await;
+        let ann = create(&admin, "authors", json!({"name": "Ann", "slug": "ann"})).await;
+        let bob = create(&admin, "authors", json!({"name": "Bob", "slug": "bob"})).await;
+        create(
+            &admin,
+            "posts",
+            json!({"title": "Draft", "slug": "draft-only"}),
+        )
+        .await;
+        let live = json!({"title": "Live", "slug": "live", "author": ann,
+            "content": {"format": "markdown", "value": "Hi *there*."}});
+        let live = create(&admin, "posts", live).await;
+        publish(&admin, "posts", &live).await;
+        let edited = create(&admin, "posts", json!({"title": "Old", "slug": "edited"})).await;
+        publish(&admin, "posts", &edited).await;
+        patch(
+            &admin,
+            &format!("/api/posts/{edited}"),
+            json!({"title": "New", "summary": "S"}),
+        )
+        .await;
+        // A device name: written by its id.
+        let con = create(&admin, "posts", json!({"title": "Con", "slug": "con"})).await;
+        publish(&admin, "posts", &con).await;
+        let rich = json!({
+            "title": "Rich", "slug": "rich", "people": [ann, bob],
+            "body": {"format": "markdown", "value": "## Head\n\nSee [Ann](doc:authors/ann).\n\n- one\n- two\n"},
+            "seo": {"title": "Hi"},
+            "links": [{"label": "One", "url": "https://example.com/1"}],
+            "layout": [{"blockType": "hero", "heading": "Big", "size": 2}],
+        });
+        let rich = create(&admin, "pages", rich).await;
+        publish(&admin, "pages", &rich).await;
+        patch(
+            &admin,
+            &format!("/api/pages/{rich}"),
+            json!({"seo": {"title": "Changed"}, "links": [
+                {"label": "One", "url": "https://example.com/1"},
+                {"label": "Two", "url": "https://example.com/2"},
+            ]}),
+        )
+        .await;
+        patch(&admin, "/api/globals/settings", json!({"tagline": "Hi"})).await;
+        patch(&admin, "/api/globals/banner", json!({"text": "Live"})).await;
+        publish(&admin, "banner", "").await;
+        patch(&admin, "/api/globals/banner", json!({"text": "Draft"})).await;
+        (port, admin, key, con)
+    }
+
+    /// A push of `dir` that writes nothing: every line `=`, no row or stamp changed.
+    async fn unchanged(pool: &PgPool, port: u16, key: &str, dir: &Path, extra: &[&str]) {
+        let before = writes(pool).await;
+        let run = push(port, key, dir, extra).await;
+        assert_eq!(run.code, Some(0), "{extra:?} {run:?}");
+        let lines = run.lines();
+        let (summary, rest) = lines.split_last().unwrap();
+        assert!(!rest.is_empty(), "{run:?}");
+        assert!(
+            rest.iter().all(|l| l.starts_with("= ")),
+            "{extra:?} {run:?}"
+        );
+        assert!(
+            summary.contains(" 0 created, 0 updated, ") && summary.contains(" 0 failed"),
+            "{run:?}"
+        );
+        // The one draft stays a draft, and says so (spec I2).
+        let held = match extra {
+            ["--publish"] => "! posts/draft-only: not published; its file says `_status: draft`\n",
+            _ => "",
+        };
+        assert_eq!(run.stderr, held, "{extra:?} {run:?}");
+        assert_eq!(writes(pool).await, before, "{extra:?} {run:?}");
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_pulled_folder_pushed_again_writes_nothing(pool: PgPool) {
+        let (port, admin, key, con) = seeded(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(port, &key, dir.path(), &["--globals"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(run.stderr.is_empty(), "{run:?}");
+        let con_file = format!("posts/{con}.json");
+        let mut want = vec![
+            "authors/ann.json",
+            "authors/bob.json",
+            "globals/banner.json",
+            "globals/settings.json",
+            "pages/rich.json",
+            "posts/draft-only.json",
+            "posts/edited.json",
+            "posts/live.json",
+            &con_file,
+        ];
+        want.sort();
+        assert_eq!(files(dir.path()), want, "{run:?}");
+        assert_eq!(
+            run.lines().last(),
+            Some(&"pulled 9: 9 written, 0 failed"),
+            "{run:?}"
+        );
+        // The id fallback carries its slug, or push would read the id as one.
+        assert_eq!(read(dir.path(), &con_file)["slug"], "con");
+
+        unchanged(&pool, port, &key, dir.path(), &[]).await;
+        let publisher = support::user_key(&admin, "editor", &["*:write", "*:publish"]).await;
+        unchanged(&pool, port, &publisher, dir.path(), &["--publish"]).await;
+
+        // Pulled again, the folder is the same, byte for byte.
+        let again = tempfile::tempdir().unwrap();
+        assert_eq!(
+            pull(port, &key, again.path(), &["--globals"]).await.code,
+            Some(0)
+        );
+        for f in files(dir.path()) {
+            assert_eq!(
+                std::fs::read(dir.path().join(&f)).unwrap(),
+                std::fs::read(again.path().join(&f)).unwrap(),
+                "{f}"
+            );
+        }
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn pull_writes_status_and_published_in_json(pool: PgPool) {
+        let (port, admin, key, _) = seeded(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(port, &key, dir.path(), &["--globals"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let d = dir.path();
+        assert_eq!(read(d, "posts/draft-only.json")["_status"], "draft");
+        let live = read(d, "posts/live.json");
+        assert_eq!(live["_status"], "published");
+        assert!(live.get("_published").is_none(), "{live}");
+        let edited = read(d, "posts/edited.json");
+        assert_eq!(edited["_status"], "published");
+        assert_eq!(edited["title"], "New");
+        // Whole, nulls included, and no built-ins.
+        assert_eq!(edited["_published"]["title"], "Old");
+        assert_eq!(edited["_published"]["summary"], Value::Null);
+        for k in ["createdAt", "updatedAt", "publishedAt", "id", "_status"] {
+            assert!(edited["_published"].get(k).is_none(), "{k}: {edited}");
+        }
+        for k in ["createdAt", "updatedAt", "publishedAt"] {
+            assert!(edited.get(k).is_none(), "{k}: {edited}");
+        }
+        let rich = read(d, "pages/rich.json");
+        assert_eq!(rich["_published"]["seo"]["title"], "Hi");
+        assert_eq!(rich["_published"]["seo"]["robots"], "index");
+        assert_eq!(rich["_published"]["links"].as_array().unwrap().len(), 1);
+        // No drafts: no `_status`.
+        assert!(read(d, "authors/ann.json").get("_status").is_none());
+        let banner = read(d, "globals/banner.json");
+        assert_eq!(banner["text"], "Draft");
+        assert_eq!(banner["_published"]["text"], "Live");
+        // Keys in schema order: `id`, `_status`, the fields, then `_published`.
+        let text = std::fs::read_to_string(d.join("posts/edited.json")).unwrap();
+        let at = |k: &str| text.find(&format!("\"{k}\"")).unwrap();
+        assert!(at("id") < at("_status") && at("_status") < at("title"));
+        assert!(at("title") < at("slug") && at("slug") < at("summary"));
+        assert!(at("summary") < at("_published"), "{text}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn users_are_left_out_unless_named(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        let reader = support::key(&admin, &["*:read:drafts", "admin"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(port, &reader, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(!dir.path().join("users").exists(), "{run:?}");
+        // Named, written as JSON.
+        let run = pull(port, &reader, dir.path(), &["--collection", "users"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let users = files(dir.path());
+        assert_eq!(users.len(), 1, "{users:?}");
+        assert!(users[0].starts_with("users/") && users[0].ends_with(".json"));
+        let user = read(dir.path(), &users[0]);
+        // Its schema fields: no password, hash or session travels.
+        assert_eq!(user["name"], "Ada", "{user}");
+        let text = std::fs::read_to_string(dir.path().join(&users[0])).unwrap();
+        assert!(
+            !text.contains("password") && !text.contains("hash"),
+            "{text}"
+        );
+        // A name that's neither stops the run.
+        let run = pull(port, &key, dir.path(), &["--collection", "nope"]).await;
+        assert_eq!(run.code, Some(2), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "--collection nope: there's no collection or global nope this key can read\n"
+        );
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn two_drafts_sharing_a_slug_both_survive(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        let a = create(&admin, "posts", json!({"title": "A", "slug": "same"})).await;
+        let b = create(&admin, "posts", json!({"title": "B", "slug": "same"})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(port, &key, dir.path(), &["--collection", "posts"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let got = files(dir.path());
+        assert_eq!(got.len(), 2, "{got:?}");
+        let by_id = got.iter().find(|f| *f != "posts/same.json").unwrap();
+        let other = if by_id.contains(&a) { &b } else { &a };
+        assert!(by_id == &format!("posts/{a}.json") || by_id == &format!("posts/{b}.json"));
+        assert_eq!(read(dir.path(), "posts/same.json")["id"], *other);
+        assert_eq!(read(dir.path(), by_id)["slug"], "same");
+        assert_eq!(
+            run.stderr,
+            format!("! {by_id}: another document already took same\n"),
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_pulled_draft_pushed_with_publish_stays_a_draft(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        create(&admin, "posts", json!({"title": "Draft", "slug": "draft"})).await;
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(pull(port, &key, dir.path(), &[]).await.code, Some(0));
+        assert_eq!(read(dir.path(), "posts/draft.json")["_status"], "draft");
+
+        // Pushed back to this server with `--publish`: unchanged, and not published.
+        let publisher = support::user_key(&admin, "editor", &["*:write", "*:publish"]).await;
+        let run = push(port, &publisher, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(run.lines()[0], "= posts/draft", "{run:?}");
+        assert_eq!(
+            run.stderr, "! posts/draft: not published; its file says `_status: draft`\n",
+            "{run:?}"
+        );
+        assert!(!run.stdout.contains("^ "), "{run:?}");
+        let res = get(&admin, "/api/posts?where[slug][equals]=draft&depth=0").await;
+        assert_eq!(res["docs"], json!([]), "{res}");
+
+        // Pushed to another server with `--publish`: created, and never published.
+        let name = format!("pull_b_{}", std::process::id());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let b = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with((*pool.connect_options()).clone().database(&name))
+            .await
+            .unwrap();
+        let (port_b, admin_b, _) = site(b.clone()).await;
+        let publisher = support::user_key(&admin_b, "editor", &["*:write", "*:publish"]).await;
+        let run = push(port_b, &publisher, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.lines()[0].starts_with("+ create posts/draft "),
+            "{run:?}"
+        );
+        assert!(!run.stdout.contains("^ "), "{run:?}");
+        let res = get(&admin_b, "/api/posts?where[slug][equals]=draft&depth=0").await;
+        assert_eq!(res["docs"], json!([]), "{res}");
+        by_slug(&admin_b, "posts", "draft").await;
+        admin_b.close().await;
+        b.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE {name} WITH (FORCE)"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
         admin.close().await;
     }
 }

@@ -7,11 +7,14 @@ pub mod front_matter;
 #[cfg(test)]
 mod front_matter_fuzz;
 pub mod out;
-#[allow(dead_code)] // pull's writer arrives later in step 11
+#[allow(dead_code)] // upload names are for pull --files (step 12)
 pub mod paths;
 #[cfg(test)]
 mod paths_fuzz;
+pub mod pull;
 pub mod push;
+
+pub use pull::{PullArgs, pull};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -133,6 +136,10 @@ pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
         .await
         .map_err(|e| match e {
             Failure::Stopped(f) => f,
+            Failure::TooBig => Fatal(
+                "couldn't read the schemas (GET /api/admin/collections answered more than 16 MiB)"
+                    .into(),
+            ),
             Failure::Status { status, body } => {
                 let why = body["detail"].as_str().or(body["title"].as_str());
                 Fatal(format!(

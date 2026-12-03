@@ -31,7 +31,7 @@ pub(super) const MAX_IN: usize = 100;
 pub(super) const MAX_PAGES: usize = 100;
 
 /// Why a lookup gave no answer: the file's problem, or the run's (spec D15).
-pub(super) enum Why {
+pub(crate) enum Why {
     File(String),
     /// The server is unreachable, the path was refused, or the key was: exit 2.
     Stop(Fatal),
@@ -297,7 +297,7 @@ pub(super) fn seg(s: &str) -> Result<&str, String> {
     client::segment(s).map_err(|Fatal(why)| why)
 }
 
-pub(super) fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
@@ -340,13 +340,17 @@ pub(super) fn route(path: &str) -> &str {
 
 /// A failed request: the run's when the server can't be reached or refused the key, else
 /// the file's, with the server's words escaped, since they're untrusted.
-pub(super) fn failed(client: &Client, method: &str, path: &str, e: Failure) -> Why {
+pub(crate) fn failed(client: &Client, method: &str, path: &str, e: Failure) -> Why {
     match e {
         Failure::Stopped(f) => Why::Stop(f),
         Failure::Status { status: 401, .. } => Why::Stop(Fatal(format!(
             "{} refused the key (401); check TACHYON_API_KEY",
             client.base.as_str().trim_end_matches('/')
         ))),
+        Failure::TooBig => Why::File(format!(
+            "{method} /{} answered more than 16 MiB",
+            route(path)
+        )),
         Failure::Status { status, body } => {
             let why = body["detail"]
                 .as_str()

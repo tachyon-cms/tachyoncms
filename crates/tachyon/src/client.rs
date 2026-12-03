@@ -164,7 +164,12 @@ pub enum Failure {
     Stopped(Fatal),
     /// The server answered with this status; `body` is its JSON, else its text as a string.
     Status { status: u16, body: Value },
+    /// The answer ran past [`MAX_JSON`]; it was cut off unread.
+    TooBig,
 }
+
+/// The most a JSON answer may hold (spec M12): a hostile or broken server can't fill memory.
+pub const MAX_JSON: usize = 16 << 20;
 
 /// Builds the clients for `base`, sending `key` on every request and following no redirects.
 pub fn connect(base: Url, key: &str) -> Result<Client, Fatal> {
@@ -245,6 +250,7 @@ impl Client {
                 )))
             }
             Err(Failure::Status { status, .. }) => Err(not_ours(status)),
+            Err(Failure::TooBig) => Err(not_ours(200)),
             Err(Failure::Stopped(f)) => Err(f),
         }
     }
@@ -285,13 +291,7 @@ impl Client {
                 tokio::time::sleep(retry_after(res.headers(), Duration::from_secs(1))).await;
                 continue;
             }
-            let bytes = res.bytes().await.map_err(|e| {
-                Failure::Stopped(Fatal(format!(
-                    "{} stopped answering mid-reply: {}",
-                    server_name(&self.base),
-                    innermost(&e)
-                )))
-            })?;
+            let bytes = self.capped(res).await?;
             let body = if bytes.is_empty() {
                 Value::Null
             } else {
@@ -306,6 +306,30 @@ impl Client {
                     body,
                 })
             };
+        }
+    }
+
+    /// The body of `res`, read up to [`MAX_JSON`]: past it, `TooBig`, without reading on.
+    async fn capped(&self, mut res: reqwest::Response) -> Result<Vec<u8>, Failure> {
+        if res.content_length().is_some_and(|n| n > MAX_JSON as u64) {
+            return Err(Failure::TooBig);
+        }
+        let mut bytes = Vec::new();
+        loop {
+            match res.chunk().await {
+                Ok(Some(chunk)) if bytes.len() + chunk.len() > MAX_JSON => {
+                    return Err(Failure::TooBig);
+                }
+                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+                Ok(None) => return Ok(bytes),
+                Err(e) => {
+                    return Err(Failure::Stopped(Fatal(format!(
+                        "{} stopped answering mid-reply: {}",
+                        server_name(&self.base),
+                        innermost(&e)
+                    ))));
+                }
+            }
         }
     }
 
@@ -760,6 +784,55 @@ mod tests {
             crate::content::out::shown(&why),
             "`a%2fb\\n` isn't a path on https://cms.example.com"
         );
+    }
+
+    #[tokio::test]
+    async fn an_answer_over_16_mib_fails_cleanly() {
+        // A JSON string exactly at the cap is read; one byte more isn't.
+        let at_cap = |extra: usize| {
+            let mut body = vec![b'"'; 1];
+            body.resize(MAX_JSON - 1 + extra, b'a');
+            body.push(b'"');
+            body
+        };
+        let (base, _) = stub(move |n| at_cap(n).into_response()).await;
+        let c = client(base);
+        assert_eq!(
+            c.get_json("api/x").await.unwrap().as_str().unwrap().len(),
+            MAX_JSON - 2
+        );
+        assert!(matches!(c.get_json("api/x").await, Err(Failure::TooBig)));
+        // Sent without a length, it's cut off as it arrives.
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            let chunk = [
+                format!("{:x}\r\n", 1 << 20).into_bytes(),
+                vec![b' '; 1 << 20],
+            ];
+            // Endless: the client must stop reading on its own.
+            loop {
+                for part in &chunk {
+                    if sock.write_all(part).await.is_err() {
+                        return;
+                    }
+                }
+                if sock.write_all(b"\r\n").await.is_err() {
+                    return;
+                }
+            }
+        });
+        let base = server_url(&format!("http://{addr}")).unwrap();
+        assert!(matches!(
+            client(base).get_json("api/x").await,
+            Err(Failure::TooBig)
+        ));
     }
 
     #[test]
