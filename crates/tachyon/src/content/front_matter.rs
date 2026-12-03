@@ -1,9 +1,11 @@
 //! YAML front matter, read safely and by the field's own kind (spec D4).
 
+use std::borrow::Cow;
+
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use serde_saphyr::Spanned;
-use tachyon_core::schema::FieldKind;
+use tachyon_core::schema::{FieldKind, data_fields};
 
 /// Front matter as written: a scalar keeps its source text until the field it lands
 /// in says what it is.
@@ -113,31 +115,43 @@ pub fn typed(fm: &Fm, kind: &FieldKind) -> Result<Value, String> {
                 return Err(NON_FINITE.into());
             }
             match kind {
-                FieldKind::Number { .. } => number(text).unwrap_or_else(|| text.as_str().into()),
+                // a json field holds any type, so it reads the YAML 1.2 core schema
+                FieldKind::Number { .. } | FieldKind::Json => {
+                    number(text).unwrap_or_else(|| text.as_str().into())
+                }
                 _ => text.as_str().into(),
             }
         }
-        // a list is a hasMany field (or an array's rows): each item reads by the same kind
+        // a list is a hasMany field (or rows): each item reads by the same kind
         Fm::Seq(items) => items
             .iter()
             .map(|i| typed(i, kind))
             .collect::<Result<_, _>>()?,
         Fm::Map(map) => {
+            let fields = match kind {
+                FieldKind::Group { fields } | FieldKind::Array { fields, .. } => {
+                    data_fields(fields)
+                }
+                FieldKind::Blocks { blocks, .. } => {
+                    let block_type = map.iter().find_map(|(k, v)| match v {
+                        Fm::Scalar { text, .. } if k == "blockType" => Some(text),
+                        _ => None,
+                    });
+                    blocks
+                        .iter()
+                        .find(|b| Some(b.slug()) == block_type.map(String::as_str))
+                        .and_then(|b| b.def())
+                        .map(|d| data_fields(&d.fields))
+                        .unwrap_or_default()
+                }
+                _ => Cow::Borrowed(&[][..]),
+            };
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                // shortcut: only group and array fields name their children here; rows,
-                // tabs and blocks read as text until push maps nested fields.
-                let child = match kind {
-                    FieldKind::Group { fields } | FieldKind::Array { fields, .. } => {
-                        fields.iter().find(|f| f.name == *k).map(|f| &f.kind)
-                    }
-                    _ => None,
-                };
-                let v = match child {
-                    Some(c) => typed(v, c)?,
-                    None => typed(v, &FieldKind::Json)?,
-                };
-                out.insert(k.clone(), v);
+                // a key that isn't a field (`id`, `blockType`, or a mistake the server
+                // refuses) reads as json
+                let child = fields.iter().find(|f| f.name == *k).map(|f| &f.kind);
+                out.insert(k.clone(), typed(v, child.unwrap_or(&FieldKind::Json))?);
             }
             Value::Object(out)
         }
@@ -421,6 +435,62 @@ mod tests {
             Ok(json!([1, "no"])),
             "hasMany reads each item by the same kind"
         );
+    }
+
+    #[test]
+    fn blocks_rows_read_by_their_block() {
+        let blocks: FieldKind = serde_json::from_value(json!({"type": "blocks", "blocks": [
+            {"slug": "stat", "fields": [
+                {"name": "n", "type": "number"},
+                {"name": "label", "type": "text"},
+                {"type": "row", "fields": [{"name": "m", "type": "number"}]},
+            ]},
+            {"slug": "quote", "fields": [{"name": "n", "type": "text"}]},
+        ]}))
+        .unwrap();
+        assert_eq!(
+            read(
+                "[{blockType: stat, n: 010, label: 010, m: 1e3}, {blockType: quote, n: 010}]",
+                &blocks
+            ),
+            Ok(json!([
+                {"blockType": "stat", "n": 10, "label": "010", "m": 1000},
+                {"blockType": "quote", "n": "010"},
+            ]))
+        );
+        let group: FieldKind = serde_json::from_value(json!({"type": "group", "fields": [
+            {"type": "collapsible", "label": "More", "fields": [{"name": "n", "type": "number"}]},
+        ]}))
+        .unwrap();
+        assert_eq!(read("{n: 010}", &group), Ok(json!({"n": 10})));
+    }
+
+    #[test]
+    fn a_json_field_reads_the_yaml_core_schema() {
+        let j = FieldKind::Json;
+        for (yaml, want) in [
+            ("010", json!(10)),
+            ("-7", json!(-7)),
+            ("0x10", json!(16)),
+            ("0o17", json!(15)),
+            ("1.10", json!(1.1)),
+            ("1e3", json!(1000)),
+            ("true", json!(true)),
+            ("FALSE", json!(false)),
+            ("~", Value::Null),
+            ("null", Value::Null),
+            ("no", json!("no")),
+            ("on", json!("on")),
+            ("1_000", json!("1_000")),
+            ("2026-10-28", json!("2026-10-28")),
+            ("'010'", json!("010")),
+            (
+                "{a: 1, b: [no, 2.5], c: {d: ~}}",
+                json!({"a": 1, "b": ["no", 2.5], "c": {"d": null}}),
+            ),
+        ] {
+            assert_eq!(read(yaml, &j), Ok(want), "{yaml}");
+        }
     }
 
     #[test]
