@@ -1,6 +1,7 @@
 //! `/api/globals/{slug}`: singletons such as site settings. A global's single document uses
 //! the collection's own ID, so there can only ever be one.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, RawQuery, State};
 use serde_json::{Map, Value};
 use tachyon_core::auth::Action;
+use tachyon_core::validate::adopt_ids;
 use tachyon_core::{CollectionKind, defaults, merged};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
@@ -18,7 +20,7 @@ use tachyon_db::query::get_many_readable;
 
 use crate::access::Access;
 use crate::documents::{json_body, mode_for, read_back, record, shaped, unique_error};
-use crate::params::{Format, autosave_param, read_params};
+use crate::params::{Format, global_update_params, read_params};
 use crate::populate::{
     Budget, Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown,
     link_ids, link_targets, or_smaller, populate, prepare_kept, to_value, vouched_links,
@@ -142,7 +144,7 @@ pub async fn update(
     let c = global(&state, path)?;
     access.scope(Action::UpdateGlobal, &c.schema.slug)?;
     let guard = access.global_guard(&c)?;
-    let autosave = autosave_param(raw.as_deref(), &c)?;
+    let (autosave, skip) = global_update_params(raw.as_deref(), &c)?;
     let copy = access.write_copy(&c)?;
     let who = access.actor(Action::UpdateGlobal, &c);
     let by = who.map(|a| a.id);
@@ -156,6 +158,9 @@ pub async fn update(
     // a hidden global and one never saved answer the same.
     read_back(&c, &mut patch, c.id, None, &access.caller())?;
     let unseen = from_markdown(&state, &access, &c, &mut patch, stored.as_ref()).await?;
+    // A field the caller can't read is always written: a no-op would tell them whether what
+    // they sent is what's stored.
+    let skip = skip && access.reads_all(&c, &patch);
     let targets = link_targets(&state, &c).await?;
     // Which fields the patch writes depends on the block rows it replaces, so it's checked
     // against what's stored (nothing, before the first save) each time it's applied.
@@ -163,11 +168,20 @@ pub async fn update(
     let apply = |current: Option<&Map<String, Value>>| {
         let seen = unseen.seen(&c, current.unwrap_or(&nothing));
         access.writes(&c, &patch, Action::UpdateGlobal, Some(&seen))?;
+        // Block rows and nodes sent without ids take the stored ones, so a list sent back
+        // as it was compares as unchanged. Copied only then.
+        let mut input = Cow::Borrowed(&patch);
+        if skip
+            && let Some(current) = current
+            && let Value::Object(sent) = input.to_mut()
+        {
+            adopt_ids(c.schema.data(), sent, current);
+        }
         access
-            .validate(&c, mode_for(copy), &patch, current)
+            .validate(&c, mode_for(copy), &input, current)
             .map_err(ApiError::Validation)
             .and_then(|data| prepare_kept(&targets, &c, data, &unseen, current))
-            .map_err(|e| access.hide(&c, e, Some(&merged(c.schema.data(), &patch, current))))
+            .map_err(|e| access.hide(&c, e, Some(&merged(c.schema.data(), &input, current))))
     };
     let before = |current: Option<&Map<String, Value>>| {
         current.map_or_else(Held::new, |data| link_ids(&c, data))
@@ -180,6 +194,8 @@ pub async fn update(
     // Two first saves can race; the loser's insert hits the primary key and retries as an update.
     for _ in 0..2 {
         let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+        // The locked copy, when the write would change nothing.
+        let mut unchanged = None;
         let updated = documents::update_in(
             &mut tx,
             c.id,
@@ -192,6 +208,12 @@ pub async fn update(
                 let (next, own) = apply(Some(current))?;
                 let own = own.as_ref().unwrap_or(&next);
                 vouched_links(&access, &c, own, &before(Some(current)), &vouched)?;
+                // Judged under the lock, on what would be stored. A global never saved
+                // isn't here: its first save always writes.
+                if skip && next.data == *current {
+                    unchanged = Some(next.data);
+                    return Err(ApiError::Unchanged);
+                }
                 Ok(next)
             },
         )
@@ -211,6 +233,18 @@ pub async fn update(
                 .await?;
                 record(&mut tx, &c, &doc, copy, by, autosave).await?;
                 tx.commit().await.map_err(DbError::from)?;
+                return respond(&state, &access, c.clone(), &doc, copy, 1).await;
+            }
+            // Nothing was written: answer with a fresh read of the stored copy, once the
+            // links a write would check pass, so the body is valid or not either way.
+            Err(ApiError::Unchanged) => {
+                if let Some(current) = &unchanged {
+                    let sent = Sent::Keys(&patch);
+                    filtered_links(&mut tx, &state, &access, &c, current, sent, access.linked())
+                        .await?;
+                }
+                drop(tx);
+                let doc = documents::get(&state.pool, c.id, c.id, copy).await?;
                 return respond(&state, &access, c.clone(), &doc, copy, 1).await;
             }
             Err(ApiError::NotFound) if guard.is_some() => return Err(DbError::Forbidden.into()),

@@ -15,7 +15,7 @@ use tachyon_core::auth::Action;
 use tachyon_core::query::ValueKind;
 use tachyon_core::select::{Select, project};
 use tachyon_core::validate::{Mode, fill_caller};
-use tachyon_core::{CollectionKind, Field, FieldError, merged};
+use tachyon_core::{CollectionKind, Field, FieldError, adopt_ids, merged};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
@@ -31,8 +31,8 @@ use crate::folders;
 use crate::joins::fill_joins;
 use crate::media_jobs::queue_sizes;
 use crate::params::{
-    Format, Joins, ReadParams, create_params, list_params, move_params, no_params, page_params,
-    read_params, update_params,
+    Format, Joins, ReadParams, UpdateParams, create_params, list_params, move_params, no_params,
+    page_params, read_params, update_params,
 };
 use crate::populate::{
     Budget, Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown,
@@ -678,7 +678,11 @@ pub async fn update(
     let id = parse_id(&id)?;
     let c = collection(&state, &slug)?;
     access.may_write(Action::Update, &c)?;
-    let (autosave, wait) = update_params(raw.as_deref(), &c)?;
+    let UpdateParams {
+        autosave,
+        wait,
+        skip_unchanged,
+    } = update_params(raw.as_deref(), &c)?;
     let deadline = deadline(&req);
     let (copy, guard, actor) = may_update(&state, &access, &c, id).await?;
     // Read only now, so a caller who may not change this document never gets a byte spooled.
@@ -716,6 +720,9 @@ pub async fn update(
         unknown_first(&access, &c, &patch, Some(&stored))?;
     }
     let targets = link_targets(&state, &c).await?;
+    // A file part or an image edit is always written, and so is a field the caller can't
+    // read: a no-op would tell them whether what they sent is what's stored.
+    let skip = skip_unchanged && file.is_none() && edit.is_none() && access.reads_all(&c, &patch);
     // Validated with the server-set fields the file brings; those are written in after, as
     // they are, `null`s included.
     let apply = |current: &Map<String, Value>, fields: Option<&Map<String, Value>>| {
@@ -726,7 +733,12 @@ pub async fn update(
         // a refusal here gives up what was stored.
         let file = file_writes(fields, Some(current));
         access.writes(&c, &file, Action::Update, Some(current))?;
-        let input = with_fields(&patch, fields);
+        let mut input = with_fields(&patch, fields);
+        // Block rows and nodes sent without ids take the stored ones, so a list sent back
+        // as it was compares as unchanged.
+        if skip && let Value::Object(input) = &mut input {
+            adopt_ids(c.schema.data(), input, current);
+        }
         // Put back after validation, so an error's path is the same whether or not the
         // text held anything the caller can't read.
         let (mut next, own) = access
@@ -785,6 +797,8 @@ pub async fn update(
             }
             // The locked copy's folder, so only a change of it is judged.
             let mut filed_before = None;
+            // The locked copy, when the write would change nothing.
+            let mut unchanged = None;
             let doc = documents::update_in(
                 &mut tx,
                 c.id,
@@ -798,6 +812,12 @@ pub async fn update(
                     let (mut next, own) = apply(current, saved.as_ref().map(|s| &s.fields))?;
                     let own = own.as_ref().unwrap_or(&next);
                     vouched_links(&access, &c, own, &link_ids(&c, current), &vouched)?;
+                    // Judged under the lock, on what would be stored: validated, with what
+                    // the caller can't read put back, so it neither hides nor fakes a change.
+                    if skip && next.data == *current {
+                        unchanged = Some(next.data);
+                        return Err(ApiError::Unchanged);
+                    }
                     let from = checked.as_ref().and_then(|(_, f)| f.edits);
                     next.file = match (&saved, from) {
                         (Some(s), Some(from)) => {
@@ -816,8 +836,15 @@ pub async fn update(
                     Ok(next)
                 },
             )
-            .await
-            .map_err(|e| access.hide(&c, unique_error(&c, e), None))?;
+            .await;
+            // A body is valid or not whatever the parameter says: the links the write would
+            // check after it are checked before it's given up.
+            if let Some(current) = &unchanged {
+                let sent = Sent::Keys(&sent);
+                filtered_links(&mut tx, &state, &access, &c, current, sent, access.linked())
+                    .await?;
+            }
+            let doc = doc.map_err(|e| access.hide(&c, unique_error(&c, e), None))?;
             if moves {
                 folders::check_place(&mut tx, id).await?;
             }
@@ -845,7 +872,12 @@ pub async fn update(
         .await
     }
     .await;
-    let (doc, sizes) = or_give_up(&state, claimed, written).await?;
+    let (doc, sizes) = match or_give_up(&state, claimed, written).await {
+        // Nothing was written: the answer is the stored copy, as an update's would be. A
+        // fresh read, so it shows any write that landed since the rollback.
+        Err(ApiError::Unchanged) => (documents::get(&state.pool, c.id, id, copy).await?, None),
+        r => r?,
+    };
     let doc = waited(&state, &c, doc, copy, sizes.filter(|_| wait), deadline).await;
     respond(&state, &access, c, &doc, copy, 1).await
 }

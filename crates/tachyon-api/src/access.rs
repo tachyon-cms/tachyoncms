@@ -517,6 +517,14 @@ impl Access {
         path_exists(&self.readable_fields(c), path)
     }
 
+    /// Whether the caller can read everything `input`, a write to `c`, names: whether
+    /// `strip` leaves it as it is.
+    pub(crate) fn reads_all(&self, c: &Collection, input: &Value) -> bool {
+        let mut seen = input.clone();
+        self.strip(c, &mut seen);
+        seen == *input
+    }
+
     /// The fields of `c` the caller can read: all a filter or sort may name.
     pub(crate) fn readable_fields<'c>(&self, c: &'c Collection) -> Visible<'c> {
         match self.pruned(c) {
