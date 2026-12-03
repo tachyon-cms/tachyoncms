@@ -2983,7 +2983,7 @@ fn field_steps<'a>(
     Some(steps)
 }
 
-pub(crate) fn is_identifier(s: &str, allow_upper: bool) -> bool {
+pub fn is_identifier(s: &str, allow_upper: bool) -> bool {
     let ok = |c: char| c.is_ascii_lowercase() || (allow_upper && c.is_ascii_uppercase());
     let mut chars = s.chars();
     s.len() <= 64

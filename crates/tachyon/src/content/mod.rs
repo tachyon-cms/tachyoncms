@@ -7,6 +7,10 @@ pub mod front_matter;
 #[cfg(test)]
 mod front_matter_fuzz;
 pub mod out;
+#[allow(dead_code)] // pull's writer arrives later in step 11
+pub mod paths;
+#[cfg(test)]
+mod paths_fuzz;
 pub mod push;
 
 use std::collections::BTreeMap;
