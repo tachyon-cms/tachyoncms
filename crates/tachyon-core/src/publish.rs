@@ -71,7 +71,7 @@ fn differing_fields(
 /// `[]` for a list (rows, blocks or a `hasMany` field); `""` for a text-like field; a group
 /// whose every subfield is empty by its own kind. A JSON value other than null is never
 /// empty: its `{}` is what someone wrote.
-fn empty(f: &Field, v: &Value) -> bool {
+pub fn empty(f: &Field, v: &Value) -> bool {
     use FieldKind as K;
     match (&f.kind, v) {
         (_, Value::Null) => true,

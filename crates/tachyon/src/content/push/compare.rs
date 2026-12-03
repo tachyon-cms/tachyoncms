@@ -173,6 +173,70 @@ pub(super) fn upload_by_id(to: &str, id: &Value) -> Option<richtext::UploadView>
     })
 }
 
+/// The paths (`meta.b`) where `published` laid over `draft` differs from it laid over
+/// `live`, as the server's PATCH merges: a group's subfields `published` leaves out keep the
+/// draft's value, and would go live with a restore. Computed fields, which the merge passes
+/// over, are passed over here too.
+pub(super) fn left_out(
+    fields: &[Field],
+    published: &Map<String, Value>,
+    draft: &Map<String, Value>,
+    live: Option<&Map<String, Value>>,
+) -> Vec<String> {
+    let body = Value::Object(published.clone());
+    let restored = tachyon_core::merged(fields, &body, Some(draft));
+    let meant = tachyon_core::merged(fields, &body, live);
+    let mut out = Vec::new();
+    for k in published.keys() {
+        paths(&data_fields(fields), k, k, (&restored, &meant), &mut out);
+    }
+    out
+}
+
+/// Whether `input` names a group (at any depth) without all of its subfields: the draft's
+/// value of one it leaves out, set or cleared, would be published under the file's name, so
+/// [`left_out`] must compare it with the published copy.
+pub(super) fn partial(fields: &[Field], input: &Map<String, Value>) -> bool {
+    data_fields(fields).iter().any(|f| {
+        let (FieldKind::Group { fields }, Some(Value::Object(i))) = (&f.kind, input.get(&f.name))
+        else {
+            return false;
+        };
+        let subs = data_fields(fields);
+        subs.iter().any(|s| !i.contains_key(&s.name)) || partial(fields, i)
+    })
+}
+
+/// Where field `k` of `a` and `b` differs, at `at`: inside a group, each subfield's path.
+fn paths(
+    fields: &[Field],
+    k: &str,
+    at: &str,
+    (a, b): (&Map<String, Value>, &Map<String, Value>),
+    out: &mut Vec<String>,
+) {
+    let Some(f) = fields.iter().find(|f| f.name == k).filter(|f| !f.computed) else {
+        return;
+    };
+    let (x, y) = (
+        a.get(k).unwrap_or(&Value::Null),
+        b.get(k).unwrap_or(&Value::Null),
+    );
+    match (&f.kind, x, y) {
+        (FieldKind::Group { fields }, Value::Object(x), Value::Object(y)) => {
+            let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            for s in keys {
+                paths(&data_fields(fields), s, &join(at, s), (x, y), out);
+            }
+        }
+        // Nothing live to compare with: an empty value is untouched, as the server's
+        // publish compare judges it (`publish::empty`).
+        _ if y.is_null() && publish::empty(f, x) => {}
+        _ if !publish::same(x, y) => out.push(at.to_owned()),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
@@ -184,6 +248,39 @@ mod tests {
     use super::*;
 
     const A: &str = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f71";
+
+    #[test]
+    fn left_out_names_group_subfields_and_passes_over_computed_ones() {
+        let mut schema = schema();
+        let obj = |v: Value| v.as_object().unwrap().clone();
+        let published = obj(json!({"title": "T", "seo": {"title": "S"}}));
+        let draft = obj(json!({"title": "D", "seo": {"title": "x", "summary": "edited"}}));
+        let live = obj(json!({"title": "L", "seo": {"title": "y", "summary": "old"}}));
+        assert_eq!(
+            left_out(&schema.fields, &published, &draft, Some(&live)),
+            ["seo.summary"]
+        );
+        // Nothing live: every subfield the draft holds that `published` doesn't name.
+        assert_eq!(
+            left_out(&schema.fields, &published, &draft, None),
+            ["seo.summary"]
+        );
+        // Nothing live: an empty subfield is untouched, as the server judges it.
+        let blank = obj(json!({"seo": {"title": "x", "summary": ""}}));
+        assert!(left_out(&schema.fields, &published, &blank, None).is_empty());
+        let same = obj(json!({"title": "L", "seo": {"title": "y", "summary": "edited"}}));
+        assert!(left_out(&schema.fields, &published, &draft, Some(&same)).is_empty());
+        // A computed field isn't stored by the merge, so it never differs.
+        let title = schema
+            .fields
+            .iter_mut()
+            .find(|f| f.name == "title")
+            .unwrap();
+        title.computed = true;
+        let published = obj(json!({"title": "T"}));
+        assert!(left_out(&schema.fields, &published, &draft, Some(&live)).is_empty());
+    }
+
     const B: &str = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f72";
 
     fn schema() -> CollectionSchema {
@@ -265,7 +362,9 @@ mod tests {
         let errors = read_document(&site, "posts", Path::new("posts/a.json"), src);
         assert_eq!(
             errors,
-            Err(vec!["`rows.1.secret` isn't a field of posts".into()])
+            Err(vec![
+                "`rows.1.secret` isn't a field of posts this key can see".into()
+            ])
         );
         let changed = json!({"rows": [{"text": "a", "n": 1}, {"text": "c", "n": 2}]});
         assert_eq!(diff(stored.clone(), changed), ["rows"]);

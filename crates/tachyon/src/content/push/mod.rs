@@ -2,6 +2,8 @@
 
 mod compare;
 mod matching;
+mod preflight;
+mod publishing;
 mod read;
 mod write;
 
@@ -23,6 +25,8 @@ use crate::client::{self, Client, Exit, Failure, Fatal, Method};
 
 use compare::*;
 use matching::*;
+use preflight::*;
+use publishing::*;
 use read::*;
 pub use write::run;
 use write::*;
