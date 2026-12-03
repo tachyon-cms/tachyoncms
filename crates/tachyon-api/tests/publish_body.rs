@@ -749,3 +749,70 @@ async fn global_publish_takes_the_same_body(pool: PgPool) {
     assert_eq!(res.status, 200, "{}", res.json);
     assert_eq!(ok(&admin, "GET", one, None).await["title"], "B");
 }
+
+/// `notes` with drafts and a `title`, plus `secret`: a field, or a group holding it, the
+/// editor may write but only an Admin reads. The Admin publishes it as "s"; the answer is
+/// the Admin's app, the editor's and the document's URL.
+async fn notes(pool: &PgPool, in_group: bool) -> (Router, Router, String) {
+    let admin = admin_app(pool.clone()).await;
+    let access = json!({"read": {"role": "admin"}, "update": {"role": ["admin", "editor"]}});
+    let secret = json!({"name": "secret", "type": "text", "access": access});
+    let secret = if in_group {
+        json!({"name": "box", "type": "group", "fields": [secret]})
+    } else {
+        secret
+    };
+    let fields = json!([{"name": "title", "type": "text"}, secret]);
+    let body = json!({"slug": "notes", "versions": {"drafts": true}, "fields": fields});
+    ok(&admin, "POST", "/api/admin/collections", Some(body)).await;
+    let s = |v: &str| {
+        if in_group {
+            json!({"title": "A", "box": {"secret": v}})
+        } else {
+            json!({"title": "A", "secret": v})
+        }
+    };
+    let created = ok(&admin, "POST", "/api/notes", Some(s("s"))).await;
+    let one = format!("/api/notes/{}", id_of(&created));
+    ok(&admin, "POST", &format!("{one}/publish"), None).await;
+    let editor = app_as(pool, "editor@example.com", "editor").await;
+    (admin, editor, one)
+}
+
+/// Whether `skipUnchanged` left a document alone can't tell a caller what a field they
+/// can't read holds: for them it always publishes, a right guess as a wrong one.
+async fn guesses_always_publish(pool: &PgPool, in_group: bool) {
+    let (admin, editor, one) = notes(pool, in_group).await;
+    let id = id_of(&live(&admin, &one).await);
+    for guess in ["s", "wrong"] {
+        let patch = if in_group {
+            json!({"box": {"secret": guess}})
+        } else {
+            json!({"secret": guess})
+        };
+        ok(&editor, "PATCH", &one, Some(patch)).await;
+        let before = live(&admin, &one).await["publishedAt"].clone();
+        let count = versions(pool, &id).await;
+        let res = publish(&editor, &one, json!({"skipUnchanged": true})).await;
+        assert_eq!(res.status, 200, "{guess}: {}", res.json);
+        assert_ne!(res.json["publishedAt"], before, "{guess}");
+        assert_eq!(versions(pool, &id).await, count + 1, "{guess}");
+    }
+    // The Admin reads every field, so for them it still skips.
+    let before = live(&admin, &one).await["publishedAt"].clone();
+    let count = versions(pool, &id).await;
+    let res = publish(&admin, &one, json!({"skipUnchanged": true})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["publishedAt"], before);
+    assert_eq!(versions(pool, &id).await, count);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn skip_unchanged_never_skips_for_a_caller_blind_to_a_field(pool: PgPool) {
+    guesses_always_publish(&pool, false).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn skip_unchanged_never_skips_for_a_caller_blind_to_a_subfield(pool: PgPool) {
+    guesses_always_publish(&pool, true).await;
+}

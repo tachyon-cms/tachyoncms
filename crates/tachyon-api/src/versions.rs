@@ -195,7 +195,10 @@ async fn publish_doc(
                 }
             }
         }
+        // Skipping for a caller who can't read every field would tell them whether a
+        // hidden one matches the live copy, so for them it always publishes.
         if body.skip_unchanged
+            && fields.iter().all(|f| access.reads_whole(c, &f.name))
             && let Some(p) = &published
             && differ.is_empty()
         {

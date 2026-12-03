@@ -385,7 +385,7 @@ Publishing makes the whole draft live, including an edit someone else made after
 
 - `updatedAt`: the draft's `updatedAt` as you read it. If the draft changed since, you get a `409` and nothing goes live.
 - `onlyFields`: the fields you changed. If the draft differs from the live copy anywhere else, you get a `409` whose `fields` lists those fields. A field you can't read, or one that holds a subfield you can't read, is counted in the message, never named, and always blocks. A file replaced in the draft counts as a change to its built-in fields.
-- `skipUnchanged`: `true` publishes nothing when the draft and the live copy already match.
+- `skipUnchanged`: `true` publishes nothing when the draft and the live copy already match. It never skips for a caller who can't read every field, since a skip would tell them a hidden field matches.
 
 With no body, publishing works as it always has. On main, not in a release yet; collections and globals both take it.
 
