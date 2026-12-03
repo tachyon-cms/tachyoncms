@@ -871,10 +871,11 @@ pub async fn resolve_refs(
                         *v = ids.first().cloned().unwrap_or_default().into();
                     }
                 }
+                _ if created.contains(&key) => {}
+                // judged against the first pass's room
                 _ if too_long.contains(&key) => why.push(format!(
                     "{place}: {named} is too long to look up on this server; link by {{id}}"
                 )),
-                _ if created.contains(&key) => {}
                 _ => why.push(format!("{place}: {named} isn't a document you can read")),
             }
         }
@@ -1551,6 +1552,7 @@ mod tests {
 #[cfg(test)]
 mod matching {
     use std::collections::{BTreeMap, HashSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use reqwest::Method;
@@ -2054,18 +2056,29 @@ mod matching {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // Answers one request with a 404, then stops listening.
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        // Answers the first connection's request with a 404, then drops every later
+        // connection unanswered.
         tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut req = Vec::new();
-            let mut buf = [0u8; 1024];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = sock.read(&mut buf).await.unwrap();
-                req.extend_from_slice(&buf[..n]);
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                if count.fetch_add(1, Ordering::SeqCst) > 0 {
+                    continue;
+                }
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let res = "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
+                           content-length: 2\r\nconnection: close\r\n\r\n{}";
+                sock.write_all(res.as_bytes()).await.unwrap();
             }
-            let res = "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
-                       content-length: 2\r\nconnection: close\r\n\r\n{}";
-            sock.write_all(res.as_bytes()).await.unwrap();
         });
         let client = client_at(&format!("http://{addr}"));
         let site = posts_site();
@@ -2079,17 +2092,12 @@ mod matching {
                 )
             })
             .collect();
-        let start = std::time::Instant::now();
         let Err(Fatal(why)) = match_all(&client, &site, &inputs).await else {
             panic!("the run went on");
         };
         assert!(why.starts_with("couldn't reach"), "{why}");
-        // One file's two retries (0.5 s each), not three files' worth.
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(2500),
-            "{:?}",
-            start.elapsed()
-        );
+        // The 404, then the first file's next lookup: no later file asked.
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
