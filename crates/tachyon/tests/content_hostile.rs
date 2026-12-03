@@ -276,7 +276,8 @@ async fn hostile_slugs_and_cursors_write_nothing_outside() {
     assert!(ran.stderr.contains("✗ GET /api/big"), "{}", ran.stderr);
     assert!(ran.stderr.contains("16 MiB"), "{}", ran.stderr);
     assert!(
-        ran.stdout.ends_with("pulled 10: 5 written, 5 failed\n"),
+        ran.stdout
+            .ends_with("pulled 7: 5 written, 2 failed, 3 collections failed\n"),
         "{}",
         ran.stdout
     );
@@ -491,6 +492,11 @@ async fn answers_of_the_wrong_shape_fail_their_collection() {
         ],
         "{}",
         ran.stderr
+    );
+    // The global is a document; the listing, a collection.
+    assert_eq!(
+        ran.stdout,
+        "pulled 1: 0 written, 1 failed, 1 collection failed\n"
     );
 }
 

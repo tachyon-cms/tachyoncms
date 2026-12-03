@@ -71,6 +71,8 @@ struct Run<'a> {
     claims: Claims,
     written: usize,
     failed: usize,
+    /// Collections that couldn't be listed: not documents, so counted apart.
+    collections_failed: usize,
     /// Where each document was written.
     ids: HashMap<Uuid, PathBuf>,
     /// Twins left as they are, with the other document's id they carry: their `?` lines
@@ -89,6 +91,7 @@ impl<'a> Run<'a> {
             claims: Claims::default(),
             written: 0,
             failed: 0,
+            collections_failed: 0,
             ids: HashMap::new(),
             noted: HashMap::new(),
             lost: HashSet::new(),
@@ -192,10 +195,15 @@ impl<'a> Run<'a> {
         eprintln!("? {}", shown(&format!("{}: {why}", rel.display())));
     }
 
-    /// The last line: documents pulled, written and failed.
+    /// The last line: documents pulled, written and failed, then collections that failed.
     fn summary(&self) -> String {
+        let collections = match self.collections_failed {
+            0 => String::new(),
+            1 => ", 1 collection failed".into(),
+            n => format!(", {n} collections failed"),
+        };
         format!(
-            "pulled {}: {} written, {} failed",
+            "pulled {}: {} written, {} failed{collections}",
             self.written + self.failed,
             self.written,
             self.failed
@@ -203,7 +211,7 @@ impl<'a> Run<'a> {
     }
 
     fn exit(&self) -> Exit {
-        if self.failed > 0 || self.untidy {
+        if self.failed > 0 || self.collections_failed > 0 || self.untidy {
             Exit::Failed
         } else {
             Exit::Ok
@@ -213,6 +221,12 @@ impl<'a> Run<'a> {
     fn fail(&mut self, why: &str) {
         eprintln!("✗ {}", shown(why));
         self.failed += 1;
+    }
+
+    /// A collection that couldn't be pulled at all.
+    fn fail_collection(&mut self, why: &str) {
+        eprintln!("✗ {}", shown(why));
+        self.collections_failed += 1;
     }
 
     /// Writes document `id`'s `bytes` at `rel`, claimed first and recorded after (spec
@@ -306,7 +320,7 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             Ok(docs) => docs,
             Err(Why::Stop(f)) => return Err(f),
             Err(Why::File(why)) => {
-                run.fail(&why);
+                run.fail_collection(&why);
                 continue;
             }
         };
