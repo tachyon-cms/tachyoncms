@@ -1,7 +1,7 @@
 //! `--markdown`: a document written as Markdown only where push reads every field of it
 //! back as stored (spec D10, M13).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
@@ -14,18 +14,30 @@ use super::{BUDGET, hold, input, published_copy, weight};
 use crate::client::{self, Client, Fatal};
 use crate::content::front_matter;
 use crate::content::out::shown;
-use crate::content::push::{MAX_IN, MAX_URL, Status, Why, page, read_document, value_at};
+use crate::content::push::{self, MAX_IN, MAX_URL, Status, Why, page, read_document, value_at};
 use crate::content::{Site, as_id};
 
-/// What pull knows of the documents a collection links to, from [`lookup`].
+/// What pull knows of the documents the pulled ones link to, gathered by [`Known::lookup`]
+/// over the whole run: each linked document is asked for once.
 #[derive(Default)]
 pub struct Known {
-    /// Each document's slug, by collection and id, where no other document there holds it.
+    /// Each document's slug, by collection and id, where push's own slug lookup finds
+    /// that document and no other by it.
     slugs: HashMap<(String, Uuid), String>,
     /// The same, the other way round.
     ids: HashMap<(String, String), Uuid>,
     /// Each upload document the key reads, by collection and id.
     uploads: HashMap<(String, Uuid), UploadView>,
+    /// Every id asked for, by collection.
+    asked: HashSet<(String, Uuid)>,
+    /// The slug each linked document was found with, by collection.
+    found: HashMap<(String, Uuid), String>,
+    /// What push's slug lookup found each slug to name: one id, or none to link by.
+    pushed: HashMap<(String, String), Option<Uuid>>,
+    /// What each collection's answers weigh, against the budget.
+    held: HashMap<String, usize>,
+    /// Collections whose lookup failed, with why: asked no more this run.
+    broken: BTreeMap<String, String>,
 }
 
 /// The one top-level rich text field of `schema`, which a body holds; `None` with none or
@@ -152,100 +164,161 @@ pub fn wanted<'a>(
     out
 }
 
-/// The slug of each document in `wanted`, and how each upload shows, from `where[id][in]`
-/// lists as long as fit in 4 KB of URL (spec M8): drafts first where the key reads them,
-/// then published copies for the rest. A collection that can't be read is said once, and
-/// its documents are known by id only. A collection's answers together may weigh no more
-/// than pull holds for one collection.
-pub async fn lookup(
-    client: &Client,
-    site: &Site,
-    wanted: BTreeMap<String, BTreeSet<Uuid>>,
-) -> Result<Known, Fatal> {
-    let mut known = Known::default();
-    // Collection and slug to the ids holding it.
-    let mut holders: HashMap<(String, String), BTreeSet<Uuid>> = HashMap::new();
-    for (c, ids) in wanted {
-        let Some(r) = site.collections.get(&c) else {
-            continue;
-        };
-        let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
-        let upload = r.schema.upload.is_some();
-        if slug_field.is_none() && !upload {
-            continue;
-        }
-        let Ok(seg) = client::segment(&c) else {
-            continue;
-        };
-        let passes: &[&str] = if r.drafts {
-            &["&draft=true", ""]
-        } else {
-            &[""]
-        };
-        let mut left: Vec<Uuid> = ids.into_iter().collect();
-        let mut held = 0;
-        let mut found = Vec::new();
-        let mut failed = None;
-        'passes: for draft in passes {
-            let head = format!("api/{seg}?depth=0&limit={MAX_IN}{draft}&where[id][in]=");
-            // Room for the ids, with `&page=` and three digits on the end, as push's.
-            let room = MAX_URL.saturating_sub(client.base.as_str().len() + head.len() + 9);
-            let per = (room / 37).clamp(1, MAX_IN);
-            for batch in left.chunks(per) {
-                let ids: Vec<String> = batch.iter().map(Uuid::to_string).collect();
-                let at = format!("{head}{}&page=1", ids.join(","));
-                // One page: a batch is no longer than a page.
-                let docs = match page(client, &at).await {
-                    Ok((docs, _)) => docs,
-                    Err(Why::Stop(f)) => return Err(f),
-                    Err(Why::File(why)) => {
-                        failed = Some(why);
-                        break 'passes;
-                    }
-                };
-                for d in docs {
-                    if let Err(Why::File(why)) = hold(&mut held, weight(&d), BUDGET, &c) {
-                        failed = Some(why);
-                        break 'passes;
-                    }
-                    let Some(id) = d.get("id").and_then(Value::as_str).and_then(as_id) else {
-                        continue;
+impl Known {
+    /// Finds the slug of each document in `wanted` not asked for yet, and how each upload
+    /// shows, from `where[id][in]` lists as long as fit in 4 KB of URL (spec M8): drafts
+    /// first where the key reads them, then published copies for the rest. Each slug is
+    /// then looked up as push looks it up, and kept only where push finds that document and
+    /// no other by it. A collection that can't be read is said once, and its documents
+    /// are linked by id. A collection's answers, this run, weigh no more than pull holds
+    /// for one collection.
+    pub async fn lookup(
+        &mut self,
+        client: &Client,
+        site: &Site,
+        wanted: BTreeMap<String, BTreeSet<Uuid>>,
+    ) -> Result<(), Fatal> {
+        self.lookup_within(client, site, wanted, BUDGET).await
+    }
+
+    async fn lookup_within(
+        &mut self,
+        client: &Client,
+        site: &Site,
+        wanted: BTreeMap<String, BTreeSet<Uuid>>,
+        budget: usize,
+    ) -> Result<(), Fatal> {
+        for (c, ids) in wanted {
+            let Some(r) = site.collections.get(&c) else {
+                continue;
+            };
+            let mut left: Vec<Uuid> = (ids.into_iter())
+                .filter(|id| self.asked.insert((c.clone(), *id)))
+                .collect();
+            if left.is_empty() || self.broken.contains_key(&c) {
+                continue;
+            }
+            let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
+            let upload = r.schema.upload.is_some();
+            if slug_field.is_none() && !upload {
+                continue;
+            }
+            let Ok(seg) = client::segment(&c) else {
+                continue;
+            };
+            let passes: &[&str] = if r.drafts {
+                &["&draft=true", ""]
+            } else {
+                &[""]
+            };
+            let mut found = HashSet::new();
+            let mut slugs = BTreeSet::new();
+            let held = self.held.entry(c.clone()).or_default();
+            let mut failed = None;
+            'passes: for draft in passes {
+                let head = format!("api/{seg}?depth=0&limit={MAX_IN}{draft}&where[id][in]=");
+                // Room for the ids, with `&page=` and three digits on the end, as push's.
+                let room = MAX_URL.saturating_sub(client.base.as_str().len() + head.len() + 9);
+                let per = (room / 37).clamp(1, MAX_IN);
+                for batch in left.chunks(per) {
+                    let ids: Vec<String> = batch.iter().map(Uuid::to_string).collect();
+                    let at = format!("{head}{}&page=1", ids.join(","));
+                    // One page: a batch is no longer than a page.
+                    let docs = match page(client, &at).await {
+                        Ok((docs, _)) => docs,
+                        Err(Why::Stop(f)) => return Err(f),
+                        Err(Why::File(why)) => {
+                            failed = Some(why);
+                            break 'passes;
+                        }
                     };
-                    let text = |k: &str| d.get(k).and_then(Value::as_str).map(str::to_owned);
-                    if let Some(slug) = slug_field.and_then(text) {
-                        holders.entry((c.clone(), slug)).or_default().insert(id);
-                    }
-                    if upload {
-                        let view = UploadView {
-                            url: String::new(),
-                            width: None,
-                            height: None,
-                            alt: text("alt"),
-                            mime_type: text("mimeType").unwrap_or_default(),
-                            filename: text("filename").unwrap_or_default(),
-                            srcset: Vec::new(),
-                            sources: Vec::new(),
+                    for d in docs {
+                        if let Err(Why::File(why)) = hold(held, weight(&d), budget, &c) {
+                            failed = Some(why);
+                            break 'passes;
+                        }
+                        let Some(id) = d.get("id").and_then(Value::as_str).and_then(as_id) else {
+                            continue;
                         };
-                        known.uploads.insert((c.clone(), id), view);
+                        // Only what was asked: another answer would name what wasn't.
+                        if !batch.contains(&id) || !found.insert(id) {
+                            continue;
+                        }
+                        let text = |k: &str| d.get(k).and_then(Value::as_str).map(str::to_owned);
+                        if let Some(slug) = slug_field.and_then(text) {
+                            slugs.insert(slug.clone());
+                            self.found.insert((c.clone(), id), slug);
+                        }
+                        if upload {
+                            let view = UploadView {
+                                url: String::new(),
+                                width: None,
+                                height: None,
+                                alt: text("alt"),
+                                mime_type: text("mimeType").unwrap_or_default(),
+                                filename: text("filename").unwrap_or_default(),
+                                srcset: Vec::new(),
+                                sources: Vec::new(),
+                            };
+                            self.uploads.insert((c.clone(), id), view);
+                        }
                     }
-                    found.push(id);
+                }
+                left.retain(|id| !found.contains(id));
+            }
+            // Each slug as push finds it: the ids its lookup gives, or none, too long to ask.
+            slugs.retain(|s| !self.pushed.contains_key(&(c.clone(), s.clone())));
+            if failed.is_none() && !slugs.is_empty() {
+                let asked = slugs.iter().map(String::as_str).collect();
+                match push::lookup(client, &c, r, asked).await {
+                    Ok((hits, _too_long)) => {
+                        let mut by: HashMap<&str, BTreeSet<Option<Uuid>>> = HashMap::new();
+                        for (slug, id) in &hits {
+                            if let Err(Why::File(why)) =
+                                hold(held, slug.len() + id.len(), budget, &c)
+                            {
+                                failed = Some(why);
+                                break;
+                            }
+                            by.entry(slug).or_default().insert(as_id(id));
+                        }
+                        for s in &slugs {
+                            // Exactly one id, ours or not: settled against ours later.
+                            let ids = by.get(s.as_str()).map(|ids| ids.iter().collect::<Vec<_>>());
+                            let one = match ids.as_deref() {
+                                Some([Some(id)]) => Some(*id),
+                                _ => None,
+                            };
+                            self.pushed.insert((c.clone(), s.clone()), one);
+                        }
+                    }
+                    Err(Why::Stop(f)) => return Err(f),
+                    Err(Why::File(why)) => failed = Some(why),
                 }
             }
-            left.retain(|id| !found.contains(id));
+            if let Some(why) = failed {
+                let line = format!("{c}: {why}; documents linking to it may be written as JSON");
+                eprintln!("! {}", shown(&line));
+                self.broken.insert(c, why);
+            }
         }
-        if let Some(why) = failed {
-            let why = format!("{c}: {why}; documents linking to it may be written as JSON");
-            eprintln!("! {}", shown(&why));
+        self.settle();
+        Ok(())
+    }
+
+    /// Keeps each slug found where push's lookup names that document by it, and nothing
+    /// of a collection whose lookup failed.
+    fn settle(&mut self) {
+        self.slugs.clear();
+        self.ids.clear();
+        for ((c, id), slug) in &self.found {
+            let key = (c.clone(), slug.clone());
+            if !self.broken.contains_key(c) && self.pushed.get(&key) == Some(&Some(*id)) {
+                self.slugs.insert((c.clone(), *id), slug.clone());
+                self.ids.insert(key, *id);
+            }
         }
     }
-    for ((c, slug), ids) in holders {
-        // A slug two documents hold names neither: those links are written by id.
-        if let [id] = ids.into_iter().collect::<Vec<_>>()[..] {
-            known.slugs.insert((c.clone(), id), slug.clone());
-            known.ids.insert((c, slug), id);
-        }
-    }
-    Ok(known)
 }
 
 /// Document `id` (its working copy `draft`, its published copy `published`) as the `.md`
@@ -405,8 +478,10 @@ fn write_and_check(
     let src = front_matter::write(&top)? + &text;
 
     // Read back as push reads it.
-    let mut back = read_document(site, collection, rel, &src)
-        .map_err(|e| format!("a value that doesn't read back: {}", e[0]))?;
+    let mut back = read_document(site, collection, rel, &src).map_err(|e| {
+        let first = e.first().map_or("", String::as_str);
+        format!("a value that doesn't read back: {first}")
+    })?;
     if back.id != Some(id) {
         return Err("its id".into());
     }

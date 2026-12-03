@@ -473,7 +473,7 @@ pub(crate) fn value_at<'a>(fields: &'a mut Map<String, Value>, at: &str) -> Opti
 /// Slug and id of each of `slugs` found in `c`, drafts first where the key reads them, then
 /// published copies for the rest, since `readDrafts: conditional` hides some drafts
 /// outright; and the slugs too long to fit in a lookup's URL at all.
-pub(super) async fn lookup(
+pub(crate) async fn lookup(
     client: &Client,
     c: &str,
     r: &Remote,

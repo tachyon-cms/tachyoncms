@@ -3940,4 +3940,98 @@ mod pull_markdown {
         );
         admin.close().await;
     }
+
+    /// Every line of a push of `dir` with `extra` is `=`, and nothing changed.
+    async fn pushes_nothing(pool: &PgPool, port: u16, key: &str, dir: &Path, extra: &[&str]) {
+        let before = writes(pool).await;
+        let run = push(port, key, dir, extra).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let lines = run.lines();
+        let (_, rest) = lines.split_last().unwrap();
+        assert!(
+            !rest.is_empty() && rest.iter().all(|l| l.starts_with("= ")),
+            "{run:?}"
+        );
+        assert_eq!(writes(pool).await, before, "{run:?}");
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_slug_push_finds_on_another_document_is_written_by_id(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        // Only drafts titled "open" are readable to the editor.
+        support::apply_schema(
+            &admin,
+            json!({"slug": "people", "versions": {"drafts": true},
+                "access": {"readDrafts": {"title": {"equals": "open"}}}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+            ]}),
+        )
+        .await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "notes", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "who", "type": "relationship", "relationTo": "people"},
+                {"name": "body", "type": "richText"},
+            ]}),
+        )
+        .await;
+        // A: published as `ann`, its hidden draft renamed. B: a visible draft named `ann`.
+        let a = create(&admin, "people", json!({"title": "closed", "slug": "ann"})).await;
+        send(
+            &admin,
+            Method::POST,
+            &format!("/api/people/{a}/publish"),
+            None,
+        )
+        .await;
+        let at = format!("/api/people/{a}");
+        send(&admin, Method::PATCH, &at, Some(json!({"slug": "ann-old"}))).await;
+        create(&admin, "people", json!({"title": "open", "slug": "ann"})).await;
+        create(&admin, "notes", json!({"slug": "n", "who": a})).await;
+        let key = support::user_key(&admin, "editor", &["*:write"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let run = pull(port, &key, d, &["--markdown", "--collection", "notes"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let note = text(d, "notes/n.md");
+        // Push would link `ann` to B: A is linked by its id.
+        assert!(note.contains(&format!("\nwho:\n  id: {a}\n")), "{note}");
+        pushes_nothing(&pool, port, &key, d, &["--collection", "notes"]).await;
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_slug_another_document_shares_is_written_by_id(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "notes", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "post", "type": "relationship", "relationTo": "posts"},
+                {"name": "body", "type": "richText"},
+            ]}),
+        )
+        .await;
+        // Two drafts named `same`; the note links only one, so pull never looks at the other.
+        let a = create(&admin, "posts", json!({"title": "A", "slug": "same"})).await;
+        send(
+            &admin,
+            Method::POST,
+            &format!("/api/posts/{a}/publish"),
+            None,
+        )
+        .await;
+        create(&admin, "posts", json!({"title": "B", "slug": "same"})).await;
+        create(&admin, "notes", json!({"slug": "n", "post": a})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let run = pull(port, &key, d, &["--markdown", "--collection", "notes"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let note = text(d, "notes/n.md");
+        assert!(note.contains(&format!("\npost:\n  id: {a}\n")), "{note}");
+        pushes_nothing(&pool, port, &key, d, &["--collection", "notes"]).await;
+        admin.close().await;
+    }
 }

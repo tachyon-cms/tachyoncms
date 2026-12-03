@@ -25,7 +25,7 @@ use crate::client::{self, Client, Exit, Failure, Fatal, Method};
 
 use compare::*;
 use matching::*;
-pub(crate) use matching::{MAX_IN, MAX_URL, Why, encode, failed, page, value_at};
+pub(crate) use matching::{MAX_IN, MAX_URL, Why, encode, failed, lookup, page, value_at};
 use preflight::*;
 use publishing::*;
 use read::*;

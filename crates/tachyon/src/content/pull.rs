@@ -319,6 +319,8 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         .map_err(|e| Fatal(format!("couldn't make {}: {e}", args.dir.display())))?;
 
     let mut run = Run::new(&args.dir);
+    // What the documents pulled as Markdown link to, asked for once a run.
+    let mut known = markdown::Known::default();
     // The folders listed whole, for leftovers.
     let mut pulled = Vec::new();
     for slug in collections {
@@ -351,13 +353,10 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         sweep(&args.dir.join(folder));
         let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
         let markdown = args.markdown && markdown::takes_markdown(&r.schema);
-        let known = match markdown {
-            true => {
-                let wanted = markdown::wanted(&r.schema, docs.iter().map(|(d, _)| d));
-                markdown::lookup(&client, &site, wanted).await?
-            }
-            false => markdown::Known::default(),
-        };
+        if markdown {
+            let wanted = markdown::wanted(&r.schema, docs.iter().map(|(d, _)| d));
+            known.lookup(&client, &site, wanted).await?;
+        }
         // Where documents may share a filename, a download names its document (spec N1):
         // the schema scopes filenames, or two listed documents share one.
         let compound =
@@ -491,7 +490,7 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         let md = match args.markdown && markdown::takes_markdown(&r.schema) {
             true => {
                 let wanted = markdown::wanted(&r.schema, std::iter::once(&draft));
-                let known = markdown::lookup(&client, &site, wanted).await?;
+                known.lookup(&client, &site, wanted).await?;
                 let rel = Path::new("globals").join(format!("{name}.md"));
                 let p = published.as_ref();
                 markdown::to_markdown_file(&site, "globals", &rel, &r.schema, &draft, p, id, &known)
