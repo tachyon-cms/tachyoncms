@@ -30,6 +30,14 @@ pub struct Split<'a> {
 /// Front matter is at most this many bytes (spec D14).
 const CAP: usize = 64 * 1024;
 
+const TEXT: FieldKind = FieldKind::Text {
+    min_length: None,
+    max_length: None,
+    has_many: false,
+    min_rows: None,
+    max_rows: None,
+};
+
 const NON_FINITE: &str = "JSON can't hold infinity or NaN";
 
 /// Cuts `src` into front matter and body. Front matter is there only when line 1 is
@@ -152,10 +160,15 @@ pub fn typed(fm: &Fm, kind: &FieldKind) -> Result<Value, String> {
             };
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                // a key that isn't a field (`id`, `blockType`, or a mistake the server
-                // refuses) reads as json
                 let child = fields.iter().find(|f| f.name == *k).map(|f| &f.kind);
-                out.insert(k.clone(), typed(v, child.unwrap_or(&FieldKind::Json))?);
+                let kind = match child {
+                    Some(c) => c,
+                    // a row's `id` and `blockType` are text, whatever they look like
+                    None if k == "id" || k == "blockType" => &TEXT,
+                    // a key that isn't a field: the server refuses it, so json will do
+                    None => &FieldKind::Json,
+                };
+                out.insert(k.clone(), typed(v, kind)?);
             }
             Value::Object(out)
         }
@@ -163,21 +176,22 @@ pub fn typed(fm: &Fm, kind: &FieldKind) -> Result<Value, String> {
 }
 
 /// A YAML 1.2 core number: decimal (leading zeros allowed), `0x`, `0o`, or a float.
-/// `None` when `text` isn't one; an error when it overflows to infinity (`1e999`).
+/// `None` when `text` isn't one; an error when it overflows to infinity (`1e999`) or
+/// signs a `0x`/`0o` (`-0x10`), which YAML doesn't read as a number.
 fn number(text: &str) -> Result<Option<Value>, String> {
-    let (neg, digits) = match text.strip_prefix('-') {
-        Some(d) => (true, d),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let radix = |p: &str, r| {
-        let d = digits.strip_prefix(p)?;
-        let n = i64::from_str_radix(d, r)
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if digits.starts_with("0x") || digits.starts_with("0o") {
+        if digits.len() != text.len() {
+            return Err(format!(
+                "`{text}` isn't a number: YAML puts no sign on 0x or 0o"
+            ));
+        }
+        let radix = if digits.starts_with("0x") { 16 } else { 8 };
+        let d = &digits[2..];
+        return Ok(i64::from_str_radix(d, radix)
             .ok()
-            .filter(|_| !d.starts_with(['+', '-']))?;
-        Some(Value::from(if neg { -n } else { n }))
-    };
-    if let Some(v) = radix("0x", 16).or_else(|| radix("0o", 8)) {
-        return Ok(Some(v));
+            .filter(|_| !d.starts_with(['+', '-']))
+            .map(Value::from));
     }
     // Rust also reads `inf`, `nan` and `infinity`; YAML doesn't, so a digit is required.
     if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.')
@@ -437,6 +451,9 @@ mod tests {
         assert_eq!(read("1.10", &number()), Ok(json!(1.1)));
         assert_eq!(read("1e3", &number()), Ok(json!(1000)));
         assert_eq!(read("0x10", &number()), Ok(json!(16)));
+        for s in ["-0x10", "+0o17", "+0x1"] {
+            assert!(read(s, &number()).unwrap_err().contains("sign"), "{s}");
+        }
         assert_eq!(read("'010'", &number()), Ok(json!("010")));
         for s in [".inf", "-.inf", ".nan"] {
             for k in [text(), number(), boolean()] {
@@ -479,6 +496,14 @@ mod tests {
                 {"blockType": "quote", "n": "010"},
             ]))
         );
+        assert_eq!(
+            read(
+                "[{blockType: 404, id: 1}, {blockType: stat, id: 2, n: 3}]",
+                &blocks
+            ),
+            Ok(json!([{"blockType": "404", "id": "1"}, {"blockType": "stat", "id": "2", "n": 3}])),
+            "id and blockType read as text"
+        );
         let group: FieldKind = serde_json::from_value(json!({"type": "group", "fields": [
             {"type": "collapsible", "label": "More", "fields": [{"name": "n", "type": "number"}]},
         ]}))
@@ -505,6 +530,8 @@ mod tests {
             ("1_000", json!("1_000")),
             ("2026-10-28", json!("2026-10-28")),
             ("'010'", json!("010")),
+            ("-0x10", json!("-0x10")),
+            ("+0o17", json!("+0o17")),
             (
                 "{a: 1, b: [no, 2.5], c: {d: ~}}",
                 json!({"a": 1, "b": ["no", 2.5], "c": {"d": null}}),
