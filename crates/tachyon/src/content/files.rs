@@ -103,11 +103,103 @@ pub fn read_text(dir: &Path, rel: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{shown} isn't UTF-8"))
 }
 
+/// Opens the local image `raw` (a Markdown image path, percent-encoded or not) names, from
+/// the Markdown file's folder `from` (relative to `dir`). The path is resolved by hand before
+/// anything is read: it must stay under `dir` and pass the walk's hidden-name rule, then
+/// [`open_inside`] refuses any symlink on the way (spec D7, D14). Returns the path relative
+/// to `dir`.
+pub fn open_local(dir: &Path, from: &Path, raw: &str) -> Result<(PathBuf, File), String> {
+    if raw.is_empty() {
+        return Err("an image path can't be empty".into());
+    }
+    if raw.starts_with("media:") || has_scheme(raw) {
+        return Err(format!("{raw} isn't a local path"));
+    }
+    // Decoded once, before splitting, so `%2e%2e` and `%2f` meet the same checks as `..`
+    // and `/`. A backslash is an ordinary character in a name on the platforms we ship.
+    let decoded = percent_decode(raw.as_bytes());
+    let outside = || format!("{raw} is outside {}", dir.display());
+    if decoded.starts_with(b"/") {
+        return Err(outside());
+    }
+    let mut parts: Vec<&[u8]> = Vec::new();
+    let from = from.as_os_str().as_bytes();
+    for part in from
+        .split(|&b| b == b'/')
+        .chain(decoded.split(|&b| b == b'/'))
+    {
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                parts.pop().ok_or_else(outside)?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("{raw} isn't a file"));
+    }
+    let mut rel = PathBuf::new();
+    for (i, part) in parts.iter().enumerate() {
+        let name = OsStr::from_bytes(part);
+        if hidden(name, i > 0) {
+            let name = name.to_string_lossy();
+            return Err(format!(
+                "`{name}` is hidden from content push; images can't come from dot-files or folders"
+            ));
+        }
+        rel.push(name);
+    }
+    let (file, _) = open_checked(dir, &rel, raw, &format!("{raw} is a symlink"))?;
+    Ok((rel, file))
+}
+
+/// A URL scheme, by the Markdown reader's own rule: two or more characters before a `:`.
+fn has_scheme(raw: &str) -> bool {
+    raw.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
+/// `%XX` to its byte; a `%` not followed by two hex digits stays as it is.
+fn percent_decode(raw: &[u8]) -> Vec<u8> {
+    let digit = |i: usize| raw.get(i).and_then(|&b| char::from(b).to_digit(16));
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        match (raw[i], digit(i + 1), digit(i + 2)) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Opens the regular file `dir/rel` for reading, following no symlink on the way: every
 /// component is checked with `symlink_metadata`, and the opened file must be the one checked
 /// (device and inode). Returns the opened file's own metadata.
 pub fn open_inside(dir: &Path, rel: &Path) -> Result<(File, fs::Metadata), String> {
-    let shown = rel.display();
+    let shown = rel.display().to_string();
+    open_checked(dir, rel, &shown, &format!("{shown}: {SYMLINK}"))
+}
+
+/// [`open_inside`], naming the file `shown` in errors and saying `symlink` for a link.
+fn open_checked(
+    dir: &Path,
+    rel: &Path,
+    shown: &str,
+    symlink: &str,
+) -> Result<(File, fs::Metadata), String> {
     let mut path = dir.to_path_buf();
     let mut meta = None;
     for part in rel.components() {
@@ -117,7 +209,7 @@ pub fn open_inside(dir: &Path, rel: &Path) -> Result<(File, fs::Metadata), Strin
         path.push(part);
         let m = fs::symlink_metadata(&path).map_err(|e| format!("{shown}: {e}"))?;
         if m.file_type().is_symlink() {
-            return Err(format!("{shown}: {SYMLINK}"));
+            return Err(symlink.to_owned());
         }
         meta = Some(m);
     }
@@ -620,5 +712,193 @@ mod tests {
         let w = run(t.path());
         let why = format!("more than {MAX_DEPTH} folders deep; content push stops there");
         assert!(matches!(&w.entries[..], [Entry::Skipped { why: w, .. }] if *w == why));
+    }
+
+    mod open {
+        use super::*;
+        use std::io::Read;
+
+        const HIDDEN: &str =
+            "is hidden from content push; images can't come from dot-files or folders";
+
+        /// A repo root pushed as the folder, with a post in `posts/`.
+        fn repo() -> tempfile::TempDir {
+            let t = tempfile::tempdir().unwrap();
+            put(t.path(), ".env", b"SECRET=1");
+            put(t.path(), ".git/config", b"[core]");
+            put(t.path(), "posts/a.md", b"![x](./img/a.png)");
+            put(t.path(), "posts/img/a.png", b"png");
+            t
+        }
+
+        fn open(dir: &Path, raw: &str) -> Result<(PathBuf, String), String> {
+            let (path, mut file) = open_local(dir, Path::new("posts"), raw)?;
+            let mut body = String::new();
+            file.read_to_string(&mut body).unwrap();
+            Ok((path, body))
+        }
+
+        fn outside(dir: &Path, raw: &str) -> String {
+            format!("{raw} is outside {}", dir.display())
+        }
+
+        #[test]
+        fn dot_env_is_refused() {
+            let t = repo();
+            assert_eq!(
+                open(t.path(), "../.env").unwrap_err(),
+                format!("`.env` {HIDDEN}")
+            );
+        }
+
+        #[test]
+        fn git_config_is_refused() {
+            let t = repo();
+            assert_eq!(
+                open(t.path(), "../.git/config").unwrap_err(),
+                format!("`.git` {HIDDEN}")
+            );
+        }
+
+        #[test]
+        fn climbing_out_is_refused() {
+            let t = repo();
+            for raw in ["../../x.png", "img/../../../x.png", ".."] {
+                let want = if raw == ".." {
+                    // Lands on the folder itself, which isn't a file.
+                    format!("{raw} isn't a file")
+                } else {
+                    outside(t.path(), raw)
+                };
+                assert_eq!(open(t.path(), raw).unwrap_err(), want);
+            }
+        }
+
+        #[test]
+        fn a_symlink_on_the_way_is_refused() {
+            let t = repo();
+            let away = tempfile::tempdir().unwrap();
+            put(away.path(), "a.png", b"away");
+            std::os::unix::fs::symlink(away.path(), t.path().join("posts/linked")).unwrap();
+            std::os::unix::fs::symlink(away.path().join("a.png"), t.path().join("posts/b.png"))
+                .unwrap();
+            for raw in ["./linked/a.png", "b.png"] {
+                assert_eq!(
+                    open(t.path(), raw).unwrap_err(),
+                    format!("{raw} is a symlink")
+                );
+            }
+        }
+
+        #[test]
+        fn absolute_paths_are_refused() {
+            let t = repo();
+            let abs = t.path().join("posts/img/a.png");
+            let abs = abs.to_str().unwrap();
+            for raw in [abs, "/etc/passwd", "%2fetc/passwd"] {
+                assert_eq!(open(t.path(), raw).unwrap_err(), outside(t.path(), raw));
+            }
+        }
+
+        #[test]
+        fn a_plain_image_opens() {
+            let t = repo();
+            for raw in ["./img/a.png", "img/a.png", "img/./../img/a.png"] {
+                assert_eq!(
+                    open(t.path(), raw).unwrap(),
+                    (PathBuf::from("posts/img/a.png"), "png".into())
+                );
+            }
+        }
+
+        #[test]
+        fn percent_encoding_is_decoded_once() {
+            let t = repo();
+            put(t.path(), "posts/my pic.png", b"pic");
+            put(t.path(), "posts/%2e%2e/x.png", b"lit");
+            assert_eq!(
+                open(t.path(), "my%20pic.png").unwrap(),
+                (PathBuf::from("posts/my pic.png"), "pic".into())
+            );
+            // Decoded once: `%252e` is the literal name `%2e`, not a second `..`.
+            assert_eq!(
+                open(t.path(), "%252e%252e/x.png").unwrap(),
+                (PathBuf::from("posts/%2e%2e/x.png"), "lit".into())
+            );
+            for raw in [
+                "%2e%2e/%2e%2e/x.png",
+                "%2E%2E%2F%2E%2E%2Fx.png",
+                "img%2f..%2f..%2f..%2fx",
+            ] {
+                assert_eq!(open(t.path(), raw).unwrap_err(), outside(t.path(), raw));
+            }
+            for raw in ["..%2f.env", "%2e%2e/%2eenv", "%2e%2e%2f%2e%65nv"] {
+                assert_eq!(open(t.path(), raw).unwrap_err(), format!("`.env` {HIDDEN}"));
+            }
+        }
+
+        #[test]
+        fn backslashes_are_part_of_a_name() {
+            let t = repo();
+            put(t.path(), "posts/img\\..\\..\\x.png", b"lit");
+            assert_eq!(
+                open(t.path(), "img\\..\\..\\x.png").unwrap(),
+                (PathBuf::from("posts/img\\..\\..\\x.png"), "lit".into())
+            );
+            // One name that starts with a dot, not two climbs.
+            assert_eq!(
+                open(t.path(), "..\\..\\x").unwrap_err(),
+                format!("`..\\..\\x` {HIDDEN}")
+            );
+        }
+
+        #[test]
+        fn hidden_names_below_the_top_are_refused() {
+            let t = repo();
+            put(t.path(), "posts/_drafts/a.png", b"d");
+            put(t.path(), "posts/node_modules/a.png", b"n");
+            put(t.path(), "node_modules/a.png", b"top");
+            assert_eq!(
+                open(t.path(), "_drafts/a.png").unwrap_err(),
+                format!("`_drafts` {HIDDEN}")
+            );
+            assert_eq!(
+                open(t.path(), "node_modules/a.png").unwrap_err(),
+                format!("`node_modules` {HIDDEN}")
+            );
+            // The walk's rule: `node_modules` at the top is a collection's folder.
+            assert_eq!(
+                open(t.path(), "../node_modules/a.png").unwrap().0,
+                PathBuf::from("node_modules/a.png")
+            );
+        }
+
+        #[test]
+        fn non_paths_and_non_files_fail_cleanly() {
+            let t = repo();
+            assert_eq!(
+                open(t.path(), "").unwrap_err(),
+                "an image path can't be empty"
+            );
+            for raw in ["https://example.com/a.png", "media:abc", "media:media/abc"] {
+                assert_eq!(
+                    open(t.path(), raw).unwrap_err(),
+                    format!("{raw} isn't a local path")
+                );
+            }
+            for raw in [".", "./", "img", "../posts"] {
+                assert_eq!(
+                    open(t.path(), raw).unwrap_err(),
+                    format!("{raw} isn't a file")
+                );
+            }
+            mkfifo(&t.path().join("posts/pipe.png"));
+            assert_eq!(
+                open(t.path(), "pipe.png").unwrap_err(),
+                "pipe.png isn't a file"
+            );
+            let missing = open(t.path(), "nope.png").unwrap_err();
+            assert!(missing.starts_with("nope.png: "), "{missing}");
+        }
     }
 }
