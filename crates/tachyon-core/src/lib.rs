@@ -22,6 +22,7 @@ pub use schema::{
     explain_parse_error,
 };
 pub use validate::{
-    FieldError, RelationRef, defaults, is_email, map_relations, merged, normalize_date_time,
-    relations, rich_texts_mut, slugify, validate_document, validate_document_in,
+    FieldError, RelationRef, adopt_ids, defaults, is_email, map_relations, merged,
+    normalize_date_time, relations, rich_texts_mut, slugify, validate_document,
+    validate_document_in,
 };

@@ -50,6 +50,9 @@ pub enum ApiError {
     },
     /// The cause is logged, never sent to the client.
     Internal(String),
+    /// A `skipUnchanged` update that would change nothing. Never sent: the update handler
+    /// answers it with the stored copy.
+    Unchanged,
 }
 
 /// `errors` as sent, logged or kept: at most `MAX_ERRORS` and a word that more were left
@@ -181,6 +184,15 @@ impl ApiError {
                 None,
                 Some(capped(e)),
             ),
+            Self::Unchanged => {
+                tracing::error!("an unchanged update reached the client");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error",
+                    None,
+                    None,
+                )
+            }
             Self::Internal(cause) => {
                 tracing::error!(%cause, "internal error");
                 (
