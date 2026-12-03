@@ -862,7 +862,8 @@ pub async fn update(
     }
     .await;
     let (doc, sizes) = match or_give_up(&state, claimed, written).await {
-        // Nothing was written: the answer is the stored copy, as an update's would be.
+        // Nothing was written: the answer is the stored copy, as an update's would be. A
+        // fresh read, so it shows any write that landed since the rollback.
         Err(ApiError::Unchanged) => (documents::get(&state.pool, c.id, id, copy).await?, None),
         r => r?,
     };

@@ -113,14 +113,7 @@ async fn a_draft_equal_to_itself_but_not_published_is_a_no_op(pool: PgPool) {
     let admin = blog(&pool).await;
     let (created, one) = post(&admin).await;
     let id = id_of(&created);
-    sqlx::query(
-        "UPDATE documents SET published = draft, status = 'published', published_at = now()
-         WHERE id = $1",
-    )
-    .bind(id.parse::<Uuid>().unwrap())
-    .execute(&pool)
-    .await
-    .unwrap();
+    ok(&admin, "POST", &format!("{one}/publish"), None).await;
     let changed = ok(&admin, "PATCH", &one, Some(json!({"title": "B"}))).await;
     let before = versions(&pool, &id).await;
     let res = ok(&admin, "PATCH", &skip(&one), Some(json!({"title": "B"}))).await;
@@ -130,10 +123,10 @@ async fn a_draft_equal_to_itself_but_not_published_is_a_no_op(pool: PgPool) {
     assert_eq!(live["title"], "A", "the published copy is as it was");
 }
 
-#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn a_file_part_is_always_written(pool: PgPool) {
-    let base = tempfile::tempdir().unwrap();
-    let (temp, root) = (base.path().join("spool"), base.path().join("store"));
+/// An admin over an API with file storage under `base`, with an `images` upload collection
+/// (`alt`) and one image in it, and that image.
+async fn images(pool: &PgPool, base: &std::path::Path) -> (Router, Value) {
+    let (temp, root) = (base.join("spool"), base.join("store"));
     std::fs::create_dir_all(&temp).unwrap();
     std::fs::create_dir_all(&root).unwrap();
     let storages = Storages::open(&BTreeMap::from([(
@@ -160,14 +153,30 @@ async fn a_file_part_is_always_written(pool: PgPool) {
         &admin,
         "POST",
         "/api/admin/collections",
-        Some(json!({"slug": "images", "upload": true,
+        Some(json!({"slug": "images", "upload": true, "versions": true,
                     "fields": [{"name": "alt", "type": "text"}]})),
     )
     .await;
-    let image = png(2, 2);
-    let res = upload(&admin, "POST", "/api/images", Some(&image), "a.png", None).await;
+    let alt = json!({"alt": "A"});
+    let res = upload(
+        &admin,
+        "POST",
+        "/api/images",
+        Some(&png(2, 2)),
+        "a.png",
+        Some(&alt),
+    )
+    .await;
     assert_eq!(res.status, 201, "{}", res.json);
-    let id: Uuid = id_of(&res.json).parse().unwrap();
+    (admin, res.json)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_file_part_is_always_written(pool: PgPool) {
+    let base = tempfile::tempdir().unwrap();
+    let (admin, created) = images(&pool, base.path()).await;
+    let image = png(2, 2);
+    let id: Uuid = id_of(&created).parse().unwrap();
     let file = || async {
         sqlx::query_scalar::<_, Option<Uuid>>("SELECT published_file FROM documents WHERE id = $1")
             .bind(id)
@@ -323,4 +332,25 @@ async fn skip_unchanged_must_be_a_boolean(pool: PgPool) {
     .await;
     assert_problem(&res, 400);
     assert_eq!(res.json["detail"], "`skipUnchanged` must be true or false");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_unchanged_upload_document_is_a_no_op(pool: PgPool) {
+    let base = tempfile::tempdir().unwrap();
+    let (admin, created) = images(&pool, base.path()).await;
+    let id = id_of(&created);
+    let before = versions(&pool, &id).await;
+    assert_eq!(before, 1, "a create records its version");
+    let uri = format!("/api/images/{id}?skipUnchanged=true");
+    let res = ok(&admin, "PATCH", &uri, Some(json!({"alt": "A"}))).await;
+    assert_eq!(res["updatedAt"], created["updatedAt"], "{res}");
+    assert_eq!(versions(&pool, &id).await, before);
+    // Its server-set fields sent back as they are, as a sidecar push would.
+    let mut same = created.as_object().unwrap().clone();
+    for meta in ["id", "createdAt", "updatedAt", "url", "thumbnailURL"] {
+        same.remove(meta);
+    }
+    let res = ok(&admin, "PATCH", &uri, Some(Value::Object(same))).await;
+    assert_eq!(res["updatedAt"], created["updatedAt"], "{res}");
+    assert_eq!(versions(&pool, &id).await, before);
 }
