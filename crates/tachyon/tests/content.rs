@@ -3473,4 +3473,29 @@ mod pull_twins {
         );
         admin.close().await;
     }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_leftover_whose_document_failed_says_so(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        let id = create(&admin, json!({"title": "Live", "slug": "live"})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // A folder where `live.json` goes: its write fails.
+        std::fs::create_dir_all(d.join("posts/live.json")).unwrap();
+        put(
+            d,
+            "posts/old.md",
+            &format!("---\nid: {id}\ntitle: Live\n---\n"),
+        );
+        let run = pull(port, &key, d, &["--collection", "posts"]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(d.join("posts/old.md").is_file());
+        let lines: Vec<&str> = run.stderr.lines().filter(|l| l.starts_with("? ")).collect();
+        assert_eq!(
+            lines,
+            ["? posts/old.md: its document failed to write this run; left as it is"],
+            "{run:?}"
+        );
+        admin.close().await;
+    }
 }

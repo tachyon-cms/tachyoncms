@@ -72,6 +72,8 @@ struct Run<'a> {
     ids: HashMap<Uuid, PathBuf>,
     /// Files already given a `?` line.
     noted: HashSet<PathBuf>,
+    /// Documents whose write failed.
+    lost: HashSet<Uuid>,
 }
 
 impl<'a> Run<'a> {
@@ -83,6 +85,7 @@ impl<'a> Run<'a> {
             failed: 0,
             ids: HashMap::new(),
             noted: HashSet::new(),
+            lost: HashSet::new(),
         }
     }
 
@@ -158,6 +161,9 @@ impl<'a> Run<'a> {
         };
         let why = match id.and_then(|id| self.ids.get(&id)) {
             Some(at) => format!("now written as {}; delete the old file", at.display()),
+            None if id.is_some_and(|id| self.lost.contains(&id)) => {
+                "its document failed to write this run; left as it is".into()
+            }
             None if judged => "not on the server (or not readable with this key)".into(),
             None => "not written by this pull; left as it is".into(),
         };
@@ -180,7 +186,10 @@ impl<'a> Run<'a> {
                 println!("+ {}", shown(&rel.to_string_lossy()));
                 self.twin(site, rel, id, upload);
             }
-            Err(why) => self.fail(&format!("{}: {why}", rel.display())),
+            Err(why) => {
+                self.lost.insert(id);
+                self.fail(&format!("{}: {why}", rel.display()));
+            }
         }
     }
 }
