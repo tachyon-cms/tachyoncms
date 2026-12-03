@@ -84,19 +84,28 @@ pub fn preflight(site: &Site, plan: &Plan, publish: bool) -> Result<(), Fatal> {
         true => plan.updates.union(&plan.restores).cloned().collect(),
         false => plan.updates.clone(),
     };
-    let mut needs: Vec<(&str, &str, &BTreeSet<String>)> = vec![
-        ("create", "write", &plan.creates),
-        ("update", "write", &updates),
-        ("read", "read", &plan.read_targets),
+    // (the access entry's right, how a line says it, the scope that gives it, where)
+    let mut needs: Vec<(&str, &str, &str, &BTreeSet<String>)> = vec![
+        ("create", "create", "write", &plan.creates),
+        ("update", "update", "write", &updates),
+        ("read", "read", "read", &plan.read_targets),
     ];
+    // Publishing judges the draft: a key that can't read it can't tell an editor's edit
+    // from its own, or read the schedule.
     if publish {
-        needs.push(("publish", "publish", &plan.touched_drafts));
+        needs.push(("publish", "publish", "publish", &plan.touched_drafts));
+        needs.push((
+            "readDrafts",
+            "read drafts",
+            "read:drafts",
+            &plan.touched_drafts,
+        ));
     }
     let mut missing: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
-    for (right, scope, cs) in needs {
+    for (right, said, scope, cs) in needs {
         for c in cs.iter().filter(|c| !has(c, right)) {
             let (rights, scopes) = missing.entry(c).or_default();
-            rights.push(right);
+            rights.push(said);
             if !scopes.contains(&scope) {
                 scopes.push(scope);
             }
@@ -168,12 +177,14 @@ mod tests {
             (
                 "posts",
                 true,
-                json!({"read": true, "create": "conditional", "update": true, "publish": "conditional"}),
+                json!({"read": true, "create": "conditional", "update": true, "publish": "conditional",
+                       "readDrafts": "conditional"}),
             ),
             (
                 "notes",
                 true,
-                json!({"read": true, "create": false, "update": true, "publish": false}),
+                json!({"read": true, "create": false, "update": true, "publish": false,
+                       "readDrafts": true}),
             ),
         ]);
         let plan = |creates: &[&str], reads: &[&str]| Plan {

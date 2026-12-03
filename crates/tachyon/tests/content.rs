@@ -2648,9 +2648,8 @@ mod publish {
         admin.close().await;
     }
 
-    /// A key that can't read drafts can't read a document's schedule either (the route
-    /// needs drafts), so it can't tell an editor's schedule isn't there: it doesn't publish
-    /// over one, and says why.
+    /// Publishing judges the draft, so a key that can't read drafts can't publish: the
+    /// preflight stops the run before any write.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_key_that_cant_read_drafts_says_it_cant_check_them(pool: PgPool) {
         let (port, admin, _) = site(pool.clone()).await;
@@ -2664,17 +2663,15 @@ mod publish {
         edit(&admin, "posts", "a", json!({"summary": "Draft only"})).await;
         let reader = support::key(&admin, &["posts:read", "posts:publish"]).await;
 
+        let before = writes(&pool).await;
         let run = push(port, &reader, dir.path(), &["--publish"]).await;
-        assert_eq!(run.code, Some(0), "{run:?}");
-        assert!(run.lines().contains(&"= posts/a"), "{run:?}");
+        assert_eq!(run.code, Some(2), "{run:?}");
         assert_eq!(
-            run.stderr, "! posts/a: not published; this key can't read its schedule\n",
+            run.stderr,
+            "posts: this key can't read drafts; give it posts:read:drafts (or *:read:drafts)\n",
             "{run:?}"
         );
-        assert_eq!(
-            live(&admin, "posts", "a").await.unwrap()["summary"],
-            Value::Null
-        );
+        assert_eq!(writes(&pool).await, before);
         admin.close().await;
     }
 
