@@ -853,7 +853,7 @@ pub fn field_answers(fields: &[Field], caller: &Caller) -> Vec<(String, [bool; 3
 }
 
 /// Whether the caller can't read some field in `fields`, at any depth.
-fn hides(fields: &[Field], caller: &Caller) -> bool {
+pub fn hides(fields: &[Field], caller: &Caller) -> bool {
     fields.iter().any(|f| {
         !field_allows(f, Action::Read, caller) || inside(f).iter().any(|i| hides(i, caller))
     })
