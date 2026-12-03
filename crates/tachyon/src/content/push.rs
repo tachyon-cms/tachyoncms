@@ -1457,10 +1457,16 @@ pub async fn run(
             }
             Entry::Document { collection, path } => {
                 let file = path.to_string_lossy().into_owned();
-                let read = files::read_text(dir, &path)
-                    .map_err(|e| vec![e])
-                    .and_then(|src| read_document(site, &collection, &path, &src));
-                match read {
+                let src = match files::read_text(dir, &path) {
+                    Ok(src) => src,
+                    // It names the file already.
+                    Err(e) => {
+                        eprintln!("{}", shown(&format!("✗ {e}")));
+                        out.failed += 1;
+                        continue;
+                    }
+                };
+                match read_document(site, &collection, &path, &src) {
                     Ok(input) if input.published.is_some() => out.fail(&file, &[PUBLISHED.into()]),
                     Ok(input) => inputs.push(input),
                     Err(errors) => out.fail(&file, &errors),

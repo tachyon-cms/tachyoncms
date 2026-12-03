@@ -258,6 +258,7 @@ async fn a_422_file_fails_and_the_rest_go(pool: PgPool) {
     );
     // A file that can't be read fails too, before any request.
     put(dir.path(), "posts/typo.md", "---\ntitel: A\n---\n");
+    std::fs::write(dir.path().join("posts/bad.md"), b"\xff").unwrap();
 
     let run = push(port, &key, dir.path(), &[]).await;
     assert_eq!(run.code, Some(1), "{run:?}");
@@ -272,10 +273,17 @@ async fn a_422_file_fails_and_the_rest_go(pool: PgPool) {
             .contains("✗ posts/typo.md: `titel` isn't a field of posts"),
         "{run:?}"
     );
+    // A read error names the file once.
+    assert!(
+        run.stderr
+            .lines()
+            .any(|l| l == "✗ posts/bad.md isn't UTF-8"),
+        "{run:?}"
+    );
     assert!(run.stdout.contains("+ create posts/hello-world"), "{run:?}");
     assert!(
         run.stdout
-            .ends_with("pushed 6: 4 created, 0 updated, 0 unchanged, 2 failed\n"),
+            .ends_with("pushed 7: 4 created, 0 updated, 0 unchanged, 3 failed\n"),
         "{run:?}"
     );
     by_slug(&admin, "posts", "intro").await;
