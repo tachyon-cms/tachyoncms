@@ -1,9 +1,10 @@
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tachyon_core::CollectionSchema;
-use tachyon_core::query::{DocCopy, ValueKind};
+use tachyon_core::query::{DocCopy, ValueKind, parse_filter, parse_query};
 use tachyon_db::documents::{self, Prepared};
 use tachyon_db::indexes::{IndexKind, index_name, reconcile_indexes};
+use tachyon_db::query::{self, ListQuery};
 use tachyon_db::{DbError, collections};
 
 fn schema(price: Value) -> CollectionSchema {
@@ -324,27 +325,90 @@ async fn upload_collections_get_four_hash_indexes_with_drafts_two_without(pool: 
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_draft_hash_lookup_uses_its_index(pool: PgPool) {
-    let c = collections::create(&pool, &images(true)).await.unwrap();
+    let schema = images(true);
+    let c = collections::create(&pool, &schema).await.unwrap();
     reconcile_indexes(&pool, c.id).await.unwrap();
-    let path = ["storedSha256".to_owned()];
+    // With rows and stats, a hash lookup is selective: the planner then picks the hash
+    // index over walking the collection's id order.
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published, draft)
+         SELECT gen_random_uuid(), $1, $2, 'published',
+                jsonb_build_object('storedSha256', md5(i::text)),
+                jsonb_build_object('storedSha256', md5(i::text))
+         FROM generate_series(1, 2000) i",
+    )
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(c.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let filter = parse_filter(
+        schema.data(),
+        &parse_query("where[storedSha256][equals]=abc").unwrap()["where"],
+    )
+    .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     for (copy, kind) in [
         (DocCopy::Draft, IndexKind::EqualDraft),
         (DocCopy::Published, IndexKind::Equal),
     ] {
         let name = index_name(c.id, "storedSha256", kind, ValueKind::Text);
-        let expr = tachyon_db::query::field_expr_for(copy, &path, ValueKind::Text);
-        let lines = plan(
-            &pool,
-            format!(
-                "SELECT id FROM documents WHERE collection_id = '{}' AND deleted_at IS NULL \
-                 AND {expr} = 'abc'",
-                c.id
-            ),
-        )
-        .await;
+        let q = ListQuery {
+            filter: Some(&filter),
+            sort: None,
+            limit: 10,
+            offset: 0,
+            after: None,
+            count: false,
+            copy,
+            owner: None,
+        };
+        let lines = query::explain_list(&mut conn, c.id, &q).await.unwrap();
         assert!(
             lines.iter().any(|l| l.contains(&name)),
             "{copy:?}: {lines:#?}"
         );
     }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_filterable_hash_field_gets_no_second_equality_index(pool: PgPool) {
+    let schema: CollectionSchema = serde_json::from_value(json!({
+        "slug": "images", "upload": true, "versions": {"drafts": true},
+        "fields": [{"name": "sha256", "type": "text", "filterable": true}]
+    }))
+    .unwrap();
+    let filterable = schema
+        .data()
+        .iter()
+        .find(|f| f.name == "sha256")
+        .unwrap()
+        .filterable;
+    let c = collections::create(&pool, &schema).await.unwrap();
+    reconcile_indexes(&pool, c.id).await.unwrap();
+    let has = async |kind| {
+        let name = index_name(c.id, "sha256", kind, ValueKind::Text);
+        index_state(&pool, &name).await == Some(true)
+    };
+    // The Filter pair serves equality on the published copy, or Equal does: never both.
+    assert_eq!(has(IndexKind::Filter).await, filterable);
+    assert_eq!(has(IndexKind::Equal).await, !filterable);
+    assert!(has(IndexKind::EqualDraft).await);
+}
+
+#[test]
+fn an_existing_index_name_never_changes() {
+    let id = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+    assert_eq!(
+        index_name(id, "slug", IndexKind::Unique, ValueKind::Text),
+        "documents_uq_5d2aaae20672f4de"
+    );
 }
