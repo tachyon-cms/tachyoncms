@@ -318,7 +318,15 @@ pub fn pattern_host(raw: &str) -> Result<String, &'static str> {
 
 /// Built-in fields only the server sets.
 pub const SERVER_SET: &[&str] = &[
-    "filename", "mimeType", "filesize", "width", "height", "sizes", "blurhash",
+    "filename",
+    "mimeType",
+    "filesize",
+    "width",
+    "height",
+    "sizes",
+    "blurhash",
+    "sha256",
+    "storedSha256",
 ];
 
 /// Executables and scripts refused unless `allowRestrictedFileTypes`, as (extension, type).
@@ -485,6 +493,8 @@ fn built_ins(u: &Upload) -> Vec<Field> {
         computed("thumbnailURL"),
         group("sizes", sizes),
         text("blurhash"),
+        text("sha256"),
+        text("storedSha256"),
     ];
     // Without a focal point there's nothing for them to set.
     if !u.focal_point {
@@ -1498,6 +1508,40 @@ mod tests {
         assert_eq!(n.len(), on.len() - 2, "{n:?}");
         // A field of that name is then the schema's own, of any type.
         assert_eq!(built_in_kind(&off, "focalX"), None);
+    }
+
+    #[test]
+    fn hash_built_ins_follow_blurhash() {
+        let u = Upload::default();
+        let names: Vec<String> = upload_fields(&u, &[]).into_iter().map(|f| f.name).collect();
+        assert!(
+            names.ends_with(&["blurhash".into(), "sha256".into(), "storedSha256".into()]),
+            "{names:?}"
+        );
+        for name in ["blurhash", "sha256", "storedSha256"] {
+            assert!(SERVER_SET.contains(&name), "{name}");
+            assert_eq!(built_in_kind(&u, name), Some("text"), "{name}");
+            // A user field of that name keeps its label and takes the built-in's type,
+            // read-only.
+            let user: Field = serde_json::from_value(
+                json!({"name": name, "type": "text", "label": "Mine", "maxLength": 3}),
+            )
+            .unwrap();
+            let merged = upload_fields(&u, &[user]);
+            let f = merged.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(f.label.as_deref(), Some("Mine"), "{name}");
+            assert!(f.admin.read_only && !f.computed, "{name}");
+            assert!(
+                matches!(
+                    f.kind,
+                    FieldKind::Text {
+                        max_length: None,
+                        ..
+                    }
+                ),
+                "{name}"
+            );
+        }
     }
 
     #[test]

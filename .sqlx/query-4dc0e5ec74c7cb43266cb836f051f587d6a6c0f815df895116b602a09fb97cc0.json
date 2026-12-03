@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT f.id, f.collection_id, f.storage, f.key, f.filename, f.mime_type,\n                  f.filesize, f.width, f.height, f.focal_x, f.focal_y, f.blurhash,\n                  f.sizes AS \"sizes: Json<Map<String, Value>>\", f.names, f.state,\n                  f.created_at, f.issued_to, f.issued_key,\n                  COALESCE(h.docs, '{}') AS \"docs!: Vec<Uuid>\",\n                  COALESCE(h.published, '{}') AS \"published!: Vec<bool>\",\n                  COALESCE(h.drafts, '{}') AS \"drafts!: Vec<bool>\"\n           FROM files f\n           LEFT JOIN LATERAL (\n               SELECT array_agg(d.id ORDER BY d.id) AS docs,\n                      array_agg(d.published_file IS NOT DISTINCT FROM f.id ORDER BY d.id)\n                          AS published,\n                      array_agg(d.draft_file IS NOT DISTINCT FROM f.id ORDER BY d.id)\n                          AS drafts\n               FROM documents d\n               WHERE d.tenant_id = $1 AND d.deleted_at IS NULL\n                 AND (d.published_file = f.id OR d.draft_file = f.id)\n           ) h ON true\n           WHERE f.tenant_id = $1 AND f.collection_id = $2 AND f.names @> ARRAY[$3]\n             AND f.state = 'live'\n           ORDER BY f.id",
+  "query": "SELECT id, collection_id, storage, key, filename, mime_type, filesize, width,\n                  height, focal_x, focal_y, blurhash, sha256, stored_sha256,\n                  hash_skipped_at, sizes AS \"sizes: Json<Map<String, Value>>\", names,\n                  state, created_at, issued_to, issued_key\n           FROM files WHERE tenant_id = $1 AND id = $2",
   "describe": {
     "columns": [
       {
@@ -137,6 +137,39 @@
       },
       {
         "ordinal": 12,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "stored_sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "stored_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "hash_skipped_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "hash_skipped_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
         "name": "sizes: Json<Map<String, Value>>",
         "type_info": "Jsonb",
         "origin": {
@@ -147,7 +180,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 16,
         "name": "names",
         "type_info": "TextArray",
         "origin": {
@@ -158,7 +191,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 17,
         "name": "state",
         "type_info": "Text",
         "origin": {
@@ -169,7 +202,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 18,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -180,7 +213,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 19,
         "name": "issued_to",
         "type_info": "Uuid",
         "origin": {
@@ -191,7 +224,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 20,
         "name": "issued_key",
         "type_info": "Uuid",
         "origin": {
@@ -200,31 +233,12 @@
             "name": "issued_key"
           }
         }
-      },
-      {
-        "ordinal": 18,
-        "name": "docs!: Vec<Uuid>",
-        "type_info": "UuidArray",
-        "origin": "Expression"
-      },
-      {
-        "ordinal": 19,
-        "name": "published!: Vec<bool>",
-        "type_info": "BoolArray",
-        "origin": "Expression"
-      },
-      {
-        "ordinal": 20,
-        "name": "drafts!: Vec<bool>",
-        "type_info": "BoolArray",
-        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid",
-        "Text"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -240,16 +254,16 @@
       false,
       false,
       true,
+      true,
+      true,
+      true,
       false,
       false,
       false,
       false,
       true,
-      true,
-      null,
-      null,
-      null
+      true
     ]
   },
-  "hash": "af2f705a9590c568ff82d90129c91ed7f1372e292a15d5818abac1dc7e41d92d"
+  "hash": "4dc0e5ec74c7cb43266cb836f051f587d6a6c0f815df895116b602a09fb97cc0"
 }

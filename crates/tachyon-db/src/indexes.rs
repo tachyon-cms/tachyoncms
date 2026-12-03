@@ -5,11 +5,11 @@ use sqlx::pool::PoolConnection;
 use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres};
 use tachyon_core::CollectionSchema;
-use tachyon_core::query::{ValueKind, value_kind};
+use tachyon_core::query::{DocCopy, ValueKind, value_kind};
 use uuid::Uuid;
 
 use crate::DbError;
-use crate::query::field_expr;
+use crate::query::{field_expr, field_expr_for};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexKind {
@@ -18,6 +18,10 @@ pub enum IndexKind {
     Filter,
     /// Sorts highest first. One B-tree can't keep missing values last in both directions.
     FilterDesc,
+    /// Equality on the published copy: an upload's hash lookups.
+    Equal,
+    /// Equality on the draft copy, where drafts are on.
+    EqualDraft,
 }
 
 /// A stable name under Postgres's 63-byte limit. The comparison kind is part of the hash,
@@ -35,11 +39,12 @@ pub fn index_name(collection_id: Uuid, field: &str, kind: IndexKind, value: Valu
         ValueKind::RichText => b'r',
     };
     // FNV-1a: tiny, stable across releases, and good enough to avoid collisions here.
-    // Ascending names predate the descending ones, so only descending adds a byte.
-    let direction: &[u8] = if kind == IndexKind::FilterDesc {
-        b"-"
-    } else {
-        b""
+    // Ascending names predate the other kinds, so only the others add bytes.
+    let direction: &[u8] = match kind {
+        IndexKind::Unique | IndexKind::Filter => b"",
+        IndexKind::FilterDesc => b"-",
+        IndexKind::Equal => b"=",
+        IndexKind::EqualDraft => b"=d",
     };
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in collection_id
@@ -55,6 +60,7 @@ pub fn index_name(collection_id: Uuid, field: &str, kind: IndexKind, value: Valu
     let prefix = match kind {
         IndexKind::Unique => "uq",
         IndexKind::Filter | IndexKind::FilterDesc => "ix",
+        IndexKind::Equal | IndexKind::EqualDraft => "eq",
     };
     format!("documents_{prefix}_{hash:016x}")
 }
@@ -104,9 +110,23 @@ pub(crate) fn wanted_indexes(collection_id: Uuid, schema: &CollectionSchema) -> 
                 format!("ON documents (({expr}) DESC NULLS LAST, id DESC) {scope}"),
             );
         }
+        // `content push` finds an upload by hash on either copy, so both get an index.
+        if schema.uploads().is_some() && HASHES.contains(&f.name.as_str()) {
+            want(IndexKind::Equal, format!("ON documents (({expr})) {scope}"));
+            if schema.drafts() {
+                let draft = field_expr_for(DocCopy::Draft, std::slice::from_ref(&f.name), value);
+                want(
+                    IndexKind::EqualDraft,
+                    format!("ON documents (({draft})) {scope}"),
+                );
+            }
+        }
     }
     out
 }
+
+/// The built-in upload fields looked up by equality.
+const HASHES: &[&str] = &["sha256", "storedSha256"];
 
 impl Wanted {
     /// How a person reads it in a preview: `title (unique)`.
@@ -115,6 +135,8 @@ impl Wanted {
             IndexKind::Unique => "unique",
             IndexKind::Filter => "filter",
             IndexKind::FilterDesc => "filter desc",
+            IndexKind::Equal => "equal",
+            IndexKind::EqualDraft => "equal draft",
         };
         format!("{} ({kind})", self.field)
     }
@@ -206,7 +228,7 @@ pub async fn drop_orphans(pool: &PgPool) -> Result<(), DbError> {
            FROM pg_index i
            JOIN pg_class c ON c.oid = i.indexrelid
            WHERE i.indrelid = 'documents'::regclass
-             AND left(c.relname, 13) IN ('documents_uq_', 'documents_ix_')"#,
+             AND left(c.relname, 13) IN ('documents_uq_', 'documents_ix_', 'documents_eq_')"#,
     )
     .fetch_all(pool)
     .await?;
@@ -304,7 +326,7 @@ pub(crate) async fn existing_indexes(
            FROM pg_index i
            JOIN pg_class c ON c.oid = i.indexrelid
            WHERE i.indrelid = 'documents'::regclass
-             AND left(c.relname, 13) IN ('documents_uq_', 'documents_ix_')
+             AND left(c.relname, 13) IN ('documents_uq_', 'documents_ix_', 'documents_eq_')
              AND pg_get_expr(i.indpred, i.indrelid) LIKE '%' || $1 || '%'"#,
         format!("collection_id = '{collection_id}'::uuid"),
     )

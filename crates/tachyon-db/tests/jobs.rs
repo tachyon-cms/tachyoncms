@@ -598,3 +598,35 @@ async fn backoff_stops_growing_at_an_hour(pool: PgPool) {
     }
     assert_eq!(delays, [3240.0, 3600.0, 3600.0, 3600.0]);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn add_once_with_one_pending_adds_none_and_leaves_the_callers_transaction(pool: PgPool) {
+    let at = now(&pool).await;
+    let first = add(&pool, &job(at, Some("once"))).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("CREATE TEMP TABLE written (n int) ON COMMIT PRESERVE ROWS")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        !jobs::add_once(&mut tx, &job(at, Some("once")))
+            .await
+            .unwrap()
+    );
+    // The clash rolled back its savepoint only: the caller's transaction goes on.
+    sqlx::query("INSERT INTO written VALUES (1)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM written")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    tx.commit().await.unwrap();
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM jobs WHERE dedupe_key = 'once'")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, vec![first], "the pending one is left in place");
+}

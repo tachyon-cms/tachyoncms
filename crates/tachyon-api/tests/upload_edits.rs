@@ -20,6 +20,7 @@ use sqlx::PgPool;
 use tachyon_api::{JobsConfig, Options, UploadsConfig};
 use tachyon_db::files;
 use tachyon_media::fixtures;
+use tachyon_media::sha256_hex as sha;
 use tachyon_media::storage::{StorageConfig, Storages};
 use tower::ServiceExt;
 use url::Url;
@@ -1016,4 +1017,74 @@ async fn bad_focal_values_hide_like_other_errors(pool: PgPool) {
     assert_problem(&res, 422);
     assert_eq!(res.json["errors"][0]["path"], "", "{}", res.json);
     assert!(!res.json.to_string().contains("focalX"), "{}", res.json);
+}
+
+/// A crop's new file is the server's own: `sha256` equals `storedSha256`, the hash of what
+/// it serves, in the document and in the file row. A focal point alone copies the file,
+/// hashes and all.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_edit_has_sha256_equal_stored(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({}), json!({})).await;
+    let image = halves(100, 50);
+    let doc = post(&app, "images", &image, "a.png").await;
+    assert_eq!(doc["sha256"], sha(&image), "{doc}");
+    let one = format!("/api/images/{}?wait=true", doc["id"].as_str().unwrap());
+    let crop = json!({"x": 0, "y": 0, "width": 30, "height": 20, "unit": "px"});
+    let cut = ok(
+        &app,
+        "PATCH",
+        &one,
+        Some(json!({"uploadEdits": {"crop": crop}})),
+    )
+    .await;
+    let focal = json!({"uploadEdits": {"focalPoint": {"x": 20, "y": 80}}});
+    let moved = ok(&app, "PATCH", &one, Some(focal)).await;
+    for got in [&cut, &moved] {
+        let (status, body) = fetch(&app, &got["url"]).await;
+        assert_eq!(status, StatusCode::OK);
+        let want = sha(&body);
+        assert_eq!(got["sha256"], want, "{got}");
+        assert_eq!(got["storedSha256"], want, "{got}");
+        let row = files::get(&pool, held(&pool, &got["id"]).await)
+            .await
+            .unwrap();
+        assert_eq!(row.sha256.as_deref(), Some(&*want));
+        assert_eq!(row.stored_sha256.as_deref(), Some(&*want));
+    }
+    assert_ne!(cut["sha256"], doc["sha256"], "the crop's own bytes");
+    // The crop's `sha256` is its stored hash, so the focal copy that keeps it matches too.
+    assert_eq!(
+        moved["sha256"], cut["sha256"],
+        "a focal point copies the file"
+    );
+}
+
+/// A focal point alone copies the stored bytes unchanged, so the copy keeps the original's
+/// `sha256` (the bytes as sent): `content push` still finds it by the local original.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_focal_edit_keeps_the_sent_hash(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({}), json!({})).await;
+    let jpeg = fixtures::with_exif(
+        fixtures::encoded(&fixtures::gradient(40, 20), image::ImageFormat::Jpeg),
+        fixtures::exif(None, true),
+    );
+    let doc = post(&app, "images", &jpeg, "gps.jpg").await;
+    assert_eq!(doc["sha256"], sha(&jpeg), "{doc}");
+    assert_ne!(doc["storedSha256"], doc["sha256"], "the EXIF was stripped");
+    let one = format!("/api/images/{}?wait=true", doc["id"].as_str().unwrap());
+    let focal = json!({"uploadEdits": {"focalPoint": {"x": 20, "y": 80}}});
+    let moved = ok(&app, "PATCH", &one, Some(focal)).await;
+    let (status, body) = fetch(&app, &moved["url"]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(moved["storedSha256"], sha(&body), "{moved}");
+    assert_eq!(moved["storedSha256"], doc["storedSha256"], "the same bytes");
+    assert_eq!(moved["sha256"], doc["sha256"], "{moved}");
+    let row = files::get(&pool, held(&pool, &moved["id"]).await)
+        .await
+        .unwrap();
+    assert_eq!(row.sha256.as_deref(), Some(&*sha(&jpeg)));
 }

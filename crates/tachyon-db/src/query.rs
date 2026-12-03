@@ -679,6 +679,18 @@ pub async fn list_trash(
     list_from(pool, collection_id, q, Some(oldest_first)).await
 }
 
+/// The plan Postgres picks for `list`'s query, binds and all, so tests can see which
+/// index it reads.
+#[doc(hidden)]
+pub async fn explain_list(
+    conn: &mut PgConnection,
+    collection_id: Uuid,
+    q: &ListQuery<'_>,
+) -> Result<Vec<String>, DbError> {
+    let (mut qb, _, _) = list_select("EXPLAIN ", collection_id, q, None)?;
+    Ok(qb.build_query_scalar().fetch_all(conn).await?)
+}
+
 /// `list`, or with `trash` (`Some(oldest_first)`) `list_trash`.
 async fn list_from(
     pool: &PgPool,
@@ -686,6 +698,45 @@ async fn list_from(
     q: &ListQuery<'_>,
     trash: Option<bool>,
 ) -> Result<Page, DbError> {
+    let (mut qb, scope, near) = list_select("", collection_id, q, trash)?;
+    let mut docs: Vec<Document> = qb.build_query_as().fetch_all(pool).await?;
+    let has_more = usize::try_from(q.limit).is_ok_and(|limit| docs.len() > limit);
+    if has_more {
+        docs.truncate(usize::try_from(q.limit).unwrap_or(docs.len()));
+    }
+
+    let total = if q.count {
+        let mut qb = QueryBuilder::<Postgres>::new("SELECT count(*) FROM documents");
+        push_where(&mut qb, &scope);
+        Some(qb.build_query_scalar::<i64>().fetch_one(pool).await?)
+    } else {
+        None
+    };
+
+    let next = if has_more && !near {
+        docs.last().map(|last| Cursor {
+            value: sort_value(q.sort, last),
+            id: last.id,
+        })
+    } else {
+        None
+    };
+    Ok(Page {
+        docs,
+        total,
+        next,
+        has_more,
+    })
+}
+
+/// `list_from`'s query after `prefix`, with the scope a count reuses and whether it's
+/// ordered by distance.
+fn list_select<'q>(
+    prefix: &str,
+    collection_id: Uuid,
+    q: &ListQuery<'q>,
+    trash: Option<bool>,
+) -> Result<(QueryBuilder<Postgres>, Scope<'q>, bool), DbError> {
     let trashed = trash.is_some();
     let (sort_expr, descending) = match q.sort {
         Some(s) => (expr(q.copy, &s.target), s.descending),
@@ -713,7 +764,7 @@ async fn list_from(
         trashed,
     };
     let mut qb = QueryBuilder::<Postgres>::new(format!(
-        "SELECT id, status, created_at, {}, {PUBLISHED_AT}, deleted_at, {} AS data \
+        "{prefix}SELECT id, status, created_at, {}, {PUBLISHED_AT}, deleted_at, {} AS data \
          FROM documents",
         updated_at(q.copy),
         q.copy.as_str()
@@ -743,34 +794,7 @@ async fn list_from(
     qb.push_bind(q.limit.saturating_add(1))
         .push(" OFFSET ")
         .push_bind(q.offset);
-    let mut docs: Vec<Document> = qb.build_query_as().fetch_all(pool).await?;
-    let has_more = usize::try_from(q.limit).is_ok_and(|limit| docs.len() > limit);
-    if has_more {
-        docs.truncate(usize::try_from(q.limit).unwrap_or(docs.len()));
-    }
-
-    let total = if q.count {
-        let mut qb = QueryBuilder::<Postgres>::new("SELECT count(*) FROM documents");
-        push_where(&mut qb, &scope);
-        Some(qb.build_query_scalar::<i64>().fetch_one(pool).await?)
-    } else {
-        None
-    };
-
-    let next = if has_more && near.is_none() {
-        docs.last().map(|last| Cursor {
-            value: sort_value(q.sort, last),
-            id: last.id,
-        })
-    } else {
-        None
-    };
-    Ok(Page {
-        docs,
-        total,
-        next,
-        has_more,
-    })
+    Ok((qb, scope, near.is_some()))
 }
 
 /// The documents of one collection that link to each of several parents: a join field.

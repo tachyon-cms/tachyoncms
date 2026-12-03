@@ -126,6 +126,23 @@ pub async fn add(conn: &mut PgConnection, job: &NewJob<'_>) -> Result<Uuid, DbEr
     Ok(id)
 }
 
+/// `add`, unless a job with its `dedupe_key` is pending: then nothing is added, and it's
+/// false. In a savepoint (or a transaction, outside one), so that leaves the caller's open.
+pub async fn add_once(conn: &mut PgConnection, job: &NewJob<'_>) -> Result<bool, DbError> {
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    match add(&mut tx, job).await {
+        Ok(_) => {
+            tx.commit().await?;
+            Ok(true)
+        }
+        Err(DbError::UniqueViolation(c)) if c == "jobs_one_pending" => {
+            tx.rollback().await?;
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// `enqueue` for every one of `jobs` at once: the pending jobs of their dedupe keys
 /// cancelled in one statement, then all of them added in one, without a savepoint per job
 /// (each would take a subtransaction, and past 64 in one transaction Postgres's cache of

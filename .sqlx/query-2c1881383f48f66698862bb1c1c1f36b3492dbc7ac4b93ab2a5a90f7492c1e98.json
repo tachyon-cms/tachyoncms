@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT c.relname AS \"name!\", i.indisvalid AS \"valid!\"\n           FROM pg_index i\n           JOIN pg_class c ON c.oid = i.indexrelid\n           WHERE i.indrelid = 'documents'::regclass\n             AND left(c.relname, 13) IN ('documents_uq_', 'documents_ix_')\n             AND pg_get_expr(i.indpred, i.indrelid) LIKE '%' || $1 || '%'",
+  "query": "SELECT c.relname AS \"name!\", i.indisvalid AS \"valid!\"\n           FROM pg_index i\n           JOIN pg_class c ON c.oid = i.indexrelid\n           WHERE i.indrelid = 'documents'::regclass\n             AND left(c.relname, 13) IN ('documents_uq_', 'documents_ix_', 'documents_eq_')\n             AND pg_get_expr(i.indpred, i.indrelid) LIKE '%' || $1 || '%'",
   "describe": {
     "columns": [
       {
@@ -36,5 +36,5 @@
       false
     ]
   },
-  "hash": "d4ff207a76ebd504f72b16fe615440e0051f3e23ffc4e1937e671e9c445c1444"
+  "hash": "2c1881383f48f66698862bb1c1c1f36b3492dbc7ac4b93ab2a5a90f7492c1e98"
 }

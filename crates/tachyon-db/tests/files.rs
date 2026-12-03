@@ -35,6 +35,8 @@ fn new_file<'a>(
         height: Some(3),
         focal: (50.0, 50.0),
         blurhash: None,
+        sha256: None,
+        stored_sha256: None,
         issued_to: None,
         document: doc,
     }
