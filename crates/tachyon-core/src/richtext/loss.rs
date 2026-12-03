@@ -15,7 +15,8 @@ use crate::schema::FieldKind;
 /// `an upload you can't read` or `a difference`, at the first node that differs. An upload
 /// you can't read is found in `doc` itself, at its own path: among other blocks in a cell
 /// both normal forms leave it out. Markdown that doesn't read back says so, with its first
-/// error.
+/// error. What's found in `doc` comes first, whatever follows it: the first upload you
+/// can't read, then the first reshaped cell, and only then the first node that differs.
 ///
 /// A table cell the writer reshapes is found in `doc` too, as `a difference` at the cell,
 /// since the normal form reshapes it the same way: a cell holding anything but paragraphs,

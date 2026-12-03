@@ -150,15 +150,19 @@ fn reshapes_a_cell(v: &Value) -> bool {
 
 /// What no normal form may change, tallied from `v` itself: how many nodes of each type
 /// but paragraph, text and hard break; how many characters, bar line breaks, each mark
-/// type covers; and each block and upload node's fields, their rich text left to the
-/// counts and absent fields as none.
-fn tally(v: &Value, counts: &mut BTreeMap<String, usize>, fields: &mut Vec<Value>) {
+/// type covers; each block and upload node's fields, their rich text left to the
+/// counts and absent fields as none; and all the text, bar line breaks, in order.
+type Tally = (BTreeMap<String, usize>, Vec<Value>, String);
+
+fn tally(v: &Value, out: &mut Tally) {
+    let (counts, fields, all) = out;
     match v {
-        Value::Array(a) => a.iter().for_each(|x| tally(x, counts, fields)),
+        Value::Array(a) => a.iter().for_each(|x| tally(x, out)),
         Value::Object(o) => {
             let t = o.get("type").and_then(Value::as_str).unwrap_or("");
             if t == "text" {
                 let text = o["text"].as_str().unwrap();
+                all.extend(text.chars().filter(|c| !matches!(c, '\n' | '\r')));
                 let n = text.chars().filter(|c| !matches!(c, '\n' | '\r')).count();
                 let marks = o.get("marks").and_then(Value::as_array);
                 for mark in marks.into_iter().flatten().filter(|_| n > 0) {
@@ -179,7 +183,7 @@ fn tally(v: &Value, counts: &mut BTreeMap<String, usize>, fields: &mut Vec<Value
             }
             for (k, x) in o {
                 if k != "marks" {
-                    tally(x, counts, fields);
+                    tally(x, out);
                 }
             }
         }
@@ -209,10 +213,9 @@ fn markdown_loss_fuzz() {
                 assert!(!reshaped, "said lossless, but a cell is reshaped: {doc}");
                 let back = read_back(&to_markdown(&doc, &kind, &CTX), &kind)
                     .unwrap_or_else(|e| panic!("said lossless, but doesn't read back: {e:?}"));
-                let mut want = (BTreeMap::new(), Vec::new());
-                let mut got = (BTreeMap::new(), Vec::new());
-                tally(&doc, &mut want.0, &mut want.1);
-                tally(&back, &mut got.0, &mut got.1);
+                let (mut want, mut got) = (Tally::default(), Tally::default());
+                tally(&doc, &mut want);
+                tally(&back, &mut got);
                 assert_eq!(got, want, "said lossless: {doc}");
                 "nothing".to_owned()
             }
