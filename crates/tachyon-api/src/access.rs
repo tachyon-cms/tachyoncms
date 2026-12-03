@@ -1667,6 +1667,8 @@ fn field_map(c: &Collection, caller: &Caller, gate: [bool; 3]) -> Value {
 /// - A collection or global with drafts also answers `readDrafts` and `publish`, and one
 ///   that keeps versions `readVersions`; a `:publish` key's `publish` goes by its owner's
 ///   read rights, as publishing does.
+/// - `allowIDOnCreate` says whether a create keeps a sent `id`; it's there only for a
+///   caller who may create in some collection, and absent means off.
 pub(crate) async fn report(
     State(state): State<AppState>,
     principal: Principal,
@@ -1677,6 +1679,7 @@ pub(crate) async fn report(
     let access = Access::new(&state, principal, Reach::EveryRule).await?;
     let caller = access.caller();
     let (mut collections, mut globals) = (Map::new(), Map::new());
+    let mut creates = false;
     for c in access.schemas().all().iter() {
         let mut a = if c.schema.slug == USERS {
             let mut a = accounts.clone();
@@ -1704,6 +1707,7 @@ pub(crate) async fn report(
             continue;
         }
         let gate = ["read", "create", "update"].map(|k| a[k] != false && !a[k].is_null());
+        creates |= gate[1];
         a["fields"] = field_map(c, &caller, gate);
         if c.schema.slug == USERS && !users {
             // What a rule trusts, editing their own profile won't change.
@@ -1725,12 +1729,16 @@ pub(crate) async fn report(
             _ => collections.insert(c.schema.slug.clone(), a),
         };
     }
-    Ok(Json(json!({
+    let mut body = json!({
         "collections": collections,
         "globals": globals,
         "schemas": schemas,
         "users": users,
-    })))
+    });
+    if creates {
+        body["allowIDOnCreate"] = state.allow_id_on_create.into();
+    }
+    Ok(Json(body))
 }
 
 #[cfg(test)]
@@ -1772,6 +1780,7 @@ mod tests {
             media: Default::default(),
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+            allow_id_on_create: false,
         };
         let viewer = builtin_roles()
             .into_iter()
@@ -1840,6 +1849,7 @@ mod tests {
             media: Default::default(),
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+            allow_id_on_create: false,
         };
         let principal = Principal::User {
             identity: Identity {
@@ -1882,6 +1892,7 @@ mod tests {
             media: Default::default(),
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+            allow_id_on_create: false,
         };
         let posts = state.schemas.get("posts").unwrap();
         let pages = state.schemas.get("pages").unwrap();

@@ -1363,6 +1363,7 @@ mod tests {
             media: Default::default(),
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+            allow_id_on_create: false,
         };
         let b = collections::create(&pool, &schema(json!({"slug": "b", "fields": []})))
             .await

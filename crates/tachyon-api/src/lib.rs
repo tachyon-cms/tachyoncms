@@ -66,6 +66,8 @@ pub(crate) struct AppState {
     /// For files sent as a URL.
     pub fetch: tachyon_media::fetch::SafeFetch,
     pub live_preview: Arc<LivePreviewConfig>,
+    /// See `Options::allow_id_on_create`.
+    pub allow_id_on_create: bool,
 }
 
 /// `[uploads]` and the `[storage.*]` they go to.
@@ -141,6 +143,8 @@ pub struct Options {
     pub request_timeout: Option<Duration>,
     pub uploads: UploadsConfig,
     pub live_preview: LivePreviewConfig,
+    /// A create that sends `id` keeps it; off, a sent `id` is ignored. Install-wide.
+    pub allow_id_on_create: bool,
 }
 
 /// Why the API couldn't start.
@@ -365,6 +369,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             .map_err(StartError::Config)?,
         media: Arc::new(options.uploads),
         live_preview: Arc::new(options.live_preview),
+        allow_id_on_create: options.allow_id_on_create,
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -848,6 +853,7 @@ mod tests {
             }),
             fetch: tachyon_media::fetch::SafeFetch::new(limits.uploads).unwrap(),
             live_preview: Default::default(),
+            allow_id_on_create: false,
         };
         let fast = serve(|_| vec![response("200 OK", &["Content-Length: 2"], b"hi")]).await;
         let slow = serve(|_| {

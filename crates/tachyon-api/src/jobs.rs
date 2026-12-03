@@ -353,6 +353,7 @@ mod tests {
             media: Default::default(),
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+            allow_id_on_create: false,
         };
         let job = jobs::claim(&pool, lease).await.unwrap().unwrap();
         let held = keep_leased(&state, &job, lease).await.unwrap();
@@ -394,6 +395,7 @@ mod tests {
             media: Default::default(),
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+            allow_id_on_create: false,
         };
         let job = jobs::claim(&pool, lease).await.unwrap().unwrap();
         let _held = keep_leased(&state, &job, lease).await.unwrap();
@@ -433,6 +435,7 @@ mod tests {
             media: Default::default(),
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+            allow_id_on_create: false,
         };
         let job = jobs::claim(&pool, lease).await.unwrap().unwrap();
         let _held = keep_leased(&state, &job, lease).await.unwrap();
@@ -464,6 +467,7 @@ mod tests {
             media: Default::default(),
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
+            allow_id_on_create: false,
         };
         let job = jobs::claim(&pool, LEASE).await.unwrap().unwrap();
         let running = RunningJobs::default();
