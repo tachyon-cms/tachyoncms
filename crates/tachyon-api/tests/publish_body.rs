@@ -180,22 +180,50 @@ async fn only_fields_names_at_most_1000_fields(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_key_the_draft_lost_is_a_change(pool: PgPool) {
     let admin = blog(&pool).await;
+    // The first version comes before `featured` and `author` were fields. A restore
+    // gives the checkbox its `false` again, but leaves the author out.
+    let uri = "/api/admin/collections/posts";
+    let schema = ok(&admin, "GET", uri, None).await["schema"].clone();
+    let mut before = schema.clone();
+    let kept = |f: &Value| !["featured", "author"].contains(&f["name"].as_str().unwrap());
+    before["fields"] = before["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| kept(f))
+        .cloned()
+        .collect();
+    let confirmed = json!({"schema": before, "confirm": true});
+    ok(&admin, "PUT", uri, Some(confirmed)).await;
     let created = ok(&admin, "POST", "/api/posts", Some(json!({"title": "A"}))).await;
     let id = id_of(&created);
     let one = format!("/api/posts/{id}");
     let list = ok(&admin, "GET", &format!("{one}/versions"), None).await;
     let first = list["docs"][0]["id"].as_str().unwrap().to_owned();
-    ok(&admin, "PATCH", &one, Some(json!({"summary": "S"}))).await;
+    ok(&admin, "PUT", uri, Some(json!({"schema": schema}))).await;
+    let me = id_of(&ok(&admin, "GET", "/api/auth/me", None).await);
+    let edit = json!({"summary": "S", "featured": false, "author": me});
+    ok(&admin, "PATCH", &one, Some(edit)).await;
     ok(&admin, "POST", &format!("{one}/publish"), None).await;
-    assert_eq!(live(&admin, &one).await["summary"], "S");
-    // The first version never had a summary: the draft restored from it has none.
+    let was = live(&admin, &one).await;
+    assert_eq!(was["summary"], "S");
+    // The creator, as its default would have it: still not to go unnamed.
+    assert_eq!(was["author"]["id"], me, "{was}");
+    // The first version never had them: the draft restored from it has none.
     let uri = format!("{one}/versions/{first}/restore");
     ok(&admin, "POST", &uri, None).await;
-    assert!(draft(&admin, &one).await.get("summary").is_none());
+    let restored: Value = sqlx::query_scalar("SELECT draft FROM documents WHERE id = $1")
+        .bind(id.parse::<Uuid>().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for lost in ["summary", "author"] {
+        assert!(restored.get(lost).is_none(), "{lost}: {restored}");
+    }
     ok(&admin, "PATCH", &one, Some(json!({"title": "B"}))).await;
     let res = publish(&admin, &one, json!({"onlyFields": ["title"]})).await;
     assert_problem(&res, 409);
-    assert_eq!(res.json["fields"], json!(["summary"]));
+    assert_eq!(res.json["fields"], json!(["summary", "author"]));
     assert_eq!(live(&admin, &one).await["summary"], "S");
     let res = publish(&admin, &one, json!({"skipUnchanged": true})).await;
     assert_eq!(res.status, 200, "{}", res.json);

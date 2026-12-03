@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use tachyon_core::CollectionKind;
 use tachyon_core::auth::Action;
 use tachyon_core::history::diff_documents;
-use tachyon_core::publish::differing_fields;
+use tachyon_core::publish::changes;
 use tachyon_core::uploads::SERVER_SET;
 use tachyon_core::validate::Mode;
 use tachyon_db::DbError;
@@ -184,16 +184,7 @@ async fn publish_doc(
         };
         let fields = c.schema.data();
         let copy = published.as_ref().map(|p| &p.data.0);
-        let mut differ = differing_fields(fields, &draft, copy, created_by);
-        // A key the draft lost (a restored version without it, a file swap) differs too:
-        // publishing would take it off the live copy.
-        if let Some(p) = copy {
-            for f in differing_fields(fields, p, Some(&draft), created_by) {
-                if !differ.contains(&f) {
-                    differ.push(f);
-                }
-            }
-        }
+        let differ = changes(fields, &draft, copy, created_by);
         if body.skip_unchanged
             && let Some(p) = &published
             && differ.is_empty()

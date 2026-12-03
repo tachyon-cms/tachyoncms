@@ -1,4 +1,5 @@
-//! What a publish would change: the draft's fields that differ from the published copy.
+//! What a publish would change: the draft's fields that differ from the published
+//! copy.
 
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -6,13 +7,38 @@ use uuid::Uuid;
 use crate::schema::{Field, FieldKind, data_fields};
 use crate::validate::defaults;
 
+/// The top-level fields publishing `draft` would change on the live copy: those
+/// `differing_fields` names, and those `published` holds a value for and the draft
+/// doesn't, which publishing would take off. The server and the CLI's forecast both judge
+/// so.
+pub fn changes(
+    fields: &[Field],
+    draft: &Map<String, Value>,
+    published: Option<&Map<String, Value>>,
+    created_by: Option<Uuid>,
+) -> Vec<String> {
+    let mut out = differing_fields(fields, draft, published, created_by);
+    // No default, creator or empty rule here: the value would go whatever it is.
+    if let Some(p) = published {
+        let held = |f: &&Field| p.get(&f.name).is_some_and(|v| !v.is_null());
+        let data = data_fields(fields);
+        let lost = data
+            .iter()
+            .filter(held)
+            .filter(|f| !draft.contains_key(&f.name));
+        out.extend(lost.map(|f| f.name.clone()));
+    }
+    out
+}
+
 /// The top-level fields where `draft` differs from `published`, or, where that has no
 /// value for the field (or there's no published copy), from the field's default: null
 /// where there's none, and `created_by` for a `$user.id` field, so publishing with
 /// another key than the creator's doesn't count it. A field the draft doesn't hold (added
 /// to the schema since) never differs, nor does an empty one (see `empty`) where there's
-/// no value or default to compare with, since a field left untouched holds nothing either. The server and the CLI's forecast both judge so.
-pub fn differing_fields(
+/// no value or default to compare with, since a field left untouched holds nothing
+/// either.
+fn differing_fields(
     fields: &[Field],
     draft: &Map<String, Value>,
     published: Option<&Map<String, Value>>,
@@ -30,7 +56,7 @@ pub fn differing_fields(
                 Some(v) => v,
                 None if f.defaults_to_caller() => &creator,
                 None => match defaults.get(&f.name) {
-                    Some(d) => d,
+                    Some(d) => return !like_default(f, value, d),
                     None if empty(f, value) => return false,
                     None => &Value::Null,
                 },
@@ -73,6 +99,25 @@ fn empty(f: &Field, v: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `v` of field `f` is its default `d`: as `same` judges, but a group's subfield
+/// the default has no value for may be empty (see `empty`), as one left untouched is.
+fn like_default(f: &Field, v: &Value, d: &Value) -> bool {
+    let (FieldKind::Group { fields }, Value::Object(v), Value::Object(d)) = (&f.kind, v, d) else {
+        return same(v, d);
+    };
+    let fields = data_fields(fields);
+    d.keys().all(|k| v.contains_key(k))
+        && v.iter().all(|(k, x)| {
+            let sub = fields.iter().find(|s| s.name == *k);
+            match (d.get(k), sub) {
+                (Some(y), Some(sub)) => like_default(sub, x, y),
+                (Some(y), None) => same(x, y),
+                (None, Some(sub)) => empty(sub, x),
+                (None, None) => false,
+            }
+        })
 }
 
 /// Equal as Postgres `jsonb` judges stored data: numbers by value (`3` is `3.0`), object
@@ -153,6 +198,24 @@ mod tests {
         assert_eq!(differ(draft, Some(published.clone()), None), ["rating"]);
         let draft = json!({"rating": 9007199254740992_u64});
         assert_eq!(differ(draft, Some(published), None), [] as [&str; 0]);
+        // Above `i64::MAX`, as a `u64`: 2^63 is a float exactly, `u64::MAX` isn't.
+        let published = json!({"rating": 9223372036854775808.0});
+        let draft = json!({"rating": 9223372036854775808_u64});
+        assert_eq!(differ(draft, Some(published), None), [] as [&str; 0]);
+        let published = json!({"rating": 18446744073709551615.0});
+        let draft = json!({"rating": u64::MAX});
+        assert_eq!(differ(draft, Some(published), None), ["rating"]);
+        // A negative integer against a float.
+        let published = json!({"rating": -3.0});
+        assert_eq!(
+            differ(json!({"rating": -3}), Some(published.clone()), None),
+            [] as [&str; 0]
+        );
+        let published = json!({"rating": -3.5});
+        assert_eq!(
+            differ(json!({"rating": -3}), Some(published), None),
+            ["rating"]
+        );
     }
 
     #[test]
@@ -197,6 +260,47 @@ mod tests {
         assert_eq!(differ(json!({"author": null}), None, None), [] as [&str; 0]);
     }
 
+    fn changed(draft: Value, published: Value, created_by: Option<Uuid>) -> Vec<String> {
+        changes(&fields(), &obj(draft), Some(&obj(published)), created_by)
+    }
+
+    /// Whatever its default or creator says, a value the live copy holds and the draft
+    /// lost would go.
+    #[test]
+    fn a_value_the_draft_lost_is_a_change() {
+        let a = Uuid::from_u128(1);
+        let published = json!({"title": "A", "featured": false, "author": a.to_string(),
+                               "rows": [], "seo": {}, "data": null});
+        assert_eq!(
+            changed(json!({"title": "A"}), published, Some(a)),
+            ["featured", "seo", "author", "rows"]
+        );
+        let same = json!({"title": "A", "featured": false});
+        assert_eq!(changed(same.clone(), same, Some(a)), [] as [&str; 0]);
+    }
+
+    /// A subfield the default has no value for is judged as one with nothing to compare
+    /// with: empty is untouched.
+    #[test]
+    fn an_empty_subfield_the_default_lacks_doesnt_differ() {
+        let fields: Vec<Field> = serde_json::from_value(json!([
+            {"name": "seo", "type": "group", "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "score", "type": "number", "default": 5},
+                {"name": "inner", "type": "group", "fields": [{"name": "t", "type": "text"}]}
+            ]}
+        ]))
+        .unwrap();
+        let differ = |draft: Value| differing_fields(&fields, &obj(draft), None, None);
+        let untouched = json!({"seo": {"score": 5, "title": "", "inner": {"t": ""}}});
+        assert_eq!(differ(untouched), [] as [&str; 0]);
+        assert_eq!(differ(json!({"seo": {"score": 5}})), [] as [&str; 0]);
+        assert_eq!(differ(json!({"seo": {"score": 5, "title": "x"}})), ["seo"]);
+        assert_eq!(differ(json!({"seo": {"score": 6, "title": ""}})), ["seo"]);
+        assert_eq!(differ(json!({"seo": {"title": ""}})), ["seo"]);
+        assert_eq!(differ(json!({"seo": {"score": 5, "other": ""}})), ["seo"]);
+    }
+
     #[test]
     fn a_changed_title_differs() {
         let published = json!({"title": "Hi", "featured": false});
@@ -219,7 +323,8 @@ mod tests {
         );
     }
 
-    /// Stored JSON compares as Postgres `jsonb` does: `3` is `3.0`, key order doesn't count.
+    /// Stored JSON compares as Postgres `jsonb` does: `3` is `3.0`, key order doesn't
+    /// count.
     #[test]
     fn numbers_compare_by_value_and_keys_in_any_order() {
         let published = json!({"rating": 3, "title": "Hi"});
