@@ -280,8 +280,8 @@ pub async fn run(
             let (news, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut jobs)
                 .into_iter()
                 .partition(|(n, j)| matches!(j, Job::Doc(Matched::Create { .. })) && on_cycle(*n));
-            // Renames linking each other's new slugs: written anyway, renames first, and a
-            // link the server can't find yet fails its file.
+            // Renames linking each other's new slugs: each is written without the rich text
+            // that waits, which is PATCHed once every slug is given.
             let (news, rest): (Vec<_>, Vec<_>) = match news.is_empty() {
                 true => rest.into_iter().partition(|(n, j)| {
                     matches!(j, Job::Doc(Matched::Existing { .. }))
