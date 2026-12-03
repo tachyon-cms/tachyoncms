@@ -29,6 +29,7 @@ reqwest = { workspace = true, features = ["json", "multipart", "stream"] }
 
 [dev-dependencies]
 figment = { workspace = true, features = ["test"] }
+image.workspace = true
 tempfile.workspace = true
 
 [lints]
