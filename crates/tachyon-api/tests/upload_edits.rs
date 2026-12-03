@@ -1017,3 +1017,49 @@ async fn bad_focal_values_hide_like_other_errors(pool: PgPool) {
     assert_eq!(res.json["errors"][0]["path"], "", "{}", res.json);
     assert!(!res.json.to_string().contains("focalX"), "{}", res.json);
 }
+
+/// Lowercase hex SHA-256 of `bytes`.
+fn sha(bytes: &[u8]) -> String {
+    hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(bytes)[..])
+}
+
+/// An edit's new file is the server's own: `sha256` equals `storedSha256`, the hash of what
+/// it serves, in the document and in the file row. A crop makes new bytes; a focal point
+/// alone copies the file, hashes and all.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_edit_has_sha256_equal_stored(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "images", json!({}), json!({})).await;
+    let image = halves(100, 50);
+    let doc = post(&app, "images", &image, "a.png").await;
+    assert_eq!(doc["sha256"], sha(&image), "{doc}");
+    let one = format!("/api/images/{}?wait=true", doc["id"].as_str().unwrap());
+    let crop = json!({"x": 0, "y": 0, "width": 30, "height": 20, "unit": "px"});
+    let cut = ok(
+        &app,
+        "PATCH",
+        &one,
+        Some(json!({"uploadEdits": {"crop": crop}})),
+    )
+    .await;
+    let focal = json!({"uploadEdits": {"focalPoint": {"x": 20, "y": 80}}});
+    let moved = ok(&app, "PATCH", &one, Some(focal)).await;
+    for got in [&cut, &moved] {
+        let (status, body) = fetch(&app, &got["url"]).await;
+        assert_eq!(status, StatusCode::OK);
+        let want = sha(&body);
+        assert_eq!(got["sha256"], want, "{got}");
+        assert_eq!(got["storedSha256"], want, "{got}");
+        let row = files::get(&pool, held(&pool, &got["id"]).await)
+            .await
+            .unwrap();
+        assert_eq!(row.sha256.as_deref(), Some(&*want));
+        assert_eq!(row.stored_sha256.as_deref(), Some(&*want));
+    }
+    assert_ne!(cut["sha256"], doc["sha256"], "the crop's own bytes");
+    assert_eq!(
+        moved["sha256"], cut["sha256"],
+        "a focal point copies the file"
+    );
+}

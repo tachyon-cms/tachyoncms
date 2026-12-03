@@ -20,6 +20,7 @@ use axum::http::header::CONTENT_TYPE;
 use futures_util::{Stream, StreamExt as _};
 use multer::{Constraints, Multipart, SizeLimit};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tachyon_core::uploads::{
     CropRect, PasteUrl, SERVER_SET, UPLOAD_EDITS, Upload, UploadEdits, mime_allowed, restricted,
     sanitize_filename,
@@ -294,6 +295,7 @@ pub(crate) async fn download(
     let file = tachyon_media::spool_in(dir)?;
     let mut out = tokio::fs::File::from_std(file.reopen()?);
     let (mut head, mut len) = (Vec::with_capacity(HEAD), 0u64);
+    let mut hash = Sha256::new();
     let mut chunks = got.into_stream();
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk?;
@@ -303,6 +305,7 @@ pub(crate) async fn download(
         }
         let room = HEAD - head.len();
         head.extend_from_slice(&chunk[..room.min(chunk.len())]);
+        hash.update(&chunk);
         out.write_all(&chunk).await?;
     }
     out.flush().await?;
@@ -311,6 +314,7 @@ pub(crate) async fn download(
         len,
         head,
         name: name.to_owned(),
+        sha256: hex::encode(&hash.finalize()[..]),
     }))
 }
 
@@ -332,6 +336,10 @@ pub(crate) struct Checked {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub blurhash: Option<String>,
+    /// The SHA-256 of the bytes as sent, and of the bytes as stored after any rewrite, in
+    /// lowercase hex. An edit's file is the server's own, so both are its stored hash.
+    pub sha256: Option<String>,
+    pub stored_sha256: Option<String>,
     /// For an edit, the file it was made from, which the document must still hold.
     pub edits: Option<Uuid>,
 }
@@ -679,11 +687,13 @@ async fn spool_part(part: &mut multer::Field<'_>, temp_dir: &Path) -> Result<Spo
     let file = tachyon_media::spool_in(temp_dir).map_err(internal)?;
     let mut out = tokio::fs::File::from_std(file.as_file().try_clone().map_err(internal)?);
     let (mut head, mut len) = (Vec::with_capacity(HEAD), 0u64);
+    let mut hash = Sha256::new();
     // On any error `file` is dropped, which deletes it.
     while let Some(chunk) = part.chunk().await.map_err(refused)? {
         let room = HEAD - head.len();
         head.extend_from_slice(&chunk[..room.min(chunk.len())]);
         len += chunk.len() as u64;
+        hash.update(&chunk);
         out.write_all(&chunk).await.map_err(internal)?;
     }
     out.flush().await.map_err(internal)?;
@@ -692,6 +702,7 @@ async fn spool_part(part: &mut multer::Field<'_>, temp_dir: &Path) -> Result<Spo
         len,
         head,
         name,
+        sha256: hex::encode(&hash.finalize()[..]),
     })
 }
 
@@ -854,6 +865,7 @@ pub(crate) async fn check_and_process(
     let mime = sniff(&spool.head);
     type_allowed(u, mime, &spool.name)?;
     let (mut mime, mut width, mut height, mut blurhash) = (mime, None, None, None);
+    let mut stored_sha256 = spool.sha256.clone();
     if mime == "image/svg+xml" {
         let path = spool.file.path().to_path_buf();
         // The file and what it's sanitised to are held whole, as a decode holds an image.
@@ -873,19 +885,21 @@ pub(crate) async fn check_and_process(
                 std::fs::write(&path, &clean.bytes).map_err(|e| {
                     ApiError::Internal(format!("can't write a spooled upload: {e}"))
                 })?;
-                Ok::<_, ApiError>(clean)
+                let hash = hex::encode(&Sha256::digest(&clean.bytes)[..]);
+                Ok::<_, ApiError>((clean, hash))
             })();
             (spool, clean)
         })
         .await?;
         spool = back;
-        let clean = clean?;
+        let (clean, hash) = clean?;
+        stored_sha256 = hash;
         spool.len = clean.bytes.len() as u64;
         (width, height) = (clean.width, clean.height);
     } else if picture::decodes(mime) {
-        let (back, done) =
+        let (back, done, hash) =
             processed(state, u, spool, image_refused, picture::process_original).await?;
-        spool = back;
+        (spool, stored_sha256) = (back, hash);
         if done.mime != mime {
             spool.name = with_extension(&spool.name, done.mime);
         }
@@ -899,6 +913,8 @@ pub(crate) async fn check_and_process(
     Ok(Checked {
         name: spool.name.clone(),
         filesize: spool.len,
+        sha256: Some(spool.sha256.clone()),
+        stored_sha256: Some(stored_sha256),
         source: Source::Spool(spool),
         mime: mime.to_owned(),
         width,
@@ -910,8 +926,8 @@ pub(crate) async fn check_and_process(
 
 /// The image in `spool` made into what's stored by `work`: read from its headers and held
 /// to the pixel cap before anything is decoded, then decoded behind a `decodes` permit. The result
-/// replaces the spool file, whose length it takes. `refused` says what an image error
-/// answers.
+/// replaces the spool file, whose length it takes, and is hashed: the stored hash is
+/// returned with it. `refused` says what an image error answers.
 async fn processed(
     state: &AppState,
     u: &Upload,
@@ -926,7 +942,7 @@ async fn processed(
     ) -> Result<picture::Processed, ImageError>
     + Send
     + 'static,
-) -> Result<(Spool, picture::Processed), ApiError> {
+) -> Result<(Spool, picture::Processed, String), ApiError> {
     let path = spool.file.path().to_path_buf();
     let (at, head) = (path.clone(), spool.head.clone());
     // Taken before the probe, which may read the whole file, and kept for the decode. Moved
@@ -945,21 +961,25 @@ async fn processed(
         let done = work(&path, &probe, &u, max_pixels, &out_dir).and_then(|done| {
             // Over the spool, so a request never holds more than its spool once the permit
             // is given back.
-            if done.path != path {
-                std::fs::rename(&done.path, &path).map_err(|e| {
-                    let _ = std::fs::remove_file(&done.path);
-                    ImageError::Internal(format!("can't replace a spooled upload: {e}"))
-                })?;
+            if done.path == path {
+                return Ok((done, None));
             }
-            Ok(done)
+            std::fs::rename(&done.path, &path).map_err(|e| {
+                let _ = std::fs::remove_file(&done.path);
+                ImageError::Internal(format!("can't replace a spooled upload: {e}"))
+            })?;
+            let hash = tachyon_media::sha256_file(&path)
+                .map_err(|e| ImageError::Internal(format!("can't hash a spooled upload: {e}")))?;
+            Ok((done, Some(hash)))
         });
         (spool, done)
     })
     .await?;
     spool = back;
-    let done = done.map_err(refused)?;
+    let (done, rewritten) = done.map_err(refused)?;
     spool.len = done.filesize;
-    Ok((spool, done))
+    let hash = rewritten.unwrap_or_else(|| spool.sha256.clone());
+    Ok((spool, done, hash))
 }
 
 /// `name` with the extension of `mime`, for an original re-encoded in another format.
@@ -987,6 +1007,8 @@ pub(crate) fn server_fields(u: &Upload, f: &Checked, filename: &str) -> Map<Stri
     out.insert("height".into(), f.height.into());
     out.insert("sizes".into(), sizes.into());
     out.insert("blurhash".into(), f.blurhash.clone().into());
+    out.insert("sha256".into(), f.sha256.clone().into());
+    out.insert("storedSha256".into(), f.stored_sha256.clone().into());
     out
 }
 
@@ -1318,6 +1340,9 @@ pub(crate) async fn edited(
         width: dimension(row.width),
         height: dimension(row.height),
         blurhash: row.blurhash.clone(),
+        // A focal point alone copies the stored file as it is.
+        sha256: row.stored_sha256.clone(),
+        stored_sha256: row.stored_sha256.clone(),
         edits: Some(from),
     };
     let Some(crop) = &e.crop else {
@@ -1343,7 +1368,7 @@ pub(crate) async fn edited(
         ImageError::Internal(what) => ApiError::Internal(what),
         e => at_edits(".crop", &e.to_string()),
     };
-    let (spool, done) = processed(
+    let (spool, done, hash) = processed(
         state,
         u,
         spool,
@@ -1355,6 +1380,7 @@ pub(crate) async fn edited(
     checked.filesize = done.filesize;
     (checked.width, checked.height) = (Some(done.width), Some(done.height));
     checked.blurhash = done.blurhash;
+    (checked.sha256, checked.stored_sha256) = (Some(hash.clone()), Some(hash));
     checked.source = Source::Spool(spool);
     Ok(Some(checked))
 }
@@ -1410,8 +1436,8 @@ pub(crate) async fn persist(
         height: dimension(f.height).map_err(|_| too_big("the height"))?,
         focal,
         blurhash: f.blurhash.as_deref(),
-        sha256: None,
-        stored_sha256: None,
+        sha256: f.sha256.as_deref(),
+        stored_sha256: f.stored_sha256.as_deref(),
         issued_to: None,
         document,
     };
@@ -1839,6 +1865,7 @@ mod tests {
                 len: bytes.len() as u64,
                 head: bytes[..bytes.len().min(HEAD)].to_vec(),
                 name: name.into(),
+                sha256: String::new(),
             }
         };
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;

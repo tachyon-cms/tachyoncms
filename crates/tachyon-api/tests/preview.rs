@@ -2053,6 +2053,10 @@ async fn an_uploads_built_ins_come_from_storage(pool: PgPool) {
     assert_eq!(res.status, 201, "{}", res.json);
     let id = res.json["id"].as_str().unwrap().to_owned();
     let draft = ok(&admin, "GET", &format!("/api/media/{id}?draft=true"), None).await;
+    // Real hashes, so keeping them is seen, not two nulls.
+    for k in ["sha256", "storedSha256"] {
+        assert_eq!(draft[k].as_str().map(str::len), Some(64), "{k}: {draft}");
+    }
     let got = ok(
         &admin,
         "POST",

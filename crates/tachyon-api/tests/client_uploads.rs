@@ -2360,3 +2360,26 @@ async fn removing_upload_stops_client_uploads(pool: PgPool) {
         "nothing new was reserved"
     );
 }
+
+/// A claimed file is hashed from the bytes the server downloaded to check it: its row and
+/// its document both hold the hashes, and `storedSha256` is the stored object's.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_claimed_upload_is_hashed_in_row_and_json(pool: PgPool) {
+    let d = dirs();
+    let app = admin(&pool, &d).await;
+    collection(&app, "media", json!({})).await;
+    let image = png(3, 2);
+    let res = instructions(&app, "media", "a.png", "image/png", image.len() as u64).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let file = put_to(&d.bucket, &res.json, &image);
+    let doc = ok(&app, "POST", "/api/media", json!({"file": file})).await;
+    let want = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&image)[..]);
+    assert_eq!(doc["sha256"], want, "{doc}");
+    assert_eq!(doc["storedSha256"], want, "{doc}");
+    let rows = file_states(&pool, "media").await;
+    let row = files::get(&pool, rows[0].0).await.unwrap();
+    assert_eq!(row.sha256.as_deref(), Some(&*want));
+    assert_eq!(row.stored_sha256.as_deref(), Some(&*want));
+    // This bucket's downloads redirect: the stored object is what's served.
+    assert_eq!(std::fs::read(d.bucket.join(&row.key)).unwrap(), image);
+}

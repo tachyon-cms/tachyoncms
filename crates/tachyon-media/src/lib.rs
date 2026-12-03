@@ -22,6 +22,20 @@ pub fn spool_in(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         .tempfile_in(dir)
 }
 
+/// The SHA-256 of the file at `path`, in lowercase hex, read in pieces.
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let (mut file, mut hash) = (std::fs::File::open(path)?, sha2::Sha256::new());
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(hex::encode(&hash.finalize()[..])),
+            n => hash.update(&buf[..n]),
+        }
+    }
+}
+
 /// Deletes the spools in `dir` last written more than `age` ago: what a process killed
 /// mid-upload left, since a live one is younger than its request's time limit. Other files,
 /// and directories, stay. How many went.

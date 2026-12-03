@@ -18,6 +18,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::LOCATION;
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
+use sha2::{Digest, Sha256};
 use tachyon_core::net::is_public_addr;
 use tachyon_core::uploads::{
     PasteUrl, SkipSafeFetch, Upload, UrlPattern, pattern_host, sanitize_filename,
@@ -44,6 +45,8 @@ pub struct Spool {
     pub head: Vec<u8>,
     /// The name it came under, sanitised.
     pub name: String,
+    /// The SHA-256 of the bytes as they came, in lowercase hex.
+    pub sha256: String,
 }
 
 /// Why a fetch failed. None of them carry the resolved address or what the server sent.
@@ -166,6 +169,7 @@ impl SafeFetch {
         let file = crate::spool_in(dir).map_err(io)?;
         let mut out = tokio::fs::File::from_std(file.as_file().try_clone().map_err(io)?);
         let (mut head, mut len) = (Vec::with_capacity(HEAD), 0u64);
+        let mut hash = Sha256::new();
         // On any error `file` is dropped, which deletes it.
         while let Some(chunk) = res.chunk().await.map_err(failed)? {
             len += chunk.len() as u64;
@@ -174,6 +178,7 @@ impl SafeFetch {
             }
             let room = HEAD - head.len();
             head.extend_from_slice(&chunk[..room.min(chunk.len())]);
+            hash.update(&chunk);
             out.write_all(&chunk).await.map_err(io)?;
         }
         out.flush().await.map_err(io)?;
@@ -182,6 +187,7 @@ impl SafeFetch {
             len,
             head,
             name: filename_of(url),
+            sha256: hex::encode(&hash.finalize()[..]),
         })
     }
 }
