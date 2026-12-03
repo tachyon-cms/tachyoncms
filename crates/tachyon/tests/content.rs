@@ -779,3 +779,127 @@ async fn a_key_that_cant_read_its_new_draft_doesnt_create_twice(pool: PgPool) {
     assert!(!run.stdout.contains("+ create notes/shut"), "{run:?}");
     admin.close().await;
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rich_document_pushed_twice_is_unchanged(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    support::apply_schema(
+        &admin,
+        json!({"slug": "pages", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "slug", "type": "slug"},
+            {"name": "body", "type": "richText", "relationTo": ["authors"], "blocks": [
+                {"slug": "callout", "fields": [
+                    {"name": "kind", "type": "text"},
+                    {"name": "body", "type": "richText"},
+                ]},
+            ]},
+            {"name": "tags", "type": "select", "multiple": true, "options": ["a", "b", "c"]},
+            {"name": "people", "type": "relationship", "relationTo": "authors", "hasMany": true},
+            {"name": "when", "type": "date"},
+            {"name": "score", "type": "number"},
+            {"name": "seo", "type": "group", "fields": [
+                {"name": "robots", "type": "text", "default": "index"},
+                {"name": "title", "type": "text"},
+            ]},
+            {"name": "links", "type": "array", "fields": [
+                {"name": "label", "type": "text"},
+                {"name": "url", "type": "text"},
+            ]},
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "hero", "fields": [
+                    {"name": "heading", "type": "text"},
+                    {"name": "size", "type": "number"},
+                ]},
+            ]},
+        ]}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+    put(dir.path(), "authors/bob.md", "---\nname: Bob\n---\n");
+    put(
+        dir.path(),
+        "pages/rich.md",
+        concat!(
+            "---\n",
+            "title: Rich\n",
+            "tags: [a, c]\n",
+            "people: [ann, bob]\n",
+            "when: 2026-12-03T10:00:00+01:00\n",
+            "score: 3.0\n",
+            "seo:\n",
+            "  title: Hi\n",
+            "links:\n",
+            "  - label: One\n",
+            "    url: https://example.com/1\n",
+            "  - label: Two\n",
+            "    url: https://example.com/2\n",
+            "layout:\n",
+            "  - blockType: hero\n",
+            "    heading: Big\n",
+            "    size: 2.0\n",
+            "---\n",
+            "## A heading\n",
+            "\n",
+            "Some *text* with a [link](doc:authors/ann) and `code`.\n",
+            "\n",
+            "- one\n",
+            "- two\n",
+            "  1. nested\n",
+            "\n",
+            "1. first\n",
+            "2. second\n",
+            "\n",
+            "- [ ] todo\n",
+            "- [x] done\n",
+            "\n",
+            "| a | b |\n",
+            "|---|---|\n",
+            "| 1 | 2 |\n",
+            "\n",
+            "```rust\n",
+            "fn main() {}\n",
+            "```\n",
+            "\n",
+            ":::callout{kind=\"note\"}\n",
+            "Inside **bold**.\n",
+            ":::\n",
+            "\n",
+            "> quoted\n",
+            "\n",
+            "---\n",
+        ),
+    );
+
+    let first = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(first.code, Some(0), "{first:?}");
+    assert!(first.stdout.contains("+ create pages/rich"), "{first:?}");
+
+    let unchanged = || async {
+        let before = writes(&pool).await;
+        let again = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(again.code, Some(0), "{again:?}");
+        let lines = again.lines();
+        let (summary, rest) = lines.split_last().unwrap();
+        assert!(rest.iter().all(|l| l.starts_with("= ")), "{again:?}");
+        assert_eq!(
+            *summary, "pushed 3: 0 created, 0 updated, 3 unchanged, 0 failed",
+            "{again:?}"
+        );
+        assert_eq!(writes(&pool).await, before);
+    };
+    unchanged().await;
+
+    // Written by an update this time, it reads back the same way.
+    let rich = dir.path().join("pages/rich.md");
+    let text = std::fs::read_to_string(&rich).unwrap();
+    std::fs::write(&rich, text.replace("title: Rich", "title: Richer")).unwrap();
+    let edit = push(port, &key, dir.path(), &[]).await;
+    assert!(
+        edit.lines().contains(&"~ update pages/rich: title"),
+        "{edit:?}"
+    );
+    unchanged().await;
+    admin.close().await;
+}
