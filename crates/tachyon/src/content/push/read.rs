@@ -154,7 +154,10 @@ pub fn read_document(
             _ if remote.schema.data().iter().any(|f| f.name == k) => {
                 errors.push(format!("the key can't read {}", q(&k)))
             }
-            _ => errors.push(format!("{} isn't a field of {name}", q(&k))),
+            _ => errors.push(format!(
+                "{} isn't a field of {name} this key can see",
+                q(&k)
+            )),
         }
     }
 
@@ -166,6 +169,39 @@ pub fn read_document(
         &mut input.refs,
         &mut errors,
     );
+
+    // The published copy pull writes: read as the top level is, its links by id.
+    if let Some(published) = &mut input.published {
+        if !remote.schema.drafts() {
+            errors.push(format!("`_published`: {name} has no drafts"));
+        }
+        for k in published.keys() {
+            let at = q(&format!("_published.{k}"));
+            match readable(k) {
+                Some(_) => {}
+                None if remote.schema.data().iter().any(|f| &f.name == k) => {
+                    errors.push(format!("the key can't read {at}"))
+                }
+                None => errors.push(format!("{at} isn't a field of {name} this key can see")),
+            }
+        }
+        let mut refs = Vec::new();
+        walk(
+            remote.schema.data(),
+            published,
+            ("_published", ""),
+            (&remote.access, name),
+            &mut refs,
+            &mut errors,
+        );
+        for r in refs {
+            let at = r.at.trim_end_matches(".value");
+            errors.push(format!(
+                "{}: `_published` links by id, as pull writes it",
+                q(at)
+            ));
+        }
+    }
 
     if !body.trim().is_empty() {
         let rich: Vec<&Field> = remote
@@ -398,9 +434,10 @@ pub(super) fn unread(
         match (fields.iter().any(|f| &f.name == k), listed) {
             (true, None) => {}
             (true, Some(a)) if a["read"] == true => {}
-            (false, None | Some(Value::Null)) => {
-                errors.push(format!("{} isn't a field of {name}", q(&at)))
-            }
+            (false, None | Some(Value::Null)) => errors.push(format!(
+                "{} isn't a field of {name} this key can see",
+                q(&at)
+            )),
             _ => errors.push(format!("the key can't read {}", q(&at))),
         }
     }
@@ -676,7 +713,7 @@ pub(super) mod tests {
     fn site() -> Site {
         let read = json!({"read": true});
         let mut collections = BTreeMap::new();
-        let posts = json!({"slug": "posts", "fields": [
+        let posts = json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
             {"name": "title", "type": "text"},
             {"name": "slug", "type": "slug"},
             {"name": "author", "type": "relationship", "relationTo": "authors"},
@@ -715,6 +752,20 @@ pub(super) mod tests {
             "slug": {"read": false, "create": true, "update": true},
         }});
         collections.insert("docs".into(), remote(docs, docs_access));
+        let vault = json!({"slug": "vault", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "meta", "type": "group", "fields": [
+                {"name": "open", "type": "text"},
+                {"name": "hidden", "type": "text"},
+            ]},
+        ]});
+        let vault_access = json!({"read": true, "fields": {
+            "title": {"read": true, "create": true, "update": true},
+            "meta": {"read": true, "create": true, "update": true},
+            "meta.open": {"read": true, "create": true, "update": true},
+            "meta.hidden": {"read": false, "create": true, "update": true},
+        }});
+        collections.insert("vault".into(), remote(vault, vault_access));
         Site {
             collections,
             globals: BTreeMap::new(),
@@ -768,15 +819,24 @@ pub(super) mod tests {
     #[test]
     fn unknown_keys_fail_before_any_request() {
         let errors = fails("posts", "posts/a.md", "---\ntitle: A\nsubtitle: B\n---\n");
-        assert_eq!(errors, ["`subtitle` isn't a field of posts"]);
+        assert_eq!(
+            errors,
+            ["`subtitle` isn't a field of posts this key can see"]
+        );
         // A field the key's access says it can't read is named as such.
         let errors = fails("notes", "notes/a.md", "---\ntitle: A\nsecret: B\n---\n");
         assert_eq!(errors, ["the key can't read `secret`"]);
         let errors = fails("posts", "posts/a.json", r#"{"_body": "content"}"#);
-        assert_eq!(errors, ["`_body` isn't a field of posts"]);
+        assert_eq!(errors, ["`_body` isn't a field of posts this key can see"]);
         let errors = fails("posts", "posts/a.json", r#"{"a\u0007b": 1}"#);
-        assert_eq!(errors, ["`a\u{7}b` isn't a field of posts"]);
-        assert_eq!(shown(&errors[0]), "`a\\u{7}b` isn't a field of posts");
+        assert_eq!(
+            errors,
+            ["`a\u{7}b` isn't a field of posts this key can see"]
+        );
+        assert_eq!(
+            shown(&errors[0]),
+            "`a\\u{7}b` isn't a field of posts this key can see"
+        );
         let errors = fails("nope", "nope/a.md", "");
         assert_eq!(errors, ["`nope` isn't a collection you can read"]);
     }
@@ -1075,6 +1135,53 @@ pub(super) mod tests {
         assert_eq!(input.unwrap().fields["cover"], ID);
     }
 
+    /// `_published` is read as the top level is: every key checked at any depth, values
+    /// read by their fields; links by id only, as pull writes them.
+    #[test]
+    fn published_is_checked_like_the_top_level() {
+        let src = format!(
+            r#"{{"title": "Hi", "_published": {{"title": "Old", "cover": "media:{ID}"}}}}"#
+        );
+        let input = read("posts", "posts/a.json", &src).unwrap();
+        assert_eq!(
+            input.published,
+            Some(
+                json!({"title": "Old", "cover": ID})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+        );
+
+        let src = r#"{"_published": {"id": "x", "seo": {"nope": 1}, "sections": [{"text": "a", "bad": 2}], "author": "ann"}}"#;
+        assert_eq!(
+            fails("posts", "posts/a.json", src),
+            [
+                "`_published.id` isn't a field of posts this key can see",
+                "`_published.seo.nope` isn't a field of posts this key can see",
+                "`_published.sections.0.bad` isn't a field of posts this key can see",
+                "`_published.author`: `_published` links by id, as pull writes it",
+            ]
+        );
+        // A field the key can't read is refused inside a group too.
+        let src = r#"{"_published": {"meta": {"open": "o", "hidden": "h"}}}"#;
+        assert_eq!(
+            fails("vault", "vault/a.json", src),
+            ["the key can't read `_published.meta.hidden`"]
+        );
+        assert_eq!(
+            fails(
+                "notes",
+                "notes/a.json",
+                r#"{"_published": {"secret": "s"}}"#
+            ),
+            [
+                "`_published`: notes has no drafts",
+                "the key can't read `_published.secret`"
+            ]
+        );
+    }
+
     #[test]
     fn json_files_read_the_same_and_carry_published() {
         let src = format!(
@@ -1099,7 +1206,10 @@ pub(super) mod tests {
         assert_eq!(input.body_field, None);
 
         let errors = fails("posts", "posts/a.md", "---\n_published: {title: x}\n---\n");
-        assert_eq!(errors, ["`_published` isn't a field of posts"]);
+        assert_eq!(
+            errors,
+            ["`_published` isn't a field of posts this key can see"]
+        );
         assert_eq!(
             fails("posts", "posts/a.json", "[]"),
             ["a .json document is one object"]
@@ -1212,9 +1322,9 @@ pub(super) mod tests {
         assert_eq!(
             errors,
             [
-                "`layout.0.blockName` isn't a field of cards",
-                "`meta.titel` isn't a field of cards",
-                "`rows.1.txet` isn't a field of cards",
+                "`layout.0.blockName` isn't a field of cards this key can see",
+                "`meta.titel` isn't a field of cards this key can see",
+                "`rows.1.txet` isn't a field of cards this key can see",
                 "the key can't read `meta.secret`",
                 "the key can't read `rows.1.hidden`",
             ]
@@ -1230,6 +1340,9 @@ pub(super) mod tests {
         );
         // front matter too
         let errors = fails("posts", "posts/a.md", "---\nseo:\n  titel: x\n---\n");
-        assert_eq!(errors, ["`seo.titel` isn't a field of posts"]);
+        assert_eq!(
+            errors,
+            ["`seo.titel` isn't a field of posts this key can see"]
+        );
     }
 }

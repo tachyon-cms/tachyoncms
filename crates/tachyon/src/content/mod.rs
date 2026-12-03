@@ -32,8 +32,8 @@ pub struct PushArgs {
     /// Show what would change, without changing anything.
     #[arg(long)]
     pub dry_run: bool,
-    /// Publish what's pushed. Hidden and refused until it ships (step 7).
-    #[arg(long, hide = true)]
+    /// Publish what's pushed, where the collection has drafts.
+    #[arg(long)]
     pub publish: bool,
     /// Push only this collection. Repeat for more.
     #[arg(long = "collection")]
@@ -56,11 +56,6 @@ pub async fn push(args: PushArgs) -> Exit {
 }
 
 async fn run(args: &PushArgs) -> Result<Exit, Fatal> {
-    if args.publish {
-        return Err(Fatal(
-            "`--publish` arrives in a later release; push writes drafts".into(),
-        ));
-    }
     if args.upload_to.is_some() {
         return Err(Fatal(
             "`--upload-to` arrives in a later release; push doesn't upload images yet".into(),
@@ -103,7 +98,15 @@ async fn run(args: &PushArgs) -> Result<Exit, Fatal> {
             .is_some_and(|r| r.schema.upload.is_some())
     };
     let walked = files::walk(&args.dir, &only, &is_upload)?;
-    push::run(&client, &site, &args.dir, walked, args.dry_run).await
+    push::run(
+        &client,
+        &site,
+        &args.dir,
+        walked,
+        args.dry_run,
+        args.publish,
+    )
+    .await
 }
 
 /// A collection or global the key can see.
