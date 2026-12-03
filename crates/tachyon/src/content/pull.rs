@@ -112,6 +112,8 @@ impl<'a> Run<'a> {
                 .and_then(|src| read_document(site, collection, &twin, &src).ok())
                 .is_some_and(|input| input.id == Some(id));
         // Still the file just read: nothing swapped in since.
+        // shortcut: (dev, ino) recheck narrows but can't close the swap window without
+        // unlinkat; upgrade if libc is ever allowed
         let unchanged = || {
             fs::symlink_metadata(&path)
                 .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == (before.dev(), before.ino()))
@@ -141,13 +143,23 @@ impl<'a> Run<'a> {
         if wrote || self.noted.contains(rel) {
             return;
         }
-        let id = files::read_text(self.dir, rel)
-            .ok()
-            .and_then(|src| read_document(site, collection, rel, &src).ok())
-            .and_then(|input| input.id);
+        let src = files::read_text(self.dir, rel).ok();
+        let (id, judged) = match src
+            .as_deref()
+            .map(|s| read_document(site, collection, rel, s))
+        {
+            Some(Ok(input)) => (input.id, true),
+            // Not judged (unreadable, or `users`, which push refuses): only a JSON file's
+            // own `id` is read.
+            _ => (
+                src.as_deref().filter(|_| is_json(rel)).and_then(json_id),
+                false,
+            ),
+        };
         let why = match id.and_then(|id| self.ids.get(&id)) {
             Some(at) => format!("now written as {}; delete the old file", at.display()),
-            None => "not on the server (or not readable with this key)".into(),
+            None if judged => "not on the server (or not readable with this key)".into(),
+            None => "not written by this pull; left as it is".into(),
         };
         eprintln!("? {}", shown(&format!("{}: {why}", rel.display())));
     }
@@ -356,6 +368,16 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
     } else {
         Exit::Ok
     })
+}
+
+fn is_json(rel: &Path) -> bool {
+    rel.extension().is_some_and(|e| e == "json")
+}
+
+/// The `id` a JSON document carries, if it's an id.
+fn json_id(src: &str) -> Option<Uuid> {
+    let v: Value = serde_json::from_str(src).ok()?;
+    v.get("id")?.as_str().and_then(as_id)
 }
 
 /// A document's copies: its working copy, and its published copy where there is one.

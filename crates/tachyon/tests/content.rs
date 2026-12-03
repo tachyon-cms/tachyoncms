@@ -3435,4 +3435,42 @@ mod pull_twins {
         );
         admin.close().await;
     }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_leftover_the_reader_refuses_isnt_called_missing(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let reader = support::key(&admin, &["*:read:drafts", "admin"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert_eq!(
+            pull(port, &reader, d, &["--collection", "users"])
+                .await
+                .code,
+            Some(0)
+        );
+        let pulled = std::fs::read_dir(d.join("users"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let pulled = pulled.file_name().into_string().unwrap();
+        let id = pulled.strip_suffix(".json").unwrap();
+        // Push refuses every users file, so neither can be judged by its reader.
+        put(d, "users/old.json", &format!("{{\"id\": \"{id}\"}}\n"));
+        put(d, "users/notes.md", "---\nname: Ada\n---\n");
+        let run = pull(port, &reader, d, &["--collection", "users"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let mut got: Vec<&str> = run.stderr.lines().collect();
+        got.sort();
+        let moved = format!("? users/old.json: now written as users/{pulled}; delete the old file");
+        assert_eq!(
+            got,
+            [
+                "? users/notes.md: not written by this pull; left as it is",
+                moved.as_str(),
+            ],
+            "{run:?}"
+        );
+        admin.close().await;
+    }
 }
