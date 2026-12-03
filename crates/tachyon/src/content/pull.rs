@@ -49,6 +49,9 @@ const TEMP: &str = ".tachyon-pull-";
 const MAX_DOCS: usize = 100_000;
 /// A listing's page size, halved while a page runs past the client's cap.
 const PAGE: usize = 100;
+/// The most bytes of answers one collection's listing may hold, both passes together:
+/// a server can't have the CLI killed for memory.
+const BUDGET: usize = 512 << 20;
 
 /// Pulls into `args.dir`. Exit 0 when every document was written, 1 when some failed, 2
 /// when the run stopped.
@@ -443,10 +446,21 @@ pub type Copies = (Map<String, Value>, Option<Map<String, Value>>);
 /// copy. Where the collection has drafts the key can't read, the copy listed is the
 /// published one.
 pub async fn list(client: &Client, r: &Remote, slug: &str) -> Result<Vec<Copies>, Why> {
-    let docs = pages(client, slug, draft_param(r)).await?;
+    list_within(client, r, slug, BUDGET).await
+}
+
+/// [`list`], holding at most `budget` bytes of answers.
+async fn list_within(
+    client: &Client,
+    r: &Remote,
+    slug: &str,
+    budget: usize,
+) -> Result<Vec<Copies>, Why> {
+    let mut held = 0;
+    let docs = pages(client, slug, draft_param(r), &mut held, budget).await?;
     let mut published: Option<HashMap<String, Map<String, Value>>> = None;
     if r.drafts {
-        let listed = pages(client, slug, "&draft=false").await?;
+        let listed = pages(client, slug, "&draft=false", &mut held, budget).await?;
         let by_id = listed.into_iter().filter_map(|d| {
             let id = d.get("id")?.as_str()?.to_owned();
             Some((id, d))
@@ -467,8 +481,15 @@ pub async fn list(client: &Client, r: &Remote, slug: &str) -> Result<Vec<Copies>
     Ok(docs.collect())
 }
 
-/// Every page of `api/<slug>` with `draft` (spec D10, M12).
-async fn pages(client: &Client, slug: &str, draft: &str) -> Result<Vec<Map<String, Value>>, Why> {
+/// Every page of `api/<slug>` with `draft` (spec D10, M12), each answer's bytes added to
+/// `held`, which may not pass `budget`.
+async fn pages(
+    client: &Client,
+    slug: &str,
+    draft: &str,
+    held: &mut usize,
+    budget: usize,
+) -> Result<Vec<Map<String, Value>>, Why> {
     let seg = client::segment(slug).map_err(|Fatal(why)| Why::File(why))?;
     let (mut out, mut limit, mut after) = (Vec::new(), PAGE, None::<String>);
     let mut seen = HashSet::new();
@@ -477,8 +498,19 @@ async fn pages(client: &Client, slug: &str, draft: &str) -> Result<Vec<Map<Strin
         if let Some(a) = &after {
             path.push_str(&format!("&after={}", encode(a)));
         }
-        let mut v = match client.get_json(&path).await {
-            Ok(v) => v,
+        let mut v = match client.get_json_sized(&path).await {
+            Ok((v, n)) => {
+                *held += n;
+                if *held > budget {
+                    return Err(format!(
+                        "{slug}: the server's answers ran past {} MiB, more than pull holds for \
+                         one collection",
+                        budget >> 20
+                    )
+                    .into());
+                }
+                v
+            }
             Err(Failure::TooBig) if limit > 1 => {
                 limit /= 2;
                 continue;
@@ -1090,6 +1122,31 @@ mod tests {
             why,
             "posts has more than 100 000 documents; pull it with --collection and a newer CLI"
         );
+    }
+
+    #[tokio::test]
+    async fn past_the_byte_budget_the_collection_fails() {
+        let page = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (client, _) = listing(move |_| {
+            use axum::response::IntoResponse;
+            let n = page.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = Uuid::from_u128(n as u128).to_string();
+            // About 600 KB a page: the second runs past a 1 MiB budget.
+            axum::Json(json!({"docs": [{"id": id, "t": "a".repeat(600_000)}],
+                "hasNextPage": n < 3, "nextCursor": n.to_string()}))
+            .into_response()
+        })
+        .await;
+        let Err(Why::File(why)) = list_within(&client, &remote(), "posts", 1 << 20).await else {
+            panic!("the budget was passed");
+        };
+        assert_eq!(
+            why,
+            "posts: the server's answers ran past 1 MiB, more than pull holds for one collection"
+        );
+        // Under the budget, the same listing is pulled whole.
+        let r = remote();
+        assert_eq!(list(&client, &r, "posts").await.ok().unwrap().len(), 2);
     }
 
     #[test]

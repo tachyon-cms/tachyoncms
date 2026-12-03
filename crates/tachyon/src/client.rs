@@ -211,6 +211,11 @@ const RETRY_PAUSE: Duration = Duration::from_millis(500);
 impl Client {
     /// `GET`s JSON; retried twice on connect errors and 502/503/504, and once after a 429.
     pub async fn get_json(&self, path: &str) -> Result<Value, Failure> {
+        self.call(Method::GET, path, None).await.map(|(v, _)| v)
+    }
+
+    /// [`Client::get_json`], with the answer's size in bytes.
+    pub async fn get_json_sized(&self, path: &str) -> Result<(Value, usize), Failure> {
         self.call(Method::GET, path, None).await
     }
 
@@ -221,7 +226,7 @@ impl Client {
         path: &str,
         body: &Value,
     ) -> Result<Value, Failure> {
-        self.call(method, path, Some(body)).await
+        self.call(method, path, Some(body)).await.map(|(v, _)| v)
     }
 
     /// A request on the uploads-and-downloads client, for multipart uploads.
@@ -260,7 +265,7 @@ impl Client {
         method: Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<Value, Failure> {
+    ) -> Result<(Value, usize), Failure> {
         let url = api_url(&self.base, path).map_err(Failure::Stopped)?;
         // Spec D15: only a GET is ever resent.
         let get = method == Method::GET;
@@ -299,7 +304,7 @@ impl Client {
                     .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
             };
             return if status.is_success() {
-                Ok(body)
+                Ok((body, bytes.len()))
             } else {
                 Err(Failure::Status {
                     status: status.as_u16(),
