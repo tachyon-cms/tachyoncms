@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -15,10 +15,11 @@ use tachyon_core::schema::{Field, FieldKind, data_fields};
 use tachyon_core::uploads::SERVER_SET;
 use uuid::Uuid;
 
+use super::files::{self, Entry};
 use super::out::shown;
 use super::paths::{Claims, collection_dir, doc_name};
-use super::push::{Why, encode, failed};
-use super::{Remote, as_id, draft_param, load_site};
+use super::push::{Why, encode, failed, read_document};
+use super::{Remote, Site, as_id, draft_param, load_site};
 use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal};
 
 /// `tachyon content pull`.
@@ -67,21 +68,105 @@ struct Run<'a> {
     claims: Claims,
     written: usize,
     failed: usize,
+    /// Where each document was written.
+    ids: HashMap<Uuid, PathBuf>,
+    /// Files already given a `?` line.
+    noted: HashSet<PathBuf>,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    fn new(dir: &'a Path) -> Self {
+        Run {
+            dir,
+            claims: Claims::default(),
+            written: 0,
+            failed: 0,
+            ids: HashMap::new(),
+            noted: HashSet::new(),
+        }
+    }
+
+    /// The other-format file beside `rel`, just written for document `id` (spec I4, N4):
+    /// removed only when it's a regular file push's reader reads back with that id, and
+    /// never in an upload folder when it has a sidecar (it's an upload). Anything else
+    /// stays, with a `?` line.
+    fn twin(&mut self, site: &Site, rel: &Path, id: Uuid, upload: bool) {
+        let other = match rel.extension().and_then(|e| e.to_str()) {
+            Some("json") => "md",
+            _ => "json",
+        };
+        let twin = rel.with_extension(other);
+        let path = self.dir.join(&twin);
+        let Ok(before) = fs::symlink_metadata(&path) else {
+            return;
+        };
+        let mut sidecar = path.clone().into_os_string();
+        sidecar.push(".json");
+        if upload && fs::symlink_metadata(sidecar).is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        let collection = rel.iter().next().and_then(|c| c.to_str()).unwrap_or("");
+        let same = before.is_file()
+            && files::read_text(self.dir, &twin)
+                .ok()
+                .and_then(|src| read_document(site, collection, &twin, &src).ok())
+                .is_some_and(|input| input.id == Some(id));
+        // Still the file just read: nothing swapped in since.
+        let unchanged = || {
+            fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == (before.dev(), before.ino()))
+        };
+        if same && unchanged() {
+            match fs::remove_file(&path) {
+                Ok(()) => println!("- {}", shown(&twin.to_string_lossy())),
+                Err(e) => self.fail(&format!("{}: couldn't remove it: {e}", twin.display())),
+            }
+            return;
+        }
+        let stem = twin.file_stem().unwrap_or_default().to_string_lossy();
+        eprintln!(
+            "? {}",
+            shown(&format!(
+                "{}: also named {stem}; not written by pull, left as it is",
+                twin.display()
+            ))
+        );
+        self.noted.insert(twin);
+    }
+
+    /// `rel`, a document file under a pulled folder: listed unless this run wrote it or
+    /// already listed it (spec I4, q7).
+    fn leftover(&self, site: &Site, collection: &str, rel: &Path) {
+        let wrote = fs::symlink_metadata(self.dir.join(rel)).is_ok_and(|m| self.claims.has(&m));
+        if wrote || self.noted.contains(rel) {
+            return;
+        }
+        let id = files::read_text(self.dir, rel)
+            .ok()
+            .and_then(|src| read_document(site, collection, rel, &src).ok())
+            .and_then(|input| input.id);
+        let why = match id.and_then(|id| self.ids.get(&id)) {
+            Some(at) => format!("now written as {}; delete the old file", at.display()),
+            None => "not on the server (or not readable with this key)".into(),
+        };
+        eprintln!("? {}", shown(&format!("{}: {why}", rel.display())));
+    }
+
     fn fail(&mut self, why: &str) {
         eprintln!("✗ {}", shown(why));
         self.failed += 1;
     }
 
-    /// Writes `bytes` at `rel`, claimed first and recorded after (spec I3).
-    fn save(&mut self, rel: &Path, bytes: &[u8]) {
+    /// Writes document `id`'s `bytes` at `rel`, claimed first and recorded after (spec
+    /// I3), then settles its twin.
+    fn save(&mut self, site: &Site, rel: &Path, id: Uuid, upload: bool, bytes: &[u8]) {
         match write_file(self.dir, rel, bytes) {
             Ok(meta) => {
                 self.claims.wrote(&meta);
                 self.written += 1;
+                self.ids.insert(id, rel.to_path_buf());
                 println!("+ {}", shown(&rel.to_string_lossy()));
+                self.twin(site, rel, id, upload);
             }
             Err(why) => self.fail(&format!("{}: {why}", rel.display())),
         }
@@ -128,12 +213,9 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
     fs::create_dir_all(&args.dir)
         .map_err(|e| Fatal(format!("couldn't make {}: {e}", args.dir.display())))?;
 
-    let mut run = Run {
-        dir: &args.dir,
-        claims: Claims::default(),
-        written: 0,
-        failed: 0,
-    };
+    let mut run = Run::new(&args.dir);
+    // The folders listed whole, for leftovers.
+    let mut pulled = Vec::new();
     for slug in collections {
         let r = &site.collections[slug];
         let Some(folder) = collection_dir(slug) else {
@@ -186,10 +268,14 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                 );
             }
             run.save(
+                &site,
                 &rel,
+                id,
+                r.schema.upload.is_some(),
                 to_json(&r.schema, &draft, published.as_ref(), id).as_bytes(),
             );
         }
+        pulled.push(folder.to_owned());
     }
 
     if !globals.is_empty() {
@@ -228,9 +314,35 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             continue;
         }
         run.save(
+            &site,
             &rel,
+            id,
+            false,
             to_json(&r.schema, &draft, published.as_ref(), id).as_bytes(),
         );
+    }
+
+    // Only what was pulled whole: with one global named, another's file isn't a leftover.
+    if args.globals {
+        pulled.push("globals".to_owned());
+    }
+    // An empty list walks every folder.
+    if !pulled.is_empty() {
+        let is_upload =
+            |c: &str| (site.collections.get(c)).is_some_and(|r| r.schema.upload.is_some());
+        match files::walk(&args.dir, &pulled, &is_upload) {
+            Ok(walked) => {
+                for e in walked.entries {
+                    if let Entry::Document { collection, path } = e {
+                        run.leftover(&site, &collection, &path);
+                    }
+                }
+            }
+            Err(Fatal(why)) => eprintln!(
+                "! {}",
+                shown(&format!("couldn't look for files pull didn't write: {why}"))
+            ),
+        }
     }
 
     println!(
@@ -881,6 +993,50 @@ mod tests {
                 why,
                 format!("`{flag}` arrives in the next release; pull writes JSON for now")
             );
+        }
+    }
+
+    mod twins {
+        use std::collections::BTreeMap;
+
+        use super::*;
+        use crate::content::{Remote, Site};
+
+        #[test]
+        fn an_uploaded_notes_md_with_a_sidecar_stays() {
+            let media = schema(json!({"slug": "media", "upload": true, "fields": [
+                {"name": "alt", "type": "text"},
+            ]}));
+            let site = Site {
+                collections: BTreeMap::from([(
+                    "media".to_owned(),
+                    Remote {
+                        schema: media,
+                        drafts: false,
+                        access: json!({"read": true}),
+                    },
+                )]),
+                globals: BTreeMap::new(),
+                allow_id_on_create: false,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            fs::create_dir(d.join("media")).unwrap();
+            // An upload: `notes.md` with its sidecar, carrying the id being written.
+            fs::write(d.join("media/notes.md"), format!("---\nid: {ID}\n---\n")).unwrap();
+            fs::write(
+                d.join("media/notes.md.json"),
+                format!("{{\"id\": \"{ID}\"}}"),
+            )
+            .unwrap();
+            let mut run = Run::new(d);
+            run.twin(&site, Path::new("media/notes.json"), ID, true);
+            assert!(d.join("media/notes.md").is_file());
+            assert!(run.noted.is_empty());
+            // Without its sidecar it's a document with that id, pull's own: removed.
+            fs::remove_file(d.join("media/notes.md.json")).unwrap();
+            run.twin(&site, Path::new("media/notes.json"), ID, true);
+            assert!(!d.join("media/notes.md").exists());
         }
     }
 }

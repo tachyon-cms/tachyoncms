@@ -128,7 +128,7 @@ impl Claims {
             return false;
         }
         if let Ok(m) = fs::symlink_metadata(dir.join(rel))
-            && self.written.contains(&(m.dev(), m.ino()))
+            && self.has(&m)
         {
             return false;
         }
@@ -138,6 +138,11 @@ impl Claims {
     /// Records a file this run wrote, by device and inode.
     pub fn wrote(&mut self, meta: &Metadata) {
         self.written.insert((meta.dev(), meta.ino()));
+    }
+
+    /// Whether this run wrote the file `meta` describes.
+    pub fn has(&self, meta: &Metadata) -> bool {
+        self.written.contains(&(meta.dev(), meta.ino()))
     }
 }
 

@@ -28,6 +28,7 @@ use matching::*;
 pub(crate) use matching::{Why, encode, failed};
 use preflight::*;
 use publishing::*;
+pub(crate) use read::read_document;
 use read::*;
 pub use write::run;
 use write::*;

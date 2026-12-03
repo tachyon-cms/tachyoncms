@@ -3322,3 +3322,117 @@ mod pull_json {
         }
     }
 }
+
+/// Pull beside files it didn't write: twins and leftovers (spec I4, N4, q7).
+mod pull_twins {
+    use super::*;
+
+    async fn create(admin: &support::Admin, body: Value) -> String {
+        let (status, res) = admin.send(Method::POST, "/api/posts", Some(body)).await;
+        assert_eq!(status, 201, "{res}");
+        res["id"].as_str().unwrap().to_owned()
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_hand_written_folder_keeps_every_md(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        create(&admin, json!({"title": "Live", "slug": "live"})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // Hand-written: no `id`, so none of them is a file pull wrote.
+        put(d, "posts/live.md", "---\ntitle: Live\n---\nMine.\n");
+        put(
+            d,
+            "posts/mine.md",
+            "---\ntitle: Mine\n---\nNot pushed yet.\n",
+        );
+        put(d, "posts/2026/deep.md", "---\ntitle: Deep\n---\n");
+        let run = pull(port, &key, d, &["--collection", "posts"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        for f in ["posts/live.md", "posts/mine.md", "posts/2026/deep.md"] {
+            assert!(d.join(f).is_file(), "{f}: {run:?}");
+        }
+        assert!(d.join("posts/live.json").is_file(), "{run:?}");
+        let mut got: Vec<&str> = run.stderr.lines().collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "? posts/2026/deep.md: not on the server (or not readable with this key)",
+                "? posts/live.md: also named live; not written by pull, left as it is",
+                "? posts/mine.md: not on the server (or not readable with this key)",
+            ],
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_file_with_another_documents_id_stays(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        create(&admin, json!({"title": "Intro", "slug": "intro"})).await;
+        let welcome = create(&admin, json!({"title": "Welcome", "slug": "welcome"})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // `intro.md` is another document's file; `welcome.md` is welcome's own, which
+        // pull replaces with `welcome.json`.
+        let other = format!("---\nid: {welcome}\nslug: welcome\ntitle: Welcome\n---\n");
+        put(d, "posts/intro.md", &other);
+        put(d, "posts/welcome.md", &other);
+        let run = pull(port, &key, d, &["--collection", "posts"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            std::fs::read_to_string(d.join("posts/intro.md")).unwrap(),
+            other
+        );
+        assert!(!d.join("posts/welcome.md").exists(), "{run:?}");
+        assert!(d.join("posts/intro.json").is_file() && d.join("posts/welcome.json").is_file());
+        assert_eq!(
+            run.stderr, "? posts/intro.md: also named intro; not written by pull, left as it is\n",
+            "{run:?}"
+        );
+        // Linked, not removed: the link itself and what it points at both stay.
+        let outside = tempfile::tempdir().unwrap();
+        let theirs = outside.path().join("theirs.md");
+        std::fs::write(&theirs, other.replace("welcome", "intro")).unwrap();
+        std::os::unix::fs::symlink(&theirs, d.join("posts/welcome.md")).unwrap();
+        let run = pull(port, &key, d, &["--collection", "posts"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(std::fs::symlink_metadata(d.join("posts/welcome.md")).is_ok());
+        assert!(theirs.is_file());
+        assert!(
+            run.stderr.contains(
+                "? posts/welcome.md: also named welcome; not written by pull, left as it is\n"
+            ),
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_renamed_slug_says_where_it_went(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        let id = create(&admin, json!({"title": "Post", "slug": "old-slug"})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert_eq!(pull(port, &key, d, &[]).await.code, Some(0));
+        let (status, res) = admin
+            .send(
+                Method::PATCH,
+                &format!("/api/posts/{id}"),
+                Some(json!({"slug": "new-slug"})),
+            )
+            .await;
+        assert_eq!(status, 200, "{res}");
+        let run = pull(port, &key, d, &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(d.join("posts/old-slug.json").is_file(), "{run:?}");
+        assert!(d.join("posts/new-slug.json").is_file(), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "? posts/old-slug.json: now written as posts/new-slug.json; delete the old file\n",
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+}
