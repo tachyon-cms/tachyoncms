@@ -39,6 +39,20 @@ impl Admin {
 /// The API on `pool`, migrated, served on a free loopback port until the test ends, and
 /// set up with its first Admin.
 pub async fn serve(pool: PgPool) -> (u16, Admin) {
+    // `sqlx::test` pools share one 20-connection cap across every test running at once, and
+    // each server's background work holds some, so a request could wait past its timeout.
+    // Its own pool, closed when the test's is, so the test database can still be dropped.
+    let own = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let closing = own.clone();
+    tokio::spawn(async move {
+        pool.close_event().await;
+        closing.close().await;
+    });
+    let pool = own;
     tachyon_db::MIGRATOR.run(&pool).await.unwrap();
     let app = tachyon_api::router(pool).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

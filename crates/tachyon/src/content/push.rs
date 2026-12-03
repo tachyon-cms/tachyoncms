@@ -10,8 +10,9 @@ use tachyon_core::{is_slug, normalize_date_time, richtext, slugify};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+use super::files::{self, Entry, Walk};
 use super::{Remote, Site, draft_param, front_matter};
-use crate::client::{self, Client, Failure, Fatal};
+use crate::client::{self, Client, Exit, Failure, Fatal, Method};
 
 /// What `users` (the auth collection) gets instead of a push (spec D3).
 pub const NO_USERS: &str = "users can't be pushed: passwords can't travel in files";
@@ -279,17 +280,28 @@ pub fn read_document(
     }
 }
 
-/// `s` in backticks, with control characters escaped: it comes from the file. Accents
-/// stay as written, so `café` reads as the name it is.
+/// `s` in backticks, shown as [`shown`] does: it comes from the file. Accents stay as
+/// written, so `café` reads as the name it is.
 fn q(s: &str) -> String {
-    let shown: String = s
-        .chars()
-        .map(|c| match c.is_control() {
-            true => c.escape_debug().to_string(),
-            false => c.to_string(),
-        })
-        .collect();
-    format!("`{shown}`")
+    format!("`{}`", shown(s))
+}
+
+/// `s` with its control characters (`\n`, `\u{7}`) and the format characters that reorder
+/// or hide text (bidi controls like U+202E, zero-width ones, the BOM) escaped. Every line a
+/// push prints goes through it: file names and server text are untrusted.
+pub fn shown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let format = matches!(c,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}');
+        match (c.is_control(), format) {
+            (true, _) => out.extend(c.escape_debug()),
+            (_, true) => out.extend(c.escape_unicode()),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn as_markdown(src: &str) -> Value {
@@ -579,7 +591,9 @@ pub enum Matched {
         id: Uuid,
         /// As read: `depth=0`, the draft where the key reads drafts.
         stored: Map<String, Value>,
+        #[allow(dead_code)] // --publish sends it as its precondition (step 7)
         updated_at: String,
+        #[allow(dead_code)] // --publish skips a scheduled document (step 7)
         status: String,
         /// What to say about the match, like "matched by slug; its id here is …".
         said: Option<String>,
@@ -801,7 +815,7 @@ async fn find(client: &Client, path: &str) -> Result<Option<Value>, Why> {
     match client.get_json(path).await {
         Ok(v) => Ok(Some(v)),
         Err(Failure::Status { status: 404, .. }) => Ok(None),
-        Err(e) => Err(failed(client, path, e)),
+        Err(e) => Err(failed(client, "GET", path, e)),
     }
 }
 
@@ -813,7 +827,7 @@ async fn docs(client: &Client, path: &str) -> Result<Vec<Value>, Why> {
         let mut v = client
             .get_json(&at)
             .await
-            .map_err(|e| failed(client, &at, e))?;
+            .map_err(|e| failed(client, "GET", &at, e))?;
         let Value::Array(found) = v["docs"].take() else {
             return Err(format!("GET /{} answered without docs", route(&at)).into());
         };
@@ -831,9 +845,9 @@ fn route(path: &str) -> &str {
     path.split('?').next().unwrap_or_default()
 }
 
-/// A failed GET: the run's when the server can't be reached or refused the key, else the
-/// file's, with the server's words escaped, since they're untrusted.
-fn failed(client: &Client, path: &str, e: Failure) -> Why {
+/// A failed request: the run's when the server can't be reached or refused the key, else
+/// the file's, with the server's words escaped, since they're untrusted.
+fn failed(client: &Client, method: &str, path: &str, e: Failure) -> Why {
     match e {
         Failure::Stopped(f) => Why::Stop(f),
         Failure::Status { status: 401, .. } => Why::Stop(Fatal(format!(
@@ -846,7 +860,7 @@ fn failed(client: &Client, path: &str, e: Failure) -> Why {
                 .or(body["title"].as_str())
                 .or(body.as_str());
             Why::File(format!(
-                "GET /{} answered {status}{}",
+                "{method} /{} answered {status}{}",
                 route(path),
                 why.map(|w| format!(": {}", w.escape_debug()))
                     .unwrap_or_default()
@@ -1311,6 +1325,595 @@ fn markdown(
     }
 }
 
+/// What a `.json` file's `_published` gets until `--publish` reads it.
+const PUBLISHED: &str = "`_published` is read by push --publish (step 7)";
+
+/// A 409 on a create with the file's id, where nothing else can find the document.
+const TAKEN: &str =
+    "that id is taken here (in use, trashed or deleted); give the file a new id or remove it";
+
+/// Said with a failed write that broke a link cycle (spec D6).
+const CYCLE: &str = "these files link to each other; push one without the link first";
+
+/// At most this many of one 422's errors are printed (spec D15).
+const MAX_ERRORS: usize = 20;
+
+/// What a push prints and counts (spec D15). Every line goes through [`shown`].
+#[derive(Default)]
+struct Out {
+    created: usize,
+    updated: usize,
+    unchanged: usize,
+    failed: usize,
+}
+
+impl Out {
+    /// A document line (`+ ~ =`), on stdout.
+    fn line(&self, s: &str) {
+        println!("{}", shown(s));
+    }
+
+    /// A `!` note, on stderr.
+    fn note(&self, s: &str) {
+        eprintln!("{}", shown(s));
+    }
+
+    /// `file` failed, for each of `why` (at most `MAX_ERRORS` of them).
+    fn fail(&mut self, file: &str, why: &[String]) {
+        for w in why.iter().take(MAX_ERRORS) {
+            eprintln!("{}", shown(&format!("✗ {file}: {w}")));
+        }
+        if why.len() > MAX_ERRORS {
+            let more = why.len() - MAX_ERRORS;
+            eprintln!("{}", shown(&format!("✗ {file}: and {more} more")));
+        }
+        self.failed += 1;
+    }
+}
+
+/// One write still to do: a file's document, or the links a cycle left out of its create.
+enum Job {
+    Doc(Matched),
+    /// PATCH these fields of the document with this id, made without them; then say
+    /// `said` with its `+ create` line.
+    Links {
+        id: String,
+        fields: Vec<String>,
+        said: Option<String>,
+    },
+}
+
+/// Collection and slug: how files link documents.
+type Key = (String, String);
+
+/// Pushes what `walked` found under `dir`: reads each file, matches it, resolves its links,
+/// compares it, then writes in rounds (spec D5, D6): each round writes every file whose
+/// links all exist by then, updates first (renames before the rest), then creates. A cycle
+/// among new documents is made without its links, which are PATCHed after. `dry_run` sends
+/// no write and prints the same lines.
+pub async fn run(
+    client: &Client,
+    site: &Site,
+    dir: &Path,
+    walked: Walk,
+    dry_run: bool,
+) -> Result<Exit, Fatal> {
+    let mut out = Out::default();
+    if dry_run && walked.hidden > 0 {
+        let n = walked.hidden;
+        let s = if n == 1 { "" } else { "s" };
+        out.note(&format!(
+            "! {n} hidden name{s} skipped (dot-files, _-names, node_modules)"
+        ));
+    }
+    let mut inputs = Vec::new();
+    let mut users = false;
+    for entry in walked.entries {
+        match entry {
+            Entry::Skipped { path, why } => {
+                out.note(&format!("! {}: skipped; {why}", path.display()))
+            }
+            Entry::Upload { file, .. } => out.note(&format!(
+                "! {}: skipped; uploads are pushed from step 10 on",
+                file.display()
+            )),
+            // One line for the folder, however many files it holds (spec D3).
+            Entry::Document { collection, .. } if collection == "users" => {
+                if !std::mem::replace(&mut users, true) {
+                    out.fail("users", &[NO_USERS.into()]);
+                }
+            }
+            Entry::Document { collection, path } => {
+                let file = path.to_string_lossy().into_owned();
+                let read = files::read_text(dir, &path)
+                    .map_err(|e| vec![e])
+                    .and_then(|src| read_document(site, &collection, &path, &src));
+                match read {
+                    Ok(input) if input.published.is_some() => out.fail(&file, &[PUBLISHED.into()]),
+                    Ok(input) => inputs.push(input),
+                    Err(errors) => out.fail(&file, &errors),
+                }
+            }
+        }
+    }
+
+    let matched = match_all(client, site, &inputs).await?;
+    let key = |i: &Input| {
+        (i.collection != "globals")
+            .then(|| i.slug.clone().map(|s| (i.collection.clone(), s)))
+            .flatten()
+    };
+    // Links to what this run creates or renames are let through the lookup.
+    let known: HashSet<Key> = inputs
+        .iter()
+        .zip(&matched)
+        .filter(|(_, m)| !matches!(m, Matched::Failed(_)))
+        .filter_map(|(i, _)| key(i))
+        .collect();
+    let (failures, mut ids) = resolve_refs(client, site, &mut inputs, &known).await?;
+
+    let mut jobs: Vec<(usize, Job)> = Vec::new();
+    let mut creating: HashSet<Key> = HashSet::new();
+    for (n, (m, failure)) in matched.into_iter().zip(failures).enumerate() {
+        let file = inputs[n].file.to_string_lossy().into_owned();
+        match (m, failure) {
+            (Matched::Failed(why), _) | (_, Some(why)) => out.fail(&file, &[why]),
+            (m, None) => {
+                match (&m, key(&inputs[n])) {
+                    (Matched::Create { .. }, Some(k)) => {
+                        creating.insert(k);
+                    }
+                    // A renamed document is linked by its new slug.
+                    (Matched::Existing { id, .. }, Some(k)) => {
+                        ids.entry(k).or_insert_with(|| id.to_string());
+                    }
+                    _ => {}
+                }
+                jobs.push((n, Job::Doc(m)));
+            }
+        }
+    }
+    // What this run made (with its id, unless a dry run), and what it couldn't.
+    let mut done: HashSet<Key> = HashSet::new();
+    let mut lost: HashSet<Key> = known
+        .iter()
+        .filter(|k| !creating.contains(*k) && !ids.contains_key(*k))
+        .cloned()
+        .collect();
+
+    let mut w = Writer {
+        client,
+        site,
+        dry_run,
+        out: &mut out,
+        ids: &mut ids,
+    };
+    while !jobs.is_empty() {
+        // A file linking a document that couldn't be made fails.
+        jobs.retain(|(n, _)| {
+            let input = &inputs[*n];
+            let gone: Vec<String> = input
+                .refs
+                .iter()
+                .filter(|r| lost.contains(&(r.collection.clone(), r.slug.clone())))
+                .map(|r| {
+                    format!(
+                        "{}: {} wasn't written: its file failed",
+                        r.at,
+                        q(&format!("{}/{}", r.collection, r.slug))
+                    )
+                })
+                .collect();
+            if gone.is_empty() {
+                return true;
+            }
+            w.out.fail(&input.file.to_string_lossy(), &gone);
+            if let Some(k) = key(input) {
+                lost.insert(k);
+            }
+            false
+        });
+        let waits = |n: usize| {
+            inputs[n].refs.iter().any(|r| {
+                let k = (r.collection.clone(), r.slug.clone());
+                creating.contains(&k) && !done.contains(&k)
+            })
+        };
+        let (mut ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut jobs)
+            .into_iter()
+            .partition(|(n, _)| !waits(*n));
+        jobs = waiting;
+        let mut cycle = false;
+        if ready.is_empty() {
+            // Every file left waits on a new document that waits too: a cycle.
+            let (news, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut jobs)
+                .into_iter()
+                .partition(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })));
+            if news.is_empty() {
+                for (n, _) in rest {
+                    let why = "it links a document this run didn't write".to_owned();
+                    w.out.fail(&inputs[n].file.to_string_lossy(), &[why]);
+                }
+                break;
+            }
+            jobs = rest;
+            ready = news;
+            cycle = true;
+        }
+        // Updates first, renames before the rest (so a slug they free is free for a
+        // create), then creates, then the links a cycle left out.
+        ready.sort_by_key(|(n, j)| match j {
+            Job::Doc(Matched::Existing { stored, .. }) => {
+                let r = w.site.collections.get(&inputs[*n].collection);
+                let slug = r.and_then(|r| r.schema.slug_field());
+                let renamed = slug.is_some_and(|f| {
+                    stored.get(&f.name).and_then(Value::as_str) != inputs[*n].slug.as_deref()
+                });
+                if renamed { 0 } else { 1 }
+            }
+            Job::Doc(_) => 2,
+            Job::Links { .. } => 3,
+        });
+        for (n, job) in ready {
+            let input = &mut inputs[n];
+            place(input, w.ids);
+            let k = key(input);
+            match job {
+                Job::Doc(Matched::Existing {
+                    id, stored, said, ..
+                }) => w.update(input, id, &stored, said).await?,
+                Job::Doc(Matched::Create { send_id, said }) => {
+                    match w.create(input, send_id, said, cycle && !dry_run).await? {
+                        Made::Failed => lost.extend(k),
+                        Made::Whole => done.extend(k),
+                        Made::Without { id, fields, said } => {
+                            done.extend(k);
+                            jobs.push((n, Job::Links { id, fields, said }));
+                        }
+                    }
+                }
+                Job::Doc(Matched::Failed(_)) => unreachable!("failed matches never wait"),
+                Job::Links { id, fields, said } => w.links(input, &id, &fields, said).await?,
+            }
+        }
+    }
+
+    out.line(&format!(
+        "pushed {}: {} created, {} updated, {} unchanged, {} failed",
+        out.created + out.updated + out.unchanged + out.failed,
+        out.created,
+        out.updated,
+        out.unchanged,
+        out.failed
+    ));
+    Ok(match out.failed {
+        0 => Exit::Ok,
+        _ => Exit::Failed,
+    })
+}
+
+/// Puts the id of each document this run made in place of its slug, where the file's
+/// front matter links it.
+fn place(input: &mut Input, ids: &HashMap<Key, String>) {
+    let Input { refs, fields, .. } = input;
+    for r in refs.iter().filter(|r| !r.rich) {
+        let Some(id) = ids.get(&(r.collection.clone(), r.slug.clone())) else {
+            continue;
+        };
+        if let Some(v) = value_at(fields, &r.at)
+            && v.as_str() == Some(r.slug.as_str())
+        {
+            *v = id.clone().into();
+        }
+    }
+}
+
+/// What a create left.
+enum Made {
+    Failed,
+    Whole,
+    /// Made without these fields, its links, which wait for the rest of its cycle.
+    Without {
+        id: String,
+        fields: Vec<String>,
+        said: Option<String>,
+    },
+}
+
+/// Writes one file's document at a time, and says so.
+struct Writer<'a> {
+    client: &'a Client,
+    site: &'a Site,
+    dry_run: bool,
+    out: &'a mut Out,
+    ids: &'a mut HashMap<Key, String>,
+}
+
+impl Writer<'_> {
+    fn remote(&self, input: &Input) -> &Remote {
+        let r = match input.collection.as_str() {
+            "globals" => self
+                .site
+                .globals
+                .get(input.slug.as_deref().unwrap_or_default()),
+            c => self.site.collections.get(c),
+        };
+        r.expect("read_document names only what the site has")
+    }
+
+    /// PATCHes what differs of `stored` (spec D6), or says it's unchanged.
+    async fn update(
+        &mut self,
+        input: &Input,
+        id: Uuid,
+        stored: &Map<String, Value>,
+        said: Option<String>,
+    ) -> Result<(), Fatal> {
+        let file = input.file.to_string_lossy();
+        let global = input.collection == "globals";
+        let name = name(input, &id.to_string());
+        if let Some(said) = said {
+            self.out.line(&format!("~ {name}: {said}"));
+        }
+        let r = self.remote(input);
+        let ids = &*self.ids;
+        let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
+        let diff = differing(&r.schema, stored, &input.fields, &id_of);
+        if diff.is_empty() {
+            self.out.line(&format!("= {name}"));
+            self.out.unchanged += 1;
+            return Ok(());
+        }
+        let refused = refused(r, &input.fields, &diff, "update");
+        if !refused.is_empty() {
+            self.out.fail(&file, &refused);
+            return Ok(());
+        }
+        let path = match global {
+            // A global never saved has no id: this PATCH makes it.
+            true => format!(
+                "api/globals/{}?skipUnchanged=true",
+                client::segment(&r.schema.slug)?
+            ),
+            false => format!(
+                "api/{}/{id}?skipUnchanged=true",
+                client::segment(&input.collection)?
+            ),
+        };
+        let body = Value::Object(
+            diff.iter()
+                .map(|k| (k.clone(), input.fields[k].clone()))
+                .collect(),
+        );
+        if let Err((_, why)) = self.send(Method::PATCH, &path, &body).await? {
+            self.out.fail(&file, &why);
+            return Ok(());
+        }
+        if global && id.is_nil() {
+            self.out.line(&format!("+ create {name:<28} ({file})"));
+            self.out.created += 1;
+        } else {
+            self.out
+                .line(&format!("~ update {name}: {}", diff.join(", ")));
+            self.out.updated += 1;
+        }
+        Ok(())
+    }
+
+    /// POSTs the file's document (spec D5 step 3); with `link_free`, without its links,
+    /// which a cycle makes wait.
+    async fn create(
+        &mut self,
+        input: &Input,
+        send_id: bool,
+        said: Option<String>,
+        link_free: bool,
+    ) -> Result<Made, Fatal> {
+        let file = input.file.to_string_lossy();
+        let r = self.remote(input);
+        let mut body = input.fields.clone();
+        let mut left_out = Vec::new();
+        if link_free {
+            let fields = r.schema.data();
+            body.retain(|k, _| {
+                let link = fields.iter().find(|f| &f.name == k).is_some_and(|f| {
+                    matches!(
+                        f.kind,
+                        FieldKind::RichText { .. }
+                            | FieldKind::Relationship { .. }
+                            | FieldKind::Upload { .. }
+                    )
+                }) || input.refs.iter().any(|r| r.at.split('.').next() == Some(k));
+                if link {
+                    left_out.push(k.clone());
+                }
+                !link
+            });
+        }
+        let keys: Vec<String> = input.fields.keys().cloned().collect();
+        let refused = refused(r, &input.fields, &keys, "create");
+        if !refused.is_empty() {
+            self.out.fail(&file, &refused);
+            return Ok(Made::Failed);
+        }
+        let path = format!("api/{}", client::segment(&input.collection)?);
+        let mut said = said;
+        let mut answer = Ok(Value::Null);
+        if !self.dry_run {
+            let mut sent = Value::Object(body);
+            if let (true, Some(id)) = (send_id, input.id) {
+                sent["id"] = id.to_string().into();
+            }
+            answer = self.send(Method::POST, &path, &sent).await?;
+            if send_id && matches!(answer, Err((409, _))) {
+                if r.schema.slug_field().is_none() {
+                    answer = Err((409, vec![TAKEN.into()]));
+                } else {
+                    // Next run, the slug finds it.
+                    sent.as_object_mut().map(|o| o.remove("id"));
+                    said = Some("that id is taken here".into());
+                    answer = self.send(Method::POST, &path, &sent).await?;
+                }
+            }
+        }
+        let doc = match answer {
+            Ok(doc) => doc,
+            Err((_, mut why)) => {
+                if link_free {
+                    why.push(CYCLE.into());
+                }
+                self.out.fail(&file, &why);
+                return Ok(Made::Failed);
+            }
+        };
+        let id = doc["id"].as_str().unwrap_or_default().to_owned();
+        if let Some(slug) = &input.slug
+            && !id.is_empty()
+        {
+            self.ids
+                .insert((input.collection.clone(), slug.clone()), id.clone());
+        }
+        let said = match (said, self.dry_run) {
+            (Some(s), false) => Some(format!("new id {id}; {s}")),
+            (s, _) => s,
+        };
+        if !left_out.is_empty() {
+            return Ok(Made::Without {
+                id,
+                fields: left_out,
+                said,
+            });
+        }
+        self.created(input, said);
+        Ok(Made::Whole)
+    }
+
+    /// PATCHes the links a cycle left out of the create of `id`.
+    async fn links(
+        &mut self,
+        input: &Input,
+        id: &str,
+        fields: &[String],
+        said: Option<String>,
+    ) -> Result<(), Fatal> {
+        let path = format!(
+            "api/{}/{}?skipUnchanged=true",
+            client::segment(&input.collection)?,
+            client::segment(id)?
+        );
+        let body = Value::Object(
+            fields
+                .iter()
+                .map(|k| (k.clone(), input.fields[k].clone()))
+                .collect(),
+        );
+        match self.send(Method::PATCH, &path, &body).await? {
+            Ok(_) => self.created(input, said),
+            Err((_, mut why)) => {
+                why.push(CYCLE.into());
+                self.out.fail(&input.file.to_string_lossy(), &why);
+            }
+        }
+        Ok(())
+    }
+
+    fn created(&mut self, input: &Input, said: Option<String>) {
+        let name = name(input, &input.id.map(|i| i.to_string()).unwrap_or_default());
+        let file = input.file.to_string_lossy();
+        self.out.line(&match said {
+            Some(s) => format!("+ create {name} ({s})"),
+            None => format!("+ create {name:<28} ({file})"),
+        });
+        self.out.created += 1;
+    }
+
+    /// Sends `body`: the answer, or the status and the file's failure, a 422's every error
+    /// (spec D15). A refused key or an unreachable server stops the run. Never sent on a
+    /// dry run. Never retried (spec F1).
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: &Value,
+    ) -> Result<Result<Value, (u16, Vec<String>)>, Fatal> {
+        if self.dry_run {
+            return Ok(Ok(Value::Null));
+        }
+        match self.client.send_json(method.clone(), path, body).await {
+            Ok(v) => Ok(Ok(v)),
+            Err(Failure::Status { status: 422, body }) if body["errors"].is_array() => {
+                let errors = body["errors"].as_array().into_iter().flatten();
+                let errors = errors.map(|e| {
+                    let message = e["message"].as_str().unwrap_or_default();
+                    match e["path"].as_str().unwrap_or_default() {
+                        "" => message.to_owned(),
+                        p => format!("{p}: {message}"),
+                    }
+                });
+                Ok(Err((422, errors.collect())))
+            }
+            Err(e) => {
+                let status = match &e {
+                    Failure::Status { status, .. } => *status,
+                    Failure::Stopped(_) => 0,
+                };
+                match failed(self.client, method.as_str(), path, e) {
+                    Why::Stop(f) => Err(f),
+                    Why::File(why) => Ok(Err((status, vec![why]))),
+                }
+            }
+        }
+    }
+}
+
+/// How lines name the document of `input`: by slug, else by `id`.
+fn name(input: &Input, id: &str) -> String {
+    let c = &input.collection;
+    match (&input.slug, input.id) {
+        (Some(s), _) => format!("{c}/{s}"),
+        (None, Some(i)) => format!("{c}/{i}"),
+        (None, None) => format!("{c}/{id}"),
+    }
+}
+
+/// Each of `keys` (top-level fields of `fields`), and each field set inside them, that the
+/// key's access says it can't `action` (`create` or `update`). Sent anyway, the server
+/// would refuse or drop it, and every push would see a change.
+fn refused(r: &Remote, fields: &Map<String, Value>, keys: &[String], action: &str) -> Vec<String> {
+    let Some(access) = r.access.get("fields") else {
+        return Vec::new();
+    };
+    let c = &r.schema.slug;
+    let mut out = Vec::new();
+    for k in keys {
+        let mut paths = Vec::new();
+        set_inside(fields.get(k), k, &mut paths);
+        let top = access[k.as_str()][action] != true;
+        let inner = paths
+            .iter()
+            .filter(|p| access.get(p.as_str()).is_some_and(|a| a[action] == false));
+        for p in top.then_some(k).into_iter().chain(inner) {
+            out.push(format!("this key can't {action} {} in {c}", q(p)));
+        }
+    }
+    out
+}
+
+/// The dotted paths (no row indices, as `/api/access` lists them) set inside `v`, at `at`.
+fn set_inside(v: Option<&Value>, at: &str, out: &mut Vec<String>) {
+    match v {
+        Some(Value::Object(o)) => {
+            for (k, v) in o {
+                let p = join(at, k);
+                set_inside(Some(v), &p, out);
+                out.push(p);
+            }
+        }
+        Some(Value::Array(rows)) => rows.iter().for_each(|r| set_inside(Some(r), at, out)),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1387,6 +1990,52 @@ mod tests {
 
     fn fails(collection: &str, file: &str, src: &str) -> Vec<String> {
         read(collection, file, src).expect_err("the file was let through")
+    }
+
+    #[test]
+    fn shown_escapes_control_and_bidi_characters() {
+        assert_eq!(shown("a\nb\u{7}"), "a\\nb\\u{7}");
+        assert_eq!(shown("evil\u{202e}gpj.md"), "evil\\u{202e}gpj.md");
+        assert_eq!(
+            shown("\u{200b}\u{2066}\u{feff}"),
+            "\\u{200b}\\u{2066}\\u{feff}"
+        );
+        assert_eq!(shown("café ✗ posts/a"), "café ✗ posts/a");
+    }
+
+    #[test]
+    fn fields_the_key_cant_write_are_refused() {
+        let schema = json!({"slug": "notes", "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "seo", "type": "group", "fields": [
+                {"name": "title", "type": "text"}, {"name": "note", "type": "text"}
+            ]},
+        ]});
+        let access = json!({"read": true, "fields": {
+            "title": {"read": true, "create": false, "update": true},
+            "seo": {"read": true, "create": true, "update": true},
+            "seo.title": {"read": true, "create": true, "update": false},
+            "seo.note": {"read": true, "create": true, "update": true},
+        }});
+        let r = remote(schema, access);
+        let fields = json!({"title": "A", "seo": {"title": "B"}});
+        let fields = fields.as_object().unwrap();
+        let keys = ["title".to_owned(), "seo".to_owned()];
+        assert_eq!(
+            refused(&r, fields, &keys, "create"),
+            ["this key can't create `title` in notes"]
+        );
+        assert_eq!(
+            refused(&r, fields, &keys, "update"),
+            ["this key can't update `seo.title` in notes"]
+        );
+        // Only what the file sets counts.
+        let only_note = json!({"seo": {"note": "C"}});
+        let keys = ["seo".to_owned()];
+        assert!(refused(&r, only_note.as_object().unwrap(), &keys, "update").is_empty());
+        // An access entry without field answers refuses nothing.
+        let open = remote(json!({"slug": "n", "fields": []}), json!({"read": true}));
+        assert!(refused(&open, fields, &keys, "create").is_empty());
     }
 
     #[test]

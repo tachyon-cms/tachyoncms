@@ -25,7 +25,6 @@ pub struct ClientArgs {
 pub enum Exit {
     Ok = 0,
     /// Some file failed; the rest went on.
-    #[allow(dead_code)] // push reports failed files from step 5
     Failed = 1,
     /// The run stopped.
     Stopped = 2,
@@ -210,7 +209,6 @@ impl Client {
     }
 
     /// Sends `body` as JSON. Never retried: a re-run finds what a lost request made.
-    #[allow(dead_code)] // push's creates and updates (step 5) call it
     pub async fn send_json(
         &self,
         method: Method,
@@ -735,7 +733,8 @@ mod tests {
         let (_, r) = contact(move |_| Json(access.clone()).into_response()).await;
         assert_eq!(r.unwrap()["globals"], json!({}));
 
-        // Port 1 is privileged and nothing listens there, so no other test can take it.
+        // Nothing listens on port 1 (tcpmux) on a dev or CI machine, and tests bind port 0,
+        // so no other test takes it.
         let base = server_url("http://127.0.0.1:1").unwrap();
         let msg = client(base).first_contact().await.unwrap_err().0;
         assert!(

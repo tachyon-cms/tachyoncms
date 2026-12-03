@@ -43,13 +43,18 @@ fn broken_config_dir() -> tempfile::TempDir {
 async fn access_stub() -> (u16, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
-    let app = axum::Router::new().route(
-        "/api/access",
-        axum::routing::get(move || {
-            h.fetch_add(1, Ordering::SeqCst);
-            async { Json(json!({"collections": {}, "globals": {}})) }
-        }),
-    );
+    let app = axum::Router::new()
+        .route(
+            "/api/access",
+            axum::routing::get(move || {
+                h.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({"collections": {}, "globals": {}})) }
+            }),
+        )
+        .route(
+            "/api/admin/collections",
+            axum::routing::get(|| async { Json(json!({"docs": []})) }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -154,7 +159,8 @@ fn missing_key_stops_with_2() {
 
 #[test]
 fn a_server_nobody_answers_stops_with_2() {
-    // Port 1 is privileged and nothing listens there, so no other test can take it.
+    // Nothing listens on port 1 (tcpmux) on a dev or CI machine, and tests bind port 0, so
+    // no other test takes it.
     let dir = broken_config_dir();
     let out = tachyon(dir.path())
         .args(["content", "push", "."])
@@ -176,9 +182,9 @@ fn a_file_for_a_folder_stops_with_2() {
     stopped(&out, "tachyon.toml isn't a folder");
 }
 
-/// The stub pushes nothing yet, so help doesn't offer it.
+/// `content` pushes now, so help offers it, as a command line of its own.
 #[test]
-fn help_leaves_out_the_stub_content_command() {
+fn help_lists_the_content_command() {
     let dir = tempfile::tempdir().unwrap();
     let out = tachyon(dir.path()).arg("--help").output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -188,7 +194,7 @@ fn help_leaves_out_the_stub_content_command() {
         "{stdout}"
     );
     assert!(
-        !stdout.lines().any(|l| l.starts_with("  content")),
+        stdout.lines().any(|l| l.starts_with("  content ")),
         "{stdout}"
     );
 }

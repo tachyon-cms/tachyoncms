@@ -1,12 +1,11 @@
 //! `tachyon content`: a folder of Markdown and JSON files, kept on a server.
 
-#[allow(dead_code)] // push walks the folder from step 5 on
+#[allow(dead_code)] // `open_local` reads images, which arrive in step 10
 pub mod files;
-#[allow(dead_code)] // push reads files from step 5 on
+#[allow(dead_code)] // its writer is for pull (step 11)
 pub mod front_matter;
 #[cfg(test)]
 mod front_matter_fuzz;
-#[allow(dead_code)] // push writes documents with it once it sends them (task 5.5)
 pub mod push;
 
 use std::collections::BTreeMap;
@@ -20,7 +19,6 @@ use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal};
 
 /// `tachyon content push`.
 #[derive(clap::Args)]
-#[allow(dead_code)] // the flags are read once push sends documents (step 5 on)
 pub struct PushArgs {
     /// The folder to push: one subfolder per collection.
     pub dir: PathBuf,
@@ -40,29 +38,47 @@ pub struct PushArgs {
     pub upload_to: Option<String>,
 }
 
-/// Pushes `args.dir`. For now it only checks the folder, the key and the server.
+/// Pushes `args.dir`: walk, read, match, resolve, compare, then write in rounds (spec D5,
+/// D6, D15). Exit 0 when every file went, 1 when some failed, 2 when the run stopped.
 pub async fn push(args: PushArgs) -> Exit {
-    match check(&args).await {
-        Ok(()) => Exit::Ok,
+    match run(&args).await {
+        Ok(exit) => exit,
         Err(Fatal(why)) => {
-            eprintln!("{why}");
+            eprintln!("{}", push::shown(&why));
             Exit::Stopped
         }
     }
 }
 
-async fn check(args: &PushArgs) -> Result<(), Fatal> {
+async fn run(args: &PushArgs) -> Result<Exit, Fatal> {
     if !args.dir.is_dir() {
         return Err(Fatal(format!("{} isn't a folder", args.dir.display())));
     }
+    // A misspelt name would push nothing and say nothing.
+    for c in &args.collections {
+        let folder = std::fs::symlink_metadata(args.dir.join(c));
+        if !folder.is_ok_and(|m| m.is_dir()) {
+            return Err(Fatal(format!(
+                "--collection {c}: there's no folder {c} in {}",
+                args.dir.display()
+            )));
+        }
+    }
     let key = std::env::var("TACHYON_API_KEY").ok();
     let (server, key) = client::key_and_server(&args.client, key)?;
-    client::connect(server, &key)?.first_contact().await?;
-    Ok(())
+    let client = client::connect(server, &key)?;
+    let access = client.first_contact().await?;
+    let site = load_site(&client, access).await?;
+    let is_upload = |c: &str| {
+        site.collections
+            .get(c)
+            .is_some_and(|r| r.schema.upload.is_some())
+    };
+    let walked = files::walk(&args.dir, &args.collections, &is_upload)?;
+    push::run(&client, &site, &args.dir, walked, args.dry_run).await
 }
 
 /// A collection or global the key can see.
-#[allow(dead_code)] // push matches and writes documents by it (step 5 on)
 pub struct Remote {
     pub schema: CollectionSchema,
     /// The collection has drafts and the key may read them (`readDrafts` isn't false).
@@ -72,7 +88,6 @@ pub struct Remote {
 }
 
 /// What the key sees on the server.
-#[allow(dead_code)] // push matches and writes documents by it (step 5 on)
 pub struct Site {
     pub collections: BTreeMap<String, Remote>,
     pub globals: BTreeMap<String, Remote>,
@@ -81,7 +96,6 @@ pub struct Site {
 }
 
 /// The schemas of every collection and global in `access` (the key's `/api/access`).
-#[allow(dead_code)] // push calls it (step 5 on)
 pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
     let list = client
         .get_json("api/admin/collections")
@@ -144,7 +158,6 @@ pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
 
 /// The query a read of `r` adds: `&draft=true` only where it has drafts the key may read,
 /// since `draft=true` on a collection without drafts is a 400 (spec s4).
-#[allow(dead_code)] // push's reads call it (step 5 on)
 pub fn draft_param(r: &Remote) -> &'static str {
     if r.drafts { "&draft=true" } else { "" }
 }
