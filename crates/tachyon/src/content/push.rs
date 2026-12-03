@@ -56,7 +56,7 @@ pub struct Input {
 
 const STATUS: &str = "status is set by publishing; rename the field";
 
-const LOCAL_FILES: &str = "local files are uploaded from step 10 on";
+const LOCAL_FILES: &str = "local files are uploaded in a later release";
 
 /// Reads a scalar as the string written, for the CLI's own keys and `id`.
 const TEXT: FieldKind = FieldKind::Slug { from: None };
@@ -736,7 +736,7 @@ async fn match_one(client: &Client, site: &Site, input: &Input) -> Result<Matche
     }
 
     if r.schema.upload.is_some() {
-        return Err(format!("{c} holds uploads, matched by their file from step 10 on").into());
+        return Err(format!("{c} holds uploads, which push matches in a later release").into());
     }
     let Some(field) = r.schema.slug_field() else {
         return match (input.id, site.allow_id_on_create) {
@@ -1316,7 +1316,7 @@ fn markdown(
 }
 
 /// What a `.json` file's `_published` gets until `--publish` reads it.
-const PUBLISHED: &str = "`_published` is read by push --publish (step 7)";
+const PUBLISHED: &str = "`_published` is read in a later release; push writes drafts";
 
 /// A 409 on a create with the file's id, where nothing else can find the document.
 const TAKEN: &str =
@@ -1404,7 +1404,7 @@ pub async fn run(
                 out.note(&format!("! {}: skipped; {why}", path.display()))
             }
             Entry::Upload { file, .. } => out.note(&format!(
-                "! {}: skipped; uploads are pushed from step 10 on",
+                "! {}: skipped; uploads are pushed in a later release",
                 file.display()
             )),
             // One line for the folder, however many files it holds (spec D3).
@@ -2401,7 +2401,7 @@ mod tests {
             ),
             (
                 "cover: ./img/cover.png",
-                "cover: local files are uploaded from step 10 on",
+                "cover: local files are uploaded in a later release",
             ),
             (
                 "cover: https://x.test/a.png",

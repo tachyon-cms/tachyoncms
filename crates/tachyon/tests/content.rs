@@ -427,8 +427,9 @@ async fn published_copies_wait_for_publish(pool: PgPool) {
     let run = push(port, &key, dir.path(), &[]).await;
     assert_eq!(run.code, Some(1), "{run:?}");
     assert!(
-        run.stderr
-            .contains("✗ posts/intro.json: `_published` is read by push --publish (step 7)"),
+        run.stderr.contains(
+            "✗ posts/intro.json: `_published` is read in a later release; push writes drafts"
+        ),
         "{run:?}"
     );
     assert_eq!(writes(&pool).await, before);
