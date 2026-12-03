@@ -38,6 +38,15 @@ const TEXT: FieldKind = FieldKind::Text {
     max_rows: None,
 };
 
+const NUMBER: FieldKind = FieldKind::Number {
+    min: None,
+    max: None,
+    integer: false,
+    has_many: false,
+    min_rows: None,
+    max_rows: None,
+};
+
 const NON_FINITE: &str = "JSON can't hold infinity or NaN";
 
 /// Cuts `src` into front matter and body. Front matter is there only when line 1 is
@@ -74,6 +83,58 @@ pub fn split(src: &str) -> Result<Split<'_>, String> {
         at += l.len();
     }
     Err("front matter has no closing `---`".into())
+}
+
+/// Front matter for `fields`, in their order, between `---` fences. `split` and `typed`
+/// read each value back as it is here, whatever the field's kind (spec D4).
+pub fn write(fields: &[(&str, &Value)]) -> String {
+    let map = Out::Map(fields.iter().map(|(k, v)| (*k, Out::Value(v))).collect());
+    format!("---\n{}---\n", yaml(&map))
+}
+
+/// What `write` serializes: values in the given key order, each string checked.
+enum Out<'a> {
+    Map(Vec<(&'a str, Out<'a>)>),
+    Value(&'a Value),
+    /// A string as serde-saphyr would write it, unchecked.
+    Str(&'a str),
+}
+
+impl serde::Serialize for Out<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Out::Map(map) => s.collect_map(map.iter().map(|(k, v)| (k, v))),
+            Out::Value(Value::String(t)) if !reads_back(t) => {
+                serde_saphyr::DoubleQuoted(t).serialize(s)
+            }
+            Out::Value(Value::String(t)) => s.serialize_str(t),
+            Out::Str(t) => s.serialize_str(t),
+            Out::Value(Value::Array(items)) => s.collect_seq(items.iter().map(Out::Value)),
+            Out::Value(Value::Object(map)) => {
+                s.collect_map(map.iter().map(|(k, v)| (k, Out::Value(v))))
+            }
+            Out::Value(v) => v.serialize(s),
+        }
+    }
+}
+
+fn yaml(out: &Out) -> String {
+    serde_saphyr::to_string(out).expect("JSON values serialize to YAML")
+}
+
+/// Whether serde-saphyr's own choice for `t` reads back as `t` in a field of any kind;
+/// when it doesn't, `write` double-quotes it.
+fn reads_back(t: &str) -> bool {
+    let value = Value::String(t.into());
+    let src = format!("---\n{}---\n", yaml(&Out::Map(vec![("x", Out::Str(t))])));
+    // a field's kind changes only how a plain scalar reads: as text, number or json
+    let kinds = [TEXT, NUMBER, FieldKind::Json];
+    match split(&src).map(|s| s.front) {
+        Ok(Some(front)) if front.len() == 1 => kinds
+            .iter()
+            .all(|k| typed(&front[0].1, k).as_ref() == Ok(&value)),
+        _ => false,
+    }
 }
 
 fn parse(yaml: &str) -> Result<Vec<(String, Fm)>, String> {
@@ -386,6 +447,36 @@ mod tests {
             text: t.into(),
             quoted: false,
         }
+    }
+
+    #[test]
+    fn strings_that_look_like_other_types_are_quoted() {
+        for s in [
+            "no",
+            "010",
+            "~",
+            "true",
+            "2026-10-28",
+            "1_000",
+            "+0x1",
+            "null",
+            "",
+        ] {
+            let v = json!(s);
+            let src = write(&[("x", &v)]);
+            let front = split(&src).unwrap().front.unwrap();
+            assert!(
+                matches!(&front[0].1, Fm::Scalar { quoted: true, .. }),
+                "{s}: {src}"
+            );
+            for k in [text(), number(), FieldKind::Json] {
+                assert_eq!(typed(&front[0].1, &k), Ok(v.clone()), "{s}: {src}");
+            }
+        }
+        assert_eq!(
+            write(&[("title", &json!("Hello world")), ("count", &json!(10))]),
+            "---\ntitle: Hello world\ncount: 10\n---\n"
+        );
     }
 
     #[test]

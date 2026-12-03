@@ -2,6 +2,8 @@
 
 #[allow(dead_code)] // push reads files from step 5 on
 pub mod front_matter;
+#[cfg(test)]
+mod front_matter_fuzz;
 
 use std::path::PathBuf;
 
