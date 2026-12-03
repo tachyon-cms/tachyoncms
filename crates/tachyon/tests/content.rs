@@ -873,6 +873,41 @@ async fn a_rename_and_a_new_document_linking_each_other_converge(pool: PgPool) {
     admin.close().await;
 }
 
+/// A rename whose relationship links the new document taking its old slug: the rename
+/// goes first without the link, the new document follows, then the link.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rename_whose_relationship_links_the_create_at_its_old_slug_converges(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "parts/ann.md", "---\ntitle: Ann\n---\n");
+    assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+    let old = by_slug(&admin, "parts", "ann").await;
+    let old_id = old["id"].as_str().unwrap();
+
+    put(
+        dir.path(),
+        "parts/anna.md",
+        &format!("---\nid: {old_id}\ntitle: Ann\nnext: ann\n---\n"),
+    );
+    put(dir.path(), "parts/ann.md", "---\ntitle: New\n---\n");
+    let run = push(port, &key, dir.path(), &[]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let new = by_slug(&admin, "parts", "ann").await;
+    assert_eq!(new["title"], "New");
+    let anna = by_slug(&admin, "parts", "anna").await;
+    assert_eq!(anna["id"], old["id"]);
+    assert_eq!(anna["next"], new["id"]);
+
+    let before = writes(&pool).await;
+    let again = push(port, &key, dir.path(), &[]).await;
+    assert!(
+        again.stdout.ends_with("2 unchanged, 0 failed\n"),
+        "{again:?}"
+    );
+    assert_eq!(writes(&pool).await, before);
+    admin.close().await;
+}
+
 /// A stand-in that takes ids on create but finds every one taken: what it was sent.
 async fn taken_stub() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
     use axum::{body::Body, extract::Request, http::StatusCode, response::IntoResponse};

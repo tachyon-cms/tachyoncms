@@ -350,14 +350,14 @@ pub async fn run(
                 Job::Doc(Matched::Existing {
                     id, stored, said, ..
                 }) => {
-                    // Renames linking each other, or a new document that links back: rich
-                    // text naming a slug not given or made yet is written after.
+                    // Renames linking each other, or a new document that waits on this one:
+                    // rich text naming a slug not given yet, and any link to a document not
+                    // made yet, are written after, in a PATCH of just those fields.
                     let hold: HashSet<&str> = match cycle {
                         true => (input.refs.iter())
                             .filter(|r| {
                                 let to = (r.collection.clone(), r.slug.clone());
-                                r.rich
-                                    && (renaming.contains(&to) || creating.contains(&to))
+                                ((r.rich && renaming.contains(&to)) || creating.contains(&to))
                                     && !done.contains(&to)
                                     && k.as_ref() != Some(&to)
                             })
