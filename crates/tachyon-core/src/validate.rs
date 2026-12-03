@@ -961,10 +961,18 @@ fn keep_or_give_id(obj: &mut Map<String, Value>) {
 /// block inserted first takes the old first block's id. A sent `id` is kept; a row past
 /// the stored list gets none here, and validation gives it a new one.
 pub fn adopt_ids(fields: &[Field], input: &mut Map<String, Value>, stored: &Map<String, Value>) {
-    fn adopt(obj: &mut Map<String, Value>, old: &Map<String, Value>) {
+    use std::collections::HashSet;
+    /// An `id` as validation compares them: a UUID, whatever its case.
+    fn uuid(obj: &Map<String, Value>) -> Option<Uuid> {
+        Uuid::try_parse(obj.get("id")?.as_str()?).ok()
+    }
+    /// `sent`: the ids the client sent in the list, which an adopted one must not repeat,
+    /// or validation would find it used twice.
+    fn adopt(obj: &mut Map<String, Value>, old: &Map<String, Value>, sent: &HashSet<Uuid>) {
         // As `keep_or_give_id` reads it: an `id` that isn't a string is none.
         if !matches!(obj.get("id"), Some(Value::String(_)))
-            && let Some(id) = old.get("id")
+            && let Some(id @ Value::String(_)) = old.get("id")
+            && uuid(old).is_none_or(|u| !sent.contains(&u))
         {
             obj.insert("id".into(), id.clone());
         }
@@ -983,9 +991,14 @@ pub fn adopt_ids(fields: &[Field], input: &mut Map<String, Value>, stored: &Map<
                     Value::Array(rows),
                     Value::Array(olds),
                 ) => {
+                    let sent: HashSet<Uuid> = rows
+                        .iter()
+                        .filter_map(Value::as_object)
+                        .filter_map(uuid)
+                        .collect();
                     for (row, old) in rows.iter_mut().zip(olds) {
                         if let (Value::Object(row), Value::Object(old)) = (row, old) {
-                            adopt(row, old);
+                            adopt(row, old, &sent);
                             walk(row_fields(kind, row), row, old);
                         }
                     }
@@ -997,11 +1010,19 @@ pub fn adopt_ids(fields: &[Field], input: &mut Map<String, Value>, stored: &Map<
                             _ => None,
                         },
                     );
+                    // Validation finds a block ID used twice anywhere in the doc.
+                    let sent: HashSet<Uuid> = crate::richtext::items(text)
+                        .into_iter()
+                        .filter_map(|(_, item)| match item {
+                            crate::richtext::Item::Block(attrs) => uuid(attrs),
+                            _ => None,
+                        })
+                        .collect();
                     crate::richtext::each_item_mut(text, &mut |_, item| {
                         if let crate::richtext::ItemMut::Block(attrs) = item
                             && let Some(old) = olds.next()
                         {
-                            adopt(attrs, old);
+                            adopt(attrs, old, &sent);
                             let fields = node_fields(kind, attrs);
                             if let (Some(Value::Object(inner)), Some(Value::Object(old))) =
                                 (attrs.get_mut("fields"), old.get("fields"))
@@ -3340,6 +3361,126 @@ mod tests {
                 sent, stored,
                 "the node and the rows in its fields adopt theirs"
             );
+        }
+
+        const A: &str = "0199d5c4-0000-7000-8000-0000000000aa";
+        const B: &str = "0199d5c4-0000-7000-8000-0000000000bb";
+
+        fn obj(v: Value) -> Map<String, Value> {
+            let Value::Object(m) = v else {
+                panic!("object")
+            };
+            m
+        }
+
+        #[test]
+        fn an_id_sent_later_in_the_list_is_not_adopted_twice() {
+            let f = block_fields();
+            let stored = obj(json!({"layout": [{"id": A, "blockType": "hero", "heading": "A"}]}));
+            let mut sent = obj(json!({"layout": [
+                {"blockType": "quote"},
+                {"id": A.to_uppercase(), "blockType": "hero", "heading": "A"}
+            ]}));
+            adopt_ids(&f, &mut sent, &stored);
+            let rows = sent["layout"].as_array().unwrap();
+            assert!(
+                rows[0].get("id").is_none(),
+                "compared as UUIDs, whatever the case"
+            );
+            assert_eq!(rows[1]["id"], A.to_uppercase());
+            ok(&f, Value::Object(sent));
+        }
+
+        #[test]
+        fn a_block_node_id_sent_anywhere_in_the_doc_is_not_adopted_twice() {
+            let f = fields(json!([{"name": "body", "type": "richText", "blocks": [
+                {"slug": "note", "fields": []}
+            ]}]));
+            let block = |id: Option<&str>| match id {
+                Some(id) => json!({"type": "block", "attrs":
+                    {"id": id, "blockType": "note", "fields": {}}}),
+                None => json!({"type": "block", "attrs": {"blockType": "note", "fields": {}}}),
+            };
+            let stored = obj(json!({"body": {"type": "doc", "content": [block(Some(A))]}}));
+            let mut sent = obj(json!({"body": {"type": "doc", "content": [
+                block(None),
+                {"type": "blockquote", "content": [block(Some(A))]}
+            ]}}));
+            adopt_ids(&f, &mut sent, &stored);
+            assert!(sent["body"]["content"][0]["attrs"].get("id").is_none());
+            assert_eq!(sent["body"]["content"][1]["content"][0]["attrs"]["id"], A);
+            ok(&f, Value::Object(sent));
+        }
+
+        #[test]
+        fn block_rows_nested_in_block_rows_adopt_ids() {
+            let f = fields(json!([{"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "section", "fields": [{"name": "inner", "type": "blocks", "blocks": [
+                    {"slug": "hero", "fields": [{"name": "heading", "type": "text"}]}
+                ]}]}
+            ]}]));
+            let stored = obj(
+                json!({"layout": [{"id": A, "blockType": "section", "inner": [
+                    {"id": B, "blockType": "hero", "heading": "x"}
+                ]}]}),
+            );
+            let mut sent = obj(json!({"layout": [{"blockType": "section", "inner": [
+                {"blockType": "hero", "heading": "x"}
+            ]}]}));
+            adopt_ids(&f, &mut sent, &stored);
+            assert_eq!(sent, stored);
+        }
+
+        #[test]
+        fn rows_in_a_named_tab_adopt_ids() {
+            let f = fields(
+                json!([{"type": "tabs", "tabs": [{"name": "seo", "label": "SEO",
+                "fields": [{"name": "rows", "type": "array", "fields": [
+                    {"name": "x", "type": "number"}
+                ]}]}]}]),
+            );
+            let stored = obj(json!({"seo": {"rows": [{"id": A, "x": 1}]}}));
+            let mut sent = obj(json!({"seo": {"rows": [{"x": 1}]}}));
+            adopt_ids(&f, &mut sent, &stored);
+            assert_eq!(sent, stored);
+        }
+
+        #[test]
+        fn upload_nodes_take_no_position_and_nested_block_nodes_count() {
+            let f = fields(json!([{"name": "body", "type": "richText", "blocks": [
+                {"slug": "note", "fields": []}
+            ]}]));
+            let upload = json!({"type": "upload", "attrs": {"relationTo": "media", "value": B}});
+            let doc = |a: Value, b: Value| {
+                json!({"body": {"type": "doc", "content": [
+                    {"type": "blockquote", "content": [{"type": "block", "attrs": a}]},
+                    upload,
+                    {"type": "blockquote", "content": [
+                        {"type": "blockquote", "content": [{"type": "block", "attrs": b}]}
+                    ]}
+                ]}})
+            };
+            let note = |id: Option<&str>| match id {
+                Some(id) => json!({"id": id, "blockType": "note", "fields": {}}),
+                None => json!({"blockType": "note", "fields": {}}),
+            };
+            let stored = obj(json!({"body": {"type": "doc", "content": [
+                upload,
+                {"type": "block", "attrs": note(Some(A))},
+                {"type": "block", "attrs": note(Some(B))}
+            ]}}));
+            let mut sent = obj(doc(note(None), note(None)));
+            adopt_ids(&f, &mut sent, &stored);
+            assert_eq!(sent, obj(doc(note(Some(A)), note(Some(B)))));
+        }
+
+        #[test]
+        fn a_stored_id_that_is_not_a_string_is_not_copied() {
+            let f = fields(json!([{"name": "rows", "type": "array", "fields": []}]));
+            let stored = obj(json!({"rows": [{"id": 7}]}));
+            let mut sent = obj(json!({"rows": [{}]}));
+            adopt_ids(&f, &mut sent, &stored);
+            assert_eq!(sent["rows"], json!([{}]));
         }
 
         #[test]
