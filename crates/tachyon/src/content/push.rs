@@ -1466,6 +1466,8 @@ pub async fn run(
 
     let mut jobs: Vec<(usize, Job)> = Vec::new();
     let mut creating: HashSet<Key> = HashSet::new();
+    // Slugs a rename here takes from another document: why a link by one fails.
+    let mut twice: HashMap<Key, String> = HashMap::new();
     for (n, (m, failure)) in matched.into_iter().zip(failures).enumerate() {
         let file = inputs[n].file.to_string_lossy().into_owned();
         match (m, failure) {
@@ -1475,9 +1477,22 @@ pub async fn run(
                     (Matched::Create { .. }, Some(k)) => {
                         creating.insert(k);
                     }
-                    // A renamed document is linked by its new slug.
+                    // A renamed document is linked by its new slug, unless another
+                    // document here still holds it: then a link by it could mean either.
                     (Matched::Existing { id, .. }, Some(k)) => {
-                        ids.entry(k).or_insert_with(|| id.to_string());
+                        let id = id.to_string();
+                        match ids.get(&k) {
+                            Some(other) if *other != id => {
+                                let why = format!(
+                                    "{} names two documents: {other} here, and {id}, which {file} renames to it",
+                                    q(&format!("{}/{}", k.0, k.1))
+                                );
+                                twice.insert(k, why);
+                            }
+                            _ => {
+                                ids.insert(k, id);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1501,19 +1516,32 @@ pub async fn run(
         ids: &mut ids,
     };
     while !jobs.is_empty() {
-        // A file linking a document that couldn't be made fails.
-        jobs.retain(|(n, _)| {
+        // A file linking a document that couldn't be made, or by a slug that names two,
+        // fails.
+        jobs.retain(|(n, job)| {
             let input = &inputs[*n];
+            // Made without its links, which wait for this one: the next push adds them.
+            let left = match job {
+                Job::Links { id, .. } => format!(
+                    "; {} is on the server without its links, and the next push adds them",
+                    name(input, id)
+                ),
+                Job::Doc(_) => String::new(),
+            };
             let gone: Vec<String> = input
                 .refs
                 .iter()
-                .filter(|r| lost.contains(&(r.collection.clone(), r.slug.clone())))
-                .map(|r| {
-                    format!(
-                        "{}: {} wasn't written: its file failed",
-                        r.at,
-                        q(&format!("{}/{}", r.collection, r.slug))
-                    )
+                .filter_map(|r| {
+                    let k = (r.collection.clone(), r.slug.clone());
+                    let named = q(&format!("{}/{}", r.collection, r.slug));
+                    match (twice.get(&k), lost.contains(&k)) {
+                        (Some(why), _) => Some(format!("{}: {why}", r.at)),
+                        (None, true) => Some(format!(
+                            "{}: {named} wasn't written: its file failed{left}",
+                            r.at
+                        )),
+                        (None, false) => None,
+                    }
                 })
                 .collect();
             if gone.is_empty() {
@@ -1537,10 +1565,34 @@ pub async fn run(
         jobs = waiting;
         let mut cycle = false;
         if ready.is_empty() {
-            // Every file left waits on a new document that waits too: a cycle.
+            // Every file left waits on a new document that waits too. Those on a cycle are
+            // made without their links; a file that only links into one waits for it.
+            let creates: HashMap<Key, usize> = jobs
+                .iter()
+                .filter(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })))
+                .filter_map(|(n, _)| Some((key(&inputs[*n])?, *n)))
+                .collect();
+            let waits_on = |n: usize| -> Vec<usize> {
+                let refs = inputs[n].refs.iter();
+                refs.filter_map(|r| creates.get(&(r.collection.clone(), r.slug.clone())))
+                    .copied()
+                    .collect()
+            };
+            let on_cycle = |start: usize| {
+                let (mut seen, mut stack) = (HashSet::new(), waits_on(start));
+                while let Some(n) = stack.pop() {
+                    if n == start {
+                        return true;
+                    }
+                    if seen.insert(n) {
+                        stack.extend(waits_on(n));
+                    }
+                }
+                false
+            };
             let (news, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut jobs)
                 .into_iter()
-                .partition(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })));
+                .partition(|(n, j)| matches!(j, Job::Doc(Matched::Create { .. })) && on_cycle(*n));
             if news.is_empty() {
                 for (n, _) in rest {
                     let why = "it links a document this run didn't write".to_owned();
@@ -1808,6 +1860,11 @@ impl Writer<'_> {
         fields: &[String],
         said: Option<String>,
     ) -> Result<(), Fatal> {
+        let refused = refused(self.remote(input), &input.fields, fields, "update");
+        if !refused.is_empty() {
+            self.out.fail(&input.file.to_string_lossy(), &refused);
+            return Ok(());
+        }
         let path = format!(
             "api/{}/{}?skipUnchanged=true",
             client::segment(&input.collection)?,
