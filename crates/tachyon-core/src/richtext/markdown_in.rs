@@ -194,7 +194,7 @@ fn join(path: &str, rest: &str) -> String {
 /// it. Of a block or upload node, only its own rich text fields are followed (and nodes in
 /// those), not rich text inside its groups or lists. `kind` is the text's field; a json
 /// value shaped like rich text is data, never walked (W1-R44).
-fn each_node_at(
+pub(super) fn each_node_at(
     node: &mut Value,
     kind: &FieldKind,
     path: &str,
