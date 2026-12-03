@@ -107,8 +107,12 @@ pub fn read_text(dir: &Path, rel: &Path) -> Result<String, String> {
 /// the Markdown file's folder `from` (relative to `dir`). The path is resolved by hand before
 /// anything is read: it must stay under `dir` and pass the walk's hidden-name rule, then
 /// [`open_inside`] refuses any symlink on the way (spec D7, D14). Returns the path relative
-/// to `dir`.
-pub fn open_local(dir: &Path, from: &Path, raw: &str) -> Result<(PathBuf, File), String> {
+/// to `dir`, and the opened file with its own metadata.
+pub fn open_local(
+    dir: &Path,
+    from: &Path,
+    raw: &str,
+) -> Result<(PathBuf, File, fs::Metadata), String> {
     if raw.is_empty() {
         return Err("an image path can't be empty".into());
     }
@@ -151,8 +155,8 @@ pub fn open_local(dir: &Path, from: &Path, raw: &str) -> Result<(PathBuf, File),
         }
         rel.push(name);
     }
-    let (file, _) = open_checked(dir, &rel, raw, &format!("{raw} is a symlink"))?;
-    Ok((rel, file))
+    let (file, meta) = open_checked(dir, &rel, raw, &format!("{raw} is a symlink"))?;
+    Ok((rel, file, meta))
 }
 
 /// `%XX` to its byte; a `%` not followed by two hex digits stays as it is.
@@ -220,20 +224,40 @@ fn open_checked(
 
 /// `O_NONBLOCK`, so a FIFO swapped in after the check can't hang the open; it doesn't change
 /// reads of a regular file. Written out per platform, since `libc` is off limits.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-const O_NONBLOCK: i32 = 0o4000;
 #[cfg(target_os = "macos")]
 const O_NONBLOCK: i32 = 0x4;
-#[cfg(not(any(
-    target_os = "macos",
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
+// Linux's generic value; mips and sparc use their own (alpha and parisc do too, but
+// Rust has no target for either).
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "mips32r6",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "sparc64",
+    ))
+))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "mips32r6",
+        target_arch = "mips64r6"
     )
-)))]
+))]
+const O_NONBLOCK: i32 = 0x80;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const O_NONBLOCK: i32 = 0x4000;
+// Unknown here: 0 gives up the FIFO-swap protection, so a FIFO swapped in between the
+// check and the open can hang the run. Linux and macOS are the release targets.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const O_NONBLOCK: i32 = 0;
 
 fn open_nonblocking(path: &Path) -> std::io::Result<File> {
@@ -339,10 +363,13 @@ impl Walker<'_> {
 /// Dot-names and `_`-names, and `node_modules` (any case) below the first segment (spec D3).
 fn hidden(name: &OsStr, below_top: bool) -> bool {
     let b = name.as_bytes();
-    // Any case: on a case-insensitive filesystem `Node_Modules` is the same folder.
-    b.starts_with(b".")
-        || b.starts_with(b"_")
-        || (below_top && b.eq_ignore_ascii_case(b"node_modules"))
+    // Any case, by Unicode's rules: on a case-insensitive filesystem `Node_Modules` is the
+    // same folder, and on APFS so is `node_moduleſ` (U+017F). Nothing folds onto `.` or `_`.
+    let node_modules = match name.to_str() {
+        Some(n) => n.to_uppercase() == "NODE_MODULES",
+        None => b.eq_ignore_ascii_case(b"node_modules"),
+    };
+    b.starts_with(b".") || b.starts_with(b"_") || (below_top && node_modules)
 }
 
 /// The folder's entries by name, each typed from the entry itself, never through a link.
@@ -436,6 +463,8 @@ mod tests {
         let w = run(t.path());
         assert_eq!(w.entries, [doc("node_modules", "node_modules/a.md")]);
         assert_eq!(w.hidden, 4);
+        assert!(hidden(OsStr::new("node_moduleſ"), true));
+        assert!(!hidden(OsStr::new("node_moduleſ"), false));
     }
 
     #[test]
@@ -729,9 +758,11 @@ mod tests {
         }
 
         fn open(dir: &Path, raw: &str) -> Result<(PathBuf, String), String> {
-            let (path, mut file) = open_local(dir, Path::new("posts"), raw)?;
+            let (path, mut file, meta) = open_local(dir, Path::new("posts"), raw)?;
             let mut body = String::new();
             file.read_to_string(&mut body).unwrap();
+            // the metadata is the opened file's, so a size cap can trust it
+            assert_eq!(meta.len(), body.len() as u64);
             Ok((path, body))
         }
 
@@ -867,6 +898,11 @@ mod tests {
                 open(t.path(), "Node_Modules/a.png").unwrap_err(),
                 format!("`Node_Modules` {HIDDEN}")
             );
+            // `ſ` (U+017F) folds to `s` on APFS, so this is `node_modules` there.
+            assert_eq!(
+                open(t.path(), "node_module%C5%BF/a.png").unwrap_err(),
+                format!("`node_moduleſ` {HIDDEN}")
+            );
             // The walk's rule: `node_modules` at the top is a collection's folder.
             assert_eq!(
                 open(t.path(), "../node_modules/a.png").unwrap().0,
@@ -903,6 +939,19 @@ mod tests {
                 open(t.path(), "pipe.png").unwrap_err(),
                 "pipe.png isn't a file"
             );
+            // a NUL or a byte that isn't UTF-8, from percent-encoding
+            for raw in ["a%00.png", "img/%00/a.png"] {
+                assert_eq!(
+                    open(t.path(), raw).unwrap_err(),
+                    format!("{raw}: file name contained an unexpected NUL byte")
+                );
+            }
+            for raw in ["%ff.png", "img%2f%ff"] {
+                assert_eq!(
+                    open(t.path(), raw).unwrap_err(),
+                    format!("{raw} doesn't exist")
+                );
+            }
             for raw in ["nope.png", "img/a.png/x.png", "nope/x.png"] {
                 assert_eq!(
                     open(t.path(), raw).unwrap_err(),
