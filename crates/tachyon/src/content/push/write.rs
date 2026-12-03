@@ -24,8 +24,9 @@ pub(super) struct Out {
     failed: usize,
     /// Written but not published with `--publish`, skipped or failed.
     unpublished: usize,
-    /// A publish failed (`✗`), which, unlike a skip, makes the exit code 1.
-    refused: bool,
+    /// Written but not published with `--publish`, refused (`✗`): unlike a skip, that
+    /// makes the exit code 1.
+    publish_failed: usize,
 }
 
 impl Out {
@@ -410,10 +411,14 @@ pub async fn run(
                     if let Made::Whole(answer) = &made {
                         // Not written, it's as D6 read it.
                         let at = answer["updatedAt"].as_str().unwrap_or(&updated_at);
+                        let was = match answer.is_null() {
+                            true => stored.get("publishedAt").unwrap_or(&Value::Null),
+                            false => &answer["publishedAt"],
+                        };
                         // A global never saved was made by this PATCH.
                         let new = id.is_nil();
                         let id = answer["id"].as_str().map_or(id.to_string(), str::to_owned);
-                        w.publish(input, &id, at, new).await?;
+                        w.publish(input, &id, at, was, new).await?;
                     }
                     if let Some(k) = k.filter(|k| renaming.contains(k)) {
                         match made {
@@ -428,8 +433,8 @@ pub async fn run(
                         Made::Whole(doc) => {
                             done.extend(k);
                             let (id, at) = (doc["id"].as_str(), doc["updatedAt"].as_str());
-                            w.publish(input, id.unwrap_or_default(), at.unwrap_or_default(), true)
-                                .await?;
+                            let (id, at) = (id.unwrap_or_default(), at.unwrap_or_default());
+                            w.publish(input, id, at, &doc["publishedAt"], true).await?;
                         }
                         Made::Without { id, fields, said } => {
                             done.extend(k);
@@ -456,16 +461,25 @@ pub async fn run(
                     let created = diff.is_none();
                     if let Some(doc) = w.links(input, &id, &fields, said, diff).await? {
                         let at = doc["updatedAt"].as_str().unwrap_or_default();
-                        w.publish(input, &id, at, created).await?;
+                        w.publish(input, &id, at, &doc["publishedAt"], created)
+                            .await?;
                     }
                 }
             }
         }
     }
 
-    let unpublished = match out.unpublished {
-        0 => String::new(),
-        n => format!("; {n} not published"),
+    let publishing: Vec<String> = [
+        (out.publish_failed, "publish failed"),
+        (out.unpublished, "not published"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    let unpublished = match publishing.is_empty() {
+        true => String::new(),
+        false => format!("; {}", publishing.join(", ")),
     };
     out.line(&format!(
         "pushed {}: {} created, {} updated, {} unchanged, {} failed{unpublished}",
@@ -475,8 +489,8 @@ pub async fn run(
         out.unchanged,
         out.failed
     ));
-    Ok(match (out.failed, out.refused) {
-        (0, false) => Exit::Ok,
+    Ok(match (out.failed, out.publish_failed) {
+        (0, 0) => Exit::Ok,
         _ => Exit::Failed,
     })
 }
@@ -799,14 +813,15 @@ impl Writer<'_> {
     }
 
     /// With `--publish`, publishes the document `id` of `input`, just written (or found
-    /// unchanged) with `updated_at`; one `created` this run is publishable outright, so
-    /// it's sent without `onlyFields` (spec D13). Collections without drafts are live
-    /// already.
+    /// unchanged) with `updated_at`, and published at `published_at` then; one `created`
+    /// this run is publishable outright, so it's sent without `onlyFields` (spec D13).
+    /// Collections without drafts are live already.
     async fn publish(
         &mut self,
         input: &Input,
         id: &str,
         updated_at: &str,
+        published_at: &Value,
         created: bool,
     ) -> Result<(), Fatal> {
         let r = self.remote(input);
@@ -835,7 +850,16 @@ impl Writer<'_> {
                 if !created {
                     body["onlyFields"] = input.fields.keys().cloned().collect();
                 }
-                publish_one(self.client, &c, id, &body).await?
+                match publish_one(self.client, &c, id, &body, published_at).await? {
+                    // The `updatedAt` sent was the published copy's: a key that can't read
+                    // drafts can't tell a draft changed while pushing from one it never saw.
+                    Published::Skipped(why) if why == STALE_SKIP && !r.drafts => {
+                        Published::Skipped(
+                            "not published; this key can't read the draft to check it".into(),
+                        )
+                    }
+                    done => done,
+                }
             }
         };
         let file = input.file.to_string_lossy();
@@ -848,8 +872,7 @@ impl Writer<'_> {
             }
             Published::Failed(why) => {
                 eprintln!("{}", shown(&format!("✗ {file}: {why}")));
-                self.out.unpublished += 1;
-                self.out.refused = true;
+                self.out.publish_failed += 1;
             }
             Published::ScopeLost => {
                 eprintln!(
@@ -859,8 +882,7 @@ impl Writer<'_> {
                         r.schema.slug
                     ))
                 );
-                self.out.unpublished += 1;
-                self.out.refused = true;
+                self.out.publish_failed += 1;
                 self.scope_lost = true;
             }
         }

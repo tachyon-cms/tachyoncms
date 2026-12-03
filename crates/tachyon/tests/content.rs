@@ -1851,4 +1851,174 @@ mod publish {
         assert!(live(&admin, "parts", "b").await.is_none());
         admin.close().await;
     }
+    /// A draft edited and edited back is the published copy again: nothing to publish.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_draft_edited_back_isnt_published_again(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "posts/a.md", "---\ntitle: A\n---\n");
+        assert_eq!(
+            push(port, &key, dir.path(), &["--publish"]).await.code,
+            Some(0)
+        );
+        let published = live(&admin, "posts", "a").await.unwrap()["publishedAt"].clone();
+        edit(&admin, "posts", "a", json!({"title": "B"})).await;
+        edit(&admin, "posts", "a", json!({"title": "A"})).await;
+
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.lines(),
+            [
+                "= posts/a",
+                "pushed 1: 0 created, 0 updated, 1 unchanged, 0 failed"
+            ],
+            "{run:?}"
+        );
+        assert!(run.stderr.is_empty(), "{run:?}");
+        assert_eq!(
+            live(&admin, "posts", "a").await.unwrap()["publishedAt"],
+            published
+        );
+        admin.close().await;
+    }
+
+    /// A key that can't read drafts matches the published copy, so its `updatedAt` can't
+    /// vouch for the draft: it says so rather than blame the run.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_key_that_cant_read_drafts_says_it_cant_check_them(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "posts/a.md", "---\ntitle: A\n---\n");
+        assert_eq!(
+            push(port, &key, dir.path(), &["--publish"]).await.code,
+            Some(0)
+        );
+        edit(&admin, "posts", "a", json!({"summary": "Draft only"})).await;
+        let reader = support::key(&admin, &["posts:read", "posts:publish"]).await;
+
+        let run = push(port, &reader, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(run.lines().contains(&"= posts/a"), "{run:?}");
+        assert_eq!(
+            run.stderr, "! posts/a: not published; this key can't read the draft to check it\n",
+            "{run:?}"
+        );
+        assert_eq!(
+            live(&admin, "posts", "a").await.unwrap()["summary"],
+            Value::Null
+        );
+        admin.close().await;
+    }
+
+    /// A publish rule refusing one document fails that one; the rest are published.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_rule_refusing_one_document_fails_only_it(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "notes", "versions": {"drafts": true},
+                   "access": {"publish": {"title": "ok"}}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+            ]}),
+        )
+        .await;
+        let key = publisher(&admin).await;
+        // Live, so the key knows it: its draft is what the rule refuses.
+        let (status, res) = admin
+            .send(
+                Method::POST,
+                "/api/notes",
+                Some(json!({"title": "ok", "slug": "a"})),
+            )
+            .await;
+        assert_eq!(status, 201, "{res}");
+        let at = format!("/api/notes/{}/publish", res["id"].as_str().unwrap());
+        let (status, res) = admin.send(Method::POST, &at, None).await;
+        assert_eq!(status, 200, "{res}");
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "notes/a.md", "---\ntitle: A\n---\n");
+        put(dir.path(), "notes/b.md", "---\ntitle: ok\n---\n");
+
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert_eq!(
+            run.stderr, "✗ notes/a.md: a rule refused publishing it\n",
+            "{run:?}"
+        );
+        assert!(run.lines().contains(&"^ publish notes/b"), "{run:?}");
+        assert_eq!(
+            run.lines().last(),
+            Some(&"pushed 2: 1 created, 1 updated, 0 unchanged, 0 failed; 1 publish failed"),
+            "{run:?}"
+        );
+        assert_eq!(live(&admin, "notes", "a").await.unwrap()["title"], "ok");
+        admin.close().await;
+    }
+
+    /// A key whose owner loses the right to publish mid-run: the rest is written, and
+    /// nothing more is published (M14).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_publish_right_lost_mid_run_stops_publishing(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        for p in ["a", "b", "c"] {
+            put(
+                dir.path(),
+                &format!("posts/{p}.md"),
+                "---\ntitle: One\n---\n",
+            );
+        }
+        assert_eq!(push(port, &key, dir.path(), &[]).await.code, Some(0));
+        for p in ["a", "b", "c"] {
+            put(
+                dir.path(),
+                &format!("posts/{p}.md"),
+                "---\ntitle: Two\n---\n",
+            );
+        }
+        let a = by_slug(&admin, "posts", "a").await["id"].clone();
+        let users = get(&admin, "/api/users?limit=100").await;
+        let users = users["docs"].as_array().unwrap();
+        let editor = users.iter().find(|u| u["email"] == "editor@example.com");
+        let user = editor.unwrap()["id"].as_str().unwrap().to_owned();
+
+        // An Author writes their own documents, and publishes none.
+        let pause = tachyon_api::pause_next_publish(a.as_str().unwrap().parse().unwrap());
+        let path = dir.path().to_owned();
+        let pushing = tokio::spawn(async move { push(port, &key, &path, &["--publish"]).await });
+        pause.reached().await;
+        let at = format!("/api/users/{user}");
+        let (status, res) = admin
+            .send(Method::PATCH, &at, Some(json!({"role": "author"})))
+            .await;
+        assert_eq!(status, 200, "{res}");
+        pause.resume();
+        let run = pushing.await.unwrap();
+
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(run.lines().contains(&"^ publish posts/a"), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "✗ posts/b.md: this key can't publish in posts any more; nothing more is published this run\n",
+            "{run:?}"
+        );
+        assert_eq!(
+            run.lines().last(),
+            Some(
+                &"pushed 3: 0 created, 3 updated, 0 unchanged, 0 failed; 1 publish failed, 1 not published"
+            ),
+            "{run:?}"
+        );
+        assert_eq!(live(&admin, "posts", "a").await.unwrap()["title"], "Two");
+        for p in ["b", "c"] {
+            assert_eq!(by_slug(&admin, "posts", p).await["title"], "Two");
+            assert!(live(&admin, "posts", p).await.is_none(), "{p}");
+        }
+        admin.close().await;
+    }
 }

@@ -17,26 +17,31 @@ pub enum Published {
     ScopeLost,
 }
 
-/// The skip for a 409 on a stale `updatedAt`.
+/// The server's word for a 409 on a stale `updatedAt`.
 const STALE: &str = "the draft changed since you read it";
 
+/// What a push says of one.
+pub const STALE_SKIP: &str = "not published; the draft changed while pushing";
+
 /// POSTs the D13a `body` to the publish route of document `id` in collection `c`, or of
-/// the global `<slug>` when `c` is `globals/<slug>` (`id` is unused then). Only a request
-/// that can't reach the server, or a refused key, stops the run.
+/// the global `<slug>` when `c` is `globals/<slug>` (`id` is unused then). `published_at`
+/// is the document's `publishedAt` as last read. Only a request that can't reach the
+/// server, or a refused key, stops the run.
 pub async fn publish_one(
     client: &Client,
     c: &str,
     id: Uuid,
     body: &Value,
+    published_at: &Value,
 ) -> Result<Published, Fatal> {
     let path = match c.strip_prefix("globals/") {
         Some(slug) => format!("api/globals/{}/publish", client::segment(slug)?),
         None => format!("api/{}/{id}/publish", client::segment(c)?),
     };
     let e = match client.send_json(Method::POST, &path, body).await {
-        // Publishing writes the row, so an `updatedAt` as sent means `skipUnchanged` held.
+        // Publishing sets `publishedAt`; `skipUnchanged` answers the copy as it was.
         Ok(doc) => {
-            return Ok(match doc["updatedAt"] == body["updatedAt"] {
+            return Ok(match doc["publishedAt"] == *published_at {
                 true => Published::Same,
                 false => Published::Done,
             });
@@ -64,17 +69,19 @@ pub async fn publish_one(
             ));
         }
         Failure::Status { status: 409, body } if body["detail"] == STALE => {
-            return skip("the draft changed while pushing");
+            return Ok(Published::Skipped(STALE_SKIP.into()));
         }
         Failure::Status { status: 422, body } => {
             let errors = body["errors"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             let missing =
                 |e: &Value| e["message"] == "doesn't match any document in the related collection";
             if !errors.is_empty() && errors.iter().all(missing) {
+                // A field's name, not the path to the link inside it.
                 let mut fields: Vec<&str> = errors
                     .iter()
-                    .map(|e| e["path"].as_str().unwrap_or_default())
+                    .filter_map(|e| e["path"].as_str()?.split('.').next())
                     .collect();
+                fields.sort_unstable();
                 fields.dedup();
                 return skip(&format!(
                     "{} links to a document that isn't published",
