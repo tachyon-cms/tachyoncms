@@ -5,12 +5,15 @@
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tachyon_core::CollectionKind;
 use tachyon_core::auth::Action;
 use tachyon_core::history::diff_documents;
+use tachyon_core::publish::differing_fields;
 use tachyon_core::uploads::SERVER_SET;
 use tachyon_core::validate::Mode;
 use tachyon_db::DbError;
@@ -18,10 +21,14 @@ use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Document, FileChange, Prepared};
 use tachyon_db::{files, versions};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::access::Access;
-use crate::documents::{collection, mode_for, parse_id, record, unique_error};
+use crate::documents::{
+    Pause, collection, mode_for, parse_id, pause_next, paused, record, unique_error,
+};
 use crate::files::{direct_urls, fill_upload_urls};
 use crate::globals::global;
 use crate::params::{diff_params, no_params, page_params};
@@ -88,6 +95,36 @@ async fn answer(
     }
 }
 
+/// What a publish may ask for: that the draft is still the one read at `updatedAt`, that
+/// it changes nothing outside `onlyFields`, and that a draft equal to the published copy
+/// is left as it is.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PublishBody {
+    updated_at: Option<String>,
+    only_fields: Option<Vec<String>>,
+    #[serde(default)]
+    skip_unchanged: bool,
+}
+
+impl PublishBody {
+    /// No body at all is none of it, as before there was one.
+    fn read(body: &[u8]) -> Result<Self, ApiError> {
+        if body.is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(format!("body: {e}")))
+    }
+
+    fn updated_at(&self) -> Result<Option<OffsetDateTime>, ApiError> {
+        self.updated_at
+            .as_deref()
+            .map(|at| OffsetDateTime::parse(at, &Rfc3339))
+            .transpose()
+            .map_err(|_| ApiError::BadRequest("`updatedAt` must be an RFC 3339 date-time".into()))
+    }
+}
+
 /// Publishes the draft: it must pass full validation, and link only to documents that are
 /// published and that the caller may read.
 async fn publish_doc(
@@ -95,6 +132,7 @@ async fn publish_doc(
     access: &Access,
     d: Doc,
     raw: Option<String>,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let c = &d.c;
     // A collection's handler checked it before reading the ID.
@@ -104,8 +142,9 @@ async fn publish_doc(
     no_params(raw.as_deref())?;
     let guard = access.publish_guard(&state.pool, c, d.id).await?;
     let targets = link_targets(state, c).await?;
+    paused("publish", d.id).await;
     let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    let draft = documents::lock_in(
+    let (draft, updated_at, created_by) = documents::lock_with_time_in(
         &mut tx,
         c.id,
         c.schema_version,
@@ -115,6 +154,42 @@ async fn publish_doc(
         guard.owner,
     )
     .await?;
+    // Read only now, so whoever may not publish this document is refused whatever they sent.
+    let body = PublishBody::read(&body)?;
+    if body.updated_at()?.is_some_and(|at| at != updated_at) {
+        return Err(ApiError::Conflict(
+            "the draft changed since you read it".into(),
+        ));
+    }
+    if body.skip_unchanged || body.only_fields.is_some() {
+        let published = match documents::get(&mut *tx, c.id, d.id, DocCopy::Published).await {
+            Ok(doc) => Some(doc),
+            Err(DbError::NotFound) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let fields = c.schema.data();
+        let copy = published.as_ref().map(|p| &p.data.0);
+        let differ = differing_fields(fields, &draft, copy, created_by);
+        if body.skip_unchanged
+            && let Some(p) = &published
+            && differ.is_empty()
+            // Fields only the published copy holds differ too.
+            && differing_fields(fields, &p.data.0, Some(&draft), created_by).is_empty()
+        {
+            tx.rollback().await.map_err(DbError::from)?;
+            return answer(state, access, &d, p, DocCopy::Published).await;
+        }
+        if let Some(only) = &body.only_fields {
+            let (fields, hidden): (Vec<_>, Vec<_>) = differ
+                .into_iter()
+                .filter(|f| !only.contains(f))
+                .partition(|f| access.reads(c, f));
+            if !fields.is_empty() || !hidden.is_empty() {
+                let hidden = hidden.len();
+                return Err(ApiError::OutsideFields { fields, hidden });
+            }
+        }
+    }
     let prepared = access
         .validate(c, Mode::Full, &json!({}), Some(&draft))
         .map_err(ApiError::Validation)
@@ -128,6 +203,13 @@ async fn publish_doc(
         .map_err(|e| access.hide(c, unique_error(c, e.into()), None))?;
     tx.commit().await.map_err(DbError::from)?;
     answer(state, access, &d, &doc, DocCopy::Published).await
+}
+
+/// Pauses the next publish of document `id` before it locks the draft, as
+/// `pause_next_update` does an update.
+#[doc(hidden)]
+pub fn pause_next_publish(id: Uuid) -> Arc<Pause> {
+    pause_next("publish", id)
 }
 
 /// Takes the published copy down; the draft stays.
@@ -437,10 +519,11 @@ pub async fn publish(
     access: Access,
     path: DocPath,
     RawQuery(raw): RawQuery,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
     let d = in_collection(&state, &access, Action::Publish, &slug, &id)?;
-    publish_doc(&state, &access, d, raw).await
+    publish_doc(&state, &access, d, raw, body).await
 }
 
 pub async fn unpublish(
@@ -504,9 +587,10 @@ pub async fn publish_global(
     access: Access,
     path: GlobalPath,
     RawQuery(raw): RawQuery,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    publish_doc(&state, &access, of_global(&state, slug)?, raw).await
+    publish_doc(&state, &access, of_global(&state, slug)?, raw, body).await
 }
 
 pub async fn unpublish_global(

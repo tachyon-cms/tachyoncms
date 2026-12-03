@@ -1,0 +1,467 @@
+//! The publish body: `updatedAt`, `onlyFields` and `skipUnchanged` on a collection's and a
+//! global's publish, judged under the row lock.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::Router;
+use common::{
+    ADMIN, PASSWORD, Res, admin_app, app_as, assert_problem, png, send, signed_in, upload, with_key,
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tachyon_api::{Options, UploadsConfig};
+use tachyon_media::storage::{StorageConfig, Storages};
+use uuid::Uuid;
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> Res {
+    send(app, method, uri, body.map(|b| b.to_string()).as_deref()).await
+}
+
+async fn ok(app: &Router, method: &str, uri: &str, body: Option<Value>) -> Value {
+    let res = call(app, method, uri, body).await;
+    assert!(res.status.is_success(), "{method} {uri}: {}", res.json);
+    res.json
+}
+
+fn id_of(v: &Value) -> String {
+    v["id"].as_str().unwrap().to_owned()
+}
+
+async fn versions(pool: &PgPool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM versions WHERE document_id = $1")
+        .bind(id.parse::<Uuid>().unwrap())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// `posts` with drafts: `title`, `summary`, a `featured` checkbox defaulting to false, two
+/// fields only Admins read, `rows`, a `seo` group, `tags` and an `author` the server sets.
+async fn blog(pool: &PgPool) -> Router {
+    let admin = admin_app(pool.clone()).await;
+    let admins = json!({"read": {"role": "admin"}});
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "posts", "versions": {"drafts": true},
+        "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "summary", "type": "text"},
+            {"name": "featured", "type": "checkbox", "default": false},
+            {"name": "secret", "type": "text", "access": admins},
+            {"name": "note", "type": "text", "access": admins},
+            {"name": "rows", "type": "array", "fields": [{"name": "label", "type": "text"}]},
+            {"name": "seo", "type": "group", "fields": [{"name": "title", "type": "text"}]},
+            {"name": "tags", "type": "text", "hasMany": true},
+            {"name": "author", "type": "relationship", "relationTo": "users",
+             "default": "$user.id", "access": {"create": false, "update": false}}
+        ]})),
+    )
+    .await;
+    admin
+}
+
+/// A published post titled "A", and its URL.
+async fn published(admin: &Router) -> String {
+    let created = ok(admin, "POST", "/api/posts", Some(json!({"title": "A"}))).await;
+    let one = format!("/api/posts/{}", id_of(&created));
+    ok(admin, "POST", &format!("{one}/publish"), None).await;
+    one
+}
+
+async fn publish(app: &Router, one: &str, body: Value) -> Res {
+    call(app, "POST", &format!("{one}/publish"), Some(body)).await
+}
+
+async fn live(admin: &Router, one: &str) -> Value {
+    ok(admin, "GET", one, None).await
+}
+
+async fn draft(admin: &Router, one: &str) -> Value {
+    ok(admin, "GET", &format!("{one}?draft=true"), None).await
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn no_body_publishes_as_today(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    for (i, body) in [None, Some(""), Some("{}")].into_iter().enumerate() {
+        let title = format!("T{i}");
+        ok(&admin, "PATCH", &one, Some(json!({"title": title}))).await;
+        let uri = format!("{one}/publish");
+        let res = send(&admin, "POST", &uri, body).await;
+        assert_eq!(res.status, 200, "{body:?}: {}", res.json);
+        assert_eq!(live(&admin, &one).await["title"], title, "{body:?}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_malformed_or_unknown_body_is_400(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    let uri = format!("{one}/publish");
+    for body in [
+        "{",
+        "[]",
+        r#"{"onlyField": ["title"]}"#,
+        r#"{"updatedAt": "yesterday"}"#,
+    ] {
+        assert_problem(&send(&admin, "POST", &uri, Some(body)).await, 400);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn no_publish_right_is_403_whatever_the_body(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    let viewer = app_as(&pool, "viewer@example.com", "viewer").await;
+    for body in [
+        json!({"bogus": 1}),
+        json!({"updatedAt": "2000-01-01T00:00:00Z"}),
+    ] {
+        assert_problem(&publish(&viewer, &one, body).await, 403);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stale_updated_at_is_409_and_nothing_is_published(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    let read = ok(&admin, "PATCH", &one, Some(json!({"title": "B"}))).await;
+    ok(&admin, "PATCH", &one, Some(json!({"title": "C"}))).await;
+    let id = id_of(&read);
+    let before = versions(&pool, &id).await;
+    let res = publish(&admin, &one, json!({"updatedAt": read["updatedAt"]})).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], "the draft changed since you read it");
+    assert_eq!(live(&admin, &one).await["title"], "A");
+    assert_eq!(versions(&pool, &id).await, before);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn updated_at_compares_as_an_instant(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    let read = ok(&admin, "PATCH", &one, Some(json!({"title": "B"}))).await;
+    let at = read["updatedAt"].as_str().unwrap();
+    let spelled = at.strip_suffix('Z').expect("sent in UTC").to_owned() + "+00:00";
+    let res = publish(&admin, &one, json!({"updatedAt": spelled})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(live(&admin, &one).await["title"], "B");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_draft_change_between_read_and_lock_is_409(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    let read = ok(&admin, "PATCH", &one, Some(json!({"title": "B"}))).await;
+    let pause = tachyon_api::pause_next_publish(id_of(&read).parse().unwrap());
+    let body = json!({"updatedAt": read["updatedAt"]});
+    let publishing = tokio::spawn({
+        let (admin, one) = (admin.clone(), one.clone());
+        async move { publish(&admin, &one, body).await }
+    });
+    pause.reached().await;
+    ok(&admin, "PATCH", &one, Some(json!({"title": "C"}))).await;
+    pause.resume();
+    let res = publishing.await.unwrap();
+    assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], "the draft changed since you read it");
+    assert_eq!(live(&admin, &one).await["title"], "A");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn skip_unchanged_with_equal_copies_writes_nothing(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    let before = live(&admin, &one).await;
+    let id = id_of(&before);
+    let count = versions(&pool, &id).await;
+    let res = publish(&admin, &one, json!({"skipUnchanged": true})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["title"], "A");
+    assert_eq!(res.json["publishedAt"], before["publishedAt"]);
+    assert_eq!(
+        live(&admin, &one).await["publishedAt"],
+        before["publishedAt"]
+    );
+    assert_eq!(versions(&pool, &id).await, count);
+    // A draft that differs is published as ever.
+    ok(&admin, "PATCH", &one, Some(json!({"title": "B"}))).await;
+    let res = publish(&admin, &one, json!({"skipUnchanged": true})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(live(&admin, &one).await["title"], "B");
+    assert_eq!(versions(&pool, &id).await, count + 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn only_fields_covering_the_change_publishes(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    ok(&admin, "PATCH", &one, Some(json!({"title": "B"}))).await;
+    let res = publish(&admin, &one, json!({"onlyFields": ["title", "summary"]})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(live(&admin, &one).await["title"], "B");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_outside_only_fields_is_409_naming_it(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    let changes = json!({"title": "B", "summary": "S", "featured": true});
+    ok(&admin, "PATCH", &one, Some(changes)).await;
+    let res = publish(&admin, &one, json!({"onlyFields": ["title"]})).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "the draft has changes outside onlyFields"
+    );
+    assert_eq!(res.json["fields"], json!(["summary", "featured"]));
+    assert_eq!(live(&admin, &one).await["title"], "A");
+    // All three alone and together: an up-to-date `updatedAt` and `skipUnchanged` don't
+    // let it through.
+    let at = draft(&admin, &one).await["updatedAt"].clone();
+    let all = json!({"updatedAt": at, "skipUnchanged": true, "onlyFields": ["title"]});
+    assert_problem(&publish(&admin, &one, all).await, 409);
+    let all = json!({"updatedAt": at, "skipUnchanged": true,
+                     "onlyFields": ["title", "summary", "featured"]});
+    let res = publish(&admin, &one, all).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_field_edit_blocks_and_is_counted(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    let editor = app_as(&pool, "editor@example.com", "editor").await;
+    let made = ok(
+        &editor,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "k", "scopes": ["posts:publish"]})),
+    )
+    .await;
+    let key = with_key(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        made["key"].as_str().unwrap(),
+    );
+    ok(
+        &admin,
+        "PATCH",
+        &one,
+        Some(json!({"title": "B", "secret": "s"})),
+    )
+    .await;
+    let res = publish(&key, &one, json!({"onlyFields": ["title"]})).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "the draft has changes outside onlyFields (and 1 field you can't read)"
+    );
+    assert_eq!(res.json["fields"], json!([]), "{}", res.json);
+    ok(
+        &admin,
+        "PATCH",
+        &one,
+        Some(json!({"note": "n", "summary": "S"})),
+    )
+    .await;
+    let res = publish(&key, &one, json!({"onlyFields": ["title"]})).await;
+    assert_problem(&res, 409);
+    assert_eq!(
+        res.json["detail"],
+        "the draft has changes outside onlyFields (and 2 fields you can't read)"
+    );
+    assert_eq!(res.json["fields"], json!(["summary"]));
+    assert_eq!(live(&admin, &one).await["title"], "A");
+    // Naming them lets it through, read or not.
+    let all = json!({"onlyFields": ["title", "summary", "secret", "note"]});
+    assert_eq!(publish(&key, &one, all).await.status, 200);
+    assert_eq!(live(&admin, &one).await["secret"], "s");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_defaulted_field_doesnt_block(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let created = ok(&admin, "POST", "/api/posts", Some(json!({"title": "A"}))).await;
+    assert_eq!(created["featured"], false, "{created}");
+    let one = format!("/api/posts/{}", id_of(&created));
+    let res = publish(&admin, &one, json!({"onlyFields": ["title"]})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn untouched_or_empty_rows_and_groups_dont_block_a_first_publish(pool: PgPool) {
+    let admin = blog(&pool).await;
+    // As a client that sends only what it sets leaves them, and as one sending the whole
+    // form would: empty, never published.
+    for body in [
+        json!({"title": "A"}),
+        json!({"title": "A", "rows": [], "seo": {}, "tags": []}),
+    ] {
+        let created = ok(&admin, "POST", "/api/posts", Some(body.clone())).await;
+        let one = format!("/api/posts/{}", id_of(&created));
+        let res = publish(&admin, &one, json!({"onlyFields": ["title"]})).await;
+        assert_eq!(res.status, 200, "{body}: {}", res.json);
+    }
+    // A row someone added still blocks.
+    let body = json!({"title": "A", "rows": [{"label": "x"}]});
+    let created = ok(&admin, "POST", "/api/posts", Some(body)).await;
+    let one = format!("/api/posts/{}", id_of(&created));
+    let res = publish(&admin, &one, json!({"onlyFields": ["title"]})).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["fields"], json!(["rows"]));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_caller_default_set_by_key_a_doesnt_block_key_b(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let editor = app_as(&pool, "editor@example.com", "editor").await;
+    let key = |app: &Router, scopes: Value| {
+        let app = app.clone();
+        let pool = pool.clone();
+        async move {
+            let made = ok(
+                &app,
+                "POST",
+                "/api/auth/keys",
+                Some(json!({"name": "k", "scopes": scopes})),
+            )
+            .await;
+            let visitor = tachyon_api::router(pool).await.unwrap();
+            with_key(visitor, made["key"].as_str().unwrap())
+        }
+    };
+    let a = key(&editor, json!(["posts:write"])).await;
+    let b = key(&admin, json!(["posts:publish"])).await;
+    let created = ok(&a, "POST", "/api/posts", Some(json!({"title": "A"}))).await;
+    let one = format!("/api/posts/{}", id_of(&created));
+    assert!(
+        !draft(&admin, &one).await["author"].is_null(),
+        "key A is the author"
+    );
+    let res = publish(&b, &one, json!({"onlyFields": ["title"]})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}
+
+/// An admin over an API with file storage under `base`, with an `images` upload collection
+/// with drafts (`alt`), and one image in it, published.
+async fn images(pool: &PgPool, base: &std::path::Path) -> (Router, String) {
+    let (temp, root) = (base.join("spool"), base.join("store"));
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let storages = Storages::open(&BTreeMap::from([(
+        "default".into(),
+        StorageConfig::local(&root),
+    )]))
+    .unwrap();
+    let options = Options {
+        uploads: UploadsConfig {
+            temp_dir: temp,
+            storages: Arc::new(storages),
+            ..UploadsConfig::default()
+        },
+        ..Options::default()
+    };
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "setup: {}", res.json);
+    let admin = signed_in(app, ADMIN).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "images", "upload": true, "versions": {"drafts": true},
+                    "fields": [{"name": "alt", "type": "text"}]}),
+        ),
+    )
+    .await;
+    let alt = json!({"alt": "A"});
+    let res = upload(
+        &admin,
+        "POST",
+        "/api/images",
+        Some(&png(2, 2)),
+        "a.png",
+        Some(&alt),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let one = format!("/api/images/{}", id_of(&res.json));
+    ok(&admin, "POST", &format!("{one}/publish"), None).await;
+    (admin, one)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn upload_built_ins_in_only_fields_let_a_draft_upload_publish(pool: PgPool) {
+    let base = tempfile::tempdir().unwrap();
+    let (admin, one) = images(&pool, base.path()).await;
+    let alt = json!({"alt": "B"});
+    let res = upload(&admin, "PATCH", &one, Some(&png(3, 3)), "b.png", Some(&alt)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = publish(&admin, &one, json!({"onlyFields": ["alt"]})).await;
+    assert_problem(&res, 409);
+    let named = res.json["fields"].as_array().unwrap().clone();
+    for built_in in ["filename", "filesize", "width", "height"] {
+        assert!(named.contains(&json!(built_in)), "{built_in}: {}", res.json);
+    }
+    assert_eq!(live(&admin, &one).await["width"], 2);
+    let mut only = vec![json!("alt")];
+    only.extend(tachyon_core::uploads::SERVER_SET.iter().map(|f| json!(f)));
+    let res = publish(&admin, &one, json!({"onlyFields": only})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let now = live(&admin, &one).await;
+    assert_eq!(
+        (now["width"].clone(), now["alt"].clone()),
+        (json!(3), json!("B"))
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn global_publish_takes_the_same_body(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "settings", "kind": "global", "versions": {"drafts": true},
+            "fields": [{"name": "title", "type": "text"}, {"name": "footer", "type": "text"}]}),
+        ),
+    )
+    .await;
+    let one = "/api/globals/settings";
+    let read = ok(&admin, "PATCH", one, Some(json!({"title": "A"}))).await;
+    ok(&admin, "POST", &format!("{one}/publish"), None).await;
+    let before = ok(&admin, "GET", one, None).await;
+
+    let res = publish(&admin, one, json!({"skipUnchanged": true})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["publishedAt"], before["publishedAt"]);
+
+    ok(
+        &admin,
+        "PATCH",
+        one,
+        Some(json!({"title": "B", "footer": "F"})),
+    )
+    .await;
+    let res = publish(&admin, one, json!({"updatedAt": read["updatedAt"]})).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["detail"], "the draft changed since you read it");
+    let res = publish(&admin, one, json!({"onlyFields": ["title"]})).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["fields"], json!(["footer"]));
+    assert_problem(&publish(&admin, one, json!({"nope": true})).await, 400);
+    let res = publish(&admin, one, json!({"onlyFields": ["title", "footer"]})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(ok(&admin, "GET", one, None).await["title"], "B");
+}

@@ -3,14 +3,16 @@
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::schema::{Field, data_fields};
+use crate::schema::{Field, FieldKind, data_fields};
 use crate::validate::defaults;
 
 /// The top-level fields where `draft` differs from `published`, or, where that has no
 /// value for the field (or there's no published copy), from the field's default: null
 /// where there's none, and `created_by` for a `$user.id` field, so publishing with
 /// another key than the creator's doesn't count it. A field the draft doesn't hold (added
-/// to the schema since) never differs. The server and the CLI's forecast both judge so.
+/// to the schema since) never differs, nor does an empty one (`[]`, or an object holding
+/// only empty values) where there's no value or default to compare with, since a field
+/// left untouched holds nothing either. The server and the CLI's forecast both judge so.
 pub fn differing_fields(
     fields: &[Field],
     draft: &Map<String, Value>,
@@ -28,12 +30,27 @@ pub fn differing_fields(
             let base = match published.and_then(|p| p.get(&f.name)) {
                 Some(v) => v,
                 None if f.defaults_to_caller() => &creator,
-                None => defaults.get(&f.name).unwrap_or(&Value::Null),
+                None => match defaults.get(&f.name) {
+                    Some(d) => d,
+                    // A JSON field's `{}` or `[]` is what someone wrote.
+                    None if empty(value) && !matches!(f.kind, FieldKind::Json) => return false,
+                    None => &Value::Null,
+                },
             };
             !same(value, base)
         })
         .map(|f| f.name.clone())
         .collect()
+}
+
+/// Null, `[]`, or an object of empty values: an array, a group or a list nobody filled in.
+fn empty(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(items) => items.is_empty(),
+        Value::Object(obj) => obj.values().all(empty),
+        _ => false,
+    }
 }
 
 /// Equal as Postgres `jsonb` judges stored data: numbers by value (`3` is `3.0`), object
@@ -77,7 +94,10 @@ mod tests {
                 {"name": "title", "type": "text"}, {"name": "score", "type": "number"}
             ]},
             {"name": "author", "type": "relationship", "relationTo": "users",
-             "default": "$user.id", "access": {"create": false, "update": false}}
+             "default": "$user.id", "access": {"create": false, "update": false}},
+            {"name": "rows", "type": "array", "fields": [{"name": "label", "type": "text"}]},
+            {"name": "tags", "type": "text", "hasMany": true},
+            {"name": "data", "type": "json"}
         ]))
         .expect("fields JSON should parse")
     }
@@ -193,5 +213,20 @@ mod tests {
         let published = json!({"seo": {"title": "Hi", "score": 2}});
         let draft = json!({"seo": {"score": 2.0, "title": "Hello"}});
         assert_eq!(differ(draft, Some(published), None), ["seo"]);
+    }
+
+    #[test]
+    fn an_empty_list_or_group_with_nothing_to_compare_doesnt_differ() {
+        let draft = json!({"rows": [], "tags": [], "seo": {}});
+        assert_eq!(differ(draft, None, None), [] as [&str; 0]);
+        let draft = json!({"seo": {"title": null, "score": null}});
+        assert_eq!(differ(draft, None, None), [] as [&str; 0]);
+        let draft = json!({"rows": [{"label": "x"}], "seo": {"title": "Hi"}});
+        assert_eq!(differ(draft, None, None), ["seo", "rows"]);
+        // A JSON field's empty value was written by someone.
+        assert_eq!(differ(json!({"data": {}}), None, None), ["data"]);
+        // Against a published value, empty is a change like any other.
+        let published = json!({"rows": [{"label": "x"}]});
+        assert_eq!(differ(json!({"rows": []}), Some(published), None), ["rows"]);
     }
 }
