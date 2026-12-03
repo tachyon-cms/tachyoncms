@@ -910,25 +910,34 @@ async fn a_key_that_cant_read_its_new_draft_doesnt_create_twice(pool: PgPool) {
     }
     assert_eq!(writes(&pool).await, before);
 
-    // Conditional: the create goes, the read back finds nothing, and the file says so.
+    // Conditional: the new draft may be hidden from the key, so creates are refused too,
+    // even with an `id`, and a document it can find is still updated.
     put(dir.path(), "notes/shut.md", "---\ntitle: closed\n---\n");
+    let line = "this key reads drafts in notes only conditionally, so push can't find what \
+                it would create; use a key with read:drafts for new files";
+    let before = writes(&pool).await;
+    for _ in 0..2 {
+        let run = push(port, &key, dir.path(), &["--collection", "notes"]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr.contains(&format!("✗ notes/shut.md: {line}")),
+            "{run:?}"
+        );
+    }
+    assert_eq!(writes(&pool).await, before);
+    std::fs::remove_file(dir.path().join("notes/shut.md")).unwrap();
+    let (status, res) = admin
+        .send(
+            Method::POST,
+            "/api/notes",
+            Some(json!({"title": "open", "slug": "open"})),
+        )
+        .await;
+    assert_eq!(status, 201, "{res}");
+    put(dir.path(), "notes/open.md", "---\ntitle: open\n---\n");
     let run = push(port, &key, dir.path(), &["--collection", "notes"]).await;
-    assert_eq!(run.code, Some(1), "{run:?}");
-    let id = sqlx::query_scalar::<_, String>(
-        "SELECT d.id::text FROM documents d JOIN collections c ON c.id = d.collection_id \
-         WHERE c.slug = 'notes'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(
-        run.stderr.contains(&format!(
-            "✗ notes/shut.md: created {id}, but this key can't read it back; \
-             the next push would create it again"
-        )),
-        "{run:?}"
-    );
-    assert!(!run.stdout.contains("+ create notes/shut"), "{run:?}");
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(run.lines().contains(&"= notes/open"), "{run:?}");
     admin.close().await;
 }
 
