@@ -716,23 +716,27 @@ async fn the_seed_retires_a_user_removed_before_the_trigger(pool: PgPool) {
     .await;
     let ada = insert_doc(&pool, users, json!({"name": "Ada"}), false).await;
     let bob = insert_doc(&pool, users, json!({"name": "Bob"}), false).await;
-    let post = insert_doc(&pool, posts, json!({"title": "Hi"}), false).await;
-    sqlx::query("UPDATE documents SET created_by = $1, updated_by = $2 WHERE id = $3")
-        .bind(ada)
-        .bind(bob)
-        .bind(post)
-        .execute(&pool)
-        .await
-        .unwrap();
-    // Removed before the trigger existed, so only the seed can know it.
-    sqlx::query("DELETE FROM documents WHERE id = $1")
-        .bind(ada)
+    let cy = insert_doc(&pool, users, json!({"name": "Cy"}), false).await;
+    // Ada wrote the first post and Cy last edited the second; Bob is in both.
+    for (by, edited_by) in [(ada, bob), (bob, cy)] {
+        let post = insert_doc(&pool, posts, json!({"title": "Hi"}), false).await;
+        sqlx::query("UPDATE documents SET created_by = $1, updated_by = $2 WHERE id = $3")
+            .bind(by)
+            .bind(edited_by)
+            .bind(post)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // Removed before the trigger existed, so only the seed can know them.
+    sqlx::query("DELETE FROM documents WHERE id = ANY($1)")
+        .bind([ada, cy])
         .execute(&pool)
         .await
         .unwrap();
     MIGRATOR.run(&pool).await.unwrap();
     // Bob is still here: his id is taken by his row, not retired.
-    assert_eq!(retired(&pool).await, [ada]);
+    assert_eq!(retired(&pool).await, sorted([ada, cy]));
 }
 
 #[sqlx::test(migrations = false)]

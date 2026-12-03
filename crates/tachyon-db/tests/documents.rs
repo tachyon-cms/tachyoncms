@@ -963,16 +963,22 @@ async fn purge_delete_and_collection_cascade_all_retire_ids(pool: PgPool) {
     both.sort();
     assert_eq!(retired(&pool).await, both);
 
-    // A plain DELETE, and a second one of an id already retired, is no error.
-    sqlx::query("DELETE FROM documents WHERE id = $1")
+    // Deleting a row whose id is already retired is no error, and keeps the one row.
+    sqlx::query("INSERT INTO retired_ids (id) VALUES ($1)")
         .bind(page)
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO retired_ids (id) VALUES ($1) ON CONFLICT DO NOTHING")
+    let gone = sqlx::query("DELETE FROM documents WHERE id = $1")
         .bind(page)
         .execute(&pool)
         .await
         .unwrap();
-    assert!(retired(&pool).await.contains(&page));
+    assert_eq!(gone.rows_affected(), 1);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM retired_ids WHERE id = $1")
+        .bind(page)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
 }
