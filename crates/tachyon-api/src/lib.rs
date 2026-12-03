@@ -215,6 +215,12 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             }
         }
     });
+    let hashes = pool.clone();
+    tokio::spawn(async move {
+        if let Err(error) = media_jobs::requeue_hashes(&hashes).await {
+            tracing::warn!(%error, "couldn't check for files left unhashed");
+        }
+    });
     schemas::spawn_listener(pool.clone(), schemas.clone());
     let routes = Router::new()
         .route(

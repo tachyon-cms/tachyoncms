@@ -979,6 +979,19 @@ pub async fn hashes_after(
     .await?)
 }
 
+/// How many live files the `hash_files` walk has still to hash: none means it's done.
+pub async fn unhashed(pool: &PgPool) -> Result<i64, DbError> {
+    let n = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM files
+           WHERE tenant_id = $1 AND state = 'live' AND stored_sha256 IS NULL
+             AND hash_skipped_at IS NULL"#,
+        DEFAULT_TENANT,
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(n)
+}
+
 /// Writes `hex` as both hashes of file `id`, whose bytes as first sent are gone: in its row,
 /// each document copy still holding it, trashed ones too, and each version holding it. Only
 /// the two keys change: no `updated_at`, no version. Call it under `lock_for_size_in`.

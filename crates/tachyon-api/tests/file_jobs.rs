@@ -2424,12 +2424,11 @@ mod hash_walk {
         }
     }
 
-    /// Queues the walk, as the migration does. Its ID.
+    /// Queues the walk, as the migration does, unless a server's start already has. Its ID.
     async fn walk(pool: &PgPool) -> Uuid {
         let mut conn = pool.acquire().await.unwrap();
-        jobs::add(
-            &mut conn,
-            &NewJob {
+        loop {
+            let job = NewJob {
                 kind: "hash_files",
                 document_id: None,
                 collection_id: None,
@@ -2439,10 +2438,13 @@ mod hash_walk {
                 created_by: None,
                 key_id: None,
                 max_attempts: Some(CLEANUP_ATTEMPTS),
-            },
-        )
-        .await
-        .unwrap()
+            };
+            jobs::add_once(&mut conn, &job).await.unwrap();
+            // None when the pending one finished in between: then add again.
+            if let Some(id) = jobs::pending_key(pool, "hash_files").await.unwrap() {
+                return id;
+            }
+        }
     }
 
     /// Waits until walk `job` is done, its retries made due as they come.
@@ -2462,12 +2464,7 @@ mod hash_walk {
 
     /// The release note's count: live files the walk has yet to hash.
     async fn unhashed(pool: &PgPool) -> i64 {
-        count(
-            pool,
-            "SELECT count(*) FROM files
-             WHERE state = 'live' AND stored_sha256 IS NULL AND hash_skipped_at IS NULL",
-        )
-        .await
+        files::unhashed(pool).await.unwrap()
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -2899,6 +2896,101 @@ mod hash_walk {
                     .any(|e| e.path == key && e.message == "unknown field"),
                 "{key}: {errors:?}"
             );
+        }
+    }
+
+    // A walk cut short (an old replica's "unknown kind", or out of attempts) queued again
+    // when a server starts.
+    mod startup {
+        use super::*;
+
+        /// The pending walks, as (ID, payload).
+        async fn pending(pool: &PgPool) -> Vec<(Uuid, Value)> {
+            sqlx::query_as(
+                "SELECT id, payload FROM jobs
+                 WHERE kind = 'hash_files' AND state IN ('queued', 'running')",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        }
+
+        /// Fails walk `job` as an old replica's worker does, not knowing its kind.
+        async fn fail_unknown(pool: &PgPool, job: Uuid) {
+            sqlx::query(
+                "UPDATE jobs SET state = 'failed', attempts = 1, finished_at = now(),
+                        last_error = 'unknown job kind' WHERE id = $1",
+            )
+            .bind(job)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        /// Starts another server over `pool`, with no workers, and gives its startup a
+        /// moment to queue anything it would.
+        async fn start(pool: &PgPool, d: &Dirs) {
+            let _app = tachyon_api::router_with(pool.clone(), api_options(d, 0, None))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_walk_failed_as_unknown_kind_is_queued_again_at_start(pool: PgPool) {
+            let d = dirs();
+            let app = drafted(&pool, &d).await;
+            let (_, file) = posted(&app, &pool, "a.png", 3, true).await;
+            unhash(&pool, file).await;
+            let old = walk(&pool).await;
+            fail_unknown(&pool, old).await;
+            assert!(pending(&pool).await.is_empty());
+            let _app = tachyon_api::router_with(pool.clone(), api_options(&d, 0, None))
+                .await
+                .unwrap();
+            until("the walk is queued again", async || {
+                !pending(&pool).await.is_empty()
+            })
+            .await;
+            let walks = pending(&pool).await;
+            assert_eq!(walks.len(), 1, "{walks:?}");
+            assert_ne!(walks[0].0, old);
+            assert_eq!(walks[0].1, json!({"after": null}), "from the start");
+            // And it hashes what was left.
+            let _w = worker(&pool, &d).await;
+            walked(&pool, walks[0].0).await;
+            assert_eq!(unhashed(&pool).await, 0);
+        }
+
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_start_with_one_pending_adds_none(pool: PgPool) {
+            let d = dirs();
+            let app = drafted(&pool, &d).await;
+            let (_, file) = posted(&app, &pool, "a.png", 3, true).await;
+            unhash(&pool, file).await;
+            let queued = walk(&pool).await;
+            start(&pool, &d).await;
+            start(&pool, &d).await;
+            let walks = pending(&pool).await;
+            assert_eq!(walks.len(), 1, "{walks:?}");
+            assert_eq!(walks[0].0, queued, "the pending walk is left in place");
+            assert_eq!(job_state(&pool, queued).await.0, "queued");
+        }
+
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_start_with_nothing_left_adds_none(pool: PgPool) {
+            let d = dirs();
+            let app = drafted(&pool, &d).await;
+            // One hashed as it was uploaded, one the walk passed over.
+            posted(&app, &pool, "a.png", 3, true).await;
+            let (_, skipped) = posted(&app, &pool, "b.png", 4, true).await;
+            unhash(&pool, skipped).await;
+            files::skip_hash(&pool, skipped).await.unwrap();
+            let old = walk(&pool).await;
+            fail_unknown(&pool, old).await;
+            assert_eq!(unhashed(&pool).await, 0);
+            start(&pool, &d).await;
+            assert!(pending(&pool).await.is_empty());
         }
     }
 }

@@ -297,25 +297,43 @@ pub(crate) async fn run_hashes(state: &AppState, job: &Job) -> Result<(), JobErr
     }
     match batch.last().filter(|_| batch.len() as i64 == HASH_BATCH) {
         Some(last) => {
-            let next = NewJob {
-                kind: HASH_FILES,
-                document_id: None,
-                collection_id: None,
-                payload: json!({ "after": last.id, "hashed": hashed, "skipped": skipped }),
-                run_at: OffsetDateTime::now_utc(),
-                dedupe_key: Some(HASH_FILES.into()),
-                created_by: None,
-                key_id: None,
-                // Past each file it can't read (`HASH_TRIES`); these attempts are for the
-                // database.
-                max_attempts: Some(files::CLEANUP_ATTEMPTS),
-            };
+            let next = hash_walk(json!({ "after": last.id, "hashed": hashed, "skipped": skipped }));
             jobs::add(&mut tx, &next).await.map_err(retry)?;
         }
         None => tracing::info!("hashed {hashed} files ({skipped} skipped)"),
     }
     tx.commit().await.map_err(retry)?;
     Ok(())
+}
+
+/// A `hash_files` walk with `payload`.
+fn hash_walk(payload: Value) -> NewJob<'static> {
+    NewJob {
+        kind: HASH_FILES,
+        document_id: None,
+        collection_id: None,
+        payload,
+        run_at: OffsetDateTime::now_utc(),
+        dedupe_key: Some(HASH_FILES.into()),
+        created_by: None,
+        key_id: None,
+        // Past each file it can't read (`HASH_TRIES`); these attempts are for the database.
+        max_attempts: Some(files::CLEANUP_ATTEMPTS),
+    }
+}
+
+/// Queues a walk from the start when files are left unhashed and none is pending: one cut
+/// short (failed on an older replica as an unknown kind, or out of attempts) never resumes
+/// otherwise. Whether it queued one.
+pub(crate) async fn requeue_hashes(pool: &PgPool) -> Result<bool, DbError> {
+    if files::unhashed(pool).await? == 0 || jobs::pending_key(pool, HASH_FILES).await?.is_some() {
+        return Ok(false);
+    }
+    jobs::add_once(
+        &mut *pool.acquire().await?,
+        &hash_walk(json!({ "after": null })),
+    )
+    .await
 }
 
 /// The SHA-256 of file `f`'s stored bytes, streamed down from its storage. Failing, whether
