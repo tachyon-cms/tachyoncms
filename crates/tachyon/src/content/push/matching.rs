@@ -23,9 +23,9 @@ pub enum Matched {
 }
 
 /// The longest URL a slug lookup sends (spec M8).
-pub(super) const MAX_URL: usize = 4096;
+pub(crate) const MAX_URL: usize = 4096;
 /// The most values the server takes in one `[in]`, and the most documents in a page.
-pub(super) const MAX_IN: usize = 100;
+pub(crate) const MAX_IN: usize = 100;
 
 /// The most pages one list lookup follows.
 pub(super) const MAX_PAGES: usize = 100;
@@ -325,7 +325,7 @@ pub(super) async fn docs(client: &Client, path: &str) -> Result<Vec<Value>, Why>
 }
 
 /// GETs one page of the list at `at`: its `docs`, and whether there's a next page.
-pub(super) async fn page(client: &Client, at: &str) -> Result<(Vec<Value>, bool), Why> {
+pub(crate) async fn page(client: &Client, at: &str) -> Result<(Vec<Value>, bool), Why> {
     let mut v = (client.get_json(at).await).map_err(|e| failed(client, "GET", at, e))?;
     // `get`, never an index: an answer that isn't an object must not panic.
     let Some(Value::Array(found)) = v.get_mut("docs").map(Value::take) else {
@@ -460,7 +460,7 @@ pub async fn resolve_refs(
 }
 
 /// The value at `at` (`author`, `related.1`, `editor.value`) in `fields`.
-pub(super) fn value_at<'a>(fields: &'a mut Map<String, Value>, at: &str) -> Option<&'a mut Value> {
+pub(crate) fn value_at<'a>(fields: &'a mut Map<String, Value>, at: &str) -> Option<&'a mut Value> {
     let (head, rest) = at.split_once('.').unwrap_or((at, ""));
     let v = fields.get_mut(head)?;
     match rest {

@@ -22,6 +22,8 @@ use super::push::{Why, encode, failed, read_document};
 use super::{Remote, Site, as_id, draft_param, load_site};
 use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal, Lost};
 
+mod markdown;
+
 /// `tachyon content pull`.
 #[derive(clap::Args)]
 pub struct PullArgs {
@@ -29,7 +31,7 @@ pub struct PullArgs {
     pub dir: PathBuf,
     #[command(flatten)]
     pub client: ClientArgs,
-    /// Write Markdown where nothing would be lost. Not available yet.
+    /// Write a document as Markdown where push would read every field of it back.
     #[arg(long)]
     pub markdown: bool,
     /// Download upload collections' files, each beside a JSON sidecar of its fields.
@@ -122,6 +124,10 @@ impl<'a> Run<'a> {
         let mut sidecar = path.clone().into_os_string();
         sidecar.push(".json");
         if upload && fs::symlink_metadata(sidecar).is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        // `x.json` beside the upload `x` is its sidecar, never a document (spec M4).
+        if upload && other == "json" && fs::symlink_metadata(path.with_extension("")).is_ok() {
             return;
         }
         let collection = rel.iter().next().and_then(|c| c.to_str()).unwrap_or("");
@@ -276,11 +282,6 @@ impl<'a> Run<'a> {
 }
 
 async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
-    if args.markdown {
-        return Err(Fatal(
-            "`--markdown` isn't available yet; pull writes JSON for now".into(),
-        ));
-    }
     let key = std::env::var("TACHYON_API_KEY").ok();
     let (server, key) = client::key_and_server(&args.client, key)?;
     let client = client::connect(server, &key)?;
@@ -349,6 +350,14 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         };
         sweep(&args.dir.join(folder));
         let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
+        let markdown = args.markdown && markdown::takes_markdown(&r.schema);
+        let known = match markdown {
+            true => {
+                let wanted = markdown::wanted(&r.schema, docs.iter().map(|(d, _)| d));
+                markdown::lookup(&client, &site, wanted).await?
+            }
+            false => markdown::Known::default(),
+        };
         // Where documents may share a filename, a download names its document (spec N1):
         // the schema scopes filenames, or two listed documents share one.
         let compound =
@@ -384,11 +393,26 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             let name = slug_field
                 .and_then(|f| draft.get(f))
                 .and_then(Value::as_str);
-            let file = doc_name(name, id, "json");
+            // The whole-file check reads it as named by its slug; by id, it reads the same,
+            // since the file holds its slug field.
+            let as_md = |rel: &Path| {
+                let p = published.as_ref();
+                markdown::to_markdown_file(&site, slug, rel, &r.schema, &draft, p, id, &known)
+            };
+            let md = match markdown {
+                true => as_md(&Path::new(folder).join(doc_name(name, id, "md"))),
+                false => None,
+            };
+            let ext = if matches!(md, Some(Ok(_))) {
+                "md"
+            } else {
+                "json"
+            };
+            let file = doc_name(name, id, ext);
             let mut rel = Path::new(folder).join(&file);
             // A slug that can't be a file name is saved by id, and listed (spec D14).
             // The slug is the server's words: quoted with the key hidden, and cut.
-            if let Some(name) = name.filter(|n| file != format!("{n}.json")) {
+            if let Some(name) = name.filter(|n| file != format!("{n}.{ext}")) {
                 let why = match name {
                     "" => "its slug is empty".to_owned(),
                     name => format!("its slug {} can't be a file name", client.their_words(name)),
@@ -399,7 +423,7 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             if !run.claims.take(run.dir, &rel) {
                 // Only a slug names a file other than by id, and the id wasn't written
                 // yet: taken by id, it came twice.
-                let by_id = Path::new(folder).join(format!("{id}.json"));
+                let by_id = Path::new(folder).join(format!("{id}.{ext}"));
                 let took = match name {
                     Some(name) if rel != by_id && run.claims.take(run.dir, &by_id) => name,
                     _ => {
@@ -416,13 +440,16 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                     ))
                 );
             }
-            run.save(
-                &site,
-                &rel,
-                id,
-                r.schema.upload.is_some(),
-                to_json(&r.schema, &draft, published.as_ref(), id).as_bytes(),
-            );
+            let bytes = match md {
+                Some(Ok(text)) => text,
+                lost => {
+                    if let Some(Err(why)) = lost {
+                        lost_markdown(&client, &rel, &why);
+                    }
+                    to_json(&r.schema, &draft, published.as_ref(), id)
+                }
+            };
+            run.save(&site, &rel, id, false, bytes.as_bytes());
         }
         pulled.push(folder.to_owned());
     }
@@ -461,18 +488,36 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             );
             continue;
         };
-        let rel = Path::new("globals").join(format!("{name}.json"));
+        let md = match args.markdown && markdown::takes_markdown(&r.schema) {
+            true => {
+                let wanted = markdown::wanted(&r.schema, std::iter::once(&draft));
+                let known = markdown::lookup(&client, &site, wanted).await?;
+                let rel = Path::new("globals").join(format!("{name}.md"));
+                let p = published.as_ref();
+                markdown::to_markdown_file(&site, "globals", &rel, &r.schema, &draft, p, id, &known)
+            }
+            false => None,
+        };
+        let ext = if matches!(md, Some(Ok(_))) {
+            "md"
+        } else {
+            "json"
+        };
+        let rel = Path::new("globals").join(format!("{name}.{ext}"));
         if !run.claims.take(run.dir, &rel) {
             run.fail(&format!("{}: already written by this run", rel.display()));
             continue;
         }
-        run.save(
-            &site,
-            &rel,
-            id,
-            false,
-            to_json(&r.schema, &draft, published.as_ref(), id).as_bytes(),
-        );
+        let bytes = match md {
+            Some(Ok(text)) => text,
+            lost => {
+                if let Some(Err(why)) = lost {
+                    lost_markdown(&client, &rel, &why);
+                }
+                to_json(&r.schema, &draft, published.as_ref(), id)
+            }
+        };
+        run.save(&site, &rel, id, false, bytes.as_bytes());
     }
 
     run.twins_left();
@@ -501,6 +546,17 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
 
     println!("{}", run.summary());
     Ok(run.exit())
+}
+
+/// The line of a document written as JSON at `rel` since Markdown would lose `why` (spec
+/// M13): the server's words, as `why` may quote them.
+fn lost_markdown(client: &Client, rel: &Path, why: &str) {
+    let why = format!(
+        "{}: written as JSON; Markdown would lose {}",
+        rel.display(),
+        client.their_words(why)
+    );
+    eprintln!("! {}", shown(&why));
 }
 
 /// One upload document to pull with its file.
@@ -962,24 +1018,10 @@ pub fn to_json(
         top.push(("_status", status.into()));
     }
     let fields = input(schema, draft);
-    // Whole: every field either copy has, nulls included, so a restore leaves nothing of
-    // the draft behind.
-    let whole = published.map(|published| {
-        let theirs = input(schema, published);
-        let names = (schema.data().iter().map(|f| f.name.as_str()))
-            .filter(|n| fields.iter().chain(&theirs).any(|(k, _)| k == n));
-        let value = |of: &[(&str, Value)], n: &str| {
-            let v = of.iter().find(|(k, _)| *k == n);
-            v.map_or(Value::Null, |(_, v)| v.clone())
-        };
-        names
-            .map(|n| (n, value(&theirs, n), value(&fields, n)))
-            .collect::<Vec<_>>()
-    });
+    let whole = published.and_then(|p| published_copy(schema, &fields, p));
     top.extend(fields);
     let mut out = object(&top, "");
-    if let Some(whole) = whole.filter(|w| w.iter().any(|(_, theirs, mine)| theirs != mine)) {
-        let whole: Vec<(&str, Value)> = whole.into_iter().map(|(n, v, _)| (n, v)).collect();
+    if let Some(whole) = whole {
         // `object` ends `\n}`: `_published` goes in before it.
         out.truncate(out.len() - 2);
         out.push_str(&format!(
@@ -988,6 +1030,30 @@ pub fn to_json(
         ));
     }
     out + "\n"
+}
+
+/// `published` as `_published` holds it, or `None` where it has the draft's `fields`. Whole:
+/// every field either copy has, nulls included, so a restore leaves nothing of the draft
+/// behind.
+fn published_copy<'a>(
+    schema: &'a CollectionSchema,
+    fields: &[(&str, Value)],
+    published: &Map<String, Value>,
+) -> Option<Vec<(&'a str, Value)>> {
+    let theirs = input(schema, published);
+    let value = |of: &[(&str, Value)], n: &str| {
+        let v = of.iter().find(|(k, _)| *k == n);
+        v.map_or(Value::Null, |(_, v)| v.clone())
+    };
+    let names = (schema.data().iter().map(|f| f.name.as_str()))
+        .filter(|n| fields.iter().chain(&theirs).any(|(k, _)| k == n));
+    let whole: Vec<_> = names
+        .map(|n| (n, value(&theirs, n), value(fields, n)))
+        .collect();
+    whole
+        .iter()
+        .any(|(_, theirs, mine)| theirs != mine)
+        .then(|| whole.into_iter().map(|(n, v, _)| (n, v)).collect())
 }
 
 /// `entries` as a JSON object in their order, its lines indented by `indent`; it ends
@@ -1547,7 +1613,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_is_refused_while_unavailable() {
+    fn markdown_and_files_get_as_far_as_the_server() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let args = PullArgs {
             dir: "x".into(),
@@ -1556,18 +1622,6 @@ mod tests {
             files: true,
             collections: vec![],
             globals: false,
-        };
-        let Err(Fatal(why)) = rt.block_on(run(&args)) else {
-            panic!("--markdown was let through");
-        };
-        assert_eq!(
-            why,
-            "`--markdown` isn't available yet; pull writes JSON for now"
-        );
-        // `--files` alone gets as far as the server.
-        let args = PullArgs {
-            markdown: false,
-            ..args
         };
         let Err(Fatal(why)) = rt.block_on(run(&args)) else {
             panic!("ran without a server");
@@ -1623,6 +1677,28 @@ mod tests {
             fs::remove_file(d.join("media/notes.md.json")).unwrap();
             run.twin(&site, Path::new("media/notes.json"), ID, true);
             assert!(!d.join("media/notes.md").exists());
+        }
+
+        #[test]
+        fn an_uploads_sidecar_is_never_a_twin() {
+            let site = site(schema(json!({"slug": "media", "upload": true, "fields": [
+                {"name": "alt", "type": "text"},
+            ]})));
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            fs::create_dir(d.join("media")).unwrap();
+            // The upload `x` and its sidecar, which carries the id being written as `x.md`.
+            fs::write(d.join("media/x"), "bytes").unwrap();
+            let sidecar = format!("{{\"id\": \"{ID}\"}}\n");
+            fs::write(d.join("media/x.json"), &sidecar).unwrap();
+            let mut run = Run::new(d);
+            run.twin(&site, Path::new("media/x.md"), ID, true);
+            assert_eq!(fs::read_to_string(d.join("media/x.json")).unwrap(), sidecar);
+            assert!(run.noted.is_empty());
+            // Without its upload it's a document with that id, pull's own: removed.
+            fs::remove_file(d.join("media/x")).unwrap();
+            run.twin(&site, Path::new("media/x.md"), ID, true);
+            assert!(!d.join("media/x.json").exists());
         }
 
         #[test]

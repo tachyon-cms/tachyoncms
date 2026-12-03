@@ -1,0 +1,441 @@
+//! `--markdown`: a document written as Markdown only where push reads every field of it
+//! back as stored (spec D10, M13).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+use tachyon_core::CollectionSchema;
+use tachyon_core::richtext::{self, RenderCtx, UploadView};
+use tachyon_core::schema::{Field, FieldKind, RelationTo, data_fields};
+use uuid::Uuid;
+
+use super::{BUDGET, hold, input, published_copy, weight};
+use crate::client::{self, Client, Fatal};
+use crate::content::front_matter;
+use crate::content::out::shown;
+use crate::content::push::{MAX_IN, MAX_URL, Status, Why, page, read_document, value_at};
+use crate::content::{Site, as_id};
+
+/// What pull knows of the documents a collection links to, from [`lookup`].
+#[derive(Default)]
+pub struct Known {
+    /// Each document's slug, by collection and id, where no other document there holds it.
+    slugs: HashMap<(String, Uuid), String>,
+    /// The same, the other way round.
+    ids: HashMap<(String, String), Uuid>,
+    /// Each upload document the key reads, by collection and id.
+    uploads: HashMap<(String, Uuid), UploadView>,
+}
+
+/// The one top-level rich text field of `schema`, which a body holds; `None` with none or
+/// several.
+fn body_field(schema: &CollectionSchema) -> Option<&Field> {
+    let mut rich = (schema.data().iter()).filter(|f| matches!(f.kind, FieldKind::RichText { .. }));
+    match (rich.next(), rich.next()) {
+        (Some(f), None) => Some(f),
+        _ => None,
+    }
+}
+
+/// Whether documents of `schema` may be written as Markdown at all.
+pub fn takes_markdown(schema: &CollectionSchema) -> bool {
+    body_field(schema).is_some()
+}
+
+/// `f(field, value, path)` on every value in `v` that isn't a group or rows, at any depth,
+/// by `fields`.
+fn each_field(
+    fields: &[Field],
+    v: &mut Value,
+    at: &str,
+    f: &mut dyn FnMut(&Field, &mut Value, &str),
+) {
+    let Value::Object(o) = v else { return };
+    for field in data_fields(fields).iter() {
+        let Some(v) = o.get_mut(&field.name) else {
+            continue;
+        };
+        let at = match at {
+            "" => field.name.clone(),
+            at => format!("{at}.{}", field.name),
+        };
+        match (&field.kind, v) {
+            (FieldKind::Group { fields }, g) => each_field(fields, g, &at, f),
+            (FieldKind::Array { fields, .. }, Value::Array(rows)) => {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    each_field(fields, row, &format!("{at}.{i}"), f);
+                }
+            }
+            (kind @ FieldKind::Blocks { .. }, Value::Array(rows)) => {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    let b = row.get("blockType").and_then(Value::as_str);
+                    if let Some(b) = b.and_then(|b| kind.block(b)) {
+                        each_field(&b.fields, row, &format!("{at}.{i}"), f);
+                    }
+                }
+            }
+            (_, v) => f(field, v, &at),
+        }
+    }
+}
+
+/// A relationship or upload value's links, one per item of a `hasMany` list.
+fn items(v: &mut Value, has_many: bool) -> Vec<&mut Value> {
+    if has_many && let Value::Array(items) = v {
+        return items.iter_mut().collect();
+    }
+    vec![v]
+}
+
+/// The collection and id a stored link names: an id where the field links one collection,
+/// else `{relationTo, value}`.
+fn target(v: &Value, to: &RelationTo) -> Option<(String, Uuid)> {
+    match (v, to) {
+        (Value::String(id), RelationTo::One(c)) => Some((c.clone(), as_id(id)?)),
+        (Value::Object(o), _) => Some((
+            o.get("relationTo")?.as_str()?.to_owned(),
+            as_id(o.get("value")?.as_str()?)?,
+        )),
+        _ => None,
+    }
+}
+
+/// Every `{relationTo, value}` inside rich text `v`: its links, relationships and uploads.
+fn rich_links(v: &Value, out: &mut Vec<(String, Uuid)>) {
+    match v {
+        Value::Object(o) => {
+            if let (Some(Value::String(c)), Some(Value::String(id))) =
+                (o.get("relationTo"), o.get("value"))
+                && let Some(id) = as_id(id)
+            {
+                out.push((c.clone(), id));
+            }
+            o.values().for_each(|v| rich_links(v, out));
+        }
+        Value::Array(a) => a.iter().for_each(|v| rich_links(v, out)),
+        _ => {}
+    }
+}
+
+/// The documents `docs`, of `schema`, link to: ids by collection.
+pub fn wanted<'a>(
+    schema: &CollectionSchema,
+    docs: impl Iterator<Item = &'a Map<String, Value>>,
+) -> BTreeMap<String, BTreeSet<Uuid>> {
+    let mut found = Vec::new();
+    for d in docs {
+        let mut d = Value::Object(d.clone());
+        each_field(schema.data(), &mut d, "", &mut |f, v, _| match &f.kind {
+            FieldKind::RichText { .. } => rich_links(v, &mut found),
+            FieldKind::Relationship {
+                relation_to,
+                has_many,
+                ..
+            }
+            | FieldKind::Upload {
+                relation_to,
+                has_many,
+                ..
+            } => found.extend(
+                items(v, *has_many)
+                    .into_iter()
+                    .filter_map(|v| target(v, relation_to)),
+            ),
+            _ => {}
+        });
+    }
+    let mut out: BTreeMap<String, BTreeSet<Uuid>> = BTreeMap::new();
+    for (c, id) in found {
+        out.entry(c).or_default().insert(id);
+    }
+    out
+}
+
+/// The slug of each document in `wanted`, and how each upload shows, from `where[id][in]`
+/// lists as long as fit in 4 KB of URL (spec M8): drafts first where the key reads them,
+/// then published copies for the rest. A collection that can't be read is said once, and
+/// its documents are known by id only. A collection's answers together may weigh no more
+/// than pull holds for one collection.
+pub async fn lookup(
+    client: &Client,
+    site: &Site,
+    wanted: BTreeMap<String, BTreeSet<Uuid>>,
+) -> Result<Known, Fatal> {
+    let mut known = Known::default();
+    // Collection and slug to the ids holding it.
+    let mut holders: HashMap<(String, String), BTreeSet<Uuid>> = HashMap::new();
+    for (c, ids) in wanted {
+        let Some(r) = site.collections.get(&c) else {
+            continue;
+        };
+        let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
+        let upload = r.schema.upload.is_some();
+        if slug_field.is_none() && !upload {
+            continue;
+        }
+        let Ok(seg) = client::segment(&c) else {
+            continue;
+        };
+        let passes: &[&str] = if r.drafts {
+            &["&draft=true", ""]
+        } else {
+            &[""]
+        };
+        let mut left: Vec<Uuid> = ids.into_iter().collect();
+        let mut held = 0;
+        let mut found = Vec::new();
+        let mut failed = None;
+        'passes: for draft in passes {
+            let head = format!("api/{seg}?depth=0&limit={MAX_IN}{draft}&where[id][in]=");
+            // Room for the ids, with `&page=` and three digits on the end, as push's.
+            let room = MAX_URL.saturating_sub(client.base.as_str().len() + head.len() + 9);
+            let per = (room / 37).clamp(1, MAX_IN);
+            for batch in left.chunks(per) {
+                let ids: Vec<String> = batch.iter().map(Uuid::to_string).collect();
+                let at = format!("{head}{}&page=1", ids.join(","));
+                // One page: a batch is no longer than a page.
+                let docs = match page(client, &at).await {
+                    Ok((docs, _)) => docs,
+                    Err(Why::Stop(f)) => return Err(f),
+                    Err(Why::File(why)) => {
+                        failed = Some(why);
+                        break 'passes;
+                    }
+                };
+                for d in docs {
+                    if let Err(Why::File(why)) = hold(&mut held, weight(&d), BUDGET, &c) {
+                        failed = Some(why);
+                        break 'passes;
+                    }
+                    let Some(id) = d.get("id").and_then(Value::as_str).and_then(as_id) else {
+                        continue;
+                    };
+                    let text = |k: &str| d.get(k).and_then(Value::as_str).map(str::to_owned);
+                    if let Some(slug) = slug_field.and_then(text) {
+                        holders.entry((c.clone(), slug)).or_default().insert(id);
+                    }
+                    if upload {
+                        let view = UploadView {
+                            url: String::new(),
+                            width: None,
+                            height: None,
+                            alt: text("alt"),
+                            mime_type: text("mimeType").unwrap_or_default(),
+                            filename: text("filename").unwrap_or_default(),
+                            srcset: Vec::new(),
+                            sources: Vec::new(),
+                        };
+                        known.uploads.insert((c.clone(), id), view);
+                    }
+                    found.push(id);
+                }
+            }
+            left.retain(|id| !found.contains(id));
+        }
+        if let Some(why) = failed {
+            let why = format!("{c}: {why}; documents linking to it may be written as JSON");
+            eprintln!("! {}", shown(&why));
+        }
+    }
+    for ((c, slug), ids) in holders {
+        // A slug two documents hold names neither: those links are written by id.
+        if let [id] = ids.into_iter().collect::<Vec<_>>()[..] {
+            known.slugs.insert((c.clone(), id), slug.clone());
+            known.ids.insert((c, slug), id);
+        }
+    }
+    Ok(known)
+}
+
+/// Document `id` (its working copy `draft`, its published copy `published`) as the `.md`
+/// file `rel` of `collection` (`globals` for a global), or why it can't be one: `None`
+/// when `schema` has no one rich text field for a body, which isn't a loss. Front matter
+/// holds `id`, `_status`, then the fields in schema order: links by slug where `known`
+/// has one (`ann`, `authors/ann`), else by id; uploads as `media:<collection>/<id>`; other
+/// rich text as Markdown. Then the whole-file check (M13): the text, read back by push's
+/// reader with its slugs mapped back to ids, must hold every field as stored.
+#[allow(clippy::too_many_arguments)]
+pub fn to_markdown_file(
+    site: &Site,
+    collection: &str,
+    rel: &Path,
+    schema: &CollectionSchema,
+    draft: &Map<String, Value>,
+    published: Option<&Map<String, Value>>,
+    id: Uuid,
+    known: &Known,
+) -> Option<Result<String, String>> {
+    let body = body_field(schema)?;
+    let stored = input(schema, draft);
+    if published.is_some_and(|p| published_copy(schema, &stored, p).is_some()) {
+        return Some(Err(
+            "the published copy, which differs from the draft".into()
+        ));
+    }
+    let slug = |c: &str, v: &Value| {
+        let id = as_id(v.as_str()?)?;
+        known.slugs.get(&(c.to_owned(), id)).cloned()
+    };
+    let upload = |c: &str, v: &Value| {
+        let id = as_id(v.as_str()?)?;
+        known.uploads.get(&(c.to_owned(), id)).cloned()
+    };
+    let ctx = RenderCtx {
+        link_url: &|_, _| None,
+        title: &|_, _| None,
+        slug: &slug,
+        upload: &upload,
+    };
+    Some(write_and_check(
+        (site, collection, rel),
+        schema,
+        &body.name,
+        stored,
+        published.is_some(),
+        id,
+        (&ctx, known),
+    ))
+}
+
+/// [`to_markdown_file`] once it's known a body can hold `body`.
+fn write_and_check(
+    (site, collection, rel): (&Site, &str, &Path),
+    schema: &CollectionSchema,
+    body: &str,
+    stored: Vec<(&str, Value)>,
+    published: bool,
+    id: Uuid,
+    (ctx, known): (&RenderCtx, &Known),
+) -> Result<String, String> {
+    let id_of = |c: &str, s: &str| {
+        let id = known.ids.get(&(c.to_owned(), s.to_owned()))?;
+        Some(id.to_string())
+    };
+    // Every rich text value, nested too, first: its own check names what's lost.
+    let mut stored = Value::Object(stored.into_iter().map(|(k, v)| (k.into(), v)).collect());
+    let mut lost = None;
+    each_field(schema.data(), &mut stored, "", &mut |f, v, at| {
+        if lost.is_none() && v.is_object() && matches!(f.kind, FieldKind::RichText { .. }) {
+            lost = richtext::markdown_round_trip_loss(v, &f.kind, ctx, &id_of)
+                .map(|what| format!("{what} in {at}"));
+        }
+    });
+    if let Some(lost) = lost {
+        return Err(lost);
+    }
+    // What the file holds, and what push should read back from it: rich text as Markdown,
+    // links as stored.
+    let mut want = stored.clone();
+    let mut file = stored;
+    each_field(schema.data(), &mut file, "", &mut |f, v, _| match &f.kind {
+        FieldKind::RichText { .. } if v.is_object() => {
+            *v = richtext::to_markdown(v, &f.kind, ctx).into()
+        }
+        FieldKind::Relationship {
+            relation_to,
+            has_many,
+            ..
+        } => {
+            for v in items(v, *has_many) {
+                let Some((c, id)) = target(v, relation_to) else {
+                    continue;
+                };
+                let slug = known.slugs.get(&(c.clone(), id));
+                *v = match (slug, relation_to.is_polymorphic()) {
+                    (Some(s), false) => s.clone().into(),
+                    (Some(s), true) => format!("{c}/{s}").into(),
+                    (None, false) => json!({"id": id.to_string()}),
+                    (None, true) => json!({"relationTo": c, "id": id.to_string()}),
+                };
+            }
+        }
+        FieldKind::Upload {
+            relation_to,
+            has_many,
+            ..
+        } => {
+            for v in items(v, *has_many) {
+                if let Some((c, id)) = target(v, relation_to) {
+                    *v = format!("media:{c}/{id}").into();
+                }
+            }
+        }
+        _ => {}
+    });
+    let Value::Object(mut file) = file else {
+        unreachable!("an object stays an object")
+    };
+    // The body: Markdown after the front matter, or, where it would be blank (which sets
+    // nothing), a front matter value.
+    let text = match file.get(body) {
+        Some(Value::String(md)) if !md.trim().is_empty() => {
+            let md = format!("{}\n", md.trim_end_matches('\n'));
+            file.remove(body);
+            md
+        }
+        _ => String::new(),
+    };
+    if !text.is_empty() {
+        want[body] = json!({"format": "markdown", "value": text});
+    }
+    each_field(schema.data(), &mut want, "", &mut |f, v, at| {
+        let written = at == body && !text.is_empty();
+        if !written && matches!(f.kind, FieldKind::RichText { .. }) && v.is_object() {
+            *v = json!({"format": "markdown", "value": richtext::to_markdown(v, &f.kind, ctx)});
+        }
+    });
+
+    let status = schema.drafts().then_some(match published {
+        true => "published",
+        false => "draft",
+    });
+    let id_value = Value::String(id.to_string());
+    let status_value = status.map(Value::from);
+    let mut top: Vec<(&str, &Value)> = vec![("id", &id_value)];
+    if let Some(s) = &status_value {
+        top.push(("_status", s));
+    }
+    // In schema order: a map is in key order.
+    let fields = schema
+        .data()
+        .iter()
+        .filter_map(|f| file.get_key_value(&f.name));
+    top.extend(fields.map(|(k, v)| (k.as_str(), v)));
+    let src = front_matter::write(&top)? + &text;
+
+    // Read back as push reads it.
+    let mut back = read_document(site, collection, rel, &src)
+        .map_err(|e| format!("a value that doesn't read back: {}", e[0]))?;
+    if back.id != Some(id) {
+        return Err("its id".into());
+    }
+    let want_status = status.map(|s| match s {
+        "published" => Status::Published,
+        _ => Status::Draft,
+    });
+    if back.status != want_status {
+        return Err("its _status".into());
+    }
+    for r in back.refs.iter().filter(|r| !r.rich) {
+        let found = known.ids.get(&(r.collection.clone(), r.slug.clone()));
+        let (Some(found), Some(v)) = (found, value_at(&mut back.fields, &r.at)) else {
+            return Err(format!("a difference at {}", r.at));
+        };
+        *v = found.to_string().into();
+    }
+    let Value::Object(want) = want else {
+        unreachable!("an object stays an object")
+    };
+    let names = schema.data().iter().map(|f| f.name.as_str());
+    let names = names.filter(|n| want.contains_key(*n) || back.fields.contains_key(*n));
+    for n in names {
+        if want.get(n) != back.fields.get(n) {
+            return Err(format!("a difference at {n}"));
+        }
+    }
+    if back.fields.len() != want.len() {
+        return Err("a difference".into());
+    }
+    Ok(src)
+}

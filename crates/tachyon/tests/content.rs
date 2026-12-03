@@ -3728,3 +3728,216 @@ mod pull_files {
         admin.close().await;
     }
 }
+
+mod pull_markdown {
+    use super::*;
+
+    async fn create(admin: &support::Admin, c: &str, body: Value) -> String {
+        let (status, res) = admin
+            .send(Method::POST, &format!("/api/{c}"), Some(body))
+            .await;
+        assert_eq!(status, 201, "{res}");
+        res["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn send(admin: &support::Admin, method: Method, at: &str, body: Option<Value>) {
+        let (status, res) = admin.send(method, at, body).await;
+        assert_eq!(status, 200, "{at}: {res}");
+    }
+
+    fn text(dir: &Path, rel: &str) -> String {
+        std::fs::read_to_string(dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_superscript_moves_md_to_json_and_removes_the_md(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        let id = create(
+            &admin,
+            "posts",
+            json!({"title": "Hi", "slug": "hi",
+                "content": {"format": "markdown", "value": "Plain *text*."}}),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let args = ["--markdown", "--collection", "posts"];
+        let run = pull(port, &key, d, &args).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(run.stderr, "", "{run:?}");
+        assert!(!d.join("posts/hi.json").exists(), "{run:?}");
+        let md = text(d, "posts/hi.md");
+        assert!(
+            md.starts_with(&format!(
+                "---\nid: {id}\n_status: draft\ntitle: Hi\nslug: hi\n"
+            )),
+            "{md}"
+        );
+        assert!(md.ends_with("---\nPlain *text*.\n"), "{md}");
+
+        // A superscript Markdown can't say: the next pull writes JSON and removes the `.md`.
+        let sup = json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": "x"},
+            {"type": "text", "text": "2", "marks": [{"type": "superscript"}]},
+        ]}]});
+        let at = format!("/api/posts/{id}");
+        send(&admin, Method::PATCH, &at, Some(json!({"content": sup}))).await;
+        let run = pull(port, &key, d, &args).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(!d.join("posts/hi.md").exists(), "{run:?}");
+        assert!(d.join("posts/hi.json").is_file(), "{run:?}");
+        assert!(run.lines().contains(&"- posts/hi.md"), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "! posts/hi.json: written as JSON; Markdown would lose a superscript at \
+             content.0.content.0 in content\n",
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn relationships_are_written_as_slugs(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "notes", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "who", "type": "relationship", "relationTo": ["authors", "parts"]},
+                {"name": "body", "type": "richText", "relationTo": ["authors"]},
+            ]}),
+        )
+        .await;
+        let ann = create(&admin, "authors", json!({"name": "Ann", "slug": "ann"})).await;
+        let nobody = create(&admin, "authors", json!({"name": "No slug", "slug": null})).await;
+        create(
+            &admin,
+            "posts",
+            json!({"title": "By Ann", "slug": "by-ann", "author": ann,
+                "content": {"format": "markdown", "value": "See [Ann](doc:authors/ann)."}}),
+        )
+        .await;
+        create(
+            &admin,
+            "posts",
+            json!({"title": "By nobody", "slug": "by-nobody", "author": nobody}),
+        )
+        .await;
+        create(
+            &admin,
+            "notes",
+            json!({"slug": "n", "who": {"relationTo": "authors", "value": ann},
+                "body": {"format": "markdown", "value": "Hi."}}),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let run = pull(port, &key, d, &["--markdown"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(run.stderr, "", "{run:?}");
+        let by_ann = text(d, "posts/by-ann.md");
+        assert!(by_ann.contains("\nauthor: ann\n"), "{by_ann}");
+        assert!(
+            by_ann.ends_with("---\nSee [Ann](doc:authors/ann).\n"),
+            "{by_ann}"
+        );
+        let by_nobody = text(d, "posts/by-nobody.md");
+        assert!(
+            by_nobody.contains(&format!("\nauthor:\n  id: {nobody}\n")),
+            "{by_nobody}"
+        );
+        let note = text(d, "notes/n.md");
+        assert!(note.contains("\nwho: authors/ann\n"), "{note}");
+        // No rich text field: JSON, and nothing said.
+        assert!(d.join("authors/ann.json").is_file(), "{run:?}");
+
+        // Read back by push, every slug finds its document again: nothing is written.
+        let before = writes(&pool).await;
+        let run = push(port, &key, d, &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.lines()
+                .split_last()
+                .unwrap()
+                .1
+                .iter()
+                .all(|l| l.starts_with("= ")),
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before, "{run:?}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_draft_differing_from_published_is_written_as_json(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        let id = create(&admin, "posts", json!({"title": "Old", "slug": "edited"})).await;
+        send(
+            &admin,
+            Method::POST,
+            &format!("/api/posts/{id}/publish"),
+            None,
+        )
+        .await;
+        let same = create(&admin, "posts", json!({"title": "Same", "slug": "same"})).await;
+        send(
+            &admin,
+            Method::POST,
+            &format!("/api/posts/{same}/publish"),
+            None,
+        )
+        .await;
+        send(
+            &admin,
+            Method::PATCH,
+            &format!("/api/posts/{id}"),
+            Some(json!({"title": "New"})),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let run = pull(port, &key, d, &["--markdown", "--collection", "posts"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(!d.join("posts/edited.md").exists(), "{run:?}");
+        let v: Value = serde_json::from_str(&text(d, "posts/edited.json")).unwrap();
+        assert_eq!(v["title"], "New");
+        assert_eq!(v["_published"]["title"], "Old");
+        assert_eq!(
+            run.stderr,
+            "! posts/edited.json: written as JSON; Markdown would lose the published copy, \
+             which differs from the draft\n",
+            "{run:?}"
+        );
+        // Published and unchanged: Markdown, `_status: published`.
+        assert!(
+            text(d, "posts/same.md").contains("\n_status: published\n"),
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_slug_that_would_read_back_as_an_id_is_written_as_json(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        // A valid slug that push reads as an id: the whole-file check catches it.
+        let odd = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f70";
+        let ann = create(&admin, "authors", json!({"name": "Ann", "slug": odd})).await;
+        create(
+            &admin,
+            "posts",
+            json!({"title": "T", "slug": "t", "author": ann}),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let run = pull(port, &key, d, &["--markdown", "--collection", "posts"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(d.join("posts/t.json").is_file(), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "! posts/t.json: written as JSON; Markdown would lose a difference at author\n",
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+}
