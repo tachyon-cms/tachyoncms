@@ -525,6 +525,10 @@ pub fn write_file(dir: &Path, rel: &Path, bytes: &[u8]) -> Result<Metadata, Stri
 /// Removes pull's own temp files older than a day from `folder`: regular files only, by
 /// their one prefix, nothing else (spec D14). Errors are ignored: a leftover costs nothing.
 pub fn sweep(folder: &Path) {
+    // A link to a folder is followed by `read_dir`: sweep only a real one, as pull writes.
+    if !fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(folder) else {
         return;
     };
@@ -716,6 +720,20 @@ mod tests {
                 "keep.json"
             ]
         );
+    }
+
+    #[test]
+    fn a_symlinked_folder_is_never_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        let f = fs::File::create(outside.join(".tachyon-pull-old")).unwrap();
+        f.set_modified(old).unwrap();
+        let posts = dir.path().join("posts");
+        std::os::unix::fs::symlink(&outside, &posts).unwrap();
+        sweep(&posts);
+        assert!(outside.join(".tachyon-pull-old").exists());
     }
 
     #[test]
