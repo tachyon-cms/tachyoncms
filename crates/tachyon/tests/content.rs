@@ -4352,6 +4352,62 @@ mod pull_markdown {
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_gallery_and_a_nested_rich_text_image_are_paths(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        shots(&admin).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "albums", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "gallery", "type": "upload", "relationTo": "media", "hasMany": true},
+                {"name": "extra", "type": "group", "fields": [
+                    {"name": "note", "type": "richText", "relationTo": ["media"],
+                        "upload": {"collections": {"media": {}}}},
+                ]},
+                {"name": "body", "type": "richText", "relationTo": ["media"],
+                    "upload": {"collections": {"media": {}}}},
+            ]}),
+        )
+        .await;
+        let mut ids = Vec::new();
+        for (name, bytes) in [("a.txt", b"aaa"), ("b.txt", b"bbb")] {
+            let file = super::pull_files::upload(
+                port,
+                &key,
+                Method::POST,
+                "/api/media",
+                name,
+                bytes,
+                json!({"alt": name}),
+            )
+            .await;
+            ids.push(file["id"].as_str().unwrap().to_owned());
+        }
+        let markdown = |v: String| json!({"format": "markdown", "value": v});
+        create(
+            &admin,
+            "albums",
+            json!({"slug": "al", "gallery": ids,
+                "extra": {"note": markdown(format!("![](media:media/{})", ids[1]))},
+                "body": markdown("Hello.".into())}),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let run = pull(port, &key, d, &["--markdown", "--files"]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        let md = text(d, "albums/al.md");
+        assert!(
+            md.contains("gallery:\n- ../media/a.txt\n- ../media/b.txt\n"),
+            "{md}"
+        );
+        assert!(md.contains("](../media/b.txt)"), "{md}");
+        assert!(!md.contains("media:media/"), "{md}");
+        pushes_nothing(&pool, port, &key, d, &[]).await;
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn with_files_an_upload_is_a_path_that_moves_servers(pool: PgPool) {
         let (port, admin, key) = site(pool.clone()).await;
         shots(&admin).await;
