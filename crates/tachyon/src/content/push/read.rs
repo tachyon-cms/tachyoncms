@@ -210,6 +210,8 @@ pub fn read_document(
         (&remote.access, name),
         (&mut input.refs, &mut input.locals),
         &mut errors,
+        // A collection with drafts is written as a draft: `required` waits for a publish.
+        !remote.schema.drafts(),
     );
 
     // The published copy pull writes: read as the top level is, its links by id.
@@ -235,6 +237,7 @@ pub fn read_document(
             (&remote.access, name),
             (&mut refs, &mut locals),
             &mut errors,
+            true,
         );
         let ats = refs
             .into_iter()
@@ -380,7 +383,8 @@ pub(super) fn join(prefix: &str, name: &str) -> String {
 /// Reads the values in `obj` by their fields, at any depth: rich text strings become
 /// Markdown, links named by slug become `SlugRef`s, and `media:` uploads become ids.
 /// `(prefix, path)` is where `obj` is, with and without row indices (`rows.0`, `rows`);
-/// `(access, name)` the key's access entry and the collection's name. Below the top level
+/// `(access, name)` the key's access entry and the collection's name; `full`, whether the
+/// write is checked in full, `required` too, as the server checks it. Below the top level
 /// (which `read_document` checks), keys go through `unread`: one that couldn't be read
 /// back would never be seen to change.
 pub(super) fn walk(
@@ -390,6 +394,7 @@ pub(super) fn walk(
     (access, name): (&Value, &str),
     (refs, locals): (&mut Vec<SlugRef>, &mut Vec<Local>),
     errors: &mut Vec<String>,
+    full: bool,
 ) {
     let fields = data_fields(fields);
     for f in fields.iter() {
@@ -408,6 +413,7 @@ pub(super) fn walk(
                     (access, name),
                     (refs, locals),
                     errors,
+                    full,
                 )
             }
             (kind @ (FieldKind::Array { .. } | FieldKind::Blocks { .. }), Value::Array(rows)) => {
@@ -445,6 +451,7 @@ pub(super) fn walk(
                         (access, name),
                         (refs, locals),
                         errors,
+                        full,
                     );
                 }
             }
@@ -489,29 +496,22 @@ pub(super) fn walk(
                     v => one(v, at),
                 }
             }
-            // Options are in the schema: checked here, so a dry run catches what the server
-            // would refuse, in its words. A null clears the field.
-            (FieldKind::Select { options, .. } | FieldKind::Radio { options }, v)
-                if !v.is_null() =>
-            {
-                let listed = |x: &Value| {
-                    x.as_str()
-                        .is_some_and(|s| options.iter().any(|o| o.value() == s))
+            // Options are in the schema: checked here, in the server's own words, so a dry
+            // run catches what the server would refuse. A null clears the field; a blank
+            // where it's required is refused as the server refuses it.
+            (FieldKind::Select { .. } | FieldKind::Radio { .. }, v) if !v.is_null() => {
+                let blank = match v {
+                    Value::String(s) => s.trim().is_empty(),
+                    Value::Array(xs) => xs.is_empty(),
+                    _ => false,
                 };
-                let list = options
-                    .iter()
-                    .map(|o| o.value())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                match f.kind {
-                    FieldKind::Select { multiple: true, .. } => {
-                        if !v.as_array().is_some_and(|xs| xs.iter().all(listed)) {
-                            errors.push(format!("{at}: expected a list of: {list}"));
-                        }
-                    }
-                    _ if !listed(v) => errors.push(format!("{at}: expected one of: {list}")),
-                    _ => {}
-                }
+                // An empty list is blank only where the field takes a list.
+                let list = matches!(f.kind, FieldKind::Select { multiple: true, .. });
+                let why = match full && f.required && blank && (list || !v.is_array()) {
+                    true => Some("is required".to_owned()),
+                    false => tachyon_core::validate::option_error(&f.kind, v),
+                };
+                errors.extend(why.map(|why| format!("{at}: {why}")));
             }
             _ => {}
         }
@@ -1509,6 +1509,49 @@ pub(super) mod tests {
                 "rows.0.stage: expected one of: today",
             ]
         );
+    }
+
+    /// The reader's option check is the server's: each file fails with the very errors a
+    /// write of the same values gets back, a required blank too, in a collection without
+    /// drafts (where `required` holds) and with them (where it doesn't).
+    #[test]
+    fn option_errors_are_the_servers() {
+        for drafts in [false, true] {
+            let schema = json!({"slug": "features", "versions": {"drafts": drafts}, "fields": [
+                {"name": "stage", "type": "select", "required": true, "options": ["today", "headed"]},
+                {"name": "tags", "type": "select", "multiple": true, "required": true, "options": ["a"]},
+                {"name": "tone", "type": "radio", "options": ["warm"]},
+            ]});
+            let remote = remote(schema, json!({"read": true}));
+            let fields = remote.schema.data().to_vec();
+            let site = Site {
+                collections: BTreeMap::from([("features".to_owned(), remote)]),
+                globals: BTreeMap::new(),
+                allow_id_on_create: false,
+            };
+            let mode = match drafts {
+                true => tachyon_core::validate::Mode::Draft,
+                false => tachyon_core::validate::Mode::Full,
+            };
+            for doc in [
+                json!({"stage": "", "tags": [], "tone": "cold"}),
+                json!({"stage": " ", "tags": ["b"], "tone": 3}),
+                json!({"stage": "soon", "tags": "a", "tone": ""}),
+                json!({"stage": "today", "tags": ["a"], "tone": "warm"}),
+            ] {
+                let src = serde_json::to_string(&doc).unwrap();
+                let file = Path::new("features/a.json");
+                let mine = read_document(&site, "features", file, &src)
+                    .err()
+                    .unwrap_or_default();
+                let theirs =
+                    tachyon_core::validate::validate_document_in(mode, &fields, &doc, None);
+                let theirs: Vec<String> = (theirs.err().unwrap_or_default().into_iter())
+                    .map(|e| format!("{}: {}", e.path, e.message))
+                    .collect();
+                assert_eq!(mine, theirs, "drafts {drafts}: {doc}");
+            }
+        }
     }
 
     #[test]

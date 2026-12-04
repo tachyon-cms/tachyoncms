@@ -1455,25 +1455,7 @@ fn scalar_error(kind: &FieldKind, v: &Value) -> Option<String> {
         FieldKind::Url => {
             (!v.as_str().is_some_and(is_web_url)).then(|| "expected an http or https URL".into())
         }
-        FieldKind::Radio { options } => {
-            let ok = v
-                .as_str()
-                .is_some_and(|s| options.iter().any(|o| o.value() == s));
-            (!ok).then(|| format!("expected one of: {}", values_list(options)))
-        }
-        FieldKind::Select { options, multiple } => {
-            let allowed = |x: &Value| {
-                x.as_str()
-                    .is_some_and(|s| options.iter().any(|o| o.value() == s))
-            };
-            let list = values_list(options);
-            if *multiple {
-                let ok = v.as_array().is_some_and(|xs| xs.iter().all(allowed));
-                (!ok).then(|| format!("expected a list of: {list}"))
-            } else {
-                (!allowed(v)).then(|| format!("expected one of: {list}"))
-            }
-        }
+        FieldKind::Radio { .. } | FieldKind::Select { .. } => option_error(kind, v),
         FieldKind::Slug { .. } => (!v.as_str().is_some_and(is_slug)).then(|| {
             "expected lowercase letters, digits and single hyphens, like my-first-post".into()
         }),
@@ -1494,6 +1476,30 @@ fn scalar_error(kind: &FieldKind, v: &Value) -> Option<String> {
         FieldKind::Row { .. } | FieldKind::Collapsible { .. } | FieldKind::Tabs { .. } => None,
         FieldKind::Group { .. } => Some("expected an object".into()),
         FieldKind::Array { .. } | FieldKind::Blocks { .. } => Some("expected a list".into()),
+    }
+}
+
+/// Why `v` isn't a value a select or radio field of `kind` takes, in the words a write
+/// gets back: `None` when it is, or `kind` is neither. A null is checked by the caller,
+/// as is a required field's blank. Content push checks its files with it before any
+/// request, so the two can't drift.
+pub fn option_error(kind: &FieldKind, v: &Value) -> Option<String> {
+    let (options, multiple) = match kind {
+        FieldKind::Radio { options } => (options, false),
+        FieldKind::Select { options, multiple } => (options, *multiple),
+        _ => return None,
+    };
+    let allowed = |x: &Value| {
+        x.as_str()
+            .is_some_and(|s| options.iter().any(|o| o.value() == s))
+    };
+    let list = values_list(options);
+    match multiple {
+        true => {
+            let ok = v.as_array().is_some_and(|xs| xs.iter().all(allowed));
+            (!ok).then(|| format!("expected a list of: {list}"))
+        }
+        false => (!allowed(v)).then(|| format!("expected one of: {list}")),
     }
 }
 
