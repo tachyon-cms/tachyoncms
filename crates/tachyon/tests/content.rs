@@ -5084,7 +5084,7 @@ mod image {
         assert_eq!(run.code, Some(1), "{run:?}");
         assert!(
             run.stderr
-                .contains("✗ boards/x.md: body: line 3: is required"),
+                .contains("✗ boards/x.md: body: line 3: caption: is required"),
             "{run:?}"
         );
         assert_eq!(files(&pool).await, 0, "{run:?}");

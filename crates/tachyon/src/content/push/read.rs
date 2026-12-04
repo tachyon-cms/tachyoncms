@@ -782,11 +782,15 @@ pub(super) fn markdown(
             }
         }
         Err(found) => errors.extend(found.into_iter().map(|e| {
+            // A block's or an upload's own field is named, as the server's 422 names it.
+            let field = (e.path.rsplit_once("attrs.fields."))
+                .map(|(_, f)| format!("{f}: "))
+                .unwrap_or_default();
             let lined = e
                 .message
                 .strip_prefix("line ")
                 .and_then(|rest| rest.split_once(": "))
-                .and_then(|(n, m)| Some((n.parse::<usize>().ok()?, m)));
+                .and_then(|(n, m)| Some((n.parse::<usize>().ok()?, format!("{field}{m}"))));
             match (lined, first) {
                 (Some((n, m)), Some(f)) => format!("{at}: line {}: {m}", f + n - 1),
                 (Some((n, m)), None) => format!("{at}: line {n} of its value: {m}"),
