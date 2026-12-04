@@ -16,7 +16,7 @@ from pathlib import Path
 
 from analyze import Analysis, Check, Thresholds, analyze, render_markdown
 from metrics import IntervalStats, Sample, SampleWriter, utc_now_iso
-from monitor import Monitor, MonitorError, ServerExited
+from monitor import Monitor, validate_proc
 from seed import login
 from workload import Workload, WorkloadConfig, parse_mix
 
@@ -67,8 +67,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--mix", default="", help="name=weight,... overrides")
-    parser.add_argument("--max-created-docs", type=int, default=200)
-    parser.add_argument("--max-schedule-ops", type=int, default=60)
+    parser.add_argument("--max-created-docs", type=int, default=10_000)
+    parser.add_argument("--max-creates-per-minute", type=int, default=10)
+    parser.add_argument("--max-schedule-ops", type=int, default=10_000)
+    parser.add_argument("--max-schedules-per-minute", type=int, default=4)
     parser.add_argument("--schedule-horizon-seconds", type=float, default=15.0)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--email", default=os.environ.get("TACHYON_SOAK_EMAIL", "soak@example.com"))
@@ -95,23 +97,10 @@ def main(argv: list[str] | None = None) -> int:
     if thresholds.warmup_s >= args.duration_minutes * 60:
         parser.error("warm-up must be shorter than the total duration")
 
-    manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
-    token = login(args.base_url, args.email, args.password, timeout=args.timeout)
-    mix = parse_mix(args.mix)
-    workload = Workload(
-        WorkloadConfig(
-            base_url=args.base_url,
-            token=token,
-            manifest=manifest,
-            concurrency=args.concurrency,
-            timeout=args.timeout,
-            mix=mix,
-            max_created_docs=args.max_created_docs,
-            max_schedule_ops=args.max_schedule_ops,
-            schedule_horizon_seconds=args.schedule_horizon_seconds,
-            seed=args.seed,
-        )
-    )
+    if args.max_created_docs < 0 or args.max_creates_per_minute < 0:
+        parser.error("create limits must not be negative")
+    if args.max_schedule_ops < 0 or args.max_schedules_per_minute < 0:
+        parser.error("schedule limits must not be negative")
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -122,13 +111,35 @@ def main(argv: list[str] | None = None) -> int:
     duration_s = args.duration_minutes * 60.0
     next_tick = started + args.interval_seconds
     failure: BaseException | None = None
+    workload: Workload | None = None
+    mix: dict[str, float] = {}
 
-    print(
-        f"soak: {args.duration_minutes:.1f} min, warm-up {thresholds.warmup_s / 60:.1f} min, "
-        f"interval {args.interval_seconds:.1f}s, concurrency {args.concurrency}",
-        flush=True,
-    )
     try:
+        validate_proc()
+        manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+        token = login(args.base_url, args.email, args.password, timeout=args.timeout)
+        mix = parse_mix(args.mix)
+        workload = Workload(
+            WorkloadConfig(
+                base_url=args.base_url,
+                token=token,
+                manifest=manifest,
+                concurrency=args.concurrency,
+                timeout=args.timeout,
+                mix=mix,
+                max_created_docs=args.max_created_docs,
+                max_creates_per_minute=args.max_creates_per_minute,
+                max_schedule_ops=args.max_schedule_ops,
+                max_schedules_per_minute=args.max_schedules_per_minute,
+                schedule_horizon_seconds=args.schedule_horizon_seconds,
+                seed=args.seed,
+            )
+        )
+        print(
+            f"soak: {args.duration_minutes:.1f} min, warm-up {thresholds.warmup_s / 60:.1f} min, "
+            f"interval {args.interval_seconds:.1f}s, concurrency {args.concurrency}",
+            flush=True,
+        )
         workload.start()
         while True:
             now = time.monotonic()
@@ -137,12 +148,7 @@ def main(argv: list[str] | None = None) -> int:
             delay = next_tick - now
             if delay > 0:
                 time.sleep(delay)
-            try:
-                monitored = monitor.sample()
-            except ServerExited:
-                raise
-            except MonitorError as exc:
-                raise MonitorError(f"monitoring failed: {exc}") from exc
+            monitored = monitor.sample()
             records = workload.drain()
             stats = IntervalStats.from_records(records)
             sample = Sample(
@@ -153,10 +159,13 @@ def main(argv: list[str] | None = None) -> int:
                 pg_active=monitored.pg_active,
                 pg_idle=monitored.pg_idle,
                 pg_idle_in_tx=monitored.pg_idle_in_tx,
+                pg_idle_60s=monitored.pg_idle_60s,
                 requests=stats.requests,
                 http_4xx=stats.http_4xx,
                 http_5xx=stats.http_5xx,
                 expected_4xx=stats.expected_4xx,
+                worker_errors=stats.worker_errors,
+                transport_errors=stats.transport_errors,
                 unexpected_errors=stats.unexpected_errors,
                 error_rate=stats.error_rate,
                 p50_ms=stats.p50_ms,
@@ -171,7 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     except BaseException as exc:  # noqa: BLE001 - preserve the failure in the report
         failure = exc
     finally:
-        workload.stop()
+        if workload is not None:
+            workload.stop()
         monitor.close()
         writer.close()
 
@@ -194,7 +204,9 @@ def main(argv: list[str] | None = None) -> int:
         "concurrency": args.concurrency,
         "workload_mix": mix,
         "max_created_docs": args.max_created_docs,
+        "max_creates_per_minute": args.max_creates_per_minute,
         "max_schedule_ops": args.max_schedule_ops,
+        "max_schedules_per_minute": args.max_schedules_per_minute,
         "samples": len(writer.samples),
     }
     if failure is not None:

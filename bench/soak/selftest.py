@@ -1,10 +1,10 @@
 """Harness self-test for PostgreSQL connection-growth detection.
 
-This opens real connections to PostgreSQL directly from Python, uses the same
-monitor query as a soak run, and verifies that the detector fails on the growth.
-Every connection is closed in a ``finally`` block, and the script checks that
-the count returns to its baseline. It never starts, stops or instruments the
-Tachyon server.
+This opens real PostgreSQL connections through psql, samples the same
+``Monitor`` used by a soak run over time, and verifies that the detector fails
+on the growth. Every held connection is closed in a ``finally`` block, and the
+script waits for the count to return to its baseline. It never starts, stops or
+instruments the Tachyon server.
 """
 
 from __future__ import annotations
@@ -12,27 +12,29 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 
 from analyze import Thresholds, analyze
 from metrics import Sample, utc_now_iso
-from monitor import MonitorError, PgConnection, query_connection_counts
+from monitor import HeldConnection, Monitor, MonitorError, validate_proc
 
 
-def _sample(
-    elapsed_s: float, rss_kib: int, pg_total: int, *, p95_ms: float = 20.0
-) -> Sample:
+def _sample(elapsed_s: float, monitored, *, p95_ms: float = 20.0) -> Sample:
     return Sample(
         timestamp=utc_now_iso(),
         elapsed_s=elapsed_s,
-        rss_kib=rss_kib,
-        pg_total=pg_total,
-        pg_active=0,
-        pg_idle=pg_total,
-        pg_idle_in_tx=0,
-        requests=10,
+        rss_kib=monitored.rss_kib,
+        pg_total=monitored.pg_total,
+        pg_active=monitored.pg_active,
+        pg_idle=monitored.pg_idle,
+        pg_idle_in_tx=monitored.pg_idle_in_tx,
+        pg_idle_60s=monitored.pg_idle_60s,
+        requests=1,
         http_4xx=0,
         http_5xx=0,
         expected_4xx=0,
+        worker_errors=0,
+        transport_errors=0,
         unexpected_errors=0,
         error_rate=0.0,
         p50_ms=p95_ms * 0.7,
@@ -41,17 +43,13 @@ def _sample(
     )
 
 
-def _series(baseline: int, elevated: int, samples: int, interval: float) -> list[Sample]:
-    out: list[Sample] = []
-    for index in range(samples):
-        out.append(_sample(index * interval, 100 * 1024, baseline))
-    # Start the late samples after the early window, leaving a small gap so the
-    # windows cannot accidentally share a sample.
-    for index in range(samples):
-        out.append(
-            _sample((samples + 1 + index) * interval, 100 * 1024, elevated)
-        )
-    return out
+def _wait_for(monitor: Monitor, predicate, timeout: float):
+    deadline = time.monotonic() + timeout
+    last = monitor.sample()
+    while not predicate(last) and time.monotonic() < deadline:
+        time.sleep(0.1)
+        last = monitor.sample()
+    return last
 
 
 def run_connection_selftest(
@@ -61,34 +59,46 @@ def run_connection_selftest(
     samples: int = 5,
     interval: float = 0.2,
 ) -> dict:
+    validate_proc()
     hold_connections = max(3, hold_connections)
     samples = max(3, samples)
     interval = max(0.01, interval)
-    probe = PgConnection.connect(
-        database_url, application_name="tachyon-soak-selftest-probe"
-    )
-    held: list[PgConnection] = []
-    baseline = 0
-    elevated = 0
-    after = 0
-    detected = False
+    monitor = Monitor(os.getpid(), database_url)
+    baseline_rows = []
+    elevated_rows = []
+    held: list[HeldConnection] = []
+    after = None
     cleanup_ok = False
     try:
-        baseline = query_connection_counts(probe)["pg_total"]
+        for index in range(samples):
+            baseline_rows.append((index * interval, monitor.sample()))
+            time.sleep(interval)
+        baseline_total = baseline_rows[-1][1].pg_total
+
         try:
             for _ in range(hold_connections):
-                conn = PgConnection.connect(
-                    database_url, application_name="tachyon-soak-selftest-held"
+                held.append(HeldConnection(database_url))
+            _wait_for(
+                monitor,
+                lambda row: row.pg_total >= baseline_total + max(1, hold_connections),
+                timeout=10.0,
+            )
+            for index in range(samples):
+                elevated_rows.append(
+                    ((samples + 1 + index) * interval, monitor.sample())
                 )
-                conn.execute("SELECT 1")
-                held.append(conn)
-            elevated = query_connection_counts(probe)["pg_total"]
+                time.sleep(interval)
         finally:
-            for conn in held:
-                conn.close()
+            for connection in held:
+                connection.close()
             held.clear()
-        after = query_connection_counts(probe)["pg_total"]
-        cleanup_ok = after <= baseline + 1
+
+        after = _wait_for(
+            monitor,
+            lambda row: row.pg_total <= baseline_total + 1,
+            timeout=10.0,
+        )
+        cleanup_ok = after.pg_total <= baseline_total + 1
 
         thresholds = Thresholds(
             warmup_s=0.0,
@@ -104,11 +114,14 @@ def run_connection_selftest(
             latency_ratio=100.0,
             latency_abs_ms=100_000.0,
             latency_sustained_fraction=1.1,
+            latency_sustained_samples=samples,
             error_rate_abs=1.0,
             error_rate_delta=1.0,
             error_sustained_samples=samples,
         )
-        analysis = analyze(_series(baseline, elevated, samples, interval), thresholds)
+        series = [_sample(t, row) for t, row in baseline_rows]
+        series.extend(_sample(t, row) for t, row in elevated_rows)
+        analysis = analyze(series, thresholds)
         conn_check = next(
             check for check in analysis.checks if check.name == "postgres_connections"
         )
@@ -117,16 +130,16 @@ def run_connection_selftest(
             "passed": bool(detected and cleanup_ok),
             "detected": detected,
             "cleanup_ok": cleanup_ok,
-            "baseline": baseline,
-            "elevated": elevated,
-            "after_cleanup": after,
+            "baseline": baseline_total,
+            "elevated": max((row.pg_total for _, row in elevated_rows), default=0),
+            "after_cleanup": after.pg_total if after is not None else None,
             "held_connections": hold_connections,
             "analysis": analysis.as_dict(),
         }
     finally:
-        for conn in held:
-            conn.close()
-        probe.close()
+        for connection in held:
+            connection.close()
+        monitor.close()
 
 
 def main(argv: list[str] | None = None) -> int:

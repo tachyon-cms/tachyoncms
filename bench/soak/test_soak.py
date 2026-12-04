@@ -11,6 +11,7 @@ TACHYON_SOAK_SELFTEST_DATABASE_URL (or TACHYON_DATABASE_URL / DATABASE_URL).
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import unittest
 from pathlib import Path
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from analyze import Thresholds, analyze  # noqa: E402
 from metrics import IntervalStats, RequestRecord, Sample, percentile  # noqa: E402
+from workload import RateLimiter  # noqa: E402
 import selftest  # noqa: E402
 
 
@@ -28,6 +30,7 @@ def _sample(
     *,
     rss_kib: int = 100 * 1024,
     pg_total: int = 5,
+    pg_idle_60s: int = 0,
     p95_ms: float = 20.0,
     error_rate: float = 0.0,
     requests: int = 10,
@@ -40,10 +43,13 @@ def _sample(
         pg_active=0,
         pg_idle=pg_total,
         pg_idle_in_tx=0,
+        pg_idle_60s=pg_idle_60s,
         requests=requests,
         http_4xx=0,
         http_5xx=0,
         expected_4xx=0,
+        worker_errors=0,
+        transport_errors=0,
         unexpected_errors=int(round(error_rate * requests)),
         error_rate=error_rate,
         p50_ms=p95_ms * 0.7,
@@ -85,7 +91,7 @@ class MetricTests(unittest.TestCase):
     def test_expected_4xx_is_not_an_unexpected_error(self) -> None:
         stats = IntervalStats.from_records(
             [
-                RequestRecord("auth_probe", 401, 1.0, expected=True),
+                RequestRecord("probe", 401, 1.0, expected=True),
                 RequestRecord("write", 500, 1.0),
             ]
         )
@@ -94,6 +100,27 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(stats.expected_4xx, 1)
         self.assertEqual(stats.unexpected_errors, 1)
         self.assertAlmostEqual(stats.error_rate, 0.5)
+
+    def test_failed_requests_are_not_zero_latency(self) -> None:
+        stats = IntervalStats.from_records(
+            [
+                RequestRecord("get", 200, 10.0),
+                RequestRecord("get", 0, 0.0, error_kind="transport"),
+                RequestRecord("get", 0, 0.0, error_kind="worker"),
+            ]
+        )
+        self.assertEqual(stats.p50_ms, 10.0)
+        self.assertEqual(stats.p95_ms, 10.0)
+        self.assertEqual(stats.transport_errors, 1)
+        self.assertEqual(stats.worker_errors, 1)
+        self.assertEqual(stats.unexpected_errors, 2)
+
+    def test_rate_limiter_is_rolling(self) -> None:
+        limiter = RateLimiter(2)
+        self.assertTrue(limiter.allow(100.0))
+        self.assertTrue(limiter.allow(101.0))
+        self.assertFalse(limiter.allow(102.0))
+        self.assertTrue(limiter.allow(161.0))
 
 
 class DetectionTests(unittest.TestCase):
@@ -112,16 +139,49 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(check.status, "fail")
 
     def test_latency_degradation_detection(self) -> None:
-        samples = _series(p95_ms=lambda t: 100.0 if t >= 600 else 20.0)
+        samples = _series(p95_ms=lambda t: 150.0 if t >= 600 else 20.0)
         result = analyze(samples, _thresholds())
         check = next(c for c in result.checks if c.name == "latency")
         self.assertEqual(check.status, "fail")
+
+    def test_small_latency_wobble_is_not_a_failure(self) -> None:
+        samples = _series(p95_ms=lambda t: 7.5 if t >= 600 else 5.0)
+        result = analyze(samples, _thresholds())
+        check = next(c for c in result.checks if c.name == "latency")
+        self.assertEqual(check.status, "pass", check.detail)
 
     def test_error_rate_detection(self) -> None:
         samples = _series(error_rate=lambda t: 0.05 if t >= 600 else 0.0)
         result = analyze(samples, _thresholds())
         check = next(c for c in result.checks if c.name == "errors")
         self.assertEqual(check.status, "fail")
+
+    def test_high_error_rate_in_both_windows_fails(self) -> None:
+        samples = _series(error_rate=lambda t: 1.0)
+        result = analyze(samples, _thresholds())
+        check = next(c for c in result.checks if c.name == "errors")
+        self.assertEqual(check.status, "fail", check.detail)
+
+    def test_idle_connection_growth_is_detected(self) -> None:
+        samples = _series(
+            pg_total=lambda t: 5,
+            pg_idle_60s=lambda t: 4 if t >= 600 else 0,
+        )
+        result = analyze(samples, _thresholds())
+        check = next(c for c in result.checks if c.name == "postgres_connections")
+        self.assertEqual(check.status, "fail", check.detail)
+
+    def test_overlapping_windows_are_insufficient(self) -> None:
+        samples = _series(seconds=300, interval=5)
+        thresholds = Thresholds(
+            warmup_s=0.0,
+            early_window_s=240.0,
+            late_window_s=240.0,
+            min_window_samples=3,
+        )
+        result = analyze(samples, thresholds)
+        self.assertEqual(result.status, "fail")
+        self.assertIn("insufficient", result.summary)
 
     def test_warmup_is_excluded(self) -> None:
         # A huge rise before warm-up must not be compared with the stable period.
@@ -179,8 +239,12 @@ class ConnectionCleanupTests(unittest.TestCase):
         )
         if not database_url:
             self.skipTest("no PostgreSQL URL in TACHYON_SOAK_SELFTEST_DATABASE_URL")
+        if shutil.which("psql") is None:
+            self.skipTest("psql is not installed")
+        if not Path("/proc/self/status").is_file():
+            self.skipTest("RSS monitoring needs Linux /proc")
         result = selftest.run_connection_selftest(
-            database_url, hold_connections=3, samples=3, interval=0.01
+            database_url, hold_connections=3, samples=3, interval=0.05
         )
         self.assertTrue(result["detected"], result)
         self.assertTrue(result["cleanup_ok"], result)

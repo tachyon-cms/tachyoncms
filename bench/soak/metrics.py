@@ -83,6 +83,9 @@ class RequestRecord:
     status: int
     latency_ms: float
     expected: bool = False
+    # "worker" for an exception in the harness, "transport" for a failed
+    # connection. HTTP responses keep this unset.
+    error_kind: str | None = None
 
 
 @dataclass
@@ -93,6 +96,8 @@ class IntervalStats:
     http_4xx: int
     http_5xx: int
     expected_4xx: int
+    worker_errors: int
+    transport_errors: int
     unexpected_errors: int
     error_rate: float
     p50_ms: float | None
@@ -102,22 +107,33 @@ class IntervalStats:
     @classmethod
     def from_records(cls, records: Iterable[RequestRecord]) -> "IntervalStats":
         records = list(records)
-        latencies = [r.latency_ms for r in records]
+        # Only completed HTTP responses have a meaningful latency. A transport
+        # failure or a harness bug is not a zero-millisecond response.
+        latencies = [r.latency_ms for r in records if r.status > 0]
         http_4xx = 0
         http_5xx = 0
         expected_4xx = 0
+        worker_errors = 0
+        transport_errors = 0
         unexpected_errors = 0
         for record in records:
             is_4xx = 400 <= record.status < 500
             is_5xx = record.status >= 500
+            is_worker = record.error_kind == "worker"
+            is_transport = record.error_kind == "transport" or (
+                record.status == 0 and not is_worker
+            )
             if is_4xx:
                 http_4xx += 1
             if is_5xx:
                 http_5xx += 1
+            if is_worker:
+                worker_errors += 1
+            if is_transport:
+                transport_errors += 1
             if is_4xx and record.expected:
                 expected_4xx += 1
-            elif is_4xx or is_5xx or record.status == 0:
-                # status 0 is a transport failure: connection refused/reset, timeout.
+            elif is_4xx or is_5xx or is_worker or is_transport:
                 unexpected_errors += 1
         total = len(records)
         return cls(
@@ -125,6 +141,8 @@ class IntervalStats:
             http_4xx=http_4xx,
             http_5xx=http_5xx,
             expected_4xx=expected_4xx,
+            worker_errors=worker_errors,
+            transport_errors=transport_errors,
             unexpected_errors=unexpected_errors,
             error_rate=(unexpected_errors / total) if total else 0.0,
             p50_ms=percentile(latencies, 50),
@@ -141,10 +159,13 @@ SAMPLE_FIELDS = [
     "pg_active",
     "pg_idle",
     "pg_idle_in_tx",
+    "pg_idle_60s",
     "requests",
     "http_4xx",
     "http_5xx",
     "expected_4xx",
+    "worker_errors",
+    "transport_errors",
     "unexpected_errors",
     "error_rate",
     "p50_ms",
@@ -164,21 +185,18 @@ class Sample:
     pg_active: int | None
     pg_idle: int | None
     pg_idle_in_tx: int | None
+    pg_idle_60s: int | None
     requests: int
     http_4xx: int
     http_5xx: int
     expected_4xx: int
+    worker_errors: int
+    transport_errors: int
     unexpected_errors: int
     error_rate: float
     p50_ms: float | None
     p95_ms: float | None
     p99_ms: float | None
-
-    def __post_init__(self) -> None:
-        # Keep a deterministic order in JSON/CSV even when callers use keywords.
-        for name in SAMPLE_FIELDS:
-            if not hasattr(self, name):
-                raise TypeError(f"Sample is missing {name}")
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -231,10 +249,13 @@ def read_samples(csv_path) -> list[Sample]:
                     pg_active=_optional_int(row.get("pg_active")),
                     pg_idle=_optional_int(row.get("pg_idle")),
                     pg_idle_in_tx=_optional_int(row.get("pg_idle_in_tx")),
+                    pg_idle_60s=_optional_int(row.get("pg_idle_60s")),
                     requests=int(row.get("requests") or 0),
                     http_4xx=int(row.get("http_4xx") or 0),
                     http_5xx=int(row.get("http_5xx") or 0),
                     expected_4xx=int(row.get("expected_4xx") or 0),
+                    worker_errors=int(row.get("worker_errors") or 0),
+                    transport_errors=int(row.get("transport_errors") or 0),
                     unexpected_errors=int(row.get("unexpected_errors") or 0),
                     error_rate=float(row.get("error_rate") or 0.0),
                     p50_ms=_optional_float(row.get("p50_ms")),

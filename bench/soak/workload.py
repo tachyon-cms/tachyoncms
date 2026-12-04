@@ -12,9 +12,9 @@ import json
 import random
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Iterable
 from urllib.parse import quote, urlencode, urlsplit
 
 from metrics import RequestRecord
@@ -30,7 +30,6 @@ DEFAULT_MIX = {
     "create": 0.06,
     "publish": 0.08,
     "schedule": 0.08,
-    "auth_probe": 0.00,
 }
 
 
@@ -57,6 +56,28 @@ def parse_mix(text: str) -> dict[str, float]:
 def _now_rfc3339(offset_seconds: float = 0.0) -> str:
     when = datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)
     return when.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+class RateLimiter:
+    """At most ``per_minute`` events in any rolling 60-second window."""
+
+    def __init__(self, per_minute: int):
+        self.per_minute = max(0, per_minute)
+        self._times: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def allow(self, now: float | None = None) -> bool:
+        if self.per_minute == 0:
+            return False
+        now = time.monotonic() if now is None else now
+        cutoff = now - 60.0
+        with self._lock:
+            while self._times and self._times[0] <= cutoff:
+                self._times.popleft()
+            if len(self._times) >= self.per_minute:
+                return False
+            self._times.append(now)
+            return True
 
 
 class HttpClient:
@@ -103,27 +124,27 @@ class HttpClient:
         if payload is not None:
             request_headers.setdefault("Content-Type", "application/json")
         attempts = 2 if method in ("GET", "HEAD", "PUT", "DELETE") else 1
-        last_error: Exception | None = None
+        elapsed_ms = 0.0
         for attempt in range(attempts):
+            started = time.perf_counter()
             try:
                 if self._conn is None:
                     self._conn = self._connect()
-                started = time.perf_counter()
                 self._conn.request(
                     method, target, body=payload, headers=request_headers
                 )
                 response = self._conn.getresponse()
                 data = response.read()
-                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                elapsed_ms += (time.perf_counter() - started) * 1000.0
                 return response.status, data, elapsed_ms
-            except (OSError, http.client.HTTPException) as exc:
-                last_error = exc
+            except (OSError, http.client.HTTPException):
+                elapsed_ms += (time.perf_counter() - started) * 1000.0
                 self.close()
                 if attempt + 1 < attempts:
                     continue
-        # Status 0 is the harness's marker for a transport failure.
-        _ = last_error
-        return 0, b"", 0.0
+        # Status 0 is the harness's marker for a transport failure. Its elapsed
+        # time is retained but metrics keep failed attempts out of percentiles.
+        return 0, b"", elapsed_ms
 
 
 @dataclass
@@ -134,8 +155,10 @@ class WorkloadConfig:
     concurrency: int = 8
     timeout: float = 10.0
     mix: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_MIX))
-    max_created_docs: int = 200
-    max_schedule_ops: int = 60
+    max_created_docs: int = 10_000
+    max_creates_per_minute: int = 10
+    max_schedule_ops: int = 10_000
+    max_schedules_per_minute: int = 4
     schedule_horizon_seconds: float = 15.0
     seed: int = 1
 
@@ -163,6 +186,8 @@ class Workload:
         self._counter_lock = threading.Lock()
         self._created_count = 0
         self._schedule_count = 0
+        self._create_limiter = RateLimiter(config.max_creates_per_minute)
+        self._schedule_limiter = RateLimiter(config.max_schedules_per_minute)
         self._sequence = 0
         self._created_ids: list[str] = []
         self._schedule_state: dict[str, bool] = {}
@@ -193,7 +218,16 @@ class Workload:
             self._records = []
         return records
 
-    def _record(self, op: str, status: int, latency_ms: float, expected: bool = False) -> None:
+    def _record(
+        self,
+        op: str,
+        status: int,
+        latency_ms: float,
+        expected: bool = False,
+        error_kind: str | None = None,
+    ) -> None:
+        if error_kind is None and status == 0:
+            error_kind = "transport"
         with self._records_lock:
             self._records.append(
                 RequestRecord(
@@ -201,6 +235,7 @@ class Workload:
                     status=status,
                     latency_ms=latency_ms,
                     expected=expected,
+                    error_kind=error_kind,
                 )
             )
 
@@ -239,7 +274,7 @@ class Workload:
                     self._run(op, client, rng)
                 except Exception:
                     # A bug in one operation must not silently stop a worker.
-                    self._record(op, 0, 0.0)
+                    self._record(op, 0, 0.0, error_kind="worker")
         finally:
             client.close()
 
@@ -262,8 +297,6 @@ class Workload:
             self._publish(client, rng)
         elif op == "schedule":
             self._schedule(client, rng)
-        elif op == "auth_probe":
-            self._auth_probe(client, rng)
         else:
             self._anon_list(client, rng)
 
@@ -335,15 +368,13 @@ class Workload:
 
     def _create(self, client: HttpClient, rng: random.Random) -> None:
         with self._counter_lock:
-            if self._created_count >= self.config.max_created_docs:
-                allowed = False
-            else:
-                allowed = True
-                self._created_count += 1
-                sequence = self._created_count
-        if not allowed:
+            allowed = self._created_count < self.config.max_created_docs
+        if not allowed or not self._create_limiter.allow():
             self._update(client, rng)
             return
+        with self._counter_lock:
+            self._created_count += 1
+            sequence = self._created_count
         author = self._pick(self.authors, rng)
         category = self._pick(self.categories, rng)
         tag = self._pick(self.tags, rng)
@@ -394,18 +425,12 @@ class Workload:
 
     def _schedule(self, client: HttpClient, rng: random.Random) -> None:
         with self._counter_lock:
-            if self._schedule_count >= self.config.max_schedule_ops:
-                allowed = False
-            else:
-                allowed = True
-                self._schedule_count += 1
-        if not allowed:
-            self._draft_list(client, rng)
-            return
-        if not self.scheduled_posts:
+            allowed = self._schedule_count < self.config.max_schedule_ops
+        if not allowed or not self.scheduled_posts or not self._schedule_limiter.allow():
             self._draft_list(client, rng)
             return
         with self._counter_lock:
+            self._schedule_count += 1
             post_id = self.scheduled_posts[
                 self._schedule_index % len(self.scheduled_posts)
             ]
@@ -421,17 +446,3 @@ class Workload:
             headers=self._headers(True),
         )
         self._record("schedule", status, latency)
-
-    def _auth_probe(self, client: HttpClient, rng: random.Random) -> None:
-        status, _, latency = client.request(
-            "GET", "/api/auth/me", headers=self._headers(False)
-        )
-        # A signed-out /api/auth/me is expected to be 401 or 403; do not count it
-        # as an unexpected workload failure.
-        expected = status in (401, 403)
-        self._record("auth_probe", status, latency, expected=expected)
-
-
-def records_from(workload: Workload) -> Iterable[RequestRecord]:
-    """Convenience for tests that want to drain once."""
-    return workload.drain()

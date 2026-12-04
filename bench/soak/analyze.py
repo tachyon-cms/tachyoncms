@@ -13,7 +13,7 @@ import json
 from dataclasses import asdict, dataclass
 from typing import Sequence
 
-from metrics import Sample, linear_regression, median, percentile, read_samples
+from metrics import Sample, linear_regression, median, read_samples
 
 
 @dataclass
@@ -25,7 +25,7 @@ class Thresholds:
 
     rss_growth_abs_mib: float = 16.0
     rss_growth_rel: float = 0.10
-    rss_slope_mib_per_min: float = 1.0
+    rss_slope_mib_per_min: float = 0.5
     rss_min_r2: float = 0.80
 
     conn_growth_abs: int = 2
@@ -34,6 +34,7 @@ class Thresholds:
     latency_ratio: float = 1.5
     latency_abs_ms: float = 100.0
     latency_sustained_fraction: float = 0.50
+    latency_sustained_samples: int = 3
 
     error_rate_abs: float = 0.01
     error_rate_delta: float = 0.005
@@ -62,13 +63,14 @@ class Thresholds:
         parser.add_argument("--min-window-samples", type=int, default=10)
         parser.add_argument("--rss-growth-mib", type=float, default=16.0)
         parser.add_argument("--rss-growth-percent", type=float, default=10.0)
-        parser.add_argument("--rss-slope-mib-per-min", type=float, default=1.0)
+        parser.add_argument("--rss-slope-mib-per-min", type=float, default=0.5)
         parser.add_argument("--rss-min-r2", type=float, default=0.80)
         parser.add_argument("--conn-growth", type=int, default=2)
         parser.add_argument("--conn-sustained-samples", type=int, default=3)
         parser.add_argument("--latency-ratio", type=float, default=1.5)
         parser.add_argument("--latency-absolute-ms", type=float, default=100.0)
         parser.add_argument("--latency-sustained-fraction", type=float, default=0.50)
+        parser.add_argument("--latency-sustained-samples", type=int, default=3)
         parser.add_argument("--error-rate", type=float, default=0.01)
         parser.add_argument("--error-rate-delta", type=float, default=0.005)
         parser.add_argument("--error-sustained-samples", type=int, default=3)
@@ -88,6 +90,7 @@ class Thresholds:
             latency_ratio=ns.latency_ratio,
             latency_abs_ms=ns.latency_absolute_ms,
             latency_sustained_fraction=ns.latency_sustained_fraction,
+            latency_sustained_samples=ns.latency_sustained_samples,
             error_rate_abs=ns.error_rate,
             error_rate_delta=ns.error_rate_delta,
             error_sustained_samples=ns.error_sustained_samples,
@@ -272,30 +275,45 @@ def _connection_check(
     early_max = max(early_values)
     late_med = median(late_values) or 0.0
     late_max = max(late_values)
-    # Compare medians, not maxima: a single early spike must not desensitize the
-    # check, and a single late spike must not fail it.
     threshold = early_med + t.conn_growth_abs
-    over = _fraction_above(late_values, threshold)
     run = _max_consecutive_above(late_values, threshold)
     sustained_required = min(t.conn_sustained_samples, len(late_values))
-    level_failed = late_med >= threshold
-    sustained = run >= sustained_required
-    failed = level_failed and sustained
+    failed_total = run >= sustained_required
+    over = _fraction_above(late_values, threshold)
 
+    # A leaked connection is also visible as an incrementally growing number of
+    # client backends that have sat idle for more than a minute. This catches a
+    # pool-bound leak even when demand is below the pool's maximum.
+    idle_early = _values(early, "pg_idle_60s")
+    idle_late = _values(late, "pg_idle_60s")
+    idle_present = bool(idle_early and idle_late)
+    idle_early_med = median(idle_early) or 0.0
+    idle_late_med = median(idle_late) or 0.0
+    idle_threshold = idle_early_med + t.conn_growth_abs
+    idle_run = _max_consecutive_above(idle_late, idle_threshold) if idle_present else 0
+    idle_required = min(t.conn_sustained_samples, len(idle_late)) if idle_late else 0
+    failed_idle = idle_present and idle_run >= idle_required
+
+    failed = failed_total or failed_idle
     delta = late_med - early_med
     if failed:
+        sources = []
+        if failed_total:
+            sources.append("total connections")
+        if failed_idle:
+            sources.append("long-idle client connections")
         detail = (
-            "PostgreSQL connections sustained a level above the early baseline "
-            f"({early_med:.1f} -> {late_med:.1f}, threshold {threshold:.1f})"
+            "PostgreSQL connections sustained a rise above the early baseline ("
+            + " and ".join(sources)
+            + f"; total {early_med:.1f} -> {late_med:.1f}, "
+            f"long-idle {idle_early_med:.1f} -> {idle_late_med:.1f})"
         )
         status = "fail"
     else:
-        reasons = []
-        if not level_failed:
-            reasons.append("late median is below the early median plus growth")
-        if not sustained:
-            reasons.append("the rise is not sustained for enough samples")
-        detail = "PostgreSQL connections are stable enough: " + "; ".join(reasons)
+        detail = (
+            "PostgreSQL connections are stable enough: neither total client "
+            "connections nor long-idle client connections rose for enough consecutive samples"
+        )
         status = "pass"
     return Check(
         name="postgres_connections",
@@ -311,10 +329,16 @@ def _connection_check(
             "longest_run_above_threshold": run,
             "slope_per_min": round(slope, 4),
             "r_squared": round(r2, 4),
+            "idle_60s_present": idle_present,
+            "idle_60s_early_median": idle_early_med,
+            "idle_60s_late_median": idle_late_med,
+            "idle_60s_longest_run_above_threshold": idle_run,
         },
         threshold={
             "early_median_plus_growth": threshold,
             "sustained_samples": sustained_required,
+            "idle_60s_early_median_plus_growth": idle_threshold,
+            "idle_60s_sustained_samples": idle_required,
         },
     )
 
@@ -330,10 +354,15 @@ def _latency_check(early: Sequence[Sample], late: Sequence[Sample], t: Threshold
     if early_med <= 0:
         limit = t.latency_abs_ms
     else:
-        # min() makes this an OR: either a relative degradation or an absolute one.
-        limit = min(early_med * t.latency_ratio, early_med + t.latency_abs_ms)
+        # max() requires both a substantial relative and absolute rise, so a
+        # few milliseconds of jitter around a very fast p95 does not fail.
+        limit = max(early_med * t.latency_ratio, early_med + t.latency_abs_ms)
     fraction = _fraction_above(late_values, limit)
-    failed = late_med >= limit and fraction >= t.latency_sustained_fraction
+    run = _max_consecutive_above(late_values, limit)
+    sustained_required = min(t.latency_sustained_samples, len(late_values))
+    failed = run >= sustained_required or (
+        late_med >= limit and fraction >= t.latency_sustained_fraction
+    )
     if failed:
         detail = (
             "p95 latency sustained a degradation "
@@ -343,7 +372,7 @@ def _latency_check(early: Sequence[Sample], late: Sequence[Sample], t: Threshold
     else:
         detail = (
             "p95 latency is within the configured degradation limit "
-            f"(sustained fraction {fraction:.2f})"
+            f"(sustained fraction {fraction:.2f}, longest run {run})"
         )
         status = "pass"
     return Check(
@@ -356,12 +385,14 @@ def _latency_check(early: Sequence[Sample], late: Sequence[Sample], t: Threshold
             "late_p50_ms": round(median(_values(late, "p50_ms")) or 0.0, 3),
             "late_p99_ms": round(median(_values(late, "p99_ms")) or 0.0, 3),
             "fraction_above_limit": round(fraction, 4),
+            "longest_run_above_limit": run,
         },
         threshold={
             "limit_ms": round(limit, 3),
             "ratio": t.latency_ratio,
             "absolute_ms": t.latency_abs_ms,
             "sustained_fraction": t.latency_sustained_fraction,
+            "sustained_samples": sustained_required,
         },
     )
 
@@ -374,23 +405,33 @@ def _error_check(early: Sequence[Sample], late: Sequence[Sample], t: Thresholds)
 
     early_med = median(early_values) or 0.0
     late_med = median(late_values) or 0.0
-    limit = max(t.error_rate_abs, early_med + t.error_rate_delta)
-    run = _max_consecutive_above(late_values, limit)
+    absolute_limit = t.error_rate_abs
+    relative_limit = early_med + t.error_rate_delta
+    run_absolute = _max_consecutive_above(late_values, absolute_limit)
+    run_relative = _max_consecutive_above(late_values, relative_limit)
     sustained_required = min(t.error_sustained_samples, len(late_values))
-    failed = late_med >= limit and run >= sustained_required
+    # Fail on the late rate alone, so an early window that is already broken
+    # cannot raise the relative bar above the late window forever.
+    failed = (
+        run_absolute >= sustained_required or run_relative >= sustained_required
+    )
+    run = max(run_absolute, run_relative)
+    limit = min(absolute_limit, relative_limit)
     late_4xx = sum(s.http_4xx for s in late)
     late_5xx = sum(s.http_5xx for s in late)
     late_expected = sum(s.expected_4xx for s in late)
     late_unexpected = sum(s.unexpected_errors for s in late)
     if failed:
         detail = (
-            "unexpected error rate sustained a level above the early baseline "
-            f"({early_med:.2%} -> {late_med:.2%}, limit {limit:.2%})"
+            "unexpected error rate sustained a failure-level run "
+            f"({early_med:.2%} -> {late_med:.2%}; absolute limit "
+            f"{absolute_limit:.2%}, early + {t.error_rate_delta:.2%} = "
+            f"{relative_limit:.2%})"
         )
         status = "fail"
     else:
         detail = (
-            "unexpected error rate is within the configured limit "
+            "unexpected error rate is within the configured limits "
             f"(late median {late_med:.2%})"
         )
         status = "pass"
@@ -401,6 +442,8 @@ def _error_check(early: Sequence[Sample], late: Sequence[Sample], t: Thresholds)
         observed={
             "early_median_rate": round(early_med, 6),
             "late_median_rate": round(late_med, 6),
+            "longest_run_above_absolute_limit": run_absolute,
+            "longest_run_above_relative_limit": run_relative,
             "longest_run_above_limit": run,
             "late_4xx": late_4xx,
             "late_5xx": late_5xx,
@@ -411,6 +454,7 @@ def _error_check(early: Sequence[Sample], late: Sequence[Sample], t: Thresholds)
             "limit_rate": round(limit, 6),
             "absolute_rate": t.error_rate_abs,
             "delta": t.error_rate_delta,
+            "early_plus_delta": round(relative_limit, 6),
             "sustained_samples": sustained_required,
         },
     )
@@ -448,14 +492,15 @@ def analyze(samples: Sequence[Sample], thresholds: Thresholds) -> Analysis:
     measurement_duration = 0.0
     if measurement:
         measurement_duration = max(s.elapsed_s for s in measurement) - thresholds.warmup_s
-    if measurement_duration < max(thresholds.early_window_s, thresholds.late_window_s):
+    needed = thresholds.early_window_s + thresholds.late_window_s
+    if measurement_duration < needed:
         problems.append(
             _insufficient(
                 "windows",
-                "measured period is shorter than the configured early/late window size",
+                "measured period is shorter than the early and late windows together",
                 {
                     "measured_s": round(measurement_duration, 3),
-                    "window_s": max(thresholds.early_window_s, thresholds.late_window_s),
+                    "window_s": needed,
                 },
             )
         )
@@ -501,9 +546,20 @@ def render_markdown(analysis: Analysis, meta: dict | None = None) -> str:
     lines: list[str] = ["# TachyonCMS soak report", ""]
     if meta:
         lines.append(f"- Status: **{analysis.status.upper()}**")
-        for key in ("started_at", "finished_at", "duration_minutes", "pid", "base_url", "workload"):
+        for key in (
+            "started_at",
+            "finished_at",
+            "duration_minutes",
+            "pid",
+            "base_url",
+            "workload",
+            "workload_mix",
+        ):
             if key in meta:
-                lines.append(f"- {key}: `{meta[key]}`")
+                value = meta[key]
+                if key == "workload_mix":
+                    value = json.dumps(value, sort_keys=True)
+                lines.append(f"- {key}: `{value}`")
         lines.append("")
     lines.append(f"**Verdict:** {analysis.summary}")
     lines.append("")

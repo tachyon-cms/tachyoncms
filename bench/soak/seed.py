@@ -16,6 +16,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import Callable
 
 from workload import HttpClient
 
@@ -201,6 +202,45 @@ def ensure_collection(
     existing.add(slug)
 
 
+def run_many(
+    clients: ThreadClients,
+    token: str,
+    method: str,
+    path_for: Callable[[int], str],
+    bodies: list[dict | None],
+    *,
+    label: str,
+    verb: str,
+    expected: tuple[int, ...],
+    progress_every: int = 500,
+) -> list[dict]:
+    results: list[dict | None] = [None] * len(bodies)
+    if not bodies:
+        return []
+
+    def task(index: int) -> tuple[int, dict | None]:
+        result = request_json(
+            clients.get(),
+            method,
+            path_for(index),
+            body=bodies[index],
+            token=token,
+            expected=expected,
+        )
+        return index, result
+
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(bodies) // 50) or 1)) as pool:
+        futures = [pool.submit(task, i) for i in range(len(bodies))]
+        done = 0
+        for future in as_completed(futures):
+            index, result = future.result()
+            results[index] = result
+            done += 1
+            if progress_every and done % progress_every == 0:
+                print(f"{verb} {done}/{len(bodies)} {label}", flush=True)
+    return [result or {} for result in results]
+
+
 def create_many(
     clients: ThreadClients,
     token: str,
@@ -210,31 +250,17 @@ def create_many(
     label: str,
     progress_every: int = 500,
 ) -> list[dict]:
-    results: list[dict | None] = [None] * len(bodies)
-    done = 0
-
-    def task(index: int) -> tuple[int, dict | None]:
-        return (
-            index,
-            request_json(
-                clients.get(),
-                "POST",
-                path,
-                body=bodies[index],
-                token=token,
-                expected=(200, 201),
-            ),
-        )
-
-    with ThreadPoolExecutor(max_workers=min(16, max(1, len(bodies) // 50) or 1)) as pool:
-        futures = [pool.submit(task, i) for i in range(len(bodies))]
-        for future in as_completed(futures):
-            index, result = future.result()
-            results[index] = result
-            done += 1
-            if progress_every and done % progress_every == 0:
-                print(f"seeded {done}/{len(bodies)} {label}", flush=True)
-    return [result or {} for result in results]
+    return run_many(
+        clients,
+        token,
+        "POST",
+        lambda _: path,
+        bodies,
+        label=label,
+        verb="seeded",
+        expected=(200, 201),
+        progress_every=progress_every,
+    )
 
 
 def patch_many(
@@ -245,48 +271,31 @@ def patch_many(
     *,
     label: str,
 ) -> None:
-    done = 0
-
-    def task(index: int) -> None:
-        request_json(
-            clients.get(),
-            "PATCH",
-            f"/api/posts/{ids[index]}",
-            body=bodies[index],
-            token=token,
-            expected=(200,),
-        )
-
-    with ThreadPoolExecutor(max_workers=min(16, max(1, len(ids) // 50) or 1)) as pool:
-        futures = [pool.submit(task, i) for i in range(len(ids))]
-        for future in as_completed(futures):
-            future.result()
-            done += 1
-            if done % 500 == 0:
-                print(f"patched {done}/{len(ids)} {label}", flush=True)
+    run_many(
+        clients,
+        token,
+        "PATCH",
+        lambda index: f"/api/posts/{ids[index]}",
+        bodies,
+        label=label,
+        verb="patched",
+        expected=(200,),
+    )
 
 
 def publish_many(
     clients: ThreadClients, token: str, ids: list[str], *, label: str
 ) -> None:
-    done = 0
-
-    def task(index: int) -> None:
-        request_json(
-            clients.get(),
-            "POST",
-            f"/api/posts/{ids[index]}/publish",
-            token=token,
-            expected=(200,),
-        )
-
-    with ThreadPoolExecutor(max_workers=min(16, max(1, len(ids) // 50) or 1)) as pool:
-        futures = [pool.submit(task, i) for i in range(len(ids))]
-        for future in as_completed(futures):
-            future.result()
-            done += 1
-            if done % 500 == 0:
-                print(f"published {done}/{len(ids)} {label}", flush=True)
+    run_many(
+        clients,
+        token,
+        "POST",
+        lambda index: f"/api/posts/{ids[index]}/publish",
+        [None] * len(ids),
+        label=label,
+        verb="published",
+        expected=(200,),
+    )
 
 
 def post_body(
@@ -386,9 +395,9 @@ def seed(args: argparse.Namespace, password: str) -> dict:
         publish_many(clients, token, post_ids, label="posts")
 
         edit_count = max(0, int(len(post_ids) * args.draft_edit_percent / 100))
+        edit_ids = post_ids[:edit_count]
         if edit_count:
             print(f"creating draft-only edits on {edit_count} posts", flush=True)
-            edit_ids = post_ids[:edit_count]
             edit_bodies = [
                 {
                     "title": f"Soak post {i + 1:06d}, draft edit",
@@ -397,6 +406,10 @@ def seed(args: argparse.Namespace, password: str) -> dict:
                 for i in range(edit_count)
             ]
             patch_many(clients, token, edit_ids, edit_bodies, label="draft edits")
+
+        # Draft reads should target documents that actually hold divergent
+        # drafts, not every published post.
+        draft_ids = edit_ids or post_ids[: max(1, len(post_ids) // 10)]
 
         scheduled_bodies = [
             post_body(rng, i, author_ids, category_ids, tag_ids, prefix="scheduled")
@@ -412,7 +425,7 @@ def seed(args: argparse.Namespace, password: str) -> dict:
             "email": args.email,
             "global": "site",
             "posts": post_ids,
-            "draft_posts": post_ids,
+            "draft_posts": draft_ids,
             "scheduled_posts": scheduled_ids,
             "authors": author_ids,
             "categories": category_ids,
