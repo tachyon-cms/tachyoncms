@@ -45,9 +45,6 @@ pub fn outside_list(named: &[String], hidden: usize) -> String {
     out
 }
 
-/// The server's word for a 409 on a stale `updatedAt`.
-const STALE: &str = "the draft changed since you read it";
-
 /// What a push says of one.
 pub const STALE_SKIP: &str = "not published; the draft changed while pushing";
 
@@ -78,7 +75,7 @@ pub async fn publish_one(
     };
     let skip = |s: &str| Ok(Published::Skipped(format!("not published; {s}")));
     match &e {
-        Failure::Status { status: 409, body } if body["fields"].is_array() => {
+        Failure::Status { status: 409, body } if body["code"] == "outside" => {
             let named: Vec<&str> = (body["fields"].as_array().into_iter().flatten())
                 .filter_map(Value::as_str)
                 .collect();
@@ -87,21 +84,16 @@ pub async fn publish_one(
                 true => vec![],
                 false => vec![client.their_words(&named.join(", "))],
             };
-            // "… outside onlyFields (and 1 field you can't read)": names it can't give.
-            let detail = body["detail"].as_str().unwrap_or_default();
-            let hidden = (detail.split_once(" (and ").map(|(_, h)| h))
-                .and_then(|h| h.split(' ').next()?.parse().ok())
-                .unwrap_or(0);
+            // Names it can't give.
+            let hidden = body["hidden"].as_u64().unwrap_or(0) as usize;
             return Ok(Published::Outside { named, hidden });
         }
-        Failure::Status { status: 409, body } if body["detail"] == STALE => {
+        Failure::Status { status: 409, body } if body["code"] == "stale" => {
             return Ok(Published::Stale);
         }
         Failure::Status { status: 422, body } => {
             let errors = body["errors"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            let missing =
-                |e: &Value| e["message"] == "doesn't match any document in the related collection";
-            if !errors.is_empty() && errors.iter().all(missing) {
+            if body["code"] == "missing-link" {
                 // A field's name, not the path to the link inside it.
                 let mut fields: Vec<&str> = errors
                     .iter()
@@ -235,7 +227,11 @@ mod tests {
         let id = Uuid::from_u128(1);
         // A 409 naming 5 000 fields.
         let names: Vec<String> = (0..5000).map(|i| format!("f{i}")).collect();
-        let client = answering(409, json!({"fields": names, "detail": "outside"})).await;
+        let client = answering(
+            409,
+            json!({"code": "outside", "fields": names, "hidden": 0}),
+        )
+        .await;
         let done = publish_one(&client, "posts", id, &json!({}), &Value::Null).await;
         let Ok(Published::Outside { named, hidden }) = done else {
             panic!("{done:?}");
@@ -266,5 +262,45 @@ mod tests {
         assert_eq!(joined(&client, &["a".into(), "b".into()]), "a; b");
         let many: Vec<String> = (0..5000).map(|i| format!("f{i}: bad")).collect();
         assert!(joined(&client, &many).len() < 1100);
+    }
+
+    #[tokio::test]
+    async fn refusals_are_told_apart_by_code_not_words() {
+        let id = Uuid::from_u128(1);
+        let publish = |status, body| async move {
+            let client = answering(status, body).await;
+            publish_one(&client, "posts", id, &json!({}), &Value::Null).await
+        };
+        let done = publish(
+            409,
+            json!({"code": "outside", "fields": ["a"], "hidden": 2}),
+        )
+        .await;
+        assert!(
+            matches!(&done, Ok(Published::Outside { named, hidden: 2 }) if named == &["a"]),
+            "{done:?}"
+        );
+        let done = publish(409, json!({"code": "stale", "detail": "reworded"})).await;
+        assert!(matches!(done, Ok(Published::Stale)), "{done:?}");
+        let missing = json!({"code": "missing-link", "errors": [
+            {"path": "tag", "message": "reworded"},
+            {"path": "rows.0.tag", "message": "reworded"},
+        ]});
+        let done = publish(422, missing).await;
+        let Ok(Published::Skipped(why)) = done else {
+            panic!("{done:?}");
+        };
+        assert_eq!(
+            why,
+            "not published; rows, tag links to a document that isn't published"
+        );
+        // The old words without a code are another refusal.
+        let words = json!({"errors": [
+            {"path": "tag", "message": "doesn't match any document in the related collection"},
+        ]});
+        assert!(matches!(
+            publish(422, words).await,
+            Ok(Published::Failed(_))
+        ));
     }
 }
