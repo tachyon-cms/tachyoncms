@@ -213,6 +213,17 @@ impl<'a> Run<'a> {
         self.left(file, id, id.is_some());
     }
 
+    /// `file`, not a document, under a pulled document folder: an image a post pointed at
+    /// once. Pull writes Markdown that points at upload folders or ids, never at these, so
+    /// one it didn't write is listed. Never removed.
+    fn leftover_other(&self, file: &Path) {
+        let wrote = fs::symlink_metadata(self.dir.join(file)).is_ok_and(|m| self.claims.has(&m));
+        if !wrote {
+            let why = "nothing this pull wrote points at it; left as it is";
+            eprintln!("? {}", shown(&format!("{}: {why}", file.display())));
+        }
+    }
+
     /// The `?` line of `rel`, a file this run didn't write, by the `id` it carries: `judged`
     /// when that's the document it is.
     fn left(&self, rel: &Path, id: Option<Uuid>, judged: bool) {
@@ -574,6 +585,9 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                         }
                         Entry::Skipped { .. } => {}
                     }
+                }
+                for file in walked.others {
+                    run.leftover_other(&file);
                 }
             }
             Err(Fatal(why)) => eprintln!(

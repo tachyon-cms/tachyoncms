@@ -3637,9 +3637,16 @@ mod pull_twins {
             "---\ntitle: Mine\n---\nNot pushed yet.\n",
         );
         put(d, "posts/2026/deep.md", "---\ntitle: Deep\n---\n");
+        // An image a hand-written post points at: nothing pull writes does.
+        put(d, "posts/img/boat.png", "not really a png");
         let run = pull(port, &key, d, &["--collection", "posts"]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
-        for f in ["posts/live.md", "posts/mine.md", "posts/2026/deep.md"] {
+        for f in [
+            "posts/live.md",
+            "posts/mine.md",
+            "posts/2026/deep.md",
+            "posts/img/boat.png",
+        ] {
             assert!(d.join(f).is_file(), "{f}: {run:?}");
         }
         assert!(d.join("posts/live.json").is_file(), "{run:?}");
@@ -3649,6 +3656,7 @@ mod pull_twins {
             got,
             [
                 "? posts/2026/deep.md: not written by this pull; left as it is",
+                "? posts/img/boat.png: nothing this pull wrote points at it; left as it is",
                 "? posts/live.md: also named live; not written by pull, left as it is",
                 "? posts/mine.md: not written by this pull; left as it is",
             ],
