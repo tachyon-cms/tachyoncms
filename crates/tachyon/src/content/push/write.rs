@@ -326,54 +326,61 @@ pub async fn run(
     failed_n.extend(dropped);
     while !jobs.is_empty() {
         // A file linking a document that couldn't be made, or by a slug that names two,
-        // fails.
-        jobs.retain(|(n, job)| {
-            let input = &inputs[*n];
-            // Made without its links, which wait for this one: the next push adds them.
-            let left = match job {
-                Job::Links { id, .. } => format!(
-                    "; {} is on the server without its links, and the next push adds them",
-                    name(input, id)
-                ),
-                Job::Doc(_) => String::new(),
-            };
-            // A slug whose rename failed is still held.
-            let held = match (job, key(input).and_then(|k| freeing.get(&k))) {
-                (Job::Doc(Matched::Create { .. }), Some((to, file, id))) if lost.contains(to) => {
-                    Some(held(input, id, file))
-                }
-                _ => None,
-            };
-            let gone: Vec<String> = held
-                .into_iter()
-                .chain(input.refs.iter().filter_map(|r| {
-                    let k = (r.collection.clone(), r.slug.clone());
-                    let named = q(&format!("{}/{}", r.collection, r.slug));
-                    match (twice.get(&k), lost.contains(&k)) {
-                        (Some(why), _) => Some(format!("{}: {why}", r.at)),
-                        (None, true) => Some(format!(
-                            "{}: {named} wasn't written: its file failed{left}",
-                            r.at
-                        )),
-                        (None, false) => None,
+        // fails; and so does one linking that file, however far down the chain: until a
+        // pass drops nothing more.
+        let mut before = usize::MAX;
+        while jobs.len() < before {
+            before = jobs.len();
+            jobs.retain(|(n, job)| {
+                let input = &inputs[*n];
+                // Made without its links, which wait for this one: the next push adds them.
+                let left = match job {
+                    Job::Links { id, .. } => format!(
+                        "; {} is on the server without its links, and the next push adds them",
+                        name(input, id)
+                    ),
+                    Job::Doc(_) => String::new(),
+                };
+                // A slug whose rename failed is still held.
+                let held = match (job, key(input).and_then(|k| freeing.get(&k))) {
+                    (Job::Doc(Matched::Create { .. }), Some((to, file, id)))
+                        if lost.contains(to) =>
+                    {
+                        Some(held(input, id, file))
                     }
-                }))
-                .chain(by_id.get(n).into_iter().flatten().filter_map(|(at, d)| {
-                    let named = q(&name(&inputs[*d], ""));
-                    (failed_n.contains(d))
-                        .then(|| format!("{at}: {named} wasn't written: its file failed{left}"))
-                }))
-                .collect();
-            if gone.is_empty() {
-                return true;
-            }
-            w.out.fail(&input.file.to_string_lossy(), &gone);
-            if let Some(k) = key(input) {
-                lost.insert(k);
-            }
-            failed_n.insert(*n);
-            false
-        });
+                    _ => None,
+                };
+                let gone: Vec<String> = held
+                    .into_iter()
+                    .chain(input.refs.iter().filter_map(|r| {
+                        let k = (r.collection.clone(), r.slug.clone());
+                        let named = q(&format!("{}/{}", r.collection, r.slug));
+                        match (twice.get(&k), lost.contains(&k)) {
+                            (Some(why), _) => Some(format!("{}: {why}", r.at)),
+                            (None, true) => Some(format!(
+                                "{}: {named} wasn't written: its file failed{left}",
+                                r.at
+                            )),
+                            (None, false) => None,
+                        }
+                    }))
+                    .chain(by_id.get(n).into_iter().flatten().filter_map(|(at, d)| {
+                        let named = q(&name(&inputs[*d], ""));
+                        (failed_n.contains(d))
+                            .then(|| format!("{at}: {named} wasn't written: its file failed{left}"))
+                    }))
+                    .collect();
+                if gone.is_empty() {
+                    return true;
+                }
+                w.out.fail(&input.file.to_string_lossy(), &gone);
+                if let Some(k) = key(input) {
+                    lost.insert(k);
+                }
+                failed_n.insert(*n);
+                false
+            });
+        }
         // Front matter has the renamed document's id already; rich text names it by the
         // slug the server looks up as it writes. A file never waits on itself.
         // A create taking a slug a rename frees waits for the rename.

@@ -5185,11 +5185,23 @@ mod round_trip {
             "parts/b.json",
             &json!({"id": b, "slug": "b", "next": nowhere}).to_string(),
         );
+        // Two steps away, and first: `0z` links `a`, which links `b`.
+        put(
+            dir.path(),
+            "parts/0z.json",
+            &json!({"id": "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f88", "slug": "0z", "next": a})
+                .to_string(),
+        );
         let run = push(port, &key, dir.path(), &[]).await;
         assert_eq!(run.code, Some(1), "{run:?}");
         assert!(
             run.stderr
                 .contains("✗ parts/a.json: next: `parts/b` wasn't written: its file failed"),
+            "{run:?}"
+        );
+        assert!(
+            run.stderr
+                .contains("✗ parts/0z.json: next: `parts/a` wasn't written: its file failed"),
             "{run:?}"
         );
         assert_eq!(
