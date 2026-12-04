@@ -475,10 +475,17 @@ async fn restore_version(
                 files::lock_in(&mut tx, &[held, Some(file)]).await?;
                 let row = files::get(&mut *tx, file).await?;
                 let mut data = data.clone();
+                // From the locked row, not the version read before the lock: a hash or a
+                // skip landing in between is kept.
+                let skipped = row.stored_sha256.is_none() && row.hash_skipped_at.is_some();
                 if row.stored_sha256.is_some() {
                     data.insert("sha256".into(), row.sha256.into());
                     data.insert("storedSha256".into(), row.stored_sha256.into());
                 }
+                match skipped {
+                    true => data.insert("hashSkipped".into(), true.into()),
+                    false => data.remove("hashSkipped"),
+                };
                 data
             }
             None => data.clone(),

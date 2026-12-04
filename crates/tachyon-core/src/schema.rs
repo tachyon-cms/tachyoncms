@@ -6041,7 +6041,8 @@ mod tests {
                 "sizes",
                 "blurhash",
                 "sha256",
-                "storedSha256"
+                "storedSha256",
+                "hashSkipped"
             ]
         );
         let filename = &s.data()[1];
