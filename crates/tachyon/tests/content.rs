@@ -251,6 +251,24 @@ async fn create_lines_stay_aligned_past_a_long_slug(pool: PgPool) {
     let run = push(port, &key, dir.path(), &["--dry-run"]).await;
     let intro = format!("+ create {:<28} (posts/intro.json)", "posts/intro");
     assert!(run.lines().contains(&intro.as_str()), "{run:?}");
+    // A global already saved is updated, not created: its long name widens nothing.
+    let global = "site_wide_announcement_banner";
+    support::apply_schema(
+        &admin,
+        json!({"slug": global, "kind": "global", "fields": [{"name": "text", "type": "text"}]}),
+    )
+    .await;
+    let at = format!("/api/globals/{global}");
+    let (status, res) = (admin.send(Method::PATCH, &at, Some(json!({"text": "a"})))).await;
+    assert_eq!(status, 200, "{res}");
+    put(
+        dir.path(),
+        &format!("globals/{global}.json"),
+        r#"{"text": "b"}"#,
+    );
+    let run = push(port, &key, dir.path(), &["--dry-run"]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(run.lines().contains(&intro.as_str()), "{run:?}");
     admin.close().await;
 }
 

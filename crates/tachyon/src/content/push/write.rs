@@ -390,13 +390,13 @@ pub async fn run(
     }
 
     let (images, linked) = images(&inputs, &wants, &uploads);
-    let creates = (jobs.iter()).filter(|(n, job)| {
-        let global = inputs[*n].collection == "globals";
-        inputs[*n].own.is_none() && (global || matches!(job, Job::Doc(Matched::Create { .. })))
+    // A global never saved is made by its update: `+ create` too.
+    let creates = (jobs.iter()).filter(|(n, job)| match job {
+        Job::Doc(Matched::Create { .. }) => inputs[*n].own.is_none(),
+        Job::Doc(Matched::Existing { id, .. }) => inputs[*n].collection == "globals" && id.is_nil(),
+        _ => false,
     });
-    let widest = creates
-        .map(|(n, _)| name(&inputs[*n], "").chars().count())
-        .max();
+    let widest = creates.map(|(n, _)| width(&name(&inputs[*n], ""))).max();
     out.create_width = widest.unwrap_or(0).max(CREATE_WIDTH);
     let mut w = Writer {
         client,
@@ -953,8 +953,8 @@ impl Writer<'_> {
             });
         }
         if global && id.is_nil() {
-            let width = self.out.create_width;
-            self.out.line(&format!("+ create {name:<width$} ({file})"));
+            let name = padded(&name, self.out.create_width);
+            self.out.line(&format!("+ create {name} ({file})"));
             self.out.created += 1;
         } else {
             self.out
@@ -1964,10 +1964,7 @@ impl Writer<'_> {
         let file = input.file.to_string_lossy();
         self.out.line(&match said {
             Some(s) => format!("+ create {name} ({s})"),
-            None => format!(
-                "+ create {name:<width$} ({file})",
-                width = self.out.create_width
-            ),
+            None => format!("+ create {} ({file})", padded(&name, self.out.create_width)),
         });
         self.out.created += 1;
     }
@@ -2148,6 +2145,16 @@ pub(super) fn id_links<'a>(
 }
 
 /// How lines name the document of `input`: by slug, else by `id`.
+/// How many characters `name` takes as printed, escaped.
+fn width(name: &str) -> usize {
+    shown(name).chars().count()
+}
+
+/// `name` and the spaces that pad it, as printed, to `to` characters.
+fn padded(name: &str, to: usize) -> String {
+    format!("{name}{}", " ".repeat(to.saturating_sub(width(name))))
+}
+
 pub(super) fn name(input: &Input, id: &str) -> String {
     let c = &input.collection;
     // An upload folder's file, by its id here; by its path while it's still to upload.
@@ -2307,6 +2314,14 @@ pub(super) fn extras(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Padded as printed: an escaped character takes the room its escape does.
+    #[test]
+    fn create_names_pad_by_their_printed_width() {
+        assert_eq!(padded("posts/a", 10), "posts/a   ");
+        assert_eq!(shown(&padded("a\u{7}b", 10)).chars().count(), 10);
+        assert_eq!(padded("a-long-name", 4), "a-long-name");
+    }
 
     /// A chain of updates each linking the next, far longer than a stack of calls would
     /// take: each still goes after the one it links.
