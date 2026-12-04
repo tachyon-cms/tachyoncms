@@ -337,7 +337,7 @@ impl Uploads {
             form = form.text("_data", Value::Object(data.clone()).to_string());
         }
         let m = method.as_str().to_owned();
-        let sent = client.send_form(method, path, file, form).await;
+        let sent = client.send_form(method, path, file, len, form).await;
         if let Some(why) = failure.lock().unwrap_or_else(|e| e.into_inner()).take() {
             return Ok(Err(why));
         }

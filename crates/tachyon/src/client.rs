@@ -259,7 +259,7 @@ pub struct Client {
     pub loopback: bool,
     /// JSON requests: 120 s in total.
     api: reqwest::Client,
-    /// Uploads and downloads: no total, 60 s idle.
+    /// Uploads: no client-wide timer; each sets its own from its size ([`Client::send_form`]).
     long: reqwest::Client,
     /// Downloads (spec D10): no default headers, so the key goes only where it's set.
     fetch: reqwest::Client,
@@ -267,6 +267,8 @@ pub struct Client {
     auth: HeaderValue,
     /// To hide the key in a server's words.
     key: String,
+    /// An upload's time: this, plus its size at this many bytes a second.
+    upload_wait: (Duration, u64),
 }
 
 impl std::fmt::Debug for Client {
@@ -330,45 +332,61 @@ pub const MAX_JSON: usize = 16 << 20;
 
 /// Builds the clients for `base`, sending `key` on every request and following no redirects.
 pub fn connect(base: Url, key: &str) -> Result<Client, Fatal> {
+    connect_with(base, key, (UPLOAD_BASE, UPLOAD_FLOOR))
+}
+
+/// [`connect`], an upload getting `upload_wait`'s time (a test's clock is scaled down).
+fn connect_with(base: Url, key: &str, upload_wait: (Duration, u64)) -> Result<Client, Fatal> {
     let loopback = is_loopback(&base);
     let mut auth = HeaderValue::from_str(&format!("Bearer {key}"))
         .map_err(|_| Fatal("TACHYON_API_KEY has characters a request header can't carry".into()))?;
     auth.set_sensitive(true);
     let headers = HeaderMap::from_iter([(AUTHORIZATION, auth.clone())]);
-    let build = |headers: HeaderMap,
-                 timeouts: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder| {
-        let mut b = reqwest::Client::builder()
-            .default_headers(headers)
-            .redirect(redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10));
-        if loopback {
-            // No proxy may see the key in clear, and no DNS may move `localhost`.
-            let local = [
-                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
-            ];
-            b = b.no_proxy().resolve_to_addrs("localhost", &local);
-        }
-        timeouts(b)
-            .build()
-            .map_err(|e| Fatal(format!("couldn't set up the HTTP client: {e}")))
-    };
+    let build =
+        |headers: HeaderMap,
+         timeouts: &dyn Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder| {
+            let mut b = reqwest::Client::builder()
+                .default_headers(headers)
+                .redirect(redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10));
+            if loopback {
+                // No proxy may see the key in clear, and no DNS may move `localhost`.
+                let local = [
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                ];
+                b = b.no_proxy().resolve_to_addrs("localhost", &local);
+            }
+            timeouts(b)
+                .build()
+                .map_err(|e| Fatal(format!("couldn't set up the HTTP client: {e}")))
+        };
     Ok(Client {
-        api: build(headers.clone(), |b| b.timeout(Duration::from_secs(120)))?,
-        long: build(headers, |b| b.read_timeout(Duration::from_secs(60)))?,
-        fetch: build(HeaderMap::new(), |b| {
+        api: build(headers.clone(), &|b| b.timeout(Duration::from_secs(120)))?,
+        // No read timeout: reqwest's runs from the request's start to the answer's head,
+        // whatever the body's progress, so it would cut off any upload that long.
+        long: build(headers, &|b| b)?,
+        fetch: build(HeaderMap::new(), &|b| {
             b.read_timeout(Duration::from_secs(60))
         })?,
         auth,
         base,
         loopback,
         key: key.to_owned(),
+        upload_wait,
     })
 }
 
 /// The pause before a GET is resent after a connect error, or a 502/503/504 without
 /// `Retry-After`.
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
+
+/// What an upload gets before its first byte counts: connecting, and the server's answer.
+const UPLOAD_BASE: Duration = Duration::from_secs(60);
+
+/// The slowest steady upload allowed, in bytes a second: 64 KiB/s, half a 1 Mbit/s uplink,
+/// so a slow link still gets through while a server that never answers ends.
+const UPLOAD_FLOOR: u64 = 64 * 1024;
 
 impl Client {
     /// A server's own words, as an error line quotes them: the key replaced wherever it
@@ -406,16 +424,21 @@ impl Client {
         Ok(self.long.request(method, api_url(&self.base, path)?))
     }
 
-    /// Sends `form`, a multipart upload of `file`, as [`Client::request`] builds it. Never
-    /// retried (spec D15): a re-run finds what a lost upload made by its hash.
+    /// Sends `form`, a multipart upload of `file` (`len` bytes), as [`Client::request`]
+    /// builds it, with [`UPLOAD_BASE`] plus `len` at [`UPLOAD_FLOOR`] to finish: answer
+    /// included. Never retried (spec D15): a re-run finds what a lost upload made by its
+    /// hash.
     pub async fn send_form(
         &self,
         method: Method,
         path: &str,
         file: &std::path::Path,
+        len: u64,
         form: reqwest::multipart::Form,
     ) -> Result<Value, Failure> {
-        let req = self.request(method, path).map_err(Failure::Stopped)?;
+        let (base, floor) = self.upload_wait;
+        let time = base + Duration::from_secs_f64(len as f64 / floor as f64);
+        let req = (self.request(method, path).map_err(Failure::Stopped)?).timeout(time);
         // A body that fails as it's read (the file changed or couldn't be read) is that
         // upload's failure, and so is a connection the server ends or lets go quiet while
         // the file is sent (a body-size limit, an auth proxy): it was reached. Only one
@@ -1016,7 +1039,8 @@ mod tests {
             let form = Form::new().part("file", part);
             let base = server_url(&format!("http://{addr}")).unwrap();
             let file = std::path::Path::new("media/a.png");
-            let sent = (client(base).send_form(Method::POST, "api/media", file, form)).await;
+            let sent =
+                (client(base).send_form(Method::POST, "api/media", file, 16 << 20, form)).await;
             match sent {
                 Err(Failure::Status { status: 413, .. }) if !answer.is_empty() => {}
                 Err(Failure::Unsent(why)) => assert_eq!(
@@ -1026,6 +1050,88 @@ mod tests {
                 other => panic!("expected the upload's own failure, got {other:?}"),
             }
         }
+    }
+
+    /// A raw server taking one upload: it reads the head, then the body `chunk` bytes at a
+    /// time with `pause` between, then answers 201 unless `answer` is false (and holds
+    /// the connection open).
+    async fn slow_reader(chunk: usize, pause: Duration, answer: bool) -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut b = [0u8; 1];
+                if s.read(&mut b).await.unwrap() == 0 {
+                    return;
+                }
+                head.push(b[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let len: usize = (head.lines())
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map(|v| v.trim().parse().unwrap())
+                .expect("a sized upload");
+            let (mut got, mut buf) = (0, vec![0u8; chunk]);
+            while got < len {
+                let n = s.read(&mut buf[..chunk.min(len - got)]).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                got += n;
+                tokio::time::sleep(pause).await;
+            }
+            if answer {
+                let body = r#"{"doc": {"id": "x"}}"#;
+                let res = format!(
+                    "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(res.as_bytes()).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        server_url(&format!("http://{addr}")).unwrap()
+    }
+
+    /// An upload's time grows with its size: one sent steadily for longer than the base
+    /// time gets through, and a server that never answers fails that file once the time
+    /// for its size is up (here on a clock scaled down from 60 s and 64 KiB/s).
+    #[tokio::test]
+    async fn an_upload_has_time_for_its_size() {
+        use reqwest::multipart::{Form, Part};
+        let len = 1u64 << 20;
+        let wait = (Duration::from_millis(300), 1 << 20);
+        let form = || Form::new().part("file", Part::bytes(vec![0u8; len as usize]));
+        let file = std::path::Path::new("media/a.png");
+        // About 0.8 s at 64 KiB every 50 ms: past the base, within base + 1 s for 1 MiB.
+        let base = slow_reader(64 << 10, Duration::from_millis(50), true).await;
+        let c = connect_with(base, "tcy_test", wait).unwrap();
+        let started = std::time::Instant::now();
+        let sent = c
+            .send_form(Method::POST, "api/media", file, len, form())
+            .await;
+        assert!(started.elapsed() > wait.0, "{:?}", started.elapsed());
+        assert!(sent.is_ok(), "{sent:?}");
+
+        let base = slow_reader(1 << 20, Duration::ZERO, false).await;
+        let c = connect_with(base, "tcy_test", wait).unwrap();
+        let started = std::time::Instant::now();
+        let sent = c
+            .send_form(Method::POST, "api/media", file, len, form())
+            .await;
+        let took = started.elapsed();
+        match sent {
+            Err(Failure::Unsent(why)) => assert_eq!(
+                why,
+                "the server didn't answer in time while media/a.png was being sent"
+            ),
+            other => panic!("expected the upload's own failure, got {other:?}"),
+        }
+        let due = wait.0 + Duration::from_secs(1);
+        assert!(took >= due && took < due * 3, "{took:?}");
     }
 
     /// An upload whose body fails as it's sent is that upload's failure; a server that
@@ -1055,6 +1161,7 @@ mod tests {
                 Method::POST,
                 "api/media",
                 std::path::Path::new("a.png"),
+                10,
                 form(),
             )
             .await
@@ -1068,6 +1175,7 @@ mod tests {
                 Method::POST,
                 "api/media",
                 std::path::Path::new("a.png"),
+                10,
                 form(),
             )
             .await;
