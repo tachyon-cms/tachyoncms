@@ -12,7 +12,8 @@ use crate::schema::FieldKind;
 /// `id_of(collection, slug)`, and both sides are compared in `markdown_normal` form.
 /// Otherwise what's lost and where, as `a superscript at content.3`: `a superscript`,
 /// `a subscript`, `a cell span`, `a link's newTab`, `a link to a document with no slug`,
-/// `an upload you can't read` or `a difference`, at the first node that differs. An upload
+/// `an upload you can't read` or `a difference`, at the first node that differs; for a
+/// text, which merges with its neighbours on the way back, at the text carrying it. An upload
 /// you can't read is found in `doc` itself, at its own path: among other blocks in a cell
 /// both normal forms leave it out. Markdown that doesn't read back says so, with its first
 /// error. What's found in `doc` comes first, whatever follows it: the first upload you
@@ -96,13 +97,16 @@ pub fn markdown_round_trip_loss(
         .iter()
         .any(|v| node_at(v, &at).is_some_and(|n| n["type"] == "text"));
     let scope = at[..at.len() - if text { 2 } else { 0 }].join(".");
-    let what = named(&want, kind, ctx)
-        .into_iter()
-        .find(|(path, _)| {
-            scope.is_empty() || *path == scope || path.starts_with(&format!("{scope}."))
-        })
-        .map_or("a difference", |(_, what)| what);
-    Some(format!("{what} at {}", shown(&at.join("."))))
+    let found = named(&want, kind, ctx).into_iter().find(|(path, _)| {
+        scope.is_empty() || *path == scope || path.starts_with(&format!("{scope}."))
+    });
+    // A text's loss is named where its mark is, not at the first text that differs.
+    let (what, at) = match found {
+        Some((path, what)) if text => (what, path),
+        Some((_, what)) => (what, at.join(".")),
+        None => ("a difference", at.join(".")),
+    };
+    Some(format!("{what} at {}", shown(&at)))
 }
 
 /// The first cell of `table` the writer reshapes, as its path from the table: one holding
@@ -477,7 +481,7 @@ mod tests {
     }
 
     /// A marked text merges with its neighbour on the way back: the mark is still named,
-    /// at the first text that differs.
+    /// at the text that carries it.
     #[test]
     fn a_subscript_beside_text_is_named() {
         assert_eq!(
@@ -486,7 +490,7 @@ mod tests {
                 marked("2", json!([{"type": "subscript"}])),
                 {"type": "text", "text": "O"}
             ]))])),
-            Some("a subscript at content.0.content.0".into())
+            Some("a subscript at content.0.content.1".into())
         );
     }
 

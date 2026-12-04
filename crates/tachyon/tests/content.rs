@@ -4094,7 +4094,7 @@ mod pull_markdown {
         assert_eq!(
             run.stderr,
             "! posts/hi.json: written as JSON; Markdown would lose a superscript at \
-             content.0.content.0 in content\n",
+             content.0.content.1 in content\n",
             "{run:?}"
         );
         admin.close().await;
