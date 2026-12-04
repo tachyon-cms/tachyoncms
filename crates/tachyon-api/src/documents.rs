@@ -768,7 +768,14 @@ pub async fn update(
         // A new file writes what it sets: the field rules judge what changes. The dry run
         // judges the name as sent, this run the one `reserve` numbered, which only it knows;
         // a refusal here gives up what was stored.
-        let file = file_writes(fields, Some(current));
+        // Its sets include taking away the stored file's `hashSkipped`, as a restore's do:
+        // every server-set field a new file changes is a write the field rules judge.
+        let sets = fields.map(|f| {
+            let mut sets = f.clone();
+            sets.entry("hashSkipped").or_insert(Value::Null);
+            sets
+        });
+        let file = file_writes(sets.as_ref(), Some(current));
         access.writes(&c, &file, Action::Update, Some(current))?;
         let mut input = with_fields(&patch, fields);
         // Block rows and nodes sent without ids take the stored ones, so a list sent back
@@ -787,7 +794,8 @@ pub async fn update(
                 access.hide(&c, e, Some(&doc))
             })?;
         if let Some(fields) = fields {
-            // A new file is hashed, or skipped anew: the old file's mark goes with it.
+            // A new file is hashed, or skipped anew: the old file's mark goes with it,
+            // judged above.
             next.data.remove("hashSkipped");
             next.data.extend(fields.clone());
         }

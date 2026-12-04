@@ -2700,6 +2700,48 @@ mod hash_walk {
         assert_eq!(restored["hashSkipped"], true, "{restored}");
     }
 
+    /// A replacement takes a skipped file's mark away, a write to `hashSkipped` the field's
+    /// update rule judges, as a restore's is: one who may not change it can't replace it.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_replace_that_drops_the_mark_is_judged_by_its_rule(pool: PgPool) {
+        let d = dirs();
+        let app = api(&pool, &d).await;
+        let schema = json!({"slug": "media", "upload": true,
+            "versions": {"drafts": true}, "fields": [
+            {"name": "alt", "type": "text"},
+            {"name": "hashSkipped", "type": "checkbox",
+             "access": {"update": {"role": "admin"}}}
+        ]});
+        ok(&app, "POST", "/api/admin/collections", Some(schema)).await;
+        let (skipped, file) = posted(&app, &pool, "a.png", 3, true).await;
+        let (plain, _) = posted(&app, &pool, "b.png", 4, true).await;
+        files::skip_hash(&pool, file).await.unwrap();
+        common::add_user(&pool, "ed@example.com", "editor").await;
+        let raw = tachyon_api::router_with(pool.clone(), api_options(&d, 0, None))
+            .await
+            .unwrap();
+        let editor = signed_in(raw, "ed@example.com").await;
+        let replace = async |id: &str| {
+            let uri = format!("/api/media/{id}");
+            upload(&editor, "PATCH", &uri, Some(&png(5, 1)), "c.png", None).await
+        };
+        let res = replace(&plain).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        let res = replace(&skipped).await;
+        assert_eq!(res.status, 403, "{}", res.json);
+        let res = upload(
+            &app,
+            "PATCH",
+            &format!("/api/media/{skipped}"),
+            Some(&png(5, 1)),
+            "c.png",
+            None,
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        assert!(res.json.get("hashSkipped").is_none(), "{}", res.json);
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_batch_with_every_object_missing_is_retried_before_skipping(pool: PgPool) {
         let d = dirs();
