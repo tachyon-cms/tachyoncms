@@ -259,15 +259,15 @@ impl Uploads {
     }
 
     /// Whether `target` still has a document whose file the server hasn't hashed, leaving
-    /// out each it gave up on (`hashSkipped`), which never will be: one GET, drafts too
-    /// where the key reads them, asked once a run. A server without `hashSkipped` is asked
-    /// without it.
+    /// out each it gave up on (`hashSkipped`) and each with no file, which never will be:
+    /// one GET, drafts too where the key reads them, asked once a run. A server without
+    /// `hashSkipped` is asked without it.
     async fn unhashed(&mut self, client: &Client, r: &Remote, target: &str) -> Result<bool, Why> {
         if let Some(any) = self.unhashed.get(target) {
             return Ok(*any);
         }
         let base = format!(
-            "api/{}?where[sha256][exists]=false&limit=1&depth=0{}",
+            "api/{}?where[sha256][exists]=false&where[filename][exists]=true&limit=1&depth=0{}",
             client::segment(target)?,
             draft_param(r)
         );

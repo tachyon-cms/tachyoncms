@@ -5098,6 +5098,115 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// The server on `port` as one that predates `hashSkipped`: a query naming it is a
+    /// 400, everything else passes through. The query strings it was asked.
+    async fn without_hash_skipped(
+        port: u16,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::{body::Body, extract::Request, http::StatusCode, response::IntoResponse};
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let client = reqwest::Client::new();
+        let app = axum::Router::new().fallback(move |req: Request<Body>| {
+            let (seen, client) = (seen.clone(), client.clone());
+            async move {
+                let query = req.uri().query().unwrap_or("").to_owned();
+                let decoded = query.replace("%5B", "[").replace("%5D", "]");
+                if decoded.contains("where[sha256]") {
+                    seen.lock().unwrap().push(decoded.clone());
+                }
+                if decoded.contains("hashSkipped") {
+                    let unknown = json!({"status": 400, "title": "Bad request",
+                        "detail": "unknown field: hashSkipped"});
+                    return (StatusCode::BAD_REQUEST, axum::Json(unknown)).into_response();
+                }
+                let url = format!("http://127.0.0.1:{port}{}", req.uri());
+                let mut out = client.request(req.method().clone(), url);
+                for (k, v) in req.headers() {
+                    if k != "host" {
+                        out = out.header(k, v);
+                    }
+                }
+                let body = axum::body::to_bytes(req.into_body(), 64 << 20)
+                    .await
+                    .unwrap();
+                let res = out.body(body).send().await.unwrap();
+                let mut back = axum::http::Response::builder().status(res.status());
+                for (k, v) in res.headers() {
+                    back = back.header(k, v);
+                }
+                back.body(Body::from(res.bytes().await.unwrap())).unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (front, asked)
+    }
+
+    /// Against a server without `hashSkipped`, push asks the question it asked before: a
+    /// file not yet hashed still holds a new one back, and isn't mistaken for a key that
+    /// can't read hashes.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_server_without_hash_skipped_is_asked_the_old_question(pool: PgPool) {
+        let (port, admin, key) = with_files(pool.clone()).await;
+        forget_hashes(&pool).await;
+        let (front, asked) = without_hash_skipped(port).await;
+        let png = fixtures::encoded(&fixtures::gradient(5, 5), ::image::ImageFormat::Png);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("stories")).unwrap();
+        std::fs::write(dir.path().join("stories/dot.png"), &png).unwrap();
+        put(
+            dir.path(),
+            "stories/new.md",
+            "---\ntitle: New\nphoto: ./dot.png\n---\n",
+        );
+        let run = push(front, &key, dir.path(), &[]).await;
+        let line = "✗ stories/new.md: photo: `./dot.png`: photos still has files the server \
+                    hasn't hashed; push again once it has, or this would upload a second copy\n";
+        assert_eq!((run.code, run.stderr.as_str()), (Some(1), line), "{run:?}");
+        let asked = asked.lock().unwrap().clone();
+        let unhashed: Vec<&String> = asked
+            .iter()
+            .filter(|q| q.contains("[exists]=false"))
+            .collect();
+        assert_eq!(unhashed.len(), 2, "{asked:#?}");
+        assert!(
+            unhashed[0].contains("where[hashSkipped][exists]=false"),
+            "{asked:#?}"
+        );
+        assert!(!unhashed[1].contains("hashSkipped"), "{asked:#?}");
+        admin.close().await;
+    }
+
+    /// A document with no file, in an upload collection that doesn't need one, never gets a
+    /// hash: it doesn't hold back every new file of its collection for good either.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_document_without_a_file_doesnt_block_a_new_one(pool: PgPool) {
+        let (port, admin, key) = with_files(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "photos", "upload": {"filesRequiredOnCreate": false},
+                "fields": [{"name": "alt", "type": "text"}]}),
+        )
+        .await;
+        create(&admin, "photos", json!({"alt": "No file yet"})).await;
+        let png = fixtures::encoded(&fixtures::gradient(5, 5), ::image::ImageFormat::Png);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("stories")).unwrap();
+        std::fs::write(dir.path().join("stories/dot.png"), &png).unwrap();
+        put(
+            dir.path(),
+            "stories/new.md",
+            "---\ntitle: New\nphoto: ./dot.png\n---\n",
+        );
+        let files = writes(&pool).await.2;
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        assert_eq!(writes(&pool).await.2, files + 1, "uploaded: {run:?}");
+        admin.close().await;
+    }
+
     /// `media` (drafts) and `notes`, whose cover and body take `media` uploads.
     async fn notes_with_media(admin: &support::Admin) {
         for schema in [
