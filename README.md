@@ -386,10 +386,10 @@ Sending the same document twice records two versions, because every update count
 Publishing makes the whole draft live, including an edit someone else made after you last looked. To publish only what you meant to, give `POST …/publish` a JSON body:
 
 - `updatedAt`: the draft's `updatedAt` as you read it. If the draft changed since, you get a `409` and nothing goes live.
-- `onlyFields`: the fields you changed. If the draft differs from the live copy anywhere else, you get a `409` whose `fields` lists those fields. A field you can't read, or one that holds a subfield you can't read, is counted in the message, never named, and always blocks. A file replaced in the draft counts as a change to its built-in fields.
+- `onlyFields`: the fields you changed. If the draft differs from the live copy anywhere else, you get a `409` whose `fields` lists those fields. A field you can't read, or one that holds a subfield you can't read, is counted in the message, never named, and always blocks. A file replaced in the draft counts as a change to its built-in fields. Inside a group, name one subfield by its path, `seo.title`, and the rest of the group is checked one field at a time.
 - `skipUnchanged`: `true` publishes nothing when the draft and the live copy already match. It never skips for a caller who can't read every field, since a skip would tell them a hidden field matches.
 
-With no body, publishing works as it always has. Collections and globals both take it.
+With no body, publishing works as it always has. Collections and globals both take it. Each refusal a script can act on carries a `code`, so you never match on the message: `stale`, `outside` (with `hidden`, the count of fields you can't read) and `missing-link`.
 
 #### Writing a draft
 
@@ -404,7 +404,7 @@ curl -X POST localhost:3000/api/posts/$ID/publish -H "authorization: Bearer $TOK
 curl -X POST localhost:3000/api/posts/$ID/unpublish -H "authorization: Bearer $TOKEN"
 ```
 
-Publishing copies the draft over what's live, and this is where the full validation happens. A missing required field is a 422 naming its path, and every link has to point at a published document you can read. Unique values are only compared between published copies, so two drafts can share a slug; the clash turns up when you publish the second, as a 422 at the field. Unpublishing takes a document off the site and leaves its draft as it was. Unpublishing something that was never published is a 409. A global publishes at `/api/globals/{slug}/publish`.
+Publishing copies the draft over what's live, and this is where the full validation happens. A missing required field is a 422 naming its path, and every link has to point at a published document you can read. Unique values are only compared between published copies, so two drafts can share a slug; the clash turns up when you publish the second, as a 422 at the field. That leaves two drafts that link each other stuck, each waiting for the other, so `POST /api/publish-batch` publishes up to 100 drafts together, all or none, and a link between them counts as live. Unpublishing takes a document off the site and leaves its draft as it was. Unpublishing something that was never published is a 409. A global publishes at `/api/globals/{slug}/publish`.
 
 A published copy carries `publishedAt`. That makes it a reserved name in collections with drafts: a schema that turns drafts on while it has a top-level `publishedAt` field of its own gets a 422 naming it. Collections without drafts keep any `publishedAt` field they already had.
 
@@ -644,7 +644,7 @@ Each change goes through `POST .../live-preview` with the populate token, so wha
 
 #### Also changed since v0.3.0
 
-`GET /api/users/{id}` takes `depth`, `select`, `populate` and `joins` like any other single read now, so with no parameters it populates relationships to depth 1, where v0.3.0 answered IDs. Send `?depth=0` if your code expects IDs. One answer copies in 32 MiB at most, links, joins and virtual fields together, and past that a read is a 400 telling you how to trim it. A create that sends `id` is no longer a 422: the id is ignored, unless [`allow_id_on_create`](#putting-it-online) is on. Changing only a collection's `url` shows in the schema-change preview as `urlChanged`, not `layoutChanged`, and a `url` with a `.` or `..` segment of its own is refused when you save. `"default": "$user.id"` is refused anywhere but a top-level, single relationship to `users` (see [Access rules](#access-rules)); a schema stored with one elsewhere keeps it until you next save it. Tightening a link field's `filterOptions` over documents that no longer fit waits for `"confirm": true`. And after the upgrade a background job hashes every file you'd already stored, which means reading each one once: on a bucket, that's one full download of your media library. It needs a server with `workers` above 0.
+`GET /api/users/{id}` takes `depth`, `select`, `populate` and `joins` like any other single read now, so with no parameters it populates relationships to depth 1, where v0.3.0 answered IDs. Send `?depth=0` if your code expects IDs. One answer copies in 32 MiB at most, links, joins and virtual fields together, and past that a read is a 400 telling you how to trim it. A create that sends `id` is no longer a 422: the id is ignored, unless [`allow_id_on_create`](#putting-it-online) is on. Changing only a collection's `url` shows in the schema-change preview as `urlChanged`, not `layoutChanged`, and a `url` with a `.` or `..` segment of its own is refused when you save. `"default": "$user.id"` is refused anywhere but a top-level, single relationship to `users` (see [Access rules](#access-rules)); a schema stored with one elsewhere keeps it until you next save it. Tightening a link field's `filterOptions` over documents that no longer fit waits for `"confirm": true`. And after the upgrade a background job hashes every file you'd already stored, which means reading each one once: on a bucket, that's one full download of your media library. It needs a server with `workers` above 0. A number too big for JSON, sent anywhere, is now a 400 naming its field where it used to be a 500, and an upload refused after its file was stored leaves nothing behind.
 
 ### Uploads and the media library
 
@@ -781,7 +781,7 @@ What it won't do is publish someone else's work. Say an editor fixed a typo in t
 ! posts/intro: not published; the draft and your files differ on summary
 ```
 
-The same goes for a file that says `_status: draft`, a post somebody scheduled (their date wins), a draft edited while the push ran, and a post linking an author who isn't published yet. Each gets a `!` line, the summary counts it, and the exit code stays 0. Run `--dry-run --publish` first and you get the forecast: `^ publish posts/intro (forecast)`, or the `!` line it expects. Images go live before the posts that use them, and an image an editor has changed waits like any other document. A forecast can still miss what only the server decides.
+The same goes for a file that says `_status: draft`, a post somebody scheduled (their date wins), a draft edited while the push ran, and a post linking an author who isn't published yet. Each gets a `!` line, the summary counts it, and the exit code stays 0. Run `--dry-run --publish` first and you get the forecast: `^ publish posts/intro (forecast)`, or the `!` line it expects. Images go live before the posts that use them, and an image an editor has changed waits like any other document. Drafts that link each other go live together, a loop at a time, through `POST /api/publish-batch`. A forecast can still miss what only the server decides.
 
 A `.json` file can carry the live copy too, under `_published`. When that differs from what's live, `--publish` puts it live and keeps the rest of the file as the draft. Only the fields `_published` names go live. If the draft holds someone else's edit anywhere else, nothing changes on the live copy and you're told so:
 
@@ -803,7 +803,7 @@ tachyon content pull site --markdown --files
 
 `--markdown` writes posts you can edit, front matter and a body with links by slug, but only where the Markdown reads back exactly as the server stores it. A post with a superscript, say, is written as JSON, with a line saying why. `--files` downloads the uploads, each with a sidecar, and checks every file against the hash the server stored. Use both and posts link their images by path, so the folder pushes to another server with each file going up once. Turn on [`allow_id_on_create`](#putting-it-online) there, and every document keeps its id and its links.
 
-Pull doesn't trust the server it reads. It writes nothing outside the folder or through a link, follows a download's redirect only to a public `https` address, and never sends your key to a bucket. Files in the folder it didn't write get a `?` line and are left alone. A collection over 100,000 documents can't be pulled yet.
+Pull doesn't trust the server it reads. It writes nothing outside the folder or through a link, follows a download's redirect only to a public `https` address, and never sends your key to a bucket. Files in the folder it didn't write get a `?` line and are left alone, old images in a post folder included. Pull holds one collection in memory while it writes it, so it takes up to 100,000 documents from each; `--max-documents` raises that, and the memory allowed with it.
 
 The [content as files](https://docs.tachyoncms.com/content-files) docs walk through every line push and pull print.
 
