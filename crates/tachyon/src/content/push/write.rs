@@ -1522,13 +1522,15 @@ impl Writer<'_> {
     }
 
     /// A dry run's record of whether `input`'s document `id` has a published copy once the
-    /// run has published it, by slug and by id: a dry run's create, which has no id yet, by
-    /// the file's id where the server takes it (the create sends it).
+    /// run has published it, by slug and by id: a dry run's create, which has the nil id,
+    /// also by the file's id where the server takes it (the create sends it).
     fn went(&mut self, input: &Input, id: &str, live: bool) {
         if !self.dry_run {
             return;
         }
-        let own = input.id.filter(|_| self.site.allow_id_on_create);
+        // Only a create has no id here; a document matched by slug keeps its own.
+        let create = id.parse::<Uuid>().is_ok_and(|id| id.is_nil());
+        let own = input.id.filter(|_| create && self.site.allow_id_on_create);
         let names = (input.slug.iter().cloned())
             .chain([id.to_owned()])
             .chain(own.map(|i| i.to_string()));
