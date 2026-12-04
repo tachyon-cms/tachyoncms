@@ -4979,6 +4979,31 @@ mod image {
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_control_character_name_matched_by_hash_is_never_sent(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        let bytes = png();
+        let doc = upload(
+            port,
+            &key,
+            Method::POST,
+            "/api/media",
+            "ok.png",
+            &bytes,
+            json!({}),
+        )
+        .await;
+        let id = doc["id"].as_str().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "notes/x\r\n.png", &bytes);
+        put(dir.path(), "notes/x.md", "![](<x%0D%0A.png>)\n");
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(run.stdout.contains(&format!("= media/{id}\n")), "{run:?}");
+        assert_eq!(first_node(&admin, "x").await["attrs"]["value"], id);
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn dot_env_and_git_config_images_fail(pool: PgPool) {
         let (port, admin, key) = images(pool.clone()).await;
         let dir = tempfile::tempdir().unwrap();
