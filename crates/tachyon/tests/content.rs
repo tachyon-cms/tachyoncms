@@ -5133,6 +5133,43 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// A link by id to a document whose file failed before any write (here, matching: an
+    /// id-only collection on a server that doesn't take ids) says so, not that the
+    /// document isn't here.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_link_by_id_to_a_file_that_failed_first_says_so(pool: PgPool) {
+        let (port, admin) = with_tags(pool.clone(), Default::default()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "boxes", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "tag", "type": "relationship", "relationTo": "tags"},
+            ]}),
+        )
+        .await;
+        let key = support::key(&admin, &["*:write"]).await;
+        let tag = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f94";
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            &format!("tags/{tag}.json"),
+            &json!({"id": tag, "label": "red"}).to_string(),
+        );
+        put(
+            dir.path(),
+            "boxes/a.json",
+            &json!({"slug": "a", "tag": tag}).to_string(),
+        );
+        for extra in [&["--dry-run"][..], &[]] {
+            let run = push(port, &key, dir.path(), extra).await;
+            assert_eq!(run.code, Some(1), "{run:?}");
+            let line =
+                format!("✗ boxes/a.json: tag: `tags/{tag}.json` wasn't written: its file failed");
+            assert!(run.stderr.contains(&line), "{line}: {run:?}");
+        }
+        admin.close().await;
+    }
+
     /// A JSON pull links by id. Pushed to a server that doesn't take ids, a link naming a
     /// document that isn't there fails its file before any write, with the same line in
     /// the dry run as in the real run (spec D5, I5).

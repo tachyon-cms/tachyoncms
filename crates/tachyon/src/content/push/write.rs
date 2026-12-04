@@ -142,6 +142,13 @@ pub async fn run(
         }
     }
 
+    // Every file's own id: a link by id to one that fails before any write says so.
+    let named: HashMap<(String, Uuid), String> = (inputs.iter())
+        .filter_map(|i: &Input| {
+            let file = i.file.to_string_lossy().into_owned();
+            Some(((i.collection.clone(), i.id?), file))
+        })
+        .collect();
     let mut uploads = Uploads::new(dir);
     let (mut inputs, mut wants) =
         prepare(client, site, dir, inputs, upload_to, &mut uploads, &mut out).await?;
@@ -283,7 +290,15 @@ pub async fn run(
     let links: Vec<Vec<(String, String, Uuid)>> = (jobs.iter())
         .map(|(n, _)| id_links(site, &inputs[*n]).collect())
         .collect();
-    let missing = check_ids(client, site, &links, &known_ids).await?;
+    // Files not written: those that failed before now.
+    let written: HashSet<&Path> = jobs
+        .iter()
+        .map(|(n, _)| inputs[*n].file.as_path())
+        .collect();
+    let failed_files: HashMap<(String, Uuid), String> = (named.into_iter())
+        .filter(|(_, f)| !written.contains(Path::new(f)))
+        .collect();
+    let missing = check_ids(client, site, &links, &known_ids, &failed_files).await?;
     let mut unlinked = HashSet::new();
     for ((n, _), why) in jobs.iter().zip(missing) {
         if !why.is_empty() {
