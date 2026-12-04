@@ -133,6 +133,7 @@ pub(super) async fn upload(
     site: &Site,
     inputs: &mut [Input],
     wants: &mut [Want],
+    waits: &Waits,
     uploads: &mut Uploads,
     out: &mut Out,
 ) -> Result<HashSet<usize>, Fatal> {
@@ -142,7 +143,7 @@ pub(super) async fn upload(
     let mut order: Vec<usize> = (0..wants.len()).collect();
     order.sort_by_key(|&n| !own(inputs, &wants[n]));
     for n in order {
-        let data = data(site, inputs, wants, &wants[n]);
+        let data = data(site, inputs, wants, waits, &wants[n]);
         let w = &mut wants[n];
         let l = &inputs[w.input].locals[w.local];
         // What the key can't create is refused before the file is sent, as a document's
@@ -210,7 +211,13 @@ fn own(inputs: &[Input], w: &Want) -> bool {
 /// sidecar's fields but its links, which wait for what they name; then, where the
 /// collection has `alt` and that didn't set it, the first alt text a reference to the file
 /// gives (spec D7).
-fn data(site: &Site, inputs: &[Input], wants: &[Want], w: &Want) -> Map<String, Value> {
+fn data(
+    site: &Site,
+    inputs: &[Input],
+    wants: &[Want],
+    waits: &Waits,
+    w: &Want,
+) -> Map<String, Value> {
     let input = &inputs[w.input];
     let mut data = Map::new();
     if own(inputs, w) {
@@ -221,7 +228,9 @@ fn data(site: &Site, inputs: &[Input], wants: &[Want], w: &Want) -> Map<String, 
                 .filter(|l| l.spot != Spot::Own)
                 .map(|l| &l.at),
         );
-        let links: HashSet<&str> = links.filter_map(|at| at.split('.').next()).collect();
+        let mut links: HashSet<&str> = links.filter_map(|at| at.split('.').next()).collect();
+        let by_id = waits.get(&w.input).into_iter().flatten();
+        links.extend(by_id.map(|(f, _)| f.as_str()));
         let kept = input
             .fields
             .iter()
@@ -253,10 +262,18 @@ fn data(site: &Site, inputs: &[Input], wants: &[Want], w: &Want) -> Map<String, 
 /// the run uploads to must show the key its drafts, or the next run wouldn't find the new
 /// draft and would upload it again. An upload folder's new file with links in its sidecar
 /// is PATCHed with them after its upload, which needs update.
-pub(super) fn plan_uploads(site: &Site, inputs: &[Input], wants: &[Want], plan: &mut Plan) {
+pub(super) fn plan_uploads(
+    site: &Site,
+    inputs: &[Input],
+    wants: &[Want],
+    waits: &Waits,
+    plan: &mut Plan,
+) {
     for w in wants {
         let input = &inputs[w.input];
-        let links = !input.refs.is_empty() || input.locals.iter().any(|l| l.spot != Spot::Own);
+        let links = !input.refs.is_empty()
+            || input.locals.iter().any(|l| l.spot != Spot::Own)
+            || waits.get(&w.input).is_some_and(|v| !v.is_empty());
         if own(inputs, w) && links && w.got.is_some_and(|g| g.1 == Outcome::Uploaded) {
             plan.updates.insert(w.target.clone());
         }

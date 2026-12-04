@@ -4935,6 +4935,88 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// `pages` (drafts, rich text linking pages) and `parts`, with a `*:write` key.
+    async fn linked_pages(
+        pool: PgPool,
+        options: tachyon_api::Options,
+    ) -> (u16, support::Admin, String) {
+        let (port, admin) = support::serve_with(pool, options).await;
+        for schema in [
+            json!({"slug": "pages", "versions": {"drafts": true}, "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "body", "type": "richText", "relationTo": ["pages"]},
+            ]}),
+            json!({"slug": "parts", "versions": {"drafts": true}, "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "next", "type": "relationship", "relationTo": "parts"},
+            ]}),
+        ] {
+            support::apply_schema(&admin, schema).await;
+        }
+        let key = support::key(&admin, &["*:write"]).await;
+        (port, admin, key)
+    }
+
+    /// A JSON pull links by id, in rich text and in link fields: pushed to a server that
+    /// takes ids, each file waits for the document it links, as a link by slug does
+    /// (spec D6, D11, I5). One run makes them all.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_json_pull_whose_files_link_by_id_moves_in_one_run(pool: PgPool) {
+        let (port, admin, key) = linked_pages(pool.clone(), Default::default()).await;
+        // `a` sorts first and links `b`, made after it would be in file order.
+        create(
+            &admin,
+            "pages",
+            json!({"slug": "b", "body": {"format": "markdown", "value": "B."}}),
+        )
+        .await;
+        create(
+            &admin,
+            "pages",
+            json!({"slug": "a", "body": {"format": "markdown", "value": "See [B](doc:pages/b)."}}),
+        )
+        .await;
+        let b = create(&admin, "parts", json!({"slug": "b"})).await;
+        create(&admin, "parts", json!({"slug": "a", "next": b})).await;
+        // A cycle by id: each is made without its link, which is PATCHed after.
+        let pc = create(&admin, "parts", json!({"slug": "c"})).await;
+        let pd = create(&admin, "parts", json!({"slug": "d", "next": pc})).await;
+        let (status, res) = admin
+            .send(
+                Method::PATCH,
+                &format!("/api/parts/{pc}"),
+                Some(json!({"next": pd})),
+            )
+            .await;
+        assert_eq!(status, 200, "{res}");
+        let dir = tempfile::tempdir().unwrap();
+        let only = ["--collection", "pages", "--collection", "parts"];
+        let run = pull(port, &key, dir.path(), &only).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        assert!(dir.path().join("pages/a.json").is_file(), "{run:?}");
+
+        let (_scratch, c) = second_db(&pool, "byid").await;
+        let on = tachyon_api::Options {
+            allow_id_on_create: true,
+            ..Default::default()
+        };
+        let (port_c, admin_c, key_c) = linked_pages(c.clone(), on).await;
+        let run = push(port_c, &key_c, dir.path(), &[]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        for cs in ["pages", "parts"] {
+            assert_eq!(
+                ids(&admin_c, cs, true).await,
+                ids(&admin, cs, true).await,
+                "{run:?}"
+            );
+        }
+        assert_eq!(by_slug(&admin_c, "parts", "c").await["next"], pd, "{run:?}");
+        nothing(&c, port_c, &key_c, dir.path()).await;
+        admin_c.close().await;
+        c.close().await;
+        admin.close().await;
+    }
+
     /// `site`, plus `tags`, which has no slug field: only an id names a tag.
     async fn with_tags(pool: PgPool, options: tachyon_api::Options) -> (u16, support::Admin) {
         let (port, admin) = support::serve_with(pool, options).await;
@@ -5776,6 +5858,67 @@ mod image {
 
     mod upload_folder {
         use super::*;
+
+        /// A JSON pull's sidecar links by id: on a server that takes ids, the new upload's
+        /// link is written once what it names is made, in one run (spec D6, I5).
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_sidecar_linking_by_id_a_new_document_moves_in_one_run(pool: PgPool) {
+            let (port, admin, key) = images(pool.clone()).await;
+            media_with_credit(&admin, false, json!({})).await;
+            let ann = json!({"name": "Ann", "slug": "ann"});
+            let (status, ann) = admin.send(Method::POST, "/api/authors", Some(ann)).await;
+            assert_eq!(status, 201, "{ann}");
+            let ann = ann["id"].clone();
+            assert!(ann.is_string(), "{ann}");
+            let credit = json!({"alt": "X", "credit": ann});
+            upload(
+                port,
+                &key,
+                Method::POST,
+                "/api/media",
+                "x.png",
+                &png(),
+                credit,
+            )
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let only = [
+                "--files",
+                "--collection",
+                "authors",
+                "--collection",
+                "media",
+            ];
+            let run = pull(port, &key, dir.path(), &only).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+
+            let (_scratch, c) = second_db(&pool, "credit").await;
+            let on = tachyon_api::Options {
+                allow_id_on_create: true,
+                ..Default::default()
+            };
+            let (port_c, admin_c) = support::serve_with(c.clone(), on).await;
+            support::apply_schema(
+                &admin_c,
+                json!({"slug": "authors", "fields": [
+                    {"name": "name", "type": "text"}, {"name": "slug", "type": "slug"},
+                ]}),
+            )
+            .await;
+            media_with_credit(&admin_c, false, json!({})).await;
+            let key_c = support::key(&admin_c, &["*:write"]).await;
+            let run = push(port_c, &key_c, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let media = all(&admin_c, "media").await;
+            assert_eq!(media[0]["credit"], ann, "{run:?}");
+            let before = writes(&c).await;
+            let run = push(port_c, &key_c, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            assert_eq!(writes(&c).await, before, "{run:?}");
+            admin_c.close().await;
+            c.close().await;
+            admin.close().await;
+        }
 
         /// A file whose sidecar id isn't here, found by its bytes: the line is named by the
         /// id here already, so it doesn't name it again (spec D5).

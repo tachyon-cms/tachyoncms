@@ -73,6 +73,10 @@ pub(super) enum Job {
 /// Collection and slug: how files link documents.
 pub(super) type Key = (String, String);
 
+/// Each file's links by id to a document the run makes with that id: the top-level field
+/// holding the link, and the file that makes it.
+pub(super) type Waits = HashMap<usize, Vec<(String, usize)>>;
+
 /// Pushes what `walked` found under `dir`: reads each file, matches it, resolves its links,
 /// compares it, then writes in rounds (spec D5, D6): each round writes every file whose
 /// links all exist by then, updates first (renames before the rest), then creates. A cycle
@@ -223,6 +227,25 @@ pub async fn run(
             }
         }
     }
+    // A file made with its own id (spec D5 step 3) is linked by it, as a JSON pull writes
+    // links: a file linking one, in a link field or rich text, waits for it (D6). An upload
+    // folder's file is uploaded before any write, so nothing waits for it.
+    let made_as: HashMap<(&str, Uuid), usize> = (jobs.iter())
+        .filter(|(n, j)| {
+            matches!(j, Job::Doc(Matched::Create { send_id: true, .. })) && inputs[*n].own.is_none()
+        })
+        .filter_map(|(n, _)| Some(((inputs[*n].collection.as_str(), inputs[*n].id?), *n)))
+        .collect();
+    // Each file's links to those: the top-level field holding it, and the file it waits on.
+    let by_id: Waits = (jobs.iter())
+        .map(|(n, _)| {
+            let to = id_links(site, &inputs[*n]).filter_map(|(f, c, id)| {
+                let to = made_as.get(&(c.as_str(), id)).copied();
+                to.filter(|d| d != n).map(|d| (f, d))
+            });
+            (*n, to.collect())
+        })
+        .collect();
     // What this run made (with its id, unless a dry run), and what it couldn't.
     let mut done: HashSet<Key> = HashSet::new();
     let mut lost: HashSet<Key> = known
@@ -249,7 +272,7 @@ pub async fn run(
     if dry_run {
         forecast(site, &inputs, &wants, &uploads, &mut out);
     }
-    plan_uploads(site, &inputs, &wants, &mut plan);
+    plan_uploads(site, &inputs, &wants, &by_id, &mut plan);
     preflight(site, &plan, publish)?;
 
     // The files go up just before the documents that use them; a file that fails fails
@@ -260,6 +283,7 @@ pub async fn run(
             site,
             &mut inputs,
             &mut wants,
+            &by_id,
             &mut uploads,
             &mut out,
         )
@@ -330,6 +354,11 @@ pub async fn run(
         // Front matter has the renamed document's id already; rich text names it by the
         // slug the server looks up as it writes. A file never waits on itself.
         // A create taking a slug a rename frees waits for the rename.
+        let pending: HashSet<usize> = (jobs.iter())
+            .filter(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })))
+            .map(|(n, _)| *n)
+            .collect();
+        let linked = |n: usize| by_id.get(&n).into_iter().flatten().map(|(_, d)| *d);
         let waits = |n: usize, job: &Job| {
             let own = key(&inputs[n]);
             let freed = match (job, own.as_ref().and_then(|k| freeing.get(k))) {
@@ -337,6 +366,7 @@ pub async fn run(
                 _ => false,
             };
             freed
+                || linked(n).any(|d| pending.contains(&d))
                 || inputs[n].refs.iter().any(|r| {
                     let k = (r.collection.clone(), r.slug.clone());
                     let renamed = r.rich && renaming.contains(&k) && own != Some(k.clone());
@@ -360,6 +390,7 @@ pub async fn run(
                 let refs = inputs[n].refs.iter();
                 refs.filter_map(|r| creates.get(&(r.collection.clone(), r.slug.clone())))
                     .copied()
+                    .chain(linked(n).filter(|d| pending.contains(d)))
                     .collect()
             };
             let on_cycle = |start: usize| {
@@ -800,6 +831,8 @@ impl Writer<'_> {
         let mut body = input.fields.clone();
         let mut left_out = Vec::new();
         if link_free {
+            // A link by id inside a group or a list, too.
+            let by_id: HashSet<String> = (id_links(self.site, input).map(|(f, ..)| f)).collect();
             let fields = r.schema.data();
             body.retain(|k, _| {
                 let link = fields.iter().find(|f| &f.name == k).is_some_and(|f| {
@@ -809,7 +842,8 @@ impl Writer<'_> {
                             | FieldKind::Relationship { .. }
                             | FieldKind::Upload { .. }
                     )
-                }) || input.refs.iter().any(|r| r.at.split('.').next() == Some(k));
+                }) || input.refs.iter().any(|r| r.at.split('.').next() == Some(k))
+                    || by_id.contains(k);
                 if link {
                     left_out.push(k.clone());
                 }
@@ -1733,6 +1767,28 @@ impl Writer<'_> {
             }
         }
     }
+}
+
+/// What `input` links by id, as a JSON pull writes links, in its fields and its
+/// `_published`: each link's top-level field, collection and id.
+pub(super) fn id_links<'a>(
+    site: &'a Site,
+    input: &'a Input,
+) -> impl Iterator<Item = (String, String, Uuid)> + 'a {
+    let r = match input.collection.as_str() {
+        "globals" => site.globals.get(input.slug.as_deref().unwrap_or_default()),
+        c => site.collections.get(c),
+    };
+    let copies = [Some(&input.fields), input.published.as_ref()];
+    (r.into_iter())
+        .flat_map(move |r| {
+            let found = copies.into_iter().flatten();
+            found.flat_map(|f| tachyon_core::validate::relations(&r.schema.fields, f))
+        })
+        .map(|l| {
+            let field = l.path.split('.').next().unwrap_or_default().to_owned();
+            (field, l.relation_to, l.id)
+        })
 }
 
 /// How lines name the document of `input`: by slug, else by `id`.
