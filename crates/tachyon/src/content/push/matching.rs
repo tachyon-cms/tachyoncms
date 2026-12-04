@@ -114,12 +114,27 @@ pub async fn match_all(
         }
     }
     // Two files naming one document, or giving two documents one slug, by any step, both
-    // fail (spec D5). Two files each matched by its own id may share a slug: the server
-    // already holds both (pull writes the second by id), and the id key catches one document.
+    // fail (spec D5). Two files each matched by its own id may share a slug: the id key
+    // catches one document named twice, and the slug is the server's to judge. Either the
+    // server holds both already (pull writes the second by id), or one file renames its
+    // document onto the other's slug, which is said.
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut twin: Vec<Option<usize>> = vec![None; inputs.len()];
     let by_id =
         |n: usize| matches!(&out[n], Matched::Existing { id, .. } if inputs[n].id == Some(*id));
+    // Whether file `n` gives its document another slug than it has.
+    let renamed = |n: usize| {
+        let Matched::Existing { stored, .. } = &out[n] else {
+            return false;
+        };
+        let field = site
+            .collections
+            .get(&inputs[n].collection)
+            .and_then(|r| r.schema.slug_field());
+        field.is_some_and(|f| {
+            stored.get(&f.name).and_then(Value::as_str) != inputs[n].slug.as_deref()
+        })
+    };
     for (n, (input, m)) in inputs.iter().zip(&out).enumerate() {
         let c = &input.collection;
         let slug = input.slug.as_ref().map(|s| format!("{c}:{s}"));
@@ -138,7 +153,21 @@ pub async fn match_all(
                     if c != "globals"
                         && k.starts_with(&format!("{c}:"))
                         && by_id(n)
-                        && by_id(first) => {}
+                        && by_id(first) =>
+                {
+                    for (r, o) in [(first, n), (n, first)] {
+                        if renamed(r) {
+                            let (r, o) = (inputs[r].file.display(), inputs[o].file.display());
+                            let slug = input.slug.as_deref().unwrap_or_default();
+                            eprintln!(
+                                "{}",
+                                shown(&format!(
+                                    "! {r}: takes the slug {slug}, which {o} keeps too; the server decides whether two documents may share it"
+                                ))
+                            );
+                        }
+                    }
+                }
                 Some(&first) => {
                     twin[n] = Some(first);
                     twin[first].get_or_insert(n);

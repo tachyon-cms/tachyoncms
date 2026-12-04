@@ -3318,6 +3318,30 @@ mod pull_json {
         admin.close().await;
     }
 
+    /// A rename by id onto a slug another file keeps by id goes to the server, which
+    /// decides, with a line naming both files.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_rename_onto_a_slug_another_file_keeps_says_so(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        create(&admin, "posts", json!({"title": "X", "slug": "x"})).await;
+        create(&admin, "posts", json!({"title": "Y", "slug": "y"})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(port, &key, dir.path(), &["--collection", "posts"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let mut y = read(dir.path(), "posts/y.json");
+        y["slug"] = json!("x");
+        std::fs::write(dir.path().join("posts/y.json"), y.to_string()).unwrap();
+
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "! posts/y.json: takes the slug x, which posts/x.json keeps too; the server decides whether two documents may share it\n",
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_pulled_draft_pushed_with_publish_stays_a_draft(pool: PgPool) {
         let (port, admin, key) = site(pool.clone()).await;
