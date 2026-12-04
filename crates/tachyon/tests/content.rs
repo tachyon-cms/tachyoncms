@@ -1669,10 +1669,21 @@ mod publish {
             live(&admin, "posts", "intro").await.unwrap()["title"],
             "Intro"
         );
+        // The summary counts the publish, which a log keeping only the last line would
+        // otherwise lose; a dry run counts its forecast.
+        let summary = "pushed 4: 0 created, 0 updated, 4 unchanged, 0 failed; 1 published";
+        let run = push(port, &key, dir.path(), &["--publish", "--dry-run"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.lines().contains(&"^ publish posts/intro (forecast)"),
+            "{run:?}"
+        );
+        assert_eq!(run.lines().last(), Some(&summary), "{run:?}");
         let run = push(port, &key, dir.path(), &["--publish"]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
         assert!(run.lines().contains(&"= posts/intro"), "{run:?}");
         assert!(run.lines().contains(&"^ publish posts/intro"), "{run:?}");
+        assert_eq!(run.lines().last(), Some(&summary), "{run:?}");
         assert_eq!(
             live(&admin, "posts", "intro").await.unwrap()["title"],
             "Start"
@@ -2279,7 +2290,7 @@ mod publish {
             [
                 "^ publish posts/a (_published, forecast)",
                 "~ update posts/a: summary, title",
-                "pushed 1: 0 created, 1 updated, 0 unchanged, 0 failed"
+                "pushed 1: 0 created, 1 updated, 0 unchanged, 0 failed; 1 published"
             ],
             "{run:?}"
         );
@@ -2294,7 +2305,7 @@ mod publish {
                 // The draft held `_published` for the publish: the top level is written back.
                 "^ publish posts/a (_published)",
                 "~ update posts/a: summary, title",
-                "pushed 1: 0 created, 1 updated, 0 unchanged, 0 failed"
+                "pushed 1: 0 created, 1 updated, 0 unchanged, 0 failed; 1 published"
             ],
             "{run:?}"
         );
@@ -3066,7 +3077,9 @@ mod publish {
         assert!(run.lines().contains(&"^ publish notes/b"), "{run:?}");
         assert_eq!(
             run.lines().last(),
-            Some(&"pushed 2: 1 created, 1 updated, 0 unchanged, 0 failed; 1 publish failed"),
+            Some(
+                &"pushed 2: 1 created, 1 updated, 0 unchanged, 0 failed; 1 published, 1 publish failed"
+            ),
             "{run:?}"
         );
         assert_eq!(live(&admin, "notes", "a").await.unwrap()["title"], "ok");
@@ -3124,7 +3137,7 @@ mod publish {
         assert_eq!(
             run.lines().last(),
             Some(
-                &"pushed 3: 0 created, 3 updated, 0 unchanged, 0 failed; 1 publish failed, 1 not published"
+                &"pushed 3: 0 created, 3 updated, 0 unchanged, 0 failed; 1 published, 1 publish failed, 1 not published"
             ),
             "{run:?}"
         );
@@ -7697,7 +7710,7 @@ mod image {
                 [
                     format!("= media/{id}").as_str(),
                     &format!("^ publish media/{id}"),
-                    "pushed 1: 0 created, 0 updated, 1 unchanged, 0 failed"
+                    "pushed 1: 0 created, 0 updated, 1 unchanged, 0 failed; 1 published"
                 ],
                 "{run:?}"
             );

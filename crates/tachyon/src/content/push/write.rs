@@ -19,6 +19,8 @@ pub(super) struct Out {
     updated: usize,
     unchanged: usize,
     failed: usize,
+    /// Published with `--publish` (forecast, in a dry run): a `^ publish` line each.
+    published: usize,
     /// Written but not published with `--publish`, skipped or failed.
     unpublished: usize,
     /// Written but not published with `--publish`, refused (`✗`): unlike a skip, that
@@ -692,6 +694,7 @@ pub async fn run(
     }
 
     let publishing: Vec<String> = [
+        (out.published, "published"),
         (out.publish_failed, "publish failed"),
         (out.unpublished, "not published"),
     ]
@@ -1751,6 +1754,7 @@ impl Writer<'_> {
                 Published::Done => {
                     self.out
                         .line(&format!("^ publish {name} (_published, forecast)"));
+                    self.out.published += 1;
                     self.went(input, &uuid.to_string(), true);
                 }
                 held => self.report(input, &name, held, ""),
@@ -1872,7 +1876,10 @@ impl Writer<'_> {
         how: &str,
     ) {
         match done {
-            Published::Done => self.out.line(&format!("^ publish {name}{how}")),
+            Published::Done => {
+                self.out.line(&format!("^ publish {name}{how}"));
+                self.out.published += 1;
+            }
             Published::Same => {}
             Published::Skipped(why) => {
                 self.out.note(&format!("! {name}: {why}"));
