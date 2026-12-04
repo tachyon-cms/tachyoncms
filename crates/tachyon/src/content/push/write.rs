@@ -412,6 +412,8 @@ pub async fn run(
         linked,
         live: HashMap::new(),
         went_live: HashMap::new(),
+        waiting: Vec::new(),
+        risen: Vec::new(),
     };
     // The files the run made, and those that failed: what a link by id waits for.
     let (mut made_n, mut failed_n): (HashSet<usize>, HashSet<usize>) = Default::default();
@@ -706,6 +708,7 @@ pub async fn run(
         }
     }
 
+    w.settle().await?;
     // Every upload a file the run wrote links is published, whether or not that file went
     // live (R3); one only failed files link isn't the run's (P2).
     let keys: Vec<ImageKey> = (w.images.iter())
@@ -863,6 +866,11 @@ pub(super) struct Writer<'a> {
     /// A dry run's documents, by collection and slug and by collection and id: whether
     /// each has a published copy once the run has published it.
     went_live: HashMap<Key, bool>,
+    /// The documents whose publish was refused for a link to a draft, in the order they
+    /// were: their lines wait for [`Writer::settle`].
+    waiting: Vec<Member>,
+    /// What the run published, as [`Writer::names`] names each, in the order it went live.
+    risen: Vec<Key>,
 }
 
 impl Writer<'_> {
@@ -1273,18 +1281,18 @@ impl Writer<'_> {
             }
         }
         let skip = skip.or(stale.then_some(Published::Stale));
+        // What it links, by slug and by id: where, collection, and slug or id.
+        let by_slug =
+            (input.refs.iter()).map(|r| (r.at.clone(), r.collection.clone(), r.slug.clone()));
+        let by_id = id_links(self.site, input).map(|(f, c, id)| (f, c, id.to_string()));
+        let links: Vec<(String, String, String)> = by_slug.chain(by_id).collect();
+        let mut body = Value::Null;
         let done = match skip {
             Some(skip) => Some(skip),
             None if self.dry_run => {
                 let only = (only.as_slice(), replace);
                 match self.forecast(input, &c, id, created, draft, only).await? {
-                    Some(Published::Done) => {
-                        let by_slug = (input.refs.iter())
-                            .map(|r| (r.at.clone(), r.collection.clone(), r.slug.clone()));
-                        let by_id =
-                            id_links(self.site, input).map(|(f, c, id)| (f, c, id.to_string()));
-                        Some(self.held_by_links(by_slug.chain(by_id).collect()).await?)
-                    }
+                    Some(Published::Done) => Some(self.held_by_links(links.clone()).await?),
                     other => other,
                 }
             }
@@ -1293,7 +1301,7 @@ impl Writer<'_> {
         let done = match done {
             Some(done) => done,
             None => {
-                let mut body = json!({"updatedAt": updated_at, "skipUnchanged": true});
+                body = json!({"updatedAt": updated_at, "skipUnchanged": true});
                 if !created {
                     let fields = self.remote(input).schema.data();
                     body["onlyFields"] = only_paths(fields, &input.fields, &only).into();
@@ -1301,12 +1309,39 @@ impl Writer<'_> {
                 publish_one(self.client, &c, id, &body, published_at).await?
             }
         };
-        if let Some(own) = own {
+        if let Some(own) = &own {
             let live = done == Published::Done || !published_at.is_null();
-            self.live.insert(own, live);
+            self.live.insert(own.clone(), live);
         }
         let live = matches!(done, Published::Done | Published::Same) || !published_at.is_null();
         self.went(input, &id.to_string(), live);
+        let names = self.names(input, &id.to_string());
+        if let Published::Linked { why, entry } = done {
+            // Its line waits: the draft it links may be on a loop of links with it, and
+            // go live with it once every other publish is done (spec D5).
+            let r = self.remote(input);
+            self.waiting.push(Member {
+                drafts: r.drafts,
+                slug: r.schema.slug.clone(),
+                file: input.file.to_string_lossy().into_owned(),
+                name,
+                c,
+                id,
+                why,
+                entry,
+                body,
+                published_at: published_at.clone(),
+                names,
+                links,
+                own,
+                loops: false,
+                since: self.risen.len(),
+            });
+            return Ok(());
+        }
+        if done == Published::Done {
+            self.risen.extend(names);
+        }
         let how = if self.dry_run { " (forecast)" } else { "" };
         self.report(input, &name, done, how);
         Ok(())
@@ -1607,16 +1642,22 @@ impl Writer<'_> {
         if !self.dry_run {
             return;
         }
+        for key in self.names(input, id) {
+            self.went_live.insert(key, live);
+        }
+    }
+
+    /// What links name `input`'s document `id` by: its slug and its id, and a dry run's
+    /// create also by the file's id where the server takes it (the create sends it).
+    fn names(&self, input: &Input, id: &str) -> Vec<Key> {
         // Only a create has no id here; a document matched by slug keeps its own.
         let create = id.parse::<Uuid>().is_ok_and(|id| id.is_nil());
         let own = input.id.filter(|_| create && self.site.allow_id_on_create);
-        let names = (input.slug.iter().cloned())
+        (input.slug.iter().cloned())
             .chain([id.to_owned()])
-            .chain(own.map(|i| i.to_string()));
-        for name in names.collect::<Vec<_>>() {
-            self.went_live
-                .insert((input.collection.clone(), name), live);
-        }
+            .chain(own.map(|i| i.to_string()))
+            .map(|name| (input.collection.clone(), name))
+            .collect()
     }
 
     /// A dry run's forecast of the server's rule on links (n5): `Done`, unless one of
@@ -1656,10 +1697,14 @@ impl Writer<'_> {
             return Ok(Published::Done);
         }
         fields.sort_unstable();
-        Ok(Published::Skipped(format!(
-            "not published; {} links to a document that isn't published",
-            self.client.their_words(&fields.join(", "))
-        )))
+        // A dry run sends nothing, so there's no entry to keep.
+        Ok(Published::Linked {
+            why: format!(
+                "not published; {} links to a document that isn't published",
+                self.client.their_words(&fields.join(", "))
+            ),
+            entry: Value::Null,
+        })
     }
 
     /// A `.json` file's `_published` (spec D11): when it differs from the server's published
@@ -1830,6 +1875,9 @@ impl Writer<'_> {
             )),
             done => done,
         };
+        if done == Published::Done {
+            self.risen.extend(self.names(input, &uuid.to_string()));
+        }
         self.report(input, &name, done, " (_published)");
         // The answer is populated: the draft is read back as D6 reads it, so a link doesn't
         // read as changed.
@@ -1890,7 +1938,7 @@ impl Writer<'_> {
                 self.out.published += 1;
             }
             Published::Same => {}
-            Published::Skipped(why) => {
+            Published::Skipped(why) | Published::Linked { why, .. } => {
                 self.out.note(&format!("! {name}: {why}"));
                 self.out.unpublished += 1;
             }
@@ -1988,6 +2036,349 @@ impl Writer<'_> {
             }
         }
     }
+}
+
+/// The most documents one batch publish may name; a loop through more isn't sent.
+const MAX_BATCH: usize = 100;
+
+/// A document whose publish was refused for a link to a draft (spec D5): what its line
+/// needs, what a batch or a second single publish sends, and what it links.
+pub(super) struct Member {
+    drafts: bool,
+    /// Its collection's slug, for a lost scope's line.
+    slug: String,
+    file: String,
+    name: String,
+    /// Its collection and id, as [`publish_one`] takes them.
+    c: String,
+    id: Uuid,
+    /// The `!` line it keeps when it doesn't go live.
+    why: String,
+    /// What a batch sends for it: `updatedAt` and `onlyFields` only.
+    entry: Value,
+    /// What its single publish sent.
+    body: Value,
+    published_at: Value,
+    names: Vec<Key>,
+    /// What it links: where, collection, and slug or id.
+    links: Vec<(String, String, String)>,
+    own: Option<ImageKey>,
+    /// Whether it links itself.
+    loops: bool,
+    /// How much of [`Writer::risen`] had gone live when it was refused.
+    since: usize,
+}
+
+/// What a batch publish's answer says.
+enum Sent {
+    Live,
+    /// The entries it names, by their place in the batch.
+    Refused(Vec<usize>),
+    /// Nothing to go on: every member keeps its line.
+    Kept,
+    /// The key can't publish the member at this place any more.
+    Lost(usize),
+}
+
+impl Writer<'_> {
+    /// Says each held document's line, once every other publish is done (spec D5). Those
+    /// on a loop of links go live together, the documents they link first; each of the
+    /// rest gets its single publish again if something it links has gone live since.
+    async fn settle(&mut self) -> Result<(), Fatal> {
+        let mut members = std::mem::take(&mut self.waiting);
+        let at: HashMap<Key, usize> = (members.iter().enumerate())
+            .flat_map(|(i, m)| m.names.iter().map(move |k| (k.clone(), i)))
+            .collect();
+        let links: Vec<Vec<usize>> = (members.iter())
+            .map(|m| {
+                let mut to: Vec<usize> = (m.links.iter())
+                    .filter_map(|(_, c, n)| at.get(&(c.clone(), n.clone())).copied())
+                    .collect();
+                to.sort_unstable();
+                to.dedup();
+                to
+            })
+            .collect();
+        for (i, m) in members.iter_mut().enumerate() {
+            m.loops = links[i].contains(&i);
+        }
+        let mut members: Vec<Option<Member>> = members.into_iter().map(Some).collect();
+        for part in components(&links) {
+            let mut part: Vec<Member> = part.iter().filter_map(|&i| members[i].take()).collect();
+            if part.len() > MAX_BATCH {
+                for m in part {
+                    let why = format!(
+                        "not published; on a loop of links through more than {MAX_BATCH} documents"
+                    );
+                    self.say(
+                        m.drafts,
+                        &m.slug,
+                        &m.file,
+                        &m.name,
+                        Published::Skipped(why),
+                        "",
+                    );
+                }
+            } else if part.len() == 1 && !part[0].loops {
+                self.again(part.remove(0)).await?;
+            } else {
+                self.together(part).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Says `m`'s line from its single publish: not published, for a link to a draft.
+    fn kept(&mut self, m: Member) {
+        self.say(
+            m.drafts,
+            &m.slug,
+            &m.file,
+            &m.name,
+            Published::Skipped(m.why),
+            "",
+        );
+    }
+
+    /// Records that `m` went live, as [`Writer::publish`] records a publish.
+    fn rose(&mut self, m: &Member) {
+        if let Some(own) = &m.own {
+            self.live.insert(own.clone(), true);
+        }
+        if self.dry_run {
+            for k in &m.names {
+                self.went_live.insert(k.clone(), true);
+            }
+        }
+        self.risen.extend(m.names.iter().cloned());
+    }
+
+    /// Whether something `m` links went live after its publish was refused: without
+    /// that, sending it again would be refused again.
+    fn moved(&self, m: &Member) -> bool {
+        let since: HashSet<&Key> = self.risen[m.since..].iter().collect();
+        (m.links.iter()).any(|(_, c, n)| since.contains(&(c.clone(), n.clone())))
+    }
+
+    /// `m`'s single publish again, if something it links went live since; its line
+    /// otherwise.
+    async fn again(&mut self, m: Member) -> Result<(), Fatal> {
+        if self.scope_lost || !self.moved(&m) {
+            self.kept(m);
+            return Ok(());
+        }
+        let done = match self.dry_run {
+            true => self.held_by_links(m.links.clone()).await?,
+            false => publish_one(self.client, &m.c, m.id, &m.body, &m.published_at).await?,
+        };
+        let done = match done {
+            Published::Linked { why, .. } => Published::Skipped(why),
+            done => done,
+        };
+        if done == Published::Done {
+            self.rose(&m);
+        }
+        let how = if self.dry_run { " (forecast)" } else { "" };
+        self.say(m.drafts, &m.slug, &m.file, &m.name, done, how);
+        Ok(())
+    }
+
+    /// Publishes `left`, a loop of links (or a document linking itself), as one batch.
+    /// Each round drops the members a refusal names, which keep their lines, and sends
+    /// the rest again; one left is sent as a document on its own would be.
+    async fn together(&mut self, mut left: Vec<Member>) -> Result<(), Fatal> {
+        let (mut round, mut deadlocks) = (0, 0);
+        while !left.is_empty() && !self.scope_lost {
+            if round > 0 && left.len() == 1 {
+                if !self.moved(&left[0]) {
+                    break;
+                }
+                if !left[0].loops {
+                    return self.again(left.remove(0)).await;
+                }
+            }
+            round += 1;
+            let sent = match self.dry_run {
+                true => self.trial(&left).await?,
+                false => self.sent(&left, &mut deadlocks).await?,
+            };
+            let refused = match sent {
+                Sent::Refused(refused) => refused,
+                Sent::Live => {
+                    let others = left.len() - 1;
+                    let dry = if self.dry_run { ", forecast" } else { "" };
+                    let how = match others {
+                        0 if self.dry_run => " (forecast)".to_owned(),
+                        0 => String::new(),
+                        1 => format!(" (with 1 other{dry})"),
+                        n => format!(" (with {n} others{dry})"),
+                    };
+                    for m in left {
+                        self.rose(&m);
+                        self.say(m.drafts, &m.slug, &m.file, &m.name, Published::Done, &how);
+                    }
+                    return Ok(());
+                }
+                Sent::Kept => break,
+                Sent::Lost(i) => {
+                    let m = left.remove(i);
+                    self.say(
+                        m.drafts,
+                        &m.slug,
+                        &m.file,
+                        &m.name,
+                        Published::ScopeLost,
+                        "",
+                    );
+                    break;
+                }
+            };
+            let (out, rest): (Vec<_>, Vec<_>) =
+                (left.into_iter().enumerate()).partition(|(i, _)| refused.contains(i));
+            for (_, m) in out {
+                self.kept(m);
+            }
+            left = rest.into_iter().map(|(_, m)| m).collect();
+        }
+        for m in left {
+            self.kept(m);
+        }
+        Ok(())
+    }
+
+    /// A dry run's forecast of a batch of `left`: the members whose links aren't all
+    /// live once the batch is.
+    async fn trial(&mut self, left: &[Member]) -> Result<Sent, Fatal> {
+        for k in left.iter().flat_map(|m| &m.names) {
+            self.went_live.insert(k.clone(), true);
+        }
+        let mut refused = Vec::new();
+        for (i, m) in left.iter().enumerate() {
+            if self.held_by_links(m.links.clone()).await? != Published::Done {
+                refused.push(i);
+            }
+        }
+        for m in refused.iter().map(|&i| &left[i]) {
+            for k in &m.names {
+                self.went_live.insert(k.clone(), !m.published_at.is_null());
+            }
+        }
+        Ok(match refused.is_empty() {
+            true => Sent::Live,
+            false => Sent::Refused(refused),
+        })
+    }
+
+    /// POSTs `left` as one batch publish. A deadlock, which names no entry, is tried again
+    /// after 1 s, then 2 s: `deadlocks` counts them for the whole loop, at most 3.
+    async fn sent(&mut self, left: &[Member], deadlocks: &mut u64) -> Result<Sent, Fatal> {
+        const PATH: &str = "api/publish-batch";
+        let entries: Vec<&Value> = left.iter().map(|m| &m.entry).collect();
+        let body = json!({ "documents": entries });
+        loop {
+            let e = match self.client.send_json(Method::POST, PATH, &body).await {
+                Ok(v) if v["docs"].as_array().is_some_and(|d| d.len() == left.len()) => {
+                    return Ok(Sent::Live);
+                }
+                // Neither `docs` nor `documents`: nothing says what happened.
+                Ok(_) => return Ok(Sent::Kept),
+                Err(e) => e,
+            };
+            match &e {
+                Failure::Status { body, .. } if body["documents"].is_array() => {
+                    let named = body["documents"].as_array().into_iter().flatten();
+                    let mut named: Vec<usize> = (named.filter_map(Value::as_u64))
+                        .filter_map(|i| usize::try_from(i).ok())
+                        .filter(|&i| i < left.len())
+                        .collect();
+                    named.sort_unstable();
+                    named.dedup();
+                    // Naming none of them, it says nothing to go on.
+                    return Ok(match named.is_empty() {
+                        true => Sent::Kept,
+                        false => Sent::Refused(named),
+                    });
+                }
+                Failure::Status { status: 409, .. } => {
+                    *deadlocks += 1;
+                    if *deadlocks == 3 {
+                        return Ok(Sent::Kept);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(*deadlocks)).await;
+                    continue;
+                }
+                // Not about one entry: the key's right gone since, as `/api/access` tells.
+                Failure::Status { status: 403, .. } => {
+                    return Ok(match access(self.client).await? {
+                        Ok(access) => match left.iter().position(|m| !may_publish(&access, &m.c)) {
+                            Some(i) => Sent::Lost(i),
+                            None => Sent::Kept,
+                        },
+                        Err(_) => Sent::Kept,
+                    });
+                }
+                // An older server's 404 or 405 among them.
+                _ => {}
+            }
+            return match failed(self.client, "POST", PATH, e) {
+                Why::Stop(f) => Err(f),
+                Why::File(_) => Ok(Sent::Kept),
+            };
+        }
+    }
+}
+
+/// The strongly connected components of the links between `links.len()` documents, where
+/// `links[i]` are those `i` links: each component after every one it links. Depth first on
+/// stacks of their own, so a long chain can't run out of stack (Kosaraju's).
+fn components(links: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = links.len();
+    // Each document after those it links.
+    let (mut seen, mut order) = (vec![false; n], Vec::with_capacity(n));
+    for i in 0..n {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let mut stack = vec![(i, 0)];
+        while let Some((j, k)) = stack.pop() {
+            match links[j].get(k) {
+                Some(&d) => {
+                    stack.push((j, k + 1));
+                    if !std::mem::replace(&mut seen[d], true) {
+                        stack.push((d, 0));
+                    }
+                }
+                None => order.push(j),
+            }
+        }
+    }
+    let mut back = vec![Vec::new(); n];
+    for (i, to) in links.iter().enumerate() {
+        for &d in to {
+            back[d].push(i);
+        }
+    }
+    // The last one finished is on a component nothing left links: what reaches it back
+    // and isn't taken is that component. These come out linkers first.
+    let (mut taken, mut parts) = (vec![false; n], Vec::new());
+    for &i in order.iter().rev() {
+        if std::mem::replace(&mut taken[i], true) {
+            continue;
+        }
+        let (mut part, mut stack) = (Vec::new(), vec![i]);
+        while let Some(j) = stack.pop() {
+            part.push(j);
+            for &d in &back[j] {
+                if !std::mem::replace(&mut taken[d], true) {
+                    stack.push(d);
+                }
+            }
+        }
+        part.sort_unstable();
+        parts.push(part);
+    }
+    parts.reverse();
+    parts
 }
 
 /// The creates among `jobs` that link by id (`by_id`) and are on a cycle of links between
@@ -2306,6 +2697,25 @@ mod tests {
 
     /// A chain of updates each linking the next, far longer than a stack of calls would
     /// take: each still goes after the one it links.
+    #[test]
+    fn loops_of_links_come_out_after_what_they_link() {
+        // 0 <-> 1, 2 -> 0, 3 <-> 4 with 3 -> 2, and 5 linking itself.
+        let links = vec![vec![1], vec![0], vec![0], vec![2, 4], vec![3], vec![5]];
+        let parts = components(&links);
+        assert_eq!(parts.len(), 4, "{parts:?}");
+        let at = |i: usize| parts.iter().position(|p| p.contains(&i)).unwrap();
+        assert!(
+            parts.contains(&vec![0, 1]) && parts.contains(&vec![3, 4]),
+            "{parts:?}"
+        );
+        assert!(at(0) < at(2) && at(2) < at(3), "{parts:?}");
+        assert!(parts.contains(&vec![5]), "{parts:?}");
+        // A long ring is one component, without running out of stack.
+        let n = 100_000;
+        let ring: Vec<Vec<usize>> = (0..n).map(|i| vec![(i + 1) % n]).collect();
+        assert_eq!(components(&ring).len(), 1);
+    }
+
     #[test]
     fn a_long_chain_goes_linked_first_without_running_out_of_stack() {
         const N: usize = 50_000;

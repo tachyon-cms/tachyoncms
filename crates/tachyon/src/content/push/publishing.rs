@@ -11,6 +11,13 @@ pub enum Published {
     Same,
     /// Not published, and that's no failure: the `!` line's text after the name.
     Skipped(String),
+    /// Not published for a link to a document that isn't: [`Published::Skipped`]'s `why`,
+    /// and the `entry` a batch publish sends for it, should that document be on a loop of
+    /// links with it (spec D5).
+    Linked {
+        why: String,
+        entry: Value,
+    },
     /// Not published: the draft differs from the published copy outside `onlyFields`, in
     /// the fields (or subfield paths) `named` and `hidden` more the key can't read.
     Outside {
@@ -63,7 +70,8 @@ pub async fn publish_one(
         Some(slug) => format!("api/globals/{}/publish", client::segment(slug)?),
         None => format!("api/{}/{id}/publish", client::segment(c)?),
     };
-    let e = match client.send_json(Method::POST, &path, body).await {
+    let sent = body;
+    let e = match client.send_json(Method::POST, &path, sent).await {
         // Publishing sets `publishedAt`; `skipUnchanged` answers the copy as it was.
         Ok(doc) => {
             return Ok(match doc["publishedAt"] == *published_at {
@@ -73,7 +81,6 @@ pub async fn publish_one(
         }
         Err(e) => e,
     };
-    let skip = |s: &str| Ok(Published::Skipped(format!("not published; {s}")));
     match &e {
         Failure::Status { status: 409, body } if body["code"] == "outside" => {
             let named: Vec<&str> = (body["fields"].as_array().into_iter().flatten())
@@ -101,10 +108,18 @@ pub async fn publish_one(
                     .collect();
                 fields.sort_unstable();
                 fields.dedup();
-                return skip(&format!(
-                    "{} links to a document that isn't published",
+                let why = format!(
+                    "not published; {} links to a document that isn't published",
                     client.their_words(&fields.join(", "))
-                ));
+                );
+                // A batch takes no `skipUnchanged`: a document on a loop is never unchanged.
+                let mut entry = sent.clone();
+                if let Some(entry) = entry.as_object_mut() {
+                    entry.remove("skipUnchanged");
+                    entry.insert("collection".into(), c.into());
+                    entry.insert("id".into(), id.to_string().into());
+                }
+                return Ok(Published::Linked { why, entry });
             }
             let why = errors.iter().map(|e| {
                 let message = e["message"].as_str().unwrap_or_default();
@@ -120,22 +135,12 @@ pub async fn publish_one(
         // The preflight said the key may publish here: a rule refusing this document, or
         // the key's right gone since. `/api/access` tells them apart.
         Failure::Status { status: 403, .. } => {
-            let access = match client.get_json("api/access").await {
-                Ok(access) => access,
-                Err(e) => {
-                    return match failed(client, "GET", "api/access", e) {
-                        Why::Stop(f) => Err(f),
-                        Why::File(why) => Ok(Published::Failed(why)),
-                    };
+            return Ok(match access(client).await? {
+                Ok(access) if may_publish(&access, c) => {
+                    Published::Failed("a rule refused publishing it".into())
                 }
-            };
-            let right = match c.strip_prefix("globals/") {
-                Some(slug) => &access["globals"][slug]["publish"],
-                None => &access["collections"][c]["publish"],
-            };
-            return Ok(match *right == true || *right == "conditional" {
-                true => Published::Failed("a rule refused publishing it".into()),
-                false => Published::ScopeLost,
+                Ok(_) => Published::ScopeLost,
+                Err(why) => Published::Failed(why),
             });
         }
         _ => {}
@@ -144,6 +149,27 @@ pub async fn publish_one(
         Why::Stop(f) => Err(f),
         Why::File(why) => Ok(Published::Failed(why)),
     }
+}
+
+/// What `/api/access` says the key may do; `Err` is the file's failure.
+pub(super) async fn access(client: &Client) -> Result<Result<Value, String>, Fatal> {
+    match client.get_json("api/access").await {
+        Ok(access) => Ok(Ok(access)),
+        Err(e) => match failed(client, "GET", "api/access", e) {
+            Why::Stop(f) => Err(f),
+            Why::File(why) => Ok(Err(why)),
+        },
+    }
+}
+
+/// Whether `access` lets the key publish at `c` (as [`publish_one`] takes it), on some
+/// documents at least.
+pub(super) fn may_publish(access: &Value, c: &str) -> bool {
+    let right = match c.strip_prefix("globals/") {
+        Some(slug) => &access["globals"][slug]["publish"],
+        None => &access["collections"][c]["publish"],
+    };
+    *right == true || *right == "conditional"
 }
 
 /// The published copy of the document at `c` (as [`publish_one`] takes it), if it has one;
@@ -286,13 +312,20 @@ mod tests {
             {"path": "tag", "message": "reworded"},
             {"path": "rows.0.tag", "message": "reworded"},
         ]});
-        let done = publish(422, missing).await;
-        let Ok(Published::Skipped(why)) = done else {
+        let client = answering(422, missing).await;
+        let body = json!({"updatedAt": "t", "onlyFields": ["tag"], "skipUnchanged": true});
+        let done = publish_one(&client, "posts", id, &body, &Value::Null).await;
+        let Ok(Published::Linked { why, entry }) = done else {
             panic!("{done:?}");
         };
         assert_eq!(
             why,
             "not published; rows, tag links to a document that isn't published"
+        );
+        // What a batch takes: no `skipUnchanged`.
+        assert_eq!(
+            entry,
+            json!({"collection": "posts", "id": id.to_string(), "updatedAt": "t", "onlyFields": ["tag"]})
         );
         // The old words without a code are another refusal.
         let words = json!({"errors": [
