@@ -4836,6 +4836,71 @@ mod image {
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_preflight_that_stops_uploads_nothing(pool: PgPool) {
+        let (port, admin, _) = images(pool.clone()).await;
+        let (status, res) = admin
+            .send(
+                Method::POST,
+                "/api/notes",
+                Some(json!({"slug": "a", "body": {"format": "markdown", "value": "Old."}})),
+            )
+            .await;
+        assert_eq!(status, 201, "{res}");
+        // It may upload to media, but not change notes.
+        let key = support::key(&admin, &["media:write", "notes:read:drafts"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "notes/a.png", &png());
+        put(dir.path(), "notes/a.md", "![](a.png)\n");
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(2), "{run:?}");
+        assert!(run.stderr.contains("notes"), "{run:?}");
+        assert!(!run.stdout.contains("+ upload"), "{run:?}");
+        assert_eq!(writes(&pool).await, before, "{run:?}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_upload_the_server_refuses_fails_its_post_and_those_linking_it(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "media", "upload": {"mimeTypes": ["image/png"]},
+                "fields": [{"name": "alt", "type": "text"}]}),
+        )
+        .await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "next", "type": "relationship", "relationTo": "notes"},
+                {"name": "body", "type": "richText", "relationTo": ["media"],
+                    "upload": {"collections": {"media": {}}}},
+            ]}),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "notes/a.txt", "not an image at all\n");
+        put(dir.path(), "notes/a.md", "![](a.txt)\n");
+        put(dir.path(), "notes/b.md", "---\nnext: a\n---\n");
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr
+                .contains("✗ notes/a.md: body: line 1: `a.txt`: POST /api/media answered 4"),
+            "{run:?}"
+        );
+        assert!(
+            run.stderr
+                .contains("✗ notes/b.md: next: `notes/a` wasn't written: its file failed"),
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before, "{run:?}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_hostile_file_name_is_sent_as_its_name(pool: PgPool) {
         let (port, admin, key) = images(pool.clone()).await;
         let dir = tempfile::tempdir().unwrap();
@@ -4865,6 +4930,51 @@ mod image {
         // The whole name arrived, not cut at a quote or `;`: the server keeps it without
         // its quotes, as it keeps any name.
         assert_eq!(docs[0]["filename"], name.replace('"', ""), "{media}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_published_upload_wins_a_hash_tie_over_an_older_draft(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        for schema in [
+            json!({"slug": "pics", "upload": true, "versions": {"drafts": true},
+                "fields": [{"name": "alt", "type": "text"}]}),
+            json!({"slug": "cards", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "cover", "type": "upload", "relationTo": "pics"},
+            ]}),
+        ] {
+            support::apply_schema(&admin, schema).await;
+        }
+        let bytes = png();
+        let mut ids = Vec::new();
+        for name in ["old.png", "new.png"] {
+            let doc = upload(
+                port,
+                &key,
+                Method::POST,
+                "/api/pics",
+                name,
+                &bytes,
+                json!({}),
+            )
+            .await;
+            ids.push(doc["id"].as_str().unwrap().to_owned());
+        }
+        let (status, res) = admin
+            .send(Method::POST, &format!("/api/pics/{}/publish", ids[1]), None)
+            .await;
+        assert_eq!(status, 200, "{res}");
+        let old = get(&admin, &format!("/api/pics/{}?depth=0&draft=true", ids[0])).await;
+        assert!(old["publishedAt"].is_null(), "{old}");
+
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "cards/a.png", &bytes);
+        put(dir.path(), "cards/x.md", "---\ncover: a.png\n---\n");
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let card = get(&admin, "/api/cards?where[slug][equals]=x&depth=0").await;
+        assert_eq!(card["docs"][0]["cover"], ids[1], "{run:?}");
         admin.close().await;
     }
 

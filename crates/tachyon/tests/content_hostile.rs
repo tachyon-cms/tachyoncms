@@ -114,6 +114,17 @@ async fn pull(dir: &Path, port: u16, args: &[&str]) -> Ran {
 
 /// [`pull`] with `env` set too.
 async fn pull_with(dir: &Path, port: u16, args: &[&str], env: &[(&str, String)]) -> Ran {
+    content("pull", dir, port, args, env).await
+}
+
+/// `tachyon content <command> <dir> <args>` against the stub on `port`, with `env`.
+async fn content(
+    command: &str,
+    dir: &Path,
+    port: u16,
+    args: &[&str],
+    env: &[(&str, String)],
+) -> Ran {
     let logs = tempfile::tempdir().unwrap();
     let (out, err) = (logs.path().join("out"), logs.path().join("err"));
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tachyon"));
@@ -123,7 +134,7 @@ async fn pull_with(dir: &Path, port: u16, args: &[&str], env: &[(&str, String)])
             cmd.env_remove(k);
         }
     }
-    cmd.args(["content", "pull"])
+    cmd.args(["content", command])
         .arg(dir)
         .args(args)
         .env("TACHYON_SERVER", format!("http://127.0.0.1:{port}"))
@@ -141,7 +152,7 @@ async fn pull_with(dir: &Path, port: u16, args: &[&str], env: &[(&str, String)])
             if Instant::now() > deadline {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                panic!("pull was still running after 60 s");
+                panic!("the run was still going after 60 s");
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1228,4 +1239,55 @@ async fn users_with_one_rich_text_field_are_json_without_a_word() {
     assert_eq!(ran.code, Some(0), "{}", ran.stderr);
     assert_eq!(ran.stderr, "");
     assert_eq!(files_under(&out), [format!("users/{A}.json")]);
+}
+
+/// A server refusing the hash filter (a 400) stops a push before any upload: exit 2.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hash_lookup_answering_400_stops_before_uploading() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("notes")).unwrap();
+    fs::write(dir.path().join("notes/a.png"), b"an image").unwrap();
+    fs::write(dir.path().join("notes/a.md"), "![](a.png)\n").unwrap();
+    let mut schemas = media();
+    schemas
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"slug": "notes", "fields": [
+            {"name": "slug", "type": "slug"},
+            {"name": "body", "type": "richText", "relationTo": ["media"],
+                "upload": {"collections": {"media": {}}}},
+        ]}));
+    let (port, seen) = stub_seen(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        if path.starts_with("/api/media?") {
+            let status = axum::http::StatusCode::BAD_REQUEST;
+            return (
+                status,
+                axum::Json(json!({"status": 400, "title": "Bad Request"})),
+            )
+                .into_response();
+        }
+        page(json!([]))
+    })
+    .await;
+    let ran = content("push", dir.path(), port, &[], &[]).await;
+    assert_eq!(ran.code, Some(2), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        "this key can't read the file hashes in media; give it read on media's sha256 and storedSha256, or every push would upload again\n"
+    );
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter().any(|s| s.path.starts_with("/api/media?where")),
+        "{seen:?}"
+    );
+    // Nothing went to the collection itself or to notes: no upload, no document.
+    assert!(
+        !seen
+            .iter()
+            .any(|s| s.path == "/api/media" || s.path.starts_with("/api/notes")),
+        "{seen:?}"
+    );
 }
