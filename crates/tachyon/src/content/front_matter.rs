@@ -162,7 +162,11 @@ impl serde::Serialize for Out<'_> {
 }
 
 fn yaml(out: &Out) -> String {
-    serde_saphyr::to_string(out).expect("JSON values serialize to YAML")
+    // A long line stays one line: folding it at 80 columns rewraps a string someone wrote
+    // on one line, and every pull into Git shows that as a change. Text with newlines still
+    // goes as a `|` block.
+    let options = serde_saphyr::ser_options! { folded_wrap_chars: usize::MAX };
+    serde_saphyr::to_string_with_options(out, options).expect("JSON values serialize to YAML")
 }
 
 /// Whether serde-saphyr's own choice for `t` reads back as `t` in a field of any kind;
@@ -564,6 +568,22 @@ mod tests {
                 .unwrap_err()
                 .starts_with("`y`")
         );
+    }
+
+    #[test]
+    fn a_long_line_stays_one_line() {
+        let long = Value::String("word ".repeat(60).trim_end().to_owned());
+        let lines = Value::String("one\ntwo\n".into());
+        let out = write(&[("summary", &long, None), ("body", &lines, None)]).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "---\nsummary: {}\nbody: |\n  one\n  two\n---\n",
+                long.as_str().unwrap()
+            )
+        );
+        let back = split(&out).unwrap().front.unwrap();
+        assert_eq!(back.len(), 2);
     }
 
     #[test]
