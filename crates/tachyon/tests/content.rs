@@ -5170,6 +5170,45 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// Where the key reads a collection by a rule, a lookup can't tell a document it can't
+    /// see from one that isn't there: the server judges a link by id there (here, it
+    /// refuses the hidden one with its own line).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_link_by_id_into_a_collection_read_by_a_rule_is_the_servers_to_judge(pool: PgPool) {
+        let (port, admin) = support::serve(pool.clone()).await;
+        for schema in [
+            json!({"slug": "people", "access": {"read": {"name": {"equals": "open"}}},
+                "fields": [{"name": "name", "type": "text"}, {"name": "slug", "type": "slug"}]}),
+            json!({"slug": "memos", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "who", "type": "relationship", "relationTo": "people"},
+            ]}),
+        ] {
+            support::apply_schema(&admin, schema).await;
+        }
+        let hidden = create(
+            &admin,
+            "people",
+            json!({"name": "closed", "slug": "hidden"}),
+        )
+        .await;
+        let key = support::user_key(&admin, "editor", &["*:write"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "memos/m.json",
+            &json!({"slug": "m", "who": hidden}).to_string(),
+        );
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "✗ memos/m.json: who: doesn't match any document in the related collection\n",
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
     /// A JSON pull links by id. Pushed to a server that doesn't take ids, a link naming a
     /// document that isn't there fails its file before any write, with the same line in
     /// the dry run as in the real run (spec D5, I5).

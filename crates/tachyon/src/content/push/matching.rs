@@ -526,7 +526,8 @@ pub async fn resolve_refs(
 /// Checks every link by id in `inputs` (`links`: each file's field, collection and id)
 /// names a document here, except those in `known`: made by this run with that id, or
 /// found already. Looked up in `[in]` lists of ids (GET only); a collection the key
-/// can't read, or whose drafts it can't, is left to the server. Returns each file's failures, a line per link, in
+/// can't read, reads by a rule (it may link a document it can't see), or whose drafts it
+/// can't read, is left to the server. Returns each file's failures, a line per link, in
 /// the order the file first names it: "author: no document <id> in authors here", or,
 /// for a document whose file in `failed` failed before any write, "author: `<file>`
 /// wasn't written: its file failed".
@@ -541,7 +542,7 @@ pub async fn check_ids(
         let r = site.collections.get(c);
         !id.is_nil()
             && !known.contains(&(c.to_owned(), *id))
-            && r.is_some_and(|r| r.drafts || !r.schema.drafts())
+            && r.is_some_and(|r| r.access["read"] == true && (r.drafts || !r.schema.drafts()))
     };
     let mut wanted: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for (_, c, id) in links.iter().flatten().filter(|(_, c, id)| checked(c, id)) {
