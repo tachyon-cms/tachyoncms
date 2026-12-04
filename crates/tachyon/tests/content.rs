@@ -6311,6 +6311,39 @@ mod image {
             admin.close().await;
         }
 
+        /// A new upload folder file waiting for a document its sidecar links isn't live
+        /// when a post linking it is published: the dry run holds the post as the real
+        /// run does.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_post_held_for_a_waiting_upload_is_forecast_held(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_links(&admin).await;
+            let key = publisher(&admin).await;
+            let dir = tempfile::tempdir().unwrap();
+            put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+            put_bytes(dir.path(), "media/ann.png", &png());
+            put(dir.path(), "media/ann.png.json", r#"{"credit": "ann"}"#);
+            put(dir.path(), "notes/nann.md", "![Ann](../media/ann.png)\n");
+            let dry = push(port, &key, dir.path(), &["--publish", "--dry-run"]).await;
+            let real = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!(real.code, Some(0), "{real:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let held = |image: &str| {
+                format!("! notes/nann: not published; its image {image} isn't published\n")
+            };
+            assert_eq!(real.stderr, held(&format!("media/{id}")), "{real:?}");
+            assert_eq!(
+                (dry.code, dry.stderr.as_str()),
+                (Some(0), held("media/ann.png").as_str()),
+                "{dry:?}"
+            );
+            assert!(!dry.stdout.contains("^ publish notes/nann"), "{dry:?}");
+            admin.close().await;
+        }
+
         /// Two paths to one new image: whichever post publishes first, the upload is this
         /// run's, so it's published outright (spec D13).
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

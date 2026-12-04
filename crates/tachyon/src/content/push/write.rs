@@ -1125,9 +1125,13 @@ impl Writer<'_> {
             self.publish_image(&k).await?;
             let image = &self.images[&k];
             let id = image.id;
-            // A dry run's new upload: forecast as published with the run, unless it isn't.
+            // A dry run's new upload: forecast as published once the run has published it.
+            // An upload folder's file not published yet (its document waits for a link)
+            // holds the post, as its new draft does in the real run.
             if id.is_nil() {
-                if self.live.get(&k) == Some(&false) && held.is_none() {
+                let drafts = self.site.collections[&k.0].schema.drafts();
+                let live = self.live.get(&k).copied().unwrap_or(!drafts);
+                if !live && held.is_none() {
                     held = Some(image.rel.to_string_lossy().into_owned());
                 }
                 continue;
