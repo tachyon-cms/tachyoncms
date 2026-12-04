@@ -43,6 +43,12 @@ impl From<String> for Why {
     }
 }
 
+impl From<Fatal> for Why {
+    fn from(f: Fatal) -> Self {
+        Why::Stop(f)
+    }
+}
+
 impl From<&str> for Why {
     fn from(s: &str) -> Self {
         Why::File(s.into())
@@ -340,7 +346,7 @@ pub(crate) fn encode(s: &str) -> String {
 }
 
 /// GETs `path`: the answer, or `None` on a 404.
-pub(super) async fn find(client: &Client, path: &str) -> Result<Option<Value>, Why> {
+pub(crate) async fn find(client: &Client, path: &str) -> Result<Option<Value>, Why> {
     match client.get_json(path).await {
         Ok(v) => Ok(Some(v)),
         Err(Failure::Status { status: 404, .. }) => Ok(None),
@@ -373,7 +379,7 @@ pub(crate) async fn page(client: &Client, at: &str) -> Result<(Vec<Value>, bool)
 }
 
 /// `path` without its query.
-pub(super) fn route(path: &str) -> &str {
+pub(crate) fn route(path: &str) -> &str {
     path.split('?').next().unwrap_or_default()
 }
 

@@ -25,6 +25,37 @@ pub struct SlugRef {
     pub rich: bool,
 }
 
+/// A local file a document names (spec D7, M5): an image or a link in rich text, or an
+/// upload field's path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Local {
+    /// The field it's in: an upload field (`cover`, `gallery.1`), or a rich text field.
+    pub at: String,
+    /// Where errors about it say it is: `body: line 3`, `cover`.
+    pub place: String,
+    /// As written, from the file's folder.
+    pub path: String,
+    /// An image's alt text, for a new upload.
+    pub alt: String,
+    pub spot: Spot,
+    /// The collections it may go to.
+    pub targets: Vec<String>,
+    /// In rich text: the field's kind, and the line of the file its Markdown starts on (none
+    /// for a front matter value), to read it again once its images are put in.
+    pub rich: Option<(FieldKind, Option<usize>)>,
+}
+
+/// What a [`Local`] is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Spot {
+    /// An image in rich text: the bytes of the field's Markdown it takes.
+    Image(std::ops::Range<usize>),
+    /// An upload field's value; `true` where it's `{relationTo, value}`.
+    Field(bool),
+    /// A relative link in rich text, which no upload takes yet (M5).
+    Link,
+}
+
 /// One file, read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Input {
@@ -39,11 +70,14 @@ pub struct Input {
     pub body_field: Option<String>,
     pub status: Option<Status>,
     pub published: Option<Map<String, Value>>,
+    /// Local files, still to upload.
+    pub locals: Vec<Local>,
+    /// The Markdown each rich text field holding a local image was read with, kept once
+    /// its images are put in.
+    pub markdown: BTreeMap<String, String>,
 }
 
 pub(super) const STATUS: &str = "status is set by publishing; rename the field";
-
-pub(super) const LOCAL_FILES: &str = "local files are uploaded in a later release";
 
 /// Reads a scalar as the string written, for the CLI's own keys and `id`.
 pub(super) const TEXT: FieldKind = FieldKind::Slug { from: None };
@@ -123,6 +157,8 @@ pub fn read_document(
         body_field: None,
         status: None,
         published: None,
+        locals: Vec::new(),
+        markdown: BTreeMap::new(),
     };
     let mut pick = None;
     for (k, v) in entries {
@@ -166,7 +202,7 @@ pub fn read_document(
         &mut input.fields,
         ("", ""),
         (&remote.access, name),
-        &mut input.refs,
+        (&mut input.refs, &mut input.locals),
         &mut errors,
     );
 
@@ -185,20 +221,24 @@ pub fn read_document(
                 None => errors.push(format!("{at} isn't a field of {name} this key can see")),
             }
         }
-        let mut refs = Vec::new();
+        let (mut refs, mut locals) = (Vec::new(), Vec::new());
         walk(
             remote.schema.data(),
             published,
             ("_published", ""),
             (&remote.access, name),
-            &mut refs,
+            (&mut refs, &mut locals),
             &mut errors,
         );
-        for r in refs {
-            let at = r.at.trim_end_matches(".value");
+        let ats = refs
+            .into_iter()
+            .map(|r| r.at)
+            .chain(locals.into_iter().map(|l| l.at));
+        for at in ats {
+            let at = at.trim_end_matches(".value").to_owned();
             errors.push(format!(
                 "{}: `_published` links by id, as pull writes it",
-                q(at)
+                q(&at)
             ));
         }
     }
@@ -241,7 +281,7 @@ pub fn read_document(
                     &f.kind,
                     body,
                     Some(body_line),
-                    &mut input.refs,
+                    (&mut input.refs, &mut input.locals),
                     &mut errors,
                 );
                 input.fields.insert(f.name.clone(), as_markdown(body));
@@ -342,7 +382,7 @@ pub(super) fn walk(
     obj: &mut Map<String, Value>,
     (prefix, path): (&str, &str),
     (access, name): (&Value, &str),
-    refs: &mut Vec<SlugRef>,
+    (refs, locals): (&mut Vec<SlugRef>, &mut Vec<Local>),
     errors: &mut Vec<String>,
 ) {
     let fields = data_fields(fields);
@@ -355,7 +395,14 @@ pub(super) fn walk(
         match (&f.kind, v) {
             (FieldKind::Group { fields }, Value::Object(inner)) => {
                 unread(fields, inner, (&at, &p), &[], (access, name), errors);
-                walk(fields, inner, (&at, &p), (access, name), refs, errors)
+                walk(
+                    fields,
+                    inner,
+                    (&at, &p),
+                    (access, name),
+                    (refs, locals),
+                    errors,
+                )
             }
             (kind @ (FieldKind::Array { .. } | FieldKind::Blocks { .. }), Value::Array(rows)) => {
                 for (i, row) in rows.iter_mut().enumerate() {
@@ -385,12 +432,19 @@ pub(super) fn walk(
                         },
                     };
                     unread(fields, inner, (&at, &p), own, (access, name), errors);
-                    walk(fields, inner, (&at, &p), (access, name), refs, errors);
+                    walk(
+                        fields,
+                        inner,
+                        (&at, &p),
+                        (access, name),
+                        (refs, locals),
+                        errors,
+                    );
                 }
             }
             (FieldKind::RichText { .. }, v @ Value::String(_)) => {
                 let src = v.as_str().unwrap_or_default();
-                markdown(&at, &f.kind, src, None, refs, errors);
+                markdown(&at, &f.kind, src, None, (refs, locals), errors);
                 *v = as_markdown(src);
             }
             (
@@ -408,7 +462,7 @@ pub(super) fn walk(
             ) => {
                 let upload = matches!(f.kind, FieldKind::Upload { .. });
                 let mut one = |v: &mut Value, at: String| match upload {
-                    true => media(v, &at, relation_to, errors),
+                    true => media(v, &at, relation_to, locals, errors),
                     false => link(v, at, relation_to, refs, errors),
                 };
                 match v {
@@ -548,8 +602,14 @@ pub(super) fn link(
 
 /// An upload value: `media:<id>` or `media:<collection>/<id>` becomes the id (a link, where
 /// the field takes several collections); an id, as a string or `{id: …}`, is put the way
-/// the API takes it.
-pub(super) fn media(v: &mut Value, at: &str, to: &RelationTo, errors: &mut Vec<String>) {
+/// the API takes it. Any other path is a local file, left for push to upload.
+pub(super) fn media(
+    v: &mut Value,
+    at: &str,
+    to: &RelationTo,
+    locals: &mut Vec<Local>,
+    errors: &mut Vec<String>,
+) {
     if by_id(v, at, to, errors) {
         return;
     }
@@ -564,7 +624,15 @@ pub(super) fn media(v: &mut Value, at: &str, to: &RelationTo, errors: &mut Vec<S
                 q(s)
             )
         } else {
-            format!("{at}: {LOCAL_FILES}")
+            return locals.push(Local {
+                at: at.to_owned(),
+                place: at.to_owned(),
+                path: s.clone(),
+                alt: String::new(),
+                spot: Spot::Field(to.is_polymorphic()),
+                targets: to.targets().into_iter().map(str::to_owned).collect(),
+                rich: None,
+            });
         });
     };
     let (collection, id) = match rest.split_once('/') {
@@ -658,27 +726,61 @@ impl<'de> Visitor<'de> for StrictVisitor {
 /// Reads `src`, the Markdown of the rich text field at `at`, as the server would, so its
 /// errors come before any request. `first` is the line of the file it starts on (the
 /// body's); without it (a front matter value) lines are counted within the value. Its
-/// links by slug become `SlugRef`s; the value itself stays Markdown.
+/// links by slug become `SlugRef`s, its local images and relative links `Local`s; the value
+/// itself stays Markdown.
 pub(super) fn markdown(
     at: &str,
     kind: &FieldKind,
     src: &str,
     first: Option<usize>,
-    refs: &mut Vec<SlugRef>,
+    (refs, locals): (&mut Vec<SlugRef>, &mut Vec<Local>),
     errors: &mut Vec<String>,
 ) {
-    match richtext::from_markdown(src, kind) {
-        Ok(mut doc) => richtext::slug_refs_mut(&mut doc, kind, &mut |_, r| {
-            refs.push(SlugRef {
-                at: at.into(),
-                collection: r["relationTo"].as_str().unwrap_or_default().into(),
-                slug: r["slug"].as_str().unwrap_or_default().into(),
-                line: first
-                    .zip(r["line"].as_u64())
-                    .map(|(f, l)| f + l as usize - 1),
-                rich: true,
-            })
-        }),
+    let place = |line: u64| match first {
+        Some(f) => format!("{at}: line {}", f + line as usize - 1),
+        None => format!("{at}: line {line} of its value"),
+    };
+    match richtext::from_markdown_with_files(src, kind) {
+        Ok(mut doc) => {
+            richtext::slug_refs_mut(&mut doc, kind, &mut |_, r| {
+                refs.push(SlugRef {
+                    at: at.into(),
+                    collection: r["relationTo"].as_str().unwrap_or_default().into(),
+                    slug: r["slug"].as_str().unwrap_or_default().into(),
+                    line: first
+                        .zip(r["line"].as_u64())
+                        .map(|(f, l)| f + l as usize - 1),
+                    rich: true,
+                })
+            });
+            let targets: Vec<String> = (kind.upload_targets().into_iter())
+                .map(str::to_owned)
+                .collect();
+            richtext::local_files_mut(&mut doc, kind, &mut |_, file| {
+                let text = |k: &str| file.get(k).and_then(Value::as_str).unwrap_or_default();
+                let span = |i: usize| file["span"][i].as_u64().unwrap_or_default() as usize;
+                locals.push(Local {
+                    at: at.into(),
+                    place: place(file["line"].as_u64().unwrap_or(1)),
+                    path: text("path").into(),
+                    alt: text("alt").into(),
+                    spot: Spot::Image(span(0)..span(1)),
+                    targets: targets.clone(),
+                    rich: Some((kind.clone(), first)),
+                });
+            });
+            for (href, line) in richtext::local_links(&doc, kind) {
+                locals.push(Local {
+                    at: at.into(),
+                    place: place(line),
+                    path: href,
+                    alt: String::new(),
+                    spot: Spot::Link,
+                    targets: Vec::new(),
+                    rich: Some((kind.clone(), first)),
+                });
+            }
+        }
         Err(found) => errors.extend(found.into_iter().map(|e| {
             let lined = e
                 .message
@@ -1110,6 +1212,14 @@ pub(super) mod tests {
             json!({"relationTo": "editors", "value": ID})
         );
         assert_eq!(input.fields["cover"], ID);
+        // A local path is left for push to upload.
+        let input = read("posts", "posts/a.md", "---\ncover: ./img/c.png\n---\n").unwrap();
+        assert_eq!(input.fields["cover"], "./img/c.png");
+        assert_eq!(
+            (input.locals[0].at.as_str(), input.locals[0].path.as_str()),
+            ("cover", "./img/c.png")
+        );
+        assert_eq!(input.locals[0].spot, Spot::Field(false));
         // A single-target field takes relationTo only when it names its own target.
         let src = format!("---\nauthor: {{relationTo: authors, id: {ID}}}\n---\n");
         assert_eq!(
@@ -1148,10 +1258,6 @@ pub(super) mod tests {
             (
                 "editor: {relationTo: posts, id: 0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f70}",
                 "editor: `posts`: it links to authors, editors",
-            ),
-            (
-                "cover: ./img/cover.png",
-                "cover: local files are uploaded in a later release",
             ),
             (
                 "cover: https://x.test/a.png",

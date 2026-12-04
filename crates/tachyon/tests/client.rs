@@ -132,26 +132,16 @@ fn client_help_hides_the_server_address() {
     );
 }
 
-/// What hasn't shipped is neither offered nor quietly ignored.
+/// `--upload-to` is offered, saying what it's for.
 #[test]
-fn a_flag_still_to_come_is_hidden_and_refused() {
+fn upload_to_is_offered() {
     let dir = broken_config_dir();
     let help = tachyon(dir.path())
         .args(["content", "push", "--help"])
         .output()
         .unwrap();
     let help = String::from_utf8_lossy(&help.stdout);
-    assert!(!help.contains("--upload-to"), "{help}");
-    let out = tachyon(dir.path())
-        .args(["content", "push", ".", "--upload-to", "media"])
-        .env("TACHYON_SERVER", "http://127.0.0.1:1")
-        .env("TACHYON_API_KEY", "tcy_x")
-        .output()
-        .unwrap();
-    stopped(
-        &out,
-        "`--upload-to` arrives in a later release; push doesn't upload images yet",
-    );
+    assert!(help.contains("--upload-to <UPLOAD_TO>"), "{help}");
 }
 
 /// `--collection` names one collection folder: a path, or a name the walk hides, is

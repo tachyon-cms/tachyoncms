@@ -260,7 +260,6 @@ pub struct Client {
     /// JSON requests: 120 s in total.
     api: reqwest::Client,
     /// Uploads and downloads: no total, 60 s idle.
-    #[allow(dead_code)] // read by `request`, which image uploads (step 10) call
     long: reqwest::Client,
     /// Downloads (spec D10): no default headers, so the key goes only where it's set.
     fetch: reqwest::Client,
@@ -387,9 +386,22 @@ impl Client {
     }
 
     /// A request on the uploads-and-downloads client, for multipart uploads.
-    #[allow(dead_code)] // image uploads (step 10) call it
     pub fn request(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder, Fatal> {
         Ok(self.long.request(method, api_url(&self.base, path)?))
+    }
+
+    /// Sends `form`, a multipart upload, as [`Client::request`] builds it. Never retried
+    /// (spec D15): a re-run finds what a lost upload made by its hash.
+    pub async fn send_form(
+        &self,
+        method: Method,
+        path: &str,
+        form: reqwest::multipart::Form,
+    ) -> Result<Value, Failure> {
+        let req = self.request(method, path).map_err(Failure::Stopped)?;
+        let res = (req.multipart(form).send().await)
+            .map_err(|e| Failure::Stopped(self.unreachable(&e)))?;
+        self.answer(res).await
     }
 
     /// `GET api/access`: the first request of a run, telling a refused key and a server that
@@ -434,6 +446,12 @@ impl Client {
             }
         };
         let res = self.send(get, req).await.map_err(Failure::Stopped)?;
+        self.answer(res).await
+    }
+
+    /// `res`'s JSON (its text as a string when it isn't JSON, null when empty): `Ok` for a
+    /// 2xx, else its status.
+    async fn answer(&self, res: reqwest::Response) -> Result<Value, Failure> {
         let status = res.status();
         let bytes = self.capped(res).await?;
         let body = if bytes.is_empty() {

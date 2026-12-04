@@ -27,7 +27,7 @@ pub use html::{html_len, to_html};
 pub use loss::markdown_round_trip_loss;
 pub(crate) use markdown_in::from_markdown_at;
 pub use markdown_in::{
-    from_markdown, from_markdown_with_files, is_url, local_files_mut, slug_refs_mut,
+    from_markdown, from_markdown_with_files, is_url, local_files_mut, local_links, slug_refs_mut,
 };
 pub use markdown_out::{markdown_len, markdown_slug_len, to_markdown};
 pub use normal::markdown_normal;

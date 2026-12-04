@@ -63,9 +63,11 @@ pub fn from_markdown(src: &str, kind: &FieldKind) -> Result<Value, Vec<FieldErro
 }
 
 /// `from_markdown` for content push, which uploads local files: an image whose destination
-/// is neither a URL nor `media:` is an upload node `{"path", "alt", "line"}`, its path as
-/// written, for the caller to replace with the file's `relationTo` and `value`; see
-/// `local_files_mut`. The server never reads Markdown this way, and refuses such a node.
+/// is neither a URL nor `media:` is an upload node `{"path", "alt", "line", "span"}`, its
+/// path as written and `span` the byte range `[start, end]` of the image in `src`, for the
+/// caller to replace with the file's `relationTo` and `value`; see
+/// `local_files_mut`. A relative link keeps its line, `{"href", "line"}`, and isn't refused
+/// here: see `local_links`. The server never reads Markdown this way, and refuses both.
 pub fn from_markdown_with_files(src: &str, kind: &FieldKind) -> Result<Value, Vec<FieldError>> {
     let mut errors = Errors::all();
     match read_at(src, kind, "", &mut errors, true) {
@@ -168,6 +170,11 @@ fn read_at(
         local_files_mut(&mut doc, kind, &mut |_, file| {
             drop(file.remove("relationTo"))
         });
+        // A relative link is checked as a safe one: the caller judges it.
+        local_links_mut(&mut check, kind, &mut |link| {
+            link.remove("line");
+            link.insert("href".into(), "#".into());
+        });
     }
     crate::validate::block_defaults(kind, &mut check);
     let mut found = errors.fresh();
@@ -221,7 +228,7 @@ pub fn slug_refs_mut(
 
 /// Calls `f` on the attrs of each local image `from_markdown_with_files` read, with where
 /// they sit (`content.2.attrs`), at any depth, block nodes' text included. `f` gets
-/// `{"path", "alt", "line"}` to replace with `relationTo` and `value`.
+/// `{"path", "alt", "line", "span"}` to replace with `relationTo` and `value`.
 pub fn local_files_mut(
     value: &mut Value,
     kind: &FieldKind,
@@ -235,6 +242,50 @@ pub fn local_files_mut(
             f(&join(path, "attrs"), attrs);
         }
     });
+}
+
+/// The relative links (`[text](./file.pdf)`: no scheme, not starting `/` or `#`)
+/// `from_markdown_with_files` read, at any depth, block nodes' text included: each `href`
+/// and line. The server refuses them; content push says why first.
+pub fn local_links(value: &Value, kind: &FieldKind) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    local_links_mut(&mut value.clone(), kind, &mut |link| {
+        let href = link.get("href").and_then(Value::as_str).unwrap_or_default();
+        let line = link.get("line").and_then(Value::as_u64).unwrap_or(1);
+        out.push((href.to_owned(), line));
+    });
+    out
+}
+
+/// Calls `f` on the attrs of each link mark holding a `line`: in files mode, a relative one.
+fn local_links_mut(
+    value: &mut Value,
+    kind: &FieldKind,
+    f: &mut impl FnMut(&mut Map<String, Value>),
+) {
+    each_node_at(value, kind, "", &mut |_, node| {
+        if let Some(Value::Array(marks)) = node.get_mut("marks") {
+            for mark in marks {
+                if mark.get("type").and_then(Value::as_str) == Some("link")
+                    && let Some(Value::Object(attrs)) = mark.get_mut("attrs")
+                    && attrs.contains_key("line")
+                {
+                    f(attrs);
+                }
+            }
+        }
+    });
+}
+
+/// An `href` with no scheme that starts with neither `/` nor `#`: a path relative to the
+/// Markdown file.
+fn is_relative(href: &str) -> bool {
+    let scheme = href.split_once(':').is_some_and(|(s, _)| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    });
+    !scheme && !href.starts_with(['/', '#'])
 }
 
 fn join(path: &str, rest: &str) -> String {
@@ -459,7 +510,16 @@ impl<'s, 'k> Reader<'s, 'k> {
             {
                 continue;
             }
+            let image = matches!(event, Event::Start(Tag::Image { .. }));
             self.event(event, line)?;
+            // A local image keeps where it sits in the source: content push writes its
+            // upload there.
+            if image && matches!(self.top().open, Open::Image { alt: Some(_), .. }) {
+                let at = self.stack.len() - 2;
+                if let Some(Value::Object(file)) = self.stack[at].children.last_mut() {
+                    file["attrs"]["span"] = json!([range.start, range.end]);
+                }
+            }
         }
         if let Some(&line) = self.directives.keys().min() {
             return Err((
@@ -705,7 +765,12 @@ impl<'s, 'k> Reader<'s, 'k> {
                         "link titles aren't kept; leave out the quoted title".into(),
                     ));
                 }
-                Some(json!({"type": "link", "attrs": link(*link_type, dest_url, line)?}))
+                let mut attrs = link(*link_type, dest_url, line)?;
+                // Content push says whether a relative link names a local file, by its line.
+                if self.files && attrs["href"].as_str().is_some_and(is_relative) {
+                    attrs["line"] = line.into();
+                }
+                Some(json!({"type": "link", "attrs": attrs}))
             }
             Tag::Image {
                 dest_url, title, ..
@@ -845,10 +910,11 @@ impl<'s, 'k> Reader<'s, 'k> {
     }
 
     /// An image, `![alt](media:<collection>/<id>)` or `media:<id>` where the field holds
-    /// files from one collection only: an upload node, which its paragraph becomes. Its
-    /// alt text is the file's own, so what's written here is dropped. In files mode, an
-    /// image naming neither a URL nor `media:` is a local file: its node holds the path as
-    /// written, its line and its alt text, which content push gives a new upload.
+    /// files from one collection only: an upload node, which its paragraph becomes. A
+    /// `media:` image's alt text is the file's own, so what's written there is dropped. In
+    /// files mode, an image naming neither a URL nor `media:` is a local file: its node
+    /// holds the path as written, its line, its alt text (which content push gives a new
+    /// upload) and its span, the bytes of the source the image takes.
     fn image(&mut self, dest: &str, title: &str, line: usize) -> Result<(), Refusal> {
         if !title.is_empty() {
             return Err((
@@ -1756,31 +1822,63 @@ mod tests {
         assert_eq!(seen, Vec::<String>::new());
     }
 
+    /// A relative link in files mode keeps its line, for content push to judge.
+    #[test]
+    fn relative_links_keep_their_line_in_files_mode() {
+        let kind = files(json!({"media": {}})).kind;
+        let src = "[a](./a.pdf) [b](#b) [c](/c) [d](https://d.example)\n\n:::callout\n[e](e%20f.pdf)\n:::\n\n[g](mailto:g@example.com)";
+        let doc = from_markdown_with_files(src, &kind).unwrap();
+        assert_eq!(
+            local_links(&doc, &kind),
+            [("./a.pdf".to_owned(), 1), ("e%20f.pdf".to_owned(), 4)]
+        );
+        assert_eq!(
+            doc.pointer("/content/0/content/0/marks/0/attrs"),
+            Some(&json!({"href": "./a.pdf", "line": 1}))
+        );
+        // The server refuses them, as before.
+        let scheme = "links must start with http://, https://, mailto:, tel:, / or #";
+        let refused = from_markdown("[a](./a.pdf)", &kind).unwrap_err();
+        assert_eq!(refused[0].message, format!("line 1: {scheme}"));
+        // A scheme the check refuses is refused in files mode too.
+        for href in ["javascript:x", "x:y"] {
+            let refused = from_markdown_with_files(&format!("[a]({href})"), &kind).unwrap_err();
+            assert_eq!(refused[0].message, format!("line 1: {scheme}"), "{href}");
+        }
+    }
+
     /// What content push reads: an image naming a local file keeps its path as written and
     /// its alt text, for the CLI to upload; `media:` and URLs read as the server reads them.
     #[test]
     fn local_images_keep_path_and_alt() {
         use super::super::tests::M1;
         let kind = files(json!({"media": {}})).kind;
-        let local = |path: &str, alt: &str, line: u64| json!({"type": "upload", "attrs": {"path": path, "alt": alt, "line": line}});
-        let doc = from_markdown_with_files(
-            "text\n\n![A *big* `cat`](<../img/My Cat.png>)\n\n![](C:/a.png)",
-            &kind,
-        );
+        let local = |path: &str, alt: &str, line: u64, span: [usize; 2]| json!({"type": "upload", "attrs": {"path": path, "alt": alt, "line": line, "span": span}});
+        let src = "text\n\n![A *big* `cat`](<../img/My Cat.png>)\n\n![](C:/a.png)";
+        let doc = from_markdown_with_files(src, &kind);
+        let (cat, a) = ("![A *big* `cat`](<../img/My Cat.png>)", "![](C:/a.png)");
+        let span = |image: &str| {
+            let at = src.find(image).unwrap();
+            [at, at + image.len()]
+        };
         assert_eq!(
             doc.as_ref().map(|d| &d["content"]),
             Ok(&json!([
                 {"type": "paragraph", "content": [{"type": "text", "text": "text"}]},
-                local("../img/My Cat.png", "A big cat", 3),
-                local("C:/a.png", "", 5),
+                local("../img/My Cat.png", "A big cat", 3, span(cat)),
+                local("C:/a.png", "", 5, span(a)),
             ]))
         );
-        // In a list item, as in a paragraph of its own.
+        // In a list item, as in a paragraph of its own; a reference image spans its use.
         assert_eq!(
             from_markdown_with_files("- ![x](a.png)", &kind)
                 .unwrap()
                 .pointer("/content/0/content/0/content/0"),
-            Some(&local("a.png", "x", 1))
+            Some(&local("a.png", "x", 1, [2, 13]))
+        );
+        assert_eq!(
+            from_markdown_with_files("![x][a]\n\n[a]: b.png", &kind).unwrap()["content"][0],
+            local("b.png", "x", 1, [0, 7])
         );
         assert_eq!(
             from_markdown_with_files(&format!("![x](media:{M1})"), &kind).unwrap()["content"][0],

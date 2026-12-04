@@ -4319,9 +4319,9 @@ mod round_trip {
     async fn with_files(pool: PgPool) -> (u16, support::Admin, String) {
         let (port, admin, key) = site(pool).await;
         file_schemas(&admin).await;
-        let png = fixtures::encoded(&fixtures::gradient(16, 8), image::ImageFormat::Png);
+        let png = fixtures::encoded(&fixtures::gradient(16, 8), ::image::ImageFormat::Png);
         let jpeg = fixtures::with_exif(
-            fixtures::encoded(&fixtures::gradient(8, 8), image::ImageFormat::Jpeg),
+            fixtures::encoded(&fixtures::gradient(8, 8), ::image::ImageFormat::Jpeg),
             fixtures::exif(Some(6), true),
         );
         let (cover, photo) = (
@@ -4700,6 +4700,404 @@ mod round_trip {
         nothing(&b, port_b, &key_b, dir.path()).await;
         admin_b.close().await;
         b.close().await;
+        admin.close().await;
+    }
+}
+
+/// Local images in a post: uploaded once, by hash, from inside the folder only (spec D7, D8,
+/// D14, M5, m8, N6).
+mod image {
+    use super::*;
+    use pull_files::upload;
+    use tachyon_media::fixtures;
+
+    fn png() -> Vec<u8> {
+        fixtures::encoded(&fixtures::gradient(16, 8), ::image::ImageFormat::Png)
+    }
+
+    fn put_bytes(dir: &Path, rel: &str, bytes: &[u8]) {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// `site` with `media` and `photos` (uploads, with `alt`), and `notes`, whose body
+    /// takes images from `media` and whose `cover` is a `media` upload; its port, an
+    /// Admin, and a `*:write` key. `photos` holds `extra` as its upload fields' schema.
+    async fn images(pool: PgPool) -> (u16, support::Admin, String) {
+        let (port, admin, key) = site(pool).await;
+        for schema in [
+            json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]}),
+            json!({"slug": "photos", "upload": true, "fields": [{"name": "alt", "type": "text"}]}),
+            json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "cover", "type": "upload", "relationTo": "media"},
+                {"name": "body", "type": "richText", "relationTo": ["media"],
+                    "upload": {"collections": {"media": {}}}},
+            ]}),
+        ] {
+            support::apply_schema(&admin, schema).await;
+        }
+        (port, admin, key)
+    }
+
+    async fn files(pool: &PgPool) -> i64 {
+        writes(pool).await.2
+    }
+
+    /// The note `slug`'s body's first node.
+    async fn first_node(admin: &support::Admin, slug: &str) -> Value {
+        by_slug(admin, "notes", slug).await["body"]["content"][0].clone()
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_image_is_uploaded_once_across_two_runs_and_two_posts(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "notes/img/a.png", &png());
+        put(
+            dir.path(),
+            "notes/one.md",
+            "Hello.\n\n![A cat](img/a.png)\n",
+        );
+        put(
+            dir.path(),
+            "notes/two.md",
+            "---\ncover: img/a.png\n---\n![](./img/%61.png)\n",
+        );
+
+        let run = push(port, &key, dir.path(), &["--dry-run"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let ups: Vec<&str> = (run.lines().into_iter())
+            .filter(|l| l.starts_with("+ upload"))
+            .collect();
+        assert_eq!(ups.len(), 1, "{run:?}");
+        let size = format!("{} bytes", png().len());
+        assert_eq!(
+            ups,
+            [format!("+ upload notes/img/a.png → media ({size})")],
+            "{run:?}"
+        );
+        assert_eq!(files(&pool).await, 0, "{run:?}");
+
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(files(&pool).await, 1, "{run:?}");
+        let media = get(&admin, "/api/media?depth=0").await;
+        let id = media["docs"][0]["id"].clone();
+        assert_eq!(media["docs"][0]["alt"], "A cat", "{media}");
+        let node =
+            |id: &Value| json!({"type": "upload", "attrs": {"relationTo": "media", "value": id}});
+        assert_eq!(
+            first_node(&admin, "one").await,
+            json!({"type": "paragraph",
+            "content": [{"type": "text", "text": "Hello."}]})
+        );
+        assert_eq!(
+            by_slug(&admin, "notes", "one").await["body"]["content"][1],
+            node(&id)
+        );
+        assert_eq!(first_node(&admin, "two").await, node(&id));
+        assert_eq!(by_slug(&admin, "notes", "two").await["cover"], id);
+
+        // The second run finds it by its hash: nothing is written.
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.stdout
+                .contains(&format!("= media/{}\n", id.as_str().unwrap())),
+            "{run:?}"
+        );
+        assert!(!run.stdout.contains("+ upload"), "{run:?}");
+        assert_eq!(writes(&pool).await, before, "{run:?}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn dot_env_and_git_config_images_fail(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), ".env", "SECRET=1\n");
+        put(dir.path(), ".git/config", "[core]\n");
+        put(dir.path(), "notes/env.md", "![x](../.env)\n");
+        put(dir.path(), "notes/git.md", "![x](../.git/config)\n");
+        put(dir.path(), "notes/field.md", "---\ncover: ../.env\n---\n");
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        for (file, at, name) in [
+            ("env", "body: line 1", ".env"),
+            ("git", "body: line 1", ".git"),
+            ("field", "cover", ".env"),
+        ] {
+            let line = format!(
+                "✗ notes/{file}.md: {at}: `{name}` is hidden from content push; images can't come from dot-files or folders"
+            );
+            assert!(run.stderr.contains(&line), "{line}\n{run:?}");
+        }
+        assert_eq!(files(&pool).await, 0, "{run:?}");
+        assert_eq!(
+            get(&admin, "/api/notes?draft=true").await["docs"],
+            json!([])
+        );
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn climbing_out_fails(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("site");
+        put_bytes(root.path(), "secret.png", &png());
+        put(&dir, "notes/up.md", "![x](../../secret.png)\n");
+        put(&dir, "notes/abs.md", "![x](/etc/hosts)\n");
+        put(&dir, "notes/dots.md", "![x](%2e%2e/%2e%2e/secret.png)\n");
+        std::os::unix::fs::symlink(root.path().join("secret.png"), dir.join("notes/link.png"))
+            .unwrap();
+        put(&dir, "notes/link.md", "![x](link.png)\n");
+        let run = push(port, &key, &dir, &[]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        for file in ["up", "abs", "dots"] {
+            let line = format!("✗ notes/{file}.md: body: line 1: ");
+            let failed = run.stderr.lines().find(|l| l.starts_with(&line));
+            assert!(
+                failed.is_some_and(|l| l.contains(" is outside ")),
+                "{file}: {run:?}"
+            );
+        }
+        assert!(
+            run.stderr
+                .contains("✗ notes/link.md: body: line 1: link.png is a symlink"),
+            "{run:?}"
+        );
+        assert_eq!(files(&pool).await, 0, "{run:?}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_local_file_link_fails(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "notes/file.pdf", "%PDF-1.4\n");
+        put(
+            dir.path(),
+            "notes/linked.md",
+            "See [the file](./file.pdf).\n",
+        );
+        // A relative link naming no local file is refused as the server refuses it.
+        put(dir.path(), "notes/missing.md", "See [x](./missing.pdf).\n");
+        put(dir.path(), "notes/other.md", "See [top](#top).\n");
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr.contains(
+                "✗ notes/linked.md: body: line 1: `./file.pdf`: links to local files aren't uploaded yet; upload it and link media:<id>, or use an upload field"
+            ),
+            "{run:?}"
+        );
+        assert!(
+            run.stderr.contains(
+                "✗ notes/missing.md: body: line 1: `./missing.pdf`: links must start with http://, https://, mailto:, tel:, / or #"
+            ),
+            "{run:?}"
+        );
+        assert!(run.stdout.contains("+ create notes/other"), "{run:?}");
+        assert_eq!(files(&pool).await, 0, "{run:?}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn two_identical_media_documents_keep_their_own_posts(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        let bytes = png();
+        let mut ids = Vec::new();
+        for name in ["a.png", "b.png"] {
+            let doc = upload(
+                port,
+                &key,
+                Method::POST,
+                "/api/media",
+                name,
+                &bytes,
+                json!({}),
+            )
+            .await;
+            ids.push(doc["id"].as_str().unwrap().to_owned());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (name, id) in ["a.png", "b.png"].iter().zip(&ids) {
+            put_bytes(dir.path(), &format!("media/{name}"), &bytes);
+            put(
+                dir.path(),
+                &format!("media/{name}.json"),
+                &json!({ "id": id }).to_string(),
+            );
+        }
+        put(dir.path(), "notes/a.md", "![](../media/a.png)\n");
+        put(
+            dir.path(),
+            "notes/b.md",
+            "---\ncover: ../media/b.png\n---\n![](../media/b.png)\n",
+        );
+        let run = push(port, &key, dir.path(), &["--collection", "notes"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(files(&pool).await, 2, "no upload: {run:?}");
+        let node =
+            |id: &str| json!({"type": "upload", "attrs": {"relationTo": "media", "value": id}});
+        assert_eq!(first_node(&admin, "a").await, node(&ids[0]));
+        assert_eq!(first_node(&admin, "b").await, node(&ids[1]));
+        assert_eq!(by_slug(&admin, "notes", "b").await["cover"], ids[1]);
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn an_id_matched_upload_with_null_hashes_is_replaced_in_place(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        let bytes = png();
+        let doc = upload(
+            port,
+            &key,
+            Method::POST,
+            "/api/media",
+            "a.png",
+            &bytes,
+            json!({"alt": "A"}),
+        )
+        .await;
+        let id = doc["id"].as_str().unwrap().to_owned();
+        let (status, res) = admin
+            .send(
+                Method::POST,
+                "/api/notes",
+                Some(json!({"slug": "a", "body": {"format": "markdown",
+                    "value": format!("![](media:media/{id})")}})),
+            )
+            .await;
+        assert_eq!(status, 201, "{res}");
+        // As a file stored before hashes were kept, before the backfill reached it.
+        for sql in [
+            "UPDATE files SET sha256 = NULL, stored_sha256 = NULL",
+            r#"UPDATE documents SET published = published || '{"sha256": null, "storedSha256": null}'
+                WHERE published ? 'sha256'"#,
+            r#"UPDATE documents SET draft = draft || '{"sha256": null, "storedSha256": null}'
+                WHERE draft ? 'sha256'"#,
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let note = by_slug(&admin, "notes", "a").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "media/a.png", &bytes);
+        put(
+            dir.path(),
+            "media/a.png.json",
+            &json!({ "id": id }).to_string(),
+        );
+        put(dir.path(), "notes/a.md", "![](../media/a.png)\n");
+        let (docs, ..) = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &["--collection", "notes"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.stdout
+                .contains(&format!("~ replace media/a.png → media/{id} (")),
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await.0, docs, "no new document: {run:?}");
+        let hash = tachyon_media::sha256_hex(&bytes);
+        let media = get(&admin, &format!("/api/media/{id}?depth=0")).await;
+        assert_eq!(media["sha256"], hash, "{media}");
+        assert_eq!(media["alt"], "A", "{media}");
+        assert_eq!(by_slug(&admin, "notes", "a").await, note, "{run:?}");
+
+        // Then it's matched.
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &["--collection", "notes"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(run.stdout.contains(&format!("= media/{id}\n")), "{run:?}");
+        assert_eq!(writes(&pool).await, before, "{run:?}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_key_that_cant_read_hashes_stops_before_uploading(pool: PgPool) {
+        let (port, admin, _) = images(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "media", "upload": true, "fields": [
+                {"name": "alt", "type": "text"},
+                {"name": "sha256", "type": "text", "access": {"read": {"role": "admin"}}},
+            ]}),
+        )
+        .await;
+        let key = support::user_key(&admin, "editor", &["*:write"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "notes/a.png", &png());
+        put(dir.path(), "notes/a.md", "![](a.png)\n");
+        put(dir.path(), "notes/b.md", "Text.\n");
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(2), "{run:?}");
+        assert!(
+            run.stderr.contains(
+                "this key can't read the file hashes in media; give it read on media's sha256 and storedSha256, or every push would upload again"
+            ),
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before, "{run:?}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn several_targets_need_upload_to(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        // `photos` images need a caption, which a local image can't give.
+        support::apply_schema(
+            &admin,
+            json!({"slug": "boards", "versions": {"drafts": true}, "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "body", "type": "richText", "relationTo": ["media", "photos"],
+                    "upload": {"collections": {"media": {}, "photos": {"fields": [
+                        {"name": "caption", "type": "text", "required": true}
+                    ]}}}},
+            ]}),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "boards/a.png", &png());
+        put(dir.path(), "boards/x.md", "Intro.\n\n![](a.png)\n");
+
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr.contains(
+                "✗ boards/x.md: body: line 3: `a.png` could go to media or photos; choose one with --upload-to"
+            ),
+            "{run:?}"
+        );
+        let run = push(port, &key, dir.path(), &["--upload-to", "notes"]).await;
+        assert_eq!(run.code, Some(2), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            "--upload-to notes: there's no upload collection notes this key can see\n"
+        );
+        let run = push(port, &key, dir.path(), &["--upload-to", "photos"]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr
+                .contains("✗ boards/x.md: body: line 3: is required"),
+            "{run:?}"
+        );
+        assert_eq!(files(&pool).await, 0, "{run:?}");
+
+        let run = push(port, &key, dir.path(), &["--upload-to", "media"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let media = get(&admin, "/api/media?depth=0").await;
+        assert_eq!(media["docs"].as_array().unwrap().len(), 1, "{run:?}");
+        let board = by_slug(&admin, "boards", "x").await;
+        assert_eq!(
+            board["body"]["content"][1]["attrs"],
+            json!({"relationTo": "media", "value": media["docs"][0]["id"]})
+        );
         admin.close().await;
     }
 }

@@ -24,11 +24,13 @@ pub(super) struct Out {
     /// Written but not published with `--publish`, refused (`✗`): unlike a skip, that
     /// makes the exit code 1.
     publish_failed: usize,
+    /// Local files uploaded, or replaced in place.
+    pub(super) uploaded: usize,
 }
 
 impl Out {
     /// A document line (`+ ~ =`), on stdout.
-    fn line(&self, s: &str) {
+    pub(super) fn line(&self, s: &str) {
         println!("{}", shown(s));
     }
 
@@ -38,7 +40,7 @@ impl Out {
     }
 
     /// `file` failed, for each of `why` (at most `MAX_ERRORS` of them).
-    fn fail(&mut self, file: &str, why: &[String]) {
+    pub(super) fn fail(&mut self, file: &str, why: &[String]) {
         for w in why.iter().take(MAX_ERRORS) {
             eprintln!("{}", shown(&format!("✗ {file}: {w}")));
         }
@@ -71,8 +73,10 @@ pub(super) type Key = (String, String);
 /// Pushes what `walked` found under `dir`: reads each file, matches it, resolves its links,
 /// compares it, then writes in rounds (spec D5, D6): each round writes every file whose
 /// links all exist by then, updates first (renames before the rest), then creates. A cycle
-/// among new documents is made without its links, which are PATCHed after. `dry_run` sends
-/// no write and prints the same lines.
+/// among new documents is made without its links, which are PATCHed after. Local images
+/// and upload paths are looked up first and uploaded just before the first write, into the
+/// field's one upload collection, or `upload_to` where it has several (spec D7). `dry_run`
+/// sends no write and prints the same lines.
 pub async fn run(
     client: &Client,
     site: &Site,
@@ -80,6 +84,7 @@ pub async fn run(
     walked: Walk,
     dry_run: bool,
     publish: bool,
+    upload_to: Option<&str>,
 ) -> Result<Exit, Fatal> {
     let mut out = Out::default();
     if dry_run && walked.hidden > 0 {
@@ -125,6 +130,19 @@ pub async fn run(
             }
         }
     }
+
+    let mut uploads = Uploads::new(dir);
+    let (mut inputs, mut wants) = prepare(
+        client,
+        site,
+        dir,
+        inputs,
+        upload_to,
+        &mut uploads,
+        dry_run,
+        &mut out,
+    )
+    .await?;
 
     let matched = match_all(client, site, &inputs).await?;
     let key = |i: &Input| {
@@ -227,7 +245,25 @@ pub async fn run(
         .filter(|(k, _)| !freeing.contains_key(*k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    preflight(site, &Plan::of(site, docs, &settled), publish)?;
+    let mut plan = Plan::of(site, docs, &settled);
+    plan_uploads(&wants, &mut plan);
+    preflight(site, &plan, publish)?;
+
+    // The files go up just before the documents that use them; a file that fails fails
+    // those documents.
+    if !dry_run && !wants.is_empty() {
+        let failed = upload(
+            client,
+            site,
+            &mut inputs,
+            &mut wants,
+            &mut uploads,
+            &mut out,
+        )
+        .await?;
+        jobs.retain(|(n, _)| !failed.contains(n));
+        lost.extend(failed.iter().filter_map(|n| key(&inputs[*n])));
+    }
 
     let mut w = Writer {
         client,
@@ -496,8 +532,13 @@ pub async fn run(
         true => String::new(),
         false => format!("; {}", publishing.join(", ")),
     };
+    let uploaded = match out.uploaded {
+        0 => String::new(),
+        1 => "; 1 upload".into(),
+        n => format!("; {n} uploads"),
+    };
     out.line(&format!(
-        "pushed {}: {} created, {} updated, {} unchanged, {} failed{unpublished}",
+        "pushed {}: {} created, {} updated, {} unchanged, {} failed{uploaded}{unpublished}",
         out.created + out.updated + out.unchanged + out.failed,
         out.created,
         out.updated,

@@ -1,6 +1,7 @@
 //! Push: a folder of files read, matched to server documents, compared, and written.
 
 mod compare;
+mod local;
 mod matching;
 mod preflight;
 mod publishing;
@@ -20,12 +21,16 @@ use uuid::Uuid;
 
 use super::files::{self, Entry, Walk};
 use super::out::shown;
+use super::uploads::{self, Outcome, Uploads};
 use super::{Remote, Site, as_id, draft_param, front_matter};
 use crate::client::{self, Client, Exit, Failure, Fatal, Method};
 
 use compare::*;
+use local::*;
 use matching::*;
-pub(crate) use matching::{MAX_IN, MAX_URL, Why, encode, failed, lookup, page, value_at};
+pub(crate) use matching::{
+    MAX_IN, MAX_URL, Why, encode, failed, find, lookup, page, route, value_at,
+};
 use preflight::*;
 use publishing::*;
 use read::*;

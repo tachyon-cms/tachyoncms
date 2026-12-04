@@ -1,6 +1,5 @@
 //! `tachyon content`: a folder of Markdown and JSON files, kept on a server.
 
-#[allow(dead_code)] // `open_local` reads images, which arrive in step 10
 pub mod files;
 #[allow(dead_code)] // its writer is for pull (step 11)
 pub mod front_matter;
@@ -12,6 +11,7 @@ pub mod paths;
 mod paths_fuzz;
 pub mod pull;
 pub mod push;
+pub mod uploads;
 
 pub use pull::{PullArgs, pull};
 
@@ -40,8 +40,8 @@ pub struct PushArgs {
     /// Push only this collection. Repeat for more.
     #[arg(long = "collection")]
     pub collections: Vec<String>,
-    /// The upload collection new images go to. Hidden and refused until it ships (step 10).
-    #[arg(long, hide = true)]
+    /// The upload collection local images go to, where a field takes files from several.
+    #[arg(long)]
     pub upload_to: Option<String>,
 }
 
@@ -58,11 +58,6 @@ pub async fn push(args: PushArgs) -> Exit {
 }
 
 async fn run(args: &PushArgs) -> Result<Exit, Fatal> {
-    if args.upload_to.is_some() {
-        return Err(Fatal(
-            "`--upload-to` arrives in a later release; push doesn't upload images yet".into(),
-        ));
-    }
     if !args.dir.is_dir() {
         return Err(Fatal(format!("{} isn't a folder", args.dir.display())));
     }
@@ -94,6 +89,16 @@ async fn run(args: &PushArgs) -> Result<Exit, Fatal> {
     let client = client::connect(server, &key)?;
     let access = client.first_contact().await?;
     let site = load_site(&client, access).await?;
+    if let Some(to) = &args.upload_to
+        && !site
+            .collections
+            .get(to)
+            .is_some_and(|r| r.schema.upload.is_some())
+    {
+        return Err(Fatal(format!(
+            "--upload-to {to}: there's no upload collection {to} this key can see"
+        )));
+    }
     let is_upload = |c: &str| {
         site.collections
             .get(c)
@@ -107,6 +112,7 @@ async fn run(args: &PushArgs) -> Result<Exit, Fatal> {
         walked,
         args.dry_run,
         args.publish,
+        args.upload_to.as_deref(),
     )
     .await
 }
