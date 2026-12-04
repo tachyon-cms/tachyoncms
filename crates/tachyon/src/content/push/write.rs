@@ -1060,6 +1060,7 @@ impl Writer<'_> {
         let image = own.as_ref().and_then(|k| self.images.get(k));
         // A dry run's file to replace: judged as the run will, holding the local bytes.
         let replace = hash.filter(|_| image.is_some_and(|i| self.dry_run && i.replaced));
+        let mut stale = false;
         if let Some(image) = image.filter(|_| skip.is_none() && !created) {
             match copy(self.client, &c, id, true).await? {
                 Ok(now) => {
@@ -1068,6 +1069,15 @@ impl Writer<'_> {
                         now = as_replaced(now, replace, None);
                     }
                     only.extend(extras(image, hash, &now, &self.out.lost));
+                    // Its file replaced, it's published by the replacement's `updatedAt`,
+                    // not the one read: an editor's edit in between shows only here (D13a).
+                    if image.replaced && !self.dry_run {
+                        let ids = &*self.ids;
+                        let id_of =
+                            |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
+                        let r = self.remote(input);
+                        stale = !differing(&r.schema, &now, &input.fields, &id_of).is_empty();
+                    }
                 }
                 Err(why) => {
                     self.report(input, &name, Published::Failed(why), "");
@@ -1075,6 +1085,7 @@ impl Writer<'_> {
                 }
             }
         }
+        let skip = skip.or(stale.then_some(Published::Stale));
         let done = match skip {
             Some(skip) => Some(skip),
             None if self.dry_run => {

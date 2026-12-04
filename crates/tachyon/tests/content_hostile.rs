@@ -1438,3 +1438,100 @@ async fn an_upload_refused_unread_fails_its_file_and_the_run_goes_on() {
         ran.stderr
     );
 }
+
+/// An editor's edit to a field the sidecar names, made between push's read and its
+/// replacing the file, is never published under the file's name: the draft is read
+/// again before the publish, and the edit holds it back (spec D13a).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_made_while_a_file_is_replaced_isnt_published() {
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("media")).unwrap();
+    let ours = b"the new image".to_vec();
+    fs::write(dir.path().join("media/x.png"), &ours).unwrap();
+    fs::write(
+        dir.path().join("media/x.png.json"),
+        format!(r#"{{"id": "{A}", "alt": "Ours"}}"#),
+    )
+    .unwrap();
+    let schemas = json!([{"slug": "media", "upload": true, "versions": {"drafts": true},
+        "fields": [{"name": "alt", "type": "text"}]}]);
+    let (old, new) = (
+        tachyon_media::sha256_hex(b"the old image"),
+        tachyon_media::sha256_hex(&ours),
+    );
+    let replaced = Arc::new(AtomicBool::new(false));
+    let published = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (r, p, log) = (replaced.clone(), published.clone(), seen.clone());
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let (schemas, r, p, log) = (schemas.clone(), r.clone(), p.clone(), log.clone());
+        let (old, new) = (old.clone(), new.clone());
+        async move {
+            let method = req.method().as_str().to_owned();
+            let path = req.uri().path_and_query().unwrap().as_str().to_owned();
+            let _ = axum::body::to_bytes(req.into_body(), 64 << 20).await;
+            log.lock().unwrap().push(format!("{method} {path}"));
+            // The draft: an editor changes `alt` once push has read it, before the file
+            // is replaced.
+            let draft = |now: bool| match now {
+                false => json!({"id": A, "alt": "Ours", "filename": "x.png", "sha256": old,
+                    "storedSha256": old, "updatedAt": "2026-01-01T00:00:00.000Z",
+                    "publishedAt": "2025-01-01T00:00:00.000Z"}),
+                true => json!({"id": A, "alt": "An editor's", "filename": "x.png",
+                    "sha256": new, "storedSha256": new,
+                    "updatedAt": "2026-01-03T00:00:00.000Z",
+                    "publishedAt": "2025-01-01T00:00:00.000Z"}),
+            };
+            let live = json!({"id": A, "alt": "Ours", "filename": "x.png", "sha256": old,
+                "storedSha256": old, "updatedAt": "2025-01-01T00:00:00.000Z",
+                "publishedAt": "2025-01-01T00:00:00.000Z"});
+            if path == "/api/access" {
+                let right = json!({"read": true, "readDrafts": true, "create": true,
+                    "update": true, "publish": true});
+                return ok(json!({"collections": {"media": right}, "globals": {}}));
+            }
+            if let Some(res) = site(&path, &schemas) {
+                return res;
+            }
+            let at = format!("/api/media/{A}");
+            match method.as_str() {
+                "PATCH" if path.starts_with(&at) => {
+                    r.store(true, Ordering::SeqCst);
+                    ok(json!({"doc": draft(true)}))
+                }
+                "POST" if path.starts_with(&format!("{at}/publish")) => {
+                    p.fetch_add(1, Ordering::SeqCst);
+                    ok(json!({"doc": draft(true)}))
+                }
+                "GET" if path.starts_with(&format!("{at}/schedule")) => {
+                    let status = axum::http::StatusCode::NOT_FOUND;
+                    (status, axum::Json(json!({"status": 404}))).into_response()
+                }
+                "GET" if path.starts_with(&at) && path.contains("draft=false") => ok(live),
+                "GET" if path.starts_with(&at) => ok(draft(r.load(Ordering::SeqCst))),
+                "GET" if path.contains(A) => page(json!([draft(r.load(Ordering::SeqCst))])),
+                _ => page(json!([])),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ran = content("push", dir.path(), port, &["--publish"], &[]).await;
+    let log = seen.lock().unwrap().join("\n");
+    assert!(
+        replaced.load(Ordering::SeqCst),
+        "{}\n{}\n{log}",
+        ran.stdout,
+        ran.stderr
+    );
+    assert_eq!(ran.code, Some(0), "{}\n{log}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        format!("! media/{A}: not published; the draft changed while pushing\n"),
+        "{}\n{log}",
+        ran.stdout
+    );
+    assert_eq!(published.load(Ordering::SeqCst), 0, "{log}");
+}
