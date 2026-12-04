@@ -401,6 +401,25 @@ async fn a_malformed_batch_is_400_before_any_rights(pool: PgPool) {
         assert_problem(&res, 400);
         assert_eq!(res.json["documents"], json!([0]));
     }
+    // A repeated `collection` or `id`, or one that isn't a string, is the body's shape.
+    for raw in [
+        format!(
+            r#"{{"documents": [{{"collection": "posts", "collection": "posts", "id": "{a}"}}]}}"#
+        ),
+        format!(r#"{{"documents": [{{"collection": "posts", "id": "{a}", "id": "{a}"}}]}}"#),
+        r#"{"documents": [{"collection": "posts", "id": 7}]}"#.to_owned(),
+    ] {
+        let res = send(&viewer, "POST", "/api/publish-batch", Some(&raw)).await;
+        assert_problem(&res, 400);
+        assert_eq!(res.json["documents"], json!(null), "{raw}");
+    }
+    // Exactly 100 passes the shape check, on to each entry's own answer.
+    let hundred: Vec<_> = (0..100)
+        .map(|_| entry(&Uuid::now_v7().to_string()))
+        .collect();
+    let res = batch(&admin, hundred).await;
+    assert_problem(&res, 404);
+    assert_eq!(res.json["documents"], json!([0]));
     assert!(live(&admin, &a).await.is_none());
 }
 
@@ -675,5 +694,4 @@ async fn an_entry_past_the_cap_answers_as_a_single_publish(pool: PgPool) {
         };
         assert_eq!((&path, &s.1), (&b.0, &b.1));
     }
-    eprintln!("past the cap: code {}", one.json["code"]);
 }

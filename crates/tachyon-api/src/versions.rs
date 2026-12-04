@@ -394,6 +394,8 @@ fn at_most_a_batch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Entry>,
 
 /// What a batch of no documents, or of more than `MAX_BATCH`, is told.
 const WRONG_SIZE: &str = "`documents` must name 1 to 100 documents";
+// `WRONG_SIZE` spells the cap out; this keeps the two from drifting apart.
+const _: () = assert!(MAX_BATCH == 100);
 
 /// One document of a batch. The rest of it stays raw until its draft is locked, so a bad
 /// key in it is refused only where a single publish would refuse it: after the rights.
