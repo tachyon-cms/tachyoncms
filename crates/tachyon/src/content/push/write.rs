@@ -295,14 +295,33 @@ pub async fn run(
         .iter()
         .map(|(n, _)| inputs[*n].file.as_path())
         .collect();
-    let failed_files: HashMap<(String, Uuid), String> = (named.into_iter())
+    let mut failed_files: HashMap<(String, Uuid), String> = (named.into_iter())
         .filter(|(_, f)| !written.contains(Path::new(f)))
         .collect();
-    let missing = check_ids(client, site, &links, &known_ids, &failed_files).await?;
+    let missing = check_ids(client, site, &links, &known_ids).await?;
+    // A file failing here fails whatever links to it: a link to one says so.
+    for ((n, _), m) in jobs.iter().zip(&missing) {
+        let input = &inputs[*n];
+        if let (false, Some(id)) = (m.is_empty(), input.id) {
+            let file = input.file.to_string_lossy().into_owned();
+            failed_files.insert((input.collection.clone(), id), file);
+        }
+    }
     let mut unlinked = HashSet::new();
-    for ((n, _), why) in jobs.iter().zip(missing) {
+    for ((n, _), m) in jobs.iter().zip(missing) {
+        let file = inputs[*n].file.to_string_lossy().into_owned();
+        let mut why: Vec<String> = Vec::new();
+        for (f, c, id) in m {
+            let line = match failed_files.get(&(c.clone(), id)).filter(|to| **to != file) {
+                Some(to) => format!("{f}: {} wasn't written: its file failed", q(to)),
+                None => format!("{f}: no document {id} in {c} here"),
+            };
+            if !why.contains(&line) {
+                why.push(line);
+            }
+        }
         if !why.is_empty() {
-            out.fail(&inputs[*n].file.to_string_lossy(), &why);
+            out.fail(&file, &why);
             lost.extend(key(&inputs[*n]));
             unlinked.insert(*n);
         }

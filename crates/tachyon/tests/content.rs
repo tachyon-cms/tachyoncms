@@ -5450,6 +5450,42 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// A link by id to a file that fails the same check (its own link names nothing here)
+    /// says that file failed, not that the document isn't here.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_link_by_id_to_a_file_failing_the_same_check_says_so(pool: PgPool) {
+        let (port, admin, key) = linked_pages(pool.clone(), Default::default()).await;
+        let (a, b, nowhere) = (
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f99",
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f9a",
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f9b",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "parts/a.json",
+            &json!({"id": a, "slug": "a", "next": b}).to_string(),
+        );
+        put(
+            dir.path(),
+            "parts/b.json",
+            &json!({"id": b, "slug": "b", "next": nowhere}).to_string(),
+        );
+        for extra in [&["--dry-run"][..], &[]] {
+            let run = push(port, &key, dir.path(), extra).await;
+            assert_eq!(run.code, Some(1), "{run:?}");
+            assert_eq!(
+                run.stderr,
+                format!(
+                    "✗ parts/a.json: next: `parts/b.json` wasn't written: its file failed\n\
+                     ✗ parts/b.json: next: no document {nowhere} in parts here\n"
+                ),
+                "{run:?}"
+            );
+        }
+        admin.close().await;
+    }
+
     /// A cycle by id is made without its links, which are PATCHed after: a key that can
     /// create but not update stops before any write (spec D13).
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
