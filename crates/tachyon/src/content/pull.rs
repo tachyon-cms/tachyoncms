@@ -687,7 +687,7 @@ async fn pull_file(
 
 /// Downloads `path` to `rel` under `dir` through a temp file, as [`write_file`] writes, and
 /// writes `json` as its sidecar `side`. The file is renamed into place only when every byte
-/// came, no more than `filesize` (1 GiB without one), they hash to `hash` where the document
+/// came, exactly `filesize` of them (at most 1 GiB without one), they hash to `hash` where the document
 /// gives one (spec s5), and the sidecar is ready beside it: a new file never sits beside an
 /// old sidecar describing other bytes. Returns the file's metadata and how the sidecar went.
 async fn fetch(
@@ -717,10 +717,20 @@ async fn fetch(
             return Err(at(rel, format!("the server sent {why}")));
         }
     };
+    let len = (file.metadata().await)
+        .map_err(|e| at(rel, format!("couldn't read it back: {e}")))?
+        .len();
     drop(file);
     if hash.is_some_and(|h| !h.eq_ignore_ascii_case(&got)) {
         let why = "the server sent a different file than the document describes";
         return Err(at(rel, why.into()));
+    }
+    // `filesize` is the stored object's length on every upload: with no hash, a body cut
+    // short and cleanly is caught here.
+    if let Some(n) = filesize.filter(|n| *n != len) {
+        let why =
+            format!("the server sent {len} bytes, not the {n} its document gives as its filesize");
+        return Err(at(rel, why));
     }
     let (sidecar, mut f) = Temp::open(dir, side).map_err(|w| at(side, w))?;
     f.write_all(json)

@@ -980,6 +980,46 @@ async fn a_file_past_its_filesize_is_cut_and_deleted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_short_download_with_no_hash_fails_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    let schemas = media();
+    // Stored before the server kept hashes: only `filesize` says what came.
+    let unhashed = |id: &str, name: &str, size: usize| {
+        let mut doc = upload_doc(id, name, b"");
+        doc["filesize"] = json!(size);
+        doc["sha256"] = Value::Null;
+        doc["storedSha256"] = Value::Null;
+        doc
+    };
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        match path {
+            "/api/media/file/short.png" | "/api/media/file/whole.png" => "bytes".into_response(),
+            _ => page(json!([
+                unhashed(A, "short.png", 500),
+                unhashed(B, "whole.png", 5)
+            ])),
+        }
+    })
+    .await;
+
+    let ran = pull(&out, port, &["--files"]).await;
+
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        "✗ media/short.png: the server sent 5 bytes, not the 500 its document gives as its filesize\n"
+    );
+    assert_eq!(
+        files_under(&out),
+        ["media/whole.png", "media/whole.png.json"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_filename_two_documents_share_is_downloaded_by_id() {
     let root = tempfile::tempdir().unwrap();
     let out = root.path().join("site");
