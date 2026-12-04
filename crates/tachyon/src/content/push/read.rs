@@ -489,6 +489,30 @@ pub(super) fn walk(
                     v => one(v, at),
                 }
             }
+            // Options are in the schema: checked here, so a dry run catches what the server
+            // would refuse, in its words. A null clears the field.
+            (FieldKind::Select { options, .. } | FieldKind::Radio { options }, v)
+                if !v.is_null() =>
+            {
+                let listed = |x: &Value| {
+                    x.as_str()
+                        .is_some_and(|s| options.iter().any(|o| o.value() == s))
+                };
+                let list = options
+                    .iter()
+                    .map(|o| o.value())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                match f.kind {
+                    FieldKind::Select { multiple: true, .. } => {
+                        if !v.as_array().is_some_and(|xs| xs.iter().all(listed)) {
+                            errors.push(format!("{at}: expected a list of: {list}"));
+                        }
+                    }
+                    _ if !listed(v) => errors.push(format!("{at}: expected one of: {list}")),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -1448,6 +1472,42 @@ pub(super) mod tests {
         assert_eq!(
             input.fields["content"]["value"],
             "See\n[intro](doc:posts/intro).\n"
+        );
+    }
+
+    /// A value the schema's options don't list fails before any request, dry run or not,
+    /// in the server's words; a null clears it, and nested ones are checked too.
+    #[test]
+    fn select_and_radio_values_are_checked_against_their_options() {
+        let features = json!({"slug": "features", "fields": [
+            {"name": "stage", "type": "select", "options": ["today", "headed"]},
+            {"name": "tags", "type": "select", "multiple": true,
+                "options": [{"label": "A", "value": "a"}, "b"]},
+            {"name": "tone", "type": "radio", "options": ["warm", "cool"]},
+            {"name": "rows", "type": "array", "fields": [
+                {"name": "stage", "type": "select", "options": ["today"]},
+            ]},
+        ]});
+        let site = Site {
+            collections: BTreeMap::from([(
+                "features".to_owned(),
+                remote(features, json!({"read": true})),
+            )]),
+            globals: BTreeMap::new(),
+            allow_id_on_create: false,
+        };
+        let read = |src: &str| read_document(&site, "features", Path::new("features/a.md"), src);
+        let ok = "---\nstage: headed\ntags: [a, b]\ntone: null\nrows:\n  - stage: today\n---\n";
+        assert!(read(ok).is_ok(), "{:?}", read(ok));
+        let bad = "---\nstage: soon\ntags: [a, c]\ntone: 3\nrows:\n  - stage: later\n---\n";
+        assert_eq!(
+            read(bad).unwrap_err(),
+            [
+                "stage: expected one of: today, headed",
+                "tags: expected a list of: a, b",
+                "tone: expected one of: warm, cool",
+                "rows.0.stage: expected one of: today",
+            ]
         );
     }
 
