@@ -247,7 +247,7 @@ pub async fn run(
     // A file that won't be written uploads nothing, and needs no right to.
     wants.retain(|w| jobs.iter().any(|(n, _)| *n == w.input));
     if dry_run {
-        forecast(&inputs, &wants, &uploads, &mut out);
+        forecast(site, &inputs, &wants, &uploads, &mut out);
     }
     plan_uploads(site, &inputs, &wants, &mut plan);
     preflight(site, &plan, publish)?;

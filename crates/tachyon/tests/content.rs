@@ -5814,6 +5814,47 @@ mod image {
             admin.close().await;
         }
 
+        /// A new upload whose sidecar has an id this server won't take says so, as a new
+        /// document does (spec D5 step 3).
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_new_upload_says_the_server_gave_it_a_new_id(pool: PgPool) {
+            let (port, admin, key) = images(pool.clone()).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            let was = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f7b";
+            put(
+                dir.path(),
+                "media/x.png.json",
+                &format!(r#"{{"id": "{was}", "alt": "X"}}"#),
+            );
+            let size = format!("{} bytes", png().len());
+            let run = push(port, &key, dir.path(), &["--dry-run"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            assert_eq!(
+                run.lines()[0],
+                format!(
+                    "+ upload media/x.png → media ({size}; this server doesn't take ids on create)"
+                ),
+                "{run:?}"
+            );
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_ne!(id, was);
+            assert_eq!(
+                run.lines()[0],
+                format!(
+                    "+ upload media/x.png → media ({size}; new id {id}; this server doesn't take ids on create)"
+                ),
+                "{run:?}"
+            );
+            admin.close().await;
+        }
+
+        /// A sidecar's link is written once what it names is (spec D6): after the upload.
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
         async fn a_sidecar_linking_a_new_document_links_it_after_the_upload(pool: PgPool) {
             let (port, admin, key) = images(pool.clone()).await;

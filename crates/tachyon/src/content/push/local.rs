@@ -158,7 +158,14 @@ pub(super) async fn upload(
         match (uploads.resolve(client, site, &w.target, &w.rel, w.sidecar, &data, false)).await {
             Ok(got) => {
                 w.got = Some(got);
-                say(w, uploads, &mut said, out, own(inputs, w));
+                say(
+                    w,
+                    uploads,
+                    &mut said,
+                    out,
+                    own(inputs, w),
+                    site.allow_id_on_create,
+                );
             }
             Err(Why::File(why)) => failed.entry(w.input).or_default().push(about(l, &why)),
             Err(Why::Stop(f)) => return Err(f),
@@ -172,12 +179,25 @@ pub(super) async fn upload(
 }
 
 /// What a dry run would upload: a line per file, as `upload` says it.
-pub(super) fn forecast(inputs: &[Input], wants: &[Want], uploads: &Uploads, out: &mut Out) {
+pub(super) fn forecast(
+    site: &Site,
+    inputs: &[Input],
+    wants: &[Want],
+    uploads: &Uploads,
+    out: &mut Out,
+) {
     let mut said = HashSet::new();
     let mut order: Vec<&Want> = wants.iter().collect();
     order.sort_by_key(|w| !own(inputs, w));
     for w in order {
-        say(w, uploads, &mut said, out, own(inputs, w));
+        say(
+            w,
+            uploads,
+            &mut said,
+            out,
+            own(inputs, w),
+            site.allow_id_on_create,
+        );
     }
 }
 
@@ -260,7 +280,16 @@ pub(super) fn plan_uploads(site: &Site, inputs: &[Input], wants: &[Want], plan: 
 
 /// The line for `w`'s file, once per file: `+ upload`, `~ replace` or `=`. An upload
 /// folder's file (`own`) found as it is says nothing here: its document's line says it.
-fn say(w: &Want, uploads: &Uploads, said: &mut HashSet<ImageKey>, out: &mut Out, own: bool) {
+/// A new upload whose sidecar has an id the server won't take (`takes_ids` off) says so,
+/// as a new document does (spec D5 step 3).
+fn say(
+    w: &Want,
+    uploads: &Uploads,
+    said: &mut HashSet<ImageKey>,
+    out: &mut Out,
+    own: bool,
+    takes_ids: bool,
+) {
     let Some((id, how)) = w.got else { return };
     if !said.insert(image_key(&w.target, id, uploads.hash_of(&w.rel))) {
         return;
@@ -276,7 +305,12 @@ fn say(w: &Want, uploads: &Uploads, said: &mut HashSet<ImageKey>, out: &mut Out,
     match how {
         Outcome::Uploaded => {
             out.uploaded += 1;
-            out.line(&format!("+ upload {rel} → {t} ({size})"));
+            let new_id = match (w.sidecar.is_some() && !takes_ids, id.is_nil()) {
+                (false, _) => String::new(),
+                (true, true) => "; this server doesn't take ids on create".into(),
+                (true, false) => format!("; new id {id}; this server doesn't take ids on create"),
+            };
+            out.line(&format!("+ upload {rel} → {t} ({size}{new_id})"));
         }
         Outcome::Replaced => {
             out.uploaded += 1;
