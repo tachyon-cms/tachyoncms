@@ -2929,7 +2929,8 @@ mod publish {
         let run = push(port, &key, dir.path(), &["--publish"]).await;
         assert_eq!(run.code, Some(2), "{run:?}");
         assert_eq!(
-            run.stderr, "notes: this key can't update; give it notes:write (or *:write)\n",
+            run.stderr,
+            "notes: this key can't update: its role or the collection's access rules don't let it\n",
             "{run:?}"
         );
         assert_eq!(writes(&pool).await, before);
@@ -5486,8 +5487,9 @@ mod round_trip {
         let before = writes(&pool).await;
         let run = push(port, &key, dir.path(), &[]).await;
         assert_eq!(run.code, Some(2), "{run:?}");
-        assert!(
-            run.stderr.contains("loops: this key can't update"),
+        assert_eq!(
+            run.stderr,
+            "loops: this key can't update: its role or the collection's access rules don't let it\n",
             "{run:?}"
         );
         assert_eq!(writes(&pool).await, before, "{run:?}");
@@ -6644,7 +6646,7 @@ mod image {
             let before = writes(&pool).await;
             let run = push(port, &key, dir.path(), &[]).await;
             assert_eq!(run.code, Some(2), "{run:?}");
-            let line = "media: this key can't update; give it media:write (or *:write)";
+            let line = "media: this key can't update: its role or the collection's access rules don't let it";
             assert!(run.stderr.contains(line), "{run:?}");
             assert!(!run.stdout.contains("+ upload"), "{run:?}");
             assert_eq!(writes(&pool).await, before, "{run:?}");

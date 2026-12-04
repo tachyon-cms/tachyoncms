@@ -131,13 +131,28 @@ pub fn preflight(site: &Site, plan: &Plan, publish: bool) -> Result<(), Fatal> {
         }
     }
     // `/api/access` says only that a right is missing, not whether the key's scopes or the
-    // owner's role or a rule refused it, so the advice is always the scope.
+    // owner's role or a rule refused it. Only `write` gives create, update and delete, so a
+    // key with one of those has the scope: then it's the role or a rule. Otherwise the
+    // advice is the scope.
+    let scoped = |c: &str| {
+        let r = site.collections.get(c).or_else(|| site.globals.get(c));
+        r.is_some_and(|r| {
+            ["create", "update", "delete"]
+                .iter()
+                .any(|k| r.access[*k] == true || r.access[*k] == "conditional")
+        })
+    };
     let mut lines = missing.into_iter().map(|(c, (rights, scopes))| {
         let rights = match rights.split_last() {
             Some((last, [])) => last.to_string(),
             Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
             None => String::new(),
         };
+        if scopes == ["write"] && scoped(c) {
+            return format!(
+                "{c}: this key can't {rights}: its role or the collection's access rules don't let it"
+            );
+        }
         let some = |c: &str| {
             scopes
                 .iter()
@@ -227,10 +242,11 @@ mod tests {
         let Err(Fatal(why)) = preflight(&site, &plan(&["notes"], &["authors"]), false) else {
             panic!("an unreadable link target passed");
         };
-        // `authors` was printed; `notes` is the last line.
+        // `authors` was printed; `notes` is the last line. It may update, so it has
+        // `notes:write`: what refuses the create is its role or a rule.
         assert_eq!(
             why,
-            "notes: this key can't create; give it notes:write (or *:write)"
+            "notes: this key can't create: its role or the collection's access rules don't let it"
         );
     }
 }
