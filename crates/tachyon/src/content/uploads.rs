@@ -2,11 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
 use tachyon_core::normalize_date_time;
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 use super::push::{Why, find};
@@ -35,11 +39,27 @@ enum Found {
     New,
 }
 
+/// A file as push hashed it: what's uploaded must be these bytes.
+#[derive(Debug, Clone, PartialEq)]
+struct Hashed {
+    /// SHA-256, in hex.
+    hash: String,
+    len: u64,
+    /// Device and inode, and the modification time, as it was read.
+    at: (u64, u64, Option<SystemTime>),
+}
+
+impl Hashed {
+    fn at(meta: &std::fs::Metadata) -> (u64, u64, Option<SystemTime>) {
+        (meta.dev(), meta.ino(), meta.modified().ok())
+    }
+}
+
 /// The run's uploads: each file hashed once, looked up once and uploaded once.
 pub struct Uploads {
     dir: PathBuf,
-    /// Each file's SHA-256 (hex) and size, by path under `dir`.
-    hashed: HashMap<PathBuf, (String, u64)>,
+    /// Each file as it was hashed, by path under `dir`.
+    hashed: HashMap<PathBuf, Hashed>,
     /// What the lookup found, by collection and path.
     found: HashMap<(String, PathBuf), Found>,
     /// What's written, by collection and path: its id and how, or why it failed.
@@ -96,7 +116,7 @@ impl Uploads {
 
     /// The size of `file` (under the push folder), once it's hashed.
     pub fn size(&self, file: &Path) -> u64 {
-        self.hashed.get(file).map_or(0, |(_, n)| *n)
+        self.hashed.get(file).map_or(0, |h| h.len)
     }
 
     /// The upload in `target` for `file` (a path under the push folder, checked by
@@ -125,7 +145,7 @@ impl Uploads {
         let r = (site.collections.get(target))
             .filter(|r| r.schema.upload.is_some())
             .ok_or_else(|| format!("{target} isn't an upload collection this key can see"))?;
-        let (hash, _) = self.hash(r, target, file)?;
+        let hash = self.hash(r, target, file)?.hash;
         let found = match self.found.get(&key) {
             Some(f) => *f,
             None => {
@@ -174,12 +194,12 @@ impl Uploads {
 
     /// `file`'s SHA-256 and size, read in pieces: never more than `r`'s cap, checked from
     /// its metadata first.
-    fn hash(&mut self, r: &Remote, target: &str, file: &Path) -> Result<(String, u64), String> {
+    fn hash(&mut self, r: &Remote, target: &str, file: &Path) -> Result<Hashed, String> {
         let cap = cap(r);
-        if let Some((hash, n)) = self.hashed.get(file) {
-            return match *n > cap {
-                true => Err(too_big(file, *n, target, cap)),
-                false => Ok((hash.clone(), *n)),
+        if let Some(h) = self.hashed.get(file) {
+            return match h.len > cap {
+                true => Err(too_big(file, h.len, target, cap)),
+                false => Ok(h.clone()),
             };
         }
         let (f, meta) = files::open_inside(&self.dir, file)?;
@@ -203,7 +223,11 @@ impl Uploads {
         if read > cap {
             return Err(too_big(file, read, target, cap));
         }
-        let out = (hash.finish(), read);
+        let out = Hashed {
+            hash: hash.finish(),
+            len: read,
+            at: Hashed::at(&meta),
+        };
         self.hashed.insert(file.to_path_buf(), out.clone());
         Ok(out)
     }
@@ -271,17 +295,63 @@ impl Uploads {
             Ok(opened) => opened,
             Err(e) => return Ok(Err(e)),
         };
-        // shortcut: the length is the metadata's, checked against the cap when it was hashed;
-        // a file that grows since is sent as it is now, and the server's own limit holds
+        let changed = format!("{} changed since push read it; push again", file.display());
+        // Hashed by `resolve` before any send.
+        let Some(want) = self.hashed.get(file).cloned() else {
+            return Ok(Err(changed));
+        };
+        if (meta.len(), Hashed::at(&meta)) != (want.len, want.at) {
+            return Ok(Err(changed));
+        }
+        // The bytes sent are hashed again as they go: past the length hashed, short of it,
+        // or other bytes, the stream fails before the multipart ends, so the server makes
+        // nothing.
+        let failure = Arc::new(Mutex::new(None::<String>));
+        let state = (
+            tokio::fs::File::from_std(f),
+            tachyon_media::Hasher::default(),
+            0u64,
+        );
+        let (fail, len) = (failure.clone(), want.len);
+        let stream = futures_util::stream::try_unfold(state, move |(mut f, mut h, mut sent)| {
+            let (fail, changed, hash) = (fail.clone(), changed.clone(), want.hash.clone());
+            async move {
+                let bad = || {
+                    *fail.lock().unwrap_or_else(|e| e.into_inner()) = Some(changed.clone());
+                    std::io::Error::other(changed.clone())
+                };
+                let mut buf = vec![0; 64 << 10];
+                let n = f.read(&mut buf).await?;
+                if n == 0 {
+                    let got = std::mem::take(&mut h).finish();
+                    return match sent == len && got == hash {
+                        true => Ok(None),
+                        false => Err(bad()),
+                    };
+                }
+                sent += n as u64;
+                if sent > len {
+                    return Err(bad());
+                }
+                h.update(&buf[..n]);
+                buf.truncate(n);
+                Ok(Some((buf, (f, h, sent))))
+            }
+        });
         let name = file.file_name().unwrap_or_default().to_string_lossy();
-        let part = Part::stream_with_length(tokio::fs::File::from_std(f), meta.len())
-            .file_name(name.into_owned());
+        let body = reqwest::Body::wrap_stream(stream);
+        let part = Part::stream_with_length(body, len).file_name(name.into_owned());
+        // The file goes first: `_data` and the closing boundary only follow its last byte.
         let mut form = Form::new().part("file", part);
         if let Some(alt) = alt {
             form = form.text("_data", json!({ "alt": alt }).to_string());
         }
         let m = method.as_str().to_owned();
-        let doc = match client.send_form(method, path, form).await {
+        let sent = client.send_form(method, path, form).await;
+        if let Some(why) = failure.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Ok(Err(why));
+        }
+        let doc = match sent {
             Ok(doc) => doc,
             Err(Failure::Status { status: 422, body }) if body["errors"].is_array() => {
                 let errors = body["errors"].as_array().into_iter().flatten();
@@ -327,6 +397,100 @@ fn too_big(file: &Path, n: u64, target: &str, cap: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::content::{load_site, support};
+
+    async fn rows(pool: &sqlx::PgPool) -> (i64, i64) {
+        let n = |q: &'static str| async move {
+            sqlx::query_scalar::<_, i64>(q)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        };
+        (
+            n("SELECT count(*) FROM documents").await,
+            n("SELECT count(*) FROM files").await,
+        )
+    }
+
+    /// Between the lookup and the upload, a file that grows, is swapped, is edited in place
+    /// (its time put back) or shrinks fails on its own: nothing is made, and the run goes on.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_file_changed_after_hashing_isnt_uploaded(pool: sqlx::PgPool) {
+        let (port, admin) = support::serve(pool.clone()).await;
+        let media = json!({"slug": "media", "upload": true,
+            "fields": [{"name": "alt", "type": "text"}]});
+        support::apply_schema(&admin, media).await;
+        let key = support::key(&admin, &["*:write"]).await;
+        let base = client::server_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let client = client::connect(base, &key).unwrap();
+        let site = load_site(&client, client.first_contact().await.unwrap())
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let before = rows(&pool).await;
+        let mut uploads = Uploads::new(dir.path());
+        type Change = fn(&Path);
+        let cases: [(&str, Change); 4] = [
+            ("grown.txt", |p| {
+                let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+                std::io::Write::write_all(&mut f, b" and more").unwrap();
+            }),
+            ("swapped.txt", |p| {
+                let other = p.with_extension("new");
+                std::fs::write(&other, b"other bytes, same size?").unwrap();
+                std::fs::rename(&other, p).unwrap();
+            }),
+            ("edited.txt", |p| {
+                let was = std::fs::metadata(p).unwrap().modified().unwrap();
+                let mut bytes = std::fs::read(p).unwrap();
+                bytes[0] ^= 1;
+                std::fs::write(p, &bytes).unwrap();
+                let f = std::fs::File::options().write(true).open(p).unwrap();
+                f.set_modified(was).unwrap();
+            }),
+            ("shrunk.txt", |p| {
+                let f = std::fs::File::options().write(true).open(p).unwrap();
+                f.set_len(3).unwrap();
+            }),
+        ];
+        for (name, change) in cases {
+            std::fs::write(dir.path().join(name), format!("the bytes of {name}")).unwrap();
+            let file = Path::new(name);
+            let planned = uploads.resolve(&client, &site, "media", file, None, None, true);
+            assert_eq!(
+                planned.await.ok(),
+                Some((Uuid::nil(), Outcome::Uploaded)),
+                "{name}"
+            );
+            change(&dir.path().join(name));
+            match uploads
+                .resolve(&client, &site, "media", file, None, None, false)
+                .await
+            {
+                Err(Why::File(why)) => assert_eq!(
+                    why,
+                    format!("{name} changed since push read it; push again"),
+                    "{name}"
+                ),
+                Err(Why::Stop(Fatal(why))) => panic!("{name}: stopped: {why}"),
+                Ok(got) => panic!("{name}: uploaded {got:?}"),
+            }
+            assert_eq!(rows(&pool).await, before, "{name}");
+        }
+        // The run goes on: an unchanged file uploads.
+        std::fs::write(dir.path().join("kept.txt"), "kept").unwrap();
+        let file = Path::new("kept.txt");
+        assert!(
+            uploads
+                .resolve(&client, &site, "media", file, None, None, true)
+                .await
+                .is_ok()
+        );
+        let got = uploads.resolve(&client, &site, "media", file, None, None, false);
+        assert_eq!(got.await.ok().map(|g| g.1), Some(Outcome::Uploaded));
+        assert_eq!(rows(&pool).await, (before.0 + 1, before.1 + 1));
+        admin.close().await;
+    }
 
     #[test]
     fn sizes_read_as_a_line_says_them() {

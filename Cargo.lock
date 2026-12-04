@@ -3355,6 +3355,7 @@ dependencies = [
  "axum",
  "clap",
  "figment",
+ "futures-util",
  "image",
  "reqwest",
  "serde",
