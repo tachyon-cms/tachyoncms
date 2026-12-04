@@ -240,7 +240,22 @@ fn check(
             Err(e) => errors.push(format!("{}: {e}", l.place)),
         }
     }
-    if errors.is_empty() {
+    // Each image's span must be the image, or the Markdown sent would be cut wrong.
+    for l in &input.locals {
+        let Spot::Image(span) = &l.spot else { continue };
+        let found = markdown_at(&input.fields, &l.at)
+            .and_then(|src| src.get(span.clone()))
+            .is_some_and(|image| image.starts_with("!["));
+        debug_assert!(found, "{}: {span:?}", l.place);
+        if !found {
+            errors.push(format!(
+                "{}: {}: push couldn't find this image in the Markdown; please report it",
+                l.place,
+                q(&l.path)
+            ));
+        }
+    }
+    if errors.is_empty() && !picked.is_empty() {
         // Read again with each image in the target chosen for it: the reader checked the
         // field's first.
         let mut copy = input.clone();
@@ -271,6 +286,17 @@ fn check(
         true => Ok(picked),
         false => Err(errors),
     }
+}
+
+/// The Markdown of the rich text field at `at` in `fields`, as read.
+fn markdown_at<'a>(fields: &'a Map<String, Value>, at: &str) -> Option<&'a str> {
+    let (head, rest) = at.split_once('.').unwrap_or((at, ""));
+    let v = fields.get(head)?;
+    let v = match rest {
+        "" => v,
+        rest => v.pointer(&format!("/{}", rest.replace('.', "/")))?,
+    };
+    v["value"].as_str()
 }
 
 /// `a`, `a or b`, `a, b or c`.
@@ -340,6 +366,9 @@ fn place(inputs: &mut [Input], wants: &[Want]) {
             .or_insert_with(|| v["value"].as_str().unwrap_or_default().to_owned());
         let mut out = src.clone();
         edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        // shortcut: a multi-line image becomes one line, so the server's line numbers after
+        // it shift; keep its line breaks if errors there confuse
+        // `check` made sure each span is its image.
         for (span, to) in edits {
             if out.get(span.clone()).is_some() {
                 out.replace_range(span, &to);
