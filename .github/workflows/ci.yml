@@ -72,6 +72,9 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgres://tachyon:tachyon@localhost:5432/tachyon
+      # Most tests wait on Postgres, not the CPU: three times the runner's 4 cores runs the
+      # suite in about a third of the time.
+      RUST_TEST_THREADS: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,7 +87,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y nasm
       # A hung test fails the step with its log, which names it ("has been running for
       # over 60 seconds"), instead of running on until the job is lost with every log.
-      # The suite takes 20 to 37 minutes, building included. The runner's timeout (uutils)
+      # The suite takes about 10 minutes, building included. The runner's timeout (uutils)
       # exits 137 when the limit is reached, which reads like the out-of-memory killer, so
       # the step says which it was.
       - run: |
