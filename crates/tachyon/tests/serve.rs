@@ -235,3 +235,45 @@ async fn a_stored_token_in_a_preview_url_is_warned_of_at_startup(pool: sqlx::PgP
                    Preview hands its token by postMessage";
     assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
 }
+
+/// `tachyon <args>` against the test database `pool` names, run in `dir`, with no
+/// `RUST_LOG`: its exit, stdout and stderr.
+fn tachyon(pool: &sqlx::PgPool, dir: &std::path::Path, args: &[&str]) -> (bool, String, String) {
+    let db = pool.connect_options().get_database().unwrap().to_owned();
+    let mut url = url::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
+    url.set_path(&db);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tachyon"));
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("TACHYON_") || k == "RUST_LOG" {
+            cmd.env_remove(k);
+        }
+    }
+    let out = cmd
+        .args(args)
+        .current_dir(dir)
+        .env("TACHYON_DATABASE_URL", url.as_str())
+        .output()
+        .unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (out.status.success(), text(&out.stdout), text(&out.stderr))
+}
+
+/// Postgres's notices (`relation "_sqlx_migrations" already exists, skipping`) are the
+/// database talking to itself: a schema command run again prints only its own output.
+/// A real error still says so.
+#[sqlx::test(migrations = false)]
+async fn schema_apply_prints_no_postgres_notices(pool: sqlx::PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let schema =
+        r#"{"collections": [{"slug": "posts", "fields": [{"name": "title", "type": "text"}]}]}"#;
+    std::fs::write(dir.path().join("schema.json"), schema).unwrap();
+    let apply = ["schema", "apply", "schema.json", "--yes"];
+    let (ok, _, stderr) = tachyon(&pool, dir.path(), &apply);
+    assert!(ok, "{stderr}");
+    let (ok, stdout, stderr) = tachyon(&pool, dir.path(), &apply);
+    assert!(ok, "{stdout}{stderr}");
+    assert_eq!(stderr, "", "{stdout}");
+    std::fs::write(dir.path().join("schema.json"), "{").unwrap();
+    let (ok, _, stderr) = tachyon(&pool, dir.path(), &apply);
+    assert!(!ok && !stderr.is_empty(), "{stderr}");
+}
