@@ -192,6 +192,10 @@ impl Known {
 
     /// The upload a file in folder `from` names by `path`, found as push finds it.
     fn named(&self, from: &Path, path: &str) -> Option<(String, Uuid)> {
+        // Nothing pulled: no folder to look in.
+        if self.by_file.is_empty() {
+            return None;
+        }
         let (rel, ..) = files::open_local(&self.dir, from, path).ok()?;
         self.by_file.get(&rel).cloned()
     }
@@ -578,6 +582,12 @@ fn write_and_check(
     // id, an image's destination `media:<collection>/<id>`.
     let mut images: BTreeMap<&str, Vec<(std::ops::Range<usize>, String)>> = BTreeMap::new();
     for l in &back.locals {
+        if l.spot == Spot::Link {
+            return Err(format!(
+                "a link to the local file {} in {}, which push doesn't upload",
+                l.path, l.at
+            ));
+        }
         let named = known.named(from, &l.path);
         let Some((c, id)) = named.filter(|(c, _)| l.targets == [c.clone()]) else {
             return Err(format!(
@@ -822,6 +832,11 @@ mod tests {
 
     /// `shots`, an upload field and a body taking `media`, as a `.md` with `known`.
     fn shot(known: &Known) -> Result<String, String> {
+        shot_with(known, &format!("![](media:media/{ANN})"))
+    }
+
+    /// [`shot`] with a body read from `md`, its `https://a.example/` links made relative.
+    fn shot_with(known: &Known, md: &str) -> Result<String, String> {
         let schema = json!({"slug": "shots", "fields": [
             {"name": "cover", "type": "upload", "relationTo": "media"},
             {"name": "body", "type": "richText", "relationTo": ["media"],
@@ -846,7 +861,9 @@ mod tests {
             allow_id_on_create: false,
         };
         let kind = &body_field(&schema).unwrap().kind;
-        let body = richtext::from_markdown(&format!("![](media:media/{ANN})"), kind).unwrap();
+        let body = richtext::from_markdown(md, kind).unwrap();
+        let body: Value =
+            serde_json::from_str(&(body.to_string()).replace("https://a.example/", "./")).unwrap();
         let draft = json!({"cover": ANN.to_string(), "body": body});
         let Value::Object(draft) = draft else {
             unreachable!()
@@ -891,6 +908,16 @@ mod tests {
             md.contains(&format!("\ncover: media:media/{ANN}\n")),
             "{md}"
         );
+    }
+
+    /// The server refuses a relative link, so none is stored; one that was is lost to
+    /// Markdown before its path is judged, and never called an upload.
+    #[test]
+    fn a_stored_link_to_a_local_file_isnt_called_an_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = format!("![](media:media/{ANN})\n\n[the brochure](https://a.example/b.pdf)");
+        let why = shot_with(&with_upload(dir.path()), &md).unwrap_err();
+        assert_eq!(why, "a difference at content.1.content.0 in body");
     }
 
     #[test]
