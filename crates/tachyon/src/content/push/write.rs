@@ -321,16 +321,10 @@ pub async fn run(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let mut plan = Plan::of(site, docs, &settled);
-    // A create linking by id one the run makes may close a cycle, whose links are PATCHed
-    // after the create.
-    for (n, links) in &by_id {
-        if !links.is_empty()
-            && jobs
-                .iter()
-                .any(|(m, j)| m == n && matches!(j, Job::Doc(Matched::Create { .. })))
-        {
-            plan.updates.insert(inputs[*n].collection.clone());
-        }
+    // A create on a cycle through a link by id is made without its links, which are
+    // PATCHed after: that needs update. A chain is made in order and needs nothing.
+    for n in by_id_cycles(&inputs, &jobs, &by_id, key) {
+        plan.updates.insert(inputs[n].collection.clone());
     }
     // A file that won't be written uploads nothing, and needs no right to.
     wants.retain(|w| jobs.iter().any(|(n, _)| *n == w.input));
@@ -1959,6 +1953,61 @@ impl Writer<'_> {
             }
         }
     }
+}
+
+/// The creates among `jobs` that link by id (`by_id`) and are on a cycle of links between
+/// creates; links by slug count too, by `key`. Those that can't be on one are trimmed
+/// first, so a long chain costs a pass or two.
+fn by_id_cycles(
+    inputs: &[Input],
+    jobs: &[(usize, Job)],
+    by_id: &Waits,
+    key: impl Fn(&Input) -> Option<Key>,
+) -> Vec<usize> {
+    let creates: HashMap<Key, usize> = (jobs.iter())
+        .filter(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })))
+        .filter_map(|(n, _)| Some((key(&inputs[*n])?, *n)))
+        .collect();
+    let mut left: HashSet<usize> = (jobs.iter())
+        .filter(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })))
+        .map(|(n, _)| *n)
+        .collect();
+    let to = |n: usize| -> Vec<usize> {
+        let by_slug = inputs[n].refs.iter();
+        let by_slug = by_slug.filter_map(|r| creates.get(&(r.collection.clone(), r.slug.clone())));
+        let by_id = by_id.get(&n).into_iter().flatten().map(|(_, d)| d);
+        by_slug.chain(by_id).copied().filter(|d| *d != n).collect()
+    };
+    // A create linking none of those left can't be on a cycle.
+    loop {
+        let gone: Vec<usize> = (left.iter())
+            .filter(|n| !to(**n).iter().any(|d| left.contains(d)))
+            .copied()
+            .collect();
+        if gone.is_empty() {
+            break;
+        }
+        for n in gone {
+            left.remove(&n);
+        }
+    }
+    let on_cycle = |start: usize| {
+        let (mut seen, mut stack) = (HashSet::new(), to(start));
+        while let Some(n) = stack.pop() {
+            if n == start {
+                return true;
+            }
+            if left.contains(&n) && seen.insert(n) {
+                stack.extend(to(n));
+            }
+        }
+        false
+    };
+    // One whose only link on the cycle is by slug: `Plan::of` asks for it already.
+    (left.iter())
+        .filter(|n| by_id.get(n).is_some_and(|l| !l.is_empty()) && on_cycle(**n))
+        .copied()
+        .collect()
 }
 
 /// `ready` in the order it has, but each document after those it links (by slug or by id)
