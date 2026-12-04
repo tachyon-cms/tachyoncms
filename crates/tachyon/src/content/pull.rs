@@ -43,6 +43,26 @@ pub struct PullArgs {
     /// Pull the globals too.
     #[arg(long)]
     pub globals: bool,
+    /// The most documents one collection may have, 100 000 unless raised. Pull holds a
+    /// collection whole while it writes, and the memory it may take grows with this.
+    #[arg(long, value_name = "N", default_value_t = MAX_DOCS as u64,
+          value_parser = clap::value_parser!(u64).range(1..=100_000_000))]
+    pub max_documents: u64,
+}
+
+/// How much one collection's listing may hold: `docs` documents and `budget` bytes once
+/// parsed, the budget growing with the documents allowed past the default.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    docs: usize,
+    budget: usize,
+}
+
+impl Limits {
+    fn of(docs: usize) -> Self {
+        let budget = BUDGET.saturating_mul(docs.div_ceil(MAX_DOCS).max(1));
+        Self { docs, budget }
+    }
 }
 
 /// The prefix of pull's temp files: a dot-file, so push's walk skips a leftover.
@@ -213,6 +233,17 @@ impl<'a> Run<'a> {
         self.left(file, id, id.is_some());
     }
 
+    /// `file`, not a document, under a pulled document folder: an image a post pointed at
+    /// once. Pull writes Markdown that points at upload folders or ids, never at these, so
+    /// one it didn't write is listed. Never removed.
+    fn leftover_other(&self, file: &Path) {
+        let wrote = fs::symlink_metadata(self.dir.join(file)).is_ok_and(|m| self.claims.has(&m));
+        if !wrote {
+            let why = "nothing this pull wrote points at it; left as it is";
+            eprintln!("? {}", shown(&format!("{}: {why}", file.display())));
+        }
+    }
+
     /// The `?` line of `rel`, a file this run didn't write, by the `id` it carries: `judged`
     /// when that's the document it is.
     fn left(&self, rel: &Path, id: Option<Uuid>, judged: bool) {
@@ -372,7 +403,7 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             run.fail_collection(&format!("{slug}: {why}"));
             continue;
         }
-        let docs = match list(&client, r, slug).await {
+        let docs = match list(&client, r, slug, Limits::of(args.max_documents as usize)).await {
             Ok(docs) => docs,
             Err(Why::Stop(f)) => return Err(f),
             Err(Why::File(why)) => {
@@ -574,6 +605,9 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                         }
                         Entry::Skipped { .. } => {}
                     }
+                }
+                for file in walked.others {
+                    run.leftover_other(&file);
                 }
             }
             Err(Fatal(why)) => eprintln!(
@@ -822,24 +856,27 @@ pub type Copies = (Map<String, Value>, Option<Map<String, Value>>);
 /// the working copy (drafts where the key reads them), joined by id with the published
 /// copy. Where the collection has drafts the key can't read, the copy listed is the
 /// published one.
-pub async fn list(client: &Client, r: &Remote, slug: &str) -> Result<Vec<Copies>, Why> {
-    list_within(client, r, slug, BUDGET).await
-}
-
-/// [`list`], holding at most `budget` bytes of documents.
-async fn list_within(
+pub async fn list(
     client: &Client,
     r: &Remote,
     slug: &str,
-    budget: usize,
+    limits: Limits,
 ) -> Result<Vec<Copies>, Why> {
+    let Limits { docs, budget } = limits;
     let mut held = 0;
-    let docs = pages(client, slug, draft_param(r), &mut held, budget).await?;
+    let docs = pages(client, slug, draft_param(r), (&mut held, budget), docs).await?;
     // Joined by the id parsed, so two spellings of one id meet.
     let id = |d: &Map<String, Value>| d.get("id").and_then(Value::as_str).and_then(as_id);
     let mut published: Option<HashMap<Uuid, Map<String, Value>>> = None;
     if r.drafts {
-        let listed = pages(client, slug, "&draft=false", &mut held, budget).await?;
+        let listed = pages(
+            client,
+            slug,
+            "&draft=false",
+            (&mut held, budget),
+            limits.docs,
+        )
+        .await?;
         let by_id = listed.into_iter().filter_map(|d| Some((id(&d)?, d)));
         published = Some(by_id.collect());
     }
@@ -890,13 +927,13 @@ fn hold(held: &mut usize, n: usize, budget: usize, slug: &str) -> Result<(), Why
 }
 
 /// Every page of `api/<slug>` with `draft` (spec D10, M12), each answer's [`weight`] added
-/// to `held`, which may not pass `budget`.
+/// to `held`, which may not pass `budget`; at most `max` documents.
 async fn pages(
     client: &Client,
     slug: &str,
     draft: &str,
-    held: &mut usize,
-    budget: usize,
+    (held, budget): (&mut usize, usize),
+    max: usize,
 ) -> Result<Vec<Map<String, Value>>, Why> {
     let seg = client::segment(slug).map_err(|Fatal(why)| Why::File(why))?;
     let (mut out, mut limit, mut after) = (Vec::new(), PAGE, None::<String>);
@@ -922,7 +959,7 @@ async fn pages(
             return Err(format!("GET /api/{slug} answered without docs").into());
         };
         let more = v.get("hasNextPage") == Some(&Value::Bool(true));
-        // Empty pages, each with a new cursor, would page forever under the 100 000 cap.
+        // Empty pages, each with a new cursor, would page forever under the cap.
         if docs.is_empty() && more {
             return Err(format!("GET /api/{slug} answered an empty page with a next page").into());
         }
@@ -936,10 +973,12 @@ async fn pages(
                 }
             }
         }
-        if out.len() > MAX_DOCS {
+        if out.len() > max {
             return Err(format!(
-                "{slug} has more than 100 000 documents, more than pull takes from one \
-                 collection; name the others with --collection to pull without it"
+                "{slug} has more than {} documents, more than pull takes from one \
+                 collection; raise --max-documents, or name the others with --collection to \
+                 pull without it",
+                thousands(max)
             )
             .into());
         }
@@ -955,6 +994,19 @@ async fn pages(
         }
         after = Some(next.to_owned());
     }
+}
+
+/// `n` with a space between each three digits, as `100 000`.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Global `slug`'s copies, or `None` when there's nothing stored to pull.
@@ -1529,7 +1581,10 @@ mod tests {
             }
         })
         .await;
-        let got = list(&client, &remote(), "posts").await.ok().unwrap();
+        let got = list(&client, &remote(), "posts", Limits::of(MAX_DOCS))
+            .await
+            .ok()
+            .unwrap();
         assert_eq!(got.len(), 26);
         assert_eq!(
             *seen.lock().unwrap(),
@@ -1550,7 +1605,8 @@ mod tests {
                 .into_response()
         })
         .await;
-        let Err(Why::File(why)) = list(&client, &remote(), "posts").await else {
+        let Err(Why::File(why)) = list(&client, &remote(), "posts", Limits::of(MAX_DOCS)).await
+        else {
             panic!("a repeated cursor was paged");
         };
         assert_eq!(why, "GET /api/posts answered the same nextCursor twice");
@@ -1569,7 +1625,7 @@ mod tests {
         let r = remote();
         let listed = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            list(&client, &r, "posts"),
+            list(&client, &r, "posts", Limits::of(MAX_DOCS)),
         );
         let Ok(Err(Why::File(why))) = listed.await else {
             panic!("empty pages were paged");
@@ -1578,6 +1634,39 @@ mod tests {
             why,
             "GET /api/posts answered an empty page with a next page"
         );
+    }
+
+    #[tokio::test]
+    async fn max_documents_moves_the_cap_and_the_memory_with_it() {
+        let serve = || {
+            let page = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            listing(move |_| {
+                use axum::response::IntoResponse;
+                let n = page.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(json!({"docs": docs(100, n * 100), "hasNextPage": n < 2,
+                    "nextCursor": n.to_string()}))
+                .into_response()
+            })
+        };
+        let (client, _) = serve().await;
+        let Err(Why::File(why)) = list(&client, &remote(), "posts", Limits::of(250)).await else {
+            panic!("more than 250 documents were listed");
+        };
+        assert!(
+            why.starts_with("posts has more than 250 documents"),
+            "{why}"
+        );
+        let (client, _) = serve().await;
+        let got = list(&client, &remote(), "posts", Limits::of(300)).await;
+        assert_eq!(got.ok().unwrap().len(), 300);
+
+        assert_eq!(Limits::of(1).budget, BUDGET);
+        assert_eq!(Limits::of(MAX_DOCS).budget, BUDGET);
+        assert_eq!(Limits::of(MAX_DOCS + 1).budget, 2 * BUDGET);
+        assert_eq!(Limits::of(1_000_000).budget, 10 * BUDGET);
+        assert_eq!(thousands(100_000), "100 000");
+        assert_eq!(thousands(1_234_567), "1 234 567");
+        assert_eq!(thousands(999), "999");
     }
 
     #[tokio::test]
@@ -1591,13 +1680,14 @@ mod tests {
             .into_response()
         })
         .await;
-        let Err(Why::File(why)) = list(&client, &remote(), "posts").await else {
+        let Err(Why::File(why)) = list(&client, &remote(), "posts", Limits::of(MAX_DOCS)).await
+        else {
             panic!("more than 100 000 documents were listed");
         };
         assert_eq!(
             why,
             "posts has more than 100 000 documents, more than pull takes from one collection; \
-             name the others with --collection to pull without it"
+             raise --max-documents, or name the others with --collection to pull without it"
         );
     }
 
@@ -1614,7 +1704,17 @@ mod tests {
             .into_response()
         })
         .await;
-        let Err(Why::File(why)) = list_within(&client, &remote(), "posts", 1 << 20).await else {
+        let Err(Why::File(why)) = list(
+            &client,
+            &remote(),
+            "posts",
+            Limits {
+                docs: MAX_DOCS,
+                budget: 1 << 20,
+            },
+        )
+        .await
+        else {
             panic!("the budget was passed");
         };
         assert_eq!(
@@ -1624,7 +1724,14 @@ mod tests {
         );
         // Under the budget, the same listing is pulled whole.
         let r = remote();
-        assert_eq!(list(&client, &r, "posts").await.ok().unwrap().len(), 2);
+        assert_eq!(
+            list(&client, &r, "posts", Limits::of(MAX_DOCS))
+                .await
+                .ok()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -1638,7 +1745,17 @@ mod tests {
             .into_response()
         })
         .await;
-        let Err(Why::File(why)) = list_within(&client, &remote(), "posts", 1 << 20).await else {
+        let Err(Why::File(why)) = list(
+            &client,
+            &remote(),
+            "posts",
+            Limits {
+                docs: MAX_DOCS,
+                budget: 1 << 20,
+            },
+        )
+        .await
+        else {
             panic!("the parsed answer was weighed by its wire size");
         };
         assert!(
@@ -1661,7 +1778,17 @@ mod tests {
             drafts: false,
             access: json!({"read": true}),
         };
-        let Err(Why::File(why)) = list_within(&client, &r, "posts", 1 << 20).await else {
+        let Err(Why::File(why)) = list(
+            &client,
+            &r,
+            "posts",
+            Limits {
+                docs: MAX_DOCS,
+                budget: 1 << 20,
+            },
+        )
+        .await
+        else {
             panic!("the published copy, a clone, wasn't counted");
         };
         assert!(
@@ -1690,7 +1817,10 @@ mod tests {
             drafts: true,
             access: json!({"read": true}),
         };
-        let got = list(&client, &r, "posts").await.ok().unwrap();
+        let got = list(&client, &r, "posts", Limits::of(MAX_DOCS))
+            .await
+            .ok()
+            .unwrap();
         assert_eq!(got.len(), 1);
         assert!(got[0].1.is_some(), "the published copy wasn't joined");
     }
@@ -1705,6 +1835,7 @@ mod tests {
             files: true,
             collections: vec![],
             globals: false,
+            max_documents: MAX_DOCS as u64,
         };
         let Err(Fatal(why)) = rt.block_on(run(&args)) else {
             panic!("ran without a server");
