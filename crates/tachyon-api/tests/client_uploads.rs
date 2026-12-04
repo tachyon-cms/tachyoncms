@@ -469,21 +469,24 @@ async fn client_upload_is_verified_after_put(pool: PgPool) {
                "fields": [{"name": "alt", "type": "text", "required": true}]}),
     )
     .await;
-    // Given up before the answer: its row is gone and its cleanup is due, so a crash now
-    // couldn't leave anything behind, and what the client put is deleted already.
+    // Given up before the answer: its row is deleted, with no cleanup left queued, and what
+    // the client put is deleted already. Nothing waits on a worker.
     let gone = async |instructions: &Value| {
         let name = instructions["file"]["filename"].as_str().unwrap();
-        let (state, due): (String, bool) = sqlx::query_as(
-            "SELECT f.state, EXISTS (SELECT 1 FROM jobs j WHERE j.kind = $2 AND j.state = 'queued'
-                                     AND j.payload->>'file' = f.id::text AND j.run_at <= now())
-             FROM files f WHERE f.filename = $1",
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM files WHERE filename = $1")
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "{name}: row deleted");
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind = $1 AND state = 'queued' AND payload ? 'file'",
         )
-        .bind(name)
         .bind(CLEANUP)
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!((state.as_str(), due), ("gone", true), "{name}");
+        assert_eq!(queued, 0, "{name}: no cleanup left");
         let staging = signed_key(instructions["request"]["url"].as_str().unwrap());
         assert!(!d.bucket.join(&staging).exists(), "{name}: staging deleted");
         staging
@@ -1424,8 +1427,8 @@ async fn refusals_after_the_claim_give_it_up(pool: PgPool) {
     .await;
     let amy = as_role(&pool, &d, "amy@example.com", "author").await;
     let image = png(2, 2);
-    // A file refused before it's stored is gone, for its cleanup; one refused after is
-    // deleted outright, its row with it.
+    // A file refused, before it's stored or after, is deleted outright, its row with it:
+    // nothing waits on a worker.
     let state = async |res: &Res| -> String {
         sqlx::query_scalar("SELECT state FROM files WHERE staging_key = $1")
             .bind(signed_key(res.json["request"]["url"].as_str().unwrap()))
@@ -1438,7 +1441,7 @@ async fn refusals_after_the_claim_give_it_up(pool: PgPool) {
     let file = put_to(&d.bucket, &res.json, &image);
     let refused = call(&amy, "POST", "/api/media", json!({"file": file})).await;
     assert_problem(&refused, 403);
-    assert_eq!(state(&res).await, "gone");
+    assert_eq!(state(&res).await, "deleted");
 
     // A 409: the collection's fields change while the update is between its read and write.
     let res = instructions(&app, "media", "b.png", "image/png", image.len() as u64).await;
@@ -2086,7 +2089,10 @@ async fn a_signing_failure_is_unavailable(pool: PgPool) {
         .into_iter()
         .map(|(_, state, _)| state)
         .collect();
-    assert_eq!(states, ["gone"], "the reserved file is given up");
+    assert!(
+        states.is_empty(),
+        "the reserved file is given up: {states:?}"
+    );
 
     let res = upload(&app, "POST", "/api/images", Some(&png(4, 4)), "m.png", None).await;
     assert_eq!(res.status, 201, "{}", res.json);
@@ -2442,15 +2448,5 @@ async fn a_claimed_upload_with_a_taken_id_is_given_up(pool: PgPool) {
         "that id is taken; leave `id` out to get a new one"
     );
     let rows = file_states(&pool, "media").await;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].1, "gone", "{rows:?}");
-    let queued: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM jobs WHERE kind = $1 AND state = 'queued' AND payload->>'file' = $2",
-    )
-    .bind(CLEANUP)
-    .bind(rows[0].0.to_string())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(queued, 1);
+    assert!(rows.is_empty(), "given up, row and all: {rows:?}");
 }
