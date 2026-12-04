@@ -73,6 +73,10 @@ pub(super) enum Job {
 /// Collection and slug: how files link documents.
 pub(super) type Key = (String, String);
 
+/// Each file's links by id to a document the run makes with that id: the top-level field
+/// holding the link, and the file that makes it.
+pub(super) type Waits = HashMap<usize, Vec<(String, usize)>>;
+
 /// Pushes what `walked` found under `dir`: reads each file, matches it, resolves its links,
 /// compares it, then writes in rounds (spec D5, D6): each round writes every file whose
 /// links all exist by then, updates first (renames before the rest), then creates. A cycle
@@ -138,6 +142,13 @@ pub async fn run(
         }
     }
 
+    // Every file's own id: a link by id to one that fails before any write says so.
+    let named: HashMap<(String, Uuid), String> = (inputs.iter())
+        .filter_map(|i: &Input| {
+            let file = i.file.to_string_lossy().into_owned();
+            Some(((i.collection.clone(), i.id?), file))
+        })
+        .collect();
     let mut uploads = Uploads::new(dir);
     let (mut inputs, mut wants) =
         prepare(client, site, dir, inputs, upload_to, &mut uploads, &mut out).await?;
@@ -223,6 +234,25 @@ pub async fn run(
             }
         }
     }
+    // A file made with its own id (spec D5 step 3) is linked by it, as a JSON pull writes
+    // links: a file linking one, in a link field or rich text, waits for it (D6). An upload
+    // folder's file is uploaded before any write, so nothing waits for it.
+    let made_as: HashMap<(&str, Uuid), usize> = (jobs.iter())
+        .filter(|(n, j)| {
+            matches!(j, Job::Doc(Matched::Create { send_id: true, .. })) && inputs[*n].own.is_none()
+        })
+        .filter_map(|(n, _)| Some(((inputs[*n].collection.as_str(), inputs[*n].id?), *n)))
+        .collect();
+    // Each file's links to those: the top-level field holding it, and the file it waits on.
+    let by_id: Waits = (jobs.iter())
+        .map(|(n, _)| {
+            let to = id_links(site, &inputs[*n]).filter_map(|(f, c, id)| {
+                let to = made_as.get(&(c.as_str(), id)).copied();
+                to.filter(|d| d != n).map(|d| (f, d))
+            });
+            (*n, to.collect())
+        })
+        .collect();
     // What this run made (with its id, unless a dry run), and what it couldn't.
     let mut done: HashSet<Key> = HashSet::new();
     let mut lost: HashSet<Key> = known
@@ -231,6 +261,72 @@ pub async fn run(
         .cloned()
         .chain(dead)
         .collect();
+
+    // A link by id must name a document here, or one this run makes with that id: a JSON
+    // pull pushed to a server that doesn't take ids names the other server's (spec I5).
+    // Checked before any write, the dry run's too, so both say the same.
+    let mut known_ids: HashSet<(String, Uuid)> = (made_as.keys())
+        .map(|(c, id)| (c.to_string(), *id))
+        .collect();
+    for (n, j) in &jobs {
+        let input = &inputs[*n];
+        match j {
+            Job::Doc(Matched::Existing { id, .. }) => {
+                known_ids.insert((input.collection.clone(), *id));
+            }
+            // A new upload keeps its sidecar's id where the server takes ids (spec D5).
+            Job::Doc(Matched::Create { .. }) if input.own.is_some() && site.allow_id_on_create => {
+                known_ids.extend(input.id.map(|id| (input.collection.clone(), id)));
+            }
+            _ => {}
+        }
+    }
+    known_ids.extend((ids.iter()).filter_map(|((c, _), id)| Some((c.clone(), id.parse().ok()?))));
+    known_ids.extend(
+        wants
+            .iter()
+            .filter_map(|w| Some((w.target.clone(), w.got?.0))),
+    );
+    let links: Vec<Vec<(String, String, Uuid)>> = (jobs.iter())
+        .map(|(n, _)| id_links(site, &inputs[*n]).collect())
+        .collect();
+    // Files not written: those that failed before now.
+    let written: HashSet<&Path> = jobs
+        .iter()
+        .map(|(n, _)| inputs[*n].file.as_path())
+        .collect();
+    let mut failed_files: HashMap<(String, Uuid), String> = (named.into_iter())
+        .filter(|(_, f)| !written.contains(Path::new(f)))
+        .collect();
+    let missing = check_ids(client, site, &links, &known_ids).await?;
+    // A file failing here fails whatever links to it: a link to one says so.
+    for ((n, _), m) in jobs.iter().zip(&missing) {
+        let input = &inputs[*n];
+        if let (false, Some(id)) = (m.is_empty(), input.id) {
+            let file = input.file.to_string_lossy().into_owned();
+            failed_files.insert((input.collection.clone(), id), file);
+        }
+    }
+    let mut unlinked = HashSet::new();
+    for ((n, _), m) in jobs.iter().zip(missing) {
+        let file = inputs[*n].file.to_string_lossy().into_owned();
+        let mut why: Vec<String> = Vec::new();
+        for (f, c, id) in m {
+            let line = match failed_files.get(&(c.clone(), id)).filter(|to| **to != file) {
+                Some(to) => format!("{f}: {} wasn't written: its file failed", q(to)),
+                None => format!("{f}: no document {id} in {c} here"),
+            };
+            if !why.contains(&line) {
+                why.push(line);
+            }
+        }
+        if !why.is_empty() {
+            out.fail(&file, &why);
+            lost.extend(key(&inputs[*n]));
+            unlinked.insert(*n);
+        }
+    }
+    jobs.retain(|(n, _)| !unlinked.contains(n));
 
     // Before the first write; each document compared as the writer will (spec D13).
     let docs = jobs.iter().filter_map(|(n, j)| match j {
@@ -244,28 +340,36 @@ pub async fn run(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let mut plan = Plan::of(site, docs, &settled);
+    // A create on a cycle through a link by id is made without its links, which are
+    // PATCHed after: that needs update. A chain is made in order and needs nothing.
+    for n in by_id_cycles(&inputs, &jobs, &by_id, key) {
+        plan.updates.insert(inputs[n].collection.clone());
+    }
     // A file that won't be written uploads nothing, and needs no right to.
     wants.retain(|w| jobs.iter().any(|(n, _)| *n == w.input));
     if dry_run {
-        forecast(&inputs, &wants, &uploads, &mut out);
+        forecast(site, &inputs, &wants, &uploads, &mut out);
     }
-    plan_uploads(site, &inputs, &wants, &mut plan);
+    plan_uploads(site, &inputs, &wants, &by_id, &mut plan);
     preflight(site, &plan, publish)?;
 
     // The files go up just before the documents that use them; a file that fails fails
     // those documents.
+    let mut dropped = HashSet::new();
     if !dry_run && !wants.is_empty() {
         let failed = upload(
             client,
             site,
             &mut inputs,
             &mut wants,
+            &by_id,
             &mut uploads,
             &mut out,
         )
         .await?;
         jobs.retain(|(n, _)| !failed.contains(n));
         lost.extend(failed.iter().filter_map(|n| key(&inputs[*n])));
+        dropped = failed;
     }
 
     let (images, linked) = images(&inputs, &wants, &uploads);
@@ -282,54 +386,77 @@ pub async fn run(
         images,
         linked,
         live: HashMap::new(),
+        went_live: HashMap::new(),
     };
+    // The files the run made, and those that failed: what a link by id waits for.
+    let (mut made_n, mut failed_n): (HashSet<usize>, HashSet<usize>) = Default::default();
+    failed_n.extend(dropped);
+    failed_n.extend(unlinked);
     while !jobs.is_empty() {
         // A file linking a document that couldn't be made, or by a slug that names two,
-        // fails.
-        jobs.retain(|(n, job)| {
-            let input = &inputs[*n];
-            // Made without its links, which wait for this one: the next push adds them.
-            let left = match job {
-                Job::Links { id, .. } => format!(
-                    "; {} is on the server without its links, and the next push adds them",
-                    name(input, id)
-                ),
-                Job::Doc(_) => String::new(),
-            };
-            // A slug whose rename failed is still held.
-            let held = match (job, key(input).and_then(|k| freeing.get(&k))) {
-                (Job::Doc(Matched::Create { .. }), Some((to, file, id))) if lost.contains(to) => {
-                    Some(held(input, id, file))
-                }
-                _ => None,
-            };
-            let gone: Vec<String> = held
-                .into_iter()
-                .chain(input.refs.iter().filter_map(|r| {
-                    let k = (r.collection.clone(), r.slug.clone());
-                    let named = q(&format!("{}/{}", r.collection, r.slug));
-                    match (twice.get(&k), lost.contains(&k)) {
-                        (Some(why), _) => Some(format!("{}: {why}", r.at)),
-                        (None, true) => Some(format!(
-                            "{}: {named} wasn't written: its file failed{left}",
-                            r.at
-                        )),
-                        (None, false) => None,
+        // fails; and so does one linking that file, however far down the chain: until a
+        // pass drops nothing more.
+        let mut before = usize::MAX;
+        while jobs.len() < before {
+            before = jobs.len();
+            jobs.retain(|(n, job)| {
+                let input = &inputs[*n];
+                // Made without its links, which wait for this one: the next push adds them.
+                let left = match job {
+                    Job::Links { id, .. } => format!(
+                        "; {} is on the server without its links, and the next push adds them",
+                        name(input, id)
+                    ),
+                    Job::Doc(_) => String::new(),
+                };
+                // A slug whose rename failed is still held.
+                let held = match (job, key(input).and_then(|k| freeing.get(&k))) {
+                    (Job::Doc(Matched::Create { .. }), Some((to, file, id)))
+                        if lost.contains(to) =>
+                    {
+                        Some(held(input, id, file))
                     }
-                }))
-                .collect();
-            if gone.is_empty() {
-                return true;
-            }
-            w.out.fail(&input.file.to_string_lossy(), &gone);
-            if let Some(k) = key(input) {
-                lost.insert(k);
-            }
-            false
-        });
+                    _ => None,
+                };
+                let gone: Vec<String> = held
+                    .into_iter()
+                    .chain(input.refs.iter().filter_map(|r| {
+                        let k = (r.collection.clone(), r.slug.clone());
+                        let named = q(&format!("{}/{}", r.collection, r.slug));
+                        match (twice.get(&k), lost.contains(&k)) {
+                            (Some(why), _) => Some(format!("{}: {why}", r.at)),
+                            (None, true) => Some(format!(
+                                "{}: {named} wasn't written: its file failed{left}",
+                                r.at
+                            )),
+                            (None, false) => None,
+                        }
+                    }))
+                    .chain(by_id.get(n).into_iter().flatten().filter_map(|(at, d)| {
+                        let named = q(&name(&inputs[*d], ""));
+                        (failed_n.contains(d))
+                            .then(|| format!("{at}: {named} wasn't written: its file failed{left}"))
+                    }))
+                    .collect();
+                if gone.is_empty() {
+                    return true;
+                }
+                w.out.fail(&input.file.to_string_lossy(), &gone);
+                if let Some(k) = key(input) {
+                    lost.insert(k);
+                }
+                failed_n.insert(*n);
+                false
+            });
+        }
         // Front matter has the renamed document's id already; rich text names it by the
         // slug the server looks up as it writes. A file never waits on itself.
         // A create taking a slug a rename frees waits for the rename.
+        let pending: HashSet<usize> = (jobs.iter())
+            .filter(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })))
+            .map(|(n, _)| *n)
+            .collect();
+        let linked = |n: usize| by_id.get(&n).into_iter().flatten().map(|(_, d)| *d);
         let waits = |n: usize, job: &Job| {
             let own = key(&inputs[n]);
             let freed = match (job, own.as_ref().and_then(|k| freeing.get(k))) {
@@ -337,6 +464,7 @@ pub async fn run(
                 _ => false,
             };
             freed
+                || linked(n).any(|d| !made_n.contains(&d) && !failed_n.contains(&d))
                 || inputs[n].refs.iter().any(|r| {
                     let k = (r.collection.clone(), r.slug.clone());
                     let renamed = r.rich && renaming.contains(&k) && own != Some(k.clone());
@@ -360,6 +488,7 @@ pub async fn run(
                 let refs = inputs[n].refs.iter();
                 refs.filter_map(|r| creates.get(&(r.collection.clone(), r.slug.clone())))
                     .copied()
+                    .chain(linked(n).filter(|d| pending.contains(d)))
                     .collect()
             };
             let on_cycle = |start: usize| {
@@ -400,7 +529,7 @@ pub async fn run(
         // Updates first, renames before the rest (so a slug they free is free for a
         // create), then creates, then the links a cycle left out.
         // Uploads before all: they're published before what links them (spec D13, R3).
-        ready.sort_by_key(|(n, j)| match j {
+        let rank = |(n, j): &(usize, Job)| match j {
             _ if inputs[*n].own.is_some() => -1,
             Job::Doc(Matched::Existing { stored, .. }) => {
                 if renames(w.site, &inputs[*n], stored) {
@@ -411,7 +540,20 @@ pub async fn run(
             }
             Job::Doc(_) => 2,
             Job::Links { .. } => 3,
-        });
+        };
+        ready.sort_by_key(rank);
+        // With `--publish`, a document goes before an update that links it, so that one's
+        // publish doesn't link a draft (spec D13, n5). Renames and the rest are one rank
+        // here: only creates need renames first. A cycle's order is arbitrary.
+        if publish {
+            let ranks: Vec<i8> = (ready.iter())
+                .map(|j| match rank(j) {
+                    0 => 1,
+                    r => r,
+                })
+                .collect();
+            ready = linked_first(site, &inputs, ready, &ranks);
+        }
         for (n, job) in ready {
             let input = &mut inputs[n];
             place(input, w.ids);
@@ -484,9 +626,13 @@ pub async fn run(
                 }
                 Job::Doc(Matched::Create { send_id, said }) => {
                     match w.create(input, send_id, said, cycle && !dry_run).await? {
-                        Made::Failed => lost.extend(k),
+                        Made::Failed => {
+                            lost.extend(k);
+                            failed_n.insert(n);
+                        }
                         Made::Whole(doc) => {
                             done.extend(k);
+                            made_n.insert(n);
                             let (id, at) = (doc["id"].as_str(), doc["updatedAt"].as_str());
                             let (id, at) = (id.unwrap_or_default(), at.unwrap_or_default());
                             w.restore(input, id, &Map::new(), true).await?;
@@ -495,6 +641,7 @@ pub async fn run(
                         }
                         Made::Without { id, fields, said } => {
                             done.extend(k);
+                            made_n.insert(n);
                             let diff = None;
                             jobs.push((
                                 n,
@@ -687,6 +834,9 @@ pub(super) struct Writer<'a> {
     linked: HashMap<PathBuf, Vec<ImageKey>>,
     /// Whether each upload has a published copy, once known.
     live: HashMap<ImageKey, bool>,
+    /// A dry run's documents, by collection and slug and by collection and id: whether
+    /// each has a published copy once the run has published it.
+    went_live: HashMap<Key, bool>,
 }
 
 impl Writer<'_> {
@@ -800,6 +950,8 @@ impl Writer<'_> {
         let mut body = input.fields.clone();
         let mut left_out = Vec::new();
         if link_free {
+            // A link by id inside a group or a list, too.
+            let by_id: HashSet<String> = (id_links(self.site, input).map(|(f, ..)| f)).collect();
             let fields = r.schema.data();
             body.retain(|k, _| {
                 let link = fields.iter().find(|f| &f.name == k).is_some_and(|f| {
@@ -809,7 +961,8 @@ impl Writer<'_> {
                             | FieldKind::Relationship { .. }
                             | FieldKind::Upload { .. }
                     )
-                }) || input.refs.iter().any(|r| r.at.split('.').next() == Some(k));
+                }) || input.refs.iter().any(|r| r.at.split('.').next() == Some(k))
+                    || by_id.contains(k);
                 if link {
                     left_out.push(k.clone());
                 }
@@ -1093,7 +1246,16 @@ impl Writer<'_> {
             Some(skip) => Some(skip),
             None if self.dry_run => {
                 let only = (only.as_slice(), replace);
-                self.forecast(input, &c, id, created, draft, only).await?
+                match self.forecast(input, &c, id, created, draft, only).await? {
+                    Some(Published::Done) => {
+                        let by_slug = (input.refs.iter())
+                            .map(|r| (r.at.clone(), r.collection.clone(), r.slug.clone()));
+                        let by_id =
+                            id_links(self.site, input).map(|(f, c, id)| (f, c, id.to_string()));
+                        Some(self.held_by_links(by_slug.chain(by_id).collect()).await?)
+                    }
+                    other => other,
+                }
             }
             None => self.check(input, &c, id, created, draft, written).await?,
         };
@@ -1111,6 +1273,8 @@ impl Writer<'_> {
             let live = done == Published::Done || !published_at.is_null();
             self.live.insert(own, live);
         }
+        let live = matches!(done, Published::Done | Published::Same) || !published_at.is_null();
+        self.went(input, &id.to_string(), live);
         let how = if self.dry_run { " (forecast)" } else { "" };
         self.report(input, &name, done, how);
         Ok(())
@@ -1425,6 +1589,68 @@ impl Writer<'_> {
         ))
     }
 
+    /// A dry run's record of whether `input`'s document `id` has a published copy once the
+    /// run has published it, by slug and by id: a dry run's create, which has the nil id,
+    /// also by the file's id where the server takes it (the create sends it).
+    fn went(&mut self, input: &Input, id: &str, live: bool) {
+        if !self.dry_run {
+            return;
+        }
+        // Only a create has no id here; a document matched by slug keeps its own.
+        let create = id.parse::<Uuid>().is_ok_and(|id| id.is_nil());
+        let own = input.id.filter(|_| create && self.site.allow_id_on_create);
+        let names = (input.slug.iter().cloned())
+            .chain([id.to_owned()])
+            .chain(own.map(|i| i.to_string()));
+        for name in names.collect::<Vec<_>>() {
+            self.went_live
+                .insert((input.collection.clone(), name), live);
+        }
+    }
+
+    /// A dry run's forecast of the server's rule on links (n5): `Done`, unless one of
+    /// `links` (where it is, collection, and slug or id) names a document with no published
+    /// copy once the run has published what it does.
+    /// Uploads are the gate's to judge; a server error reading one is left to the real run.
+    async fn held_by_links(
+        &mut self,
+        links: Vec<(String, String, String)>,
+    ) -> Result<Published, Fatal> {
+        let mut fields: Vec<String> = Vec::new();
+        for (at, c, name) in links {
+            let field = at.split('.').next().unwrap_or_default().to_owned();
+            let to = self.site.collections.get(&c);
+            if fields.contains(&field)
+                || !to.is_some_and(|r| r.schema.drafts() && r.schema.upload.is_none())
+            {
+                continue;
+            }
+            let key = (c.clone(), name.clone());
+            let live = match self.went_live.get(&key) {
+                Some(live) => *live,
+                None => {
+                    let id = Uuid::try_parse(&name).ok();
+                    match id.or_else(|| self.ids.get(&key).and_then(|i| i.parse().ok())) {
+                        Some(id) => !matches!(live(self.client, &c, id).await?, Ok(None)),
+                        // Not here, and not made by this run: the server would refuse it.
+                        None => false,
+                    }
+                }
+            };
+            if !live {
+                fields.push(field);
+            }
+        }
+        if fields.is_empty() {
+            return Ok(Published::Done);
+        }
+        fields.sort_unstable();
+        Ok(Published::Skipped(format!(
+            "not published; {} links to a document that isn't published",
+            self.client.their_words(&fields.join(", "))
+        )))
+    }
+
     /// A `.json` file's `_published` (spec D11): when it differs from the server's published
     /// copy of the document `id` (m9), written to the draft and published with the
     /// `updatedAt` of that write and `_published`'s keys as `onlyFields`. `back` is for a
@@ -1456,6 +1682,8 @@ impl Writer<'_> {
             },
             false => None,
         };
+        // Live as it is, unless the restore below is forecast.
+        self.went(input, &uuid.to_string(), live.is_some());
         let r = self.remote(input);
         let ids = &*self.ids;
         let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
@@ -1514,8 +1742,19 @@ impl Writer<'_> {
             }
         }
         if self.dry_run {
-            self.out
-                .line(&format!("^ publish {name} (_published, forecast)"));
+            // `_published` links by id; what goes live is all of it (spec D11, n5).
+            let fields = &self.remote(input).schema.fields;
+            let links = (tachyon_core::validate::relations(fields, published).into_iter())
+                .map(|l| (l.path, l.relation_to, l.id.to_string()))
+                .collect();
+            match self.held_by_links(links).await? {
+                Published::Done => {
+                    self.out
+                        .line(&format!("^ publish {name} (_published, forecast)"));
+                    self.went(input, &uuid.to_string(), true);
+                }
+                held => self.report(input, &name, held, ""),
+            }
             // As the real run leaves it, groups merged as the server merges them: for the top
             // level's line to compare with.
             let fields = self.remote(input).schema.data();
@@ -1735,6 +1974,141 @@ impl Writer<'_> {
     }
 }
 
+/// The creates among `jobs` that link by id (`by_id`) and are on a cycle of links between
+/// creates; links by slug count too, by `key`. Those that can't be on one are trimmed
+/// first, so a long chain costs a pass or two.
+fn by_id_cycles(
+    inputs: &[Input],
+    jobs: &[(usize, Job)],
+    by_id: &Waits,
+    key: impl Fn(&Input) -> Option<Key>,
+) -> Vec<usize> {
+    let creates: HashMap<Key, usize> = (jobs.iter())
+        .filter(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })))
+        .filter_map(|(n, _)| Some((key(&inputs[*n])?, *n)))
+        .collect();
+    let mut left: HashSet<usize> = (jobs.iter())
+        .filter(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })))
+        .map(|(n, _)| *n)
+        .collect();
+    let to = |n: usize| -> Vec<usize> {
+        let by_slug = inputs[n].refs.iter();
+        let by_slug = by_slug.filter_map(|r| creates.get(&(r.collection.clone(), r.slug.clone())));
+        let by_id = by_id.get(&n).into_iter().flatten().map(|(_, d)| d);
+        by_slug.chain(by_id).copied().filter(|d| *d != n).collect()
+    };
+    // A create linking none of those left can't be on a cycle.
+    loop {
+        let gone: Vec<usize> = (left.iter())
+            .filter(|n| !to(**n).iter().any(|d| left.contains(d)))
+            .copied()
+            .collect();
+        if gone.is_empty() {
+            break;
+        }
+        for n in gone {
+            left.remove(&n);
+        }
+    }
+    let on_cycle = |start: usize| {
+        let (mut seen, mut stack) = (HashSet::new(), to(start));
+        while let Some(n) = stack.pop() {
+            if n == start {
+                return true;
+            }
+            if left.contains(&n) && seen.insert(n) {
+                stack.extend(to(n));
+            }
+        }
+        false
+    };
+    // One whose only link on the cycle is by slug: `Plan::of` asks for it already.
+    (left.iter())
+        .filter(|n| by_id.get(n).is_some_and(|l| !l.is_empty()) && on_cycle(**n))
+        .copied()
+        .collect()
+}
+
+/// `ready` in the order it has, but each document after those it links (by slug or by id)
+/// whose `ranks` are no later than its own.
+fn linked_first(
+    site: &Site,
+    inputs: &[Input],
+    ready: Vec<(usize, Job)>,
+    ranks: &[i8],
+) -> Vec<(usize, Job)> {
+    // Each job by the collection and slug, and the collection and id, that name it.
+    let mut at: HashMap<(&str, String), usize> = HashMap::new();
+    for (i, (n, job)) in ready.iter().enumerate() {
+        let input = &inputs[*n];
+        let id = match job {
+            Job::Doc(Matched::Existing { id, .. }) => Some(id.to_string()),
+            Job::Links { id, .. } => Some(id.clone()),
+            _ => input.id.map(|id| id.to_string()),
+        };
+        for name in input.slug.iter().cloned().chain(id) {
+            at.insert((input.collection.as_str(), name), i);
+        }
+    }
+    let links: Vec<Vec<usize>> = (ready.iter().enumerate())
+        .map(|(i, (n, _))| {
+            let input = &inputs[*n];
+            let by_slug = (input.refs.iter()).map(|r| (r.collection.clone(), r.slug.clone()));
+            let by_id = id_links(site, input).map(|(_, c, id)| (c, id.to_string()));
+            (by_slug.chain(by_id))
+                .filter_map(|(c, name)| at.get(&(c.as_str(), name)).copied())
+                .filter(|&d| d != i && ranks[d] <= ranks[i])
+                .collect()
+        })
+        .collect();
+    // Depth first on a stack of its own, so a long chain can't run out of stack: each
+    // entry is a job and how many of its links are seen to.
+    let (mut seen, mut order) = (vec![false; ready.len()], Vec::new());
+    for i in 0..ready.len() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let mut stack = vec![(i, 0)];
+        while let Some((j, k)) = stack.pop() {
+            match links[j].get(k) {
+                Some(&d) => {
+                    stack.push((j, k + 1));
+                    if !std::mem::replace(&mut seen[d], true) {
+                        stack.push((d, 0));
+                    }
+                }
+                None => order.push(j),
+            }
+        }
+    }
+    let mut ready: Vec<Option<(usize, Job)>> = ready.into_iter().map(Some).collect();
+    (order.into_iter())
+        .filter_map(|i| ready[i].take())
+        .collect()
+}
+
+/// What `input` links by id, as a JSON pull writes links, in its fields and its
+/// `_published`: each link's top-level field, collection and id.
+pub(super) fn id_links<'a>(
+    site: &'a Site,
+    input: &'a Input,
+) -> impl Iterator<Item = (String, String, Uuid)> + 'a {
+    let r = match input.collection.as_str() {
+        "globals" => site.globals.get(input.slug.as_deref().unwrap_or_default()),
+        c => site.collections.get(c),
+    };
+    let copies = [Some(&input.fields), input.published.as_ref()];
+    (r.into_iter())
+        .flat_map(move |r| {
+            let found = copies.into_iter().flatten();
+            found.flat_map(|f| tachyon_core::validate::relations(&r.schema.fields, f))
+        })
+        .map(|l| {
+            let field = l.path.split('.').next().unwrap_or_default().to_owned();
+            (field, l.relation_to, l.id)
+        })
+}
+
 /// How lines name the document of `input`: by slug, else by `id`.
 pub(super) fn name(input: &Input, id: &str) -> String {
     let c = &input.collection;
@@ -1890,4 +2264,54 @@ pub(super) fn extras(
         out.push("alt".into());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chain of updates each linking the next, far longer than a stack of calls would
+    /// take: each still goes after the one it links.
+    #[test]
+    fn a_long_chain_goes_linked_first_without_running_out_of_stack() {
+        const N: usize = 50_000;
+        let site = Site {
+            collections: BTreeMap::new(),
+            globals: BTreeMap::new(),
+            allow_id_on_create: false,
+        };
+        let input = |i: usize| Input {
+            collection: "parts".into(),
+            file: PathBuf::from(format!("parts/p{i}.md")),
+            id: None,
+            slug: Some(format!("p{i}")),
+            slug_from_name: true,
+            fields: Map::new(),
+            refs: (i + 1 < N)
+                .then(|| SlugRef {
+                    at: "next".into(),
+                    collection: "parts".into(),
+                    slug: format!("p{}", i + 1),
+                    line: None,
+                    rich: false,
+                })
+                .into_iter()
+                .collect(),
+            body_field: None,
+            status: None,
+            published: None,
+            locals: Vec::new(),
+            markdown: BTreeMap::new(),
+            own: None,
+        };
+        let inputs: Vec<Input> = (0..N).map(input).collect();
+        let ready = (0..N)
+            .map(|n| (n, Job::Doc(Matched::Failed(String::new()))))
+            .collect();
+        let order: Vec<usize> = linked_first(&site, &inputs, ready, &[1; N])
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(order, (0..N).rev().collect::<Vec<_>>());
+    }
 }

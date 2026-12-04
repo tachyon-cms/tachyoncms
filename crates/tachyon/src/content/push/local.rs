@@ -133,6 +133,7 @@ pub(super) async fn upload(
     site: &Site,
     inputs: &mut [Input],
     wants: &mut [Want],
+    waits: &Waits,
     uploads: &mut Uploads,
     out: &mut Out,
 ) -> Result<HashSet<usize>, Fatal> {
@@ -142,7 +143,7 @@ pub(super) async fn upload(
     let mut order: Vec<usize> = (0..wants.len()).collect();
     order.sort_by_key(|&n| !own(inputs, &wants[n]));
     for n in order {
-        let data = data(site, inputs, wants, &wants[n]);
+        let data = data(site, inputs, wants, waits, &wants[n]);
         let w = &mut wants[n];
         let l = &inputs[w.input].locals[w.local];
         // What the key can't create is refused before the file is sent, as a document's
@@ -158,7 +159,14 @@ pub(super) async fn upload(
         match (uploads.resolve(client, site, &w.target, &w.rel, w.sidecar, &data, false)).await {
             Ok(got) => {
                 w.got = Some(got);
-                say(w, uploads, &mut said, out, own(inputs, w));
+                say(
+                    w,
+                    uploads,
+                    &mut said,
+                    out,
+                    own(inputs, w),
+                    site.allow_id_on_create,
+                );
             }
             Err(Why::File(why)) => failed.entry(w.input).or_default().push(about(l, &why)),
             Err(Why::Stop(f)) => return Err(f),
@@ -172,12 +180,25 @@ pub(super) async fn upload(
 }
 
 /// What a dry run would upload: a line per file, as `upload` says it.
-pub(super) fn forecast(inputs: &[Input], wants: &[Want], uploads: &Uploads, out: &mut Out) {
+pub(super) fn forecast(
+    site: &Site,
+    inputs: &[Input],
+    wants: &[Want],
+    uploads: &Uploads,
+    out: &mut Out,
+) {
     let mut said = HashSet::new();
     let mut order: Vec<&Want> = wants.iter().collect();
     order.sort_by_key(|w| !own(inputs, w));
     for w in order {
-        say(w, uploads, &mut said, out, own(inputs, w));
+        say(
+            w,
+            uploads,
+            &mut said,
+            out,
+            own(inputs, w),
+            site.allow_id_on_create,
+        );
     }
 }
 
@@ -190,7 +211,13 @@ fn own(inputs: &[Input], w: &Want) -> bool {
 /// sidecar's fields but its links, which wait for what they name; then, where the
 /// collection has `alt` and that didn't set it, the first alt text a reference to the file
 /// gives (spec D7).
-fn data(site: &Site, inputs: &[Input], wants: &[Want], w: &Want) -> Map<String, Value> {
+fn data(
+    site: &Site,
+    inputs: &[Input],
+    wants: &[Want],
+    waits: &Waits,
+    w: &Want,
+) -> Map<String, Value> {
     let input = &inputs[w.input];
     let mut data = Map::new();
     if own(inputs, w) {
@@ -201,7 +228,9 @@ fn data(site: &Site, inputs: &[Input], wants: &[Want], w: &Want) -> Map<String, 
                 .filter(|l| l.spot != Spot::Own)
                 .map(|l| &l.at),
         );
-        let links: HashSet<&str> = links.filter_map(|at| at.split('.').next()).collect();
+        let mut links: HashSet<&str> = links.filter_map(|at| at.split('.').next()).collect();
+        let by_id = waits.get(&w.input).into_iter().flatten();
+        links.extend(by_id.map(|(f, _)| f.as_str()));
         let kept = input
             .fields
             .iter()
@@ -233,10 +262,18 @@ fn data(site: &Site, inputs: &[Input], wants: &[Want], w: &Want) -> Map<String, 
 /// the run uploads to must show the key its drafts, or the next run wouldn't find the new
 /// draft and would upload it again. An upload folder's new file with links in its sidecar
 /// is PATCHed with them after its upload, which needs update.
-pub(super) fn plan_uploads(site: &Site, inputs: &[Input], wants: &[Want], plan: &mut Plan) {
+pub(super) fn plan_uploads(
+    site: &Site,
+    inputs: &[Input],
+    wants: &[Want],
+    waits: &Waits,
+    plan: &mut Plan,
+) {
     for w in wants {
         let input = &inputs[w.input];
-        let links = !input.refs.is_empty() || input.locals.iter().any(|l| l.spot != Spot::Own);
+        let links = !input.refs.is_empty()
+            || input.locals.iter().any(|l| l.spot != Spot::Own)
+            || waits.get(&w.input).is_some_and(|v| !v.is_empty());
         if own(inputs, w) && links && w.got.is_some_and(|g| g.1 == Outcome::Uploaded) {
             plan.updates.insert(w.target.clone());
         }
@@ -260,7 +297,16 @@ pub(super) fn plan_uploads(site: &Site, inputs: &[Input], wants: &[Want], plan: 
 
 /// The line for `w`'s file, once per file: `+ upload`, `~ replace` or `=`. An upload
 /// folder's file (`own`) found as it is says nothing here: its document's line says it.
-fn say(w: &Want, uploads: &Uploads, said: &mut HashSet<ImageKey>, out: &mut Out, own: bool) {
+/// A new upload whose sidecar has an id the server won't take (`takes_ids` off) says so,
+/// as a new document does (spec D5 step 3).
+fn say(
+    w: &Want,
+    uploads: &Uploads,
+    said: &mut HashSet<ImageKey>,
+    out: &mut Out,
+    own: bool,
+    takes_ids: bool,
+) {
     let Some((id, how)) = w.got else { return };
     if !said.insert(image_key(&w.target, id, uploads.hash_of(&w.rel))) {
         return;
@@ -276,7 +322,12 @@ fn say(w: &Want, uploads: &Uploads, said: &mut HashSet<ImageKey>, out: &mut Out,
     match how {
         Outcome::Uploaded => {
             out.uploaded += 1;
-            out.line(&format!("+ upload {rel} → {t} ({size})"));
+            let new_id = match (w.sidecar.is_some() && !takes_ids, id.is_nil()) {
+                (false, _) => String::new(),
+                (true, true) => "; this server doesn't take ids on create".into(),
+                (true, false) => format!("; new id {id}; this server doesn't take ids on create"),
+            };
+            out.line(&format!("+ upload {rel} → {t} ({size}{new_id})"));
         }
         Outcome::Replaced => {
             out.uploaded += 1;

@@ -73,6 +73,8 @@ pub struct Uploads {
     planned: HashSet<(String, String)>,
     /// The `updatedAt` each upload or replacement answered with, by id.
     updated: HashMap<Uuid, String>,
+    /// Whether each collection still has a file the server hasn't hashed, once asked.
+    unhashed: HashMap<String, bool>,
 }
 
 /// Stops the run: the key can't filter `target` by its hashes (spec D8, M11).
@@ -117,6 +119,7 @@ impl Uploads {
             by_hash: HashMap::new(),
             planned: HashSet::new(),
             updated: HashMap::new(),
+            unhashed: HashMap::new(),
         }
     }
 
@@ -184,8 +187,13 @@ impl Uploads {
                 (self.send(client, Method::PATCH, &path, file, &none).await?)
                     .map(|_| (id, Outcome::Replaced))
             }
-            Found::New => match self.by_hash.get(&at_hash) {
-                Some(id) => Ok((*id, Outcome::Matched)),
+            Found::New => match self.by_hash.get(&at_hash).copied() {
+                Some(id) => Ok((id, Outcome::Matched)),
+                // Before the backfill, the file may be here under no hash: uploaded, it'd be
+                // a second copy, and the post would link that (spec D8, N6).
+                None if self.unhashed(client, r, target).await? => Err(format!(
+                    "{target} still has files the server hasn't hashed; push again once it has, or this would upload a second copy"
+                )),
                 None if dry_run => {
                     let first = self.planned.insert(at_hash);
                     return Ok(match first {
@@ -248,6 +256,29 @@ impl Uploads {
         };
         self.hashed.insert(file.to_path_buf(), out.clone());
         Ok(out)
+    }
+
+    /// Whether `target` still has a document whose file the server hasn't hashed: one GET,
+    /// drafts too where the key reads them, asked once a run.
+    async fn unhashed(&mut self, client: &Client, r: &Remote, target: &str) -> Result<bool, Why> {
+        if let Some(any) = self.unhashed.get(target) {
+            return Ok(*any);
+        }
+        let list = format!(
+            "api/{}?where[sha256][exists]=false&limit=1&depth=0{}",
+            client::segment(target)?,
+            draft_param(r)
+        );
+        let v = match client.get_json(&list).await {
+            Ok(v) => v,
+            Err(Failure::Status { status: 400, .. }) => {
+                return Err(Why::Stop(unreadable_hashes(target)));
+            }
+            Err(e) => return Err(super::push::failed(client, "GET", &list, e)),
+        };
+        let any = v["docs"].as_array().is_some_and(|d| !d.is_empty());
+        self.unhashed.insert(target.to_owned(), any);
+        Ok(any)
     }
 
     /// Looks `hash` up in `target`: by the sidecar's id first, then by either hash.
