@@ -91,8 +91,8 @@ pub fn split(src: &str) -> Result<Split<'_>, String> {
 /// Front matter for `fields`, in their order, between `---` fences. `split` and `typed`
 /// read each value back as it is here, whatever the field's kind (spec D4). A value
 /// nested deeper than `split` reads is refused, so nothing is written that can't be read.
-pub fn write(fields: &[(&str, &Value)]) -> Result<String, String> {
-    if let Some((k, _)) = fields.iter().find(|(_, v)| depth(v) >= MAX_DEPTH) {
+pub fn write(fields: &[(&str, &Value, Option<&FieldKind>)]) -> Result<String, String> {
+    if let Some((k, ..)) = fields.iter().find(|(_, v, _)| depth(v) >= MAX_DEPTH) {
         return Err(format!(
             "`{k}` is nested more than {} levels deep; front matter can't hold it",
             MAX_DEPTH - 1
@@ -102,7 +102,12 @@ pub fn write(fields: &[(&str, &Value)]) -> Result<String, String> {
         // serde-saphyr would write `{}`
         return Ok("---\n---\n".into());
     }
-    let map = Out::Map(fields.iter().map(|(k, v)| (*k, Out::Value(v))).collect());
+    let map = Out::Map(
+        fields
+            .iter()
+            .map(|(k, v, f)| (*k, Out::Value(v, *f)))
+            .collect(),
+    );
     Ok(format!("---\n{}---\n", yaml(&map)))
 }
 
@@ -115,10 +120,11 @@ fn depth(v: &Value) -> usize {
     }
 }
 
-/// What `write` serializes: values in the given key order, each string checked.
+/// What `write` serializes: values in the given key order, each string checked; each
+/// value with its field's kind, where it has one, so nested keys follow the schema.
 enum Out<'a> {
     Map(Vec<(&'a str, Out<'a>)>),
-    Value(&'a Value),
+    Value(&'a Value, Option<&'a FieldKind>),
     /// A string as serde-saphyr would write it, unchecked.
     Str(&'a str),
 }
@@ -127,16 +133,30 @@ impl serde::Serialize for Out<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
             Out::Map(map) => s.collect_map(map.iter().map(|(k, v)| (k, v))),
-            Out::Value(Value::String(t)) if !reads_back(t) => {
+            Out::Value(Value::String(t), _) if !reads_back(t) => {
                 serde_saphyr::DoubleQuoted(t).serialize(s)
             }
-            Out::Value(Value::String(t)) => s.serialize_str(t),
+            Out::Value(Value::String(t), _) => s.serialize_str(t),
             Out::Str(t) => s.serialize_str(t),
-            Out::Value(Value::Array(items)) => s.collect_seq(items.iter().map(Out::Value)),
-            Out::Value(Value::Object(map)) => {
-                s.collect_map(map.iter().map(|(k, v)| (k, Out::Value(v))))
+            // An array or blocks field's rows are each read by its kind.
+            Out::Value(Value::Array(items), kind) => {
+                let rows = kind
+                    .filter(|k| matches!(k, FieldKind::Array { .. } | FieldKind::Blocks { .. }));
+                s.collect_seq(items.iter().map(|v| Out::Value(v, rows)))
             }
-            Out::Value(v) => v.serialize(s),
+            Out::Value(Value::Object(map), kind) => {
+                match kind.and_then(|k| super::object_fields(k, map)) {
+                    Some((fields, own)) => {
+                        let fields = data_fields(fields);
+                        let entries = super::in_order(&fields, own, map).into_iter();
+                        s.collect_map(
+                            entries.map(|(k, v, f)| (k, Out::Value(v, f.map(|f| &f.kind)))),
+                        )
+                    }
+                    None => s.collect_map(map.iter().map(|(k, v)| (k, Out::Value(v, None)))),
+                }
+            }
+            Out::Value(v, _) => v.serialize(s),
         }
     }
 }
@@ -509,7 +529,7 @@ mod tests {
             "",
         ] {
             let v = json!(s);
-            let src = write(&[("x", &v)]).unwrap();
+            let src = write(&[("x", &v, None)]).unwrap();
             let front = split(&src).unwrap().front.unwrap();
             assert!(
                 matches!(&front[0].1, Fm::Scalar { quoted: true, .. }),
@@ -520,7 +540,10 @@ mod tests {
             }
         }
         assert_eq!(
-            write(&[("title", &json!("Hello world")), ("count", &json!(10))]),
+            write(&[
+                ("title", &json!("Hello world"), None),
+                ("count", &json!(10), None)
+            ]),
             Ok("---\ntitle: Hello world\ncount: 10\n---\n".into())
         );
     }
@@ -528,16 +551,16 @@ mod tests {
     #[test]
     fn write_refuses_what_split_would() {
         let nest = |n: usize| (0..n).fold(json!(1), |v, _| json!([v]));
-        let ok = write(&[("x", &nest(MAX_DEPTH - 1))]).unwrap();
+        let ok = write(&[("x", &nest(MAX_DEPTH - 1), None)]).unwrap();
         assert!(split(&ok).is_ok());
-        let e = write(&[("x", &nest(MAX_DEPTH))]).unwrap_err();
+        let e = write(&[("x", &nest(MAX_DEPTH), None)]).unwrap_err();
         assert_eq!(
             e,
             "`x` is nested more than 31 levels deep; front matter can't hold it"
         );
         let deep = json!({"a": {"b": nest(MAX_DEPTH)}});
         assert!(
-            write(&[("x", &json!(1)), ("y", &deep)])
+            write(&[("x", &json!(1), None), ("y", &deep, None)])
                 .unwrap_err()
                 .starts_with("`y`")
         );

@@ -417,10 +417,10 @@ pub(super) const ESCAPED: &str = "\\`*_[]<>~|&!";
 /// start a line that reads as structure (W1-R28).
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    for (c, escaped) in escapes(s) {
         match c {
             '\n' | '\r' => out.push_str(line_break(c)),
-            _ if ESCAPED.contains(c) => {
+            _ if escaped => {
                 out.push('\\');
                 out.push(c);
             }
@@ -428,6 +428,30 @@ fn escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Each character of `s`, and whether `escape` escapes it: each of `ESCAPED` but a run of
+/// `_` between two letters or digits (`x86_64`), which can't open or close emphasis.
+/// ASCII ones only: a non-ASCII "letter" may be a symbol, like Ⓐ, which Markdown counts as
+/// punctuation, beside which `_` can open emphasis. Nor `s`'s first or last character:
+/// `flank` may write that as an entity, which reads as punctuation.
+fn escapes(s: &str) -> impl Iterator<Item = (char, bool)> + '_ {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let (mut before, mut run) = (None, None);
+    s.char_indices().map(move |(i, c)| {
+        if c != '_' {
+            // The first character is never one a run may sit after.
+            before = (i > 0).then_some(c);
+            run = None;
+            return (c, ESCAPED.contains(c));
+        }
+        // Worked out once a run: the character after it is looked for once.
+        let bare = *run.get_or_insert_with(|| {
+            let mut after = s[i..].trim_start_matches('_').chars();
+            word(before) && word(after.next()) && after.next().is_some()
+        });
+        (c, !bare)
+    })
 }
 
 /// `\n` or `\r` as an entity, which reads back as itself.
@@ -476,10 +500,10 @@ fn destination(s: &str) -> String {
 
 /// How many bytes `escape` writes for `s`, without writing it: an upload node's alt text.
 pub fn markdown_len(s: &str) -> usize {
-    s.chars()
-        .map(|c| match c {
+    escapes(s)
+        .map(|(c, escaped)| match c {
             '\n' | '\r' => line_break(c).len(),
-            _ if ESCAPED.contains(c) => 2,
+            _ if escaped => 2,
             _ => c.len_utf8(),
         })
         .sum()
@@ -939,6 +963,7 @@ mod tests {
             "\n\n",
             &all,
             "a  &#10;b \t&#13;",
+            "x86_64 _a b_ a__b",
             "  &#10;",
             " \u{b}\u{c}",
             "&#10; end ",
@@ -1001,6 +1026,29 @@ mod tests {
                     "::cta{author=\"0199d5c4-0000-7000-8000-0000000000b2\" label=\"Go\" ",
                     "meta=\"{\\\"editor\\\":\\\"0199d5c4-0000-7000-8000-0000000000b1\\\"}\"}\n\n",
                     "::cta{label=\"New\"}"
+                )
+            );
+        });
+    }
+
+    /// An `_` between two letters or digits can't open or close emphasis, so it's written
+    /// as it is; one beside anything else, or at a text's edge, is escaped.
+    #[test]
+    fn an_underscore_inside_a_word_isnt_escaped() {
+        ctx_for(|ctx| {
+            let d = doc(json!([para(json!([
+                text("x86_64 snake_case a__b _a b_ a_ \u{24b6}_b \u{e9}_b 1_2"),
+                {"type": "text", "text": " ", "marks": [{"type": "bold"}]},
+                text("3_4 "),
+                {"type": "text", "text": "x_", "marks": [{"type": "bold"}]},
+                text("_y")
+            ]))]));
+            assert_eq!(
+                to_markdown(&d, &plain(), ctx),
+                concat!(
+                    "x86_64 snake_case a__b \\_a b\\_ a\\_ \u{24b6}\\_b \u{e9}\\_b ",
+                    // Beside a run, a text's edge may be an entity: punctuation there.
+                    "1\\_&#50;**&#32;**&#51;\\_4 **x\\_**\\_y"
                 )
             );
         });

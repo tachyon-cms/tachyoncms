@@ -272,7 +272,9 @@ fn front_matter_round_trips() {
                 (format!("f{i}"), k, v)
             })
             .collect();
-        let refs: Vec<(&str, &Value)> = fields.iter().map(|(n, _, v)| (n.as_str(), v)).collect();
+        let refs: Vec<(&str, &Value, Option<&FieldKind>)> = (fields.iter())
+            .map(|(n, k, v)| (n.as_str(), v, Some(k)))
+            .collect();
         let src = format!("{}body\n---\n", write(&refs).unwrap());
         let back = split(&src).and_then(|s| {
             if s.body != "body\n---\n" {

@@ -220,6 +220,58 @@ fn sample(dir: &Path) {
     put(dir, "globals/settings.json", r#"{"tagline": "Hi"}"#);
 }
 
+/// `+ create` lines keep one column for their files, however long a slug: the longest
+/// name the run creates sets it, and short runs keep the usual width.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn create_lines_stay_aligned_past_a_long_slug(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    sample(dir.path());
+    let long = "where-tachyoncms-is-headed-next";
+    put(
+        dir.path(),
+        &format!("posts/{long}.json"),
+        r#"{"title": "L"}"#,
+    );
+    let run = push(port, &key, dir.path(), &["--dry-run"]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let creates: Vec<&str> = (run.lines().into_iter())
+        .filter(|l| l.starts_with("+ create"))
+        .collect();
+    assert_eq!(creates.len(), 5, "{run:?}");
+    let column = |l: &str| l.find(" (").unwrap();
+    assert!(
+        creates.iter().all(|l| column(l) == column(creates[0])),
+        "{run:?}"
+    );
+    let want = format!("+ create posts/{long} (posts/{long}.json)");
+    assert!(creates.contains(&want.as_str()), "{run:?}");
+    // Short names only: the usual width.
+    std::fs::remove_file(dir.path().join(format!("posts/{long}.json"))).unwrap();
+    let run = push(port, &key, dir.path(), &["--dry-run"]).await;
+    let intro = format!("+ create {:<28} (posts/intro.json)", "posts/intro");
+    assert!(run.lines().contains(&intro.as_str()), "{run:?}");
+    // A global already saved is updated, not created: its long name widens nothing.
+    let global = "site_wide_announcement_banner";
+    support::apply_schema(
+        &admin,
+        json!({"slug": global, "kind": "global", "fields": [{"name": "text", "type": "text"}]}),
+    )
+    .await;
+    let at = format!("/api/globals/{global}");
+    let (status, res) = (admin.send(Method::PATCH, &at, Some(json!({"text": "a"})))).await;
+    assert_eq!(status, 200, "{res}");
+    put(
+        dir.path(),
+        &format!("globals/{global}.json"),
+        r#"{"text": "b"}"#,
+    );
+    let run = push(port, &key, dir.path(), &["--dry-run"]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(run.lines().contains(&intro.as_str()), "{run:?}");
+    admin.close().await;
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn push_twice_writes_nothing_the_second_time(pool: PgPool) {
     let (port, admin, key) = site(pool.clone()).await;
@@ -1669,10 +1721,21 @@ mod publish {
             live(&admin, "posts", "intro").await.unwrap()["title"],
             "Intro"
         );
+        // The summary counts the publish, which a log keeping only the last line would
+        // otherwise lose; a dry run counts its forecast.
+        let summary = "pushed 4: 0 created, 0 updated, 4 unchanged, 0 failed; 1 published";
+        let run = push(port, &key, dir.path(), &["--publish", "--dry-run"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.lines().contains(&"^ publish posts/intro (forecast)"),
+            "{run:?}"
+        );
+        assert_eq!(run.lines().last(), Some(&summary), "{run:?}");
         let run = push(port, &key, dir.path(), &["--publish"]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
         assert!(run.lines().contains(&"= posts/intro"), "{run:?}");
         assert!(run.lines().contains(&"^ publish posts/intro"), "{run:?}");
+        assert_eq!(run.lines().last(), Some(&summary), "{run:?}");
         assert_eq!(
             live(&admin, "posts", "intro").await.unwrap()["title"],
             "Start"
@@ -2279,7 +2342,7 @@ mod publish {
             [
                 "^ publish posts/a (_published, forecast)",
                 "~ update posts/a: summary, title",
-                "pushed 1: 0 created, 1 updated, 0 unchanged, 0 failed"
+                "pushed 1: 0 created, 1 updated, 0 unchanged, 0 failed; 1 published"
             ],
             "{run:?}"
         );
@@ -2294,7 +2357,7 @@ mod publish {
                 // The draft held `_published` for the publish: the top level is written back.
                 "^ publish posts/a (_published)",
                 "~ update posts/a: summary, title",
-                "pushed 1: 0 created, 1 updated, 0 unchanged, 0 failed"
+                "pushed 1: 0 created, 1 updated, 0 unchanged, 0 failed; 1 published"
             ],
             "{run:?}"
         );
@@ -3066,7 +3129,9 @@ mod publish {
         assert!(run.lines().contains(&"^ publish notes/b"), "{run:?}");
         assert_eq!(
             run.lines().last(),
-            Some(&"pushed 2: 1 created, 1 updated, 0 unchanged, 0 failed; 1 publish failed"),
+            Some(
+                &"pushed 2: 1 created, 1 updated, 0 unchanged, 0 failed; 1 published, 1 publish failed"
+            ),
             "{run:?}"
         );
         assert_eq!(live(&admin, "notes", "a").await.unwrap()["title"], "ok");
@@ -3124,7 +3189,7 @@ mod publish {
         assert_eq!(
             run.lines().last(),
             Some(
-                &"pushed 3: 0 created, 3 updated, 0 unchanged, 0 failed; 1 publish failed, 1 not published"
+                &"pushed 3: 0 created, 3 updated, 0 unchanged, 0 failed; 1 published, 1 publish failed, 1 not published"
             ),
             "{run:?}"
         );
@@ -4796,6 +4861,49 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// A group field named `id` and an array row field named `blockType` are fields, not a
+    /// row's own keys: each is written once, in JSON and Markdown, and reads back.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn nested_fields_named_like_row_keys_are_written_once(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "specs", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "meta", "type": "group", "fields": [
+                    {"name": "z", "type": "text"}, {"name": "id", "type": "text"},
+                ]},
+                {"name": "rows", "type": "array", "fields": [
+                    {"name": "label", "type": "text"}, {"name": "blockType", "type": "text"},
+                ]},
+                {"name": "body", "type": "richText"},
+            ]}),
+        )
+        .await;
+        let key = support::key(&admin, &["*:write"]).await;
+        let body = json!({"slug": "s", "meta": {"z": "z1", "id": "i1"},
+            "rows": [{"label": "l1", "blockType": "b1"}]});
+        create(&admin, "specs", body).await;
+        for extra in [&[][..], &["--markdown"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let run = pull(port, &key, dir.path(), extra).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let file = match extra.is_empty() {
+                true => "specs/s.json",
+                false => "specs/s.md",
+            };
+            let src = std::fs::read_to_string(dir.path().join(file)).unwrap();
+            for once in ["i1", "b1"] {
+                assert_eq!(src.matches(once).count(), 1, "{src}");
+            }
+            // In schema order: `z` before `id`, `label` before `blockType`.
+            assert!(src.find("z1") < src.find("i1"), "{src}");
+            assert!(src.find("l1") < src.find("b1"), "{src}");
+            nothing(&pool, port, &key, dir.path()).await;
+        }
+        admin.close().await;
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_json_draft_differing_from_published_writes_nothing(pool: PgPool) {
         let (port, admin, key) = site(pool.clone()).await;
@@ -5019,7 +5127,7 @@ mod round_trip {
         // Each note still links its own: nothing is written at all.
         let run = nothing(&pool, port, &key, dir.path()).await;
         for id in &ids {
-            assert!(run.stdout.contains(&format!("= media/{id}\n")), "{run:?}");
+            assert!(run.stdout.contains(&format!("= media/{id} (")), "{run:?}");
         }
         admin.close().await;
     }
@@ -5075,7 +5183,11 @@ mod round_trip {
                 "{run:?}"
             );
             let run = nothing(&pool, port, &key, dir.path()).await;
-            assert!(run.stdout.contains(&format!("= media/{id}\n")), "{run:?}");
+            assert!(
+                run.stdout
+                    .contains(&format!("= media/{id} (media/card.gif)\n")),
+                "{run:?}"
+            );
         }
         admin.close().await;
     }
@@ -5946,8 +6058,10 @@ mod image {
         let run = push(port, &key, dir.path(), &[]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
         assert!(
-            run.stdout
-                .contains(&format!("= media/{}\n", id.as_str().unwrap())),
+            run.stdout.contains(&format!(
+                "= media/{} (notes/img/a.png)\n",
+                id.as_str().unwrap()
+            )),
             "{run:?}"
         );
         assert!(!run.stdout.contains("+ upload"), "{run:?}");
@@ -6139,7 +6253,9 @@ mod image {
         put(dir.path(), "notes/x.md", "![](<x%0D%0A.png>)\n");
         let run = push(port, &key, dir.path(), &[]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
-        assert!(run.stdout.contains(&format!("= media/{id}\n")), "{run:?}");
+        // The line names the file it found, escaped as every name is.
+        let line = format!("= media/{id} (notes/x\\r\\n.png)\n");
+        assert!(run.stdout.contains(&line), "{run:?}");
         assert_eq!(first_node(&admin, "x").await["attrs"]["value"], id);
         admin.close().await;
     }
@@ -6343,7 +6459,11 @@ mod image {
         let before = writes(&pool).await;
         let run = push(port, &key, dir.path(), &["--collection", "notes"]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
-        assert!(run.stdout.contains(&format!("= media/{id}\n")), "{run:?}");
+        assert!(
+            run.stdout
+                .contains(&format!("= media/{id} (media/a.png)\n")),
+            "{run:?}"
+        );
         assert_eq!(writes(&pool).await, before, "{run:?}");
         admin.close().await;
     }
@@ -6657,7 +6777,7 @@ mod image {
                 run.lines()[..2],
                 [
                     format!("~ media/{id}: matched by hash").as_str(),
-                    format!("= media/{id}").as_str()
+                    format!("= media/{id} (media/x.png)").as_str()
                 ],
                 "{run:?}"
             );
@@ -6701,6 +6821,114 @@ mod image {
                 ),
                 "{run:?}"
             );
+            admin.close().await;
+        }
+
+        /// An upload folder's new file that a note also names by path: the dry run says
+        /// its upload, and counts it, as the real run does, whichever the walk reads first.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_dry_run_says_an_upload_a_note_also_names(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            // Read before `media`, as a blog is.
+            support::apply_schema(
+                &admin,
+                json!({"slug": "blog", "fields": [
+                    {"name": "slug", "type": "slug"},
+                    {"name": "cover", "type": "upload", "relationTo": "media"},
+                ]}),
+            )
+            .await;
+            let key = support::key(&admin, &["*:write"]).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(dir.path(), "media/x.png.json", r#"{"alt": "x"}"#);
+            put(dir.path(), "blog/a.md", "---\ncover: ../media/x.png\n---\n");
+            let size = format!("{} bytes", png().len());
+            let dry = push(port, &key, dir.path(), &["--dry-run"]).await;
+            assert_eq!((dry.code, dry.stderr.as_str()), (Some(0), ""), "{dry:?}");
+            let real = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((real.code, real.stderr.as_str()), (Some(0), ""), "{real:?}");
+            for run in [&dry, &real] {
+                let upload = format!("+ upload media/x.png → media ({size})");
+                assert_eq!(run.lines()[0], upload, "{run:?}");
+                let last = *run.lines().last().unwrap();
+                assert!(last.ends_with("; 1 upload"), "{run:?}");
+            }
+            admin.close().await;
+        }
+
+        /// A new upload folder file whose sidecar sets a field the key can't create is
+        /// refused before it's sent, though a post naming it is read first.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_sidecar_field_the_key_cant_create_is_refused_unsent(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            support::apply_schema(
+                &admin,
+                json!({"slug": "media", "upload": true, "fields": [
+                    {"name": "alt", "type": "text", "access": {"create": {"role": "admin"}}},
+                ]}),
+            )
+            .await;
+            support::apply_schema(
+                &admin,
+                json!({"slug": "blog", "fields": [
+                    {"name": "slug", "type": "slug"},
+                    {"name": "cover", "type": "upload", "relationTo": "media"},
+                ]}),
+            )
+            .await;
+            let key = support::user_key(&admin, "editor", &["*:write"]).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(dir.path(), "media/x.png.json", r#"{"alt": "x"}"#);
+            put(dir.path(), "blog/a.md", "---\ncover: ../media/x.png\n---\n");
+            let before = files(&pool).await;
+            // The post naming it fails with it, rather than upload it without its sidecar;
+            // the dry run says so too.
+            let post = "✗ blog/a.md: cover: `../media/x.png`: `media/x.png` wasn't uploaded: its file failed";
+            for extra in [&["--dry-run"][..], &[]] {
+                let run = push(port, &key, dir.path(), extra).await;
+                assert_eq!(run.code, Some(1), "{run:?}");
+                assert!(
+                    run.stderr
+                        .contains("✗ media/x.png: this key can't create `alt` in media"),
+                    "{run:?}"
+                );
+                assert!(run.stderr.contains(post), "{run:?}");
+                assert!(!run.stdout.contains("+ "), "{run:?}");
+            }
+            assert_eq!(files(&pool).await, before);
+            assert!(all(&admin, "media").await.is_empty());
+            admin.close().await;
+        }
+
+        /// A new image a post names, whose alt text would be set from the post, is
+        /// refused before it's sent where the key can't create `alt`, dry run too.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn an_images_alt_the_key_cant_create_is_refused_unsent(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            support::apply_schema(
+                &admin,
+                json!({"slug": "media", "upload": true, "fields": [
+                    {"name": "alt", "type": "text", "access": {"create": {"role": "admin"}}},
+                ]}),
+            )
+            .await;
+            let key = support::user_key(&admin, "editor", &["*:write"]).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "notes/a.png", &png());
+            put(dir.path(), "notes/a.md", "![A](a.png)\n");
+            let before = files(&pool).await;
+            for extra in [&["--dry-run"][..], &[]] {
+                let run = push(port, &key, dir.path(), extra).await;
+                assert_eq!(run.code, Some(1), "{run:?}");
+                let why =
+                    "✗ notes/a.md: body: line 1: `a.png`: this key can't create `alt` in media";
+                assert!(run.stderr.contains(why), "{run:?}");
+                assert!(!run.stdout.contains("+ "), "{run:?}");
+            }
+            assert_eq!(files(&pool).await, before);
+            assert!(all(&admin, "media").await.is_empty());
             admin.close().await;
         }
 
@@ -6873,7 +7101,8 @@ mod image {
             // Its alt text is the sidecar's: a post never changes it.
             assert_eq!(all(&admin, "media").await[0]["alt"], "A card");
             assert!(
-                run.lines().contains(&format!("= media/{id}").as_str()),
+                run.lines()
+                    .contains(&format!("= media/{id} (media/card.png)").as_str()),
                 "{run:?}"
             );
 
@@ -6942,7 +7171,8 @@ mod image {
             let run = push(port, &key, dir.path(), &[]).await;
             assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
             assert!(
-                run.lines().contains(&format!("= media/{id}").as_str()),
+                run.lines()
+                    .contains(&format!("= media/{id} (notes/a.png)").as_str()),
                 "{run:?}"
             );
             assert_eq!(writes(&pool).await, before, "{run:?}");
@@ -7662,9 +7892,9 @@ mod image {
             assert_eq!(
                 run.lines(),
                 [
-                    format!("= media/{id}").as_str(),
+                    format!("= media/{id} (media/card.png)").as_str(),
                     &format!("^ publish media/{id}"),
-                    "pushed 1: 0 created, 0 updated, 1 unchanged, 0 failed"
+                    "pushed 1: 0 created, 0 updated, 1 unchanged, 0 failed; 1 published"
                 ],
                 "{run:?}"
             );

@@ -68,7 +68,12 @@ pub(super) async fn prepare(
     }
     let mut failed: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let none = Map::new();
-    for w in &mut wants {
+    // An upload folder's files first, as `upload` sends them: a dry run's first path to new
+    // bytes is the one it says it uploads.
+    let mut order: Vec<usize> = (0..wants.len()).collect();
+    order.sort_by_key(|&n| !own(&kept, &wants[n]));
+    for n in order {
+        let w = &mut wants[n];
         let l = &kept[w.input].locals[w.local];
         match (uploads.resolve(client, site, &w.target, &w.rel, w.sidecar, &none, true)).await {
             Ok(got) => w.got = Some(got),
@@ -146,16 +151,6 @@ pub(super) async fn upload(
         let data = data(site, inputs, wants, waits, &wants[n]);
         let w = &mut wants[n];
         let l = &inputs[w.input].locals[w.local];
-        // What the key can't create is refused before the file is sent, as a document's
-        // create is (the server would refuse it with a 403 too).
-        if w.got.is_some_and(|g| g.1 == Outcome::Uploaded) && l.spot == Spot::Own {
-            let keys: Vec<String> = data.keys().filter(|k| *k != "id").cloned().collect();
-            let refused = refused(&site.collections[&w.target], &data, &keys, "create");
-            if !refused.is_empty() {
-                failed.entry(w.input).or_default().extend(refused);
-                continue;
-            }
-        }
         match (uploads.resolve(client, site, &w.target, &w.rel, w.sidecar, &data, false)).await {
             Ok(got) => {
                 w.got = Some(got);
@@ -177,6 +172,53 @@ pub(super) async fn upload(
         out.fail(&inputs[*n].file.to_string_lossy(), errors);
     }
     Ok(failed.into_keys().collect())
+}
+
+/// The inputs whose new upload is made with a field the key can't create: an upload
+/// folder file's sidecar fields, or the alt text a post gives an image (`data`), refused
+/// as a document's create is (the server would answer 403). Each input naming the same
+/// bytes fails with it, rather than upload them another way. Checked before anything is
+/// sent, so a dry run fails them too.
+pub(super) fn refusals(
+    site: &Site,
+    inputs: &[Input],
+    wants: &[Want],
+    waits: &Waits,
+    uploads: &Uploads,
+) -> BTreeMap<usize, Vec<String>> {
+    let mut failed: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut files: HashMap<(&str, &str), (usize, &Path)> = HashMap::new();
+    for (n, w) in wants.iter().enumerate() {
+        if !w.got.is_some_and(|g| g.1 == Outcome::Uploaded) {
+            continue;
+        }
+        let data = data(site, inputs, wants, waits, w);
+        let keys: Vec<String> = data.keys().filter(|k| *k != "id").cloned().collect();
+        let refused = refused(&site.collections[&w.target], &data, &keys, "create");
+        if !refused.is_empty() {
+            let l = &inputs[w.input].locals[w.local];
+            let errors = failed.entry(w.input).or_default();
+            errors.extend(refused.iter().map(|why| about(l, why)));
+            if let Some(hash) = uploads.hash_of(&w.rel) {
+                files.insert((&w.target, hash), (n, &w.rel));
+            }
+        }
+    }
+    for (n, w) in wants.iter().enumerate() {
+        let hash = uploads.hash_of(&w.rel).unwrap_or_default();
+        let Some((first, file)) = files.get(&(w.target.as_str(), hash)) else {
+            continue;
+        };
+        if *first != n {
+            let why = format!(
+                "{} wasn't uploaded: its file failed",
+                q(&file.to_string_lossy())
+            );
+            let l = &inputs[w.input].locals[w.local];
+            failed.entry(w.input).or_default().push(about(l, &why));
+        }
+    }
+    failed
 }
 
 /// What a dry run would upload: a line per file, as `upload` says it.
@@ -335,7 +377,8 @@ fn say(
         }
         // A dry run's second path to bytes it would upload already said.
         Outcome::Matched if id.is_nil() => {}
-        Outcome::Matched => out.line(&format!("= {t}/{id}")),
+        // Named by its file, as `+ upload` is: the id alone doesn't say which.
+        Outcome::Matched => out.line(&format!("= {t}/{id} ({rel})")),
     }
 }
 

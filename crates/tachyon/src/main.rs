@@ -85,9 +85,11 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .json()
         .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            // Postgres's NOTICEs (`... already exists, skipping`) are the database talking
+            // to itself: shown with RUST_LOG, never by default. Its warnings and errors are.
+            EnvFilter::new("info,sqlx::postgres::notice=warn")
+        }))
         .init();
 
     let cli = Cli::parse();

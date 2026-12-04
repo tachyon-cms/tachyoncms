@@ -1071,13 +1071,13 @@ pub fn to_json(
     let fields = input(schema, draft);
     let whole = published.and_then(|p| published_copy(schema, &fields, p));
     top.extend(fields);
-    let mut out = object(&top, "");
+    let mut out = object(&top, schema.data(), "");
     if let Some(whole) = whole {
         // `object` ends `\n}`: `_published` goes in before it.
         out.truncate(out.len() - 2);
         out.push_str(&format!(
             ",\n  \"_published\": {}\n}}",
-            object(&whole, "  ")
+            object(&whole, schema.data(), "  ")
         ));
     }
     out + "\n"
@@ -1108,11 +1108,13 @@ fn published_copy<'a>(
 }
 
 /// `entries` as a JSON object in their order, its lines indented by `indent`; it ends
-/// `\n<indent>}`.
-fn object(entries: &[(&str, Value)], indent: &str) -> String {
+/// `\n<indent>}`. The objects in each are written in the order of its field in `fields`.
+fn object(entries: &[(&str, Value)], fields: &[Field], indent: &str) -> String {
+    let fields = data_fields(fields);
     let mut out = String::from("{\n");
     for (i, (k, v)) in entries.iter().enumerate() {
-        let value = serde_json::to_string_pretty(v)
+        let kind = fields.iter().find(|f| f.name == *k).map(|f| &f.kind);
+        let value = serde_json::to_string_pretty(&Ordered(v, kind))
             .expect("a JSON value always serialises")
             .replace('\n', &format!("\n{indent}  "));
         let key = serde_json::to_string(k).expect("a string always serialises");
@@ -1122,6 +1124,32 @@ fn object(entries: &[(&str, Value)], indent: &str) -> String {
     out.push_str(indent);
     out.push('}');
     out
+}
+
+/// A value of a field of kind `.1`, serialized with its groups' and rows' keys in schema
+/// order (`in_order`).
+struct Ordered<'a>(&'a Value, Option<&'a FieldKind>);
+
+impl serde::Serialize for Ordered<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let rows = self
+            .1
+            .filter(|k| matches!(k, FieldKind::Array { .. } | FieldKind::Blocks { .. }));
+        match self.0 {
+            Value::Array(items) if rows.is_some() => {
+                s.collect_seq(items.iter().map(|v| Ordered(v, rows)))
+            }
+            Value::Object(o) => match self.1.and_then(|k| super::object_fields(k, o)) {
+                Some((fields, own)) => {
+                    let fields = data_fields(fields);
+                    let entries = super::in_order(&fields, own, o).into_iter();
+                    s.collect_map(entries.map(|(k, v, f)| (k, Ordered(v, f.map(|f| &f.kind)))))
+                }
+                None => self.0.serialize(s),
+            },
+            v => v.serialize(s),
+        }
+    }
 }
 
 /// Writes `bytes` to `rel` under `dir` (spec D14): each folder made under `dir` and checked
@@ -1268,18 +1296,22 @@ mod tests {
         let notes = schema(json!({"slug": "notes", "fields": [
             {"name": "zeta", "type": "text"},
             {"name": "alpha", "type": "number"},
-            {"name": "links", "type": "array", "fields": [{"name": "url", "type": "text"}]},
+            {"name": "links", "type": "array", "fields": [
+                {"name": "url", "type": "text"}, {"name": "label", "type": "text"},
+            ]},
         ]}));
         let doc = map(json!({
             "alpha": 1, "createdAt": "2026-12-03T00:00:00Z", "updatedAt": "x",
             "publishedAt": "x", "_status": "published", "id": ID.to_string(),
-            "links": [{"id": "r1", "url": "https://example.com"}], "zeta": "z",
+            "links": [{"id": "r1", "url": "https://example.com", "label": "l"}], "zeta": "z",
         }));
+        // A row's keys too: its `id`, then its fields in schema order.
         assert_eq!(
             to_json(&notes, &doc, None, ID),
             format!(
                 "{{\n  \"id\": \"{ID}\",\n  \"zeta\": \"z\",\n  \"alpha\": 1,\n  \"links\": [\n    \
-                 {{\n      \"id\": \"r1\",\n      \"url\": \"https://example.com\"\n    }}\n  ]\n}}\n"
+                 {{\n      \"id\": \"r1\",\n      \"url\": \"https://example.com\",\n      \
+                 \"label\": \"l\"\n    }}\n  ]\n}}\n"
             )
         );
     }
