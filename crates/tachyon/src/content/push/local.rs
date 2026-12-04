@@ -17,8 +17,8 @@ pub(super) struct Want {
     /// Its path under the push folder.
     pub rel: PathBuf,
     pub sidecar: Option<Uuid>,
-    /// Its sidecar's keys, where it has one.
-    pub sidecar_keys: Option<Vec<String>>,
+    /// Its sidecar's fields, where it has one.
+    pub sidecar_fields: Option<Map<String, Value>>,
     /// Its upload and how it got it, once resolved; a dry run's new upload is nil.
     pub got: Option<(Uuid, Outcome)>,
 }
@@ -78,17 +78,25 @@ pub(super) async fn prepare(
     }
     // Two upload folder files with the same new bytes would make one document twice: both
     // fail, as two files naming one document do (spec D5).
-    let mut new: HashMap<(&str, &str), &Path> = HashMap::new();
+    // Each names the first; the first names the second.
+    let mut first: HashMap<(&str, &str), (usize, bool)> = HashMap::new();
+    let named = |file: &Path| format!("{} names the same document", q(&file.to_string_lossy()));
     for w in &wants {
         let fresh = w.got.is_some_and(|(id, _)| id.is_nil());
         let Some(hash) = uploads.hash_of(&w.rel).filter(|_| fresh && own(&kept, w)) else {
             continue;
         };
-        let file = &kept[w.input].file;
-        if let Some(other) = new.insert((&w.target, hash), file) {
-            for (n, named) in [(w.input, other), (at_input(&kept, other), file.as_path())] {
-                let why = format!("{} names the same document", q(&named.to_string_lossy()));
-                failed.entry(n).or_default().push(why);
+        match first.get_mut(&(w.target.as_str(), hash)) {
+            None => {
+                first.insert((&w.target, hash), (w.input, false));
+            }
+            Some((n, said)) => {
+                let why = named(&kept[*n].file);
+                failed.entry(w.input).or_default().push(why);
+                if !std::mem::replace(said, true) {
+                    let why = named(&kept[w.input].file);
+                    failed.entry(*n).or_default().push(why);
+                }
             }
         }
     }
@@ -137,6 +145,16 @@ pub(super) async fn upload(
         let data = data(site, inputs, wants, &wants[n]);
         let w = &mut wants[n];
         let l = &inputs[w.input].locals[w.local];
+        // What the key can't create is refused before the file is sent, as a document's
+        // create is (the server would refuse it with a 403 too).
+        if w.got.is_some_and(|g| g.1 == Outcome::Uploaded) && l.spot == Spot::Own {
+            let keys: Vec<String> = data.keys().filter(|k| *k != "id").cloned().collect();
+            let refused = refused(&site.collections[&w.target], &data, &keys, "create");
+            if !refused.is_empty() {
+                failed.entry(w.input).or_default().extend(refused);
+                continue;
+            }
+        }
         match (uploads.resolve(client, site, &w.target, &w.rel, w.sidecar, &data, false)).await {
             Ok(got) => {
                 w.got = Some(got);
@@ -161,14 +179,6 @@ pub(super) fn forecast(inputs: &[Input], wants: &[Want], uploads: &Uploads, out:
     for w in order {
         say(w, uploads, &mut said, out, own(inputs, w));
     }
-}
-
-/// The input of `file`.
-fn at_input(inputs: &[Input], file: &Path) -> usize {
-    inputs
-        .iter()
-        .position(|i| i.file == file)
-        .unwrap_or_default()
 }
 
 /// Whether `w` is an upload folder's file, the document itself.
@@ -211,15 +221,25 @@ fn data(site: &Site, inputs: &[Input], wants: &[Want], w: &Want) -> Map<String, 
             data.insert("alt".into(), alt.clone().into());
         }
     }
+    // Where the server takes ids on create, the upload keeps its sidecar's (spec D5).
+    if let (true, Some(id)) = (site.allow_id_on_create, w.sidecar) {
+        data.insert("id".into(), id.to_string().into());
+    }
     data
 }
 
 /// What the run needs in each target, besides its documents' needs (spec D13). A target
 /// with drafts is touched, for `--publish`, by any upload in it the run links (n4); and one
 /// the run uploads to must show the key its drafts, or the next run wouldn't find the new
-/// draft and would upload it again.
-pub(super) fn plan_uploads(site: &Site, wants: &[Want], plan: &mut Plan) {
+/// draft and would upload it again. An upload folder's new file with links in its sidecar
+/// is PATCHed with them after its upload, which needs update.
+pub(super) fn plan_uploads(site: &Site, inputs: &[Input], wants: &[Want], plan: &mut Plan) {
     for w in wants {
+        let input = &inputs[w.input];
+        let links = !input.refs.is_empty() || input.locals.iter().any(|l| l.spot != Spot::Own);
+        if own(inputs, w) && links && w.got.is_some_and(|g| g.1 == Outcome::Uploaded) {
+            plan.updates.insert(w.target.clone());
+        }
         plan.read_targets.insert(w.target.clone());
         let drafts = (site.collections.get(&w.target)).is_some_and(|r| r.schema.drafts());
         if drafts {
@@ -240,15 +260,9 @@ pub(super) fn plan_uploads(site: &Site, wants: &[Want], plan: &mut Plan) {
 
 /// The line for `w`'s file, once per file: `+ upload`, `~ replace` or `=`. An upload
 /// folder's file (`own`) found as it is says nothing here: its document's line says it.
-fn say(
-    w: &Want,
-    uploads: &Uploads,
-    said: &mut HashSet<(String, PathBuf)>,
-    out: &mut Out,
-    own: bool,
-) {
+fn say(w: &Want, uploads: &Uploads, said: &mut HashSet<ImageKey>, out: &mut Out, own: bool) {
     let Some((id, how)) = w.got else { return };
-    if !said.insert((w.target.clone(), w.rel.clone())) {
+    if !said.insert(image_key(&w.target, id, &w.rel)) {
         return;
     }
     if own && how == Outcome::Matched {
@@ -338,7 +352,7 @@ fn check(
                 target,
                 rel,
                 sidecar: side.as_ref().and_then(|s| s.0),
-                sidecar_keys: side.map(|s| s.1),
+                sidecar_fields: side.map(|s| s.1),
                 got: None,
             }),
             Err(e) => errors.push(about(l, &e)),
@@ -375,7 +389,7 @@ fn check(
                 target: w.target.clone(),
                 rel: PathBuf::new(),
                 sidecar: None,
-                sidecar_keys: None,
+                sidecar_fields: None,
                 got: Some((Uuid::nil(), Outcome::Matched)),
             })
             .collect();
@@ -418,10 +432,10 @@ fn or_list(items: &[String]) -> String {
     }
 }
 
-/// A sidecar's `id`, and its field names.
-type Sidecar = (Option<Uuid>, Vec<String>);
+/// A sidecar's `id`, and its fields.
+type Sidecar = (Option<Uuid>, Map<String, Value>);
 
-/// The `id` and field names of `rel`'s sidecar, `<rel>.json`, if it has one (pull
+/// The `id` and fields of `rel`'s sidecar, `<rel>.json`, if it has one (pull
 /// `--files` writes it), read as safely as any file of the folder.
 fn sidecar(dir: &Path, rel: &Path) -> Result<Option<Sidecar>, String> {
     let mut name = rel.as_os_str().to_owned();
@@ -433,39 +447,49 @@ fn sidecar(dir: &Path, rel: &Path) -> Result<Option<Sidecar>, String> {
     let src = files::read_text(dir, &side)?;
     let shown = side.display();
     let v: Value = serde_json::from_str(&src).map_err(|e| format!("{shown} isn't JSON: {e}"))?;
-    let Value::Object(v) = v else {
+    let Value::Object(mut v) = v else {
         return Err(format!("{shown} isn't a JSON object"));
     };
-    // `id` and the CLI's own `_` keys name no field.
-    let keys = (v.keys())
-        .filter(|k| *k != "id" && !k.starts_with('_'))
-        .cloned()
-        .collect();
-    let id = match v.get("id") {
+    let id = v.remove("id");
+    // The CLI's own `_` keys name no field.
+    v.retain(|k, _| !k.starts_with('_'));
+    let id = match id.as_ref() {
         None | Some(Value::Null) => None,
         Some(id) => Some(
             (id.as_str().and_then(as_id)).ok_or_else(|| format!("{shown}: `id` isn't a UUID"))?,
         ),
     };
-    Ok(Some((id, keys)))
+    Ok(Some((id, v)))
 }
 
 /// A local file's upload, as `--publish` publishes it before what links it (spec D13, R3).
 pub(super) struct Image {
     /// Nil for a dry run's new upload.
     pub id: Uuid,
+    /// A path to it under the push folder: the first the run names.
+    pub rel: PathBuf,
     /// Uploaded by this run.
     pub created: bool,
-    /// Its sidecar's keys, where it has one.
-    pub sidecar: Option<Vec<String>>,
-    /// The alt text each reference to it gives.
+    /// Its file replaced by this run (or a dry run's plan).
+    pub replaced: bool,
+    /// Its sidecar's fields, where it has one.
+    pub sidecar: Option<Map<String, Value>>,
+    /// The alt text each reference to it gives, where it gives one.
     pub alts: BTreeSet<String>,
     /// An upload folder's file in this run: published as that document is.
     pub own: bool,
 }
 
-/// An upload by its collection and its path under the push folder.
-pub(super) type ImageKey = (String, PathBuf);
+/// An upload by its collection and its id; a dry run's new one, not made yet, by its path.
+pub(super) type ImageKey = (String, String);
+
+/// The key of the upload `id` in `target`, at `rel`.
+pub(super) fn image_key(target: &str, id: Uuid, rel: &Path) -> ImageKey {
+    match id.is_nil() {
+        true => (target.to_owned(), format!("./{}", rel.display())),
+        false => (target.to_owned(), id.to_string()),
+    }
+}
 
 /// Every upload of `wants`, and by each input's file, the uploads it links (not its own).
 pub(super) fn images(
@@ -475,20 +499,28 @@ pub(super) fn images(
     let (mut all, mut linked) = (BTreeMap::new(), HashMap::new());
     for w in wants {
         let Some((id, how)) = w.got else { continue };
-        let key = (w.target.clone(), w.rel.clone());
+        let key = image_key(&w.target, id, &w.rel);
         let l = &inputs[w.input].locals[w.local];
         let image = all.entry(key.clone()).or_insert_with(|| Image {
             id,
+            rel: w.rel.clone(),
             created: false,
-            sidecar: w.sidecar_keys.clone(),
+            replaced: false,
+            sidecar: None,
             alts: BTreeSet::new(),
             own: false,
         });
         image.created |= how == Outcome::Uploaded;
+        image.replaced |= how == Outcome::Replaced;
+        if image.sidecar.is_none() {
+            image.sidecar = w.sidecar_fields.clone();
+        }
         match l.spot {
             Spot::Own => image.own = true,
             _ => {
-                image.alts.insert(l.alt.clone());
+                if !l.alt.is_empty() {
+                    image.alts.insert(l.alt.clone());
+                }
                 let mine: &mut Vec<ImageKey> =
                     linked.entry(inputs[w.input].file.clone()).or_default();
                 if !mine.contains(&key) {

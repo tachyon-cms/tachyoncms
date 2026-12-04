@@ -340,6 +340,10 @@ impl Uploads {
         }
         let doc = match sent {
             Ok(doc) => doc,
+            // The sidecar's id is taken here: never sent again without it (spec D5).
+            Err(Failure::Status { status: 409, .. }) if data.contains_key("id") => {
+                return Ok(Err(super::push::TAKEN.to_owned()));
+            }
             Err(Failure::Status { status: 422, body }) if body["errors"].is_array() => {
                 let errors = body["errors"].as_array().into_iter().flatten();
                 let said: Vec<String> = errors

@@ -36,5 +36,6 @@ use preflight::*;
 use publishing::*;
 use read::*;
 pub(crate) use read::{Status, read_document};
+pub(crate) use write::TAKEN;
 pub use write::run;
 use write::*;

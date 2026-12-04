@@ -5329,14 +5329,159 @@ mod image {
     }
 
     /// Where `line` is in `run`'s stdout.
-    fn at(run: &Run, line: &str) -> usize {
+    fn at_line(run: &Run, line: &str) -> usize {
         let lines = run.lines();
         let found = lines.iter().position(|l| *l == line);
         found.unwrap_or_else(|| panic!("no `{line}`: {run:?}"))
     }
 
+    /// A third PNG.
+    fn third_png() -> Vec<u8> {
+        fixtures::encoded(&fixtures::gradient(6, 6), ::image::ImageFormat::Png)
+    }
+
+    /// `media` with drafts as [`media_with_drafts`] has it, plus `credit`, a link to
+    /// `authors`, and `access` as given.
+    async fn media_with_credit(admin: &support::Admin, drafts: bool, access: Value) {
+        let mut schema = json!({"slug": "media", "upload": true, "access": access, "fields": [
+            {"name": "alt", "type": "text"},
+            {"name": "credit", "type": "relationship", "relationTo": "authors"},
+        ]});
+        if drafts {
+            schema["versions"] = json!({"drafts": true});
+        }
+        support::apply_schema(admin, schema).await;
+    }
+
     mod upload_folder {
         use super::*;
+
+        /// A sidecar's link is written once what it names is (spec D6): after the upload.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_sidecar_linking_a_new_document_links_it_after_the_upload(pool: PgPool) {
+            let (port, admin, key) = images(pool.clone()).await;
+            media_with_credit(&admin, false, json!({})).await;
+            let dir = tempfile::tempdir().unwrap();
+            put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(
+                dir.path(),
+                "media/x.png.json",
+                r#"{"alt": "X", "credit": "ann"}"#,
+            );
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let ann = by_slug(&admin, "authors", "ann").await["id"].clone();
+            let media = all(&admin, "media").await;
+            assert_eq!((&media[0]["alt"], &media[0]["credit"]), (&json!("X"), &ann));
+            let before = writes(&pool).await;
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            assert_eq!(writes(&pool).await, before, "{run:?}");
+            admin.close().await;
+        }
+
+        /// A new upload whose sidecar links a document is PATCHed after its POST: a key
+        /// that can't update there stops before anything is uploaded (spec D13).
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_key_that_cant_update_media_uploads_no_file_with_links(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_credit(&admin, false, json!({"update": false})).await;
+            let key = support::user_key(&admin, "editor", &["*:write"]).await;
+            let ann = json!({"name": "Ann", "slug": "ann"});
+            let (status, res) = admin.send(Method::POST, "/api/authors", Some(ann)).await;
+            assert_eq!(status, 201, "{res}");
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(dir.path(), "media/x.png.json", r#"{"credit": "ann"}"#);
+            let before = writes(&pool).await;
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!(run.code, Some(2), "{run:?}");
+            let line = "media: this key can't update; give it media:write (or *:write)";
+            assert!(run.stderr.contains(line), "{run:?}");
+            assert!(!run.stdout.contains("+ upload"), "{run:?}");
+            assert_eq!(writes(&pool).await, before, "{run:?}");
+            admin.close().await;
+        }
+
+        /// The server sets the file's own fields; a sidecar naming one fails before
+        /// anything is sent.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_sidecar_naming_a_server_set_field_fails(pool: PgPool) {
+            let (port, admin, key) = images(pool.clone()).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(
+                dir.path(),
+                "media/x.png.json",
+                r#"{"alt": "X", "filename": "y.png"}"#,
+            );
+            let before = writes(&pool).await;
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!(run.code, Some(1), "{run:?}");
+            let line = "✗ media/x.png: `filename` is set by the server from the file; remove it from media/x.png.json";
+            assert!(run.stderr.contains(line), "{run:?}");
+            assert_eq!(writes(&pool).await, before, "{run:?}");
+            admin.close().await;
+        }
+
+        /// Where the server takes ids on create, a new upload keeps its sidecar's (spec D5
+        /// step 3); one taken here fails its file, never uploaded without it.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn an_upload_keeps_its_sidecar_id_where_the_server_takes_ids(pool: PgPool) {
+            let options = tachyon_api::Options {
+                allow_id_on_create: true,
+                ..Default::default()
+            };
+            let (port, admin) = support::serve_with(pool.clone(), options).await;
+            support::apply_schema(
+                &admin,
+                json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]}),
+            )
+            .await;
+            let key = support::key(&admin, &["*:write"]).await;
+            let dir = tempfile::tempdir().unwrap();
+            let id = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f79";
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(
+                dir.path(),
+                "media/x.png.json",
+                &format!(r#"{{"id": "{id}", "alt": "X"}}"#),
+            );
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            assert_eq!(all(&admin, "media").await[0]["id"], id, "{run:?}");
+
+            // An id deleted here is taken.
+            let gone = upload(
+                port,
+                &key,
+                Method::POST,
+                "/api/media",
+                "g.png",
+                &other_png(),
+                json!({}),
+            )
+            .await;
+            let gone = gone["id"].as_str().unwrap().to_owned();
+            let (status, res) = admin
+                .send(Method::DELETE, &format!("/api/media/{gone}"), None)
+                .await;
+            assert!((200..300).contains(&status), "{status} {res}");
+            put_bytes(dir.path(), "media/z.png", &third_png());
+            put(
+                dir.path(),
+                "media/z.png.json",
+                &format!(r#"{{"id": "{gone}"}}"#),
+            );
+            let before = writes(&pool).await;
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!(run.code, Some(1), "{run:?}");
+            let line = "✗ media/z.png: that id is taken here (in use, trashed or deleted); give the file a new id or remove it";
+            assert!(run.stderr.contains(line), "{run:?}");
+            assert_eq!(writes(&pool).await.0, before.0, "{run:?}");
+            admin.close().await;
+        }
 
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
         async fn media_card_png_alone_and_dot_slash_card_png_are_one_document(pool: PgPool) {
@@ -5410,15 +5555,19 @@ mod image {
             let same = fixtures::encoded(&fixtures::gradient(4, 4), ::image::ImageFormat::Png);
             put_bytes(dir.path(), "media/x.png", &same);
             put_bytes(dir.path(), "media/y.png", &same);
+            put_bytes(dir.path(), "media/z.png", &same);
             // A document with no file in an upload folder fails too.
             put(dir.path(), "media/notes.json", "{}");
             let before = writes(&pool).await;
             let run = push(port, &key, dir.path(), &[]).await;
             assert_eq!(run.code, Some(1), "{run:?}");
-            for (file, other) in [("x", "y"), ("y", "x")] {
+            // One line each, naming the first file, which names the second.
+            for (file, other) in [("x", "y"), ("y", "x"), ("z", "x")] {
                 let line =
                     format!("✗ media/{file}.png: `media/{other}.png` names the same document");
                 assert!(run.stderr.contains(&line), "{line}: {run:?}");
+                let mine = format!("✗ media/{file}.png: ");
+                assert_eq!(run.stderr.matches(&mine).count(), 1, "{file}: {run:?}");
             }
             let line = "✗ media/notes.json: an upload needs its file; put it beside this";
             assert!(run.stderr.contains(line), "{run:?}");
@@ -5477,6 +5626,169 @@ mod image {
     mod publish_image {
         use super::*;
 
+        /// An image a post links, with a sidecar this run doesn't push: the sidecar's
+        /// fields aren't the run's to publish unless the draft holds them (spec P2).
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_sidecar_beside_an_image_doesnt_publish_an_editors_draft(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_drafts(&admin).await;
+            let key = publisher(&admin).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(dir.path(), "media/x.png.json", r#"{"caption": "Ours"}"#);
+            put(dir.path(), "notes/a.md", "![A cat](../media/x.png)\n");
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let caption = |c: &str| Some(json!({"caption": c}));
+            let at = format!("/api/media/{id}");
+            let (status, res) = admin.send(Method::PATCH, &at, caption("An editor's")).await;
+            assert_eq!(status, 200, "{res}");
+
+            let run = push(
+                port,
+                &key,
+                dir.path(),
+                &["--collection", "notes", "--publish"],
+            )
+            .await;
+            assert_eq!(run.code, Some(0), "{run:?}");
+            assert_eq!(
+                run.stderr,
+                format!(
+                    "! media/{id}: not published; draft has edits not in your files (caption)\n\
+                     ! notes/a: not published; its image media/{id} isn't published\n"
+                ),
+                "{run:?}"
+            );
+            assert!(live(&admin, &id).await.is_none());
+
+            // The draft holds the sidecar's again: both go live.
+            let (status, res) = admin.send(Method::PATCH, &at, caption("Ours")).await;
+            assert_eq!(status, 200, "{res}");
+            let run = push(
+                port,
+                &key,
+                dir.path(),
+                &["--collection", "notes", "--publish"],
+            )
+            .await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            assert!(
+                at_line(&run, &format!("^ publish media/{id}"))
+                    < at_line(&run, "^ publish notes/a")
+            );
+            assert_eq!(live(&admin, &id).await.unwrap()["caption"], "Ours");
+            admin.close().await;
+        }
+
+        /// Two paths to one new image: whichever post publishes first, the upload is this
+        /// run's, so it's published outright (spec D13).
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn two_paths_to_one_new_image_publish_it_as_created(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_drafts(&admin).await;
+            support::apply_schema(
+                &admin,
+                json!({"slug": "pages", "versions": {"drafts": true}, "fields": [
+                    {"name": "slug", "type": "slug"},
+                    {"name": "body", "type": "richText", "relationTo": ["authors", "media"],
+                        "upload": {"collections": {"media": {}}}},
+                ]}),
+            )
+            .await;
+            let key = publisher(&admin).await;
+            let dir = tempfile::tempdir().unwrap();
+            put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+            // `a` waits a round for Ann; `b`, holding the same bytes, doesn't.
+            put_bytes(dir.path(), "pages/a.png", &png());
+            put_bytes(dir.path(), "pages/b.png", &png());
+            put(
+                dir.path(),
+                "pages/a.md",
+                "![A](a.png)\n\nBy [Ann](doc:authors/ann).\n",
+            );
+            put(dir.path(), "pages/b.md", "![B](b.png)\n");
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                at_line(&run, &format!("^ publish media/{id}"))
+                    < at_line(&run, "^ publish pages/b")
+            );
+            assert_eq!(live(&admin, &id).await.unwrap()["alt"], "A");
+            admin.close().await;
+        }
+
+        /// A dry run judges a file it would replace by the local bytes, as the run will.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_dry_run_forecasts_a_replaced_file_as_the_run_publishes_it(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_drafts(&admin).await;
+            let key = publisher(&admin).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/card.png", &png());
+            put(dir.path(), "media/card.png.json", r#"{"alt": "A card"}"#);
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            put(
+                dir.path(),
+                "media/card.png.json",
+                &format!(r#"{{"id": "{id}", "alt": "A card"}}"#),
+            );
+            put_bytes(dir.path(), "media/card.png", &other_png());
+            let before = writes(&pool).await;
+            let run = push(port, &key, dir.path(), &["--dry-run", "--publish"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            at_line(&run, &format!("^ publish media/{id} (forecast)"));
+            assert_eq!(writes(&pool).await, before, "{run:?}");
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            at_line(&run, &format!("^ publish media/{id}"));
+            admin.close().await;
+        }
+
+        /// `![](a.png)` gives no alt text: an editor who emptied the draft's isn't the post's
+        /// to publish.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn an_image_without_alt_text_doesnt_publish_an_emptied_alt(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_drafts(&admin).await;
+            let key = publisher(&admin).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "notes/a.png", &png());
+            put(dir.path(), "notes/a.md", "![A cat](a.png)\n");
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let at = format!("/api/media/{id}");
+            let (status, res) = admin
+                .send(Method::PATCH, &at, Some(json!({"alt": ""})))
+                .await;
+            assert_eq!(status, 200, "{res}");
+            put(dir.path(), "notes/a.md", "![](a.png)\n");
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!(run.code, Some(0), "{run:?}");
+            let line =
+                format!("! media/{id}: not published; draft has edits not in your files (alt)");
+            assert!(run.stderr.contains(&line), "{run:?}");
+            assert_eq!(live(&admin, &id).await.unwrap()["alt"], "A cat");
+            admin.close().await;
+        }
+
         async fn publisher(admin: &support::Admin) -> String {
             support::user_key(admin, "editor", &["*:write", "*:publish"]).await
         }
@@ -5517,11 +5829,12 @@ mod image {
             assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
             let forecast = |s: &str| format!("^ publish {s} (forecast)");
             assert!(
-                at(&run, &forecast(&format!("media/{a}"))) < at(&run, &forecast("notes/a")),
+                at_line(&run, &forecast(&format!("media/{a}")))
+                    < at_line(&run, &forecast("notes/a")),
                 "{run:?}"
             );
             assert!(
-                at(&run, &forecast("notes/c.png")) < at(&run, &forecast("notes/c")),
+                at_line(&run, &forecast("notes/c.png")) < at_line(&run, &forecast("notes/c")),
                 "{run:?}"
             );
             assert_eq!(writes(&pool).await, before, "{run:?}");
@@ -5531,11 +5844,11 @@ mod image {
             let c = c.iter().find(|m| m["id"] != a.as_str()).unwrap()["id"].clone();
             let c = c.as_str().unwrap();
             assert!(
-                at(&run, &format!("^ publish media/{a}")) < at(&run, "^ publish notes/a"),
+                at_line(&run, &format!("^ publish media/{a}")) < at_line(&run, "^ publish notes/a"),
                 "{run:?}"
             );
             assert!(
-                at(&run, &format!("^ publish media/{c}")) < at(&run, "^ publish notes/c"),
+                at_line(&run, &format!("^ publish media/{c}")) < at_line(&run, "^ publish notes/c"),
                 "{run:?}"
             );
             assert_eq!(live(&admin, &a).await.unwrap()["alt"], "A cat");

@@ -3,7 +3,7 @@
 use super::*;
 
 /// A 409 on a create with the file's id, where nothing else can find the document.
-pub(super) const TAKEN: &str =
+pub(crate) const TAKEN: &str =
     "that id is taken here (in use, trashed or deleted); give the file a new id or remove it";
 
 /// Said with a failed write that broke a link cycle (spec D6).
@@ -246,7 +246,7 @@ pub async fn run(
     if dry_run {
         forecast(&inputs, &wants, &uploads, &mut out);
     }
-    plan_uploads(site, &wants, &mut plan);
+    plan_uploads(site, &inputs, &wants, &mut plan);
     preflight(site, &plan, publish)?;
 
     // The files go up just before the documents that use them; a file that fails fails
@@ -583,6 +583,18 @@ fn read_upload(
         None => "{}".into(),
     };
     let mut input = read_document(site, collection, Path::new(&side), &src)?;
+    // The server sets these from the file; sent, it refuses them (spec D8).
+    let shown = Path::new(&side).display().to_string();
+    let published = input.published.iter().flat_map(|p| p.keys());
+    let set: Vec<String> = (input.fields.keys().chain(published))
+        .filter(|k| {
+            SERVER_SET.contains(&k.as_str()) || ["url", "thumbnailURL"].contains(&k.as_str())
+        })
+        .map(|k| format!("`{k}` is set by the server from the file; remove it from {shown}"))
+        .collect();
+    if !set.is_empty() {
+        return Err(set);
+    }
     input.file = file.to_path_buf();
     input.locals.push(Local {
         at: String::new(),
@@ -1036,19 +1048,31 @@ impl Writer<'_> {
         // What the file sets; for an upload, also what its file's bytes set, and an alt
         // text a post gave it (spec D13, P2).
         let mut only: Vec<String> = input.fields.keys().cloned().collect();
-        let image = (input.own.is_some())
-            .then(|| self.images.get(&(c.clone(), input.file.clone())))
-            .flatten();
+        let own = input.own.map(|(own, _)| image_key(&c, own, &input.file));
+        let image = own.as_ref().and_then(|k| self.images.get(k));
+        let hash = self.uploads.hash_of(&input.file);
+        // A dry run's file to replace: judged as the run will, holding the local bytes.
+        let replaced = image.is_some_and(|i| self.dry_run && i.replaced);
+        let draft = match (replaced, draft) {
+            (true, Some(d)) => Some(as_replaced(d.clone(), hash)),
+            (_, d) => d.cloned(),
+        };
         if let Some(image) = image.filter(|_| skip.is_none() && !created) {
-            let hash = self.uploads.hash_of(&input.file);
             match copy(self.client, &c, id, true).await? {
-                Ok(draft) => only.extend(extras(image, hash, &draft.unwrap_or_default())),
+                Ok(now) => {
+                    let mut now = now.unwrap_or_default();
+                    if replaced {
+                        now = as_replaced(now, hash);
+                    }
+                    only.extend(extras(image, hash, &now));
+                }
                 Err(why) => {
                     self.report(input, &name, Published::Failed(why), "");
                     return Ok(());
                 }
             }
         }
+        let draft = draft.as_ref();
         let done = match skip {
             Some(skip) => Some(skip),
             None if self.dry_run => self.forecast(input, &c, id, created, draft, &only).await?,
@@ -1064,9 +1088,9 @@ impl Writer<'_> {
                 publish_one(self.client, &c, id, &body, published_at).await?
             }
         };
-        if input.own.is_some() {
+        if let Some(own) = own {
             let live = done == Published::Done || !published_at.is_null();
-            self.live.insert((c, input.file.clone()), live);
+            self.live.insert(own, live);
         }
         let how = if self.dry_run { " (forecast)" } else { "" };
         self.report(input, &name, done, how);
@@ -1120,28 +1144,56 @@ impl Writer<'_> {
             return Ok(());
         }
         let (c, id, created) = (key.0.as_str(), image.id, image.created);
-        let file = key.1.to_string_lossy().into_owned();
+        let file = image.rel.to_string_lossy().into_owned();
+        let hash = self.uploads.hash_of(&image.rel);
         let name = match id.is_nil() {
             true => file.clone(),
             false => format!("{c}/{id}"),
         };
         let done = match (created, self.dry_run) {
             (true, true) => Published::Done,
-            (true, false) => {
-                let at = self.uploads.updated_at(id).unwrap_or_default();
-                let body = json!({"updatedAt": at, "skipUnchanged": true});
-                publish_one(self.client, c, id, &body, &Value::Null).await?
-            }
+            (true, false) => match self.uploads.updated_at(id) {
+                Some(at) => {
+                    let body = json!({"updatedAt": at, "skipUnchanged": true});
+                    publish_one(self.client, c, id, &body, &Value::Null).await?
+                }
+                // Never sent without one: that would skip the guard against an editor's edit.
+                None => Published::Failed(format!(
+                    "{c}/{id} was uploaded, but the server's answer had no updatedAt to publish it by; publish it by hand"
+                )),
+            },
+            // shortcut: up to 3 GETs an upload (draft, schedule, live) in --publish, one at a
+            // time; batch them if publishing many images is slow
             (false, _) => match copy(self.client, c, id, true).await? {
                 Err(why) => Published::Failed(why),
                 Ok(None) => Published::Failed(format!("{c}/{id} went away while pushing")),
                 Ok(Some(draft)) => {
                     let field = |k: &str| draft.get(k).cloned().unwrap_or_default();
-                    let had = !field("publishedAt").is_null();
+                    let (at, was) = (field("updatedAt"), field("publishedAt"));
+                    let had = !was.is_null();
                     self.live.insert(key.clone(), had);
-                    let mut only = image.sidecar.clone().unwrap_or_default();
-                    only.extend(extras(image, self.uploads.hash_of(&key.1), &draft));
-                    match scheduled(self.client, c, id).await? {
+                    let draft = match self.dry_run && image.replaced {
+                        true => as_replaced(draft, hash),
+                        false => draft,
+                    };
+                    // A sidecar this run didn't write: its fields are the run's to publish
+                    // only where the draft holds them (spec P2).
+                    let (mut only, mut differ) = (Vec::new(), Vec::new());
+                    for (k, v) in image.sidecar.iter().flatten() {
+                        match draft.get(k).unwrap_or(&Value::Null) == v {
+                            true => only.push(k.clone()),
+                            false => differ.push(k.clone()),
+                        }
+                    }
+                    only.extend(extras(image, hash, &draft));
+                    let held = match differ.is_empty() {
+                        true => scheduled(self.client, c, id).await?,
+                        false => Some(Published::Outside {
+                            named: differ,
+                            hidden: 0,
+                        }),
+                    };
+                    match held {
                         Some(held) => held,
                         None if self.dry_run => match live(self.client, c, id).await? {
                             Ok(live) => {
@@ -1159,9 +1211,9 @@ impl Writer<'_> {
                             Err(why) => Published::Failed(why),
                         },
                         None => {
-                            let body = json!({"updatedAt": field("updatedAt"),
-                                "skipUnchanged": true, "onlyFields": only});
-                            publish_one(self.client, c, id, &body, &field("publishedAt")).await?
+                            let body =
+                                json!({"updatedAt": at, "skipUnchanged": true, "onlyFields": only});
+                            publish_one(self.client, c, id, &body, &was).await?
                         }
                     }
                 }
@@ -1248,6 +1300,8 @@ impl Writer<'_> {
         let r = self.remote(input);
         let draft = draft.cloned().unwrap_or_default();
         let changes = changes(r.schema.data(), &draft, live.as_ref());
+        // Another file than the live copy's goes live whatever the fields say.
+        let file = changes.iter().any(|f| f == "storedSha256");
         // No creator to judge a `$user.id` default by (the API doesn't show the key's
         // user): such a field can't be judged here, so it's left to the real publish.
         let fields = r.schema.data();
@@ -1263,7 +1317,7 @@ impl Writer<'_> {
         let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
         let live = live.unwrap_or_default();
         Ok(Some(
-            match differing(&r.schema, &live, &input.fields, &id_of).is_empty() {
+            match !file && differing(&r.schema, &live, &input.fields, &id_of).is_empty() {
                 true => Published::Same,
                 false => Published::Done,
             },
@@ -1319,7 +1373,9 @@ impl Writer<'_> {
             self.out.unpublished += 1;
             return Ok(None);
         }
-        // Its images first, as for any publish (spec R3).
+        // Its images first, as for any publish (spec R3). Nothing is held back by them:
+        // `_published` links by id, and the server's 422 on an unpublished link is the
+        // `!` line for it (n5).
         self.gate(input).await?;
         let keys: Vec<String> = published.keys().cloned().collect();
         let refused = refused(self.remote(input), published, &keys, "update");
@@ -1658,9 +1714,17 @@ pub(super) fn changes(
     out
 }
 
+/// `draft` as replacing its file with the local one (`hash`) leaves it, for a dry run.
+fn as_replaced(mut draft: Map<String, Value>, hash: Option<&str>) -> Map<String, Value> {
+    for k in ["sha256", "storedSha256"] {
+        draft.insert(k.into(), hash.map_or(Value::Null, |h| h.into()));
+    }
+    draft
+}
+
 /// What an upload's file sets, in `onlyFields`: the server-set upload fields where `hash`,
-/// the local file's, is the draft's file; and, with no sidecar, `alt` where the draft's is
-/// one a reference in the run gave it (spec D13, P2, R3).
+/// the local file's, is the draft's file; and, where no sidecar names `alt`, `alt` where
+/// the draft's is one a reference in the run gave it (spec D13, P2, R3).
 pub(super) fn extras(image: &Image, hash: Option<&str>, draft: &Map<String, Value>) -> Vec<String> {
     let mut out = Vec::new();
     let ours = |k: &str| hash.is_some() && draft.get(k).and_then(Value::as_str) == hash;
@@ -1668,7 +1732,11 @@ pub(super) fn extras(image: &Image, hash: Option<&str>, draft: &Map<String, Valu
         out.extend(SERVER_SET.iter().map(|f| f.to_string()));
     }
     let alt = draft.get("alt").and_then(Value::as_str);
-    if image.sidecar.is_none() && alt.is_some_and(|a| image.alts.contains(a)) {
+    let named = image
+        .sidecar
+        .as_ref()
+        .is_some_and(|s| s.contains_key("alt"));
+    if !named && alt.is_some_and(|a| image.alts.contains(a)) {
         out.push("alt".into());
     }
     out
