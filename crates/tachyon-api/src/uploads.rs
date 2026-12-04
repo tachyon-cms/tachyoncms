@@ -1495,12 +1495,20 @@ pub(crate) async fn persist(
     Ok(Stored { file, fields })
 }
 
-/// Gives up the file `stored` reserved, when the document write that was to take it
-/// failed, so its object is deleted now rather than after the grace. Should even that
-/// fail, the cleanup `reserve` queued still runs once the grace is over.
+/// Gives up file `file`, reserved or claimed for a write that then failed: its objects,
+/// if any were stored, and its row go now, as `abandon_stored` does, so nothing waits on a
+/// worker. Should even that fail, its cleanup, due now, finishes it.
 async fn abandon(state: &AppState, file: Uuid) {
-    if let Err(error) = files::abandon(&state.pool, file).await {
-        tracing::warn!(%error, %file, "couldn't give up an upload; it's cleaned up within the hour");
+    match files::get(&state.pool, file).await {
+        Ok(row) => abandon_stored(state, &row).await,
+        // Gone already: nothing left to give up.
+        Err(DbError::NotFound) => {}
+        Err(error) => {
+            tracing::warn!(%error, %file, "couldn't give up an upload; it's cleaned up within the hour");
+            if let Err(error) = files::abandon(&state.pool, file).await {
+                tracing::warn!(%error, %file, "couldn't give up an upload; it's cleaned up within the hour");
+            }
+        }
     }
 }
 
