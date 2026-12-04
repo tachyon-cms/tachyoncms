@@ -68,6 +68,12 @@ pub enum ApiError {
     /// A `skipUnchanged` update that would change nothing. Never sent: the update handler
     /// answers it with the stored copy.
     Unchanged,
+    /// A batch publish refused for the entries at `documents`, by their place in its list:
+    /// `error` is the answer a single publish would give, its paths under each entry's.
+    InBatch {
+        documents: Vec<usize>,
+        error: Box<ApiError>,
+    },
 }
 
 /// `errors` as sent, logged or kept: at most `MAX_ERRORS` and a word that more were left
@@ -128,6 +134,11 @@ impl From<DbError> for ApiError {
 impl ApiError {
     /// The status and problem+json body this error answers with.
     pub(crate) fn problem(self) -> (StatusCode, serde_json::Value) {
+        if let Self::InBatch { documents, error } = self {
+            let (status, mut body) = error.problem();
+            body["documents"] = json!(documents);
+            return (status, body);
+        }
         let mut extra = None;
         // A machine word for refusals a client acts on, so it never matches message text.
         let mut code = None;
@@ -234,6 +245,7 @@ impl ApiError {
                     Some(capped(e)),
                 )
             }
+            Self::InBatch { .. } => unreachable!("answered above"),
             Self::Unchanged => {
                 tracing::error!("an unchanged update reached the client");
                 (
