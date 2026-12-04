@@ -11,7 +11,8 @@ pub enum Matched {
         stored: Map<String, Value>,
         /// What `--publish` sends as its precondition, when the run didn't write it.
         updated_at: String,
-        /// What to say about the match, like "matched by slug; its id here is …".
+        /// What to say about the match, like "matched by slug; its id here is …", where
+        /// the file's id isn't the id here.
         said: Option<String>,
     },
     Create {
@@ -248,8 +249,8 @@ pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Re
             doc = find(client, &one).await?;
         }
         let doc = doc.ok_or_else(|| format!("{c}/{id} went away while pushing"))?;
-        let said = (input.id.is_some_and(|was| was != id))
-            .then(|| format!("matched by hash; its id here is {id}"));
+        // The line names it by its id here already.
+        let said = (input.id.is_some_and(|was| was != id)).then(|| "matched by hash".into());
         return existing(doc, said);
     }
 
@@ -293,8 +294,7 @@ pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Re
     {
         [doc] => {
             let found = doc["id"].as_str().unwrap_or_default();
-            let said = input
-                .id
+            let said = (input.id.filter(|was| was.to_string() != found))
                 .map(|_| format!("matched by slug; its id here is {found}"));
             return existing(doc.clone(), said);
         }

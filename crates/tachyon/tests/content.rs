@@ -5777,7 +5777,43 @@ mod image {
     mod upload_folder {
         use super::*;
 
-        /// A sidecar's link is written once what it names is (spec D6): after the upload.
+        /// A file whose sidecar id isn't here, found by its bytes: the line is named by the
+        /// id here already, so it doesn't name it again (spec D5).
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_match_by_hash_names_the_id_here_once(pool: PgPool) {
+            let (port, admin, key) = images(pool.clone()).await;
+            let doc = upload(
+                port,
+                &key,
+                Method::POST,
+                "/api/media",
+                "x.png",
+                &png(),
+                json!({}),
+            )
+            .await;
+            let id = doc["id"].as_str().unwrap().to_owned();
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            let elsewhere = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f7a";
+            put(
+                dir.path(),
+                "media/x.png.json",
+                &format!(r#"{{"id": "{elsewhere}"}}"#),
+            );
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            assert_eq!(
+                run.lines()[..2],
+                [
+                    format!("~ media/{id}: matched by hash").as_str(),
+                    format!("= media/{id}").as_str()
+                ],
+                "{run:?}"
+            );
+            admin.close().await;
+        }
+
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
         async fn a_sidecar_linking_a_new_document_links_it_after_the_upload(pool: PgPool) {
             let (port, admin, key) = images(pool.clone()).await;
