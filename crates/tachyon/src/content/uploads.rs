@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use reqwest::multipart::{Form, Part};
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 use tachyon_core::normalize_date_time;
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
@@ -68,6 +68,8 @@ pub struct Uploads {
     by_hash: HashMap<(String, String), Uuid>,
     /// Hashes a dry run would upload, so a second path with the same bytes isn't twice.
     planned: HashSet<(String, String)>,
+    /// The `updatedAt` each upload or replacement answered with, by id.
+    updated: HashMap<Uuid, String>,
 }
 
 /// Stops the run: the key can't filter `target` by its hashes (spec D8, M11).
@@ -111,7 +113,18 @@ impl Uploads {
             done: HashMap::new(),
             by_hash: HashMap::new(),
             planned: HashSet::new(),
+            updated: HashMap::new(),
         }
+    }
+
+    /// The SHA-256 of `file` (under the push folder), once it's hashed.
+    pub fn hash_of(&self, file: &Path) -> Option<&str> {
+        self.hashed.get(file).map(|h| h.hash.as_str())
+    }
+
+    /// The `updatedAt` of the upload `id` as this run's upload or replacement left it.
+    pub fn updated_at(&self, id: Uuid) -> Option<&str> {
+        self.updated.get(&id).map(String::as_str)
     }
 
     /// The size of `file` (under the push folder), once it's hashed.
@@ -123,7 +136,7 @@ impl Uploads {
     /// `files::open_local`), in D7's one order (m8): the sidecar's `sidecar_id` where that
     /// document is here, its file replaced in place when its hashes are null or differ
     /// (N6); else the oldest published document with the file's hash, then the oldest
-    /// draft-only one; else a new upload, with `alt` where `target` has an `alt` field.
+    /// draft-only one; else a new upload, with `data` as its `_data` where it has any.
     /// `dry_run` only reads, and gives a new upload the nil id. Uploads are never sent again
     /// (spec D15); a lookup is a GET, retried like any. A key that can't filter by hash
     /// stops the run.
@@ -135,7 +148,7 @@ impl Uploads {
         target: &str,
         file: &Path,
         sidecar_id: Option<Uuid>,
-        alt: Option<&str>,
+        data: &Map<String, Value>,
         dry_run: bool,
     ) -> Result<(Uuid, Outcome), Why> {
         let key = (target.to_owned(), file.to_path_buf());
@@ -164,7 +177,8 @@ impl Uploads {
             Found::Replace(id) if dry_run => return Ok((id, Outcome::Replaced)),
             Found::Replace(id) => {
                 let path = format!("api/{}/{id}?skipUnchanged=true", client::segment(target)?);
-                (self.send(client, Method::PATCH, &path, file, None).await?)
+                let none = Map::new();
+                (self.send(client, Method::PATCH, &path, file, &none).await?)
                     .map(|_| (id, Outcome::Replaced))
             }
             Found::New => match self.by_hash.get(&at_hash) {
@@ -178,10 +192,7 @@ impl Uploads {
                 }
                 None => {
                     let path = format!("api/{}", client::segment(target)?);
-                    let alt = alt
-                        .filter(|a| !a.is_empty())
-                        .filter(|_| r.schema.data().iter().any(|f| f.name == "alt"));
-                    (self.send(client, Method::POST, &path, file, alt).await?)
+                    (self.send(client, Method::POST, &path, file, data).await?)
                         .map(|id| (id, Outcome::Uploaded))
                 }
             },
@@ -285,15 +296,15 @@ impl Uploads {
         Ok(best.map_or(Found::New, |(_, id)| Found::Matched(id)))
     }
 
-    /// Sends `file` as a multipart upload, streamed from disk, with `alt` in `_data`: the
-    /// document's id, or why it failed.
+    /// Sends `file` as a multipart upload, streamed from disk, with `data` as `_data`
+    /// where it holds anything: the document's id, or why it failed.
     async fn send(
-        &self,
+        &mut self,
         client: &Client,
         method: Method,
         path: &str,
         file: &Path,
-        alt: Option<&str>,
+        data: &Map<String, Value>,
     ) -> Result<Result<Uuid, String>, Fatal> {
         let (f, meta) = match files::open_inside(&self.dir, file) {
             Ok(opened) => opened,
@@ -319,8 +330,8 @@ impl Uploads {
         let part = Part::stream_with_length(body, len).file_name(name.into_owned());
         // The file goes first: `_data` and the closing boundary only follow its last byte.
         let mut form = Form::new().part("file", part);
-        if let Some(alt) = alt {
-            form = form.text("_data", json!({ "alt": alt }).to_string());
+        if !data.is_empty() {
+            form = form.text("_data", Value::Object(data.clone()).to_string());
         }
         let m = method.as_str().to_owned();
         let sent = client.send_form(method, path, form).await;
@@ -353,9 +364,11 @@ impl Uploads {
                 };
             }
         };
-        let id = doc.get("doc").unwrap_or(&doc)["id"]
-            .as_str()
-            .and_then(as_id);
+        let doc = doc.get("doc").unwrap_or(&doc);
+        let id = doc["id"].as_str().and_then(as_id);
+        if let (Some(id), Some(at)) = (id, doc["updatedAt"].as_str()) {
+            self.updated.insert(id, at.to_owned());
+        }
         Ok(id.ok_or_else(|| format!("{m} /{} answered without an id", super::push::route(path))))
     }
 }
@@ -432,6 +445,8 @@ fn too_big(file: &Path, n: u64, target: &str, cap: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::content::{load_site, support};
 
@@ -492,7 +507,8 @@ mod tests {
         for (name, change) in cases {
             std::fs::write(dir.path().join(name), format!("the bytes of {name}")).unwrap();
             let file = Path::new(name);
-            let planned = uploads.resolve(&client, &site, "media", file, None, None, true);
+            let none = Map::new();
+            let planned = uploads.resolve(&client, &site, "media", file, None, &none, true);
             assert_eq!(
                 planned.await.ok(),
                 Some((Uuid::nil(), Outcome::Uploaded)),
@@ -500,7 +516,7 @@ mod tests {
             );
             change(&dir.path().join(name));
             match uploads
-                .resolve(&client, &site, "media", file, None, None, false)
+                .resolve(&client, &site, "media", file, None, &Map::new(), false)
                 .await
             {
                 Err(Why::File(why)) => assert_eq!(
@@ -518,11 +534,12 @@ mod tests {
         let file = Path::new("kept.txt");
         assert!(
             uploads
-                .resolve(&client, &site, "media", file, None, None, true)
+                .resolve(&client, &site, "media", file, None, &Map::new(), true)
                 .await
                 .is_ok()
         );
-        let got = uploads.resolve(&client, &site, "media", file, None, None, false);
+        let none = Map::new();
+        let got = uploads.resolve(&client, &site, "media", file, None, &none, false);
         assert_eq!(got.await.ok().map(|g| g.1), Some(Outcome::Uploaded));
         assert_eq!(rows(&pool).await, (before.0 + 1, before.1 + 1));
         admin.close().await;

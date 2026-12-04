@@ -54,6 +54,8 @@ pub enum Spot {
     Field(bool),
     /// A relative link in rich text, which no upload takes yet (M5).
     Link,
+    /// An upload folder's file: the document's own (spec D3).
+    Own,
 }
 
 /// One file, read.
@@ -75,6 +77,9 @@ pub struct Input {
     /// The Markdown each rich text field holding a local image was read with, kept once
     /// its images are put in.
     pub markdown: BTreeMap<String, String>,
+    /// In an upload folder, the upload the file is, once looked up: nil while it's still
+    /// to upload (spec D3, D7).
+    pub own: Option<(Uuid, Outcome)>,
 }
 
 pub(super) const STATUS: &str = "status is set by publishing; rename the field";
@@ -159,6 +164,7 @@ pub fn read_document(
         published: None,
         locals: Vec::new(),
         markdown: BTreeMap::new(),
+        own: None,
     };
     let mut pick = None;
     for (k, v) in entries {

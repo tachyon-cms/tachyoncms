@@ -15,6 +15,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use tachyon_core::publish;
 use tachyon_core::schema::{Field, FieldKind, RelationTo, data_fields};
+use tachyon_core::uploads::SERVER_SET;
 use tachyon_core::{is_slug, normalize_date_time, richtext, slugify};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;

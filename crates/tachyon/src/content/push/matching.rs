@@ -231,6 +231,28 @@ pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Re
         .ok_or_else(|| format!("{} isn't a collection you can read", q(c)))?;
     let base = format!("api/{}", seg(c)?);
 
+    // An upload is its file, found by `Uploads::resolve` in D7's order (spec D3, D5).
+    if r.schema.upload.is_some() {
+        let Some((id, _)) = input.own else {
+            return Err("an upload needs its file; put it beside this".into());
+        };
+        if id.is_nil() {
+            return Ok(Matched::Create {
+                send_id: false,
+                said: None,
+            });
+        }
+        let one = format!("{base}/{id}?depth=0");
+        let mut doc = find(client, &format!("{one}{}", draft_param(r))).await?;
+        if doc.is_none() && r.drafts {
+            doc = find(client, &one).await?;
+        }
+        let doc = doc.ok_or_else(|| format!("{c}/{id} went away while pushing"))?;
+        let said = (input.id.is_some_and(|was| was != id))
+            .then(|| format!("matched by hash; its id here is {id}"));
+        return existing(doc, said);
+    }
+
     if let Some(id) = input.id {
         let one = format!("{base}/{id}?depth=0");
         let mut doc = find(client, &format!("{one}{}", draft_param(r))).await?;
@@ -244,9 +266,6 @@ pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Re
         }
     }
 
-    if r.schema.upload.is_some() {
-        return Err(format!("{c} holds uploads, which push matches in a later release").into());
-    }
     let Some(field) = r.schema.slug_field() else {
         return match (input.id, site.allow_id_on_create) {
             (Some(_), true) => Ok(Matched::Create {
