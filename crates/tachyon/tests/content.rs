@@ -5156,6 +5156,51 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// A cycle by id is made without its links, which are PATCHed after: a key that can
+    /// create but not update stops before any write (spec D13).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_cycle_by_id_needs_the_update_right_before_any_write(pool: PgPool) {
+        let on = tachyon_api::Options {
+            allow_id_on_create: true,
+            ..Default::default()
+        };
+        let (port, admin) = support::serve_with(pool.clone(), on).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "loops", "access": {"read": true, "create": true, "update": false},
+            "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "next", "type": "relationship", "relationTo": "loops"},
+            ]}),
+        )
+        .await;
+        let key = support::user_key(&admin, "editor", &["*:write"]).await;
+        let (a, b) = (
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f86",
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f87",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "loops/a.json",
+            &json!({"id": a, "slug": "a", "next": b}).to_string(),
+        );
+        put(
+            dir.path(),
+            "loops/b.json",
+            &json!({"id": b, "slug": "b", "next": a}).to_string(),
+        );
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(2), "{run:?}");
+        assert!(
+            run.stderr.contains("loops: this key can't update"),
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before, "{run:?}");
+        admin.close().await;
+    }
+
     /// A JSON pull links by id, in rich text and in link fields: pushed to a server that
     /// takes ids, each file waits for the document it links, as a link by slug does
     /// (spec D6, D11, I5). One run makes them all.

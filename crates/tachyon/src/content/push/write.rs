@@ -267,6 +267,17 @@ pub async fn run(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let mut plan = Plan::of(site, docs, &settled);
+    // A create linking by id one the run makes may close a cycle, whose links are PATCHed
+    // after the create.
+    for (n, links) in &by_id {
+        if !links.is_empty()
+            && jobs
+                .iter()
+                .any(|(m, j)| m == n && matches!(j, Job::Doc(Matched::Create { .. })))
+        {
+            plan.updates.insert(inputs[*n].collection.clone());
+        }
+    }
     // A file that won't be written uploads nothing, and needs no right to.
     wants.retain(|w| jobs.iter().any(|(n, _)| *n == w.input));
     if dry_run {
