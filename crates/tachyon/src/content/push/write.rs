@@ -431,7 +431,7 @@ pub async fn run(
         // Updates first, renames before the rest (so a slug they free is free for a
         // create), then creates, then the links a cycle left out.
         // Uploads before all: they're published before what links them (spec D13, R3).
-        ready.sort_by_key(|(n, j)| match j {
+        let rank = |(n, j): &(usize, Job)| match j {
             _ if inputs[*n].own.is_some() => -1,
             Job::Doc(Matched::Existing { stored, .. }) => {
                 if renames(w.site, &inputs[*n], stored) {
@@ -442,7 +442,20 @@ pub async fn run(
             }
             Job::Doc(_) => 2,
             Job::Links { .. } => 3,
-        });
+        };
+        ready.sort_by_key(rank);
+        // With `--publish`, a document goes before an update that links it, so that one's
+        // publish doesn't link a draft (spec D13, n5). Renames and the rest are one rank
+        // here: only creates need renames first. A cycle keeps the order it has.
+        if publish {
+            let ranks: Vec<i8> = (ready.iter())
+                .map(|j| match rank(j) {
+                    0 => 1,
+                    r => r,
+                })
+                .collect();
+            ready = linked_first(site, &inputs, ready, &ranks);
+        }
         for (n, job) in ready {
             let input = &mut inputs[n];
             place(input, w.ids);
@@ -1767,6 +1780,57 @@ impl Writer<'_> {
             }
         }
     }
+}
+
+/// `ready` in the order it has, but each document after those it links (by slug or by id)
+/// whose `ranks` are no later than its own.
+fn linked_first(
+    site: &Site,
+    inputs: &[Input],
+    ready: Vec<(usize, Job)>,
+    ranks: &[i8],
+) -> Vec<(usize, Job)> {
+    // Each job by the collection and slug, and the collection and id, that name it.
+    let mut at: HashMap<(&str, String), usize> = HashMap::new();
+    for (i, (n, job)) in ready.iter().enumerate() {
+        let input = &inputs[*n];
+        let id = match job {
+            Job::Doc(Matched::Existing { id, .. }) => Some(id.to_string()),
+            Job::Links { id, .. } => Some(id.clone()),
+            _ => input.id.map(|id| id.to_string()),
+        };
+        for name in input.slug.iter().cloned().chain(id) {
+            at.insert((input.collection.as_str(), name), i);
+        }
+    }
+    let links: Vec<Vec<usize>> = (ready.iter().enumerate())
+        .map(|(i, (n, _))| {
+            let input = &inputs[*n];
+            let by_slug = (input.refs.iter()).map(|r| (r.collection.clone(), r.slug.clone()));
+            let by_id = id_links(site, input).map(|(_, c, id)| (c, id.to_string()));
+            (by_slug.chain(by_id))
+                .filter_map(|(c, name)| at.get(&(c.as_str(), name)).copied())
+                .filter(|&d| d != i && ranks[d] <= ranks[i])
+                .collect()
+        })
+        .collect();
+    fn visit(i: usize, links: &[Vec<usize>], seen: &mut [bool], order: &mut Vec<usize>) {
+        if std::mem::replace(&mut seen[i], true) {
+            return;
+        }
+        for &d in &links[i] {
+            visit(d, links, seen, order);
+        }
+        order.push(i);
+    }
+    let (mut seen, mut order) = (vec![false; ready.len()], Vec::new());
+    for i in 0..ready.len() {
+        visit(i, &links, &mut seen, &mut order);
+    }
+    let mut ready: Vec<Option<(usize, Job)>> = ready.into_iter().map(Some).collect();
+    (order.into_iter())
+        .filter_map(|i| ready[i].take())
+        .collect()
 }
 
 /// What `input` links by id, as a JSON pull writes links, in its fields and its

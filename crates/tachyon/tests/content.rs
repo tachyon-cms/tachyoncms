@@ -1601,6 +1601,29 @@ mod publish {
         assert_eq!(status, 200, "{res}");
     }
 
+    /// Two drafts already here, `a` linking `b`: `b` is published first, though `a` sorts
+    /// first, so `a`'s publish doesn't link a draft (spec D13, n5). One run.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_draft_linking_another_this_run_publishes_goes_live_in_the_same_run(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "parts/a.md", "---\ntitle: A\nnext: b\n---\n");
+        put(dir.path(), "parts/b.md", "---\ntitle: B\n---\n");
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+
+        let run = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        let lines = run.lines();
+        for l in ["^ publish parts/a", "^ publish parts/b"] {
+            assert!(lines.contains(&l), "{l}: {run:?}");
+        }
+        let b = by_slug(&admin, "parts", "b").await["id"].clone();
+        assert_eq!(live(&admin, "parts", "a").await.unwrap()["next"], b);
+        admin.close().await;
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn publish_key_publishes(pool: PgPool) {
         let (port, admin, _) = site(pool.clone()).await;
