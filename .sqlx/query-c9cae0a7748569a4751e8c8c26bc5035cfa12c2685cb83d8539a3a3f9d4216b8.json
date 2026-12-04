@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE documents SET\n               published = CASE WHEN published_file = $2\n                                THEN jsonb_set(published, '{hashSkipped}', 'true')\n                                ELSE published END,\n               draft = CASE WHEN draft_file = $2\n                            THEN jsonb_set(draft, '{hashSkipped}', 'true')\n                            ELSE draft END\n           WHERE tenant_id = $1 AND (published_file = $2 OR draft_file = $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c9cae0a7748569a4751e8c8c26bc5035cfa12c2685cb83d8539a3a3f9d4216b8"
+}

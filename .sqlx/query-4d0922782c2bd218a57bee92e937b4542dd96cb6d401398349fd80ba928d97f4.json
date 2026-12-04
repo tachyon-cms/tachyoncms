@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE versions SET data = jsonb_set(data, '{hashSkipped}', 'true')\n           WHERE tenant_id = $1 AND file_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4d0922782c2bd218a57bee92e937b4542dd96cb6d401398349fd80ba928d97f4"
+}

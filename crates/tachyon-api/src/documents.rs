@@ -356,6 +356,13 @@ pub async fn create(
         let would = checked.as_ref().map(|(u, f)| server_fields(u, f, &f.name));
         let mut prepared = judge(would.as_ref())?;
         check_links(&state, &access, &c, &prepared, &Held::new()).await?;
+        // A taken id is refused before a file is stored for it; checked again below.
+        if let Some(id) = sent
+            && checked.is_some()
+        {
+            let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
+            documents::check_client_id_in(&mut conn, id).await?;
+        }
         let stored = match &checked {
             Some((u, f)) => {
                 let (scope, focal) = (scope_of(u, &prepared.data), focal_of(&prepared.data));
@@ -761,7 +768,14 @@ pub async fn update(
         // A new file writes what it sets: the field rules judge what changes. The dry run
         // judges the name as sent, this run the one `reserve` numbered, which only it knows;
         // a refusal here gives up what was stored.
-        let file = file_writes(fields, Some(current));
+        // Its sets include taking away the stored file's `hashSkipped`, as a restore's do:
+        // every server-set field a new file changes is a write the field rules judge.
+        let sets = fields.map(|f| {
+            let mut sets = f.clone();
+            sets.entry("hashSkipped").or_insert(Value::Null);
+            sets
+        });
+        let file = file_writes(sets.as_ref(), Some(current));
         access.writes(&c, &file, Action::Update, Some(current))?;
         let mut input = with_fields(&patch, fields);
         // Block rows and nodes sent without ids take the stored ones, so a list sent back
@@ -779,7 +793,12 @@ pub async fn update(
                 let doc = merged(c.schema.data(), &input, Some(current));
                 access.hide(&c, e, Some(&doc))
             })?;
-        next.data.extend(fields.cloned().unwrap_or_default());
+        if let Some(fields) = fields {
+            // A new file is hashed, or skipped anew: the old file's mark goes with it,
+            // judged above.
+            next.data.remove("hashSkipped");
+            next.data.extend(fields.clone());
+        }
         Ok::<_, ApiError>((next, own))
     };
     // A URL is fetched only for a write that could pass: judged first without what its file

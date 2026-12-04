@@ -5,7 +5,7 @@
 //! The order matters for what a failure leaves behind: everything that can refuse the
 //! request without touching storage runs first (the size, the type, the payload's
 //! validation). Only then is a `pending` row reserved and the object stored, and a document
-//! write that fails after that gives the row up, so its cleanup deletes the object at once.
+//! write that fails after that deletes the object and the row at once.
 
 use std::path::Path;
 use std::pin::Pin;
@@ -1504,12 +1504,46 @@ async fn abandon(state: &AppState, file: Uuid) {
     }
 }
 
-/// `abandon` for a file this request stored, or tried to: should its row be gone already,
-/// its object is deleted by key.
+/// `abandon` for a file this request stored, or tried to. Only once the database says it's
+/// still unheld (pending, now gone) are its objects deleted, then its row, so a refused
+/// write leaves nothing; a write that committed though its answer was lost keeps its file.
+/// Should a delete fail, its cleanup, due now, finishes it; should it be held or its row be
+/// gone already, its object is queued for deletion by key, kept while a file serves it.
 async fn abandon_stored(state: &AppState, file: &FileRow) {
-    if let Err(error) = files::abandon_stored(&state.pool, file).await {
+    let warn = |error: DbError| {
         tracing::warn!(%error, file = %file.id, "couldn't give up an upload; it's cleaned up within the hour");
+    };
+    match files::abandon(&state.pool, file.id).await {
+        Ok(true) if deleted(state, file).await => {
+            if let Err(error) = files::forget_abandoned(&state.pool, file.id).await {
+                warn(error);
+            }
+        }
+        Ok(true) => {}
+        Ok(false) => {
+            if let Err(error) = files::abandon_stored(&state.pool, file).await {
+                warn(error);
+            }
+        }
+        Err(error) => warn(error),
     }
+}
+
+/// Whether `file`'s objects, the original's and any size's, are deleted from its storage.
+async fn deleted(state: &AppState, file: &FileRow) -> bool {
+    let Some(storage) = state.media.storages.get(&file.storage) else {
+        return false;
+    };
+    let dir = file.key.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let keys =
+        std::iter::once(file.key.clone()).chain(file.names.iter().map(|n| format!("{dir}/{n}")));
+    for key in keys {
+        if let Err(error) = storage.delete(&key).await {
+            tracing::warn!(%error, %key, "couldn't delete a refused upload; its cleanup does");
+            return false;
+        }
+    }
+    true
 }
 
 /// `write`'s result; when it failed, the file `stored` reserved for it is given up.

@@ -428,6 +428,75 @@ async fn row_exists(pool: &PgPool, file: Uuid) -> bool {
     !matches!(files::get(pool, file).await, Err(DbError::NotFound))
 }
 
+/// A refused upload whose objects storage won't delete at once is left to its cleanup, due
+/// now, which deletes them and its row.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_upload_storage_wont_delete_is_cleaned_up_by_its_job(pool: PgPool) {
+    let (storage, root) = named("default", 1);
+    let app = serve(&pool, storage).await;
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let app = signed_in(app, ADMIN).await;
+    let schema = json!({"slug": "media", "upload": true,
+                        "fields": [{"name": "code", "type": "text", "unique": true}]});
+    let res = send(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        Some(&schema.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let code = json!({"code": "x"});
+    let first = upload(
+        &app,
+        "POST",
+        "/api/media",
+        Some(&png(2, 2)),
+        "a.png",
+        Some(&code),
+    )
+    .await;
+    assert_eq!(first.status, 201, "{}", first.json);
+    let res = upload(
+        &app,
+        "POST",
+        "/api/media",
+        Some(&png(2, 2)),
+        "b.png",
+        Some(&code),
+    )
+    .await;
+    assert_eq!(res.status, 422, "{}", res.json);
+    let count = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM files")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    until("the refused file's row is deleted", async || {
+        count().await == 1
+    })
+    .await;
+    fn under(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .map(|e| e.unwrap().path())
+                .map(|p| if p.is_dir() { under(&p) } else { 1 })
+                .sum()
+        })
+    }
+    assert_eq!(under(&root), 1, "only the first file's object");
+    let by_job: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind = $1 AND state = 'done'")
+            .bind(CLEANUP)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(by_job, 1, "its cleanup did it");
+}
+
 /// Makes `job` due now, skipping a retry's back-off.
 async fn due_now(pool: &PgPool, job: Uuid) {
     sqlx::query("UPDATE jobs SET run_at = now() WHERE id = $1 AND state = 'queued'")
@@ -2530,6 +2599,149 @@ mod hash_walk {
         hashed_everywhere(&pool, found, &stored_hash(&pool, &d, found).await).await;
     }
 
+    /// A file the walk gives up on is marked `hashSkipped` in every copy, so a client
+    /// asking which documents still wait for hashes can leave it out; a hash, or a new
+    /// file, takes the mark away.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_skipped_file_is_marked_where_its_hashes_would_be(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (id, file) = posted(&app, &pool, "a.png", 3, true).await;
+        let (_, waiting) = posted(&app, &pool, "b.png", 4, true).await;
+        unhash(&pool, file).await;
+        let key = files::get(&pool, file).await.unwrap().key;
+        let bytes = std::fs::read(d.store.join(&key)).unwrap();
+        std::fs::remove_file(d.store.join(&key)).unwrap();
+        // Hashed already, so the walk only meets the missing one.
+        files::skip_hash(&pool, file).await.unwrap();
+        let skipped = copies(&pool, file).await;
+        assert!(skipped.len() >= 3, "draft, published, versions");
+        for c in &skipped {
+            assert_eq!(c["hashSkipped"], true, "{c}");
+        }
+        assert!(
+            copies(&pool, waiting)
+                .await
+                .iter()
+                .all(|c| c.get("hashSkipped").is_none())
+        );
+        let doc = ok(&app, "GET", &format!("/api/media/{id}?draft=true"), None).await;
+        assert_eq!(doc["hashSkipped"], true, "{doc}");
+        let wait = "/api/media?where[sha256][exists]=false&where[hashSkipped][exists]=false";
+        assert_eq!(ok(&app, "GET", wait, None).await["docs"], json!([]));
+        let all = "/api/media?where[sha256][exists]=false";
+        assert_eq!(ok(&app, "GET", all, None).await["docs"][0]["id"], id);
+        // Sent back as read, it's no change; it can't be sent otherwise.
+        let res = send(
+            &app,
+            "PATCH",
+            &format!("/api/media/{id}"),
+            Some(&json!({"hashSkipped": false}).to_string()),
+        )
+        .await;
+        assert_eq!(res.status, 422, "{}", res.json);
+
+        // The object is back and the operator clears the skip: the walk hashes it.
+        std::fs::write(d.store.join(&key), &bytes).unwrap();
+        sqlx::query("UPDATE files SET hash_skipped_at = NULL WHERE id = $1")
+            .bind(file)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let _w = worker(&pool, &d).await;
+        walk_now(&pool).await;
+        hashed_everywhere(&pool, file, &stored_hash(&pool, &d, file).await).await;
+        assert!(
+            copies(&pool, file)
+                .await
+                .iter()
+                .all(|c| c.get("hashSkipped").is_none())
+        );
+
+        // Skipped again, then replaced: the new file isn't skipped.
+        files::skip_hash(&pool, file).await.unwrap();
+        let res = upload(
+            &app,
+            "PATCH",
+            &format!("/api/media/{id}"),
+            Some(&png(5, 1)),
+            "c.png",
+            None,
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        assert!(res.json.get("hashSkipped").is_none(), "{}", res.json);
+    }
+
+    /// A version restored with a file the walk has since given up on is marked from the
+    /// file, not from what the version held when it was read: a skip landing in between
+    /// isn't lost.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_restore_marks_a_skipped_file_from_its_row(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (id, file) = posted(&app, &pool, "a.png", 3, true).await;
+        unhash(&pool, file).await;
+        files::skip_hash(&pool, file).await.unwrap();
+        // The version as a restore that read it just before the skip saw it.
+        sqlx::query("UPDATE versions SET data = data - 'hashSkipped' WHERE file_id = $1")
+            .bind(file)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let version: Uuid =
+            sqlx::query_scalar("SELECT id FROM versions WHERE file_id = $1 ORDER BY id LIMIT 1")
+                .bind(file)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let uri = format!("/api/media/{id}/versions/{version}/restore");
+        let restored = ok(&app, "POST", &uri, None).await;
+        assert_eq!(restored["hashSkipped"], true, "{restored}");
+    }
+
+    /// A replacement takes a skipped file's mark away, a write to `hashSkipped` the field's
+    /// update rule judges, as a restore's is: one who may not change it can't replace it.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_replace_that_drops_the_mark_is_judged_by_its_rule(pool: PgPool) {
+        let d = dirs();
+        let app = api(&pool, &d).await;
+        let schema = json!({"slug": "media", "upload": true,
+            "versions": {"drafts": true}, "fields": [
+            {"name": "alt", "type": "text"},
+            {"name": "hashSkipped", "type": "checkbox",
+             "access": {"update": {"role": "admin"}}}
+        ]});
+        ok(&app, "POST", "/api/admin/collections", Some(schema)).await;
+        let (skipped, file) = posted(&app, &pool, "a.png", 3, true).await;
+        let (plain, _) = posted(&app, &pool, "b.png", 4, true).await;
+        files::skip_hash(&pool, file).await.unwrap();
+        common::add_user(&pool, "ed@example.com", "editor").await;
+        let raw = tachyon_api::router_with(pool.clone(), api_options(&d, 0, None))
+            .await
+            .unwrap();
+        let editor = signed_in(raw, "ed@example.com").await;
+        let replace = async |id: &str| {
+            let uri = format!("/api/media/{id}");
+            upload(&editor, "PATCH", &uri, Some(&png(5, 1)), "c.png", None).await
+        };
+        let res = replace(&plain).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        let res = replace(&skipped).await;
+        assert_eq!(res.status, 403, "{}", res.json);
+        let res = upload(
+            &app,
+            "PATCH",
+            &format!("/api/media/{skipped}"),
+            Some(&png(5, 1)),
+            "c.png",
+            None,
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        assert!(res.json.get("hashSkipped").is_none(), "{}", res.json);
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_batch_with_every_object_missing_is_retried_before_skipping(pool: PgPool) {
         let d = dirs();
@@ -3043,9 +3255,10 @@ mod hash_walk {
             .await;
             let again = pending(&pool).await;
             assert_eq!(again.len(), 1, "never a second walk: {again:?}");
-            // That one fails too, and the file is passed over: nothing left, nothing queued.
-            fail_unknown(&pool, again[0].0).await;
+            // The file is passed over, then that walk fails too: nothing left, nothing queued.
+            // Skipped first, so no tick in between sees it still waiting and queues a walk.
             files::skip_hash(&pool, file).await.unwrap();
+            fail_unknown(&pool, again[0].0).await;
             assert_eq!(unhashed(&pool).await, 0);
             tokio::time::sleep(every * 3).await;
             assert!(pending(&pool).await.is_empty());
