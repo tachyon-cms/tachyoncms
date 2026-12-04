@@ -4836,6 +4836,39 @@ mod image {
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_hostile_file_name_is_sent_as_its_name(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        // Quotes and a semicolon go as they are.
+        let name = "a\"b; d=\"e\".png";
+        put_bytes(dir.path(), &format!("notes/{name}"), &png());
+        put(dir.path(), "notes/a.md", "![](<a%22b; d=%22e%22.png>)\n");
+        // A line break would end the part's header line: refused before any request.
+        let other = fixtures::encoded(&fixtures::gradient(8, 8), ::image::ImageFormat::Png);
+        put_bytes(dir.path(), "notes/x\r\nX-Injected: 1.png", &other);
+        put(
+            dir.path(),
+            "notes/x.md",
+            "![](<x%0D%0AX-Injected: 1.png>)\n",
+        );
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr.contains(
+                "✗ notes/x.md: body: line 1: `x%0D%0AX-Injected: 1.png`: its name has a control character, which an upload can't carry; rename the file"
+            ),
+            "{run:?}"
+        );
+        let media = get(&admin, "/api/media?depth=0").await;
+        let docs = media["docs"].as_array().unwrap();
+        assert_eq!(docs.len(), 1, "{media}");
+        // The whole name arrived, not cut at a quote or `;`: the server keeps it without
+        // its quotes, as it keeps any name.
+        assert_eq!(docs[0]["filename"], name.replace('"', ""), "{media}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn dot_env_and_git_config_images_fail(pool: PgPool) {
         let (port, admin, key) = images(pool.clone()).await;
         let dir = tempfile::tempdir().unwrap();

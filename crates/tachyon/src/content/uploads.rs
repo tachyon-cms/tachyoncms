@@ -145,6 +145,14 @@ impl Uploads {
         let r = (site.collections.get(target))
             .filter(|r| r.schema.upload.is_some())
             .ok_or_else(|| format!("{target} isn't an upload collection this key can see"))?;
+        // The multipart header carries the name as it is; a line break in it would end that
+        // header's line.
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        if name.chars().any(char::is_control) {
+            let why =
+                "its name has a control character, which an upload can't carry; rename the file";
+            return Err(why.into());
+        }
         let hash = self.hash(r, target, file)?.hash;
         let found = match self.found.get(&key) {
             Some(f) => *f,
