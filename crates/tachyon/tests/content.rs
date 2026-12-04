@@ -2058,6 +2058,50 @@ mod publish {
         admin.close().await;
     }
 
+    /// A `_published` linking a document with no published copy can't be restored: the dry
+    /// run says so with the real run's line, for a new document and one here already
+    /// (spec D11, n5).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_dry_run_holds_a_published_copy_linking_a_draft_as_the_real_run_does(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let mut ids = Vec::new();
+        for p in ["c", "d"] {
+            let (status, res) = admin
+                .send(
+                    Method::POST,
+                    "/api/parts",
+                    Some(json!({"title": p, "slug": p})),
+                )
+                .await;
+            assert_eq!(status, 201, "{res}");
+            ids.push(res["id"].as_str().unwrap().to_owned());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // `b` is new, `d` a draft here; both copies link `c`, a draft.
+        for p in ["b", "d"] {
+            let copy = json!({"title": p, "slug": p, "next": ids[0]});
+            let file = json!({"title": p, "slug": p, "_published": copy});
+            put(dir.path(), &format!("parts/{p}.json"), &file.to_string());
+        }
+        let dry = push(port, &key, dir.path(), &["--dry-run", "--publish"]).await;
+        let real = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!(real.code, Some(0), "{real:?}");
+        for p in ["b", "d"] {
+            let line = format!(
+                "! parts/{p}: not published; next links to a document that isn't published"
+            );
+            assert!(real.stderr.contains(&line), "{line}: {real:?}");
+        }
+        assert_eq!(
+            dry.stdout.replace(" (forecast)", ""),
+            real.stdout,
+            "{dry:?}{real:?}"
+        );
+        assert_eq!(dry.stderr, real.stderr, "{dry:?}{real:?}");
+        admin.close().await;
+    }
+
     /// A link inside a `hasMany` field the server names by its path (`related.0`, `related.1`):
     /// the line names the field, once.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

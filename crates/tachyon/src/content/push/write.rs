@@ -1172,7 +1172,13 @@ impl Writer<'_> {
             None if self.dry_run => {
                 let only = (only.as_slice(), replace);
                 match self.forecast(input, &c, id, created, draft, only).await? {
-                    Some(Published::Done) => Some(self.held_by_links(input).await?),
+                    Some(Published::Done) => {
+                        let by_slug = (input.refs.iter())
+                            .map(|r| (r.at.clone(), r.collection.clone(), r.slug.clone()));
+                        let by_id =
+                            id_links(self.site, input).map(|(f, c, id)| (f, c, id.to_string()));
+                        Some(self.held_by_links(by_slug.chain(by_id).collect()).await?)
+                    }
                     other => other,
                 }
             }
@@ -1525,15 +1531,16 @@ impl Writer<'_> {
         }
     }
 
-    /// A dry run's forecast of the server's rule on links (n5): `Done`, unless `input`
-    /// links a document with no published copy once the run has published what it does.
+    /// A dry run's forecast of the server's rule on links (n5): `Done`, unless one of
+    /// `links` (where it is, collection, and slug or id) names a document with no published
+    /// copy once the run has published what it does.
     /// Uploads are the gate's to judge; a server error reading one is left to the real run.
-    async fn held_by_links(&mut self, input: &Input) -> Result<Published, Fatal> {
-        let by_slug =
-            (input.refs.iter()).map(|r| (r.at.clone(), r.collection.clone(), r.slug.clone()));
-        let by_id = id_links(self.site, input).map(|(f, c, id)| (f, c, id.to_string()));
+    async fn held_by_links(
+        &mut self,
+        links: Vec<(String, String, String)>,
+    ) -> Result<Published, Fatal> {
         let mut fields: Vec<String> = Vec::new();
-        for (at, c, name) in by_slug.chain(by_id).collect::<Vec<_>>() {
+        for (at, c, name) in links {
             let field = at.split('.').next().unwrap_or_default().to_owned();
             let to = self.site.collections.get(&c);
             if fields.contains(&field)
@@ -1658,9 +1665,19 @@ impl Writer<'_> {
             }
         }
         if self.dry_run {
-            self.out
-                .line(&format!("^ publish {name} (_published, forecast)"));
-            self.went(input, &uuid.to_string(), true);
+            // `_published` links by id; what goes live is all of it (spec D11, n5).
+            let fields = &self.remote(input).schema.fields;
+            let links = (tachyon_core::validate::relations(fields, published).into_iter())
+                .map(|l| (l.path, l.relation_to, l.id.to_string()))
+                .collect();
+            match self.held_by_links(links).await? {
+                Published::Done => {
+                    self.out
+                        .line(&format!("^ publish {name} (_published, forecast)"));
+                    self.went(input, &uuid.to_string(), true);
+                }
+                held => self.report(input, &name, held, ""),
+            }
             // As the real run leaves it, groups merged as the server merges them: for the top
             // level's line to compare with.
             let fields = self.remote(input).schema.data();
