@@ -433,6 +433,8 @@ impl<'s, 'k> Reader<'s, 'k> {
                         if let Some(alt) = alt
                             && let Some(Value::Object(file)) = self.top().children.last_mut()
                         {
+                            // Nothing lands in the paragraph between the node and its alt.
+                            debug_assert!(file["attrs"].get("path").is_some(), "{file:?}");
                             file["attrs"]["alt"] = alt.into();
                         }
                     }
@@ -844,7 +846,9 @@ impl<'s, 'k> Reader<'s, 'k> {
 
     /// An image, `![alt](media:<collection>/<id>)` or `media:<id>` where the field holds
     /// files from one collection only: an upload node, which its paragraph becomes. Its
-    /// alt text is the file's own, so what's written here is dropped.
+    /// alt text is the file's own, so what's written here is dropped. In files mode, an
+    /// image naming neither a URL nor `media:` is a local file: its node holds the path as
+    /// written, its line and its alt text, which content push gives a new upload.
     fn image(&mut self, dest: &str, title: &str, line: usize) -> Result<(), Refusal> {
         if !title.is_empty() {
             return Err((
