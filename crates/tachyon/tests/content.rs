@@ -6630,7 +6630,37 @@ mod image {
         assert_eq!(run.code, Some(2), "{run:?}");
         assert!(
             run.stderr.contains(
-                "this key can't read the file hashes in media; give it read on media's sha256 and storedSha256, or every push would upload again"
+                "this key can't read the file hashes in media; give it read on media's filename, sha256 and storedSha256, or every push would upload again"
+            ),
+            "{run:?}"
+        );
+        assert_eq!(writes(&pool).await, before, "{run:?}");
+        admin.close().await;
+    }
+
+    /// Push asks which files have a hash by `filename` too: a key that can't read it
+    /// stops before uploading, told so.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_key_that_cant_read_filenames_stops_before_uploading(pool: PgPool) {
+        let (port, admin, _) = images(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "media", "upload": true, "fields": [
+                {"name": "alt", "type": "text"},
+                {"name": "filename", "type": "text", "access": {"read": {"role": "admin"}}},
+            ]}),
+        )
+        .await;
+        let key = support::user_key(&admin, "editor", &["*:write"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "notes/a.png", &png());
+        put(dir.path(), "notes/a.md", "![](a.png)\n");
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(2), "{run:?}");
+        assert!(
+            run.stderr.contains(
+                "this key can't read the file hashes in media; give it read on media's filename, sha256 and storedSha256, or every push would upload again"
             ),
             "{run:?}"
         );

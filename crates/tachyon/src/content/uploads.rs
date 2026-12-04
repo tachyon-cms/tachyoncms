@@ -80,14 +80,14 @@ pub struct Uploads {
 /// Stops the run: the key can't filter `target` by its hashes (spec D8, M11).
 pub fn unreadable_hashes(target: &str) -> Fatal {
     Fatal(format!(
-        "this key can't read the file hashes in {target}; give it read on {target}'s sha256 and storedSha256, or every push would upload again"
+        "this key can't read the file hashes in {target}; give it read on {target}'s filename, sha256 and storedSha256, or every push would upload again"
     ))
 }
 
-/// Whether the key reads both hash fields of `r`: in the schema it was shown, and not
-/// refused by its access entry.
+/// Whether the key reads every field push asks hashes by in `r` (`unhashed` filters by
+/// `filename` too): in the schema it was shown, and not refused by its access entry.
 pub fn hashes_readable(r: &Remote) -> bool {
-    ["sha256", "storedSha256"].iter().all(|k| {
+    ["filename", "sha256", "storedSha256"].iter().all(|k| {
         r.schema.data().iter().any(|f| f.name == *k)
             && r.access.get("fields").is_none_or(|a| a[*k]["read"] == true)
     })
