@@ -1648,9 +1648,11 @@ impl Writer<'_> {
                 self.out.note(&format!("! {name}: {why}"));
                 self.out.unpublished += 1;
             }
+            // Either side may hold the edit: an editor's in the draft, or a sidecar this run
+            // doesn't push.
             Published::Outside { named, hidden } => {
                 let why = format!(
-                    "not published; draft has edits not in your files ({})",
+                    "not published; the draft and your files differ on {}",
                     outside_list(&named, hidden)
                 );
                 self.out.note(&format!("! {name}: {why}"));

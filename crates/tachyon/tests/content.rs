@@ -1688,7 +1688,7 @@ mod publish {
         );
         assert_eq!(
             run.stderr,
-            "! posts/hello-world: not published; draft has edits not in your files (summary)\n",
+            "! posts/hello-world: not published; the draft and your files differ on summary\n",
             "{run:?}"
         );
         assert_eq!(
@@ -2035,7 +2035,7 @@ mod publish {
         assert_eq!(lines.iter().filter(|l| l.starts_with("^ ")).count(), 3);
         assert_eq!(
             run.stderr,
-            "! posts/hello-world: not published; draft has edits not in your files (summary)\n\
+            "! posts/hello-world: not published; the draft and your files differ on summary\n\
              ! posts/later: not published; its file says `_status: draft`\n",
             "{run:?}"
         );
@@ -2519,7 +2519,7 @@ mod publish {
             Some(0)
         );
         edit(&admin, "cards", "x", json!({"meta": {"b": "B2"}})).await;
-        let line = "! cards/x: not published; draft has edits not in your files (meta.b)\n";
+        let line = "! cards/x: not published; the draft and your files differ on meta.b\n";
 
         for (file, said) in [
             (r#"{"title": "T", "meta": {"a": "A"}}"#, "= cards/x"),
@@ -2582,7 +2582,7 @@ mod publish {
         let run = push(port, &key, dir.path(), &["--publish"]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
         assert_eq!(
-            run.stderr, "! cards/x: not published; draft has edits not in your files (meta.b)\n",
+            run.stderr, "! cards/x: not published; the draft and your files differ on meta.b\n",
             "{run:?}"
         );
         let card = live(&admin, "cards", "x").await.unwrap();
@@ -6080,7 +6080,7 @@ mod image {
             assert_eq!(
                 run.stderr,
                 format!(
-                    "! media/{id}: not published; draft has edits not in your files (caption)\n\
+                    "! media/{id}: not published; the draft and your files differ on caption\n\
                      ! notes/a: not published; its image media/{id} isn't published\n"
                 ),
                 "{run:?}"
@@ -6304,7 +6304,7 @@ mod image {
                 "{dry:?}\n{real:?}"
             );
             let held = format!(
-                "! media/{id}: not published; draft has edits not in your files (blurb, credit)\n\
+                "! media/{id}: not published; the draft and your files differ on blurb, credit\n\
                  ! notes/a: not published; its image media/{id} isn't published\n"
             );
             assert_eq!(real.stderr, held, "{real:?}");
@@ -6430,7 +6430,7 @@ mod image {
             assert_eq!(run.code, Some(1), "{run:?}");
             assert!(run.stderr.contains("✗ notes/b.md: "), "{run:?}");
             for line in [
-                format!("! media/{id}: not published; draft has edits not in your files (alt)"),
+                format!("! media/{id}: not published; the draft and your files differ on alt"),
                 format!("! notes/a: not published; its image media/{id} isn't published"),
             ] {
                 assert!(run.stderr.contains(&line), "{line}: {run:?}");
@@ -6590,7 +6590,7 @@ mod image {
             let run = push(port, &key, dir.path(), &["--publish"]).await;
             assert_eq!(run.code, Some(0), "{run:?}");
             let line =
-                format!("! media/{id}: not published; draft has edits not in your files (alt)");
+                format!("! media/{id}: not published; the draft and your files differ on alt");
             assert!(run.stderr.contains(&line), "{run:?}");
             assert_eq!(live(&admin, &id).await.unwrap()["alt"], "A cat");
             admin.close().await;
@@ -6701,7 +6701,7 @@ mod image {
             assert_eq!(
                 run.stderr,
                 format!(
-                    "! media/{id}: not published; draft has edits not in your files (alt)\n\
+                    "! media/{id}: not published; the draft and your files differ on alt\n\
                      ! notes/a: not published; its image media/{id} isn't published\n"
                 ),
                 "{run:?}"
@@ -6769,7 +6769,7 @@ mod image {
             assert_eq!(
                 run.stderr,
                 format!(
-                    "! media/{id}: not published; draft has edits not in your files (caption)\n"
+                    "! media/{id}: not published; the draft and your files differ on caption\n"
                 ),
                 "{run:?}"
             );
