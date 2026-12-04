@@ -527,7 +527,8 @@ pub async fn resolve_refs(
 /// names a document here, except those in `known`: made by this run with that id, or
 /// found already. Looked up in `[in]` lists of ids (GET only); a collection the key
 /// can't read, or whose drafts it can't, is left to the server. Returns each file's
-/// failures, a line per link: "author: no document <id> in authors here".
+/// failures, a line per link, in the order the file first names it: "author: no
+/// document <id> in authors here".
 pub async fn check_ids(
     client: &Client,
     site: &Site,
@@ -560,13 +561,16 @@ pub async fn check_ids(
     Ok(links
         .iter()
         .map(|links| {
-            let mut why: Vec<String> = links
-                .iter()
+            let mut why: Vec<String> = Vec::new();
+            let missing = (links.iter())
                 .filter(|(_, c, id)| checked(c, id) && !unread.contains(c.as_str()))
-                .filter(|(_, c, id)| !found.contains(&(c.clone(), id.to_string())))
-                .map(|(f, c, id)| format!("{f}: no document {id} in {c} here"))
-                .collect();
-            why.dedup();
+                .filter(|(_, c, id)| !found.contains(&(c.clone(), id.to_string())));
+            for (f, c, id) in missing {
+                let line = format!("{f}: no document {id} in {c} here");
+                if !why.contains(&line) {
+                    why.push(line);
+                }
+            }
             why
         })
         .collect())

@@ -5099,6 +5099,40 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// A link by id named twice in a file (its draft and its `_published`, say) is one line,
+    /// in the order the file first names it.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_missing_link_by_id_named_twice_is_one_line(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "duos", "versions": {"drafts": true}, "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "a", "type": "relationship", "relationTo": "authors"},
+                {"name": "b", "type": "relationship", "relationTo": "authors"},
+            ]}),
+        )
+        .await;
+        let (x, z) = (
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f91",
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f92",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = json!({"slug": "d", "a": x, "b": z, "_published": {"slug": "d", "a": x}});
+        put(dir.path(), "duos/d.json", &file.to_string());
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert_eq!(
+            run.stderr,
+            format!(
+                "✗ duos/d.json: a: no document {x} in authors here\n\
+                 ✗ duos/d.json: b: no document {z} in authors here\n"
+            ),
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
     /// A JSON pull links by id. Pushed to a server that doesn't take ids, a link naming a
     /// document that isn't there fails its file before any write, with the same line in
     /// the dry run as in the real run (spec D5, I5).
