@@ -1109,9 +1109,13 @@ impl Writer<'_> {
         let mut held = None;
         for k in keys {
             self.publish_image(&k).await?;
-            let id = self.images[&k].id;
-            // A dry run's new upload: forecast as published with the run.
+            let image = &self.images[&k];
+            let id = image.id;
+            // A dry run's new upload: forecast as published with the run, unless it isn't.
             if id.is_nil() {
+                if self.live.get(&k) == Some(&false) && held.is_none() {
+                    held = Some(image.rel.to_string_lossy().into_owned());
+                }
                 continue;
             }
             let live = match self.live.get(&k) {
@@ -1155,6 +1159,33 @@ impl Writer<'_> {
             true => file.clone(),
             false => format!("{c}/{id}"),
         };
+        let how = if self.dry_run { " (forecast)" } else { "" };
+        // Its sidecar, read as its document is: `_status: draft` keeps it a draft, and
+        // `_published` says what's live itself, as for a document (spec D13, P2).
+        let side = match image.sidecar.clone() {
+            None => None,
+            Some(fields) => match self.sidecar(c, &image.rel, fields).await? {
+                Ok(side) => Some(side),
+                Err(why) => {
+                    self.say(r.drafts, c, &file, &name, Published::Failed(why), how);
+                    return Ok(());
+                }
+            },
+        };
+        let image = &self.images[key];
+        let draft = side
+            .as_ref()
+            .is_some_and(|s| s.0.status == Some(Status::Draft));
+        if side.as_ref().is_some_and(|s| s.0.published.is_some()) || draft {
+            // Its posts are held only while it has no published copy.
+            let had = !id.is_nil() && matches!(live(self.client, c, id).await?, Ok(Some(_)));
+            self.live.insert(key.clone(), had);
+            if draft {
+                let why = "not published; its file says `_status: draft`".to_owned();
+                self.say(r.drafts, c, &file, &name, Published::Skipped(why), how);
+            }
+            return Ok(());
+        }
         let done = match (created, self.dry_run) {
             (true, true) => Published::Done,
             (true, false) => match self.uploads.updated_at(id) {
@@ -1186,7 +1217,7 @@ impl Writer<'_> {
                     // A sidecar this run didn't write: its fields are the run's to publish
                     // only where the draft holds them (spec P2).
                     let (mut only, mut differ) = (Vec::new(), Vec::new());
-                    for (k, v) in image.sidecar.iter().flatten() {
+                    for (k, v) in side.iter().flat_map(|s| &s.0.fields) {
                         match draft.get(k).unwrap_or(&Value::Null) == v {
                             true => only.push(k.clone()),
                             false => differ.push(k.clone()),
@@ -1233,9 +1264,29 @@ impl Writer<'_> {
         if done == Published::Done {
             self.live.insert(key.clone(), true);
         }
-        let how = if self.dry_run { " (forecast)" } else { "" };
         self.say(r.drafts, c, &file, &name, done, how);
         Ok(())
+    }
+
+    /// The sidecar beside `rel`, an upload in `c` this run doesn't push, from its `fields`
+    /// as read: checked as its document would be, each link by slug looked up unless this
+    /// run knows it; with every slug found. Why not, where it can't be read so.
+    async fn sidecar(
+        &self,
+        c: &str,
+        rel: &Path,
+        fields: Map<String, Value>,
+    ) -> Result<Result<(Input, HashMap<Key, String>), String>, Fatal> {
+        let mut path = rel.as_os_str().to_owned();
+        path.push(".json");
+        let path = PathBuf::from(path);
+        let shown = path.display().to_string();
+        let src = Value::Object(fields).to_string();
+        let side = match read_document(self.site, c, &path, &src) {
+            Ok(side) => side,
+            Err(errors) => return Ok(Err(format!("{shown}: {}", errors.join("; ")))),
+        };
+        Ok(Ok((side, HashMap::new())))
     }
 
     /// What holds a real publish back before it's sent, `None` when nothing does:

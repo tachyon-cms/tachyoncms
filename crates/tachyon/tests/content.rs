@@ -6044,6 +6044,104 @@ mod image {
             admin.close().await;
         }
 
+        /// After a pull, a sidecar holds an editor's unpublished draft and, as `_published`,
+        /// what's live: pushing only the posts never publishes the image on its say-so,
+        /// focal point included (spec P2). The post goes live: its image has a live copy.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_pulled_sidecar_doesnt_publish_an_editors_draft(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_drafts(&admin).await;
+            let key = publisher(&admin).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(dir.path(), "media/x.png.json", r#"{"caption": "Ours"}"#);
+            put(dir.path(), "notes/a.md", "![A cat](../media/x.png)\n");
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let was = live(&admin, &id).await.unwrap();
+            assert_eq!(was["caption"], "Ours");
+            let edit = json!({"caption": "An editor's unfinished", "focalX": 10, "focalY": 90});
+            let at = format!("/api/media/{id}");
+            let (status, res) = admin.send(Method::PATCH, &at, Some(edit)).await;
+            assert_eq!(status, 200, "{res}");
+            assert_eq!(live(&admin, &id).await.unwrap()["caption"], "Ours");
+
+            let pulled = tempfile::tempdir().unwrap();
+            let run = pull(port, &key, pulled.path(), &["--markdown", "--files"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let side = std::fs::read_to_string(pulled.path().join("media/x.png.json")).unwrap();
+            assert!(side.contains("\"_published\""), "{side}");
+            for flags in [&["--dry-run", "--publish"][..], &["--publish"]] {
+                let mut args = vec!["--collection", "notes"];
+                args.extend(flags);
+                let run = push(port, &key, pulled.path(), &args).await;
+                assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+                assert!(!run.stdout.contains("^ publish media/"), "{run:?}");
+            }
+            let now = live(&admin, &id).await.unwrap();
+            for k in ["caption", "focalX", "focalY", "updatedAt"] {
+                assert_eq!(now[k], was[k], "{k}");
+            }
+            admin.close().await;
+        }
+
+        /// A sidecar saying `_status: draft` keeps its image a draft when only the posts
+        /// linking it are pushed, as it does pushed whole; a post is held only while the
+        /// image has no live copy.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_sidecar_saying_draft_keeps_its_image_a_draft(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_drafts(&admin).await;
+            let key = publisher(&admin).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(dir.path(), "media/x.png.json", r#"{"caption": "Ours"}"#);
+            put(dir.path(), "notes/a.md", "![A cat](../media/x.png)\n");
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            put(
+                dir.path(),
+                "media/x.png.json",
+                r#"{"_status": "draft", "caption": "Ours"}"#,
+            );
+            let draft = format!("! media/{id}: not published; its file says `_status: draft`\n");
+            let held = format!("! notes/a: not published; its image media/{id} isn't published\n");
+            let args = ["--collection", "notes", "--publish"];
+            let run = push(port, &key, dir.path(), &args).await;
+            assert_eq!(run.code, Some(0), "{run:?}");
+            assert_eq!(run.stderr, format!("{draft}{held}"), "{run:?}");
+            assert!(live(&admin, &id).await.is_none());
+
+            // With a live copy, the post goes live; the image's draft still doesn't.
+            let (status, res) = admin
+                .send(Method::POST, &format!("/api/media/{id}/publish"), None)
+                .await;
+            assert_eq!(status, 200, "{res}");
+            let at = format!("/api/media/{id}");
+            let edit = Some(json!({"caption": "Ours, edited"}));
+            let (status, res) = admin.send(Method::PATCH, &at, edit).await;
+            assert_eq!(status, 200, "{res}");
+            put(
+                dir.path(),
+                "media/x.png.json",
+                r#"{"_status": "draft", "caption": "Ours, edited"}"#,
+            );
+            let run = push(port, &key, dir.path(), &args).await;
+            assert_eq!(run.code, Some(0), "{run:?}");
+            assert_eq!(run.stderr, draft, "{run:?}");
+            assert!(run.lines().contains(&"^ publish notes/a"), "{run:?}");
+            assert_eq!(live(&admin, &id).await.unwrap()["caption"], "Ours");
+            admin.close().await;
+        }
+
         /// Two paths to one new image: whichever post publishes first, the upload is this
         /// run's, so it's published outright (spec D13).
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

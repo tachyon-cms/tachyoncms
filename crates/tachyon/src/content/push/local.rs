@@ -432,7 +432,7 @@ fn or_list(items: &[String]) -> String {
     }
 }
 
-/// A sidecar's `id`, and its fields.
+/// A sidecar's `id`, and its fields with its `_status` and `_published`.
 type Sidecar = (Option<Uuid>, Map<String, Value>);
 
 /// The `id` and fields of `rel`'s sidecar, `<rel>.json`, if it has one (pull
@@ -451,8 +451,8 @@ fn sidecar(dir: &Path, rel: &Path) -> Result<Option<Sidecar>, String> {
         return Err(format!("{shown} isn't a JSON object"));
     };
     let id = v.remove("id");
-    // The CLI's own `_` keys name no field.
-    v.retain(|k, _| !k.starts_with('_'));
+    // The CLI's own `_` keys name no field; `_status` and `_published` say what to publish.
+    v.retain(|k, _| !k.starts_with('_') || ["_status", "_published"].contains(&k.as_str()));
     let id = match id.as_ref() {
         None | Some(Value::Null) => None,
         Some(id) => Some(
@@ -472,7 +472,7 @@ pub(super) struct Image {
     pub created: bool,
     /// Its file replaced by this run (or a dry run's plan).
     pub replaced: bool,
-    /// Its sidecar's fields, where it has one.
+    /// Its sidecar's fields, with its `_status` and `_published`, where it has one.
     pub sidecar: Option<Map<String, Value>>,
     /// The files of the run linking it, by path.
     pub by: BTreeSet<String>,
