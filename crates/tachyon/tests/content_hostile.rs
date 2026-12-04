@@ -1373,3 +1373,68 @@ async fn a_conflict_that_isnt_a_taken_id_is_said_as_the_server_says_it() {
     );
     assert!(!ran.stderr.contains("taken"), "{}", ran.stderr);
 }
+
+/// A server (or a proxy before it) that refuses an upload before reading it fails that
+/// file, whether it closes the connection with no answer or answers and closes while the
+/// file is still being sent: it was reached, so the run goes on to the next (exit 1).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_refused_unread_fails_its_file_and_the_run_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("media")).unwrap();
+    for name in ["a.png", "b.png"] {
+        let mut bytes = vec![0u8; 8 << 20];
+        bytes[0] = name.as_bytes()[0];
+        fs::write(dir.path().join("media").join(name), bytes).unwrap();
+    }
+    let schemas = media();
+    let posts = Arc::new(AtomicUsize::new(0));
+    let sent = posts.clone();
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let (schemas, sent) = (schemas.clone(), sent.clone());
+        async move {
+            let path = req.uri().path_and_query().unwrap().as_str().to_owned();
+            if path == "/api/access" {
+                let right = json!({"read": true, "readDrafts": true, "create": true});
+                return ok(json!({"collections": {"media": right}, "globals": {}}));
+            }
+            if let Some(r) = site(&path, &schemas) {
+                return r;
+            }
+            if path == "/api/media" {
+                // Not a byte of the body read: the first connection dropped with no
+                // answer (a silent unwind, no panic message), the second answered.
+                if sent.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::panic::resume_unwind(Box::new(()));
+                }
+                let status = axum::http::StatusCode::PAYLOAD_TOO_LARGE;
+                return (
+                    status,
+                    axum::Json(json!({"status": 413, "detail": "too big"})),
+                )
+                    .into_response();
+            }
+            page(json!([]))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ran = content("push", dir.path(), port, &[], &[]).await;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(posts.load(Ordering::SeqCst), 2, "{}", ran.stderr);
+    let closed = |f: &str| {
+        format!(
+            "✗ {f}: POST /api/media broke off: the server closed the connection while {f} was being sent"
+        )
+    };
+    let lines: Vec<&str> = ran.stderr.lines().collect();
+    // The first file's connection closed unanswered; the second's answer may or may not
+    // have come back before its connection closed.
+    assert_eq!(lines[0], closed("media/a.png"), "{}", ran.stderr);
+    let answered = "✗ media/b.png: POST /api/media answered 413: too big";
+    assert!(
+        [answered.to_owned(), closed("media/b.png")].contains(&lines[1].to_owned()),
+        "{}",
+        ran.stderr
+    );
+}

@@ -406,17 +406,21 @@ impl Client {
         Ok(self.long.request(method, api_url(&self.base, path)?))
     }
 
-    /// Sends `form`, a multipart upload, as [`Client::request`] builds it. Never retried
-    /// (spec D15): a re-run finds what a lost upload made by its hash.
+    /// Sends `form`, a multipart upload of `file`, as [`Client::request`] builds it. Never
+    /// retried (spec D15): a re-run finds what a lost upload made by its hash.
     pub async fn send_form(
         &self,
         method: Method,
         path: &str,
+        file: &std::path::Path,
         form: reqwest::multipart::Form,
     ) -> Result<Value, Failure> {
         let req = self.request(method, path).map_err(Failure::Stopped)?;
         // A body that fails as it's read (the file changed or couldn't be read) is that
-        // upload's failure; anything else is the server out of reach.
+        // upload's failure, and so is a connection the server ends or lets go quiet while
+        // the file is sent (a body-size limit, an auth proxy): it was reached. Only one
+        // that couldn't be made is the server out of reach. hyper gives back an answer
+        // sent before the body was read where it got it.
         let res = (req.multipart(form).send().await).map_err(|e| {
             let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
             while let Some(c) = cause {
@@ -425,7 +429,16 @@ impl Client {
                 }
                 cause = c.source();
             }
-            Failure::Stopped(self.unreachable(&e))
+            let file = file.display();
+            match (e.is_connect(), e.is_timeout()) {
+                (true, _) => Failure::Stopped(self.unreachable(&e)),
+                (_, true) => Failure::Unsent(format!(
+                    "the server didn't answer in time while {file} was being sent"
+                )),
+                _ => Failure::Unsent(format!(
+                    "the server closed the connection while {file} was being sent"
+                )),
+            }
         })?;
         self.answer(res).await
     }
@@ -975,6 +988,46 @@ mod tests {
         }
     }
 
+    /// A server that closes an upload's connection unread (a body-size limit, an auth
+    /// proxy) fails that upload, in its words where they arrived: it was reached, so the
+    /// run goes on.
+    #[tokio::test]
+    async fn an_upload_the_server_closes_unread_is_its_own_failure() {
+        use reqwest::multipart::{Form, Part};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let refused = &b"HTTP/1.1 413 Payload Too Large\r\ncontent-length: 0\r\n\r\n"[..];
+        for answer in [&b""[..], refused] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                // The request line and headers, never the body.
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut b = [0u8; 1];
+                    if s.read(&mut b).await.unwrap() == 0 {
+                        break;
+                    }
+                    head.push(b[0]);
+                }
+                let _ = s.write_all(answer).await;
+            });
+            let part = Part::bytes(vec![0u8; 16 << 20]).file_name("a.png");
+            let form = Form::new().part("file", part);
+            let base = server_url(&format!("http://{addr}")).unwrap();
+            let file = std::path::Path::new("media/a.png");
+            let sent = (client(base).send_form(Method::POST, "api/media", file, form)).await;
+            match sent {
+                Err(Failure::Status { status: 413, .. }) if !answer.is_empty() => {}
+                Err(Failure::Unsent(why)) => assert_eq!(
+                    why,
+                    "the server closed the connection while media/a.png was being sent"
+                ),
+                other => panic!("expected the upload's own failure, got {other:?}"),
+            }
+        }
+    }
+
     /// An upload whose body fails as it's sent is that upload's failure; a server that
     /// can't be reached still stops the run.
     #[tokio::test]
@@ -998,7 +1051,12 @@ mod tests {
         };
         let base = server_url(&format!("http://{addr}")).unwrap();
         match client(base)
-            .send_form(Method::POST, "api/media", form())
+            .send_form(
+                Method::POST,
+                "api/media",
+                std::path::Path::new("a.png"),
+                form(),
+            )
             .await
         {
             Err(Failure::Unsent(why)) => assert!(why.contains("the file went away"), "{why}"),
@@ -1006,7 +1064,12 @@ mod tests {
         }
         let gone = server_url("http://127.0.0.1:1").unwrap();
         let sent = client(gone)
-            .send_form(Method::POST, "api/media", form())
+            .send_form(
+                Method::POST,
+                "api/media",
+                std::path::Path::new("a.png"),
+                form(),
+            )
             .await;
         assert!(matches!(sent, Err(Failure::Stopped(_))), "{sent:?}");
     }
