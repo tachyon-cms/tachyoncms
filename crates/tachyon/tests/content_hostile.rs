@@ -24,7 +24,9 @@ const F: &str = "0193aaaa-0000-7000-8000-000000000006";
 const G: &str = "0193aaaa-0000-7000-8000-000000000007";
 const H: &str = "0193aaaa-0000-7000-8000-000000000008";
 
-/// A stand-in answering every request with `answer(path and query)`; its port.
+/// A stand-in answering every request with `answer(path and query)` once it has read
+/// the body, as a server does: answered unread, an upload's connection may close while
+/// it's still being sent. Its port.
 async fn stub<F>(answer: F) -> u16
 where
     F: Fn(&str) -> Response + Clone + Send + Sync + 'static,
@@ -32,7 +34,8 @@ where
     let app = axum::Router::new().fallback(move |req: Request| {
         let answer = answer.clone();
         async move {
-            let uri = req.uri();
+            let uri = req.uri().clone();
+            let _ = axum::body::to_bytes(req.into_body(), 64 << 20).await;
             answer(uri.path_and_query().map_or(uri.path(), |p| p.as_str()))
         }
     });
