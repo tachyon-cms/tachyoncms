@@ -141,7 +141,7 @@ pub async fn load_site(client: &Client, access: Value) -> Result<Site, Fatal> {
         .await
         .map_err(|e| match e {
             Failure::Stopped(f) => f,
-            Failure::TooBig => Fatal(
+            Failure::TooBig | Failure::Unsent(_) => Fatal(
                 "couldn't read the schemas (GET /api/admin/collections answered more than 16 MiB)"
                     .into(),
             ),

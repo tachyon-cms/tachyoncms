@@ -396,6 +396,7 @@ pub(crate) fn failed(client: &Client, method: &str, path: &str, e: Failure) -> W
             "{method} /{} answered more than 16 MiB",
             route(path)
         )),
+        Failure::Unsent(why) => Why::File(format!("{method} /{} broke off: {why}", route(path))),
         Failure::Status { status, body } => {
             let why = body["detail"]
                 .as_str()

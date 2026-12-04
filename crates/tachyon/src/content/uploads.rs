@@ -314,38 +314,10 @@ impl Uploads {
         // The bytes sent are hashed again as they go: past the length hashed, short of it,
         // or other bytes, the stream fails before the multipart ends, so the server makes
         // nothing.
-        let failure = Arc::new(Mutex::new(None::<String>));
-        let state = (
-            tokio::fs::File::from_std(f),
-            tachyon_media::Hasher::default(),
-            0u64,
-        );
-        let (fail, len) = (failure.clone(), want.len);
-        let stream = futures_util::stream::try_unfold(state, move |(mut f, mut h, mut sent)| {
-            let (fail, changed, hash) = (fail.clone(), changed.clone(), want.hash.clone());
-            async move {
-                let bad = || {
-                    *fail.lock().unwrap_or_else(|e| e.into_inner()) = Some(changed.clone());
-                    std::io::Error::other(changed.clone())
-                };
-                let mut buf = vec![0; 64 << 10];
-                let n = f.read(&mut buf).await?;
-                if n == 0 {
-                    let got = std::mem::take(&mut h).finish();
-                    return match sent == len && got == hash {
-                        true => Ok(None),
-                        false => Err(bad()),
-                    };
-                }
-                sent += n as u64;
-                if sent > len {
-                    return Err(bad());
-                }
-                h.update(&buf[..n]);
-                buf.truncate(n);
-                Ok(Some((buf, (f, h, sent))))
-            }
-        });
+        let failure: Slot = Arc::new(Mutex::new(None));
+        let len = want.len;
+        let opened = tokio::fs::File::from_std(f);
+        let stream = checked(opened, file, want, changed, failure.clone());
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         let body = reqwest::Body::wrap_stream(stream);
         let part = Part::stream_with_length(body, len).file_name(name.into_owned());
@@ -390,6 +362,55 @@ impl Uploads {
             .and_then(as_id);
         Ok(id.ok_or_else(|| format!("{m} /{} answered without an id", super::push::route(path))))
     }
+}
+
+/// Where a stream says why it failed: a failure of the file, not of the connection.
+type Slot = Arc<Mutex<Option<String>>>;
+
+/// `reader`'s bytes (of `file`) in 64 KiB pieces, hashed again as they go: past `want`'s
+/// length, short of it, or other bytes, it fails with `changed`; a read that fails, with
+/// what went wrong. Either is said in `failure` too.
+fn checked<R>(
+    reader: R,
+    file: &Path,
+    want: Hashed,
+    changed: String,
+    failure: Slot,
+) -> impl futures_util::Stream<Item = Result<Vec<u8>, client::BodyError>> + Send + 'static
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let state = (reader, tachyon_media::Hasher::default(), 0u64);
+    let shown = file.display().to_string();
+    futures_util::stream::try_unfold(state, move |(mut f, mut h, mut sent)| {
+        let (fail, changed, want) = (failure.clone(), changed.clone(), want.clone());
+        let shown = shown.clone();
+        async move {
+            let say = |why: String| {
+                *fail.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.clone());
+                client::BodyError(why)
+            };
+            let mut buf = vec![0; 64 << 10];
+            let n = match f.read(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => return Err(say(format!("{shown}: couldn't read it: {e}"))),
+            };
+            if n == 0 {
+                let got = std::mem::take(&mut h).finish();
+                return match sent == want.len && got == want.hash {
+                    true => Ok(None),
+                    false => Err(say(changed)),
+                };
+            }
+            sent += n as u64;
+            if sent > want.len {
+                return Err(say(changed));
+            }
+            h.update(&buf[..n]);
+            buf.truncate(n);
+            Ok(Some((buf, (f, h, sent))))
+        }
+    })
 }
 
 /// `file` is over `target`'s cap.
@@ -498,6 +519,41 @@ mod tests {
         assert_eq!(got.await.ok().map(|g| g.1), Some(Outcome::Uploaded));
         assert_eq!(rows(&pool).await, (before.0 + 1, before.1 + 1));
         admin.close().await;
+    }
+
+    /// A reader that fails on its first read.
+    struct Broken;
+
+    impl tokio::io::AsyncRead for Broken {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("disk on fire")))
+        }
+    }
+
+    /// A read that fails mid-upload is the file's failure, said with its path: never taken
+    /// for the server going away.
+    #[tokio::test]
+    async fn a_read_error_mid_upload_fails_the_file() {
+        use futures_util::TryStreamExt;
+        let want = Hashed {
+            hash: String::new(),
+            len: 3,
+            at: (0, 0, None),
+        };
+        let slot: Slot = Arc::default();
+        let file = Path::new("img/a.png");
+        let stream = checked(Broken, file, want, "changed".into(), slot.clone());
+        let got: Result<Vec<Vec<u8>>, _> = stream.try_collect().await;
+        assert!(got.is_err());
+        assert_eq!(
+            slot.lock().unwrap().as_deref(),
+            Some("img/a.png: couldn't read it: disk on fire"),
+            "{file:?}"
+        );
     }
 
     #[test]

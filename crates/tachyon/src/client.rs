@@ -287,7 +287,23 @@ pub enum Failure {
     Status { status: u16, body: Value },
     /// The answer ran past [`MAX_JSON`]; it was cut off unread.
     TooBig,
+    /// An upload broke off while its body was being sent: that request's own failure, with
+    /// why, not the server's.
+    Unsent(String),
 }
+
+/// What an upload's body stream fails with: the file's own failure, told apart from the
+/// connection's by [`Client::send_form`].
+#[derive(Debug)]
+pub struct BodyError(pub String);
+
+impl std::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BodyError {}
 
 /// Why a download failed.
 #[derive(Debug)]
@@ -399,8 +415,18 @@ impl Client {
         form: reqwest::multipart::Form,
     ) -> Result<Value, Failure> {
         let req = self.request(method, path).map_err(Failure::Stopped)?;
-        let res = (req.multipart(form).send().await)
-            .map_err(|e| Failure::Stopped(self.unreachable(&e)))?;
+        // A body that fails as it's read (the file changed or couldn't be read) is that
+        // upload's failure; anything else is the server out of reach.
+        let res = (req.multipart(form).send().await).map_err(|e| {
+            let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+            while let Some(c) = cause {
+                if let Some(BodyError(why)) = c.downcast_ref::<BodyError>() {
+                    return Failure::Unsent(why.clone());
+                }
+                cause = c.source();
+            }
+            Failure::Stopped(self.unreachable(&e))
+        })?;
         self.answer(res).await
     }
 
@@ -424,7 +450,7 @@ impl Client {
                 )))
             }
             Err(Failure::Status { status, .. }) => Err(not_ours(status)),
-            Err(Failure::TooBig) => Err(not_ours(200)),
+            Err(Failure::TooBig | Failure::Unsent(_)) => Err(not_ours(200)),
             Err(Failure::Stopped(f)) => Err(f),
         }
     }
@@ -947,6 +973,42 @@ mod tests {
             Err(Failure::Status { status, .. }) => status,
             other => panic!("expected a status, got {other:?}"),
         }
+    }
+
+    /// An upload whose body fails as it's sent is that upload's failure; a server that
+    /// can't be reached still stops the run.
+    #[tokio::test]
+    async fn an_upload_whose_body_breaks_off_is_its_own_failure() {
+        use reqwest::multipart::{Form, Part};
+        let app = axum::Router::new()
+            .fallback(|body: axum::body::Bytes| async move { Json(json!({ "got": body.len() })) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let form = || {
+            let chunks = [
+                Ok(b"abc".to_vec()),
+                Err(BodyError("the file went away".into())),
+            ];
+            let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+            Form::new().part(
+                "file",
+                Part::stream_with_length(body, 10).file_name("a.png"),
+            )
+        };
+        let base = server_url(&format!("http://{addr}")).unwrap();
+        match client(base)
+            .send_form(Method::POST, "api/media", form())
+            .await
+        {
+            Err(Failure::Unsent(why)) => assert!(why.contains("the file went away"), "{why}"),
+            other => panic!("expected the upload's own failure, got {other:?}"),
+        }
+        let gone = server_url("http://127.0.0.1:1").unwrap();
+        let sent = client(gone)
+            .send_form(Method::POST, "api/media", form())
+            .await;
+        assert!(matches!(sent, Err(Failure::Stopped(_))), "{sent:?}");
     }
 
     #[tokio::test]
