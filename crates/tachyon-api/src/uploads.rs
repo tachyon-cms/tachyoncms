@@ -1504,21 +1504,28 @@ async fn abandon(state: &AppState, file: Uuid) {
     }
 }
 
-/// `abandon` for a file this request stored, or tried to: its objects and then its row are
-/// deleted at once, so a refused write leaves nothing. Should that fail, it's given up for
-/// its cleanup; should its row be gone already, its object is deleted by key.
+/// `abandon` for a file this request stored, or tried to. Only once the database says it's
+/// still unheld (pending, now gone) are its objects deleted, then its row, so a refused
+/// write leaves nothing; a write that committed though its answer was lost keeps its file.
+/// Should a delete fail, its cleanup, due now, finishes it; should it be held or its row be
+/// gone already, its object is queued for deletion by key, kept while a file serves it.
 async fn abandon_stored(state: &AppState, file: &FileRow) {
-    if deleted(state, file).await {
-        match files::forget_pending(&state.pool, file.id).await {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(%error, file = %file.id, "couldn't forget a refused upload; its cleanup does");
+    let warn = |error: DbError| {
+        tracing::warn!(%error, file = %file.id, "couldn't give up an upload; it's cleaned up within the hour");
+    };
+    match files::abandon(&state.pool, file.id).await {
+        Ok(true) if deleted(state, file).await => {
+            if let Err(error) = files::forget_abandoned(&state.pool, file.id).await {
+                warn(error);
             }
         }
-    }
-    if let Err(error) = files::abandon_stored(&state.pool, file).await {
-        tracing::warn!(%error, file = %file.id, "couldn't give up an upload; it's cleaned up within the hour");
+        Ok(true) => {}
+        Ok(false) => {
+            if let Err(error) = files::abandon_stored(&state.pool, file).await {
+                warn(error);
+            }
+        }
+        Err(error) => warn(error),
     }
 }
 

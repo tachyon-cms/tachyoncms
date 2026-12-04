@@ -428,6 +428,75 @@ async fn row_exists(pool: &PgPool, file: Uuid) -> bool {
     !matches!(files::get(pool, file).await, Err(DbError::NotFound))
 }
 
+/// A refused upload whose objects storage won't delete at once is left to its cleanup, due
+/// now, which deletes them and its row.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_refused_upload_storage_wont_delete_is_cleaned_up_by_its_job(pool: PgPool) {
+    let (storage, root) = named("default", 1);
+    let app = serve(&pool, storage).await;
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    let res = send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let app = signed_in(app, ADMIN).await;
+    let schema = json!({"slug": "media", "upload": true,
+                        "fields": [{"name": "code", "type": "text", "unique": true}]});
+    let res = send(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        Some(&schema.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let code = json!({"code": "x"});
+    let first = upload(
+        &app,
+        "POST",
+        "/api/media",
+        Some(&png(2, 2)),
+        "a.png",
+        Some(&code),
+    )
+    .await;
+    assert_eq!(first.status, 201, "{}", first.json);
+    let res = upload(
+        &app,
+        "POST",
+        "/api/media",
+        Some(&png(2, 2)),
+        "b.png",
+        Some(&code),
+    )
+    .await;
+    assert_eq!(res.status, 422, "{}", res.json);
+    let count = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM files")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    until("the refused file's row is deleted", async || {
+        count().await == 1
+    })
+    .await;
+    fn under(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .map(|e| e.unwrap().path())
+                .map(|p| if p.is_dir() { under(&p) } else { 1 })
+                .sum()
+        })
+    }
+    assert_eq!(under(&root), 1, "only the first file's object");
+    let by_job: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind = $1 AND state = 'done'")
+            .bind(CLEANUP)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(by_job, 1, "its cleanup did it");
+}
+
 /// Makes `job` due now, skipping a retry's back-off.
 async fn due_now(pool: &PgPool, job: Uuid) {
     sqlx::query("UPDATE jobs SET run_at = now() WHERE id = $1 AND state = 'queued'")

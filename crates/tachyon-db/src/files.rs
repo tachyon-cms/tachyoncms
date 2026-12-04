@@ -1504,22 +1504,18 @@ pub async fn abandon(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
     Ok(true)
 }
 
-/// Deletes pending file `id`'s row and cancels its cleanup, for a write that reserved it
-/// and was refused, once its objects are deleted: nothing points at a pending file. False,
-/// and nothing done, when it's no longer pending.
-pub async fn forget_pending(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
+/// Deletes file `id`'s row, given up by `abandon` and its objects deleted, with its queued
+/// cleanup cancelled. False, and nothing done, when that cleanup is already under way (it
+/// finishes the job) or something holds the file.
+pub async fn forget_abandoned(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
     let mut tx = pool.begin().await?;
-    let done = sqlx::query!(
-        "DELETE FROM files WHERE tenant_id = $1 AND id = $2 AND state = 'pending'",
-        DEFAULT_TENANT,
-        id,
-    )
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() == 0 {
+    // The job first: a cleanup that's running keeps it, and deletes the row itself.
+    if !jobs::cancel_queued(&mut tx, &format!("{CLEANUP}:{id}")).await? {
         return Ok(false);
     }
-    jobs::cancel(&mut tx, &format!("{CLEANUP}:{id}")).await?;
+    if !forget_in(&mut tx, id).await? {
+        return Ok(false);
+    }
     tx.commit().await?;
     Ok(true)
 }
