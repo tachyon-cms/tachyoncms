@@ -33,6 +33,9 @@ pub enum Entry {
 pub struct Walk {
     pub entries: Vec<Entry>,
     pub hidden: usize,
+    /// Files in a document collection's folder that are neither `.md` nor `.json`: images
+    /// a document may point at, which push reads only through one (D7).
+    pub others: Vec<PathBuf>,
 }
 
 /// The walk goes at most this many folders deep, counting the collection's own folder;
@@ -53,6 +56,7 @@ pub fn walk(dir: &Path, only: &[String], is_upload: &dyn Fn(&str) -> bool) -> Re
         out: Walk {
             entries: Vec::new(),
             hidden: 0,
+            others: Vec::new(),
         },
     };
     // `dir` itself is the user's own choice, so it may be a link; nothing under it may.
@@ -335,8 +339,9 @@ impl Walker<'_> {
             let collection = collection.to_owned();
             if !upload {
                 // Other files are pushed only as images a document points at (D7).
-                if text {
-                    self.out.entries.push(Entry::Document { collection, path });
+                match text {
+                    true => self.out.entries.push(Entry::Document { collection, path }),
+                    false => self.out.others.push(path),
                 }
                 continue;
             }
@@ -590,6 +595,22 @@ mod tests {
             "posts/bad.md isn't UTF-8"
         );
         assert_eq!(read_text(t.path(), Path::new("posts/ok.md")).unwrap(), "hi");
+    }
+
+    #[test]
+    fn other_files_in_a_document_folder_are_listed_apart() {
+        let t = tempfile::tempdir().unwrap();
+        put(t.path(), "posts/a.md", b"a");
+        put(t.path(), "posts/img/boat.png", b"png");
+        put(t.path(), "media/c.png", b"png");
+        let w = walk(t.path(), &[], &|c| c == "media").unwrap();
+        assert_eq!(w.others, [PathBuf::from("posts/img/boat.png")]);
+        assert!(w.entries.contains(&doc("posts", "posts/a.md")));
+        assert!(
+            !w.entries
+                .iter()
+                .any(|e| matches!(e, Entry::Document { path, .. } if path.ends_with("boat.png")))
+        );
     }
 
     #[test]
