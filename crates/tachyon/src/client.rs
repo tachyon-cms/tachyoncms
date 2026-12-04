@@ -549,16 +549,22 @@ impl Client {
                 return Err("the server sent a redirect with no Location; refused".into());
             };
             let location = String::from_utf8_lossy(location.as_bytes()).into_owned();
+            // Only scheme, host and port: the rest of a presigned link is a working credential.
             let refused = |_| {
-                format!(
-                    "the server sent the download elsewhere ({}); refused",
-                    self.their_words(&location)
-                )
+                let u = Url::parse(&location).ok();
+                let Some((u, host)) = u.as_ref().and_then(|u| Some((u, u.host()?))) else {
+                    return "the server sent the download to an address it can't read; refused"
+                        .to_owned();
+                };
+                let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+                let at = self.their_words(&format!("{}://{host}{port}/…", u.scheme()));
+                format!("the server sent the download elsewhere ({at}); refused")
             };
             let target =
                 (redirect_target(&self.base, &location, &SystemResolver).await).map_err(refused)?;
-            let res = (pinned(&target)?.get(target.url).send().await)
-                .map_err(|e| format!("the download link failed: {}", innermost(&e)))?;
+            let res = (pinned(&target)?.get(target.url).send().await).map_err(|e| {
+                format!("the download link failed: {}", innermost(&e.without_url()))
+            })?;
             match res.status() {
                 s if s.is_redirection() => {
                     Err("the download link sent it elsewhere again; not followed".into())
@@ -629,9 +635,9 @@ async fn save(
     let mut hash = tachyon_media::Hasher::default();
     let mut got = 0u64;
     let wrote = |e: std::io::Error| format!("couldn't write it: {e}");
-    while let Some(chunk) =
-        (res.chunk().await).map_err(|e| format!("the download stopped: {}", innermost(&e)))?
-    {
+    let stopped =
+        |e: reqwest::Error| format!("the download stopped: {}", innermost(&e.without_url()));
+    while let Some(chunk) = res.chunk().await.map_err(stopped)? {
         got += chunk.len() as u64;
         if got > cap {
             return Err(Lost::TooBig);

@@ -754,9 +754,14 @@ async fn a_302_to_metadata_or_private_is_refused_and_never_requested() {
     let out = root.path().join("site");
     let targets = [
         (A, "card.png", "https://169.254.169.254/latest/meta-data/"),
-        (B, "b.png", "http://10.0.0.1/x"),
+        (
+            B,
+            "b.png",
+            "http://10.0.0.1:9000/x?X-Amz-Signature=deadbeef",
+        ),
         (C, "c.png", "https://[::ffff:10.0.0.5]/x"),
         (D, "d.png", "https://[64:ff9b::a00:1]/x"),
+        (E, "e.png", "/bucket/e.png?X-Amz-Signature=deadbeef"),
     ];
     let docs: Vec<Value> = (targets.iter())
         .map(|(id, name, _)| upload_doc(id, name, b"png"))
@@ -789,17 +794,19 @@ async fn a_302_to_metadata_or_private_is_refused_and_never_requested() {
     assert_eq!(
         lines,
         [
-            "✗ media/b.png: the server sent the download elsewhere (http://10.0.0.1/x); refused",
-            "✗ media/c.png: the server sent the download elsewhere (https://[::ffff:10.0.0.5]/x); refused",
-            "✗ media/card.png: the server sent the download elsewhere (https://169.254.169.254/latest/meta-data/); refused",
-            "✗ media/d.png: the server sent the download elsewhere (https://[64:ff9b::a00:1]/x); refused",
+            "✗ media/b.png: the server sent the download elsewhere (http://10.0.0.1:9000/…); refused",
+            "✗ media/c.png: the server sent the download elsewhere (https://[::ffff:a00:5]/…); refused",
+            "✗ media/card.png: the server sent the download elsewhere (https://169.254.169.254/…); refused",
+            "✗ media/d.png: the server sent the download elsewhere (https://[64:ff9b::a00:1]/…); refused",
+            "✗ media/e.png: the server sent the download to an address it can't read; refused",
         ],
         "{}",
         ran.stderr
     );
     assert_eq!(reached.load(Ordering::SeqCst), 0);
     assert_eq!(files_under(&out), Vec::<String>::new());
-    assert_eq!(ran.stdout, "pulled 4: 0 written, 4 failed\n");
+    assert_eq!(ran.stdout, "pulled 5: 0 written, 5 failed\n");
+    assert!(!ran.stderr.contains("deadbeef"), "{}", ran.stderr);
 }
 
 #[tokio::test(flavor = "multi_thread")]
