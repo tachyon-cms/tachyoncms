@@ -6704,6 +6704,39 @@ mod image {
             admin.close().await;
         }
 
+        /// An upload folder's new file that a note also names by path: the dry run says
+        /// its upload, and counts it, as the real run does, whichever the walk reads first.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_dry_run_says_an_upload_a_note_also_names(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            // Read before `media`, as a blog is.
+            support::apply_schema(
+                &admin,
+                json!({"slug": "blog", "fields": [
+                    {"name": "slug", "type": "slug"},
+                    {"name": "cover", "type": "upload", "relationTo": "media"},
+                ]}),
+            )
+            .await;
+            let key = support::key(&admin, &["*:write"]).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(dir.path(), "media/x.png.json", r#"{"alt": "x"}"#);
+            put(dir.path(), "blog/a.md", "---\ncover: ../media/x.png\n---\n");
+            let size = format!("{} bytes", png().len());
+            let dry = push(port, &key, dir.path(), &["--dry-run"]).await;
+            assert_eq!((dry.code, dry.stderr.as_str()), (Some(0), ""), "{dry:?}");
+            let real = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((real.code, real.stderr.as_str()), (Some(0), ""), "{real:?}");
+            for run in [&dry, &real] {
+                let upload = format!("+ upload media/x.png → media ({size})");
+                assert_eq!(run.lines()[0], upload, "{run:?}");
+                let last = *run.lines().last().unwrap();
+                assert!(last.ends_with("; 1 upload"), "{run:?}");
+            }
+            admin.close().await;
+        }
+
         /// A sidecar's link is written once what it names is (spec D6): after the upload.
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
         async fn a_sidecar_linking_a_new_document_links_it_after_the_upload(pool: PgPool) {

@@ -68,7 +68,12 @@ pub(super) async fn prepare(
     }
     let mut failed: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let none = Map::new();
-    for w in &mut wants {
+    // An upload folder's files first, as `upload` sends them: a dry run's first path to new
+    // bytes is the one it says it uploads.
+    let mut order: Vec<usize> = (0..wants.len()).collect();
+    order.sort_by_key(|&n| !own(&kept, &wants[n]));
+    for n in order {
+        let w = &mut wants[n];
         let l = &kept[w.input].locals[w.local];
         match (uploads.resolve(client, site, &w.target, &w.rel, w.sidecar, &none, true)).await {
             Ok(got) => w.got = Some(got),
