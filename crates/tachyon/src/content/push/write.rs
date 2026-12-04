@@ -2144,7 +2144,6 @@ pub(super) fn id_links<'a>(
         })
 }
 
-/// How lines name the document of `input`: by slug, else by `id`.
 /// How many characters `name` takes as printed, escaped.
 fn width(name: &str) -> usize {
     shown(name).chars().count()
@@ -2155,6 +2154,7 @@ fn padded(name: &str, to: usize) -> String {
     format!("{name}{}", " ".repeat(to.saturating_sub(width(name))))
 }
 
+/// How lines name the document of `input`: by slug, else by `id`.
 pub(super) fn name(input: &Input, id: &str) -> String {
     let c = &input.collection;
     // An upload folder's file, by its id here; by its path while it's still to upload.
