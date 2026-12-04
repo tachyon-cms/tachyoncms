@@ -3775,6 +3775,45 @@ mod pull_files {
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_stale_upload_differing_only_in_case_is_listed(pool: PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        put(d, "probe", "");
+        if d.join("PROBE").exists() {
+            eprintln!("skipped: this filesystem ignores case, so Card.txt is card.txt");
+            return;
+        }
+        let (port, admin) = support::serve(pool).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]}),
+        )
+        .await;
+        let key = support::key(&admin, &["*:write"]).await;
+        let doc = upload(
+            port,
+            &key,
+            Method::POST,
+            "/api/media",
+            "card.txt",
+            b"new",
+            json!({}),
+        )
+        .await;
+        let id = doc["id"].as_str().unwrap();
+        put(d, "media/Card.txt", "old");
+        put(d, "media/Card.txt.json", &json!({ "id": id }).to_string());
+        let run = pull(port, &key, d, &["--files", "--collection", "media"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.stderr, "? media/Card.txt: now written as media/card.txt; delete the old file\n",
+            "{run:?}"
+        );
+        assert!(d.join("media/Card.txt").is_file(), "{run:?}");
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_stale_upload_is_listed_and_kept(pool: PgPool) {
         let (port, admin) = support::serve(pool).await;
         support::apply_schema(
