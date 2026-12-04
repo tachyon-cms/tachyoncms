@@ -72,3 +72,9 @@ unsafe_code = "forbid"
 # vendor/avif-decode/Cargo.toml).
 [patch.crates-io]
 avif-decode = { path = "vendor/avif-decode" }
+
+# Tests build in the dev profile, where image decoders and hashing run unoptimised and
+# the image tests spend most of their time. Dependencies only: the workspace's own crates
+# keep fast rebuilds and full debug info.
+[profile.dev.package."*"]
+opt-level = 2
