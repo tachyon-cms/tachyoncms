@@ -813,8 +813,8 @@ Done: content types, validation and REST CRUD; filters, sorting, relationships a
 
 Next, in this order, with no dates:
 
-1. Authoring tools: bulk import
-2. The admin, as easy as WordPress for the people who publish, uploads and the live preview pane included
+1. The admin, as easy as WordPress for the people who publish, uploads and the live preview pane included
+2. Authoring tools: bulk import
 
 After that: localization and full-text search, GraphQL and OpenAPI, passkeys, two-factor and single sign-on, WebAssembly plugins and webhooks, a WordPress importer, a Helm chart and published benchmarks. [Discussion #35](https://github.com/tachyon-cms/tachyoncms/discussions/35) has the reasoning, and the polls in [#38](https://github.com/tachyon-cms/tachyoncms/discussions/38) and [#39](https://github.com/tachyon-cms/tachyoncms/discussions/39) can change the order.
 
