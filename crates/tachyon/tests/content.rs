@@ -6902,6 +6902,36 @@ mod image {
             admin.close().await;
         }
 
+        /// A new image a post names, whose alt text would be set from the post, is
+        /// refused before it's sent where the key can't create `alt`, dry run too.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn an_images_alt_the_key_cant_create_is_refused_unsent(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            support::apply_schema(
+                &admin,
+                json!({"slug": "media", "upload": true, "fields": [
+                    {"name": "alt", "type": "text", "access": {"create": {"role": "admin"}}},
+                ]}),
+            )
+            .await;
+            let key = support::user_key(&admin, "editor", &["*:write"]).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "notes/a.png", &png());
+            put(dir.path(), "notes/a.md", "![A](a.png)\n");
+            let before = files(&pool).await;
+            for extra in [&["--dry-run"][..], &[]] {
+                let run = push(port, &key, dir.path(), extra).await;
+                assert_eq!(run.code, Some(1), "{run:?}");
+                let why =
+                    "✗ notes/a.md: body: line 1: `a.png`: this key can't create `alt` in media";
+                assert!(run.stderr.contains(why), "{run:?}");
+                assert!(!run.stdout.contains("+ "), "{run:?}");
+            }
+            assert_eq!(files(&pool).await, before);
+            assert!(all(&admin, "media").await.is_empty());
+            admin.close().await;
+        }
+
         /// A sidecar's link is written once what it names is (spec D6): after the upload.
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
         async fn a_sidecar_linking_a_new_document_links_it_after_the_upload(pool: PgPool) {

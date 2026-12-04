@@ -174,10 +174,11 @@ pub(super) async fn upload(
     Ok(failed.into_keys().collect())
 }
 
-/// The inputs whose new upload folder file sets, from its sidecar, a field the key can't
-/// create, as a document's create is refused (the server would answer 403); and each
-/// input naming the same bytes, which fails with it rather than upload them without the
-/// sidecar. Checked before anything is sent, so a dry run fails them too.
+/// The inputs whose new upload is made with a field the key can't create: an upload
+/// folder file's sidecar fields, or the alt text a post gives an image (`data`), refused
+/// as a document's create is (the server would answer 403). Each input naming the same
+/// bytes fails with it, rather than upload them another way. Checked before anything is
+/// sent, so a dry run fails them too.
 pub(super) fn refusals(
     site: &Site,
     inputs: &[Input],
@@ -186,8 +187,8 @@ pub(super) fn refusals(
     uploads: &Uploads,
 ) -> BTreeMap<usize, Vec<String>> {
     let mut failed: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    let mut files: HashMap<(&str, &str), &Path> = HashMap::new();
-    for w in wants.iter().filter(|w| own(inputs, w)) {
+    let mut files: HashMap<(&str, &str), (usize, &Path)> = HashMap::new();
+    for (n, w) in wants.iter().enumerate() {
         if !w.got.is_some_and(|g| g.1 == Outcome::Uploaded) {
             continue;
         }
@@ -195,15 +196,20 @@ pub(super) fn refusals(
         let keys: Vec<String> = data.keys().filter(|k| *k != "id").cloned().collect();
         let refused = refused(&site.collections[&w.target], &data, &keys, "create");
         if !refused.is_empty() {
-            failed.entry(w.input).or_default().extend(refused);
+            let l = &inputs[w.input].locals[w.local];
+            let errors = failed.entry(w.input).or_default();
+            errors.extend(refused.iter().map(|why| about(l, why)));
             if let Some(hash) = uploads.hash_of(&w.rel) {
-                files.insert((&w.target, hash), &w.rel);
+                files.insert((&w.target, hash), (n, &w.rel));
             }
         }
     }
-    for w in wants.iter().filter(|w| !own(inputs, w)) {
+    for (n, w) in wants.iter().enumerate() {
         let hash = uploads.hash_of(&w.rel).unwrap_or_default();
-        if let Some(file) = files.get(&(w.target.as_str(), hash)) {
+        let Some((first, file)) = files.get(&(w.target.as_str(), hash)) else {
+            continue;
+        };
+        if *first != n {
             let why = format!(
                 "{} wasn't uploaded: its file failed",
                 q(&file.to_string_lossy())
