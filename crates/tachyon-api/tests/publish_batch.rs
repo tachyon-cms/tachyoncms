@@ -251,7 +251,7 @@ async fn a_stale_or_outside_entry_refuses_the_batch(pool: PgPool) {
 async fn filter_options_are_judged_against_the_batch(pool: PgPool) {
     let admin = blog(&pool).await;
     let b = draft(&admin, json!({"state": "off"})).await;
-    batch(&admin, vec![entry(&b)]).await;
+    assert_eq!(batch(&admin, vec![entry(&b)]).await.status, 200);
     edit(&admin, &b, json!({"state": "live"})).await;
     let a = draft(&admin, json!({"live": b})).await;
     // Live, `b` is off: alone `a` is refused.
@@ -410,10 +410,21 @@ async fn a_globals_slug_is_an_unknown_collection(pool: PgPool) {
     let site = json!({"slug": "site", "kind": "global", "versions": {"drafts": true},
         "fields": [{"name": "t", "type": "text"}]});
     ok(&admin, "POST", "/api/admin/collections", Some(site)).await;
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM documents LIMIT 1")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    ok(
+        &admin,
+        "PATCH",
+        "/api/globals/site",
+        Some(json!({"t": "x"})),
+    )
+    .await;
+    // A global's document has the global's own ID.
+    let id: Uuid = sqlx::query_scalar(
+        "SELECT d.id FROM documents d JOIN collections c ON c.id = d.collection_id
+         WHERE c.slug = 'site' AND d.id = c.id AND d.draft IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let res = batch(
         &admin,
         vec![json!({"collection": "site", "id": id.to_string()})],
@@ -448,15 +459,16 @@ async fn publish_batch_is_a_reserved_slug(pool: PgPool) {
     );
 }
 
-/// Waits until a draft's lock for publishing waits on another's: not, say, an index
+/// Waits, up to 30 s, until a query holding `text` waits on a lock: not, say, an index
 /// build waiting for transactions to end.
-async fn lock_waited(pool: &PgPool) {
-    for _ in 0..200 {
+async fn lock_waited(pool: &PgPool, text: &str) {
+    for _ in 0..3000 {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity
              WHERE datname = current_database() AND wait_event_type = 'Lock'
-               AND query LIKE '%FOR NO KEY UPDATE%'",
+               AND strpos(query, $1) > 0",
         )
+        .bind(text)
         .fetch_one(pool)
         .await
         .unwrap();
@@ -495,7 +507,7 @@ async fn batches_in_opposite_orders_dont_deadlock(pool: PgPool) {
     });
     at_first.reached().await;
     at_first.resume();
-    lock_waited(&pool).await;
+    lock_waited(&pool, "FOR NO KEY UPDATE").await;
     at_second.resume();
     let (one, two) = (one.await.unwrap(), two.await.unwrap());
     assert_eq!(one.status, 200, "{}", one.json);
@@ -519,25 +531,149 @@ async fn a_deadlock_is_409_naming_no_entry(pool: PgPool) {
             .bind(id.parse::<Uuid>().unwrap())
     };
     let mut other = pool.begin().await.unwrap();
-    // Postgres undoes whichever finds the deadlock first: this one looks only much later.
+    // Postgres checks for a deadlock once, `deadlock_timeout` after a wait starts, and
+    // undoes whoever checks. This one waits first, so it puts its check off past the
+    // batch's. Setting it needs a superuser, which the `tachyon` role is in dev and CI.
     sqlx::query("SET LOCAL deadlock_timeout = '1min'")
         .execute(&mut *other)
         .await
         .unwrap();
-    row(&second).execute(&mut *other).await.unwrap();
+    // The batch holds `first` and stops before `second`, which this one takes.
     let at_second = tachyon_api::pause_next_batch_lock(second.parse().unwrap());
     let publishing = tokio::spawn({
         let (admin, f, s) = (admin.clone(), first.clone(), second.clone());
         async move { batch(&admin, vec![entry(&f), entry(&s)]).await }
     });
     at_second.reached().await;
+    row(&second).execute(&mut *other).await.unwrap();
+    // This one waits on the batch's `first`; once the batch goes for `second`, the cycle
+    // is closed from the batch's side, and the batch's own check finds it.
+    let waiting = tokio::spawn({
+        let first = first.clone();
+        async move {
+            let got = row(&first).execute(&mut *other).await;
+            (got, other)
+        }
+    });
+    lock_waited(&pool, "FOR UPDATE").await;
     at_second.resume();
-    lock_waited(&pool).await;
-    row(&first).execute(&mut *other).await.unwrap();
     let res = publishing.await.unwrap();
+    let (got, other) = waiting.await.unwrap();
+    got.unwrap();
     other.rollback().await.unwrap();
     assert_problem(&res, 409);
     assert_eq!(res.json["documents"], json!(null));
     assert!(res.json["detail"].as_str().unwrap().contains("try again"));
     assert!(live(&admin, &x).await.is_none());
+}
+
+/// One entry's missing link beside another's hidden error: both named, and no
+/// `missing-link`, since the hidden one may be anything.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_error_beside_a_missing_link_gives_no_code(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let key = publish_key(&pool).await;
+    let outsider = draft(&admin, json!({})).await;
+    let a = draft(&admin, json!({"next": outsider})).await;
+    let b = draft(&admin, json!({"hid": outsider})).await;
+    let res = batch(&key, vec![entry(&a), entry(&b)]).await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["documents"], json!([0, 1]));
+    assert_eq!(res.json["code"], json!(null));
+    assert_eq!(
+        errors(&res),
+        [
+            ("documents.0.next".to_owned(), MISSING_LINK.to_owned()),
+            (
+                "documents.1".to_owned(),
+                tachyon_core::validate::HIDDEN_ERRORS.to_owned()
+            ),
+        ]
+    );
+}
+
+/// A draft trashed after its rights passed is missing at its lock, and the batch with it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_draft_gone_by_its_lock_is_404(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let a = draft(&admin, json!({})).await;
+    // Nothing links `b`, so it can go to the trash.
+    let b = draft(&admin, json!({"next": a})).await;
+    let pause = tachyon_api::pause_next_batch_lock(b.parse().unwrap());
+    let publishing = tokio::spawn({
+        let (admin, a, b) = (admin.clone(), a.clone(), b.clone());
+        async move { batch(&admin, vec![entry(&a), entry(&b)]).await }
+    });
+    pause.reached().await;
+    let res = call(&admin, "DELETE", &format!("/api/posts/{b}"), None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    pause.resume();
+    let res = publishing.await.unwrap();
+    assert_problem(&res, 404);
+    assert_eq!(res.json["documents"], json!([1]));
+    assert!(live(&admin, &a).await.is_none());
+}
+
+/// An entry's body is refused as a single publish's is: a bad `updatedAt`, too many
+/// `onlyFields`, a key given twice.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_entrys_body_is_refused_as_a_single_publishs(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let a = draft(&admin, json!({})).await;
+    let names: Vec<_> = (0..1001).map(|i| format!("f{i}")).collect();
+    let mut stale = entry(&a);
+    stale["updatedAt"] = json!("yesterday");
+    let mut many = entry(&a);
+    many["onlyFields"] = json!(names);
+    for (e, detail) in [
+        (stale, "`updatedAt` must be an RFC 3339 date-time"),
+        (many, "onlyFields can name at most 1000 fields"),
+    ] {
+        let res = batch(&admin, vec![e]).await;
+        assert_problem(&res, 400);
+        assert_eq!(res.json["detail"], detail);
+        assert_eq!(res.json["documents"], json!([0]));
+    }
+    let twice = format!(
+        r#"{{"documents": [{{"collection": "posts", "id": "{a}",
+            "updatedAt": "2000-01-01T00:00:00Z", "updatedAt": "2001-01-01T00:00:00Z"}}]}}"#
+    );
+    let res = send(&admin, "POST", "/api/publish-batch", Some(&twice)).await;
+    assert_problem(&res, 400);
+    assert_eq!(res.json["documents"], json!([0]));
+    assert!(
+        res.json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate field `updatedAt`"),
+        "{}",
+        res.json
+    );
+    assert!(live(&admin, &a).await.is_none());
+}
+
+/// An entry with more missing links than are listed is answered as a single publish of
+/// it is, but under the entry.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_entry_past_the_cap_answers_as_a_single_publish(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let outsider = draft(&admin, json!({})).await;
+    let max = tachyon_core::validate::MAX_ERRORS;
+    let a = draft(&admin, json!({"many": vec![&outsider; max + 1]})).await;
+    let one = call(&admin, "POST", &format!("/api/posts/{a}/publish"), None).await;
+    let res = batch(&admin, vec![entry(&a)]).await;
+    assert_problem(&one, 422);
+    assert_problem(&res, 422);
+    assert_eq!(res.json["documents"], json!([0]));
+    assert_eq!(res.json["code"], one.json["code"]);
+    let (single, batched) = (errors(&one), errors(&res));
+    assert_eq!(single.len(), batched.len());
+    for (s, b) in single.iter().zip(&batched) {
+        let path = match s.0.is_empty() {
+            true => String::new(),
+            false => format!("documents.0.{}", s.0),
+        };
+        assert_eq!((&path, &s.1), (&b.0, &b.1));
+    }
+    eprintln!("past the cap: code {}", one.json["code"]);
 }

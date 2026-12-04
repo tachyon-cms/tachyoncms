@@ -358,17 +358,92 @@ const MAX_BATCH: usize = 100;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Batch {
+    #[serde(deserialize_with = "at_most_a_batch")]
     documents: Vec<Entry>,
 }
 
+/// `documents`, refused at its 101st entry rather than read to the end.
+fn at_most_a_batch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Entry>, D::Error> {
+    struct Entries;
+    impl<'de> serde::de::Visitor<'de> for Entries {
+        type Value = Vec<Entry>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "a list of at most {MAX_BATCH} documents")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Vec<Entry>, A::Error> {
+            let mut out = Vec::new();
+            while out.len() < MAX_BATCH {
+                match seq.next_element()? {
+                    Some(e) => out.push(e),
+                    None => return Ok(out),
+                }
+            }
+            match seq.next_element::<serde::de::IgnoredAny>()? {
+                Some(_) => Err(serde::de::Error::custom(WRONG_SIZE)),
+                None => Ok(out),
+            }
+        }
+    }
+    d.deserialize_seq(Entries)
+}
+
+/// What a batch of no documents, or of more than `MAX_BATCH`, is told.
+const WRONG_SIZE: &str = "`documents` must name 1 to 100 documents";
+
 /// One document of a batch. The rest of it stays raw until its draft is locked, so a bad
 /// key in it is refused only where a single publish would refuse it: after the rights.
-#[derive(Deserialize)]
 struct Entry {
     collection: String,
     id: String,
-    #[serde(flatten)]
-    rest: Map<String, Value>,
+    /// Every other key, in order, repeats and all, so the publish body's own parse
+    /// refuses them as it refuses them in a single publish.
+    rest: Vec<(String, Value)>,
+}
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = Entry;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a document with `collection` and `id`")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Entry, A::Error> {
+                use serde::de::Error;
+                let (mut collection, mut id, mut rest) = (None, None, vec![]);
+                while let Some(key) = map.next_key::<String>()? {
+                    let slot = match key.as_str() {
+                        "collection" => &mut collection,
+                        "id" => &mut id,
+                        _ => {
+                            rest.push((key, map.next_value()?));
+                            continue;
+                        }
+                    };
+                    if slot.is_some() {
+                        return Err(A::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    *slot = Some(map.next_value::<String>()?);
+                }
+                Ok(Entry {
+                    collection: collection.ok_or_else(|| A::Error::missing_field("collection"))?,
+                    id: id.ok_or_else(|| A::Error::missing_field("id"))?,
+                    rest,
+                })
+            }
+        }
+        d.deserialize_map(Fields)
+    }
 }
 
 /// A document of a batch whose rights passed.
@@ -376,23 +451,31 @@ struct Member {
     d: Doc,
     guard: Readable,
     targets: LinkTargets,
-    rest: Map<String, Value>,
+    rest: Vec<(String, Value)>,
 }
 
-/// `e`, the refusal of entry `i` of a batch, naming it. A deadlock is the batch's, not the
-/// entry's, so it names none; nor does a failure of the server's own.
+/// `e`, the refusal of entry `i` of a batch, naming it. Only refusals a single publish
+/// gives about its document name it: a deadlock is the batch's, and a limit or failure is
+/// the server's, which keeps its `Retry-After`.
 fn entry_error(i: usize, e: ApiError) -> ApiError {
+    let documents = vec![i];
     match e {
-        ApiError::Conflict(d) if d == crate::error::TRY_AGAIN => ApiError::Conflict(d),
-        e @ ApiError::Internal(_) => e,
         ApiError::Validation(errors) => ApiError::InBatch {
-            documents: vec![i],
+            documents,
             error: Box::new(ApiError::Validation(under_entry(i, errors))),
         },
-        e => ApiError::InBatch {
-            documents: vec![i],
+        ApiError::Conflict(d) if d == crate::error::TRY_AGAIN => ApiError::Conflict(d),
+        e @ (ApiError::NotFound
+        | ApiError::BadRequest(_)
+        | ApiError::Forbidden(_)
+        | ApiError::Conflict(_)
+        | ApiError::Unique(_)
+        | ApiError::Stale
+        | ApiError::OutsideFields { .. }) => ApiError::InBatch {
+            documents,
             error: Box::new(e),
         },
+        e => e,
     }
 }
 
@@ -413,13 +496,20 @@ fn under_entry(i: usize, errors: Vec<tachyon_core::FieldError>) -> Vec<tachyon_c
 
 /// An entry's body, as a single publish takes it, less `skipUnchanged`: a document on a
 /// loop of links is never unchanged, since a single publish would have been refused.
-fn entry_body(rest: Map<String, Value>) -> Result<Checked, ApiError> {
-    if rest.contains_key("skipUnchanged") {
+fn entry_body(rest: Vec<(String, Value)>) -> Result<Checked, ApiError> {
+    if rest.iter().any(|(k, _)| k == "skipUnchanged") {
         return Err(ApiError::BadRequest(
             "body: `skipUnchanged` isn't taken in a batch".into(),
         ));
     }
-    PublishBody::checked(serde_json::from_value(Value::Object(rest)))
+    // Written out again as an object, repeats kept, for the same parse a single publish's
+    // body gets.
+    let pairs: Vec<String> = rest
+        .iter()
+        .map(|(k, v)| format!("{}:{v}", Value::from(k.as_str())))
+        .collect();
+    let body = format!("{{{}}}", pairs.join(","));
+    PublishBody::checked(serde_json::from_str(&body))
 }
 
 /// Publishes several drafts together, or none of them: each is judged as a single publish
@@ -435,10 +525,8 @@ pub async fn publish_batch(
     no_params(raw.as_deref())?;
     let Batch { documents: entries } =
         serde_json::from_slice(&body).map_err(|e| ApiError::BadRequest(format!("body: {e}")))?;
-    if entries.is_empty() || entries.len() > MAX_BATCH {
-        return Err(ApiError::BadRequest(format!(
-            "`documents` must name 1 to {MAX_BATCH} documents"
-        )));
+    if entries.is_empty() {
+        return Err(ApiError::BadRequest(WRONG_SIZE.into()));
     }
     let mut seen = std::collections::HashMap::new();
     for (i, e) in entries.iter().enumerate() {
