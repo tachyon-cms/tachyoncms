@@ -340,7 +340,8 @@ fn say(
         }
         // A dry run's second path to bytes it would upload already said.
         Outcome::Matched if id.is_nil() => {}
-        Outcome::Matched => out.line(&format!("= {t}/{id}")),
+        // Named by its file, as `+ upload` is: the id alone doesn't say which.
+        Outcome::Matched => out.line(&format!("= {t}/{id} ({rel})")),
     }
 }
 

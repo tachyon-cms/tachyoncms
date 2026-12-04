@@ -876,7 +876,11 @@ impl Writer<'_> {
         let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
         let diff = differing(&r.schema, stored, &input.fields, &id_of);
         if diff.is_empty() {
-            self.out.line(&format!("= {name}"));
+            // An upload folder's file is named by its id: its file says which it is.
+            match input.own {
+                Some(_) => self.out.line(&format!("= {name} ({file})")),
+                None => self.out.line(&format!("= {name}")),
+            }
             self.out.unchanged += 1;
             return Ok(Made::Whole(Value::Null));
         }

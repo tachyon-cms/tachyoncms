@@ -5032,7 +5032,7 @@ mod round_trip {
         // Each note still links its own: nothing is written at all.
         let run = nothing(&pool, port, &key, dir.path()).await;
         for id in &ids {
-            assert!(run.stdout.contains(&format!("= media/{id}\n")), "{run:?}");
+            assert!(run.stdout.contains(&format!("= media/{id} (")), "{run:?}");
         }
         admin.close().await;
     }
@@ -5088,7 +5088,11 @@ mod round_trip {
                 "{run:?}"
             );
             let run = nothing(&pool, port, &key, dir.path()).await;
-            assert!(run.stdout.contains(&format!("= media/{id}\n")), "{run:?}");
+            assert!(
+                run.stdout
+                    .contains(&format!("= media/{id} (media/card.gif)\n")),
+                "{run:?}"
+            );
         }
         admin.close().await;
     }
@@ -5959,8 +5963,10 @@ mod image {
         let run = push(port, &key, dir.path(), &[]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
         assert!(
-            run.stdout
-                .contains(&format!("= media/{}\n", id.as_str().unwrap())),
+            run.stdout.contains(&format!(
+                "= media/{} (notes/img/a.png)\n",
+                id.as_str().unwrap()
+            )),
             "{run:?}"
         );
         assert!(!run.stdout.contains("+ upload"), "{run:?}");
@@ -6152,7 +6158,9 @@ mod image {
         put(dir.path(), "notes/x.md", "![](<x%0D%0A.png>)\n");
         let run = push(port, &key, dir.path(), &[]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
-        assert!(run.stdout.contains(&format!("= media/{id}\n")), "{run:?}");
+        // The line names the file it found, escaped as every name is.
+        let line = format!("= media/{id} (notes/x\\r\\n.png)\n");
+        assert!(run.stdout.contains(&line), "{run:?}");
         assert_eq!(first_node(&admin, "x").await["attrs"]["value"], id);
         admin.close().await;
     }
@@ -6356,7 +6364,11 @@ mod image {
         let before = writes(&pool).await;
         let run = push(port, &key, dir.path(), &["--collection", "notes"]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
-        assert!(run.stdout.contains(&format!("= media/{id}\n")), "{run:?}");
+        assert!(
+            run.stdout
+                .contains(&format!("= media/{id} (media/a.png)\n")),
+            "{run:?}"
+        );
         assert_eq!(writes(&pool).await, before, "{run:?}");
         admin.close().await;
     }
@@ -6670,7 +6682,7 @@ mod image {
                 run.lines()[..2],
                 [
                     format!("~ media/{id}: matched by hash").as_str(),
-                    format!("= media/{id}").as_str()
+                    format!("= media/{id} (media/x.png)").as_str()
                 ],
                 "{run:?}"
             );
@@ -6919,7 +6931,8 @@ mod image {
             // Its alt text is the sidecar's: a post never changes it.
             assert_eq!(all(&admin, "media").await[0]["alt"], "A card");
             assert!(
-                run.lines().contains(&format!("= media/{id}").as_str()),
+                run.lines()
+                    .contains(&format!("= media/{id} (media/card.png)").as_str()),
                 "{run:?}"
             );
 
@@ -6988,7 +7001,8 @@ mod image {
             let run = push(port, &key, dir.path(), &[]).await;
             assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
             assert!(
-                run.lines().contains(&format!("= media/{id}").as_str()),
+                run.lines()
+                    .contains(&format!("= media/{id} (notes/a.png)").as_str()),
                 "{run:?}"
             );
             assert_eq!(writes(&pool).await, before, "{run:?}");
@@ -7708,7 +7722,7 @@ mod image {
             assert_eq!(
                 run.lines(),
                 [
-                    format!("= media/{id}").as_str(),
+                    format!("= media/{id} (media/card.png)").as_str(),
                     &format!("^ publish media/{id}"),
                     "pushed 1: 0 created, 0 updated, 1 unchanged, 0 failed; 1 published"
                 ],
