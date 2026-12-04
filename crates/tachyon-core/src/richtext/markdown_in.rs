@@ -1873,9 +1873,30 @@ mod tests {
     #[test]
     fn local_files_mut_visits_nested_blocks() {
         use super::super::tests::M1;
-        let kind = files(json!({"media": {}})).kind;
+        // Every rich text here holds files from `media`, `aside` inside `callout`.
+        let text = |name: &str, more: Value| {
+            let mut f = json!({"name": name, "type": "richText", "relationTo": ["media"],
+                "upload": {"collections": {"media": {}}}});
+            f.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            f
+        };
+        let aside = json!({"slug": "aside", "fields": [text("text", json!({}))]});
+        let callout = json!({"slug": "callout",
+            "fields": [text("body", json!({"blocks": [aside]}))]});
+        let body = text(
+            "body",
+            json!({"blocks": [callout],
+            "upload": {"collections": {"media": {"fields": [text("note", json!({}))]}}}}),
+        );
+        let kind = serde_json::from_value::<Field>(body).unwrap().kind;
         let mut doc = from_markdown_with_files(
-            &format!("![a](a.png)\n\n![m](media:{M1})\n\n:::callout\ntext\n\n![b](./b.png)\n:::"),
+            &format!(
+                "![a](a.png)\n\n![m](media:{M1})\n\n:::callout\ntext\n\n![b](./b.png)\n:::\n\n\
+                 ::::callout\n:::aside\n![c](c.png)\n:::\n::::\n\n\
+                 :::media:media/{M1}\n![d](d.png)\n:::"
+            ),
             &kind,
         )
         .unwrap();
@@ -1887,15 +1908,18 @@ mod tests {
                 .unwrap()
                 .clone();
         });
+        let at = |at: &str, path: &str, line: u64| (at.to_owned(), json!(path), json!(line));
         assert_eq!(
             seen,
             [
-                ("content.0.attrs".to_owned(), json!("a.png"), json!(1)),
-                (
-                    "content.2.attrs.fields.body.content.1.attrs".to_owned(),
-                    json!("./b.png"),
-                    json!(8)
+                at("content.0.attrs", "a.png", 1),
+                at("content.2.attrs.fields.body.content.1.attrs", "./b.png", 8),
+                at(
+                    "content.3.attrs.fields.body.content.0.attrs.fields.text.content.0.attrs",
+                    "c.png",
+                    13
                 ),
+                at("content.4.attrs.fields.note.content.0.attrs", "d.png", 18),
             ]
         );
         // Once each names its upload, the server takes it.
