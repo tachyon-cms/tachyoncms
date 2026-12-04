@@ -190,13 +190,14 @@ impl Known {
         Some(format!("{up}{}", file.display()))
     }
 
-    /// The upload a file in folder `from` names by `path`, found as push finds it.
-    fn named(&self, from: &Path, path: &str) -> Option<(String, Uuid)> {
+    /// The upload a file in folder `from` names by `path`, found as push finds it: decoded
+    /// where it's a Markdown destination (`markdown`).
+    fn named(&self, from: &Path, path: &str, markdown: bool) -> Option<(String, Uuid)> {
         // Nothing pulled: no folder to look in.
         if self.by_file.is_empty() {
             return None;
         }
-        let (rel, ..) = files::open_local(&self.dir, from, path).ok()?;
+        let (rel, ..) = files::open_local(&self.dir, from, path, markdown).ok()?;
         self.by_file.get(&rel).cloned()
     }
 
@@ -588,7 +589,7 @@ fn write_and_check(
                 l.path, l.at
             ));
         }
-        let named = known.named(from, &l.path);
+        let named = known.named(from, &l.path, !matches!(l.spot, Spot::Field(_)));
         let Some((c, id)) = named.filter(|(c, _)| l.targets == [c.clone()]) else {
             return Err(format!(
                 "the upload {} in {}, which push wouldn't find",

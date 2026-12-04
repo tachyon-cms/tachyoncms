@@ -103,8 +103,9 @@ pub fn read_text(dir: &Path, rel: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{shown} isn't UTF-8"))
 }
 
-/// Opens the local image `raw` (a Markdown image path, percent-encoded or not) names, from
-/// the Markdown file's folder `from` (relative to `dir`). The path is resolved by hand before
+/// Opens the local image `raw` names, from the file's folder `from` (relative to `dir`):
+/// a Markdown destination (`markdown`), percent-encoded or not, or a front matter value,
+/// the name as it is. The path is resolved by hand before
 /// anything is read: it must stay under `dir` and pass the walk's hidden-name rule, then
 /// [`open_inside`] refuses any symlink on the way (spec D7, D14). Returns the path relative
 /// to `dir`, and the opened file with its own metadata.
@@ -112,6 +113,7 @@ pub fn open_local(
     dir: &Path,
     from: &Path,
     raw: &str,
+    markdown: bool,
 ) -> Result<(PathBuf, File, fs::Metadata), String> {
     if raw.is_empty() {
         return Err("an image path can't be empty".into());
@@ -122,7 +124,10 @@ pub fn open_local(
     }
     // Decoded once, before splitting, so `%2e%2e` and `%2f` meet the same checks as `..`
     // and `/`. A backslash is an ordinary character in a name on the platforms we ship.
-    let decoded = percent_decode(raw.as_bytes());
+    let decoded = match markdown {
+        true => percent_decode(raw.as_bytes()),
+        false => raw.as_bytes().to_vec(),
+    };
     let outside = || format!("{raw} is outside {}", dir.display());
     if decoded.starts_with(b"/") {
         return Err(outside());
@@ -758,7 +763,7 @@ mod tests {
         }
 
         fn open(dir: &Path, raw: &str) -> Result<(PathBuf, String), String> {
-            let (path, mut file, meta) = open_local(dir, Path::new("posts"), raw)?;
+            let (path, mut file, meta) = open_local(dir, Path::new("posts"), raw, true)?;
             let mut body = String::new();
             file.read_to_string(&mut body).unwrap();
             // the metadata is the opened file's, so a size cap can trust it

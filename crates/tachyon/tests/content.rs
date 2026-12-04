@@ -5109,6 +5109,24 @@ mod image {
         by_slug(admin, "notes", slug).await["body"]["content"][0].clone()
     }
 
+    /// A path in front matter is a file's name as it is: only a Markdown destination is
+    /// percent-encoded, so `50%25-off.png` names that file, not `50%-off.png`.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_front_matter_path_is_never_percent_decoded(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "notes/50%25-off.png", &png());
+        put_bytes(dir.path(), "notes/50%-off.png", &other_png());
+        put(dir.path(), "notes/a.md", "---\ncover: 50%25-off.png\n---\n");
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        let media = all(&admin, "media").await;
+        assert_eq!(media.len(), 1, "{run:?}");
+        assert_eq!(media[0]["filename"], "50%25-off.png", "{run:?}");
+        assert_eq!(by_slug(&admin, "notes", "a").await["cover"], media[0]["id"]);
+        admin.close().await;
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn an_image_is_uploaded_once_across_two_runs_and_two_posts(pool: PgPool) {
         let (port, admin, key) = images(pool.clone()).await;

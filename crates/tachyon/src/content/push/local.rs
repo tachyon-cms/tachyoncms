@@ -303,7 +303,7 @@ fn check(
         if l.spot == Spot::Link {
             // The link's target, without a fragment or query.
             let p = l.path.split(['#', '?']).next().unwrap_or_default();
-            let local = !p.is_empty() && files::open_local(dir, from, p).is_ok();
+            let local = !p.is_empty() && files::open_local(dir, from, p, true).is_ok();
             let why = if local { LOCAL_LINK } else { SCHEMES };
             errors.push(format!("{}: {path}: {why}", l.place));
             continue;
@@ -334,10 +334,11 @@ fn check(
             continue;
         }
         // The walk found an upload folder's file, by its name as it is: never a path to
-        // decode.
+        // decode. Nor is front matter's: only a Markdown destination is percent-encoded.
+        let markdown = !matches!(l.spot, Spot::Field(_));
         let rel = match l.spot {
             Spot::Own => input.file.clone(),
-            _ => match files::open_local(dir, from, &l.path) {
+            _ => match files::open_local(dir, from, &l.path, markdown) {
                 Ok((rel, ..)) => rel,
                 Err(e) => {
                     errors.push(format!("{}: {e}", l.place));
