@@ -3255,9 +3255,10 @@ mod hash_walk {
             .await;
             let again = pending(&pool).await;
             assert_eq!(again.len(), 1, "never a second walk: {again:?}");
-            // That one fails too, and the file is passed over: nothing left, nothing queued.
-            fail_unknown(&pool, again[0].0).await;
+            // The file is passed over, then that walk fails too: nothing left, nothing queued.
+            // Skipped first, so no tick in between sees it still waiting and queues a walk.
             files::skip_hash(&pool, file).await.unwrap();
+            fail_unknown(&pool, again[0].0).await;
             assert_eq!(unhashed(&pool).await, 0);
             tokio::time::sleep(every * 3).await;
             assert!(pending(&pool).await.is_empty());
