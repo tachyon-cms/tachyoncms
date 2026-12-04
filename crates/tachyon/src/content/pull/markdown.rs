@@ -517,15 +517,9 @@ fn write_and_check(
             (Some(w), Some(b)) => tachyon_core::publish::same(w, b),
             (w, b) => w == b,
         };
-        if same {
-            continue;
+        if !same {
+            return Err(format!("a difference at {n}"));
         }
-        let number = (schema.data().iter())
-            .any(|f| f.name == n && matches!(f.kind, FieldKind::Number { .. }));
-        return Err(match number {
-            true => format!("the number in {n}, which front matter can't keep exactly"),
-            false => format!("a difference at {n}"),
-        });
     }
     if back.fields.len() != want.len() {
         return Err("a difference".into());
