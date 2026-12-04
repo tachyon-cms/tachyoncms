@@ -1349,28 +1349,22 @@ async fn a_refusals_entries_are_filtered_and_named_once() {
 /// A batch taken with neither `docs` nor `documents` says nothing of what went live: the
 /// first member fails with why, and the rest keep their lines.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_batch_taken_without_docs_fails_its_first_member() {
+async fn a_batch_taken_without_docs_fails_each_member() {
     let dir = ring();
-    let (port, batches) = loop_stub(vec![(200, json!({}))], json!(true)).await;
+    let (port, _) = loop_stub(vec![(200, json!({}))], json!(true)).await;
     let run = push(port, "tcy_x", dir.path(), &["--publish"]).await;
     assert_eq!(run.code, Some(1), "{run:?}");
-    let first = named(&batches.lock().unwrap()[0].1)[0];
-    let mut want = vec![format!(
-        "✗ posts/{first}.md: POST /api/publish-batch answered without `docs`"
-    )];
-    want.extend(
-        ["a", "b", "c"]
-            .into_iter()
-            .filter(|p| *p != first)
-            .map(held),
-    );
-    want.sort();
+    // Each may have gone live, so none is told it links a document that isn't published.
+    let want: Vec<String> = ["a", "b", "c"]
+        .into_iter()
+        .map(|p| {
+            format!(
+                "✗ posts/{p}.md: POST /api/publish-batch answered without `docs`; it may have gone live"
+            )
+        })
+        .collect();
     assert_eq!(sorted(&run.stderr), want, "{run:?}");
-    assert!(
-        run.stdout
-            .ends_with("; 1 publish failed, 2 not published\n"),
-        "{run:?}"
-    );
+    assert!(run.stdout.ends_with("; 3 publish failed\n"), "{run:?}");
 }
 
 /// A batch answered 403 naming no entry is told apart by `/api/access`: a right still

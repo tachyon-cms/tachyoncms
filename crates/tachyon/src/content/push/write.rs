@@ -2098,6 +2098,9 @@ enum Sent {
     Lost(usize),
     /// The member at this place failed, for this reason; the rest keep their lines.
     Failed(usize, String),
+    /// Taken, with no word of what went live: each member may be published or not, so
+    /// none says why it isn't.
+    Unread(String),
 }
 
 impl Writer<'_> {
@@ -2256,6 +2259,12 @@ impl Writer<'_> {
                     self.tell(&mut members[left.remove(at)], Published::Failed(why), "");
                     break;
                 }
+                Sent::Unread(why) => {
+                    for i in std::mem::take(&mut left) {
+                        self.tell(&mut members[i], Published::Failed(why.clone()), "");
+                    }
+                    break;
+                }
             };
             for (at, &i) in left.iter().enumerate() {
                 if refused.contains(&at) {
@@ -2312,8 +2321,9 @@ impl Writer<'_> {
                 Ok(v) if v["docs"].is_array() => return Ok(Sent::Live),
                 // Taken, but nothing says what went live.
                 Ok(_) => {
-                    let why = format!("POST /{PATH} answered without `docs`");
-                    return Ok(Sent::Failed(0, why));
+                    let why =
+                        format!("POST /{PATH} answered without `docs`; it may have gone live");
+                    return Ok(Sent::Unread(why));
                 }
                 Err(e) => e,
             };
