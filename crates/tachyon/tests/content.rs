@@ -3418,9 +3418,9 @@ mod pull_twins {
         assert_eq!(
             got,
             [
-                "? posts/2026/deep.md: not on the server (or not readable with this key)",
+                "? posts/2026/deep.md: not written by this pull; left as it is",
                 "? posts/live.md: also named live; not written by pull, left as it is",
-                "? posts/mine.md: not on the server (or not readable with this key)",
+                "? posts/mine.md: not written by this pull; left as it is",
             ],
             "{run:?}"
         );

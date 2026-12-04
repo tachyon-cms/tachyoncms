@@ -221,7 +221,10 @@ impl<'a> Run<'a> {
             None if id.is_some_and(|id| self.lost.contains(&id)) => {
                 "its document failed to write this run; left as it is".into()
             }
-            None if judged => "not on the server (or not readable with this key)".into(),
+            // A file with no `id` names no document: a hand-written one, not a lost one.
+            None if judged && id.is_some() => {
+                "not on the server (or not readable with this key)".into()
+            }
             None => "not written by this pull; left as it is".into(),
         };
         eprintln!("? {}", shown(&format!("{}: {why}", rel.display())));
