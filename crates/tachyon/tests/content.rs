@@ -5115,6 +5115,47 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// A file linking by id a document whose file failed fails too, saying so, as a link by
+    /// slug does (spec D6).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_link_by_id_to_a_document_whose_file_failed_says_so(pool: PgPool) {
+        let on = tachyon_api::Options {
+            allow_id_on_create: true,
+            ..Default::default()
+        };
+        let (port, admin, key) = linked_pages(pool.clone(), on).await;
+        let (a, b, nowhere) = (
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f83",
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f84",
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f85",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "parts/a.json",
+            &json!({"id": a, "slug": "a", "next": b}).to_string(),
+        );
+        // The server refuses it: its link names nothing.
+        put(
+            dir.path(),
+            "parts/b.json",
+            &json!({"id": b, "slug": "b", "next": nowhere}).to_string(),
+        );
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr
+                .contains("✗ parts/a.json: next: `parts/b` wasn't written: its file failed"),
+            "{run:?}"
+        );
+        assert_eq!(
+            ids(&admin, "parts", true).await,
+            Vec::<String>::new(),
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
     /// A JSON pull links by id, in rich text and in link fields: pushed to a server that
     /// takes ids, each file waits for the document it links, as a link by slug does
     /// (spec D6, D11, I5). One run makes them all.

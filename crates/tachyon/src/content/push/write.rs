@@ -277,6 +277,7 @@ pub async fn run(
 
     // The files go up just before the documents that use them; a file that fails fails
     // those documents.
+    let mut dropped = HashSet::new();
     if !dry_run && !wants.is_empty() {
         let failed = upload(
             client,
@@ -290,6 +291,7 @@ pub async fn run(
         .await?;
         jobs.retain(|(n, _)| !failed.contains(n));
         lost.extend(failed.iter().filter_map(|n| key(&inputs[*n])));
+        dropped = failed;
     }
 
     let (images, linked) = images(&inputs, &wants, &uploads);
@@ -308,6 +310,9 @@ pub async fn run(
         live: HashMap::new(),
         went_live: HashMap::new(),
     };
+    // The files the run made, and those that failed: what a link by id waits for.
+    let (mut made_n, mut failed_n): (HashSet<usize>, HashSet<usize>) = Default::default();
+    failed_n.extend(dropped);
     while !jobs.is_empty() {
         // A file linking a document that couldn't be made, or by a slug that names two,
         // fails.
@@ -342,6 +347,11 @@ pub async fn run(
                         (None, false) => None,
                     }
                 }))
+                .chain(by_id.get(n).into_iter().flatten().filter_map(|(at, d)| {
+                    let named = q(&name(&inputs[*d], ""));
+                    (failed_n.contains(d))
+                        .then(|| format!("{at}: {named} wasn't written: its file failed{left}"))
+                }))
                 .collect();
             if gone.is_empty() {
                 return true;
@@ -350,6 +360,7 @@ pub async fn run(
             if let Some(k) = key(input) {
                 lost.insert(k);
             }
+            failed_n.insert(*n);
             false
         });
         // Front matter has the renamed document's id already; rich text names it by the
@@ -367,7 +378,7 @@ pub async fn run(
                 _ => false,
             };
             freed
-                || linked(n).any(|d| pending.contains(&d))
+                || linked(n).any(|d| !made_n.contains(&d) && !failed_n.contains(&d))
                 || inputs[n].refs.iter().any(|r| {
                     let k = (r.collection.clone(), r.slug.clone());
                     let renamed = r.rich && renaming.contains(&k) && own != Some(k.clone());
@@ -529,9 +540,13 @@ pub async fn run(
                 }
                 Job::Doc(Matched::Create { send_id, said }) => {
                     match w.create(input, send_id, said, cycle && !dry_run).await? {
-                        Made::Failed => lost.extend(k),
+                        Made::Failed => {
+                            lost.extend(k);
+                            failed_n.insert(n);
+                        }
                         Made::Whole(doc) => {
                             done.extend(k);
+                            made_n.insert(n);
                             let (id, at) = (doc["id"].as_str(), doc["updatedAt"].as_str());
                             let (id, at) = (id.unwrap_or_default(), at.unwrap_or_default());
                             w.restore(input, id, &Map::new(), true).await?;
@@ -540,6 +555,7 @@ pub async fn run(
                         }
                         Made::Without { id, fields, said } => {
                             done.extend(k);
+                            made_n.insert(n);
                             let diff = None;
                             jobs.push((
                                 n,
