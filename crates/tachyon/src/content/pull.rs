@@ -81,7 +81,7 @@ struct Run<'a> {
     failed: usize,
     /// Collections that couldn't be listed: not documents, so counted apart.
     collections_failed: usize,
-    /// Where each document was written.
+    /// Where each document was written: an upload's file, not its sidecar.
     ids: HashMap<Uuid, PathBuf>,
     /// Twins left as they are, with the other document's id they carry: their `?` lines
     /// wait for the end of the run, when every document has been written.
@@ -196,6 +196,26 @@ impl<'a> Run<'a> {
                 false,
             ),
         };
+        self.left(rel, id, judged);
+    }
+
+    /// `file`, an upload's file under a pulled upload folder, with its sidecar if any:
+    /// listed with its sidecar's `id` unless this run wrote it, or tried to and said why.
+    /// Never removed.
+    fn leftover_upload(&self, file: &Path, sidecar: Option<&Path>) {
+        let wrote = fs::symlink_metadata(self.dir.join(file)).is_ok_and(|m| self.claims.has(&m));
+        if wrote || self.claims.taken(file) {
+            return;
+        }
+        let id = sidecar
+            .and_then(|s| files::read_text(self.dir, s).ok())
+            .and_then(|src| json_id(&src));
+        self.left(file, id, id.is_some());
+    }
+
+    /// The `?` line of `rel`, a file this run didn't write, by the `id` it carries: `judged`
+    /// when that's the document it is.
+    fn left(&self, rel: &Path, id: Option<Uuid>, judged: bool) {
         let why = match id.and_then(|id| self.ids.get(&id)) {
             Some(at) => format!("now written as {}; delete the old file", at.display()),
             None if id.is_some_and(|id| self.lost.contains(&id)) => {
@@ -261,7 +281,12 @@ impl<'a> Run<'a> {
             Ok(meta) => {
                 self.claims.wrote(&meta);
                 self.written += 1;
-                self.ids.insert(id, rel.to_path_buf());
+                let at = if upload {
+                    rel.with_extension("")
+                } else {
+                    rel.into()
+                };
+                self.ids.insert(id, at);
                 println!("+ {}", shown(&rel.to_string_lossy()));
                 if meta.len() > files::TEXT_CAP {
                     let why = format!(
@@ -315,6 +340,8 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
     if args.globals {
         globals = site.globals.keys().map(String::as_str).collect();
     }
+    // Uploads first: a `.md` links a file pulled this run by its path.
+    collections.sort_by_key(|c| site.collections[*c].schema.upload.is_none());
     fs::create_dir_all(&args.dir)
         .map_err(|e| Fatal(format!("couldn't make {}: {e}", args.dir.display())))?;
 
@@ -388,6 +415,9 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                             .is_some_and(|n| shared.contains(n)),
                 };
                 pull_file(&mut run, &client, &site, r, slug, file).await?;
+                if let Some(file) = run.ids.get(&id) {
+                    known.pulled(&args.dir, slug, id, file);
+                }
                 continue;
             }
             let name = slug_field
@@ -532,8 +562,14 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         match files::walk(&args.dir, &pulled, &is_upload) {
             Ok(walked) => {
                 for e in walked.entries {
-                    if let Entry::Document { collection, path } = e {
-                        run.leftover(&site, &collection, &path);
+                    match e {
+                        Entry::Document { collection, path } => {
+                            run.leftover(&site, &collection, &path)
+                        }
+                        Entry::Upload { file, sidecar, .. } => {
+                            run.leftover_upload(&file, sidecar.as_deref())
+                        }
+                        Entry::Skipped { .. } => {}
                     }
                 }
             }

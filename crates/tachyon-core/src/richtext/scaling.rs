@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::{
-    MAX_DEPTH, MAX_NODES, RenderCtx, UploadView, from_markdown, restore_unseen, to_html,
-    to_markdown, to_text, validate,
+    MAX_DEPTH, MAX_NODES, RenderCtx, UploadView, from_markdown, from_markdown_with_files,
+    restore_unseen, to_html, to_markdown, to_text, validate,
 };
 use crate::schema::{Field, FieldKind};
 
@@ -295,6 +295,9 @@ fn markdown_input_scales_with_its_input() {
     };
     guard("from_markdown", fit, |md| {
         assert!(from_markdown(md, &kind).is_ok());
+    });
+    guard("from_markdown_with_files", fit, |md| {
+        assert!(from_markdown_with_files(md, &kind).is_ok());
     });
 }
 

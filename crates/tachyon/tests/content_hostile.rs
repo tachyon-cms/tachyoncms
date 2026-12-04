@@ -24,7 +24,9 @@ const F: &str = "0193aaaa-0000-7000-8000-000000000006";
 const G: &str = "0193aaaa-0000-7000-8000-000000000007";
 const H: &str = "0193aaaa-0000-7000-8000-000000000008";
 
-/// A stand-in answering every request with `answer(path and query)`; its port.
+/// A stand-in answering every request with `answer(path and query)` once it has read
+/// the body, as a server does: answered unread, an upload's connection may close while
+/// it's still being sent. Its port.
 async fn stub<F>(answer: F) -> u16
 where
     F: Fn(&str) -> Response + Clone + Send + Sync + 'static,
@@ -32,7 +34,8 @@ where
     let app = axum::Router::new().fallback(move |req: Request| {
         let answer = answer.clone();
         async move {
-            let uri = req.uri();
+            let uri = req.uri().clone();
+            let _ = axum::body::to_bytes(req.into_body(), 64 << 20).await;
             answer(uri.path_and_query().map_or(uri.path(), |p| p.as_str()))
         }
     });
@@ -114,6 +117,17 @@ async fn pull(dir: &Path, port: u16, args: &[&str]) -> Ran {
 
 /// [`pull`] with `env` set too.
 async fn pull_with(dir: &Path, port: u16, args: &[&str], env: &[(&str, String)]) -> Ran {
+    content("pull", dir, port, args, env).await
+}
+
+/// `tachyon content <command> <dir> <args>` against the stub on `port`, with `env`.
+async fn content(
+    command: &str,
+    dir: &Path,
+    port: u16,
+    args: &[&str],
+    env: &[(&str, String)],
+) -> Ran {
     let logs = tempfile::tempdir().unwrap();
     let (out, err) = (logs.path().join("out"), logs.path().join("err"));
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tachyon"));
@@ -123,7 +137,7 @@ async fn pull_with(dir: &Path, port: u16, args: &[&str], env: &[(&str, String)])
             cmd.env_remove(k);
         }
     }
-    cmd.args(["content", "pull"])
+    cmd.args(["content", command])
         .arg(dir)
         .args(args)
         .env("TACHYON_SERVER", format!("http://127.0.0.1:{port}"))
@@ -141,7 +155,7 @@ async fn pull_with(dir: &Path, port: u16, args: &[&str], env: &[(&str, String)])
             if Instant::now() > deadline {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                panic!("pull was still running after 60 s");
+                panic!("the run was still going after 60 s");
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -944,6 +958,37 @@ async fn other_bytes_than_the_sidecar_says_fail_the_file() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stale_upload_of_a_document_that_failed_says_so() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    // The last pull's file of A under an old name, with its sidecar.
+    fs::create_dir_all(out.join("media")).unwrap();
+    fs::write(out.join("media/old.png"), "old").unwrap();
+    fs::write(out.join("media/old.png.json"), json!({"id": A}).to_string()).unwrap();
+    let schemas = media();
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        match path {
+            "/api/media/file/card.png" => "PNG".into_response(),
+            _ => page(json!([upload_doc(A, "card.png", b"png")])),
+        }
+    })
+    .await;
+
+    let ran = pull(&out, port, &["--files"]).await;
+
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        "✗ media/card.png: the server sent a different file than the document describes\n\
+         ? media/old.png: its document failed to write this run; left as it is\n"
+    );
+    assert_eq!(files_under(&out), ["media/old.png", "media/old.png.json"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_file_past_its_filesize_is_cut_and_deleted() {
     let root = tempfile::tempdir().unwrap();
     let out = root.path().join("site");
@@ -1228,4 +1273,265 @@ async fn users_with_one_rich_text_field_are_json_without_a_word() {
     assert_eq!(ran.code, Some(0), "{}", ran.stderr);
     assert_eq!(ran.stderr, "");
     assert_eq!(files_under(&out), [format!("users/{A}.json")]);
+}
+
+/// A server refusing the hash filter (a 400) stops a push before any upload: exit 2.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hash_lookup_answering_400_stops_before_uploading() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("notes")).unwrap();
+    fs::write(dir.path().join("notes/a.png"), b"an image").unwrap();
+    fs::write(dir.path().join("notes/a.md"), "![](a.png)\n").unwrap();
+    let mut schemas = media();
+    schemas
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"slug": "notes", "fields": [
+            {"name": "slug", "type": "slug"},
+            {"name": "body", "type": "richText", "relationTo": ["media"],
+                "upload": {"collections": {"media": {}}}},
+        ]}));
+    let (port, seen) = stub_seen(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        if path.starts_with("/api/media?") {
+            let status = axum::http::StatusCode::BAD_REQUEST;
+            return (
+                status,
+                axum::Json(json!({"status": 400, "title": "Bad Request"})),
+            )
+                .into_response();
+        }
+        page(json!([]))
+    })
+    .await;
+    let ran = content("push", dir.path(), port, &[], &[]).await;
+    assert_eq!(ran.code, Some(2), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        "this key can't read the file hashes in media; give it read on media's sha256 and storedSha256, or every push would upload again\n"
+    );
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter().any(|s| s.path.starts_with("/api/media?where")),
+        "{seen:?}"
+    );
+    // Nothing went to the collection itself or to notes: no upload, no document.
+    assert!(
+        !seen
+            .iter()
+            .any(|s| s.path == "/api/media" || s.path.starts_with("/api/notes")),
+        "{seen:?}"
+    );
+}
+
+/// A 409 on an upload sent with its sidecar's id that isn't the server's "id taken" is
+/// said in the server's words, not as a taken id.
+#[tokio::test]
+async fn a_conflict_that_isnt_a_taken_id_is_said_as_the_server_says_it() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("media")).unwrap();
+    fs::write(dir.path().join("media/x.png"), b"an image").unwrap();
+    fs::write(
+        dir.path().join("media/x.png.json"),
+        format!(r#"{{"id": "{A}"}}"#),
+    )
+    .unwrap();
+    let schemas = media();
+    let port = stub(move |path| {
+        if path == "/api/access" {
+            let right = json!({"read": true, "readDrafts": true, "create": true, "update": true});
+            return ok(
+                json!({"allowIDOnCreate": true, "collections": {"media": right},
+                "globals": {}}),
+            );
+        }
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        let status = |s: u16| axum::http::StatusCode::from_u16(s).unwrap();
+        if path.starts_with(&format!("/api/media/{A}")) {
+            return (status(404), axum::Json(json!({"status": 404}))).into_response();
+        }
+        if path == "/api/media" {
+            let body =
+                json!({"status": 409, "detail": "the spooled file went away; send it again"});
+            return (status(409), axum::Json(body)).into_response();
+        }
+        page(json!([]))
+    })
+    .await;
+    let ran = content("push", dir.path(), port, &[], &[]).await;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(
+            "✗ media/x.png: POST /api/media answered 409: the spooled file went away; send it again"
+        ),
+        "{}",
+        ran.stderr
+    );
+    assert!(!ran.stderr.contains("taken"), "{}", ran.stderr);
+}
+
+/// A server (or a proxy before it) that refuses an upload before reading it fails that
+/// file, whether it closes the connection with no answer or answers and closes while the
+/// file is still being sent: it was reached, so the run goes on to the next (exit 1).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_refused_unread_fails_its_file_and_the_run_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("media")).unwrap();
+    for name in ["a.png", "b.png"] {
+        let mut bytes = vec![0u8; 8 << 20];
+        bytes[0] = name.as_bytes()[0];
+        fs::write(dir.path().join("media").join(name), bytes).unwrap();
+    }
+    let schemas = media();
+    let posts = Arc::new(AtomicUsize::new(0));
+    let sent = posts.clone();
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let (schemas, sent) = (schemas.clone(), sent.clone());
+        async move {
+            let path = req.uri().path_and_query().unwrap().as_str().to_owned();
+            if path == "/api/access" {
+                let right = json!({"read": true, "readDrafts": true, "create": true});
+                return ok(json!({"collections": {"media": right}, "globals": {}}));
+            }
+            if let Some(r) = site(&path, &schemas) {
+                return r;
+            }
+            if path == "/api/media" {
+                // Not a byte of the body read: the first connection dropped with no
+                // answer (a silent unwind, no panic message), the second answered.
+                if sent.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::panic::resume_unwind(Box::new(()));
+                }
+                let status = axum::http::StatusCode::PAYLOAD_TOO_LARGE;
+                return (
+                    status,
+                    axum::Json(json!({"status": 413, "detail": "too big"})),
+                )
+                    .into_response();
+            }
+            page(json!([]))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ran = content("push", dir.path(), port, &[], &[]).await;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(posts.load(Ordering::SeqCst), 2, "{}", ran.stderr);
+    let closed = |f: &str| {
+        format!(
+            "✗ {f}: POST /api/media broke off: the server closed the connection while {f} was being sent"
+        )
+    };
+    let lines: Vec<&str> = ran.stderr.lines().collect();
+    // The first file's connection closed unanswered; the second's answer may or may not
+    // have come back before its connection closed.
+    assert_eq!(lines[0], closed("media/a.png"), "{}", ran.stderr);
+    let answered = "✗ media/b.png: POST /api/media answered 413: too big";
+    assert!(
+        [answered.to_owned(), closed("media/b.png")].contains(&lines[1].to_owned()),
+        "{}",
+        ran.stderr
+    );
+}
+
+/// An editor's edit to a field the sidecar names, made between push's read and its
+/// replacing the file, is never published under the file's name: the draft is read
+/// again before the publish, and the edit holds it back (spec D13a).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_made_while_a_file_is_replaced_isnt_published() {
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("media")).unwrap();
+    let ours = b"the new image".to_vec();
+    fs::write(dir.path().join("media/x.png"), &ours).unwrap();
+    fs::write(
+        dir.path().join("media/x.png.json"),
+        format!(r#"{{"id": "{A}", "alt": "Ours"}}"#),
+    )
+    .unwrap();
+    let schemas = json!([{"slug": "media", "upload": true, "versions": {"drafts": true},
+        "fields": [{"name": "alt", "type": "text"}]}]);
+    let (old, new) = (
+        tachyon_media::sha256_hex(b"the old image"),
+        tachyon_media::sha256_hex(&ours),
+    );
+    let replaced = Arc::new(AtomicBool::new(false));
+    let published = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (r, p, log) = (replaced.clone(), published.clone(), seen.clone());
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let (schemas, r, p, log) = (schemas.clone(), r.clone(), p.clone(), log.clone());
+        let (old, new) = (old.clone(), new.clone());
+        async move {
+            let method = req.method().as_str().to_owned();
+            let path = req.uri().path_and_query().unwrap().as_str().to_owned();
+            let _ = axum::body::to_bytes(req.into_body(), 64 << 20).await;
+            log.lock().unwrap().push(format!("{method} {path}"));
+            // The draft: an editor changes `alt` once push has read it, before the file
+            // is replaced.
+            let draft = |now: bool| match now {
+                false => json!({"id": A, "alt": "Ours", "filename": "x.png", "sha256": old,
+                    "storedSha256": old, "updatedAt": "2026-01-01T00:00:00.000Z",
+                    "publishedAt": "2025-01-01T00:00:00.000Z"}),
+                true => json!({"id": A, "alt": "An editor's", "filename": "x.png",
+                    "sha256": new, "storedSha256": new,
+                    "updatedAt": "2026-01-03T00:00:00.000Z",
+                    "publishedAt": "2025-01-01T00:00:00.000Z"}),
+            };
+            let live = json!({"id": A, "alt": "Ours", "filename": "x.png", "sha256": old,
+                "storedSha256": old, "updatedAt": "2025-01-01T00:00:00.000Z",
+                "publishedAt": "2025-01-01T00:00:00.000Z"});
+            if path == "/api/access" {
+                let right = json!({"read": true, "readDrafts": true, "create": true,
+                    "update": true, "publish": true});
+                return ok(json!({"collections": {"media": right}, "globals": {}}));
+            }
+            if let Some(res) = site(&path, &schemas) {
+                return res;
+            }
+            let at = format!("/api/media/{A}");
+            match method.as_str() {
+                "PATCH" if path.starts_with(&at) => {
+                    r.store(true, Ordering::SeqCst);
+                    ok(json!({"doc": draft(true)}))
+                }
+                "POST" if path.starts_with(&format!("{at}/publish")) => {
+                    p.fetch_add(1, Ordering::SeqCst);
+                    ok(json!({"doc": draft(true)}))
+                }
+                "GET" if path.starts_with(&format!("{at}/schedule")) => {
+                    let status = axum::http::StatusCode::NOT_FOUND;
+                    (status, axum::Json(json!({"status": 404}))).into_response()
+                }
+                "GET" if path.starts_with(&at) && path.contains("draft=false") => ok(live),
+                "GET" if path.starts_with(&at) => ok(draft(r.load(Ordering::SeqCst))),
+                "GET" if path.contains(A) => page(json!([draft(r.load(Ordering::SeqCst))])),
+                _ => page(json!([])),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ran = content("push", dir.path(), port, &["--publish"], &[]).await;
+    let log = seen.lock().unwrap().join("\n");
+    assert!(
+        replaced.load(Ordering::SeqCst),
+        "{}\n{}\n{log}",
+        ran.stdout,
+        ran.stderr
+    );
+    assert_eq!(ran.code, Some(0), "{}\n{log}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        format!("! media/{A}: not published; the draft changed while pushing\n"),
+        "{}\n{log}",
+        ran.stdout
+    );
+    assert_eq!(published.load(Ordering::SeqCst), 0, "{log}");
 }

@@ -43,6 +43,12 @@ impl From<String> for Why {
     }
 }
 
+impl From<Fatal> for Why {
+    fn from(f: Fatal) -> Self {
+        Why::Stop(f)
+    }
+}
+
 impl From<&str> for Why {
     fn from(s: &str) -> Self {
         Why::File(s.into())
@@ -225,6 +231,28 @@ pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Re
         .ok_or_else(|| format!("{} isn't a collection you can read", q(c)))?;
     let base = format!("api/{}", seg(c)?);
 
+    // An upload is its file, found by `Uploads::resolve` in D7's order (spec D3, D5).
+    if r.schema.upload.is_some() {
+        let Some((id, _)) = input.own else {
+            return Err("an upload needs its file; put it beside this".into());
+        };
+        if id.is_nil() {
+            return Ok(Matched::Create {
+                send_id: false,
+                said: None,
+            });
+        }
+        let one = format!("{base}/{id}?depth=0");
+        let mut doc = find(client, &format!("{one}{}", draft_param(r))).await?;
+        if doc.is_none() && r.drafts {
+            doc = find(client, &one).await?;
+        }
+        let doc = doc.ok_or_else(|| format!("{c}/{id} went away while pushing"))?;
+        let said = (input.id.is_some_and(|was| was != id))
+            .then(|| format!("matched by hash; its id here is {id}"));
+        return existing(doc, said);
+    }
+
     if let Some(id) = input.id {
         let one = format!("{base}/{id}?depth=0");
         let mut doc = find(client, &format!("{one}{}", draft_param(r))).await?;
@@ -238,9 +266,6 @@ pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Re
         }
     }
 
-    if r.schema.upload.is_some() {
-        return Err(format!("{c} holds uploads, which push matches in a later release").into());
-    }
     let Some(field) = r.schema.slug_field() else {
         return match (input.id, site.allow_id_on_create) {
             (Some(_), true) => Ok(Matched::Create {
@@ -340,7 +365,7 @@ pub(crate) fn encode(s: &str) -> String {
 }
 
 /// GETs `path`: the answer, or `None` on a 404.
-pub(super) async fn find(client: &Client, path: &str) -> Result<Option<Value>, Why> {
+pub(crate) async fn find(client: &Client, path: &str) -> Result<Option<Value>, Why> {
     match client.get_json(path).await {
         Ok(v) => Ok(Some(v)),
         Err(Failure::Status { status: 404, .. }) => Ok(None),
@@ -373,7 +398,7 @@ pub(crate) async fn page(client: &Client, at: &str) -> Result<(Vec<Value>, bool)
 }
 
 /// `path` without its query.
-pub(super) fn route(path: &str) -> &str {
+pub(crate) fn route(path: &str) -> &str {
     path.split('?').next().unwrap_or_default()
 }
 
@@ -390,6 +415,7 @@ pub(crate) fn failed(client: &Client, method: &str, path: &str, e: Failure) -> W
             "{method} /{} answered more than 16 MiB",
             route(path)
         )),
+        Failure::Unsent(why) => Why::File(format!("{method} /{} broke off: {why}", route(path))),
         Failure::Status { status, body } => {
             let why = body["detail"]
                 .as_str()

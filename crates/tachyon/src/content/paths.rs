@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tachyon_core::schema::is_identifier;
 use tachyon_core::validate::is_slug;
@@ -114,6 +114,8 @@ pub fn fold(path: &str) -> String {
 #[derive(Default)]
 pub struct Claims {
     folded: HashSet<String>,
+    /// Each path claimed, as spelt.
+    exact: HashSet<PathBuf>,
     written: HashSet<(u64, u64)>,
 }
 
@@ -137,8 +139,15 @@ impl Claims {
         let distinct = keys.iter().collect::<HashSet<_>>().len() == keys.len();
         if free && distinct {
             self.folded.extend(keys);
+            self.exact.extend(rels.iter().map(|r| r.to_path_buf()));
         }
         free && distinct
+    }
+
+    /// Whether this run claimed `rel` as spelt, written or not: a case twin on a
+    /// filesystem that keeps case is another file.
+    pub fn taken(&self, rel: &Path) -> bool {
+        self.exact.contains(rel)
     }
 
     /// Records a file this run wrote, by device and inode.
@@ -157,6 +166,16 @@ mod tests {
     use super::*;
 
     const ID: Uuid = Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0001);
+
+    #[test]
+    fn taken_is_the_path_as_claimed_not_its_case_twin() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut claims = Claims::default();
+        assert!(claims.take(dir.path(), Path::new("media/card.png")));
+        assert!(claims.taken(Path::new("media/card.png")));
+        // A stale file of another case is another file where the filesystem says so.
+        assert!(!claims.taken(Path::new("media/Card.png")));
+    }
 
     #[test]
     fn device_names_any_case_and_extension_are_refused() {

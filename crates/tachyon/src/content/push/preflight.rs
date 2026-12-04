@@ -16,6 +16,9 @@ pub struct Plan {
     pub touched_drafts: BTreeSet<String>,
     /// What links by slug, in relationships and rich text, point into.
     pub read_targets: BTreeSet<String>,
+    /// Where the run uploads a new draft: the key must read every draft there, or the next
+    /// run can't find it (spec D7).
+    pub finds_drafts: BTreeSet<String>,
 }
 
 impl Plan {
@@ -84,28 +87,44 @@ pub fn preflight(site: &Site, plan: &Plan, publish: bool) -> Result<(), Fatal> {
         true => plan.updates.union(&plan.restores).cloned().collect(),
         false => plan.updates.clone(),
     };
-    // (the access entry's right, how a line says it, the scope that gives it, where)
-    let mut needs: Vec<(&str, &str, &str, &BTreeSet<String>)> = vec![
-        ("create", "create", "write", &plan.creates),
-        ("update", "update", "write", &updates),
-        ("read", "read", "read", &plan.read_targets),
+    // (the access entry's right, how a line says it, the scope that gives it, where, and
+    // whether "conditional" won't do)
+    let mut needs: Vec<(&str, &str, &str, &BTreeSet<String>, bool)> = vec![
+        ("create", "create", "write", &plan.creates, false),
+        ("update", "update", "write", &updates, false),
+        ("read", "read", "read", &plan.read_targets, false),
+        // A conditional rule may hide a new draft from the key.
+        (
+            "readDrafts",
+            "read drafts",
+            "read:drafts",
+            &plan.finds_drafts,
+            true,
+        ),
     ];
     // Publishing judges the draft: a key that can't read it can't tell an editor's edit
     // from its own, or read the schedule.
     if publish {
-        needs.push(("publish", "publish", "publish", &plan.touched_drafts));
+        needs.push(("publish", "publish", "publish", &plan.touched_drafts, false));
         needs.push((
             "readDrafts",
             "read drafts",
             "read:drafts",
             &plan.touched_drafts,
+            false,
         ));
     }
     let mut missing: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
-    for (right, said, scope, cs) in needs {
-        for c in cs.iter().filter(|c| !has(c, right)) {
+    for (right, said, scope, cs, whole) in needs {
+        let has = |c: &str| match whole {
+            true => (site.collections.get(c)).is_some_and(|r| r.access[right] == true),
+            false => has(c, right),
+        };
+        for c in cs.iter().filter(|c| !has(c)) {
             let (rights, scopes) = missing.entry(c).or_default();
-            rights.push(said);
+            if !rights.contains(&said) {
+                rights.push(said);
+            }
             if !scopes.contains(&scope) {
                 scopes.push(scope);
             }
@@ -193,6 +212,7 @@ mod tests {
             touched_drafts: set(&["notes", "posts"]),
             read_targets: set(reads),
             restores: set(&[]),
+            finds_drafts: set(&[]),
         };
         assert!(preflight(&site, &plan(&["posts"], &["posts"]), false).is_ok());
         // Without `--publish`, publish rights aren't asked for.

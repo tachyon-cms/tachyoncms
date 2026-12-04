@@ -776,7 +776,7 @@ Where a collection has drafts, push writes drafts. Add `--publish` and each one 
 What it won't do is publish someone else's work. Say an editor fixed a typo in the summary in the admin, and your file doesn't set `summary`. Publishing would ship their unreviewed edit, so push writes your change to the draft, leaves the live copy alone, and tells you why:
 
 ```
-! posts/intro: not published; draft has edits not in your files (summary)
+! posts/intro: not published; the draft and your files differ on summary
 ```
 
 The same goes for a file that says `_status: draft`, a post somebody scheduled (their date wins), a draft edited while the push ran, and a post linking an author who isn't published yet. Each gets a `!` line, the summary counts it, and the exit code stays 0. Run `--dry-run --publish` first and you get the forecast: `^ publish posts/intro (forecast)`, or the `!` line it expects. A forecast can miss a skip only the server decides, such as a link to an unpublished document.
