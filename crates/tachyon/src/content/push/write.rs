@@ -1288,14 +1288,15 @@ impl Writer<'_> {
                     other => other,
                 }
             }
-            None => self.check(input, &c, id, created, draft, written).await?,
+            None => self.check(input, &c, id, written).await?,
         };
         let done = match done {
             Some(done) => done,
             None => {
                 let mut body = json!({"updatedAt": updated_at, "skipUnchanged": true});
                 if !created {
-                    body["onlyFields"] = only.into();
+                    let fields = self.remote(input).schema.data();
+                    body["onlyFields"] = only_paths(fields, &input.fields, &only).into();
                 }
                 publish_one(self.client, &c, id, &body, published_at).await?
             }
@@ -1520,25 +1521,20 @@ impl Writer<'_> {
         Ok(Ok((side, found)))
     }
 
-    /// What holds a real publish back before it's sent, `None` when nothing does:
-    /// - a field the file sets that the write's answer (`written`) holds differently: an
-    ///   editor changed it between read and write, and publishing would ship their value
-    ///   under the file's name (D13a, amended);
-    /// - a group the file names only part of, whose left-out subfield the draft holds
-    ///   differently from the published copy: `onlyFields` names the whole group, so the
-    ///   server can't see it.
+    /// What holds a real publish back before it's sent, `None` when nothing does: a field
+    /// the file sets that the write's answer (`written`) holds differently: an editor
+    /// changed it between read and write, and publishing would ship their value under the
+    /// file's name (D13a, amended). A group's subfield the file leaves out is the server's
+    /// to judge: `onlyFields` names the subfields the file sets.
     async fn check(
         &mut self,
         input: &Input,
         c: &str,
         id: Uuid,
-        created: bool,
-        draft: Option<&Map<String, Value>>,
         written: Option<&Value>,
     ) -> Result<Option<Published>, Fatal> {
         // The write's answer is populated, so the draft is read back as D6 reads it. A key
         // that can't read drafts can't tell; the `updatedAt` guard is all it has.
-        let mut back = None;
         if written.is_some_and(|w| !w.is_null()) && self.remote(input).drafts {
             let now = match copy(self.client, c, id, true).await? {
                 Ok(now) => now.unwrap_or_default(),
@@ -1550,24 +1546,8 @@ impl Writer<'_> {
             if !differing(&r.schema, &now, &input.fields, &id_of).is_empty() {
                 return Ok(Some(Published::Stale));
             }
-            back = Some(now);
         }
-        let r = self.remote(input);
-        if created || !partial(r.schema.data(), &input.fields) {
-            return Ok(None);
-        }
-        // The draft as it is now where it was read back: an editor may have changed a
-        // left-out subfield between read and write.
-        let Some(draft) = back.as_ref().or(draft) else {
-            return Ok(None);
-        };
-        let live = match live(self.client, c, id).await? {
-            Ok(live) => live,
-            Err(why) => return Ok(Some(Published::Failed(why))),
-        };
-        let r = self.remote(input);
-        let named = left_out(r.schema.data(), &input.fields, draft, live.as_ref());
-        Ok((!named.is_empty()).then_some(Published::Outside { named, hidden: 0 }))
+        Ok(None)
     }
 
     /// What publishing `input`'s document would do, by the server's rule on what the key
@@ -1840,7 +1820,8 @@ impl Writer<'_> {
         // or one the key can't read, makes the server refuse (spec D11, amended q8). A
         // document this run made has no one else's edits.
         if !back {
-            body["onlyFields"] = keys.into();
+            let fields = self.remote(input).schema.data();
+            body["onlyFields"] = only_paths(fields, published, &keys).into();
         }
         let done = match publish_one(self.client, &c, uuid, &body, &field("publishedAt")).await? {
             Published::Outside { named, hidden } => Published::Skipped(format!(
