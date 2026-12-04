@@ -265,7 +265,7 @@ pub async fn run(
         lost.extend(failed.iter().filter_map(|n| key(&inputs[*n])));
     }
 
-    let (images, linked) = images(&inputs, &wants);
+    let (images, linked) = images(&inputs, &wants, &uploads);
     let mut w = Writer {
         client,
         site,
@@ -1048,21 +1048,17 @@ impl Writer<'_> {
         // What the file sets; for an upload, also what its file's bytes set, and an alt
         // text a post gave it (spec D13, P2).
         let mut only: Vec<String> = input.fields.keys().cloned().collect();
-        let own = input.own.map(|(own, _)| image_key(&c, own, &input.file));
-        let image = own.as_ref().and_then(|k| self.images.get(k));
         let hash = self.uploads.hash_of(&input.file);
+        let own = input.own.map(|(own, _)| image_key(&c, own, hash));
+        let image = own.as_ref().and_then(|k| self.images.get(k));
         // A dry run's file to replace: judged as the run will, holding the local bytes.
-        let replaced = image.is_some_and(|i| self.dry_run && i.replaced);
-        let draft = match (replaced, draft) {
-            (true, Some(d)) => Some(as_replaced(d.clone(), hash)),
-            (_, d) => d.cloned(),
-        };
+        let replace = hash.filter(|_| image.is_some_and(|i| self.dry_run && i.replaced));
         if let Some(image) = image.filter(|_| skip.is_none() && !created) {
             match copy(self.client, &c, id, true).await? {
                 Ok(now) => {
                     let mut now = now.unwrap_or_default();
-                    if replaced {
-                        now = as_replaced(now, hash);
+                    if replace.is_some() {
+                        now = as_replaced(now, replace, None);
                     }
                     only.extend(extras(image, hash, &now));
                 }
@@ -1072,10 +1068,12 @@ impl Writer<'_> {
                 }
             }
         }
-        let draft = draft.as_ref();
         let done = match skip {
             Some(skip) => Some(skip),
-            None if self.dry_run => self.forecast(input, &c, id, created, draft, &only).await?,
+            None if self.dry_run => {
+                let only = (only.as_slice(), replace);
+                self.forecast(input, &c, id, created, draft, only).await?
+            }
             None => self.check(input, &c, id, created, draft, written).await?,
         };
         let done = match done {
@@ -1172,9 +1170,11 @@ impl Writer<'_> {
                     let (at, was) = (field("updatedAt"), field("publishedAt"));
                     let had = !was.is_null();
                     self.live.insert(key.clone(), had);
-                    let draft = match self.dry_run && image.replaced {
-                        true => as_replaced(draft, hash),
-                        false => draft,
+                    // The run replaces the file before it publishes.
+                    let replace = hash.filter(|_| self.dry_run && image.replaced);
+                    let draft = match replace {
+                        Some(_) => as_replaced(draft, replace, None),
+                        None => draft,
                     };
                     // A sidecar this run didn't write: its fields are the run's to publish
                     // only where the draft holds them (spec P2).
@@ -1197,15 +1197,19 @@ impl Writer<'_> {
                         Some(held) => held,
                         None if self.dry_run => match live(self.client, c, id).await? {
                             Ok(live) => {
-                                let fields = r.schema.data();
-                                let named: Vec<String> = changes(fields, &draft, live.as_ref())
-                                    .into_iter()
+                                let draft = match replace {
+                                    Some(_) => as_replaced(draft, replace, live.as_ref()),
+                                    None => draft,
+                                };
+                                let all = forecast_changes(r, &draft, live.as_ref(), replace);
+                                let named: Vec<String> = (all.iter())
                                     .filter(|f| !only.contains(f))
+                                    .cloned()
                                     .collect();
-                                match (named.is_empty(), live.is_some()) {
+                                match (named.is_empty(), all.is_empty() && had) {
                                     (false, _) => Published::Outside { named, hidden: 0 },
-                                    (true, true) if had => Published::Same,
-                                    _ => Published::Done,
+                                    (true, true) => Published::Same,
+                                    (true, false) => Published::Done,
                                 }
                             }
                             Err(why) => Published::Failed(why),
@@ -1288,7 +1292,7 @@ impl Writer<'_> {
         id: Uuid,
         created: bool,
         draft: Option<&Map<String, Value>>,
-        only: &[String],
+        (only, replace): (&[String], Option<&str>),
     ) -> Result<Option<Published>, Fatal> {
         if created {
             return Ok(Some(Published::Done));
@@ -1298,8 +1302,11 @@ impl Writer<'_> {
             Err(why) => return Ok(Some(Published::Failed(why))),
         };
         let r = self.remote(input);
-        let draft = draft.cloned().unwrap_or_default();
-        let changes = changes(r.schema.data(), &draft, live.as_ref());
+        let mut draft = draft.cloned().unwrap_or_default();
+        if replace.is_some() {
+            draft = as_replaced(draft, replace, live.as_ref());
+        }
+        let changes = forecast_changes(r, &draft, live.as_ref(), replace);
         // Another file than the live copy's goes live whatever the fields say.
         let file = changes.iter().any(|f| f == "storedSha256");
         // No creator to judge a `$user.id` default by (the API doesn't show the key's
@@ -1703,8 +1710,15 @@ pub(super) fn changes(
     let mut out = publish::changes(fields, draft, live, None);
     // The server computes these as it answers; its stored copies don't hold them.
     out.retain(|f| !fields.iter().any(|d| &d.name == f && d.computed));
-    let file = |m: &Map<String, Value>| m.get("storedSha256").cloned();
-    if live.is_some_and(|l| file(l) != file(draft)) {
+    // The file's stored hash where both copies know it, else the hash of what was sent.
+    let text =
+        |m: &Map<String, Value>, k: &str| m.get(k).and_then(Value::as_str).map(str::to_owned);
+    let other =
+        |l: &Map<String, Value>| match (text(l, "storedSha256"), text(draft, "storedSha256")) {
+            (Some(a), Some(b)) => a != b,
+            _ => text(l, "sha256") != text(draft, "sha256"),
+        };
+    if live.is_some_and(other) {
         for f in SERVER_SET {
             if !out.iter().any(|o| o == f) {
                 out.push(f.to_string());
@@ -1714,12 +1728,45 @@ pub(super) fn changes(
     out
 }
 
-/// `draft` as replacing its file with the local one (`hash`) leaves it, for a dry run.
-fn as_replaced(mut draft: Map<String, Value>, hash: Option<&str>) -> Map<String, Value> {
-    for k in ["sha256", "storedSha256"] {
-        draft.insert(k.into(), hash.map_or(Value::Null, |h| h.into()));
-    }
+/// `draft` as replacing its file with the local one (`hash`) leaves it, for a dry run. The
+/// server stores what it makes of the bytes (stripped, re-encoded), so the stored hash is
+/// known only where a copy already holds those bytes: `live`, else the draft itself; unknown
+/// otherwise, and the file is then judged by `sha256`.
+fn as_replaced(
+    mut draft: Map<String, Value>,
+    hash: Option<&str>,
+    live: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
+    let sent =
+        |m: &Map<String, Value>| hash.is_some() && m.get("sha256").and_then(Value::as_str) == hash;
+    let stored = match (live.filter(|l| sent(l)), sent(&draft)) {
+        (Some(l), _) => l.get("storedSha256").cloned(),
+        (None, true) => draft.get("storedSha256").cloned(),
+        (None, false) => None,
+    };
+    draft.insert("sha256".into(), hash.map_or(Value::Null, |h| h.into()));
+    draft.insert("storedSha256".into(), stored.unwrap_or_default());
     draft
+}
+
+/// What a dry run forecasts publishing `draft` changes: [`changes`], and where the run
+/// replaces the file (`replace`), every server-set upload field, since the replacement is
+/// a new file whatever its bytes (the server's file-identity rule).
+fn forecast_changes(
+    r: &Remote,
+    draft: &Map<String, Value>,
+    live: Option<&Map<String, Value>>,
+    replace: Option<&str>,
+) -> Vec<String> {
+    let mut out = changes(r.schema.data(), draft, live);
+    if replace.is_some() {
+        for f in SERVER_SET {
+            if !out.iter().any(|o| o == f) {
+                out.push(f.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// What an upload's file sets, in `onlyFields`: the server-set upload fields where `hash`,

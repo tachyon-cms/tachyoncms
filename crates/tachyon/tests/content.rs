@@ -5712,6 +5712,14 @@ mod image {
                 "![A](a.png)\n\nBy [Ann](doc:authors/ann).\n",
             );
             put(dir.path(), "pages/b.md", "![B](b.png)\n");
+            // Forecast first: the two paths are one new upload there too.
+            let run = push(port, &key, dir.path(), &["--dry-run", "--publish"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            assert!(
+                at_line(&run, "^ publish pages/a.png (forecast)")
+                    < at_line(&run, "^ publish pages/b (forecast)"),
+                "{run:?}"
+            );
             let run = push(port, &key, dir.path(), &["--publish"]).await;
             assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
             let id = all(&admin, "media").await[0]["id"]
@@ -5723,6 +5731,100 @@ mod image {
                     < at_line(&run, "^ publish pages/b")
             );
             assert_eq!(live(&admin, &id).await.unwrap()["alt"], "A");
+            admin.close().await;
+        }
+
+        /// The lines of `run` but its summary, a dry run's ` (forecast)` taken off.
+        fn said(run: &Run) -> Vec<String> {
+            let lines = run.lines();
+            let (_, rest) = lines.split_last().unwrap();
+            rest.iter().map(|l| l.replace(" (forecast)", "")).collect()
+        }
+
+        /// An image a post links, found by its sidecar's id with other bytes here: a dry
+        /// run forecasts what the run then does.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_dry_run_forecasts_a_linked_image_it_would_replace(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_drafts(&admin).await;
+            let key = publisher(&admin).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(dir.path(), "media/x.png.json", r#"{"alt": "X"}"#);
+            put(dir.path(), "notes/a.md", "![X](../media/x.png)\n");
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            put(
+                dir.path(),
+                "media/x.png.json",
+                &format!(r#"{{"id": "{id}", "alt": "X"}}"#),
+            );
+            put_bytes(dir.path(), "media/x.png", &other_png());
+            let args = ["--collection", "notes", "--publish"];
+            let dry = push(
+                port,
+                &key,
+                dir.path(),
+                &[&args[..], &["--dry-run"]].concat(),
+            )
+            .await;
+            assert_eq!((dry.code, dry.stderr.as_str()), (Some(0), ""), "{dry:?}");
+            let run = push(port, &key, dir.path(), &args).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            at_line(&run, &format!("^ publish media/{id}"));
+            assert_eq!(said(&dry), said(&run), "{dry:?}\n{run:?}");
+            admin.close().await;
+        }
+
+        /// A photo the server strips: its local copy is the live one, the draft holds an
+        /// editor's file. The forecast agrees with the run that puts the photo back.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_dry_run_and_the_run_agree_on_a_stripped_photo_put_back(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_drafts(&admin).await;
+            let key = publisher(&admin).await;
+            let jpeg = fixtures::with_exif(
+                fixtures::encoded(&fixtures::gradient(8, 8), ::image::ImageFormat::Jpeg),
+                fixtures::exif(Some(6), true),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/shot.jpg", &jpeg);
+            put(dir.path(), "media/shot.jpg.json", r#"{"alt": "S"}"#);
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let doc = live(
+                &admin,
+                all(&admin, "media").await[0]["id"].as_str().unwrap(),
+            )
+            .await;
+            let doc = doc.unwrap();
+            assert_ne!(doc["sha256"], doc["storedSha256"], "{doc}");
+            let id = doc["id"].as_str().unwrap().to_owned();
+            let at = format!("/api/media/{id}");
+            upload(
+                port,
+                &key,
+                Method::PATCH,
+                &at,
+                "other.png",
+                &other_png(),
+                json!({}),
+            )
+            .await;
+            put(
+                dir.path(),
+                "media/shot.jpg.json",
+                &format!(r#"{{"id": "{id}", "alt": "S"}}"#),
+            );
+            let dry = push(port, &key, dir.path(), &["--dry-run", "--publish"]).await;
+            assert_eq!((dry.code, dry.stderr.as_str()), (Some(0), ""), "{dry:?}");
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            assert_eq!(said(&dry), said(&run), "{dry:?}\n{run:?}");
             admin.close().await;
         }
 

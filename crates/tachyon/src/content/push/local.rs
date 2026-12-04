@@ -262,7 +262,7 @@ pub(super) fn plan_uploads(site: &Site, inputs: &[Input], wants: &[Want], plan: 
 /// folder's file (`own`) found as it is says nothing here: its document's line says it.
 fn say(w: &Want, uploads: &Uploads, said: &mut HashSet<ImageKey>, out: &mut Out, own: bool) {
     let Some((id, how)) = w.got else { return };
-    if !said.insert(image_key(&w.target, id, &w.rel)) {
+    if !said.insert(image_key(&w.target, id, uploads.hash_of(&w.rel))) {
         return;
     }
     if own && how == Outcome::Matched {
@@ -480,13 +480,14 @@ pub(super) struct Image {
     pub own: bool,
 }
 
-/// An upload by its collection and its id; a dry run's new one, not made yet, by its path.
+/// An upload by its collection and its id; a dry run's new one, not made yet, by its
+/// bytes' hash, so two paths to it are one.
 pub(super) type ImageKey = (String, String);
 
-/// The key of the upload `id` in `target`, at `rel`.
-pub(super) fn image_key(target: &str, id: Uuid, rel: &Path) -> ImageKey {
+/// The key of the upload `id` in `target`, whose file hashes to `hash`.
+pub(super) fn image_key(target: &str, id: Uuid, hash: Option<&str>) -> ImageKey {
     match id.is_nil() {
-        true => (target.to_owned(), format!("./{}", rel.display())),
+        true => (target.to_owned(), format!("#{}", hash.unwrap_or_default())),
         false => (target.to_owned(), id.to_string()),
     }
 }
@@ -495,11 +496,12 @@ pub(super) fn image_key(target: &str, id: Uuid, rel: &Path) -> ImageKey {
 pub(super) fn images(
     inputs: &[Input],
     wants: &[Want],
+    uploads: &Uploads,
 ) -> (BTreeMap<ImageKey, Image>, HashMap<PathBuf, Vec<ImageKey>>) {
     let (mut all, mut linked) = (BTreeMap::new(), HashMap::new());
     for w in wants {
         let Some((id, how)) = w.got else { continue };
-        let key = image_key(&w.target, id, &w.rel);
+        let key = image_key(&w.target, id, uploads.hash_of(&w.rel));
         let l = &inputs[w.input].locals[w.local];
         let image = all.entry(key.clone()).or_insert_with(|| Image {
             id,
