@@ -3,6 +3,10 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use tachyon_core::FieldError;
 use tachyon_db::DbError;
+use tachyon_db::documents::MISSING_LINK;
+
+/// What a publish whose `updatedAt` no longer matches the draft is told.
+const STALE: &str = "the draft changed since you read it";
 
 /// A write that met another's locks and was undone, which may safely run again.
 pub(crate) const TRY_AGAIN: &str =
@@ -59,6 +63,8 @@ pub enum ApiError {
         fields: Vec<String>,
         hidden: usize,
     },
+    /// A publish whose `updatedAt` no longer matches the draft.
+    Stale,
     /// A `skipUnchanged` update that would change nothing. Never sent: the update handler
     /// answers it with the stored copy.
     Unchanged,
@@ -123,6 +129,9 @@ impl ApiError {
     /// The status and problem+json body this error answers with.
     pub(crate) fn problem(self) -> (StatusCode, serde_json::Value) {
         let mut extra = None;
+        // A machine word for refusals a client acts on, so it never matches message text.
+        let mut code = None;
+        let mut hidden_n = None;
         let (status, title, detail, errors) = match self {
             Self::NeedsConfirmation { detail, preview } => {
                 extra = Some(("preview", preview));
@@ -136,7 +145,9 @@ impl ApiError {
                 )
             }
             Self::OutsideFields { fields, hidden } => {
+                code = Some("outside");
                 extra = Some(("fields", json!(fields)));
+                hidden_n = Some(hidden);
                 let unread = match hidden {
                     0 => String::new(),
                     1 => " (and 1 field you can't read)".to_owned(),
@@ -190,6 +201,15 @@ impl ApiError {
                 None,
             ),
             Self::Conflict(d) => (StatusCode::CONFLICT, "Conflict", Some(d), None),
+            Self::Stale => {
+                code = Some("stale");
+                (
+                    StatusCode::CONFLICT,
+                    "Conflict",
+                    Some(STALE.to_owned()),
+                    None,
+                )
+            }
             Self::TooManyRequests { detail, .. } => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many requests",
@@ -202,12 +222,18 @@ impl ApiError {
                 Some("a document with this value already exists".to_owned()),
                 None,
             ),
-            Self::Validation(e) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Validation failed",
-                None,
-                Some(capped(e)),
-            ),
+            Self::Validation(e) => {
+                // Judged before capping: a hidden error is no missing link.
+                if !e.is_empty() && e.iter().all(|e| e.message == MISSING_LINK) {
+                    code = Some("missing-link");
+                }
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Validation failed",
+                    None,
+                    Some(capped(e)),
+                )
+            }
             Self::Unchanged => {
                 tracing::error!("an unchanged update reached the client");
                 (
@@ -238,6 +264,12 @@ impl ApiError {
         }
         if let Some(errors) = errors {
             body["errors"] = json!(errors);
+        }
+        if let Some(code) = code {
+            body["code"] = code.into();
+        }
+        if let Some(hidden) = hidden_n {
+            body["hidden"] = hidden.into();
         }
         if let Some((key, value)) = extra {
             body[key] = value;
@@ -316,6 +348,27 @@ mod tests {
             message: tachyon_core::validate::HIDDEN_ERRORS.into(),
         });
         assert_eq!(body(capped.clone()).await, json!(capped));
+    }
+
+    #[test]
+    fn only_a_refusal_of_missing_links_alone_says_missing_link() {
+        let e = |message: &str| tachyon_core::FieldError {
+            path: "tag".into(),
+            message: message.into(),
+        };
+        let code = |errors| ApiError::Validation(errors).problem().1["code"].clone();
+        // Past the cap too: judged on every error, not the list sent.
+        let max = tachyon_core::validate::MAX_ERRORS;
+        assert_eq!(code(vec![e(MISSING_LINK); max + 5]), "missing-link");
+        assert_eq!(code(vec![e(MISSING_LINK), e("is required")]), json!(null));
+        let hidden = e(tachyon_core::validate::HIDDEN_ERRORS);
+        assert_eq!(code(vec![e(MISSING_LINK), hidden]), json!(null));
+        assert_eq!(code(vec![]), json!(null));
+        // Other answers carry no code.
+        assert_eq!(
+            ApiError::Conflict(STALE.into()).problem().1["code"],
+            json!(null)
+        );
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
