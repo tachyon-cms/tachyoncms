@@ -157,14 +157,18 @@ fn read_at(
         return None;
     }
     // Checked as though each local file were already uploaded to the collection the reader
-    // chose for it; the caller's output names none.
-    local_files_mut(&mut check, kind, &mut |_, file| {
-        file.retain(|k, _| k == "relationTo");
-        file.insert("value".into(), Uuid::nil().to_string().into());
-    });
-    local_files_mut(&mut doc, kind, &mut |_, file| {
-        drop(file.remove("relationTo"))
-    });
+    // chose for it; the caller's output names none. Only the reader makes these nodes in
+    // files mode (a written one is refused as it's read), and the server's reading leaves
+    // any `path` for validation to refuse.
+    if files {
+        local_files_mut(&mut check, kind, &mut |_, file| {
+            file.retain(|k, _| k == "relationTo");
+            file.insert("value".into(), Uuid::nil().to_string().into());
+        });
+        local_files_mut(&mut doc, kind, &mut |_, file| {
+            drop(file.remove("relationTo"))
+        });
+    }
     crate::validate::block_defaults(kind, &mut check);
     let mut found = errors.fresh();
     super::validate_within(&check, kind, at, &mut super::Budget::default(), &mut found);
@@ -1000,7 +1004,22 @@ impl<'s, 'k> Reader<'s, 'k> {
                     }
                 }
                 Some(f) if !takes_text(&f.kind) => {
-                    serde_json::from_str(&value).unwrap_or(Value::String(value))
+                    let mut value = serde_json::from_str(&value).unwrap_or(Value::String(value));
+                    // A local file comes only from an image, with its line and alt text.
+                    let mut written = false;
+                    if self.files {
+                        local_files_mut(&mut value, &f.kind, &mut |_, _| written = true);
+                    }
+                    if written {
+                        return Err((
+                            line,
+                            format!(
+                                "`{key}` holds an upload node naming a local file; \
+                                 write it as an image, ![alt](path)"
+                            ),
+                        ));
+                    }
+                    value
                 }
                 _ => Value::String(value),
             };
@@ -1808,6 +1827,42 @@ mod tests {
         assert!(
             super::super::validate(&doc, &kind, "body").is_err(),
             "{doc}"
+        );
+    }
+
+    /// A hand-written upload node naming a local file, in a block's rich text attribute:
+    /// the server refuses it as any unknown attribute, and content push won't take a path
+    /// no image named.
+    #[test]
+    fn a_local_path_written_as_json_is_refused() {
+        use super::super::tests::M1;
+        let kind = files(json!({"media": {}})).kind;
+        let text = json!({"type": "doc", "content": [{"type": "upload", "attrs":
+            {"relationTo": "media", "value": M1, "path": "../../etc/passwd"}}]});
+        let src = format!(
+            "a\n\n::callout{{body=\"{}\"}}",
+            text.to_string().replace('"', "\\\"")
+        );
+        let refused = |message: &str, path: &str| {
+            Err(vec![FieldError {
+                path: path.into(),
+                message: message.into(),
+            }])
+        };
+        assert_eq!(
+            from_markdown(&src, &kind),
+            refused(
+                "line 3: unknown attribute `path`",
+                "content.1.attrs.fields.body.content.0.attrs.path"
+            )
+        );
+        assert_eq!(
+            from_markdown_with_files(&src, &kind),
+            refused(
+                "line 3: `body` holds an upload node naming a local file; \
+                 write it as an image, ![alt](path)",
+                ""
+            )
         );
     }
 

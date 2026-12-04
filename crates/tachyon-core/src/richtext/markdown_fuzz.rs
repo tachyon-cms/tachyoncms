@@ -7,8 +7,8 @@ use serde_json::{Map, Value, json};
 use super::loss::first_difference;
 use super::normal::{ORDER, br, empty, para};
 use super::{
-    MAX_START, RenderCtx, UploadView, from_markdown, from_markdown_with_files, markdown_normal,
-    slug_refs_mut, to_markdown,
+    MAX_START, RenderCtx, UploadView, from_markdown, from_markdown_with_files, local_files_mut,
+    markdown_normal, slug_refs_mut, to_markdown,
 };
 use crate::schema::{Field, FieldKind};
 use crate::validate::FieldError;
@@ -690,9 +690,14 @@ fn markdown_image_input_fuzz() {
         "{caption=\"c\"}",
         "{note=\"x\"}",
         "{n=\"1\"}",
+        // Upload nodes written by hand, naming a local file, in a block's rich text: at the
+        // top of its text and inside a block in it.
+        r#"::callout{body="{\"type\":\"doc\",\"content\":[{\"type\":\"upload\",\"attrs\":{\"relationTo\":\"media\",\"value\":\"0199d5c4-0000-7000-8000-0000000000d1\",\"path\":\"./a.png\"}}]}"}"#,
+        r#"::callout{body="{\"type\":\"doc\",\"content\":[{\"type\":\"block\",\"attrs\":{\"blockType\":\"aside\",\"fields\":{\"text\":{\"type\":\"doc\",\"content\":[{\"type\":\"upload\",\"attrs\":{\"path\":\"./a.png\",\"alt\":\"\",\"line\":1}}]}}}}]}"}"#,
     ];
     let kind = field().kind;
     let mut r = Rng(0x2545_f491_4f6c_dd1d);
+    let mut written = 0;
     for _ in 0..20_000 {
         let src: String = (0..1 + r.n(12)).map(|_| r.pick(PARTS)).collect();
         // Content push's reading: a local file per image at most, and where the server's
@@ -700,11 +705,13 @@ fn markdown_image_input_fuzz() {
         let with_files = from_markdown_with_files(&src, &kind);
         if let Ok(doc) = &with_files {
             let mut local = 0;
-            super::each_node(doc, &mut |n| {
-                local += usize::from(n["type"] == "upload" && n["attrs"].get("path").is_some())
-            });
+            local_files_mut(&mut doc.clone(), &kind, &mut |_, _| local += 1);
             assert!(local <= src.matches("![").count(), "{src:?} read as {doc}");
         }
+        written += usize::from(with_files.as_ref().is_err_and(|e| {
+            e.iter()
+                .any(|e| e.message.contains("upload node naming a local file"))
+        }));
         let Ok(doc) = from_markdown(&src, &kind) else {
             continue;
         };
@@ -715,6 +722,7 @@ fn markdown_image_input_fuzz() {
         let named = src.matches("](media:").count() + src.matches("::media:").count();
         assert!(found <= named, "{src:?} read as {doc}");
     }
+    assert!(written > 0, "no written local file was read");
 }
 
 /// Normalising twice changes nothing: the block fuzz's first 500 documents.
