@@ -1106,9 +1106,13 @@ async fn taken_stub() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
 }
 
 /// A stub server holding drafts `a` and `b` that link each other, whose single publish
-/// refuses each for that link, and whose batch publish answers `status`: its port, and
-/// how many batches it was sent.
-async fn loop_stub(status: u16) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+/// refuses each for that link, and whose batch publish answers `status`; `/api/access`
+/// gives the key `publish` as its right in posts once a batch is sent. Its port, and how many batches it was
+/// sent.
+async fn loop_stub(
+    status: u16,
+    publish: Value,
+) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use axum::{body::Body, extract::Request, http::StatusCode, response::IntoResponse};
     let posts = json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
         {"name": "title", "type": "text"}, {"name": "slug", "type": "slug"},
@@ -1126,6 +1130,7 @@ async fn loop_stub(status: u16) -> (u16, std::sync::Arc<std::sync::atomic::Atomi
     let seen = batches.clone();
     let app = axum::Router::new().fallback(move |req: Request<Body>| {
         let (seen, posts, docs) = (seen.clone(), posts.clone(), docs.clone());
+        let publish = publish.clone();
         async move {
             let (method, path) = (req.method().clone(), req.uri().path().to_owned());
             // The slugs a lookup asks for (`where[slug][in]=a,b`), or every one.
@@ -1133,8 +1138,12 @@ async fn loop_stub(status: u16) -> (u16, std::sync::Arc<std::sync::atomic::Atomi
             let asked = (query.split('&'))
                 .find_map(|q| q.split_once("=").filter(|(k, _)| k.contains("slug")))
                 .map(|(_, v)| v.split(',').map(str::to_owned).collect::<Vec<_>>());
+            // The right asked about is the key's only once a batch is sent: the preflight
+            // sees it whole.
+            let sent = seen.load(std::sync::atomic::Ordering::SeqCst) > 0;
+            let publish = if sent { publish } else { json!(true) };
             let all = json!({"read": true, "readDrafts": true, "create": true, "update": true,
-                "publish": true});
+                "publish": publish});
             let answer = match (method.as_str(), path.as_str()) {
                 ("GET", "/api/access") => json!({"globals": {}, "collections": {"posts": all}}),
                 ("GET", "/api/admin/collections") => json!({"docs": [{"schema": posts}]}),
@@ -1178,7 +1187,7 @@ async fn a_batch_answered_without_entries_leaves_each_line() {
     put(dir.path(), "posts/a.md", "---\ntitle: A\nnext: b\n---\n");
     put(dir.path(), "posts/b.md", "---\ntitle: B\nnext: a\n---\n");
     for (status, tries) in [(404, 1), (405, 1), (409, 3)] {
-        let (port, batches) = loop_stub(status).await;
+        let (port, batches) = loop_stub(status, json!(true)).await;
         let started = std::time::Instant::now();
         let run = push(port, "tcy_x", dir.path(), &["--publish"]).await;
         assert_eq!(run.code, Some(0), "{status}: {run:?}");
@@ -1200,6 +1209,53 @@ async fn a_batch_answered_without_entries_leaves_each_line() {
             assert!(started.elapsed() >= std::time::Duration::from_secs(3));
         }
     }
+}
+
+/// A batch answered 403 naming no entry is told apart by `/api/access`: a right still
+/// there leaves each member its line; a right gone gives the first member the lost-scope
+/// line, and the rest keep theirs (spec D5).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_answered_403_asks_access_whether_the_right_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "posts/a.md", "---\ntitle: A\nnext: b\n---\n");
+    put(dir.path(), "posts/b.md", "---\ntitle: B\nnext: a\n---\n");
+    let held = "not published; next links to a document that isn't published";
+
+    let (port, batches) = loop_stub(403, json!("conditional")).await;
+    let run = push(port, "tcy_x", dir.path(), &["--publish"]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert_eq!(
+        sorted(&run.stderr),
+        [format!("! posts/a: {held}"), format!("! posts/b: {held}")],
+        "{run:?}"
+    );
+    assert_eq!(batches.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let (port, batches) = loop_stub(403, json!(false)).await;
+    let run = push(port, "tcy_x", dir.path(), &["--publish"]).await;
+    assert_eq!(run.code, Some(1), "{run:?}");
+    let lines: Vec<&str> = run.stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{run:?}");
+    let (lost, kept) = match lines[0].starts_with("✗ posts/a.md") {
+        true => ("a", "b"),
+        false => ("b", "a"),
+    };
+    assert_eq!(
+        lines,
+        [
+            format!(
+                "✗ posts/{lost}.md: this key can't publish in posts any more; nothing more is published this run"
+            ),
+            format!("! posts/{kept}: {held}"),
+        ],
+        "{run:?}"
+    );
+    assert!(
+        run.stdout
+            .ends_with("; 1 publish failed, 1 not published\n"),
+        "{run:?}"
+    );
+    assert_eq!(batches.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// `text`'s lines, sorted.
