@@ -1477,6 +1477,26 @@ pub async fn abandon(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
     Ok(true)
 }
 
+/// Deletes pending file `id`'s row and cancels its cleanup, for a write that reserved it
+/// and was refused, once its objects are deleted: nothing points at a pending file. False,
+/// and nothing done, when it's no longer pending.
+pub async fn forget_pending(pool: &PgPool, id: Uuid) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    let done = sqlx::query!(
+        "DELETE FROM files WHERE tenant_id = $1 AND id = $2 AND state = 'pending'",
+        DEFAULT_TENANT,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Ok(false);
+    }
+    jobs::cancel(&mut tx, &format!("{CLEANUP}:{id}")).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// `abandon` for `file`, whose object the failed write may have stored. When it was no
 /// longer pending (its grace ran out and its cleanup ran meanwhile), its key is queued for
 /// deletion now, kept should a file serve it by then: the object may have landed after

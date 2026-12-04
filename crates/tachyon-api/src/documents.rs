@@ -356,6 +356,13 @@ pub async fn create(
         let would = checked.as_ref().map(|(u, f)| server_fields(u, f, &f.name));
         let mut prepared = judge(would.as_ref())?;
         check_links(&state, &access, &c, &prepared, &Held::new()).await?;
+        // A taken id is refused before a file is stored for it; checked again below.
+        if let Some(id) = sent
+            && checked.is_some()
+        {
+            let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
+            documents::check_client_id_in(&mut conn, id).await?;
+        }
         let stored = match &checked {
             Some((u, f)) => {
                 let (scope, focal) = (scope_of(u, &prepared.data), focal_of(&prepared.data));

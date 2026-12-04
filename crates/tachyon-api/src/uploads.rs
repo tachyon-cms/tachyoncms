@@ -5,7 +5,7 @@
 //! The order matters for what a failure leaves behind: everything that can refuse the
 //! request without touching storage runs first (the size, the type, the payload's
 //! validation). Only then is a `pending` row reserved and the object stored, and a document
-//! write that fails after that gives the row up, so its cleanup deletes the object at once.
+//! write that fails after that deletes the object and the row at once.
 
 use std::path::Path;
 use std::pin::Pin;
@@ -1504,12 +1504,39 @@ async fn abandon(state: &AppState, file: Uuid) {
     }
 }
 
-/// `abandon` for a file this request stored, or tried to: should its row be gone already,
-/// its object is deleted by key.
+/// `abandon` for a file this request stored, or tried to: its objects and then its row are
+/// deleted at once, so a refused write leaves nothing. Should that fail, it's given up for
+/// its cleanup; should its row be gone already, its object is deleted by key.
 async fn abandon_stored(state: &AppState, file: &FileRow) {
+    if deleted(state, file).await {
+        match files::forget_pending(&state.pool, file.id).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, file = %file.id, "couldn't forget a refused upload; its cleanup does");
+            }
+        }
+    }
     if let Err(error) = files::abandon_stored(&state.pool, file).await {
         tracing::warn!(%error, file = %file.id, "couldn't give up an upload; it's cleaned up within the hour");
     }
+}
+
+/// Whether `file`'s objects, the original's and any size's, are deleted from its storage.
+async fn deleted(state: &AppState, file: &FileRow) -> bool {
+    let Some(storage) = state.media.storages.get(&file.storage) else {
+        return false;
+    };
+    let dir = file.key.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let keys =
+        std::iter::once(file.key.clone()).chain(file.names.iter().map(|n| format!("{dir}/{n}")));
+    for key in keys {
+        if let Err(error) = storage.delete(&key).await {
+            tracing::warn!(%error, %key, "couldn't delete a refused upload; its cleanup does");
+            return false;
+        }
+    }
+    true
 }
 
 /// `write`'s result; when it failed, the file `stored` reserved for it is given up.
