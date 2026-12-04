@@ -1169,3 +1169,26 @@ async fn a_sidecar_that_cant_be_written_keeps_the_old_file() {
     assert_eq!(files_under(&out), ["media/card.png"]);
     assert_eq!(ran.stdout, "pulled 1: 0 written, 1 failed\n");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn users_with_one_rich_text_field_are_json_without_a_word() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    let schemas = json!([{"slug": "users", "fields": [
+        {"name": "name", "type": "text"},
+        {"name": "bio", "type": "richText"},
+    ]}]);
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        page(json!([{"id": A, "name": "Ada", "bio": null}]))
+    })
+    .await;
+
+    let ran = pull(&out, port, &["--collection", "users", "--markdown"]).await;
+
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(ran.stderr, "");
+    assert_eq!(files_under(&out), [format!("users/{A}.json")]);
+}

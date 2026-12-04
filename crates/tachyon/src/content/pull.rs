@@ -352,7 +352,8 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         };
         sweep(&args.dir.join(folder));
         let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
-        let markdown = args.markdown && markdown::takes_markdown(&r.schema);
+        // `users` is JSON only (spec D10): push refuses it whatever its form.
+        let markdown = args.markdown && slug != "users" && markdown::takes_markdown(&r.schema);
         if markdown {
             let wanted = markdown::wanted(&r.schema, docs.iter().map(|(d, _)| d));
             known.lookup(&client, &site, wanted).await?;
@@ -687,9 +688,10 @@ async fn pull_file(
 
 /// Downloads `path` to `rel` under `dir` through a temp file, as [`write_file`] writes, and
 /// writes `json` as its sidecar `side`. The file is renamed into place only when every byte
-/// came, exactly `filesize` of them (at most 1 GiB without one), they hash to `hash` where the document
-/// gives one (spec s5), and the sidecar is ready beside it: a new file never sits beside an
-/// old sidecar describing other bytes. Returns the file's metadata and how the sidecar went.
+/// came, exactly `filesize` of them (at most 1 GiB without one), they hash to `hash` where
+/// the document gives one (spec s5), and the sidecar is ready beside it: a new file never
+/// sits beside an old sidecar describing other bytes. Returns the file's metadata and how
+/// the sidecar went.
 async fn fetch(
     dir: &Path,
     (rel, side): (&Path, &Path),
