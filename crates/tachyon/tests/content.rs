@@ -4815,6 +4815,27 @@ mod image {
     }
 
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_post_that_fails_uploads_nothing_and_needs_no_upload_rights(pool: PgPool) {
+        let (port, admin, _) = images(pool.clone()).await;
+        // It may read media, but not upload to it.
+        let key = support::key(&admin, &["notes:write", "media:read"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        put_bytes(dir.path(), "notes/a.png", &png());
+        // Two files naming one document: both fail matching.
+        put(dir.path(), "notes/a.md", "![](a.png)\n");
+        put(dir.path(), "notes/a.json", "{}");
+        for dry in [true, false] {
+            let args: &[&str] = if dry { &["--dry-run"] } else { &[] };
+            let run = push(port, &key, dir.path(), args).await;
+            assert_eq!(run.code, Some(1), "{run:?}");
+            assert!(run.stderr.contains("✗ notes/a.md: "), "{run:?}");
+            assert!(!run.stdout.contains("+ upload"), "{run:?}");
+        }
+        assert_eq!(files(&pool).await, 0);
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn dot_env_and_git_config_images_fail(pool: PgPool) {
         let (port, admin, key) = images(pool.clone()).await;
         let dir = tempfile::tempdir().unwrap();

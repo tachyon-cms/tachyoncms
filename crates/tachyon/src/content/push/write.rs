@@ -132,17 +132,8 @@ pub async fn run(
     }
 
     let mut uploads = Uploads::new(dir);
-    let (mut inputs, mut wants) = prepare(
-        client,
-        site,
-        dir,
-        inputs,
-        upload_to,
-        &mut uploads,
-        dry_run,
-        &mut out,
-    )
-    .await?;
+    let (mut inputs, mut wants) =
+        prepare(client, site, dir, inputs, upload_to, &mut uploads, &mut out).await?;
 
     let matched = match_all(client, site, &inputs).await?;
     let key = |i: &Input| {
@@ -246,6 +237,11 @@ pub async fn run(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let mut plan = Plan::of(site, docs, &settled);
+    // A file that won't be written uploads nothing, and needs no right to.
+    wants.retain(|w| jobs.iter().any(|(n, _)| *n == w.input));
+    if dry_run {
+        forecast(&wants, &uploads, &mut out);
+    }
     plan_uploads(&wants, &mut plan);
     preflight(site, &plan, publish)?;
 

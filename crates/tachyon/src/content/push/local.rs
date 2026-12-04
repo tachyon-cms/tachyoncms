@@ -26,8 +26,7 @@ pub(super) struct Want {
 /// it reads with its images in their targets. Then the run stops where the key can't
 /// read a target's hashes, and each file is looked up (spec D7, D8, M11). An input with a
 /// file failing any of that fails. Returns the inputs left and their files, each put in its
-/// place: by its id where one was found, by the nil id where it's still to upload. A dry
-/// run prints what it would upload.
+/// place: by its id where one was found, by the nil id where it's still to upload.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare(
     client: &Client,
@@ -36,7 +35,6 @@ pub(super) async fn prepare(
     inputs: Vec<Input>,
     upload_to: Option<&str>,
     uploads: &mut Uploads,
-    dry_run: bool,
     out: &mut Out,
 ) -> Result<(Vec<Input>, Vec<Want>), Fatal> {
     let mut kept = Vec::with_capacity(inputs.len());
@@ -69,14 +67,6 @@ pub(super) async fn prepare(
                 q(&l.path)
             )),
             Err(Why::Stop(f)) => return Err(f),
-        }
-    }
-    if dry_run {
-        let mut said = HashSet::new();
-        for w in &wants {
-            if !failed.contains_key(&w.input) {
-                say(w, uploads, &mut said, out);
-            }
         }
     }
     // Inputs that failed go; the rest are renumbered.
@@ -138,6 +128,14 @@ pub(super) async fn upload(
         out.fail(&inputs[*n].file.to_string_lossy(), errors);
     }
     Ok(failed.into_keys().collect())
+}
+
+/// What a dry run would upload: a line per file, as `upload` says it.
+pub(super) fn forecast(wants: &[Want], uploads: &Uploads, out: &mut Out) {
+    let mut said = HashSet::new();
+    for w in wants {
+        say(w, uploads, &mut said, out);
+    }
 }
 
 /// What the run needs in each target, besides its documents' needs (spec D13).
