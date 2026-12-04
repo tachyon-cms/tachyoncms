@@ -368,7 +368,6 @@ fn place(inputs: &mut [Input], wants: &[Want]) {
         edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
         // shortcut: a multi-line image becomes one line, so the server's line numbers after
         // it shift; keep its line breaks if errors there confuse
-        // `check` made sure each span is its image.
         for (span, to) in edits {
             if out.get(span.clone()).is_some() {
                 out.replace_range(span, &to);
