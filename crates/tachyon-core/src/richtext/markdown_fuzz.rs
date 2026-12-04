@@ -67,6 +67,12 @@ const FRAGS: &[&str] = &[
     "\t",
     "*",
     "_",
+    // Inside a word an `_` is written bare; beside a symbol or an edge, escaped.
+    "x86_64",
+    "a__b",
+    "1_",
+    "_z",
+    "\u{24b6}_",
     "~",
     "`",
     "``",
