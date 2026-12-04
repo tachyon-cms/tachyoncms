@@ -133,7 +133,12 @@ pub async fn match_all(
         };
         for k in keys {
             match seen.get(&k) {
-                Some(&first) if k.starts_with(&format!("{c}:")) && by_id(n) && by_id(first) => {}
+                // A global has no id key: two files naming one are caught by its name alone.
+                Some(&first)
+                    if c != "globals"
+                        && k.starts_with(&format!("{c}:"))
+                        && by_id(n)
+                        && by_id(first) => {}
                 Some(&first) => {
                     twin[n] = Some(first);
                     twin[first].get_or_insert(n);
@@ -820,7 +825,18 @@ mod tests {
         let (port, admin) = support::serve(pool).await;
         posts(&admin).await;
         let id = make(&admin, "posts", json!({"title": "A", "slug": "a"})).await;
-        let key = support::key(&admin, &["posts:read:drafts"]).await;
+        let schema = json!({"slug": "site", "kind": "global",
+            "fields": [{"name": "title", "type": "text"}]});
+        support::apply_schema(&admin, schema).await;
+        let (status, res) = (admin.send(
+            Method::PATCH,
+            "/api/globals/site",
+            Some(json!({"title": "S"})),
+        ))
+        .await;
+        assert_eq!(status, 200, "{res}");
+        let gid = res["id"].as_str().unwrap().to_owned();
+        let key = support::key(&admin, &["posts:read:drafts", "site:read"]).await;
         let (client, site) = connect(port, &key).await;
 
         let inputs = [
@@ -837,8 +853,29 @@ mod tests {
             input(&site, "posts", "posts/c.md", "---\nslug: new\n---\n"),
             input(&site, "posts", "posts/new.md", ""),
             input(&site, "posts", "posts/d.md", ""),
+            // One global, twice: both carry its id, as pulled.
+            input(
+                &site,
+                "globals",
+                "globals/site.md",
+                &format!("---\nid: {gid}\n---\n"),
+            ),
+            input(
+                &site,
+                "globals",
+                "globals/site.json",
+                &format!("{{\"id\": \"{gid}\"}}"),
+            ),
         ];
         let found = match_all(&client, &site, &inputs).await.unwrap();
+        assert_eq!(
+            failed(&found[5]),
+            "`globals/site.json` names the same document"
+        );
+        assert_eq!(
+            failed(&found[6]),
+            "`globals/site.md` names the same document"
+        );
         assert_eq!(failed(&found[0]), "`posts/b.md` names the same document");
         assert_eq!(failed(&found[1]), "`posts/a.md` names the same document");
         assert_eq!(failed(&found[2]), "`posts/new.md` names the same document");
