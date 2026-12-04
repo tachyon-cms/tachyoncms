@@ -19,8 +19,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tachyon_core::CollectionSchema;
+use tachyon_core::schema::{BLOCK_ROW_KEYS, Field, FieldKind};
 
 use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal};
 
@@ -215,6 +216,41 @@ pub fn draft_param(r: &Remote) -> &'static str {
 #[cfg(test)]
 #[path = "../../tests/support/mod.rs"]
 mod support;
+
+/// The fields of `obj` where it's a group's value, or a row of an array or blocks field
+/// `kind` (a row of no known block type has none): `None` for anything else.
+pub fn object_fields<'a>(kind: &'a FieldKind, obj: &Map<String, Value>) -> Option<&'a [Field]> {
+    match kind {
+        FieldKind::Group { fields } | FieldKind::Array { fields, .. } => Some(fields),
+        FieldKind::Blocks { .. } => {
+            let b = obj.get("blockType").and_then(Value::as_str);
+            Some(b.and_then(|b| kind.block(b)).map_or(&[], |b| &b.fields))
+        }
+        _ => None,
+    }
+}
+
+/// `obj`'s entries in the order pull writes them, each with its field among `fields` (data
+/// fields, layout dissolved): a row's own keys (`id`, `blockType`) first, then the fields
+/// in schema order, then anything else as the map has it. A map is in key order, which
+/// would read a row backwards from its schema.
+pub fn in_order<'o, 'f>(
+    fields: &'f [Field],
+    obj: &'o Map<String, Value>,
+) -> Vec<(&'o String, &'o Value, Option<&'f Field>)> {
+    let own = BLOCK_ROW_KEYS.iter().filter_map(|k| obj.get_key_value(*k));
+    let own = own.map(|(k, v)| (k, v, None));
+    let named = fields.iter().filter_map(|f| {
+        let (k, v) = obj.get_key_value(&f.name)?;
+        Some((k, v, Some(f)))
+    });
+    let known = |k: &str| BLOCK_ROW_KEYS.contains(&k) || fields.iter().any(|f| f.name == k);
+    let rest = obj
+        .iter()
+        .filter(|(k, _)| !known(k))
+        .map(|(k, v)| (k, v, None));
+    own.chain(named).chain(rest).collect()
+}
 
 #[cfg(test)]
 mod tests {

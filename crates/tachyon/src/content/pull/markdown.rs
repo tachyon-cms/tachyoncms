@@ -552,16 +552,14 @@ fn write_and_check(
     });
     let id_value = Value::String(id.to_string());
     let status_value = status.map(Value::from);
-    let mut top: Vec<(&str, &Value)> = vec![("id", &id_value)];
+    let mut top: Vec<(&str, &Value, Option<&FieldKind>)> = vec![("id", &id_value, None)];
     if let Some(s) = &status_value {
-        top.push(("_status", s));
+        top.push(("_status", s, None));
     }
-    // In schema order: a map is in key order.
-    let fields = schema
-        .data()
-        .iter()
-        .filter_map(|f| file.get_key_value(&f.name));
-    top.extend(fields.map(|(k, v)| (k.as_str(), v)));
+    // In schema order, nested keys too: a map is in key order.
+    let fields =
+        (schema.data().iter()).filter_map(|f| Some((file.get_key_value(&f.name)?, &f.kind)));
+    top.extend(fields.map(|((k, v), kind)| (k.as_str(), v, Some(kind))));
     let src = front_matter::write(&top)? + &text;
 
     // Read back as push reads it.
@@ -935,6 +933,58 @@ mod tests {
     fn a_whole_float_that_reads_back_equal_is_markdown() {
         let md = places(json!({"n": 3.0, "at": null})).unwrap().unwrap();
         assert!(md.contains("\n\"n\": 3.0\n"), "{md}");
+    }
+
+    /// Rows, groups and blocks keep their keys in schema order, as the top level does,
+    /// after a row's own `id` and `blockType`.
+    #[test]
+    fn nested_keys_follow_schema_order() {
+        let schema = json!({"slug": "compare", "fields": [
+            {"name": "rows", "type": "array", "fields": [
+                {"name": "topic", "type": "text"}, {"name": "them", "type": "text"},
+                {"name": "meta", "type": "group", "fields": [
+                    {"name": "z", "type": "text"}, {"name": "a", "type": "text"},
+                ]},
+            ]},
+            {"name": "layout", "type": "blocks", "blocks": [{"slug": "quote", "fields": [
+                {"name": "text", "type": "text"}, {"name": "by", "type": "text"},
+            ]}]},
+            {"name": "body", "type": "richText"},
+        ]});
+        let schema = CollectionSchema::deserialize(schema).unwrap();
+        let remote = Remote {
+            schema: schema.clone(),
+            drafts: false,
+            access: json!({"read": true}),
+        };
+        let site = Site {
+            collections: BTreeMap::from([("compare".to_owned(), remote)]),
+            globals: BTreeMap::new(),
+            allow_id_on_create: false,
+        };
+        let Value::Object(draft) = json!({
+            "rows": [{"topic": "t", "them": "x", "meta": {"z": "1", "a": "2"}}],
+            "layout": [{"id": "b1", "blockType": "quote", "text": "q", "by": "ann"}],
+        }) else {
+            unreachable!()
+        };
+        let rel = Path::new("compare/c.md");
+        let md = to_markdown_file(
+            &site,
+            "compare",
+            rel,
+            &schema,
+            &draft,
+            None,
+            ANN,
+            &Known::default(),
+        );
+        let md = md.unwrap().unwrap();
+        let want = concat!(
+            "rows:\n- topic: t\n  them: x\n  meta:\n    z: \"1\"\n    a: \"2\"\n",
+            "layout:\n- id: b1\n  blockType: quote\n  text: q\n  by: ann\n---\n",
+        );
+        assert!(md.ends_with(want), "{md}");
     }
 
     #[test]
