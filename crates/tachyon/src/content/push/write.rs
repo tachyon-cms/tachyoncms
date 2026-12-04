@@ -306,6 +306,7 @@ pub async fn run(
         images,
         linked,
         live: HashMap::new(),
+        went_live: HashMap::new(),
     };
     while !jobs.is_empty() {
         // A file linking a document that couldn't be made, or by a slug that names two,
@@ -731,6 +732,9 @@ pub(super) struct Writer<'a> {
     linked: HashMap<PathBuf, Vec<ImageKey>>,
     /// Whether each upload has a published copy, once known.
     live: HashMap<ImageKey, bool>,
+    /// A dry run's documents, by collection and slug and by collection and id: whether
+    /// each has a published copy once the run has published it.
+    went_live: HashMap<Key, bool>,
 }
 
 impl Writer<'_> {
@@ -1140,7 +1144,10 @@ impl Writer<'_> {
             Some(skip) => Some(skip),
             None if self.dry_run => {
                 let only = (only.as_slice(), replace);
-                self.forecast(input, &c, id, created, draft, only).await?
+                match self.forecast(input, &c, id, created, draft, only).await? {
+                    Some(Published::Done) => Some(self.held_by_links(input).await?),
+                    other => other,
+                }
             }
             None => self.check(input, &c, id, created, draft, written).await?,
         };
@@ -1157,6 +1164,13 @@ impl Writer<'_> {
         if let Some(own) = own {
             let live = done == Published::Done || !published_at.is_null();
             self.live.insert(own, live);
+        }
+        if self.dry_run {
+            let live = matches!(done, Published::Done | Published::Same) || !published_at.is_null();
+            for name in input.slug.iter().cloned().chain([id.to_string()]) {
+                self.went_live
+                    .insert((input.collection.clone(), name), live);
+            }
         }
         let how = if self.dry_run { " (forecast)" } else { "" };
         self.report(input, &name, done, how);
@@ -1470,6 +1484,47 @@ impl Writer<'_> {
                 false => Published::Done,
             },
         ))
+    }
+
+    /// A dry run's forecast of the server's rule on links (n5): `Done`, unless `input`
+    /// links a document with no published copy once the run has published what it does.
+    /// Uploads are the gate's to judge; a document the run can't tell about is let through.
+    async fn held_by_links(&mut self, input: &Input) -> Result<Published, Fatal> {
+        let by_slug =
+            (input.refs.iter()).map(|r| (r.at.clone(), r.collection.clone(), r.slug.clone()));
+        let by_id = id_links(self.site, input).map(|(f, c, id)| (f, c, id.to_string()));
+        let mut fields: Vec<String> = Vec::new();
+        for (at, c, name) in by_slug.chain(by_id).collect::<Vec<_>>() {
+            let field = at.split('.').next().unwrap_or_default().to_owned();
+            let to = self.site.collections.get(&c);
+            if fields.contains(&field)
+                || !to.is_some_and(|r| r.schema.drafts() && r.schema.upload.is_none())
+            {
+                continue;
+            }
+            let key = (c.clone(), name.clone());
+            let live = match self.went_live.get(&key) {
+                Some(live) => *live,
+                None => {
+                    let id = Uuid::try_parse(&name).ok();
+                    match id.or_else(|| self.ids.get(&key).and_then(|i| i.parse().ok())) {
+                        Some(id) => !matches!(live(self.client, &c, id).await?, Ok(None)),
+                        None => true,
+                    }
+                }
+            };
+            if !live {
+                fields.push(field);
+            }
+        }
+        if fields.is_empty() {
+            return Ok(Published::Done);
+        }
+        fields.sort_unstable();
+        Ok(Published::Skipped(format!(
+            "not published; {} links to a document that isn't published",
+            self.client.their_words(&fields.join(", "))
+        )))
     }
 
     /// A `.json` file's `_published` (spec D11): when it differs from the server's published

@@ -1961,6 +1961,62 @@ mod publish {
         assert!(live(&admin, "parts", "b").await.is_none());
         admin.close().await;
     }
+    /// The dry run forecasts what the real run does with a link to a document that won't be
+    /// published (n5): held, with the same line, whether that document is new or here
+    /// already, and whether its file holds it back or it isn't in the folder at all.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_dry_run_holds_a_post_linking_a_draft_as_the_real_run_does(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        // `c` is a draft here that no file pushes.
+        let (status, res) = admin
+            .send(
+                Method::POST,
+                "/api/parts",
+                Some(json!({"title": "C", "slug": "c"})),
+            )
+            .await;
+        assert_eq!(status, 201, "{res}");
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        put(d, "parts/a.md", "---\ntitle: A\n_status: draft\n---\n");
+        put(d, "parts/b.md", "---\ntitle: B\nnext: a\n---\n");
+        put(d, "parts/d.md", "---\ntitle: D\nnext: c\n---\n");
+        put(d, "parts/e.md", "---\ntitle: E\n---\n");
+        put(d, "parts/f.md", "---\ntitle: F\nnext: e\n---\n");
+        let same = |dry: &Run, real: &Run| {
+            assert_eq!(
+                dry.stdout.replace(" (forecast)", ""),
+                real.stdout,
+                "{dry:?}{real:?}"
+            );
+            assert_eq!(dry.stderr, real.stderr, "{dry:?}{real:?}");
+        };
+        // New, then here already: the same lines both times.
+        for _ in 0..2 {
+            let dry = push(port, &key, d, &["--dry-run", "--publish"]).await;
+            assert_eq!(dry.code, Some(0), "{dry:?}");
+            let real = push(port, &key, d, &["--publish"]).await;
+            assert_eq!(real.code, Some(0), "{real:?}");
+            same(&dry, &real);
+            assert!(
+                real.stderr.contains(
+                    "! parts/b: not published; next links to a document that isn't published"
+                ),
+                "{real:?}"
+            );
+            assert!(
+                real.stderr.contains(
+                    "! parts/d: not published; next links to a document that isn't published"
+                ),
+                "{real:?}"
+            );
+            assert!(!real.stderr.contains("parts/f"), "{real:?}");
+            put(d, "parts/f.md", "---\ntitle: F2\nnext: e\n---\n");
+        }
+        admin.close().await;
+    }
+
     /// A link inside a `hasMany` field the server names by its path (`related.0`, `related.1`):
     /// the line names the field, once.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
