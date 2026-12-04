@@ -174,9 +174,7 @@ async fn publish_doc(
     .await?;
     let (at, body) = body?;
     if at.is_some_and(|at| at != updated_at) {
-        return Err(ApiError::Conflict(
-            "the draft changed since you read it".into(),
-        ));
+        return Err(ApiError::Stale);
     }
     if body.skip_unchanged || body.only_fields.is_some() {
         let published = match documents::get(&mut *tx, c.id, d.id, DocCopy::Published).await {
@@ -207,15 +205,16 @@ async fn publish_doc(
         }
         if let Some(only) = &body.only_fields {
             let only: HashSet<&str> = only.iter().map(String::as_str).collect();
+            let changed = outside_paths(fields, "", differ, &draft, copy, &only);
             // A field the caller can't read, or that holds one, blocks even when named, so
             // naming hidden fields can't find out which of them changed.
-            let (fields, hidden): (Vec<_>, Vec<_>) = differ
+            let (fields, hidden): (Vec<_>, Vec<_>) = changed
                 .into_iter()
-                .map(|f| (access.reads_whole(c, &f), f))
-                .filter(|(read, f)| !read || !only.contains(f.as_str()))
-                .partition(|(read, _)| *read);
+                .map(|(f, named)| (access.reads_whole(c, &f), named, f))
+                .filter(|(read, named, _)| !read || !named)
+                .partition(|(read, _, _)| *read);
             if !fields.is_empty() || !hidden.is_empty() {
-                let fields = fields.into_iter().map(|(_, f)| f).collect();
+                let fields = fields.into_iter().map(|(_, _, f)| f).collect();
                 let hidden = hidden.len();
                 return Err(ApiError::OutsideFields { fields, hidden });
             }
@@ -234,6 +233,52 @@ async fn publish_doc(
         .map_err(|e| access.hide(c, unique_error(c, e.into()), None))?;
     tx.commit().await.map_err(DbError::from)?;
     answer(state, access, &d, &doc, DocCopy::Published).await
+}
+
+/// The paths under `prefix` whose change publishing would ship, each with whether `only`
+/// names it. `differ` are the changed fields of `fields`, judged against `published`. A
+/// group `only` names part of (`seo.title`) is judged by its subfields; any other changed
+/// field is one path, the whole of it.
+fn outside_paths(
+    fields: &[tachyon_core::Field],
+    prefix: &str,
+    differ: Vec<String>,
+    draft: &Map<String, Value>,
+    published: Option<&Map<String, Value>>,
+    only: &HashSet<&str>,
+) -> Vec<(String, bool)> {
+    let fields = tachyon_core::schema::data_fields(fields);
+    let mut out = vec![];
+    for name in differ {
+        let path = format!("{prefix}{name}");
+        let below = format!("{path}.");
+        let group = fields
+            .iter()
+            .find(|f| f.name == name)
+            .and_then(|f| match &f.kind {
+                tachyon_core::FieldKind::Group { fields } => Some(fields),
+                _ => None,
+            });
+        let partly = !only.contains(path.as_str()) && only.iter().any(|o| o.starts_with(&below));
+        if let (Some(subfields), true) = (group, partly) {
+            let empty = Map::new();
+            let draft = draft
+                .get(&name)
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            let published = published.and_then(|p| p.get(&name)?.as_object());
+            let differ = changes(subfields, draft, published, None);
+            let inner = outside_paths(subfields, &below, differ, draft, published, only);
+            // Judged differently from the whole and found nothing: the whole still counts.
+            if !inner.is_empty() {
+                out.extend(inner);
+                continue;
+            }
+        }
+        let named = only.contains(path.as_str());
+        out.push((path, named));
+    }
+    out
 }
 
 /// Pauses the next publish of document `id` before it locks the draft, as

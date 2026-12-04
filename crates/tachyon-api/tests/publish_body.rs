@@ -230,6 +230,7 @@ async fn a_key_the_draft_lost_is_a_change(pool: PgPool) {
     ok(&admin, "PATCH", &one, Some(json!({"title": "B"}))).await;
     let res = publish(&admin, &one, json!({"onlyFields": ["title"]})).await;
     assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "outside");
     assert_eq!(res.json["fields"], json!(["summary", "author"]));
     assert_eq!(live(&admin, &one).await["summary"], "S");
     let res = publish(&admin, &one, json!({"skipUnchanged": true})).await;
@@ -248,6 +249,7 @@ async fn a_stale_updated_at_is_409_and_nothing_is_published(pool: PgPool) {
     let res = publish(&admin, &one, json!({"updatedAt": read["updatedAt"]})).await;
     assert_problem(&res, 409);
     assert_eq!(res.json["detail"], "the draft changed since you read it");
+    assert_eq!(res.json["code"], "stale");
     assert_eq!(live(&admin, &one).await["title"], "A");
     assert_eq!(versions(&pool, &id).await, before);
 }
@@ -281,6 +283,7 @@ async fn a_draft_change_between_read_and_lock_is_409(pool: PgPool) {
     let res = publishing.await.unwrap();
     assert_problem(&res, 409);
     assert_eq!(res.json["detail"], "the draft changed since you read it");
+    assert_eq!(res.json["code"], "stale");
     assert_eq!(live(&admin, &one).await["title"], "A");
 }
 
@@ -331,6 +334,8 @@ async fn a_change_outside_only_fields_is_409_naming_it(pool: PgPool) {
         "the draft has changes outside onlyFields"
     );
     assert_eq!(res.json["fields"], json!(["summary", "featured"]));
+    assert_eq!(res.json["code"], "outside");
+    assert_eq!(res.json["hidden"], 0);
     assert_eq!(live(&admin, &one).await["title"], "A");
     // All three alone and together: an up-to-date `updatedAt` and `skipUnchanged` don't
     // let it through.
@@ -362,6 +367,8 @@ async fn a_hidden_field_edit_blocks_and_is_counted(pool: PgPool) {
         "the draft has changes outside onlyFields (and 1 field you can't read)"
     );
     assert_eq!(res.json["fields"], json!([]), "{}", res.json);
+    assert_eq!(res.json["code"], "outside");
+    assert_eq!(res.json["hidden"], 1);
     ok(
         &admin,
         "PATCH",
@@ -376,6 +383,8 @@ async fn a_hidden_field_edit_blocks_and_is_counted(pool: PgPool) {
         "the draft has changes outside onlyFields (and 2 fields you can't read)"
     );
     assert_eq!(res.json["fields"], json!(["summary"]));
+    assert_eq!(res.json["code"], "outside");
+    assert_eq!(res.json["hidden"], 2);
     assert_eq!(live(&admin, &one).await["title"], "A");
     // Naming a hidden field changes nothing, so it can't find out which changed; nor
     // does a name that isn't a field.
@@ -390,6 +399,8 @@ async fn a_hidden_field_edit_blocks_and_is_counted(pool: PgPool) {
             "the draft has changes outside onlyFields (and 2 fields you can't read)"
         );
         assert_eq!(res.json["fields"], json!([]), "{named}");
+        assert_eq!(res.json["code"], "outside");
+        assert_eq!(res.json["hidden"], 2);
     }
     ok(&admin, "PATCH", &one, Some(json!({"note": null}))).await;
     let res = publish(&key, &one, json!({"onlyFields": ["title", "secret"]})).await;
@@ -435,6 +446,82 @@ async fn a_hidden_subfield_edit_blocks_even_when_named(pool: PgPool) {
         assert_eq!(res.json["fields"], json!([]), "{named}");
     }
     assert!(live(&admin, &one).await["seo"].get("secret").is_none());
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_partly_named_group_is_judged_by_its_subfields(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    ok(&admin, "PATCH", &one, Some(json!({"seo": {"title": "T"}}))).await;
+    let res = publish(&admin, &one, json!({"onlyFields": ["seo.title"]})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(live(&admin, &one).await["seo"]["title"], "T");
+
+    // A subfield left out holds it back, named by its path.
+    let seo = json!({"seo": {"title": "U", "secret": "x"}});
+    ok(&admin, "PATCH", &one, Some(seo)).await;
+    let res = publish(&admin, &one, json!({"onlyFields": ["title", "seo.title"]})).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "outside");
+    assert_eq!(res.json["fields"], json!(["seo.secret"]));
+    assert_eq!(res.json["hidden"], 0);
+    assert_eq!(live(&admin, &one).await["seo"]["title"], "T");
+    // Naming both, or the group, covers it.
+    let res = publish(
+        &admin,
+        &one,
+        json!({"onlyFields": ["seo.title", "seo.secret"]}),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(live(&admin, &one).await["seo"]["secret"], "x");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_names_the_subfield_it_reads_in_a_group_it_cant_read_whole(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    let key = publish_key(&pool).await;
+    ok(&admin, "PATCH", &one, Some(json!({"seo": {"title": "T"}}))).await;
+    // The whole group holds a field it can't read, so naming it is no use.
+    let res = publish(&key, &one, json!({"onlyFields": ["seo"]})).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["hidden"], 1);
+    let res = publish(&key, &one, json!({"onlyFields": ["seo.title"]})).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(live(&admin, &one).await["seo"]["title"], "T");
+
+    // A hidden subfield that changed blocks, named or not, and is only counted.
+    let seo = json!({"seo": {"title": "U", "secret": "x"}});
+    ok(&admin, "PATCH", &one, Some(seo)).await;
+    for named in [json!(["seo.title"]), json!(["seo.title", "seo.secret"])] {
+        let res = publish(&key, &one, json!({"onlyFields": named})).await;
+        assert_problem(&res, 409);
+        assert_eq!(res.json["fields"], json!([]), "{named}");
+        assert_eq!(res.json["hidden"], 1, "{named}");
+    }
+    assert!(live(&admin, &one).await["seo"].get("secret").is_none());
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_path_into_rows_names_nothing(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let one = published(&admin).await;
+    ok(
+        &admin,
+        "PATCH",
+        &one,
+        Some(json!({"rows": [{"label": "L"}]})),
+    )
+    .await;
+    let res = publish(
+        &admin,
+        &one,
+        json!({"onlyFields": ["rows.label", "rows.0.label"]}),
+    )
+    .await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["fields"], json!(["rows"]));
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -768,6 +855,7 @@ async fn global_publish_takes_the_same_body(pool: PgPool) {
     let res = publish(&admin, one, json!({"updatedAt": read["updatedAt"]})).await;
     assert_problem(&res, 409);
     assert_eq!(res.json["detail"], "the draft changed since you read it");
+    assert_eq!(res.json["code"], "stale");
     let res = publish(&admin, one, json!({"onlyFields": ["title"]})).await;
     assert_problem(&res, 409);
     assert_eq!(res.json["fields"], json!(["footer"]));
