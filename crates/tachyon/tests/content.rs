@@ -6142,6 +6142,60 @@ mod image {
             admin.close().await;
         }
 
+        /// A hand-written sidecar is compared as the server stores it: a link by slug,
+        /// rich text as Markdown and `3.0` for `3` aren't an editor's edits.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_hand_written_sidecar_is_compared_as_stored(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            support::apply_schema(
+                &admin,
+                json!({"slug": "media", "upload": true, "versions": {"drafts": true}, "fields": [
+                    {"name": "alt", "type": "text"},
+                    {"name": "credit", "type": "relationship", "relationTo": "authors"},
+                    {"name": "rating", "type": "number"},
+                    {"name": "blurb", "type": "richText", "relationTo": ["authors"]},
+                ]}),
+            )
+            .await;
+            let key = publisher(&admin).await;
+            let dir = tempfile::tempdir().unwrap();
+            let ann = Some(json!({"name": "Ann", "slug": "ann"}));
+            let (status, res) = admin.send(Method::POST, "/api/authors", ann).await;
+            assert_eq!(status, 201, "{res}");
+            put_bytes(dir.path(), "media/x.png", &png());
+            let side = |rating: &str| {
+                format!(
+                    r#"{{"credit": "ann", "rating": {rating},
+                    "blurb": {{"format": "markdown", "value": "By [Ann](doc:authors/ann)."}}}}"#
+                )
+            };
+            put(dir.path(), "media/x.png.json", &side("3"));
+            put(dir.path(), "notes/a.md", "![A cat](../media/x.png)\n");
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            put(dir.path(), "media/x.png.json", &side("3.0"));
+            // Ann isn't in the run: her slug is looked up, never pushed.
+            for args in [
+                &["--collection", "notes", "--publish", "--dry-run"][..],
+                &["--collection", "notes", "--publish"],
+            ] {
+                let run = push(port, &key, dir.path(), args).await;
+                assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+                let how = if args.len() == 4 { " (forecast)" } else { "" };
+                assert!(
+                    at_line(&run, &format!("^ publish media/{id}{how}"))
+                        < at_line(&run, &format!("^ publish notes/a{how}")),
+                    "{run:?}"
+                );
+            }
+            assert_eq!(live(&admin, &id).await.unwrap()["rating"], 3);
+            admin.close().await;
+        }
+
         /// Two paths to one new image: whichever post publishes first, the upload is this
         /// run's, so it's published outright (spec D13).
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

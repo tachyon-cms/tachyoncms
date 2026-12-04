@@ -1215,13 +1215,19 @@ impl Writer<'_> {
                         None => draft,
                     };
                     // A sidecar this run didn't write: its fields are the run's to publish
-                    // only where the draft holds them (spec P2).
+                    // only where the draft holds them, compared as stored (spec P2, D6).
                     let (mut only, mut differ) = (Vec::new(), Vec::new());
-                    for (k, v) in side.iter().flat_map(|s| &s.0.fields) {
-                        match draft.get(k).unwrap_or(&Value::Null) == v {
-                            true => only.push(k.clone()),
-                            false => differ.push(k.clone()),
-                        }
+                    if let Some((side, found)) = &side {
+                        let ids = &*self.ids;
+                        let id_of = |c: &str, s: &str| {
+                            let k = (c.to_owned(), s.to_owned());
+                            ids.get(&k).or(found.get(&k)).cloned()
+                        };
+                        differ = differing(&r.schema, &draft, &side.fields, &id_of);
+                        only = (side.fields.keys())
+                            .filter(|k| !differ.contains(k))
+                            .cloned()
+                            .collect();
                     }
                     only.extend(extras(image, hash, &draft, &self.out.lost));
                     let held = match differ.is_empty() {
@@ -1282,11 +1288,21 @@ impl Writer<'_> {
         let path = PathBuf::from(path);
         let shown = path.display().to_string();
         let src = Value::Object(fields).to_string();
-        let side = match read_document(self.site, c, &path, &src) {
+        let mut side = match read_document(self.site, c, &path, &src) {
             Ok(side) => side,
             Err(errors) => return Ok(Err(format!("{shown}: {}", errors.join("; ")))),
         };
-        Ok(Ok((side, HashMap::new())))
+        if side.refs.is_empty() {
+            return Ok(Ok((side, HashMap::new())));
+        }
+        let known: HashSet<Key> = self.ids.keys().cloned().collect();
+        let one = std::slice::from_mut(&mut side);
+        let (failures, found) = resolve_refs(self.client, self.site, one, &known, &known).await?;
+        if let Some(why) = failures.into_iter().flatten().next() {
+            return Ok(Err(format!("{shown}: {why}")));
+        }
+        place(&mut side, self.ids);
+        Ok(Ok((side, found)))
     }
 
     /// What holds a real publish back before it's sent, `None` when nothing does:
