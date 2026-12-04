@@ -1310,7 +1310,7 @@ async fn a_hash_lookup_answering_400_stops_before_uploading() {
     assert_eq!(ran.code, Some(2), "{}", ran.stderr);
     assert_eq!(
         ran.stderr,
-        "this key can't read the file hashes in media; give it read on media's sha256 and storedSha256, or every push would upload again\n"
+        "this key can't read the file hashes in media; give it read on media's filename, sha256 and storedSha256, or every push would upload again\n"
     );
     let seen = seen.lock().unwrap();
     assert!(

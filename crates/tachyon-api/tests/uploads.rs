@@ -572,36 +572,18 @@ async fn a_failed_insert_leaves_nothing_stored(pool: PgPool) {
     .await;
     assert_problem(&res, 422);
     assert_eq!(res.json["errors"][0]["path"], "code");
-    let (file, state): (Uuid, String) =
-        sqlx::query_as("SELECT id, state FROM files WHERE filename = 'b.png'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(state, "gone", "no document holds it, and none can take it");
-    let key = files::get(&pool, file).await.unwrap().key;
-    assert!(
-        d.root.join(&key).exists(),
-        "stored before the insert failed"
-    );
-    let due: bool = sqlx::query_scalar(
-        "SELECT run_at <= now() FROM jobs WHERE kind = $1 AND payload->>'file' = $2
-           AND state = 'queued'",
+    // Its object and its row are deleted before the answer, with no cleanup left to run.
+    assert_eq!(file_rows(&pool).await, 1, "only the first file's row");
+    assert_eq!(files_in(&d.root).len(), 1, "only the first file's object");
+    assert!(files_in(&d.temp).is_empty());
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = $1 AND state = 'queued' AND run_at <= now()",
     )
     .bind(CLEANUP)
-    .bind(file.to_string())
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(due, "its cleanup is due now, not in an hour");
-    let _worker = tachyon_api::router_with(pool.clone(), options(&d, 1))
-        .await
-        .unwrap();
-    until("its row is deleted", async || {
-        files::get(&pool, file).await.is_err()
-    })
-    .await;
-    assert!(!d.root.join(&key).exists(), "its object is deleted");
-    assert!(files_in(&d.temp).is_empty());
+    assert_eq!(queued, 0);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -1158,21 +1140,9 @@ async fn a_failed_store_gives_the_file_up(pool: PgPool) {
     let res = upload(&app, "POST", "/api/files", Some(b"hello"), "a.txt", None).await;
     mode(0o755);
     assert_problem(&res, 500);
-    let (file, state): (Uuid, String) = sqlx::query_as("SELECT id, state FROM files")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(state, "gone");
-    let due: bool = sqlx::query_scalar(
-        "SELECT run_at <= now() FROM jobs WHERE kind = $1 AND payload->>'file' = $2
-           AND state = 'queued'",
-    )
-    .bind(CLEANUP)
-    .bind(file.to_string())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(due, "its cleanup is due now");
+    // Nothing was stored, and the row it reserved is deleted before the answer.
+    assert_eq!(file_rows(&pool).await, 0);
+    assert!(files_in(&d.root).is_empty());
     assert!(files_in(&d.temp).is_empty());
 }
 

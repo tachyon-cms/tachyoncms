@@ -80,14 +80,14 @@ pub struct Uploads {
 /// Stops the run: the key can't filter `target` by its hashes (spec D8, M11).
 pub fn unreadable_hashes(target: &str) -> Fatal {
     Fatal(format!(
-        "this key can't read the file hashes in {target}; give it read on {target}'s sha256 and storedSha256, or every push would upload again"
+        "this key can't read the file hashes in {target}; give it read on {target}'s filename, sha256 and storedSha256, or every push would upload again"
     ))
 }
 
-/// Whether the key reads both hash fields of `r`: in the schema it was shown, and not
-/// refused by its access entry.
+/// Whether the key reads every field push asks hashes by in `r` (`unhashed` filters by
+/// `filename` too): in the schema it was shown, and not refused by its access entry.
 pub fn hashes_readable(r: &Remote) -> bool {
-    ["sha256", "storedSha256"].iter().all(|k| {
+    ["filename", "sha256", "storedSha256"].iter().all(|k| {
         r.schema.data().iter().any(|f| f.name == *k)
             && r.access.get("fields").is_none_or(|a| a[*k]["read"] == true)
     })
@@ -258,23 +258,32 @@ impl Uploads {
         Ok(out)
     }
 
-    /// Whether `target` still has a document whose file the server hasn't hashed: one GET,
-    /// drafts too where the key reads them, asked once a run.
+    /// Whether `target` still has a document whose file the server hasn't hashed, leaving
+    /// out each it gave up on (`hashSkipped`) and each with no file, which never will be:
+    /// one GET, drafts too where the key reads them, asked once a run. A server without
+    /// `hashSkipped` is asked without it.
     async fn unhashed(&mut self, client: &Client, r: &Remote, target: &str) -> Result<bool, Why> {
         if let Some(any) = self.unhashed.get(target) {
             return Ok(*any);
         }
-        let list = format!(
-            "api/{}?where[sha256][exists]=false&limit=1&depth=0{}",
+        let base = format!(
+            "api/{}?where[sha256][exists]=false&where[filename][exists]=true&limit=1&depth=0{}",
             client::segment(target)?,
             draft_param(r)
         );
-        let v = match client.get_json(&list).await {
-            Ok(v) => v,
-            Err(Failure::Status { status: 400, .. }) => {
-                return Err(Why::Stop(unreadable_hashes(target)));
+        let mut v = None;
+        for list in [format!("{base}&where[hashSkipped][exists]=false"), base] {
+            match client.get_json(&list).await {
+                Ok(got) => {
+                    v = Some(got);
+                    break;
+                }
+                Err(Failure::Status { status: 400, .. }) => {}
+                Err(e) => return Err(super::push::failed(client, "GET", &list, e)),
             }
-            Err(e) => return Err(super::push::failed(client, "GET", &list, e)),
+        }
+        let Some(v) = v else {
+            return Err(Why::Stop(unreadable_hashes(target)));
         };
         let any = v["docs"].as_array().is_some_and(|d| !d.is_empty());
         self.unhashed.insert(target.to_owned(), any);

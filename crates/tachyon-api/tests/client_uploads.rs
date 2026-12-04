@@ -1424,12 +1424,15 @@ async fn refusals_after_the_claim_give_it_up(pool: PgPool) {
     .await;
     let amy = as_role(&pool, &d, "amy@example.com", "author").await;
     let image = png(2, 2);
+    // A file refused before it's stored is gone, for its cleanup; one refused after is
+    // deleted outright, its row with it.
     let state = async |res: &Res| -> String {
         sqlx::query_scalar("SELECT state FROM files WHERE staging_key = $1")
             .bind(signed_key(res.json["request"]["url"].as_str().unwrap()))
-            .fetch_one(&pool)
+            .fetch_optional(&pool)
             .await
             .unwrap()
+            .unwrap_or_else(|| "deleted".into())
     };
     let res = instructions(&amy, "media", "a.png", "image/png", image.len() as u64).await;
     let file = put_to(&d.bucket, &res.json, &image);
@@ -1470,7 +1473,7 @@ async fn refusals_after_the_claim_give_it_up(pool: PgPool) {
     pause.resume();
     let patched = patch.await.unwrap();
     assert_problem(&patched, 409);
-    assert_eq!(state(&res).await, "gone");
+    assert_eq!(state(&res).await, "deleted");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
