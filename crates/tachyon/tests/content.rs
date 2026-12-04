@@ -3300,6 +3300,24 @@ mod pull_json {
         admin.close().await;
     }
 
+    /// Pull writes the second of two documents sharing a slug by its id; both push back
+    /// as `=`, matched by id (spec D11).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn two_documents_sharing_a_slug_push_back_unchanged(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        create(&admin, "posts", json!({"title": "A", "slug": "same"})).await;
+        create(&admin, "posts", json!({"title": "B", "slug": "same"})).await;
+        for how in [&[][..], &["--markdown"][..]] {
+            let dir = tempfile::tempdir().unwrap();
+            let args = [&["--collection", "posts"][..], how].concat();
+            let run = pull(port, &key, dir.path(), &args).await;
+            assert_eq!(run.code, Some(0), "{how:?} {run:?}");
+            assert_eq!(files(dir.path()).len(), 2, "{how:?} {run:?}");
+            unchanged(&pool, port, &key, dir.path(), &[]).await;
+        }
+        admin.close().await;
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_pulled_draft_pushed_with_publish_stays_a_draft(pool: PgPool) {
         let (port, admin, key) = site(pool.clone()).await;

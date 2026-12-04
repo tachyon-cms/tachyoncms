@@ -114,9 +114,12 @@ pub async fn match_all(
         }
     }
     // Two files naming one document, or giving two documents one slug, by any step, both
-    // fail (spec D5).
+    // fail (spec D5). Two files each matched by its own id may share a slug: the server
+    // already holds both (pull writes the second by id), and the id key catches one document.
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut twin: Vec<Option<usize>> = vec![None; inputs.len()];
+    let by_id =
+        |n: usize| matches!(&out[n], Matched::Existing { id, .. } if inputs[n].id == Some(*id));
     for (n, (input, m)) in inputs.iter().zip(&out).enumerate() {
         let c = &input.collection;
         let slug = input.slug.as_ref().map(|s| format!("{c}:{s}"));
@@ -130,6 +133,7 @@ pub async fn match_all(
         };
         for k in keys {
             match seen.get(&k) {
+                Some(&first) if k.starts_with(&format!("{c}:")) && by_id(n) && by_id(first) => {}
                 Some(&first) => {
                     twin[n] = Some(first);
                     twin[first].get_or_insert(n);
