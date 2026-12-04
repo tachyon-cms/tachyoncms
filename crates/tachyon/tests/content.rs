@@ -2017,6 +2017,47 @@ mod publish {
         admin.close().await;
     }
 
+    /// A document whose file has `_published` goes live by its restore: the dry run counts
+    /// it live as the real run makes it, so a post linking it is forecast published, whether
+    /// it's here already as a draft or new (spec D11, n5).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_dry_run_counts_a_restored_document_live_as_the_real_run_does(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        let key = publisher(&admin).await;
+        let (status, res) = admin
+            .send(
+                Method::POST,
+                "/api/parts",
+                Some(json!({"title": "B", "slug": "b"})),
+            )
+            .await;
+        assert_eq!(status, 201, "{res}");
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for p in ["b", "c"] {
+            let copy = json!({"title": p, "slug": p});
+            let file = json!({"title": p, "slug": p, "_published": copy});
+            put(d, &format!("parts/{p}.json"), &file.to_string());
+        }
+        put(d, "parts/a.md", "---\ntitle: A\nnext: b\n---\n");
+        put(d, "parts/e.md", "---\ntitle: E\nnext: c\n---\n");
+        let dry = push(port, &key, d, &["--dry-run", "--publish"]).await;
+        let real = push(port, &key, d, &["--publish"]).await;
+        assert_eq!((real.code, real.stderr.as_str()), (Some(0), ""), "{real:?}");
+        for l in ["^ publish parts/a", "^ publish parts/e"] {
+            assert!(real.lines().contains(&l), "{l}: {real:?}");
+        }
+        assert_eq!(
+            dry.stdout
+                .replace(" (forecast)", "")
+                .replace(", forecast)", ")"),
+            real.stdout,
+            "{dry:?}{real:?}"
+        );
+        assert_eq!(dry.stderr, real.stderr, "{dry:?}{real:?}");
+        admin.close().await;
+    }
+
     /// A link inside a `hasMany` field the server names by its path (`related.0`, `related.1`):
     /// the line names the field, once.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

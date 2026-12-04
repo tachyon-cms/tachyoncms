@@ -1521,7 +1521,8 @@ impl Writer<'_> {
                     let id = Uuid::try_parse(&name).ok();
                     match id.or_else(|| self.ids.get(&key).and_then(|i| i.parse().ok())) {
                         Some(id) => !matches!(live(self.client, &c, id).await?, Ok(None)),
-                        None => true,
+                        // Not here, and not made by this run: the server would refuse it.
+                        None => false,
                     }
                 }
             };
@@ -1570,6 +1571,8 @@ impl Writer<'_> {
             },
             false => None,
         };
+        // Live as it is, unless the restore below is forecast.
+        self.went(input, &uuid.to_string(), live.is_some());
         let r = self.remote(input);
         let ids = &*self.ids;
         let id_of = |c: &str, s: &str| ids.get(&(c.to_owned(), s.to_owned())).cloned();
@@ -1630,6 +1633,7 @@ impl Writer<'_> {
         if self.dry_run {
             self.out
                 .line(&format!("^ publish {name} (_published, forecast)"));
+            self.went(input, &uuid.to_string(), true);
             // As the real run leaves it, groups merged as the server merges them: for the top
             // level's line to compare with.
             let fields = self.remote(input).schema.data();
