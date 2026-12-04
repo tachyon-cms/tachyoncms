@@ -5066,6 +5066,38 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// A file the hash walk gave up on, its object unreadable, never gets a hash: it
+    /// doesn't hold back every new file of its collection for good. It's no copy to match.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_file_the_hash_walk_gave_up_on_doesnt_block_a_new_one(pool: PgPool) {
+        let (port, admin, key) = with_files(pool.clone()).await;
+        forget_hashes(&pool).await;
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM files")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        for id in ids {
+            tachyon_db::files::skip_hash(&pool, id).await.unwrap();
+        }
+        assert_eq!(tachyon_db::files::unhashed(&pool).await.unwrap(), 0);
+        let png = fixtures::encoded(&fixtures::gradient(5, 5), ::image::ImageFormat::Png);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("stories")).unwrap();
+        std::fs::write(dir.path().join("stories/dot.png"), &png).unwrap();
+        put(
+            dir.path(),
+            "stories/new.md",
+            "---\ntitle: New\nphoto: ./dot.png\n---\n",
+        );
+        let files = writes(&pool).await.2;
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        assert_eq!(writes(&pool).await.2, files + 1, "uploaded: {run:?}");
+        let res = get(&admin, "/api/stories?where[slug][equals]=new&depth=0").await;
+        assert!(res["docs"][0]["photo"].is_string(), "{res}");
+        admin.close().await;
+    }
+
     /// `media` (drafts) and `notes`, whose cover and body take `media` uploads.
     async fn notes_with_media(admin: &support::Admin) {
         for schema in [

@@ -786,7 +786,11 @@ pub async fn update(
                 let doc = merged(c.schema.data(), &input, Some(current));
                 access.hide(&c, e, Some(&doc))
             })?;
-        next.data.extend(fields.cloned().unwrap_or_default());
+        if let Some(fields) = fields {
+            // A new file is hashed, or skipped anew: the old file's mark goes with it.
+            next.data.remove("hashSkipped");
+            next.data.extend(fields.clone());
+        }
         Ok::<_, ApiError>((next, own))
     };
     // A URL is fetched only for a write that could pass: judged first without what its file

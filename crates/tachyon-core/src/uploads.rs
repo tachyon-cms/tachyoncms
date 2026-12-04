@@ -327,6 +327,7 @@ pub const SERVER_SET: &[&str] = &[
     "blurhash",
     "sha256",
     "storedSha256",
+    "hashSkipped",
 ];
 
 /// Executables and scripts refused unless `allowRestrictedFileTypes`, as (extension, type).
@@ -495,6 +496,9 @@ fn built_ins(u: &Upload) -> Vec<Field> {
         text("blurhash"),
         text("sha256"),
         text("storedSha256"),
+        // `true` once the hash walk gave up on the file, which then never gets hashes: a
+        // client waiting for them stops waiting. Absent otherwise.
+        built_in("hashSkipped", FieldKind::Boolean),
     ];
     // Without a focal point there's nothing for them to set.
     if !u.focal_point {
@@ -509,6 +513,17 @@ fn built_ins(u: &Upload) -> Vec<Field> {
 pub fn upload_fields(u: &Upload, user: &[Field]) -> Vec<Field> {
     let mut out = user.to_vec();
     merge_built_ins(&mut out, built_ins(u));
+    // Read where `sha256` is, unless given rules of its own: it says why that's missing.
+    let sha = out
+        .iter()
+        .find(|f| f.name == "sha256")
+        .and_then(|f| f.access.clone());
+    if let Some(f) = out
+        .iter_mut()
+        .find(|f| f.name == "hashSkipped" && f.access.is_none())
+    {
+        f.access = sha;
+    }
     out
 }
 
@@ -1515,7 +1530,12 @@ mod tests {
         let u = Upload::default();
         let names: Vec<String> = upload_fields(&u, &[]).into_iter().map(|f| f.name).collect();
         assert!(
-            names.ends_with(&["blurhash".into(), "sha256".into(), "storedSha256".into()]),
+            names.ends_with(&[
+                "blurhash".into(),
+                "sha256".into(),
+                "storedSha256".into(),
+                "hashSkipped".into()
+            ]),
             "{names:?}"
         );
         for name in ["blurhash", "sha256", "storedSha256"] {
@@ -1542,6 +1562,36 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn hash_skipped_is_read_where_sha256_is() {
+        let u = Upload::default();
+        let field = |fields: &[Field], name: &str| -> Field {
+            fields.iter().find(|f| f.name == name).unwrap().clone()
+        };
+        let plain = upload_fields(&u, &[]);
+        let skipped = field(&plain, "hashSkipped");
+        assert!(SERVER_SET.contains(&"hashSkipped"));
+        assert_eq!(skipped.kind.name(), "boolean");
+        assert!(skipped.admin.read_only && skipped.access.is_none());
+        let rules = json!({"read": {"role": "editor"}});
+        let sha: Field =
+            serde_json::from_value(json!({"name": "sha256", "type": "text", "access": rules}))
+                .unwrap();
+        let ruled = upload_fields(&u, std::slice::from_ref(&sha));
+        assert_eq!(
+            field(&ruled, "hashSkipped").access,
+            field(&ruled, "sha256").access
+        );
+        assert!(field(&ruled, "hashSkipped").access.is_some());
+        // Its own rules win.
+        let own: Field = serde_json::from_value(
+            json!({"name": "hashSkipped", "type": "checkbox", "access": {"read": false}}),
+        )
+        .unwrap();
+        let ruled = upload_fields(&u, &[sha, own.clone()]);
+        assert_eq!(field(&ruled, "hashSkipped").access, own.access);
     }
 
     #[test]

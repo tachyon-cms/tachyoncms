@@ -480,6 +480,7 @@ async fn restore_version(
                 if row.stored_sha256.is_some() {
                     data.insert("sha256".into(), row.sha256.into());
                     data.insert("storedSha256".into(), row.stored_sha256.into());
+                    data.remove("hashSkipped");
                 }
                 data
             }

@@ -258,23 +258,32 @@ impl Uploads {
         Ok(out)
     }
 
-    /// Whether `target` still has a document whose file the server hasn't hashed: one GET,
-    /// drafts too where the key reads them, asked once a run.
+    /// Whether `target` still has a document whose file the server hasn't hashed, leaving
+    /// out each it gave up on (`hashSkipped`), which never will be: one GET, drafts too
+    /// where the key reads them, asked once a run. A server without `hashSkipped` is asked
+    /// without it.
     async fn unhashed(&mut self, client: &Client, r: &Remote, target: &str) -> Result<bool, Why> {
         if let Some(any) = self.unhashed.get(target) {
             return Ok(*any);
         }
-        let list = format!(
+        let base = format!(
             "api/{}?where[sha256][exists]=false&limit=1&depth=0{}",
             client::segment(target)?,
             draft_param(r)
         );
-        let v = match client.get_json(&list).await {
-            Ok(v) => v,
-            Err(Failure::Status { status: 400, .. }) => {
-                return Err(Why::Stop(unreadable_hashes(target)));
+        let mut v = None;
+        for list in [format!("{base}&where[hashSkipped][exists]=false"), base] {
+            match client.get_json(&list).await {
+                Ok(got) => {
+                    v = Some(got);
+                    break;
+                }
+                Err(Failure::Status { status: 400, .. }) => {}
+                Err(e) => return Err(super::push::failed(client, "GET", &list, e)),
             }
-            Err(e) => return Err(super::push::failed(client, "GET", &list, e)),
+        }
+        let Some(v) = v else {
+            return Err(Why::Stop(unreadable_hashes(target)));
         };
         let any = v["docs"].as_array().is_some_and(|d| !d.is_empty());
         self.unhashed.insert(target.to_owned(), any);

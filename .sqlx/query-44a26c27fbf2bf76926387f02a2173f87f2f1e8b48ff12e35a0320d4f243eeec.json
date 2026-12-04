@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE versions SET data = jsonb_set(jsonb_set(data, '{sha256}', to_jsonb($3::text)),\n                                                '{storedSha256}', to_jsonb($3::text)) - 'hashSkipped'\n           WHERE tenant_id = $1 AND file_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "44a26c27fbf2bf76926387f02a2173f87f2f1e8b48ff12e35a0320d4f243eeec"
+}

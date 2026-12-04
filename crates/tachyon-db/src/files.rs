@@ -1008,7 +1008,8 @@ pub async fn any_unhashed(pool: &PgPool) -> Result<bool, DbError> {
 
 /// Writes `hex` as both hashes of file `id`, whose bytes as first sent are gone: in its row,
 /// each document copy still holding it, trashed ones too, and each version holding it. Only
-/// the two keys change: no `updated_at`, no version. Call it under `lock_for_size_in`.
+/// the two keys change, and a `hashSkipped` mark goes: no `updated_at`, no version. Call it
+/// under `lock_for_size_in`.
 pub async fn fill_hashes_in(tx: &mut PgConnection, id: Uuid, hex: &str) -> Result<(), DbError> {
     sqlx::query!(
         "UPDATE files SET sha256 = $3, stored_sha256 = $3 WHERE tenant_id = $1 AND id = $2",
@@ -1022,11 +1023,11 @@ pub async fn fill_hashes_in(tx: &mut PgConnection, id: Uuid, hex: &str) -> Resul
         r#"UPDATE documents SET
                published = CASE WHEN published_file = $2
                                 THEN jsonb_set(jsonb_set(published, '{sha256}', to_jsonb($3::text)),
-                                               '{storedSha256}', to_jsonb($3::text))
+                                               '{storedSha256}', to_jsonb($3::text)) - 'hashSkipped'
                                 ELSE published END,
                draft = CASE WHEN draft_file = $2
                             THEN jsonb_set(jsonb_set(draft, '{sha256}', to_jsonb($3::text)),
-                                           '{storedSha256}', to_jsonb($3::text))
+                                           '{storedSha256}', to_jsonb($3::text)) - 'hashSkipped'
                             ELSE draft END
            WHERE tenant_id = $1 AND (published_file = $2 OR draft_file = $2)"#,
         DEFAULT_TENANT,
@@ -1037,7 +1038,7 @@ pub async fn fill_hashes_in(tx: &mut PgConnection, id: Uuid, hex: &str) -> Resul
     .await?;
     sqlx::query!(
         r#"UPDATE versions SET data = jsonb_set(jsonb_set(data, '{sha256}', to_jsonb($3::text)),
-                                                '{storedSha256}', to_jsonb($3::text))
+                                                '{storedSha256}', to_jsonb($3::text)) - 'hashSkipped'
            WHERE tenant_id = $1 AND file_id = $2"#,
         DEFAULT_TENANT,
         id,
@@ -1048,15 +1049,41 @@ pub async fn fill_hashes_in(tx: &mut PgConnection, id: Uuid, hex: &str) -> Resul
     Ok(())
 }
 
-/// Marks file `id` passed over by the `hash_files` walk, which leaves it out from then on.
+/// Marks file `id` passed over by the `hash_files` walk, which leaves it out from then on,
+/// and says so as `hashSkipped` in each document copy and version holding it, as
+/// `fill_hashes_in` writes hashes: a client waiting for every hash stops waiting for it.
 pub async fn skip_hash(pool: &PgPool, id: Uuid) -> Result<(), DbError> {
+    let mut tx = pool.begin().await?;
     sqlx::query!(
         "UPDATE files SET hash_skipped_at = now() WHERE tenant_id = $1 AND id = $2",
         DEFAULT_TENANT,
         id,
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    sqlx::query!(
+        r#"UPDATE documents SET
+               published = CASE WHEN published_file = $2
+                                THEN jsonb_set(published, '{hashSkipped}', 'true')
+                                ELSE published END,
+               draft = CASE WHEN draft_file = $2
+                            THEN jsonb_set(draft, '{hashSkipped}', 'true')
+                            ELSE draft END
+           WHERE tenant_id = $1 AND (published_file = $2 OR draft_file = $2)"#,
+        DEFAULT_TENANT,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query!(
+        r#"UPDATE versions SET data = jsonb_set(data, '{hashSkipped}', 'true')
+           WHERE tenant_id = $1 AND file_id = $2"#,
+        DEFAULT_TENANT,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
