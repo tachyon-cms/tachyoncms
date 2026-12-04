@@ -5099,6 +5099,46 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// A JSON pull links by id. Pushed to a server that doesn't take ids, a link naming a
+    /// document that isn't there fails its file before any write, with the same line in
+    /// the dry run as in the real run (spec D5, I5).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_link_by_id_to_no_document_here_fails_alike_in_the_dry_run(pool: PgPool) {
+        let (port, admin, key) = site(pool.clone()).await;
+        let ann = create(&admin, "authors", json!({"name": "Ann", "slug": "ann"})).await;
+        for slug in ["hi", "new"] {
+            create(
+                &admin,
+                "posts",
+                json!({"title": slug, "slug": slug, "author": ann}),
+            )
+            .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(port, &key, dir.path(), &["--collection", "posts"]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+
+        let (_scratch, b) = second_db(&pool, "noid").await;
+        let (port_b, admin_b, key_b) = site(b.clone()).await;
+        // Here already, matched by slug: its update would link Ann's id from the other server.
+        create(&admin_b, "posts", json!({"title": "hi", "slug": "hi"})).await;
+        let before = writes(&b).await;
+        let dry = push(port_b, &key_b, dir.path(), &["--dry-run"]).await;
+        let real = push(port_b, &key_b, dir.path(), &[]).await;
+        assert_eq!(real.code, Some(1), "{real:?}");
+        for f in ["hi", "new"] {
+            let line = format!("✗ posts/{f}.json: author: no document {ann} in authors here");
+            assert!(real.stderr.contains(&line), "{line}: {real:?}");
+        }
+        assert_eq!(dry.code, real.code, "{dry:?}{real:?}");
+        assert_eq!(dry.stdout, real.stdout, "{dry:?}{real:?}");
+        assert_eq!(dry.stderr, real.stderr, "{dry:?}{real:?}");
+        assert_eq!(writes(&b).await, before, "{real:?}");
+        admin_b.close().await;
+        b.close().await;
+        admin.close().await;
+    }
+
     /// `pages` (drafts, rich text linking pages) and `parts`, with a `*:write` key.
     async fn linked_pages(
         pool: PgPool,

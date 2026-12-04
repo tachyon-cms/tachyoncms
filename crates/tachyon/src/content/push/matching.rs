@@ -523,6 +523,55 @@ pub async fn resolve_refs(
     Ok((failures, ids))
 }
 
+/// Checks every link by id in `inputs` (`links`: each file's field, collection and id)
+/// names a document here, except those in `known`: made by this run with that id, or
+/// found already. Looked up in `[in]` lists of ids (GET only); a collection the key
+/// can't read, or whose drafts it can't, is left to the server. Returns each file's
+/// failures, a line per link: "author: no document <id> in authors here".
+pub async fn check_ids(
+    client: &Client,
+    site: &Site,
+    links: &[Vec<(String, String, Uuid)>],
+    known: &HashSet<(String, Uuid)>,
+) -> Result<Vec<Vec<String>>, Fatal> {
+    let checked = |c: &str, id: &Uuid| {
+        let r = site.collections.get(c);
+        !id.is_nil()
+            && !known.contains(&(c.to_owned(), *id))
+            && r.is_some_and(|r| r.drafts || !r.schema.drafts())
+    };
+    let mut wanted: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for (_, c, id) in links.iter().flatten().filter(|(_, c, id)| checked(c, id)) {
+        wanted.entry(c).or_default().insert(id.to_string());
+    }
+    let mut found: HashSet<(String, String)> = HashSet::new();
+    let mut unread: HashSet<&str> = HashSet::new();
+    for (c, ids) in wanted {
+        let r = &site.collections[c];
+        match lookup_by(client, c, r, "id", ids.iter().map(String::as_str).collect()).await {
+            Ok((ids, _)) => found.extend(ids.into_iter().map(|(id, _)| (c.to_owned(), id))),
+            // Left to the server.
+            Err(Why::File(_)) => {
+                unread.insert(c);
+            }
+            Err(Why::Stop(f)) => return Err(f),
+        }
+    }
+    Ok(links
+        .iter()
+        .map(|links| {
+            let mut why: Vec<String> = links
+                .iter()
+                .filter(|(_, c, id)| checked(c, id) && !unread.contains(c.as_str()))
+                .filter(|(_, c, id)| !found.contains(&(c.clone(), id.to_string())))
+                .map(|(f, c, id)| format!("{f}: no document {id} in {c} here"))
+                .collect();
+            why.dedup();
+            why
+        })
+        .collect())
+}
+
 /// The value at `at` (`author`, `related.1`, `editor.value`) in `fields`.
 pub(crate) fn value_at<'a>(fields: &'a mut Map<String, Value>, at: &str) -> Option<&'a mut Value> {
     let (head, rest) = at.split_once('.').unwrap_or((at, ""));
@@ -546,6 +595,18 @@ pub(crate) async fn lookup(
     let Some(field) = r.schema.slug_field() else {
         return Err(format!("{c} has no slug field; link to it by {{id}}").into());
     };
+    lookup_by(client, c, r, &field.name, slugs).await
+}
+
+/// Each of `values` of `c`'s field `field` found, with its document's id, as [`lookup`]
+/// finds slugs; and the values too long to fit in a lookup's URL at all.
+async fn lookup_by(
+    client: &Client,
+    c: &str,
+    r: &Remote,
+    field: &str,
+    slugs: BTreeSet<&str>,
+) -> Result<(Vec<(String, String)>, Vec<String>), Why> {
     let mut out = Vec::new();
     let mut too_long = Vec::new();
     let mut left: Vec<&str> = slugs.into_iter().collect();
@@ -558,7 +619,7 @@ pub(crate) async fn lookup(
         let head = format!(
             "api/{}?depth=0&limit={MAX_IN}{draft}&where[{}][in]=",
             seg(c)?,
-            field.name
+            field
         );
         // Room left for the slugs, with `&page=` and three digits on the end.
         let room = MAX_URL.saturating_sub(client.base.as_str().len() + head.len() + 9);
@@ -586,7 +647,7 @@ pub(crate) async fn lookup(
         }
         for b in batches {
             for doc in docs(client, &format!("{head}{b}")).await? {
-                if let (Some(slug), Some(id)) = (doc[&field.name].as_str(), doc["id"].as_str()) {
+                if let (Some(slug), Some(id)) = (doc[field].as_str(), doc["id"].as_str()) {
                     out.push((slug.to_owned(), id.to_owned()));
                 }
             }

@@ -255,6 +255,37 @@ pub async fn run(
         .chain(dead)
         .collect();
 
+    // A link by id must name a document here, or one this run makes with that id: a JSON
+    // pull pushed to a server that doesn't take ids names the other server's (spec I5).
+    // Checked before any write, the dry run's too, so both say the same.
+    let mut known_ids: HashSet<(String, Uuid)> = (made_as.keys())
+        .map(|(c, id)| (c.to_string(), *id))
+        .collect();
+    for (n, j) in &jobs {
+        if let Job::Doc(Matched::Existing { id, .. }) = j {
+            known_ids.insert((inputs[*n].collection.clone(), *id));
+        }
+    }
+    known_ids.extend((ids.iter()).filter_map(|((c, _), id)| Some((c.clone(), id.parse().ok()?))));
+    known_ids.extend(
+        wants
+            .iter()
+            .filter_map(|w| Some((w.target.clone(), w.got?.0))),
+    );
+    let links: Vec<Vec<(String, String, Uuid)>> = (jobs.iter())
+        .map(|(n, _)| id_links(site, &inputs[*n]).collect())
+        .collect();
+    let missing = check_ids(client, site, &links, &known_ids).await?;
+    let mut unlinked = HashSet::new();
+    for ((n, _), why) in jobs.iter().zip(missing) {
+        if !why.is_empty() {
+            out.fail(&inputs[*n].file.to_string_lossy(), &why);
+            lost.extend(key(&inputs[*n]));
+            unlinked.insert(*n);
+        }
+    }
+    jobs.retain(|(n, _)| !unlinked.contains(n));
+
     // Before the first write; each document compared as the writer will (spec D13).
     let docs = jobs.iter().filter_map(|(n, j)| match j {
         Job::Doc(m) => Some((&inputs[*n], m)),
@@ -324,6 +355,7 @@ pub async fn run(
     // The files the run made, and those that failed: what a link by id waits for.
     let (mut made_n, mut failed_n): (HashSet<usize>, HashSet<usize>) = Default::default();
     failed_n.extend(dropped);
+    failed_n.extend(unlinked);
     while !jobs.is_empty() {
         // A file linking a document that couldn't be made, or by a slug that names two,
         // fails; and so does one linking that file, however far down the chain: until a
