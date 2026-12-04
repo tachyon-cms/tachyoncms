@@ -55,7 +55,7 @@ use schemas::Schemas;
 pub use trash::pause_next_purge;
 pub use uploads::decodes_peak;
 #[doc(hidden)]
-pub use versions::pause_next_publish;
+pub use versions::{pause_next_batch_lock, pause_next_publish};
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -299,6 +299,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             "/api/{collection}",
             get(documents::list).post(documents::create),
         )
+        .route("/api/publish-batch", post(versions::publish_batch))
         .route(
             "/api/upload-instructions",
             post(uploads::upload_instructions),

@@ -22,6 +22,7 @@ pub const RESERVED_SLUGS: &[&str] = &[
     "plugins",
     "setup",
     "upload-instructions",
+    "publish-batch",
 ];
 
 /// The slug of the system collection folders live in. Not reserved: it's made at startup,
