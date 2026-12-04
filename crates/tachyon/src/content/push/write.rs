@@ -26,6 +26,8 @@ pub(super) struct Out {
     publish_failed: usize,
     /// Local files uploaded, or replaced in place.
     pub(super) uploaded: usize,
+    /// The files that failed, as lines name them.
+    pub(super) lost: HashSet<String>,
 }
 
 impl Out {
@@ -48,6 +50,7 @@ impl Out {
             let more = why.len() - MAX_ERRORS;
             eprintln!("{}", shown(&format!("✗ {file}: and {more} more")));
         }
+        self.lost.insert(file.to_owned());
         self.failed += 1;
     }
 }
@@ -530,8 +533,12 @@ pub async fn run(
         }
     }
 
-    // Every upload the run linked is published, whatever became of what links it (R3).
-    let keys: Vec<ImageKey> = w.images.keys().cloned().collect();
+    // Every upload a file the run wrote links is published, whether or not that file went
+    // live (R3); one only failed files link isn't the run's (P2).
+    let keys: Vec<ImageKey> = (w.images.iter())
+        .filter(|(_, i)| i.own || i.by.iter().any(|f| !w.out.lost.contains(f)))
+        .map(|(k, _)| k.clone())
+        .collect();
     for k in keys {
         w.publish_image(&k).await?;
     }
@@ -1060,7 +1067,7 @@ impl Writer<'_> {
                     if replace.is_some() {
                         now = as_replaced(now, replace, None);
                     }
-                    only.extend(extras(image, hash, &now));
+                    only.extend(extras(image, hash, &now, &self.out.lost));
                 }
                 Err(why) => {
                     self.report(input, &name, Published::Failed(why), "");
@@ -1185,7 +1192,7 @@ impl Writer<'_> {
                             false => differ.push(k.clone()),
                         }
                     }
-                    only.extend(extras(image, hash, &draft));
+                    only.extend(extras(image, hash, &draft, &self.out.lost));
                     let held = match differ.is_empty() {
                         true => scheduled(self.client, c, id).await?,
                         false => Some(Published::Outside {
@@ -1771,8 +1778,14 @@ fn forecast_changes(
 
 /// What an upload's file sets, in `onlyFields`: the server-set upload fields where `hash`,
 /// the local file's, is the draft's file; and, where no sidecar names `alt`, `alt` where
-/// the draft's is one a reference in the run gave it (spec D13, P2, R3).
-pub(super) fn extras(image: &Image, hash: Option<&str>, draft: &Map<String, Value>) -> Vec<String> {
+/// the draft's is one a reference in a file of the run gave it, not one that failed (`lost`)
+/// (spec D13, P2, R3).
+pub(super) fn extras(
+    image: &Image,
+    hash: Option<&str>,
+    draft: &Map<String, Value>,
+    lost: &HashSet<String>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let ours = |k: &str| hash.is_some() && draft.get(k).and_then(Value::as_str) == hash;
     if ours("sha256") || ours("storedSha256") {
@@ -1783,7 +1796,8 @@ pub(super) fn extras(image: &Image, hash: Option<&str>, draft: &Map<String, Valu
         .sidecar
         .as_ref()
         .is_some_and(|s| s.contains_key("alt"));
-    if !named && alt.is_some_and(|a| image.alts.contains(a)) {
+    let given = |a: &str| (image.alts.iter()).any(|(f, given)| given == a && !lost.contains(f));
+    if !named && alt.is_some_and(given) {
         out.push("alt".into());
     }
     out

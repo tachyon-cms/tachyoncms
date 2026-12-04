@@ -5734,6 +5734,52 @@ mod image {
             admin.close().await;
         }
 
+        /// Only the files this run wrote give an image its alt text for publishing (spec
+        /// P2): a post that failed doesn't, so an alt only it gave holds the image back.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_failed_posts_alt_text_isnt_published(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_drafts(&admin).await;
+            support::apply_schema(
+                &admin,
+                json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                    {"name": "slug", "type": "slug"},
+                    {"name": "title", "type": "text", "maxLength": 5},
+                    {"name": "body", "type": "richText", "relationTo": ["media"],
+                        "upload": {"collections": {"media": {}}}},
+                ]}),
+            )
+            .await;
+            let key = publisher(&admin).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "notes/a.png", &png());
+            put(dir.path(), "notes/b.md", "![B](a.png)\n");
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // `b` now fails at the server, before `a` is written and published.
+            put(
+                dir.path(),
+                "notes/b.md",
+                "---\ntitle: far too long\n---\n![B](a.png)\n",
+            );
+            put(dir.path(), "notes/a.md", "![A](a.png)\n");
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!(run.code, Some(1), "{run:?}");
+            assert!(run.stderr.contains("✗ notes/b.md: "), "{run:?}");
+            for line in [
+                format!("! media/{id}: not published; draft has edits not in your files (alt)"),
+                format!("! notes/a: not published; its image media/{id} isn't published"),
+            ] {
+                assert!(run.stderr.contains(&line), "{line}: {run:?}");
+            }
+            assert!(live(&admin, &id).await.is_none(), "{run:?}");
+            admin.close().await;
+        }
+
         /// The lines of `run` but its summary, a dry run's ` (forecast)` taken off.
         fn said(run: &Run) -> Vec<String> {
             let lines = run.lines();

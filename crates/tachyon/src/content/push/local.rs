@@ -474,8 +474,10 @@ pub(super) struct Image {
     pub replaced: bool,
     /// Its sidecar's fields, where it has one.
     pub sidecar: Option<Map<String, Value>>,
-    /// The alt text each reference to it gives, where it gives one.
-    pub alts: BTreeSet<String>,
+    /// The files of the run linking it, by path.
+    pub by: BTreeSet<String>,
+    /// The alt text each reference to it gives, where it gives one, with that file.
+    pub alts: Vec<(String, String)>,
     /// An upload folder's file in this run: published as that document is.
     pub own: bool,
 }
@@ -509,7 +511,8 @@ pub(super) fn images(
             created: false,
             replaced: false,
             sidecar: None,
-            alts: BTreeSet::new(),
+            by: BTreeSet::new(),
+            alts: Vec::new(),
             own: false,
         });
         image.created |= how == Outcome::Uploaded;
@@ -520,9 +523,11 @@ pub(super) fn images(
         match l.spot {
             Spot::Own => image.own = true,
             _ => {
+                let file = inputs[w.input].file.to_string_lossy().into_owned();
                 if !l.alt.is_empty() {
-                    image.alts.insert(l.alt.clone());
+                    image.alts.push((file.clone(), l.alt.clone()));
                 }
+                image.by.insert(file);
                 let mine: &mut Vec<ImageKey> =
                     linked.entry(inputs[w.input].file.clone()).or_default();
                 if !mine.contains(&key) {
