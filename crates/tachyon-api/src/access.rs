@@ -517,11 +517,23 @@ impl Access {
         path_exists(&self.readable_fields(c), path)
     }
 
-    /// Whether the caller can read top-level field `name` of `c` and all it holds, at any
-    /// depth.
-    pub(crate) fn reads_whole(&self, c: &Collection, name: &str) -> bool {
-        let field = c.schema.data().iter().find(|f| f.name == name);
-        self.reads(c, name) && field.is_none_or(|f| !hides(std::slice::from_ref(f), &self.caller()))
+    /// Whether the caller can read field `path` of `c` (top level, or through groups as
+    /// `seo.title`) and all it holds, at any depth.
+    pub(crate) fn reads_whole(&self, c: &Collection, path: &str) -> bool {
+        let mut fields = c.schema.data().to_vec();
+        let mut field = None;
+        for name in path.split('.') {
+            let found = fields.iter().find(|f| f.name == name).cloned();
+            fields = match found.as_ref().map(|f| &f.kind) {
+                Some(tachyon_core::FieldKind::Group { fields }) => {
+                    tachyon_core::schema::data_fields(fields).into_owned()
+                }
+                _ => vec![],
+            };
+            field = found;
+        }
+        self.reads(c, path)
+            && field.is_none_or(|f| !hides(std::slice::from_ref(&f), &self.caller()))
     }
 
     /// Whether the caller can read everything `input`, a write to `c`, names: whether

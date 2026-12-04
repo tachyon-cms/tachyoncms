@@ -193,10 +193,47 @@ pub(super) fn left_out(
     out
 }
 
+/// `only` as a publish's `onlyFields` sends it: a group `input` names without all of its
+/// subfields (at any depth) goes as the paths of those it sets (`seo.title`), so the server
+/// judges the ones it leaves out against the published copy, under the document's lock.
+pub(super) fn only_paths(
+    fields: &[Field],
+    input: &Map<String, Value>,
+    only: &[String],
+) -> Vec<String> {
+    fn expand(
+        fields: &[Field],
+        input: &Map<String, Value>,
+        k: &str,
+        at: String,
+        out: &mut Vec<String>,
+    ) {
+        let f = fields.iter().find(|f| f.name == k);
+        match (f, input.get(k)) {
+            (Some(f), Some(Value::Object(i))) if partial(std::slice::from_ref(f), input) => {
+                let FieldKind::Group { fields } = &f.kind else {
+                    unreachable!("only a group is partial");
+                };
+                let subs = data_fields(fields);
+                for s in i.keys() {
+                    expand(&subs, i, s, join(&at, s), out);
+                }
+            }
+            _ => out.push(at),
+        }
+    }
+    let fields = data_fields(fields);
+    let mut out = Vec::new();
+    for k in only {
+        expand(&fields, input, k, k.clone(), &mut out);
+    }
+    out
+}
+
 /// Whether `input` names a group (at any depth) without all of its subfields: the draft's
 /// value of one it leaves out, set or cleared, would be published under the file's name, so
-/// [`left_out`] must compare it with the published copy.
-pub(super) fn partial(fields: &[Field], input: &Map<String, Value>) -> bool {
+/// it must be compared with the published copy.
+fn partial(fields: &[Field], input: &Map<String, Value>) -> bool {
     data_fields(fields).iter().any(|f| {
         let (FieldKind::Group { fields }, Some(Value::Object(i))) = (&f.kind, input.get(&f.name))
         else {
@@ -248,6 +285,38 @@ mod tests {
     use super::*;
 
     const A: &str = "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f71";
+
+    #[test]
+    fn only_paths_spell_out_a_group_the_file_sets_part_of() {
+        let fields: Vec<Field> = serde_json::from_value(json!([
+            {"name": "title", "type": "text"},
+            {"name": "seo", "type": "group", "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "image", "type": "text"},
+                {"name": "og", "type": "group", "fields": [
+                    {"name": "a", "type": "text"},
+                    {"name": "b", "type": "text"}
+                ]}
+            ]},
+            {"name": "full", "type": "group", "fields": [{"name": "x", "type": "text"}]}
+        ]))
+        .unwrap();
+        let input = |v: Value| v.as_object().unwrap().clone();
+        let only = |i: &Map<String, Value>| i.keys().cloned().collect::<Vec<_>>();
+        let i = input(json!({"title": "T", "full": {"x": 1}, "seo": {"title": "S"}}));
+        let mut got = only_paths(&fields, &i, &only(&i));
+        got.sort();
+        assert_eq!(got, ["full", "seo.title", "title"]);
+        // Whole at one level, part of one deeper.
+        let i = input(json!({"seo": {"title": "S", "image": "I", "og": {"a": "A"}}}));
+        let mut got = only_paths(&fields, &i, &only(&i));
+        got.sort();
+        assert_eq!(got, ["seo.image", "seo.og.a", "seo.title"]);
+        let i = input(json!({"seo": {"title": "S", "image": "I", "og": {"a": "A", "b": "B"}}}));
+        assert_eq!(only_paths(&fields, &i, &only(&i)), ["seo"]);
+        // Names the file doesn't set (an upload's server-set fields) pass as they are.
+        assert_eq!(only_paths(&fields, &i, &["filename".into()]), ["filename"]);
+    }
 
     #[test]
     fn left_out_names_group_subfields_and_passes_over_computed_ones() {
