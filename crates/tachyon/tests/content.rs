@@ -4882,7 +4882,7 @@ mod round_trip {
         .await;
         let key = support::key(&admin, &["*:write"]).await;
         let body = json!({"slug": "s", "meta": {"z": "z1", "id": "i1"},
-            "rows": [{"label": "l1", "blockType": "b1"}]});
+            "rows": [{"label": "l1", "blockType": "kq1"}]});
         create(&admin, "specs", body).await;
         for extra in [&[][..], &["--markdown"]] {
             let dir = tempfile::tempdir().unwrap();
@@ -4893,12 +4893,13 @@ mod round_trip {
                 false => "specs/s.md",
             };
             let src = std::fs::read_to_string(dir.path().join(file)).unwrap();
-            for once in ["i1", "b1"] {
+            // Neither value can appear inside a hex id.
+            for once in ["i1", "kq1"] {
                 assert_eq!(src.matches(once).count(), 1, "{src}");
             }
             // In schema order: `z` before `id`, `label` before `blockType`.
             assert!(src.find("z1") < src.find("i1"), "{src}");
-            assert!(src.find("l1") < src.find("b1"), "{src}");
+            assert!(src.find("l1") < src.find("kq1"), "{src}");
             nothing(&pool, port, &key, dir.path()).await;
         }
         admin.close().await;
