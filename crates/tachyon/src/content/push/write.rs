@@ -262,8 +262,16 @@ pub async fn run(
         .map(|(c, id)| (c.to_string(), *id))
         .collect();
     for (n, j) in &jobs {
-        if let Job::Doc(Matched::Existing { id, .. }) = j {
-            known_ids.insert((inputs[*n].collection.clone(), *id));
+        let input = &inputs[*n];
+        match j {
+            Job::Doc(Matched::Existing { id, .. }) => {
+                known_ids.insert((input.collection.clone(), *id));
+            }
+            // A new upload keeps its sidecar's id where the server takes ids (spec D5).
+            Job::Doc(Matched::Create { .. }) if input.own.is_some() && site.allow_id_on_create => {
+                known_ids.extend(input.id.map(|id| (input.collection.clone(), id)));
+            }
+            _ => {}
         }
     }
     known_ids.extend((ids.iter()).filter_map(|((c, _), id)| Some((c.clone(), id.parse().ok()?))));

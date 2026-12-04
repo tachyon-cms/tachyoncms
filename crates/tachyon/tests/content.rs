@@ -6199,6 +6199,75 @@ mod image {
     mod upload_folder {
         use super::*;
 
+        /// A JSON pull with `--files` links its uploads by id: on a server that takes ids,
+        /// each new upload keeps its sidecar's id, so the links find it, in one run; the dry
+        /// run says the same (spec D5, D7, I5).
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_json_files_pull_linking_new_uploads_by_id_moves_in_one_run(pool: PgPool) {
+            let (port, admin, key) = images(pool.clone()).await;
+            let doc = upload(
+                port,
+                &key,
+                Method::POST,
+                "/api/media",
+                "x.png",
+                &png(),
+                json!({}),
+            )
+            .await;
+            let id = doc["id"].as_str().unwrap().to_owned();
+            let node = json!({"type": "upload", "attrs": {"relationTo": "media", "value": id}});
+            let note =
+                json!({"slug": "n", "cover": id, "body": {"type": "doc", "content": [node]}});
+            let (status, res) = admin.send(Method::POST, "/api/notes", Some(note)).await;
+            assert_eq!(status, 201, "{res}");
+            let dir = tempfile::tempdir().unwrap();
+            let only = ["--files", "--collection", "media", "--collection", "notes"];
+            let run = pull(port, &key, dir.path(), &only).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            assert!(dir.path().join("notes/n.json").is_file(), "{run:?}");
+
+            let (_scratch, c) = second_db(&pool, "files").await;
+            let on = tachyon_api::Options {
+                allow_id_on_create: true,
+                ..Default::default()
+            };
+            let (port_c, admin_c) = support::serve_with(c.clone(), on).await;
+            for schema in [
+                json!({"slug": "media", "upload": true, "fields": [{"name": "alt", "type": "text"}]}),
+                json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                    {"name": "slug", "type": "slug"},
+                    {"name": "cover", "type": "upload", "relationTo": "media"},
+                    {"name": "body", "type": "richText", "relationTo": ["media"],
+                        "upload": {"collections": {"media": {}}}},
+                ]}),
+            ] {
+                support::apply_schema(&admin_c, schema).await;
+            }
+            let key_c = support::key(&admin_c, &["*:write"]).await;
+            let dry = push(port_c, &key_c, dir.path(), &["--dry-run"]).await;
+            let real = push(port_c, &key_c, dir.path(), &[]).await;
+            assert_eq!((real.code, real.stderr.as_str()), (Some(0), ""), "{real:?}");
+            assert_eq!(
+                (dry.stdout, dry.stderr),
+                (real.stdout.clone(), real.stderr.clone())
+            );
+            let note = by_slug(&admin_c, "notes", "n").await;
+            assert_eq!(note["cover"], id.as_str(), "{note}");
+            assert_eq!(
+                note["body"],
+                by_slug(&admin, "notes", "n").await["body"],
+                "{note}"
+            );
+            let before = writes(&c).await;
+            let run = push(port_c, &key_c, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            assert_eq!(writes(&c).await, before, "{run:?}");
+            admin_c.close().await;
+            c.close().await;
+            admin.close().await;
+        }
+
         /// A JSON pull's sidecar links by id: on a server that takes ids, the new upload's
         /// link is written once what it names is made, in one run (spec D6, I5).
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
