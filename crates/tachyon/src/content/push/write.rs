@@ -1165,13 +1165,8 @@ impl Writer<'_> {
             let live = done == Published::Done || !published_at.is_null();
             self.live.insert(own, live);
         }
-        if self.dry_run {
-            let live = matches!(done, Published::Done | Published::Same) || !published_at.is_null();
-            for name in input.slug.iter().cloned().chain([id.to_string()]) {
-                self.went_live
-                    .insert((input.collection.clone(), name), live);
-            }
-        }
+        let live = matches!(done, Published::Done | Published::Same) || !published_at.is_null();
+        self.went(input, &id.to_string(), live);
         let how = if self.dry_run { " (forecast)" } else { "" };
         self.report(input, &name, done, how);
         Ok(())
@@ -1486,9 +1481,26 @@ impl Writer<'_> {
         ))
     }
 
+    /// A dry run's record of whether `input`'s document `id` has a published copy once the
+    /// run has published it, by slug and by id: a dry run's create, which has no id yet, by
+    /// the file's id where the server takes it (the create sends it).
+    fn went(&mut self, input: &Input, id: &str, live: bool) {
+        if !self.dry_run {
+            return;
+        }
+        let own = input.id.filter(|_| self.site.allow_id_on_create);
+        let names = (input.slug.iter().cloned())
+            .chain([id.to_owned()])
+            .chain(own.map(|i| i.to_string()));
+        for name in names.collect::<Vec<_>>() {
+            self.went_live
+                .insert((input.collection.clone(), name), live);
+        }
+    }
+
     /// A dry run's forecast of the server's rule on links (n5): `Done`, unless `input`
     /// links a document with no published copy once the run has published what it does.
-    /// Uploads are the gate's to judge; a document the run can't tell about is let through.
+    /// Uploads are the gate's to judge; a server error reading one is left to the real run.
     async fn held_by_links(&mut self, input: &Input) -> Result<Published, Fatal> {
         let by_slug =
             (input.refs.iter()).map(|r| (r.at.clone(), r.collection.clone(), r.slug.clone()));

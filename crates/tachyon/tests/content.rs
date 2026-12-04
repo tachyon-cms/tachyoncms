@@ -5036,6 +5036,44 @@ mod round_trip {
         (port, admin, key)
     }
 
+    /// With `--publish`, a file linking by id a document the run makes with its file's id:
+    /// the dry run forecasts what the real run does, which publishes both (spec D13, n5).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_dry_run_forecasts_a_link_by_id_to_a_new_document_as_the_real_run_does(pool: PgPool) {
+        let on = tachyon_api::Options {
+            allow_id_on_create: true,
+            ..Default::default()
+        };
+        let (port, admin, _) = linked_pages(pool.clone(), on).await;
+        let key = support::key(&admin, &["*:write", "*:publish"]).await;
+        let (a, b) = (
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f81",
+            "0190c5c8-7b5e-7c3a-9f1e-2b3c4d5e6f82",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        put(
+            dir.path(),
+            "parts/a.json",
+            &json!({"id": a, "slug": "a", "next": b}).to_string(),
+        );
+        put(
+            dir.path(),
+            "parts/b.json",
+            &json!({"id": b, "slug": "b"}).to_string(),
+        );
+        let dry = push(port, &key, dir.path(), &["--dry-run", "--publish"]).await;
+        let real = push(port, &key, dir.path(), &["--publish"]).await;
+        assert_eq!((real.code, real.stderr.as_str()), (Some(0), ""), "{real:?}");
+        assert!(real.lines().contains(&"^ publish parts/a"), "{real:?}");
+        assert_eq!(
+            dry.stdout.replace(" (forecast)", ""),
+            real.stdout,
+            "{dry:?}{real:?}"
+        );
+        assert_eq!(dry.stderr, real.stderr, "{dry:?}{real:?}");
+        admin.close().await;
+    }
+
     /// A JSON pull links by id, in rich text and in link fields: pushed to a server that
     /// takes ids, each file waits for the document it links, as a link by slug does
     /// (spec D6, D11, I5). One run makes them all.
