@@ -84,8 +84,17 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y nasm
       # A hung test fails the step with its log, which names it ("has been running for
       # over 60 seconds"), instead of running on until the job is lost with every log.
-      # The suite takes about 25 minutes.
-      - run: timeout --signal=INT --kill-after=1m 40m cargo test --workspace
+      # The suite takes 20 to 37 minutes, building included. The runner's timeout (uutils)
+      # exits 137 when the limit is reached, which reads like the out-of-memory killer, so
+      # the step says which it was.
+      - run: |
+          timeout --signal=INT --kill-after=1m 60m cargo test --workspace || {
+            status=$?
+            if [ "$SECONDS" -ge 3600 ]; then
+              echo "::error::cargo test ran past its 60 minutes and was stopped"
+            fi
+            exit "$status"
+          }
 
   # The storage adapters against emulators of each service, over plain http. Started with
   # `docker run`, not as services: a service can't be given a command, and Azurite and
