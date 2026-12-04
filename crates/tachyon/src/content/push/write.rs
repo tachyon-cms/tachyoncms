@@ -12,6 +12,9 @@ pub(super) const CYCLE: &str = "these files link to each other; push one without
 /// At most this many of one 422's errors are printed (spec D15).
 pub(super) const MAX_ERRORS: usize = 20;
 
+/// The least width of a `+ create` line's name, which a short run's lines keep.
+const CREATE_WIDTH: usize = 28;
+
 /// What a push prints and counts (spec D15). Every line goes through [`shown`].
 #[derive(Default)]
 pub(super) struct Out {
@@ -28,6 +31,9 @@ pub(super) struct Out {
     publish_failed: usize,
     /// Local files uploaded, or replaced in place.
     pub(super) uploaded: usize,
+    /// How wide a `+ create` line's name is padded: to the longest name the run creates,
+    /// `CREATE_WIDTH` at least, so a long slug doesn't break the column.
+    create_width: usize,
     /// The files that failed, as lines name them.
     pub(super) lost: HashSet<String>,
 }
@@ -375,6 +381,14 @@ pub async fn run(
     }
 
     let (images, linked) = images(&inputs, &wants, &uploads);
+    let creates = (jobs.iter()).filter(|(n, job)| {
+        let global = inputs[*n].collection == "globals";
+        inputs[*n].own.is_none() && (global || matches!(job, Job::Doc(Matched::Create { .. })))
+    });
+    let widest = creates
+        .map(|(n, _)| name(&inputs[*n], "").chars().count())
+        .max();
+    out.create_width = widest.unwrap_or(0).max(CREATE_WIDTH);
     let mut w = Writer {
         client,
         site,
@@ -930,7 +944,8 @@ impl Writer<'_> {
             });
         }
         if global && id.is_nil() {
-            self.out.line(&format!("+ create {name:<28} ({file})"));
+            let width = self.out.create_width;
+            self.out.line(&format!("+ create {name:<width$} ({file})"));
             self.out.created += 1;
         } else {
             self.out
@@ -1940,7 +1955,10 @@ impl Writer<'_> {
         let file = input.file.to_string_lossy();
         self.out.line(&match said {
             Some(s) => format!("+ create {name} ({s})"),
-            None => format!("+ create {name:<28} ({file})"),
+            None => format!(
+                "+ create {name:<width$} ({file})",
+                width = self.out.create_width
+            ),
         });
         self.out.created += 1;
     }

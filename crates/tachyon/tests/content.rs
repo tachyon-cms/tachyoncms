@@ -220,6 +220,40 @@ fn sample(dir: &Path) {
     put(dir, "globals/settings.json", r#"{"tagline": "Hi"}"#);
 }
 
+/// `+ create` lines keep one column for their files, however long a slug: the longest
+/// name the run creates sets it, and short runs keep the usual width.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn create_lines_stay_aligned_past_a_long_slug(pool: PgPool) {
+    let (port, admin, key) = site(pool.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    sample(dir.path());
+    let long = "where-tachyoncms-is-headed-next";
+    put(
+        dir.path(),
+        &format!("posts/{long}.json"),
+        r#"{"title": "L"}"#,
+    );
+    let run = push(port, &key, dir.path(), &["--dry-run"]).await;
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let creates: Vec<&str> = (run.lines().into_iter())
+        .filter(|l| l.starts_with("+ create"))
+        .collect();
+    assert_eq!(creates.len(), 5, "{run:?}");
+    let column = |l: &str| l.find(" (").unwrap();
+    assert!(
+        creates.iter().all(|l| column(l) == column(creates[0])),
+        "{run:?}"
+    );
+    let want = format!("+ create posts/{long} (posts/{long}.json)");
+    assert!(creates.contains(&want.as_str()), "{run:?}");
+    // Short names only: the usual width.
+    std::fs::remove_file(dir.path().join(format!("posts/{long}.json"))).unwrap();
+    let run = push(port, &key, dir.path(), &["--dry-run"]).await;
+    let intro = format!("+ create {:<28} (posts/intro.json)", "posts/intro");
+    assert!(run.lines().contains(&intro.as_str()), "{run:?}");
+    admin.close().await;
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn push_twice_writes_nothing_the_second_time(pool: PgPool) {
     let (port, admin, key) = site(pool.clone()).await;
