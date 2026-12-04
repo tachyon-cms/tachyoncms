@@ -17,6 +17,9 @@ use super::push::{Why, find};
 use super::{Remote, Site, as_id, draft_param, files};
 use crate::client::{self, Client, Failure, Fatal, Method};
 
+/// The server's answer to a create naming an id that's taken (`tachyon-api` `ID_TAKEN`).
+const ID_TAKEN: &str = "that id is taken; leave `id` out to get a new one";
+
 /// An upload's cap where its collection shows no `filesizeLimit` (spec D14).
 pub const UPLOAD_CAP: u64 = 1 << 30;
 
@@ -340,8 +343,11 @@ impl Uploads {
         }
         let doc = match sent {
             Ok(doc) => doc,
-            // The sidecar's id is taken here: never sent again without it (spec D5).
-            Err(Failure::Status { status: 409, .. }) if data.contains_key("id") => {
+            // The sidecar's id is taken here: never sent again without it (spec D5). Only the
+            // server's own answer for that says so; another 409 is said in its words below.
+            Err(Failure::Status { status: 409, body })
+                if data.contains_key("id") && body["detail"] == ID_TAKEN =>
+            {
                 return Ok(Err(super::push::TAKEN.to_owned()));
             }
             Err(Failure::Status { status: 422, body }) if body["errors"].is_array() => {

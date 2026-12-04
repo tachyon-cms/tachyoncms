@@ -1291,3 +1291,51 @@ async fn a_hash_lookup_answering_400_stops_before_uploading() {
         "{seen:?}"
     );
 }
+
+/// A 409 on an upload sent with its sidecar's id that isn't the server's "id taken" is
+/// said in the server's words, not as a taken id.
+#[tokio::test]
+async fn a_conflict_that_isnt_a_taken_id_is_said_as_the_server_says_it() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("media")).unwrap();
+    fs::write(dir.path().join("media/x.png"), b"an image").unwrap();
+    fs::write(
+        dir.path().join("media/x.png.json"),
+        format!(r#"{{"id": "{A}"}}"#),
+    )
+    .unwrap();
+    let schemas = media();
+    let port = stub(move |path| {
+        if path == "/api/access" {
+            let right = json!({"read": true, "readDrafts": true, "create": true, "update": true});
+            return ok(
+                json!({"allowIDOnCreate": true, "collections": {"media": right},
+                "globals": {}}),
+            );
+        }
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        let status = |s: u16| axum::http::StatusCode::from_u16(s).unwrap();
+        if path.starts_with(&format!("/api/media/{A}")) {
+            return (status(404), axum::Json(json!({"status": 404}))).into_response();
+        }
+        if path == "/api/media" {
+            let body =
+                json!({"status": 409, "detail": "the spooled file went away; send it again"});
+            return (status(409), axum::Json(body)).into_response();
+        }
+        page(json!([]))
+    })
+    .await;
+    let ran = content("push", dir.path(), port, &[], &[]).await;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(
+            "✗ media/x.png: POST /api/media answered 409: the spooled file went away; send it again"
+        ),
+        "{}",
+        ran.stderr
+    );
+    assert!(!ran.stderr.contains("taken"), "{}", ran.stderr);
+}
