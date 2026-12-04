@@ -5109,6 +5109,50 @@ mod image {
         by_slug(admin, "notes", slug).await["body"]["content"][0].clone()
     }
 
+    /// `media` with drafts, whose `blurb` links authors and whose `credit` is one.
+    async fn media_with_links(admin: &support::Admin) {
+        support::apply_schema(
+            admin,
+            json!({"slug": "media", "upload": true, "versions": {"drafts": true}, "fields": [
+                {"name": "alt", "type": "text"},
+                {"name": "credit", "type": "relationship", "relationTo": "authors"},
+                {"name": "blurb", "type": "richText", "relationTo": ["authors"]},
+            ]}),
+        )
+        .await;
+    }
+
+    /// A new upload folder file whose sidecar's rich text links a document the same run
+    /// creates is made without that link, then given it once the document exists, as a
+    /// link field is.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_new_uploads_rich_text_link_to_a_new_document_waits_for_it(pool: PgPool) {
+        let (port, admin, key) = images(pool.clone()).await;
+        media_with_links(&admin).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+        put_bytes(dir.path(), "media/x.png", &png());
+        put(
+            dir.path(),
+            "media/x.png.json",
+            r#"{"alt": "A", "blurb": {"format": "markdown", "value": "By [Ann](doc:authors/ann)."}}"#,
+        );
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        let ann = by_slug(&admin, "authors", "ann").await["id"].clone();
+        let media = all(&admin, "media").await;
+        assert_eq!(media.len(), 1, "{run:?}");
+        assert_eq!(media[0]["alt"], "A");
+        let link = &media[0]["blurb"]["content"][0]["content"][1]["marks"][0]["attrs"];
+        assert_eq!(link["doc"]["value"], ann, "{}", media[0]["blurb"]);
+        // Again: nothing.
+        let before = writes(&pool).await;
+        let run = push(port, &key, dir.path(), &[]).await;
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+        assert_eq!(writes(&pool).await, before, "{run:?}");
+        admin.close().await;
+    }
+
     /// A path in front matter is a file's name as it is: only a Markdown destination is
     /// percent-encoded, so `50%25-off.png` names that file, not `50%-off.png`.
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

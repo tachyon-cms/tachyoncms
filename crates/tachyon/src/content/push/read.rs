@@ -453,6 +453,15 @@ pub(super) fn walk(
                 markdown(&at, &f.kind, src, None, (refs, locals), errors);
                 *v = as_markdown(src);
             }
+            // The API's own Markdown form is read as a Markdown string is, so its links by
+            // slug wait for what they name.
+            (FieldKind::RichText { .. }, Value::Object(o))
+                if o.get("format").is_some_and(|f| f == "markdown")
+                    && o.get("value").is_some_and(Value::is_string) =>
+            {
+                let src = o["value"].as_str().unwrap_or_default().to_owned();
+                markdown(&at, &f.kind, &src, None, (refs, locals), errors);
+            }
             (
                 FieldKind::Relationship {
                     relation_to,
