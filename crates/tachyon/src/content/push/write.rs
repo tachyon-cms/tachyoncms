@@ -277,6 +277,7 @@ pub async fn run(
         scope_lost: false,
         out: &mut out,
         ids: &mut ids,
+        fresh: &fresh,
         uploads: &uploads,
         images,
         linked,
@@ -678,6 +679,8 @@ pub(super) struct Writer<'a> {
     scope_lost: bool,
     out: &'a mut Out,
     ids: &'a mut HashMap<Key, String>,
+    /// What the run creates: a link to one is let through as the document path lets it.
+    fresh: &'a HashSet<Key>,
     uploads: &'a Uploads,
     /// The uploads the run's files link or are, and by file, those each links.
     images: BTreeMap<ImageKey, Image>,
@@ -1287,7 +1290,7 @@ impl Writer<'_> {
 
     /// The sidecar beside `rel`, an upload in `c` this run doesn't push, from its `fields`
     /// as read: checked as its document would be, each link by slug looked up unless this
-    /// run knows it; with every slug found. Why not, where it can't be read so.
+    /// run knows or creates it; with every slug found. Why not, where it can't be read so.
     async fn sidecar(
         &self,
         c: &str,
@@ -1306,7 +1309,9 @@ impl Writer<'_> {
         if side.refs.is_empty() {
             return Ok(Ok((side, HashMap::new())));
         }
-        let known: HashSet<Key> = self.ids.keys().cloned().collect();
+        // One the run creates may not be made yet (or ever, in a dry run): let through,
+        // it then compares as unknown, an edit the draft can't hold yet.
+        let known: HashSet<Key> = self.ids.keys().chain(self.fresh).cloned().collect();
         let one = std::slice::from_mut(&mut side);
         let (failures, found) = resolve_refs(self.client, self.site, one, &known, &known).await?;
         if let Some(why) = failures.into_iter().flatten().next() {

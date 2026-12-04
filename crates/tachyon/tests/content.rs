@@ -6258,6 +6258,59 @@ mod image {
             admin.close().await;
         }
 
+        /// A sidecar the run doesn't push, linking by slug a document the run creates: a
+        /// dry run forecasts what the real run does, not a failed lookup.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_sidecar_link_to_a_new_document_is_forecast_as_pushed(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_links(&admin).await;
+            let key = publisher(&admin).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(dir.path(), "media/x.png.json", r#"{"alt": "A"}"#);
+            put(dir.path(), "notes/a.md", "![A cat](../media/x.png)\n");
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            put(dir.path(), "authors/ann.md", "---\nname: Ann\n---\n");
+            put(
+                dir.path(),
+                "media/x.png.json",
+                r#"{"alt": "A", "credit": "ann",
+                    "blurb": {"format": "markdown", "value": "By [Ann](doc:authors/ann)."}}"#,
+            );
+            let args = [
+                "--collection",
+                "authors",
+                "--collection",
+                "notes",
+                "--publish",
+            ];
+            let dry = push(
+                port,
+                &key,
+                dir.path(),
+                &[&args[..], &["--dry-run"]].concat(),
+            )
+            .await;
+            let real = push(port, &key, dir.path(), &args).await;
+            assert_eq!(real.code, Some(0), "{real:?}");
+            assert_eq!(
+                (dry.code, &dry.stderr),
+                (real.code, &real.stderr),
+                "{dry:?}\n{real:?}"
+            );
+            let held = format!(
+                "! media/{id}: not published; draft has edits not in your files (blurb, credit)\n\
+                 ! notes/a: not published; its image media/{id} isn't published\n"
+            );
+            assert_eq!(real.stderr, held, "{real:?}");
+            admin.close().await;
+        }
+
         /// Two paths to one new image: whichever post publishes first, the upload is this
         /// run's, so it's published outright (spec D13).
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
