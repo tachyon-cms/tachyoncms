@@ -25,10 +25,10 @@ use crate::client::{self, Client, Exit, Failure, Fatal, Method};
 
 use compare::*;
 use matching::*;
-pub(crate) use matching::{Why, encode, failed};
+pub(crate) use matching::{MAX_IN, MAX_URL, Why, encode, failed, lookup, page, value_at};
 use preflight::*;
 use publishing::*;
-pub(crate) use read::read_document;
 use read::*;
+pub(crate) use read::{Status, read_document};
 pub use write::run;
 use write::*;

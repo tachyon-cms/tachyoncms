@@ -32,6 +32,20 @@ pub fn sha256_finish(hash: sha2::Sha256) -> String {
     hex::encode(&sha2::Digest::finalize(hash)[..])
 }
 
+/// SHA-256 of bytes fed in pieces as they stream; [`Hasher::finish`] gives lowercase hex.
+#[derive(Default)]
+pub struct Hasher(sha2::Sha256);
+
+impl Hasher {
+    pub fn update(&mut self, bytes: &[u8]) {
+        sha2::Digest::update(&mut self.0, bytes);
+    }
+
+    pub fn finish(self) -> String {
+        sha256_finish(self.0)
+    }
+}
+
 /// Deletes the spools in `dir` last written more than `age` ago: what a process killed
 /// mid-upload left, since a live one is younger than its request's time limit. Other files,
 /// and directories, stay. How many went.

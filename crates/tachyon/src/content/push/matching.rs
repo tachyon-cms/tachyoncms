@@ -23,9 +23,9 @@ pub enum Matched {
 }
 
 /// The longest URL a slug lookup sends (spec M8).
-pub(super) const MAX_URL: usize = 4096;
+pub(crate) const MAX_URL: usize = 4096;
 /// The most values the server takes in one `[in]`, and the most documents in a page.
-pub(super) const MAX_IN: usize = 100;
+pub(crate) const MAX_IN: usize = 100;
 
 /// The most pages one list lookup follows.
 pub(super) const MAX_PAGES: usize = 100;
@@ -114,9 +114,27 @@ pub async fn match_all(
         }
     }
     // Two files naming one document, or giving two documents one slug, by any step, both
-    // fail (spec D5).
+    // fail (spec D5). Two files each matched by its own id may share a slug: the id key
+    // catches one document named twice, and the slug is the server's to judge. Either the
+    // server holds both already (pull writes the second by id), or one file renames its
+    // document onto the other's slug, which is said.
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut twin: Vec<Option<usize>> = vec![None; inputs.len()];
+    let by_id =
+        |n: usize| matches!(&out[n], Matched::Existing { id, .. } if inputs[n].id == Some(*id));
+    // Whether file `n` gives its document another slug than it has.
+    let renamed = |n: usize| {
+        let Matched::Existing { stored, .. } = &out[n] else {
+            return false;
+        };
+        let field = site
+            .collections
+            .get(&inputs[n].collection)
+            .and_then(|r| r.schema.slug_field());
+        field.is_some_and(|f| {
+            stored.get(&f.name).and_then(Value::as_str) != inputs[n].slug.as_deref()
+        })
+    };
     for (n, (input, m)) in inputs.iter().zip(&out).enumerate() {
         let c = &input.collection;
         let slug = input.slug.as_ref().map(|s| format!("{c}:{s}"));
@@ -130,6 +148,26 @@ pub async fn match_all(
         };
         for k in keys {
             match seen.get(&k) {
+                // A global has no id key: two files naming one are caught by its name alone.
+                Some(&first)
+                    if c != "globals"
+                        && k.starts_with(&format!("{c}:"))
+                        && by_id(n)
+                        && by_id(first) =>
+                {
+                    for (r, o) in [(first, n), (n, first)] {
+                        if renamed(r) {
+                            let (r, o) = (inputs[r].file.display(), inputs[o].file.display());
+                            let slug = input.slug.as_deref().unwrap_or_default();
+                            eprintln!(
+                                "{}",
+                                shown(&format!(
+                                    "! {r}: takes the slug {slug}, which {o} keeps too; the server decides whether two documents may share it"
+                                ))
+                            );
+                        }
+                    }
+                }
                 Some(&first) => {
                     twin[n] = Some(first);
                     twin[first].get_or_insert(n);
@@ -325,7 +363,7 @@ pub(super) async fn docs(client: &Client, path: &str) -> Result<Vec<Value>, Why>
 }
 
 /// GETs one page of the list at `at`: its `docs`, and whether there's a next page.
-pub(super) async fn page(client: &Client, at: &str) -> Result<(Vec<Value>, bool), Why> {
+pub(crate) async fn page(client: &Client, at: &str) -> Result<(Vec<Value>, bool), Why> {
     let mut v = (client.get_json(at).await).map_err(|e| failed(client, "GET", at, e))?;
     // `get`, never an index: an answer that isn't an object must not panic.
     let Some(Value::Array(found)) = v.get_mut("docs").map(Value::take) else {
@@ -460,7 +498,7 @@ pub async fn resolve_refs(
 }
 
 /// The value at `at` (`author`, `related.1`, `editor.value`) in `fields`.
-pub(super) fn value_at<'a>(fields: &'a mut Map<String, Value>, at: &str) -> Option<&'a mut Value> {
+pub(crate) fn value_at<'a>(fields: &'a mut Map<String, Value>, at: &str) -> Option<&'a mut Value> {
     let (head, rest) = at.split_once('.').unwrap_or((at, ""));
     let v = fields.get_mut(head)?;
     match rest {
@@ -473,7 +511,7 @@ pub(super) fn value_at<'a>(fields: &'a mut Map<String, Value>, at: &str) -> Opti
 /// Slug and id of each of `slugs` found in `c`, drafts first where the key reads them, then
 /// published copies for the rest, since `readDrafts: conditional` hides some drafts
 /// outright; and the slugs too long to fit in a lookup's URL at all.
-pub(super) async fn lookup(
+pub(crate) async fn lookup(
     client: &Client,
     c: &str,
     r: &Remote,
@@ -816,7 +854,18 @@ mod tests {
         let (port, admin) = support::serve(pool).await;
         posts(&admin).await;
         let id = make(&admin, "posts", json!({"title": "A", "slug": "a"})).await;
-        let key = support::key(&admin, &["posts:read:drafts"]).await;
+        let schema = json!({"slug": "site", "kind": "global",
+            "fields": [{"name": "title", "type": "text"}]});
+        support::apply_schema(&admin, schema).await;
+        let (status, res) = (admin.send(
+            Method::PATCH,
+            "/api/globals/site",
+            Some(json!({"title": "S"})),
+        ))
+        .await;
+        assert_eq!(status, 200, "{res}");
+        let gid = res["id"].as_str().unwrap().to_owned();
+        let key = support::key(&admin, &["posts:read:drafts", "site:read"]).await;
         let (client, site) = connect(port, &key).await;
 
         let inputs = [
@@ -833,8 +882,29 @@ mod tests {
             input(&site, "posts", "posts/c.md", "---\nslug: new\n---\n"),
             input(&site, "posts", "posts/new.md", ""),
             input(&site, "posts", "posts/d.md", ""),
+            // One global, twice: both carry its id, as pulled.
+            input(
+                &site,
+                "globals",
+                "globals/site.md",
+                &format!("---\nid: {gid}\n---\n"),
+            ),
+            input(
+                &site,
+                "globals",
+                "globals/site.json",
+                &format!("{{\"id\": \"{gid}\"}}"),
+            ),
         ];
         let found = match_all(&client, &site, &inputs).await.unwrap();
+        assert_eq!(
+            failed(&found[5]),
+            "`globals/site.json` names the same document"
+        );
+        assert_eq!(
+            failed(&found[6]),
+            "`globals/site.md` names the same document"
+        );
         assert_eq!(failed(&found[0]), "`posts/b.md` names the same document");
         assert_eq!(failed(&found[1]), "`posts/a.md` names the same document");
         assert_eq!(failed(&found[2]), "`posts/new.md` names the same document");

@@ -1,13 +1,15 @@
 //! Shared by the client commands: commands that talk to a running server over HTTP with an API
 //! key and never touch the database.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 pub use reqwest::Method;
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, LOCATION, RETRY_AFTER};
 use reqwest::{StatusCode, redirect};
 use serde_json::Value;
+use tachyon_core::net::is_public_addr;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use url::{Host, Url};
 
 /// Flattened into every client command. The key has no flag: it comes from `TACHYON_API_KEY`
@@ -78,6 +80,123 @@ pub fn is_loopback(url: &Url) -> bool {
     }
 }
 
+/// Looks up the addresses a name points at; a fake in tests.
+pub trait Resolver {
+    fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> impl Future<Output = std::io::Result<Vec<SocketAddr>>> + Send;
+}
+
+/// The system's resolver.
+pub struct SystemResolver;
+
+impl Resolver for SystemResolver {
+    async fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        Ok(tokio::net::lookup_host((host, port)).await?.collect())
+    }
+}
+
+/// Where a download may follow a redirect to, and every address its connection is pinned to.
+pub struct Target {
+    pub url: Url,
+    pub addrs: Vec<SocketAddr>,
+}
+
+/// Judges one `Location` a download was redirected to (D14). A loopback server may send it to a
+/// loopback IP literal or `localhost`, `http` included, since that's the user's own machine;
+/// every other target must be `https` and every address it is or resolves to must be public.
+/// `localhost` and `*.localhost` (any case, trailing dot too) are never sent to `resolver`: from
+/// any other server they're refused. No setting relaxes this.
+pub async fn redirect_target(
+    server: &Url,
+    location: &str,
+    resolver: &impl Resolver,
+) -> Result<Target, String> {
+    if location.len() > 2048 {
+        return Err("its address is over 2048 bytes".into());
+    }
+    let url = Url::parse(location).map_err(|_| "it isn't an absolute address".to_owned())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("its address carries a user name or password".into());
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or("its address has no port")?;
+    let pin = |ip: IpAddr| SocketAddr::new(ip.to_canonical(), port);
+    if is_loopback(server) && matches!(url.scheme(), "http" | "https") {
+        let local = match url.host() {
+            Some(Host::Domain("localhost")) => vec![
+                pin(Ipv4Addr::LOCALHOST.into()),
+                pin(Ipv6Addr::LOCALHOST.into()),
+            ],
+            Some(Host::Ipv4(ip)) => vec![pin(ip.into())],
+            Some(Host::Ipv6(ip)) => vec![pin(ip.into())],
+            _ => vec![],
+        };
+        if !local.is_empty() && local.iter().all(|a| a.ip().is_loopback()) {
+            return Ok(Target { url, addrs: local });
+        }
+    }
+    if url.scheme() != "https" {
+        return Err("it isn't https".into());
+    }
+    let addrs: Vec<SocketAddr> = match url.host() {
+        Some(Host::Ipv4(ip)) => vec![pin(ip.into())],
+        Some(Host::Ipv6(ip)) => vec![pin(ip.into())],
+        Some(Host::Domain(name)) if is_localhost(name) => {
+            return Err("it points at this machine".into());
+        }
+        Some(Host::Domain(name)) => resolver
+            .resolve(name, port)
+            .await
+            .map_err(|e| format!("its host didn't resolve: {e}"))?
+            .into_iter()
+            .map(|a| pin(a.ip()))
+            .collect(),
+        None => vec![],
+    };
+    if addrs.is_empty() {
+        return Err("its host has no address".into());
+    }
+    if let Some(a) = addrs.iter().find(|a| !public_target(a.ip())) {
+        return Err(format!("{} isn't a public address", a.ip()));
+    }
+    Ok(Target { url, addrs })
+}
+
+/// `localhost` or a name under it, which resolvers answer with this machine (RFC 6761).
+fn is_localhost(name: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name == "localhost" || name.ends_with(".localhost")
+}
+
+/// D14's address rule, for a canonical address: IPv4 by the server's fetch rule plus 6to4
+/// relays; NAT64 (`64:ff9b::/96`) by its IPv4, checked first as it lies outside the allow-list;
+/// other IPv6 only inside global unicast, minus Teredo and special-purpose, documentation and
+/// 6to4 space.
+fn public_target(ip: IpAddr) -> bool {
+    let v4 = |ip: Ipv4Addr| is_public_addr(ip.into()) && ip.octets()[..3] != [192, 88, 99];
+    let v6 = u128::from(match ip {
+        IpAddr::V4(ip) => return v4(ip),
+        IpAddr::V6(ip) => ip,
+    });
+    let within = |net: u128, len: u32| v6 >> (128 - len) == net >> (128 - len);
+    if within(0x0064_ff9b << 96, 96) {
+        return v4(Ipv4Addr::from(v6 as u32));
+    }
+    within(0x2000 << 112, 3)
+        && ![
+            (0x2001 << 112, 23),
+            (0x2001_0db8 << 96, 32),
+            (0x2002 << 112, 16),
+            (0x3fff << 112, 20),
+        ]
+        .iter()
+        .any(|&(net, len)| within(net, len))
+}
+
 /// An API URL under the server's base path. `path` has no leading `/`, as in `api/access`.
 /// Refuses anything that would land on another origin or outside the base path (checked after
 /// `..`, `%2e%2e` and `\` are normalised), since the key goes wherever this points and the rest
@@ -143,8 +262,11 @@ pub struct Client {
     /// Uploads and downloads: no total, 60 s idle.
     #[allow(dead_code)] // read by `request`, which image uploads (step 10) call
     long: reqwest::Client,
-    /// For a download's first request, which a later step sends without the default header,
-    /// and to hide the key in a server's words.
+    /// Downloads (spec D10): no default headers, so the key goes only where it's set.
+    fetch: reqwest::Client,
+    /// The key's header, for a download's first request.
+    auth: HeaderValue,
+    /// To hide the key in a server's words.
     key: String,
 }
 
@@ -168,6 +290,23 @@ pub enum Failure {
     TooBig,
 }
 
+/// Why a download failed.
+#[derive(Debug)]
+pub enum Lost {
+    /// The server is unreachable or refused the key: the run stops.
+    Stop(Fatal),
+    /// This file failed; the rest go on.
+    File(String),
+    /// The server sent more than the cap.
+    TooBig,
+}
+
+impl From<String> for Lost {
+    fn from(why: String) -> Self {
+        Lost::File(why)
+    }
+}
+
 /// The most of a server's words an error line quotes.
 const QUOTED: usize = 1024;
 
@@ -180,10 +319,11 @@ pub fn connect(base: Url, key: &str) -> Result<Client, Fatal> {
     let mut auth = HeaderValue::from_str(&format!("Bearer {key}"))
         .map_err(|_| Fatal("TACHYON_API_KEY has characters a request header can't carry".into()))?;
     auth.set_sensitive(true);
-    let headers = HeaderMap::from_iter([(AUTHORIZATION, auth)]);
-    let build = |timeouts: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder| {
+    let headers = HeaderMap::from_iter([(AUTHORIZATION, auth.clone())]);
+    let build = |headers: HeaderMap,
+                 timeouts: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder| {
         let mut b = reqwest::Client::builder()
-            .default_headers(headers.clone())
+            .default_headers(headers)
             .redirect(redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10));
         if loopback {
@@ -199,8 +339,12 @@ pub fn connect(base: Url, key: &str) -> Result<Client, Fatal> {
             .map_err(|e| Fatal(format!("couldn't set up the HTTP client: {e}")))
     };
     Ok(Client {
-        api: build(|b| b.timeout(Duration::from_secs(120)))?,
-        long: build(|b| b.read_timeout(Duration::from_secs(60)))?,
+        api: build(headers.clone(), |b| b.timeout(Duration::from_secs(120)))?,
+        long: build(headers, |b| b.read_timeout(Duration::from_secs(60)))?,
+        fetch: build(HeaderMap::new(), |b| {
+            b.read_timeout(Duration::from_secs(60))
+        })?,
+        auth,
         base,
         loopback,
         key: key.to_owned(),
@@ -282,20 +426,50 @@ impl Client {
         let url = api_url(&self.base, path).map_err(Failure::Stopped)?;
         // Spec D15: only a GET is ever resent.
         let get = method == Method::GET;
+        let req = || {
+            let req = self.api.request(method.clone(), url.clone());
+            match body {
+                Some(body) => req.json(body),
+                None => req,
+            }
+        };
+        let res = self.send(get, req).await.map_err(Failure::Stopped)?;
+        let status = res.status();
+        let bytes = self.capped(res).await?;
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        };
+        if status.is_success() {
+            Ok(body)
+        } else {
+            Err(Failure::Status {
+                status: status.as_u16(),
+                body,
+            })
+        }
+    }
+
+    /// Sends what `req` builds. A GET (`get`) is sent again twice on connect errors and
+    /// 502/503/504, and once after a 429, waiting out `Retry-After`; the server still
+    /// unreachable after that stops the run.
+    async fn send(
+        &self,
+        get: bool,
+        req: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, Fatal> {
         let (mut retries, mut waited) = (0, false);
         loop {
-            let mut req = self.api.request(method.clone(), url.clone());
-            if let Some(body) = body {
-                req = req.json(body);
-            }
-            let res = match req.send().await {
+            let res = match req().send().await {
                 Ok(res) => res,
                 Err(e) if get && e.is_connect() && retries < 2 => {
                     retries += 1;
                     tokio::time::sleep(RETRY_PAUSE).await;
                     continue;
                 }
-                Err(e) => return Err(Failure::Stopped(self.unreachable(&e))),
+                Err(e) => return Err(self.unreachable(&e)),
             };
             let status = res.status();
             if get && matches!(status.as_u16(), 502..=504) && retries < 2 {
@@ -309,21 +483,7 @@ impl Client {
                 tokio::time::sleep(retry_after(res.headers(), Duration::from_secs(1))).await;
                 continue;
             }
-            let bytes = self.capped(res).await?;
-            let body = if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes)
-                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
-            };
-            return if status.is_success() {
-                Ok(body)
-            } else {
-                Err(Failure::Status {
-                    status: status.as_u16(),
-                    body,
-                })
-            };
+            return Ok(res);
         }
     }
 
@@ -351,6 +511,90 @@ impl Client {
         }
     }
 
+    /// Streams the file at `path` (spec D10, D14) into `to`, flushed: its SHA-256 in hex.
+    /// The key goes on this request only, which is retried as any GET (spec D15); the server
+    /// unreachable or refusing the key stops the run. A 302 is followed once, to a target
+    /// [`redirect_target`] allows, on a connection pinned to its addresses, with no key and
+    /// no cookie; any other 3xx, or a second one, fails the file. Past `cap` bytes it stops,
+    /// and the caller deletes what `to` got. No total time limit: 60 s without a byte fails it.
+    pub async fn download(
+        &self,
+        path: &str,
+        cap: u64,
+        to: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<String, Lost> {
+        let url = api_url(&self.base, path).map_err(Lost::Stop)?;
+        let req = || (self.fetch.get(url.clone())).header(AUTHORIZATION, self.auth.clone());
+        let res = self.send(true, req).await.map_err(Lost::Stop)?;
+        if res.status() == StatusCode::UNAUTHORIZED {
+            return Err(Lost::Stop(Fatal(format!(
+                "{} refused the key (401); check TACHYON_API_KEY",
+                server_name(&self.base)
+            ))));
+        }
+        let res = self.followed(res, path).await?;
+        save(res, cap, to).await
+    }
+
+    /// The file route's answer `res` to `path`, or the bucket's where it redirected once.
+    async fn followed(
+        &self,
+        res: reqwest::Response,
+        path: &str,
+    ) -> Result<reqwest::Response, String> {
+        let route = path.split('?').next().unwrap_or_default();
+        let status = res.status();
+        if status == StatusCode::FOUND {
+            let Some(location) = res.headers().get(LOCATION) else {
+                return Err("the server sent a redirect with no Location; refused".into());
+            };
+            let location = String::from_utf8_lossy(location.as_bytes()).into_owned();
+            // Only scheme, host and port: the rest of a presigned link is a working credential.
+            let refused = |_| {
+                let u = Url::parse(&location).ok();
+                let Some((u, host)) = u.as_ref().and_then(|u| Some((u, u.host()?))) else {
+                    return "the server sent the download to an address it can't read; refused"
+                        .to_owned();
+                };
+                let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+                let at = self.their_words(&format!("{}://{host}{port}/…", u.scheme()));
+                format!("the server sent the download elsewhere ({at}); refused")
+            };
+            let target =
+                (redirect_target(&self.base, &location, &SystemResolver).await).map_err(refused)?;
+            let res = (pinned(&target)?.get(target.url).send().await).map_err(|e| {
+                format!("the download link failed: {}", innermost(&e.without_url()))
+            })?;
+            match res.status() {
+                s if s.is_redirection() => {
+                    Err("the download link sent it elsewhere again; not followed".into())
+                }
+                s if !s.is_success() => Err(format!("the download link answered {}", s.as_u16())),
+                _ => Ok(res),
+            }
+        } else if status.is_redirection() {
+            Err(format!(
+                "GET /{route} answered {}; only a 302 is followed",
+                status.as_u16()
+            ))
+        } else if !status.is_success() {
+            let body = self.capped(res).await.unwrap_or_default();
+            let body = serde_json::from_slice(&body)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+            let why = (body["detail"].as_str().or(body["title"].as_str()))
+                .or(body.as_str())
+                .filter(|w| !w.is_empty());
+            Err(format!(
+                "GET /{route} answered {}{}",
+                status.as_u16(),
+                why.map(|w| format!(": {}", self.their_words(w)))
+                    .unwrap_or_default()
+            ))
+        } else {
+            Ok(res)
+        }
+    }
+
     /// "couldn't reach <server>: <reason>", the reason being the innermost cause.
     fn unreachable(&self, e: &reqwest::Error) -> Fatal {
         Fatal(format!(
@@ -359,6 +603,50 @@ impl Client {
             innermost(e)
         ))
     }
+}
+
+/// A client for one download link: pinned to `target`'s checked addresses, so no DNS answer
+/// can move it, with no key, no cookie and no redirects. A loopback target bypasses any
+/// proxy, which would otherwise reach it from elsewhere.
+// shortcut: one reqwest client per redirected download; cache by host+addrs if large sites
+// make it slow
+fn pinned(target: &Target) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .redirect(redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60));
+    // An IP literal is connected to as it is: `redirect_target` judged that address.
+    if let Some(Host::Domain(name)) = target.url.host() {
+        b = b.resolve_to_addrs(name, &target.addrs);
+    }
+    if target.addrs.iter().all(|a| a.ip().is_loopback()) {
+        b = b.no_proxy();
+    }
+    b.build()
+        .map_err(|e| format!("couldn't set up the HTTP client: {e}"))
+}
+
+/// Writes `res`'s body to `to`, hashing it: past `cap` bytes, it stops.
+async fn save(
+    mut res: reqwest::Response,
+    cap: u64,
+    to: &mut (impl AsyncWrite + Unpin),
+) -> Result<String, Lost> {
+    let mut hash = tachyon_media::Hasher::default();
+    let mut got = 0u64;
+    let wrote = |e: std::io::Error| format!("couldn't write it: {e}");
+    let stopped =
+        |e: reqwest::Error| format!("the download stopped: {}", innermost(&e.without_url()));
+    while let Some(chunk) = res.chunk().await.map_err(stopped)? {
+        got += chunk.len() as u64;
+        if got > cap {
+            return Err(Lost::TooBig);
+        }
+        hash.update(&chunk);
+        to.write_all(&chunk).await.map_err(wrote)?;
+    }
+    to.flush().await.map_err(wrote)?;
+    Ok(hash.finish())
 }
 
 /// The innermost cause of `e`, which names what went wrong without reqwest's wrapping.
@@ -707,6 +995,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_download_from_an_unreachable_server_stops_the_run() {
+        // A port nothing listens on any more.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let c = client(server_url(&format!("http://127.0.0.1:{port}")).unwrap());
+        let mut sink = Vec::new();
+        match c.download("api/media/file/card.png", 10, &mut sink).await {
+            Err(Lost::Stop(Fatal(why))) => {
+                assert!(
+                    why.starts_with(&format!("couldn't reach http://127.0.0.1:{port}: ")),
+                    "{why}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(sink.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_reply_cut_off_says_the_server_stopped_answering() {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -871,6 +1180,212 @@ mod tests {
             client(base).get_json("api/x").await,
             Err(Failure::TooBig)
         ));
+    }
+
+    /// Names the redirect tests resolve; anything else, `localhost` included, must never reach it.
+    struct FakeDns;
+
+    impl Resolver for FakeDns {
+        async fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+            let ips: &[&str] = match host {
+                "cdn.example" => &["93.184.216.34", "2606:2800:220:1::1"],
+                "intranet.example" => &["10.0.0.1"],
+                "mixed.example" => &["93.184.216.34", "192.168.1.1"],
+                "empty.example" => &[],
+                "broken.example" => return Err(std::io::ErrorKind::NotFound.into()),
+                other => panic!("{other} was sent to the resolver"),
+            };
+            Ok(ips
+                .iter()
+                .map(|ip| SocketAddr::new(ip.parse().unwrap(), port))
+                .collect())
+        }
+    }
+
+    async fn follows(server: &str, location: &str) -> bool {
+        let server = server_url(server).unwrap();
+        redirect_target(&server, location, &FakeDns).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn redirect_target_table() {
+        let remote = "https://cms.example.com";
+        let long = format!("https://cdn.example/{}", "a".repeat(2049 - 20));
+        assert_eq!(long.len(), 2049);
+        let rows: &[(&str, &str, bool)] = &[
+            (remote, "https://cdn.example", true),
+            (remote, "http://cdn.example", false),
+            (remote, "https://[::ffff:169.254.169.254]/", false),
+            (remote, "https://[::ffff:10.0.0.5]/", false),
+            (remote, "https://[64:ff9b::a00:1]/", false),
+            (remote, "https://[2002:a00:1::]/", false),
+            (remote, "https://0.0.0.1/", false),
+            (remote, "https://224.0.0.1/", false),
+            (remote, "https://2130706433/", false),
+            (remote, "https://[64:ff9b:1::a00:1]/", false),
+            (remote, "https://[2001::1]/", false),
+            (remote, "https://[2001:db8::1]/", false),
+            (remote, "https://[100::1]/", false),
+            (remote, "https://[3fff::1]/", false),
+            (remote, "https://203.0.113.5/", false),
+            (remote, "https://192.88.99.1/", false),
+            (remote, "https://[2600::1]/", true),
+            (remote, "https://[64:ff9b::808:808]/", true),
+            (remote, "https://intranet.example/", false),
+            (remote, "https://mixed.example/", false),
+            (remote, "https://empty.example/", false),
+            (remote, "https://broken.example/", false),
+            (remote, "https://localhost/", false),
+            (remote, "https://foo.localhost./", false),
+            (remote, "https://LocalHost./", false),
+            (remote, "https://0x7f.1/", false),
+            (remote, "https://10.0.0.1./", false),
+            (remote, "https://[::a00:1]/", false),
+            // Teredo carrying 8.8.8.8 as server and client.
+            (remote, "https://[2001:0:808:808::f7f7:f7f7]/", false),
+            (remote, "https://user:pass@cdn.example/", false),
+            (remote, "/files/card.png", false),
+            (remote, &long, false),
+            ("http://127.0.0.1:3000", "http://127.0.0.1:9000/", true),
+            ("http://127.0.0.1:3000", "http://localhost:9000/", true),
+            (
+                "http://127.0.0.1:3000",
+                "http://[::ffff:127.0.0.1]:9000/",
+                true,
+            ),
+            ("http://127.0.0.1:3000", "https://cdn.example", true),
+            ("http://127.0.0.1:3000", "https://169.254.169.254/", false),
+            ("http://127.0.0.1:3000", "http://cdn.example", false),
+        ];
+        for (server, location, ok) in rows {
+            assert_eq!(
+                follows(server, location).await,
+                *ok,
+                "{server} -> {location}"
+            );
+        }
+        // Every checked address comes back, for the download to pin.
+        let server = server_url(remote).unwrap();
+        let t = redirect_target(&server, "https://cdn.example/a.png", &FakeDns)
+            .await
+            .unwrap();
+        assert_eq!(t.url.as_str(), "https://cdn.example/a.png");
+        assert_eq!(
+            t.addrs,
+            ["93.184.216.34:443", "[2606:2800:220:1::1]:443"].map(|a| a.parse().unwrap())
+        );
+    }
+
+    /// The allowed set, written out from D14 independently of the code: IPv4 outside every listed
+    /// range; IPv6 as its mapped or NAT64 IPv4, else inside 2000::/3 minus four ranges.
+    fn d14_allows(ip: IpAddr) -> bool {
+        fn within(addr: u128, cidr: &str) -> bool {
+            let (net, len) = cidr.split_once('/').unwrap();
+            let len: u32 = len.parse().unwrap();
+            let (net, bits) = match net.parse::<IpAddr>().unwrap() {
+                IpAddr::V4(n) => (u128::from(u32::from(n)), 32),
+                IpAddr::V6(n) => (u128::from(n), 128),
+            };
+            len == 0 || addr >> (bits - len) == net >> (bits - len)
+        }
+        const V4: &[&str] = &[
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "168.63.129.16/32",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.0.0.0/24",
+            "192.0.2.0/24",
+            "192.88.99.0/24",
+            "192.168.0.0/16",
+            "198.18.0.0/15",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
+        ];
+        let v4 = |a: u32| !V4.iter().any(|c| within(u128::from(a), c));
+        match ip {
+            IpAddr::V4(a) => v4(u32::from(a)),
+            IpAddr::V6(a) => {
+                let a = u128::from(a);
+                if within(a, "::ffff:0:0/96") || within(a, "64:ff9b::/96") {
+                    return v4(a as u32);
+                }
+                within(a, "2000::/3")
+                    && !["2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"]
+                        .iter()
+                        .any(|c| within(a, c))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_target_sweep() {
+        let mut state: u64 = 0x0bad_c0de_dead_beef;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Prefixes a uniform draw would almost never hit.
+        const V6: &[u128] = &[
+            0,
+            0xffff << 32,
+            0x0064_ff9b << 96,
+            0x0064_ff9b_0001 << 80,
+            0x0100 << 112,
+            0x2001 << 112,
+            0x2001_0db8 << 96,
+            0x2002 << 112,
+            0x2600 << 112,
+            0x3fff << 112,
+            0xfc00 << 112,
+            0xfe80 << 112,
+            0xff02 << 112,
+        ];
+        let server = server_url("https://cms.example.com").unwrap();
+        let (mut accepted, mut refused) = (0, 0);
+        for _ in 0..50_000 {
+            let r = next();
+            let ip = match r % 3 {
+                0 => IpAddr::V4(Ipv4Addr::from((r >> 32) as u32)),
+                1 => IpAddr::V6(Ipv6Addr::from(
+                    (u128::from(next()) << 64) | u128::from(next()),
+                )),
+                _ => {
+                    let prefix = V6[(r >> 8) as usize % V6.len()];
+                    let tail = if r & 0x10 == 0 {
+                        u128::from(next() as u32)
+                    } else {
+                        (u128::from(next()) << 64 | u128::from(next())) >> 16
+                    };
+                    IpAddr::V6(Ipv6Addr::from(prefix | tail))
+                }
+            };
+            let location = match ip {
+                IpAddr::V4(a) => format!("https://{a}/"),
+                IpAddr::V6(a) => format!("https://[{a}]/"),
+            };
+            match redirect_target(&server, &location, &FakeDns).await {
+                Ok(t) => {
+                    accepted += 1;
+                    assert!(d14_allows(ip), "{location} was accepted");
+                    assert!(t.addrs.iter().all(|a| d14_allows(a.ip())), "{location}");
+                }
+                Err(_) => {
+                    refused += 1;
+                    assert!(!d14_allows(ip), "{location} was refused");
+                }
+            }
+        }
+        assert!(
+            accepted > 10_000 && refused > 10_000,
+            "{accepted} {refused}"
+        );
     }
 
     #[test]

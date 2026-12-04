@@ -17,10 +17,12 @@ use uuid::Uuid;
 
 use super::files::{self, Entry};
 use super::out::shown;
-use super::paths::{Claims, collection_dir, doc_name};
+use super::paths::{Claims, collection_dir, doc_name, upload_by_id, upload_name};
 use super::push::{Why, encode, failed, read_document};
 use super::{Remote, Site, as_id, draft_param, load_site};
-use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal};
+use crate::client::{self, Client, ClientArgs, Exit, Failure, Fatal, Lost};
+
+mod markdown;
 
 /// `tachyon content pull`.
 #[derive(clap::Args)]
@@ -29,10 +31,10 @@ pub struct PullArgs {
     pub dir: PathBuf,
     #[command(flatten)]
     pub client: ClientArgs,
-    /// Write Markdown where nothing would be lost. Not available yet.
+    /// Write a document as Markdown where push would read every field of it back.
     #[arg(long)]
     pub markdown: bool,
-    /// Download upload collections' files. Not available yet.
+    /// Download upload collections' files, each beside a JSON sidecar of its fields.
     #[arg(long)]
     pub files: bool,
     /// Pull only this collection or global. Repeat for more.
@@ -53,6 +55,8 @@ const PAGE: usize = 100;
 /// it, both passes and any copy together: past it the collection fails, so a server can't
 /// make pull hold much more than this.
 const BUDGET: usize = 512 << 20;
+/// The most a downloaded file may be (spec D14).
+const MAX_FILE: u64 = 1 << 30;
 /// What a parsed JSON value costs beyond its text: a `serde_json::Value` is 32 bytes, so
 /// `0,` on the wire (2 bytes) takes 16 times that once parsed.
 const NODE: usize = 32;
@@ -120,6 +124,10 @@ impl<'a> Run<'a> {
         let mut sidecar = path.clone().into_os_string();
         sidecar.push(".json");
         if upload && fs::symlink_metadata(sidecar).is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        // `x.json` beside the upload `x` is its sidecar, never a document (spec M4).
+        if upload && other == "json" && fs::symlink_metadata(path.with_extension("")).is_ok() {
             return;
         }
         let collection = rel.iter().next().and_then(|c| c.to_str()).unwrap_or("");
@@ -236,7 +244,20 @@ impl<'a> Run<'a> {
     /// Writes document `id`'s `bytes` at `rel`, claimed first and recorded after (spec
     /// I3), then settles its twin.
     fn save(&mut self, site: &Site, rel: &Path, id: Uuid, upload: bool, bytes: &[u8]) {
-        match write_file(self.dir, rel, bytes) {
+        let written = write_file(self.dir, rel, bytes);
+        self.record(site, rel, id, upload, written);
+    }
+
+    /// Records the write of document `id` at `rel`, which `written` says how it went.
+    fn record(
+        &mut self,
+        site: &Site,
+        rel: &Path,
+        id: Uuid,
+        upload: bool,
+        written: Result<Metadata, String>,
+    ) {
+        match written {
             Ok(meta) => {
                 self.claims.wrote(&meta);
                 self.written += 1;
@@ -261,13 +282,6 @@ impl<'a> Run<'a> {
 }
 
 async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
-    for (on, flag) in [(args.markdown, "--markdown"), (args.files, "--files")] {
-        if on {
-            return Err(Fatal(format!(
-                "`{flag}` isn't available yet; pull writes JSON for now"
-            )));
-        }
-    }
     let key = std::env::var("TACHYON_API_KEY").ok();
     let (server, key) = client::key_and_server(&args.client, key)?;
     let client = client::connect(server, &key)?;
@@ -305,6 +319,8 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         .map_err(|e| Fatal(format!("couldn't make {}: {e}", args.dir.display())))?;
 
     let mut run = Run::new(&args.dir);
+    // What the documents pulled as Markdown link to, asked for once a run.
+    let mut known = markdown::Known::default();
     // The folders listed whole, for leftovers.
     let mut pulled = Vec::new();
     for slug in collections {
@@ -313,9 +329,11 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             eprintln!("! {}: that name can't be a folder; not pulled", shown(slug));
             continue;
         };
-        if r.schema.upload.is_some() {
+        // Its documents are files: a sidecar alone would push back as a document with
+        // no file.
+        if r.schema.upload.is_some() && !args.files {
             eprintln!(
-                "! {}: upload collections are pulled with --files, which isn't available yet",
+                "! {}: an upload collection; pull it with --files",
                 shown(slug)
             );
             continue;
@@ -334,6 +352,22 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         };
         sweep(&args.dir.join(folder));
         let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
+        // `users` is JSON only (spec D10): push refuses it whatever its form.
+        let markdown = args.markdown && slug != "users" && markdown::takes_markdown(&r.schema);
+        if markdown {
+            let wanted = markdown::wanted(&r.schema, docs.iter().map(|(d, _)| d));
+            known.lookup(&client, &site, wanted).await?;
+        }
+        // Where documents may share a filename, a download names its document (spec N1):
+        // the schema scopes filenames, or two listed documents share one.
+        let compound =
+            (r.schema.upload.as_ref()).is_some_and(|u| u.filename_compound_index.is_some());
+        let mut seen = HashSet::new();
+        let shared: HashSet<String> = (docs.iter())
+            .filter_map(|(d, _)| d.get("filename")?.as_str())
+            .filter(|n| !seen.insert(*n))
+            .map(str::to_owned)
+            .collect();
         for (draft, published) in docs {
             let Some(id) = draft.get("id").and_then(Value::as_str).and_then(as_id) else {
                 run.fail(&format!("{slug}: the server sent a document without an id"));
@@ -343,14 +377,42 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                 run.fail(&format!("{slug}: the server sent {id} twice"));
                 continue;
             }
+            if r.schema.upload.is_some() {
+                let file = File {
+                    folder,
+                    draft: &draft,
+                    published: published.as_ref(),
+                    id,
+                    by_id: compound
+                        || (draft.get("filename").and_then(Value::as_str))
+                            .is_some_and(|n| shared.contains(n)),
+                };
+                pull_file(&mut run, &client, &site, r, slug, file).await?;
+                continue;
+            }
             let name = slug_field
                 .and_then(|f| draft.get(f))
                 .and_then(Value::as_str);
-            let file = doc_name(name, id, "json");
+            // The whole-file check reads it as named by its slug; by id, it reads the same,
+            // since the file holds its slug field.
+            let as_md = |rel: &Path| {
+                let p = published.as_ref();
+                markdown::to_markdown_file(&site, slug, rel, &r.schema, &draft, p, id, &known)
+            };
+            let md = match markdown {
+                true => as_md(&Path::new(folder).join(doc_name(name, id, "md"))),
+                false => None,
+            };
+            let ext = if matches!(md, Some(Ok(_))) {
+                "md"
+            } else {
+                "json"
+            };
+            let file = doc_name(name, id, ext);
             let mut rel = Path::new(folder).join(&file);
             // A slug that can't be a file name is saved by id, and listed (spec D14).
             // The slug is the server's words: quoted with the key hidden, and cut.
-            if let Some(name) = name.filter(|n| file != format!("{n}.json")) {
+            if let Some(name) = name.filter(|n| file != format!("{n}.{ext}")) {
                 let why = match name {
                     "" => "its slug is empty".to_owned(),
                     name => format!("its slug {} can't be a file name", client.their_words(name)),
@@ -361,7 +423,7 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             if !run.claims.take(run.dir, &rel) {
                 // Only a slug names a file other than by id, and the id wasn't written
                 // yet: taken by id, it came twice.
-                let by_id = Path::new(folder).join(format!("{id}.json"));
+                let by_id = Path::new(folder).join(format!("{id}.{ext}"));
                 let took = match name {
                     Some(name) if rel != by_id && run.claims.take(run.dir, &by_id) => name,
                     _ => {
@@ -378,13 +440,16 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                     ))
                 );
             }
-            run.save(
-                &site,
-                &rel,
-                id,
-                r.schema.upload.is_some(),
-                to_json(&r.schema, &draft, published.as_ref(), id).as_bytes(),
-            );
+            let bytes = match md {
+                Some(Ok(text)) => text,
+                lost => {
+                    if let Some(Err(why)) = lost {
+                        lost_markdown(&client, &rel, &why);
+                    }
+                    to_json(&r.schema, &draft, published.as_ref(), id)
+                }
+            };
+            run.save(&site, &rel, id, false, bytes.as_bytes());
         }
         pulled.push(folder.to_owned());
     }
@@ -423,18 +488,36 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             );
             continue;
         };
-        let rel = Path::new("globals").join(format!("{name}.json"));
+        let md = match args.markdown && markdown::takes_markdown(&r.schema) {
+            true => {
+                let wanted = markdown::wanted(&r.schema, std::iter::once(&draft));
+                known.lookup(&client, &site, wanted).await?;
+                let rel = Path::new("globals").join(format!("{name}.md"));
+                let p = published.as_ref();
+                markdown::to_markdown_file(&site, "globals", &rel, &r.schema, &draft, p, id, &known)
+            }
+            false => None,
+        };
+        let ext = if matches!(md, Some(Ok(_))) {
+            "md"
+        } else {
+            "json"
+        };
+        let rel = Path::new("globals").join(format!("{name}.{ext}"));
         if !run.claims.take(run.dir, &rel) {
             run.fail(&format!("{}: already written by this run", rel.display()));
             continue;
         }
-        run.save(
-            &site,
-            &rel,
-            id,
-            false,
-            to_json(&r.schema, &draft, published.as_ref(), id).as_bytes(),
-        );
+        let bytes = match md {
+            Some(Ok(text)) => text,
+            lost => {
+                if let Some(Err(why)) = lost {
+                    lost_markdown(&client, &rel, &why);
+                }
+                to_json(&r.schema, &draft, published.as_ref(), id)
+            }
+        };
+        run.save(&site, &rel, id, false, bytes.as_bytes());
     }
 
     run.twins_left();
@@ -463,6 +546,214 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
 
     println!("{}", run.summary());
     Ok(run.exit())
+}
+
+/// The line of a document written as JSON at `rel` since Markdown would lose `why` (spec
+/// M13): the server's words, as `why` may quote them.
+fn lost_markdown(client: &Client, rel: &Path, why: &str) {
+    let why = format!(
+        "{}: written as JSON; Markdown would lose {}",
+        rel.display(),
+        client.their_words(why)
+    );
+    eprintln!("! {}", shown(&why));
+}
+
+/// One upload document to pull with its file.
+struct File<'a> {
+    folder: &'a str,
+    draft: &'a Map<String, Value>,
+    published: Option<&'a Map<String, Value>>,
+    id: Uuid,
+    /// The download names the document: its filename may not pick it alone (spec N1).
+    by_id: bool,
+}
+
+/// Downloads upload document `f`'s file into its folder, then writes its sidecar (spec D10,
+/// M4). A download that fails leaves nothing behind, and fails the document.
+async fn pull_file(
+    run: &mut Run<'_>,
+    client: &Client,
+    site: &Site,
+    r: &Remote,
+    slug: &str,
+    f: File<'_>,
+) -> Result<(), Fatal> {
+    let (folder, id) = (Path::new(f.folder), f.id);
+    let Some(filename) = f.draft.get("filename").and_then(Value::as_str) else {
+        run.fail(&format!("{slug}: the server sent {id} without a filename"));
+        return Ok(());
+    };
+    let mut name = upload_name(filename, id);
+    if name != filename {
+        let why = format!(
+            "{}: its filename {} can't be a file name; saved by id",
+            folder.join(&name).display(),
+            client.their_words(filename)
+        );
+        eprintln!("! {}", shown(&why));
+    }
+    let sidecar = |name: &str| folder.join(format!("{name}.json"));
+    // The file and its sidecar, both: an upload named `a.png.json` would be another's
+    // sidecar (spec D10).
+    let mut take = |name: &str| {
+        let pair = [&folder.join(name), &sidecar(name)];
+        run.claims.take_all(run.dir, &pair.map(PathBuf::as_path))
+    };
+    if !take(&name) {
+        let by = upload_by_id(filename, id);
+        if by == name || !take(&by) {
+            run.fail(&format!("{slug}: the server sent {id} twice"));
+            return Ok(());
+        }
+        name = by;
+        let why = format!(
+            "{}: another document already took {}",
+            folder.join(&name).display(),
+            client.their_words(filename)
+        );
+        eprintln!("! {}", shown(&why));
+    }
+    let rel = folder.join(&name);
+    // The draft's file is the one pulled (spec P5).
+    let differs = |p: &Map<String, Value>| {
+        ["filename", "storedSha256"]
+            .iter()
+            .any(|k| p.get(*k) != f.draft.get(*k))
+    };
+    if f.published.is_some_and(differs) {
+        let why = format!(
+            "{}: its published file differs from the draft's and isn't pulled; _published \
+             can't restore it on another server",
+            rel.display()
+        );
+        eprintln!("! {}", shown(&why));
+    }
+    let filesize = f.draft.get("filesize").and_then(Value::as_u64);
+    if filesize.is_some_and(|n| n > MAX_FILE) {
+        run.lost.insert(id);
+        run.fail(&format!(
+            "{}: its file is over 1 GiB, more than pull downloads",
+            rel.display()
+        ));
+        return Ok(());
+    }
+    let Ok(seg) = client::segment(filename) else {
+        run.lost.insert(id);
+        run.fail(&format!(
+            "{}: its filename can't be part of a path",
+            rel.display()
+        ));
+        return Ok(());
+    };
+    let mut query = Vec::new();
+    if r.drafts {
+        query.push("draft=true".to_owned());
+    }
+    if f.by_id {
+        query.push(format!("id={id}"));
+    }
+    let mut path = format!("api/{slug}/file/{}", escaped(seg));
+    if !query.is_empty() {
+        path = format!("{path}?{}", query.join("&"));
+    }
+    let hash = f.draft.get("storedSha256").and_then(Value::as_str);
+    let side = sidecar(&name);
+    let json = to_json(&r.schema, f.draft, f.published, id);
+    let paths = (rel.as_path(), side.as_path());
+    match fetch(
+        run.dir,
+        paths,
+        json.as_bytes(),
+        client,
+        &path,
+        filesize,
+        hash,
+    )
+    .await
+    {
+        Ok((file, sidecar)) => {
+            run.claims.wrote(&file);
+            println!("+ {}", shown(&rel.to_string_lossy()));
+            run.record(site, &side, id, true, sidecar);
+        }
+        Err(Why::Stop(f)) => return Err(f),
+        Err(Why::File(why)) => {
+            run.lost.insert(id);
+            run.fail(&why);
+        }
+    }
+    Ok(())
+}
+
+/// Downloads `path` to `rel` under `dir` through a temp file, as [`write_file`] writes, and
+/// writes `json` as its sidecar `side`. The file is renamed into place only when every byte
+/// came, exactly `filesize` of them (at most 1 GiB without one), they hash to `hash` where
+/// the document gives one (spec s5), and the sidecar is ready beside it: a new file never
+/// sits beside an old sidecar describing other bytes. Returns the file's metadata and how
+/// the sidecar went.
+async fn fetch(
+    dir: &Path,
+    (rel, side): (&Path, &Path),
+    json: &[u8],
+    client: &Client,
+    path: &str,
+    filesize: Option<u64>,
+    hash: Option<&str>,
+) -> Result<(Metadata, Result<Metadata, String>), Why> {
+    let at = |p: &Path, why: String| Why::File(format!("{}: {why}", p.display()));
+    let (temp, file) = Temp::open(dir, rel).map_err(|w| at(rel, w))?;
+    // Both targets checked before a byte is asked for.
+    let (sidecar, mut f) = Temp::open(dir, side).map_err(|w| at(side, w))?;
+    let mut file = tokio::fs::File::from_std(file);
+    let got = match client
+        .download(path, filesize.unwrap_or(MAX_FILE), &mut file)
+        .await
+    {
+        Ok(got) => got,
+        Err(Lost::Stop(f)) => return Err(Why::Stop(f)),
+        Err(Lost::File(why)) => return Err(at(rel, why)),
+        Err(Lost::TooBig) => {
+            let why = match filesize {
+                Some(n) => format!("more than the {n} bytes its document gives as its filesize"),
+                None => "more than 1 GiB".to_owned(),
+            };
+            return Err(at(rel, format!("the server sent {why}")));
+        }
+    };
+    let len = (file.metadata().await)
+        .map_err(|e| at(rel, format!("couldn't read it back: {e}")))?
+        .len();
+    drop(file);
+    if hash.is_some_and(|h| !h.eq_ignore_ascii_case(&got)) {
+        let why = "the server sent a different file than the document describes";
+        return Err(at(rel, why.into()));
+    }
+    // `filesize` is the stored object's length on every upload: with no hash, a body cut
+    // short and cleanly is caught here.
+    if let Some(n) = filesize.filter(|n| *n != len) {
+        let why =
+            format!("the server sent {len} bytes, not the {n} its document gives as its filesize");
+        return Err(at(rel, why));
+    }
+    f.write_all(json)
+        .map_err(|e| at(side, format!("couldn't write it: {e}")))?;
+    let meta = temp.keep().map_err(|w| at(rel, w))?;
+    // shortcut: a crash or a failed rename between these two renames leaves the new file
+    // beside the old sidecar; two files can't move in one rename. Upgrade if it's seen.
+    Ok((meta, sidecar.keep()))
+}
+
+/// `s` as one path segment: every byte but unreserved ones percent-encoded.
+fn escaped(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// Why `schema` can't be written: a field named like a key pull writes itself, which the
@@ -739,24 +1030,10 @@ pub fn to_json(
         top.push(("_status", status.into()));
     }
     let fields = input(schema, draft);
-    // Whole: every field either copy has, nulls included, so a restore leaves nothing of
-    // the draft behind.
-    let whole = published.map(|published| {
-        let theirs = input(schema, published);
-        let names = (schema.data().iter().map(|f| f.name.as_str()))
-            .filter(|n| fields.iter().chain(&theirs).any(|(k, _)| k == n));
-        let value = |of: &[(&str, Value)], n: &str| {
-            let v = of.iter().find(|(k, _)| *k == n);
-            v.map_or(Value::Null, |(_, v)| v.clone())
-        };
-        names
-            .map(|n| (n, value(&theirs, n), value(&fields, n)))
-            .collect::<Vec<_>>()
-    });
+    let whole = published.and_then(|p| published_copy(schema, &fields, p));
     top.extend(fields);
     let mut out = object(&top, "");
-    if let Some(whole) = whole.filter(|w| w.iter().any(|(_, theirs, mine)| theirs != mine)) {
-        let whole: Vec<(&str, Value)> = whole.into_iter().map(|(n, v, _)| (n, v)).collect();
+    if let Some(whole) = whole {
         // `object` ends `\n}`: `_published` goes in before it.
         out.truncate(out.len() - 2);
         out.push_str(&format!(
@@ -765,6 +1042,30 @@ pub fn to_json(
         ));
     }
     out + "\n"
+}
+
+/// `published` as `_published` holds it, or `None` where it has the draft's `fields`. Whole:
+/// every field either copy has, nulls included, so a restore leaves nothing of the draft
+/// behind.
+fn published_copy<'a>(
+    schema: &'a CollectionSchema,
+    fields: &[(&str, Value)],
+    published: &Map<String, Value>,
+) -> Option<Vec<(&'a str, Value)>> {
+    let theirs = input(schema, published);
+    let value = |of: &[(&str, Value)], n: &str| {
+        let v = of.iter().find(|(k, _)| *k == n);
+        v.map_or(Value::Null, |(_, v)| v.clone())
+    };
+    let names = (schema.data().iter().map(|f| f.name.as_str()))
+        .filter(|n| fields.iter().chain(&theirs).any(|(k, _)| k == n));
+    let whole: Vec<_> = names
+        .map(|n| (n, value(&theirs, n), value(fields, n)))
+        .collect();
+    whole
+        .iter()
+        .any(|(_, theirs, mine)| theirs != mine)
+        .then(|| whole.into_iter().map(|(n, v, _)| (n, v)).collect())
 }
 
 /// `entries` as a JSON object in their order, its lines indented by `indent`; it ends
@@ -789,50 +1090,79 @@ fn object(entries: &[(&str, Value)], indent: &str) -> String {
 /// written to a temp file in the same folder, created exclusively with mode 0666 so the
 /// umask applies, then renamed over the target (a rename replaces a link, never follows it).
 pub fn write_file(dir: &Path, rel: &Path, bytes: &[u8]) -> Result<Metadata, String> {
-    let mut folder = dir.to_path_buf();
-    let parent = rel.parent().unwrap_or(Path::new(""));
-    for seg in parent.components() {
-        let std::path::Component::Normal(seg) = seg else {
-            return Err(format!("{} isn't a path inside the folder", rel.display()));
-        };
-        folder.push(seg);
-        if let Err(e) = fs::create_dir(&folder)
-            && e.kind() != ErrorKind::AlreadyExists
-        {
-            return Err(format!("couldn't make {}: {e}", folder.display()));
+    let (temp, mut file) = Temp::open(dir, rel)?;
+    file.write_all(bytes)
+        .map_err(|e| format!("couldn't write it: {e}"))?;
+    temp.keep()
+}
+
+/// A temp file beside the file it becomes, removed when dropped unless kept.
+struct Temp {
+    path: PathBuf,
+    target: PathBuf,
+}
+
+impl Temp {
+    /// The temp file for `rel` under `dir`, open for writing: see [`write_file`].
+    fn open(dir: &Path, rel: &Path) -> Result<(Temp, fs::File), String> {
+        let mut folder = dir.to_path_buf();
+        let parent = rel.parent().unwrap_or(Path::new(""));
+        for seg in parent.components() {
+            let std::path::Component::Normal(seg) = seg else {
+                return Err(format!("{} isn't a path inside the folder", rel.display()));
+            };
+            folder.push(seg);
+            if let Err(e) = fs::create_dir(&folder)
+                && e.kind() != ErrorKind::AlreadyExists
+            {
+                return Err(format!("couldn't make {}: {e}", folder.display()));
+            }
+            match fs::symlink_metadata(&folder) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return Err(format!("{} isn't a folder; not written", folder.display())),
+                Err(e) => return Err(format!("couldn't read {}: {e}", folder.display())),
+            }
         }
-        match fs::symlink_metadata(&folder) {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => return Err(format!("{} isn't a folder; not written", folder.display())),
-            Err(e) => return Err(format!("couldn't read {}: {e}", folder.display())),
+        let name = rel.file_name().ok_or("no file name")?;
+        let target = folder.join(name);
+        match fs::symlink_metadata(&target) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err("a link is there; pull doesn't follow links".into());
+            }
+            Ok(m) if !m.is_file() => return Err("something other than a file is there".into()),
+            _ => {}
+        }
+        // Every folder was checked above, but by path: one swapped for a link between that
+        // check and the open below is followed, as with the twin's removal.
+        // shortcut: path checks narrow but can't close the swap window without openat on the
+        // checked folder; upgrade if libc is ever allowed
+        let path = folder.join(format!("{TEMP}{}", Uuid::new_v4().simple()));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o666)
+            .open(&path)
+            .map_err(|e| format!("couldn't write it: {e}"))?;
+        Ok((Temp { path, target }, file))
+    }
+
+    /// Renames the temp file over its target (a rename replaces a link, never follows it).
+    fn keep(mut self) -> Result<Metadata, String> {
+        let path = std::mem::take(&mut self.path);
+        if let Err(e) = fs::rename(&path, &self.target) {
+            let _ = fs::remove_file(&path);
+            return Err(format!("couldn't write it: {e}"));
+        }
+        fs::symlink_metadata(&self.target).map_err(|e| format!("couldn't read it back: {e}"))
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
         }
     }
-    let name = rel.file_name().ok_or("no file name")?;
-    let target = folder.join(name);
-    match fs::symlink_metadata(&target) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err("a link is there; pull doesn't follow links".into());
-        }
-        Ok(m) if !m.is_file() => return Err("something other than a file is there".into()),
-        _ => {}
-    }
-    // Every folder was checked above, but by path: one swapped for a link between that
-    // check and the open below is followed, as with the twin's removal.
-    // shortcut: path checks narrow but can't close the swap window without openat on the
-    // checked folder; upgrade if libc is ever allowed
-    let temp = folder.join(format!("{TEMP}{}", Uuid::new_v4().simple()));
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o666)
-        .open(&temp)
-        .and_then(|mut f| f.write_all(bytes))
-        .and_then(|()| fs::rename(&temp, &target));
-    if let Err(e) = written {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("couldn't write it: {e}"));
-    }
-    fs::symlink_metadata(&target).map_err(|e| format!("couldn't read it back: {e}"))
 }
 
 /// Removes pull's own temp files older than a day from `folder`: regular files only, by
@@ -1295,25 +1625,23 @@ mod tests {
     }
 
     #[test]
-    fn markdown_and_files_are_refused_while_unavailable() {
+    fn markdown_and_files_get_as_far_as_the_server() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        for (markdown, files, flag) in [(true, false, "--markdown"), (false, true, "--files")] {
-            let args = PullArgs {
-                dir: "x".into(),
-                client: ClientArgs { server: None },
-                markdown,
-                files,
-                collections: vec![],
-                globals: false,
-            };
-            let Err(Fatal(why)) = rt.block_on(run(&args)) else {
-                panic!("{flag} was let through");
-            };
-            assert_eq!(
-                why,
-                format!("`{flag}` isn't available yet; pull writes JSON for now")
-            );
-        }
+        let args = PullArgs {
+            dir: "x".into(),
+            client: ClientArgs { server: None },
+            markdown: true,
+            files: true,
+            collections: vec![],
+            globals: false,
+        };
+        let Err(Fatal(why)) = rt.block_on(run(&args)) else {
+            panic!("ran without a server");
+        };
+        assert_eq!(
+            why,
+            "set --server or TACHYON_SERVER to the server's address"
+        );
     }
 
     mod twins {
@@ -1361,6 +1689,28 @@ mod tests {
             fs::remove_file(d.join("media/notes.md.json")).unwrap();
             run.twin(&site, Path::new("media/notes.json"), ID, true);
             assert!(!d.join("media/notes.md").exists());
+        }
+
+        #[test]
+        fn an_uploads_sidecar_is_never_a_twin() {
+            let site = site(schema(json!({"slug": "media", "upload": true, "fields": [
+                {"name": "alt", "type": "text"},
+            ]})));
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            fs::create_dir(d.join("media")).unwrap();
+            // The upload `x` and its sidecar, which carries the id being written as `x.md`.
+            fs::write(d.join("media/x"), "bytes").unwrap();
+            let sidecar = format!("{{\"id\": \"{ID}\"}}\n");
+            fs::write(d.join("media/x.json"), &sidecar).unwrap();
+            let mut run = Run::new(d);
+            run.twin(&site, Path::new("media/x.md"), ID, true);
+            assert_eq!(fs::read_to_string(d.join("media/x.json")).unwrap(), sidecar);
+            assert!(run.noted.is_empty());
+            // Without its upload it's a document with that id, pull's own: removed.
+            fs::remove_file(d.join("media/x")).unwrap();
+            run.twin(&site, Path::new("media/x.md"), ID, true);
+            assert!(!d.join("media/x.json").exists());
         }
 
         #[test]
