@@ -703,6 +703,8 @@ async fn fetch(
 ) -> Result<(Metadata, Result<Metadata, String>), Why> {
     let at = |p: &Path, why: String| Why::File(format!("{}: {why}", p.display()));
     let (temp, file) = Temp::open(dir, rel).map_err(|w| at(rel, w))?;
+    // Both targets checked before a byte is asked for.
+    let (sidecar, mut f) = Temp::open(dir, side).map_err(|w| at(side, w))?;
     let mut file = tokio::fs::File::from_std(file);
     let got = match client
         .download(path, filesize.unwrap_or(MAX_FILE), &mut file)
@@ -734,7 +736,6 @@ async fn fetch(
             format!("the server sent {len} bytes, not the {n} its document gives as its filesize");
         return Err(at(rel, why));
     }
-    let (sidecar, mut f) = Temp::open(dir, side).map_err(|w| at(side, w))?;
     f.write_all(json)
         .map_err(|e| at(side, format!("couldn't write it: {e}")))?;
     let meta = temp.keep().map_err(|w| at(rel, w))?;

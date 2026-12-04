@@ -1171,6 +1171,43 @@ async fn a_sidecar_that_cant_be_written_keeps_the_old_file() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_link_at_the_sidecar_path_means_no_download() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    let outside = root.path().join("outside.json");
+    fs::write(&outside, "outside\n").unwrap();
+    fs::create_dir_all(out.join("media")).unwrap();
+    std::os::unix::fs::symlink(&outside, out.join("media/card.png.json")).unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let n = asked.clone();
+    let schemas = media();
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        match path {
+            "/api/media/file/card.png" => {
+                n.fetch_add(1, Ordering::SeqCst);
+                "png".into_response()
+            }
+            _ => page(json!([upload_doc(A, "card.png", b"png")])),
+        }
+    })
+    .await;
+
+    let ran = pull(&out, port, &["--files"]).await;
+
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        "✗ media/card.png.json: a link is there; pull doesn't follow links\n"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside\n");
+    assert_eq!(files_under(&out), ["media/card.png.json"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn users_with_one_rich_text_field_are_json_without_a_word() {
     let root = tempfile::tempdir().unwrap();
     let out = root.path().join("site");
