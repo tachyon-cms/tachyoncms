@@ -8105,6 +8105,72 @@ mod image {
             admin.close().await;
         }
 
+        /// A draft linking an upload by plain id is refused while that upload is a draft. A
+        /// note whose `_published` is what's live links the upload by its path: it's never
+        /// published itself, so no gate publishes its image, and the run's last upload pass
+        /// does. The draft then gets its single publish again and goes live, as the dry run
+        /// forecasts (spec D5).
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_draft_linking_an_upload_by_id_goes_live_after_it(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            media_with_drafts(&admin).await;
+            support::apply_schema(
+                &admin,
+                json!({"slug": "posters", "versions": {"drafts": true}, "fields": [
+                    {"name": "slug", "type": "slug"},
+                    {"name": "pick", "type": "relationship", "relationTo": "media"},
+                ]}),
+            )
+            .await;
+            let key = publisher(&admin).await;
+            let dir = tempfile::tempdir().unwrap();
+            put(dir.path(), "notes/n.md", "---\n---\n");
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            std::fs::remove_file(dir.path().join("notes/n.md")).unwrap();
+            put_bytes(dir.path(), "img/x.png", &png());
+            let note = json!({"cover": "../img/x.png", "_published": {"slug": "n"}});
+            put(dir.path(), "notes/n.json", &note.to_string());
+            let run = push(port, &key, dir.path(), &[]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let id = all(&admin, "media").await[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(live(&admin, &id).await.is_none());
+
+            put(
+                dir.path(),
+                "posters/p.md",
+                &format!("---\npick: {id}\n---\n"),
+            );
+            let dry = push(port, &key, dir.path(), &["--dry-run", "--publish"]).await;
+            let run = push(port, &key, dir.path(), &["--publish"]).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            assert!(
+                at_line(&run, &format!("^ publish media/{id}"))
+                    < at_line(&run, "^ publish posters/p"),
+                "{run:?}"
+            );
+            // The dry run leaves links to uploads to the real run, so it forecasts the
+            // draft before its upload: the same lines, sorted.
+            let mut forecast: Vec<String> = (dry.stdout.lines())
+                .map(|l| l.replace(" (forecast)", ""))
+                .collect();
+            forecast.sort();
+            let mut lines = run.lines();
+            lines.sort();
+            assert_eq!(
+                (forecast, dry.stderr.as_str()),
+                (lines.iter().map(|l| l.to_string()).collect(), ""),
+                "{dry:?}{run:?}"
+            );
+            let (status, res) = admin.send(Method::GET, "/api/posters?depth=0", None).await;
+            assert_eq!(status, 200, "{res}");
+            assert_eq!(res["docs"][0]["pick"], json!(id), "{res}");
+            admin.close().await;
+        }
+
         /// After a pull, a sidecar holds an editor's unpublished draft and, as `_published`,
         /// what's live: pushing only the posts never publishes the image on its say-so,
         /// focal point included (spec P2). The post goes live: its image has a live copy.
