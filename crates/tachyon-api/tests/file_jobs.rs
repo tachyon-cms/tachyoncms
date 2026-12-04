@@ -2673,6 +2673,33 @@ mod hash_walk {
         assert!(res.json.get("hashSkipped").is_none(), "{}", res.json);
     }
 
+    /// A version restored with a file the walk has since given up on is marked from the
+    /// file, not from what the version held when it was read: a skip landing in between
+    /// isn't lost.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_restore_marks_a_skipped_file_from_its_row(pool: PgPool) {
+        let d = dirs();
+        let app = drafted(&pool, &d).await;
+        let (id, file) = posted(&app, &pool, "a.png", 3, true).await;
+        unhash(&pool, file).await;
+        files::skip_hash(&pool, file).await.unwrap();
+        // The version as a restore that read it just before the skip saw it.
+        sqlx::query("UPDATE versions SET data = data - 'hashSkipped' WHERE file_id = $1")
+            .bind(file)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let version: Uuid =
+            sqlx::query_scalar("SELECT id FROM versions WHERE file_id = $1 ORDER BY id LIMIT 1")
+                .bind(file)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let uri = format!("/api/media/{id}/versions/{version}/restore");
+        let restored = ok(&app, "POST", &uri, None).await;
+        assert_eq!(restored["hashSkipped"], true, "{restored}");
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_batch_with_every_object_missing_is_retried_before_skipping(pool: PgPool) {
         let d = dirs();
