@@ -1344,7 +1344,7 @@ async fn upload_nodes_hold_files(pool: PgPool) {
     assert_problem(&res, 422);
     assert_eq!(
         res.json["errors"][0]["message"],
-        "line 1: images must be media:<id>; local paths arrive with content push"
+        "line 1: images must be media:<id>; `tachyon content push` uploads local paths"
     );
 
     // A node's fields come back through Markdown read and written back.

@@ -7,7 +7,8 @@ use serde_json::{Map, Value, json};
 use super::loss::first_difference;
 use super::normal::{ORDER, br, empty, para};
 use super::{
-    MAX_START, RenderCtx, UploadView, from_markdown, markdown_normal, slug_refs_mut, to_markdown,
+    MAX_START, RenderCtx, UploadView, from_markdown, from_markdown_with_files, markdown_normal,
+    slug_refs_mut, to_markdown,
 };
 use crate::schema::{Field, FieldKind};
 use crate::validate::FieldError;
@@ -644,7 +645,7 @@ fn markdown_block_fuzz_round_trips() {
 
 /// Untrusted Markdown built around images and file directives: refused or read, never a
 /// panic, and anything read holds upload nodes only where an image or directive named a
-/// `media:` file.
+/// `media:` file. Read for content push, the same, with a local file only where an image is.
 #[test]
 fn markdown_image_input_fuzz() {
     const PARTS: &[&str] = &[
@@ -694,9 +695,20 @@ fn markdown_image_input_fuzz() {
     let mut r = Rng(0x2545_f491_4f6c_dd1d);
     for _ in 0..20_000 {
         let src: String = (0..1 + r.n(12)).map(|_| r.pick(PARTS)).collect();
+        // Content push's reading: a local file per image at most, and where the server's
+        // reads, the same document.
+        let with_files = from_markdown_with_files(&src, &kind);
+        if let Ok(doc) = &with_files {
+            let mut local = 0;
+            super::each_node(doc, &mut |n| {
+                local += usize::from(n["type"] == "upload" && n["attrs"].get("path").is_some())
+            });
+            assert!(local <= src.matches("![").count(), "{src:?} read as {doc}");
+        }
         let Ok(doc) = from_markdown(&src, &kind) else {
             continue;
         };
+        assert_eq!(with_files.as_ref(), Ok(&doc), "{src:?}");
         let mut found = 0;
         super::each_node(&doc, &mut |n| found += usize::from(n["type"] == "upload"));
         // `:::media:` holds a `::media:`, so each directive counts once.

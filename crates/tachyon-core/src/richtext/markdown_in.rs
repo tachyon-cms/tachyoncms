@@ -15,7 +15,7 @@ use crate::validate::{Errors, FieldError};
 
 const HTML: &str = "raw HTML isn't allowed; the only tags are <u>…</u> and <br>";
 
-const IMAGES: &str = "images must be media:<id>; local paths arrive with content push";
+const IMAGES: &str = "images must be media:<id>; `tachyon content push` uploads local paths";
 
 const URLS: &str = "an image must be an upload, as media:<collection>/<id>, not a URL";
 
@@ -62,6 +62,18 @@ pub fn from_markdown(src: &str, kind: &FieldKind) -> Result<Value, Vec<FieldErro
     }
 }
 
+/// `from_markdown` for content push, which uploads local files: an image whose destination
+/// is neither a URL nor `media:` is an upload node `{"path", "alt", "line"}`, its path as
+/// written, for the caller to replace with the file's `relationTo` and `value`; see
+/// `local_files_mut`. The server never reads Markdown this way, and refuses such a node.
+pub fn from_markdown_with_files(src: &str, kind: &FieldKind) -> Result<Value, Vec<FieldError>> {
+    let mut errors = Errors::all();
+    match read_at(src, kind, "", &mut errors, true) {
+        Some(doc) => Ok(doc),
+        None => Err(errors.finish()),
+    }
+}
+
 /// `from_markdown`, for the field at `at`: its errors go into `errors`, their paths under
 /// `at`, and `None` comes back if there are any.
 pub(crate) fn from_markdown_at(
@@ -69,6 +81,17 @@ pub(crate) fn from_markdown_at(
     kind: &FieldKind,
     at: &str,
     errors: &mut Errors,
+) -> Option<Value> {
+    read_at(src, kind, at, errors, false)
+}
+
+/// `from_markdown_at`, keeping local images when `files` is set.
+fn read_at(
+    src: &str,
+    kind: &FieldKind,
+    at: &str,
+    errors: &mut Errors,
+    files: bool,
 ) -> Option<Value> {
     let under = |path: &str| match path {
         "" => at.to_owned(),
@@ -92,7 +115,7 @@ pub(crate) fn from_markdown_at(
             c => c,
         })
         .collect();
-    let mut doc = match Reader::new(&src, kind).read() {
+    let mut doc = match Reader::new(&src, kind, files).read() {
         Ok(doc) => doc,
         Err((line, message)) => {
             errors.push(FieldError {
@@ -133,6 +156,15 @@ pub(crate) fn from_markdown_at(
     if errors.found() > before {
         return None;
     }
+    // Checked as though each local file were already uploaded to the collection the reader
+    // chose for it; the caller's output names none.
+    local_files_mut(&mut check, kind, &mut |_, file| {
+        file.retain(|k, _| k == "relationTo");
+        file.insert("value".into(), Uuid::nil().to_string().into());
+    });
+    local_files_mut(&mut doc, kind, &mut |_, file| {
+        drop(file.remove("relationTo"))
+    });
     crate::validate::block_defaults(kind, &mut check);
     let mut found = errors.fresh();
     super::validate_within(&check, kind, at, &mut super::Budget::default(), &mut found);
@@ -177,6 +209,24 @@ pub fn slug_refs_mut(
         if node.get("type").and_then(Value::as_str) == Some("relationship")
             && let Some(Value::Object(attrs)) = node.get_mut("attrs")
             && attrs.contains_key("slug")
+        {
+            f(&join(path, "attrs"), attrs);
+        }
+    });
+}
+
+/// Calls `f` on the attrs of each local image `from_markdown_with_files` read, with where
+/// they sit (`content.2.attrs`), at any depth, block nodes' text included. `f` gets
+/// `{"path", "alt", "line"}` to replace with `relationTo` and `value`.
+pub fn local_files_mut(
+    value: &mut Value,
+    kind: &FieldKind,
+    f: &mut impl FnMut(&str, &mut Map<String, Value>),
+) {
+    each_node_at(value, kind, "", &mut |path, node| {
+        if node.get("type").and_then(Value::as_str) == Some("upload")
+            && let Some(Value::Object(attrs)) = node.get_mut("attrs")
+            && attrs.contains_key("path")
         {
             f(&join(path, "attrs"), attrs);
         }
@@ -247,6 +297,8 @@ struct Reader<'s, 'k> {
     /// The marks on text read now, the outermost first.
     marks: Vec<Value>,
     nodes: usize,
+    /// Whether an image may name a local file (`from_markdown_with_files`).
+    files: bool,
 }
 
 struct Frame<'k> {
@@ -280,9 +332,13 @@ enum Open<'k> {
     Directive,
     /// An HTML block, which may only be a hard break.
     Html(String),
-    /// An image's alt text, which isn't kept: its upload node is already in the paragraph.
-    /// How many images inside it are still open.
-    Image(usize),
+    /// An image's alt text, past its upload node, which is already in the paragraph: how
+    /// many images inside it are still open, and the text so far where it's kept (a local
+    /// file's, for its upload).
+    Image {
+        open: usize,
+        alt: Option<String>,
+    },
     /// A block or upload directive's text, until the line that closes it. `name` is as
     /// written (`callout`, `media:media/<id>`); `file` the upload node's collection and ID;
     /// `text` the node's one rich text field, which holds it.
@@ -296,7 +352,7 @@ enum Open<'k> {
 }
 
 impl<'s, 'k> Reader<'s, 'k> {
-    fn new(src: &'s str, root: &'k FieldKind) -> Self {
+    fn new(src: &'s str, root: &'k FieldKind, files: bool) -> Self {
         let starts = std::iter::once(0)
             .chain(src.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
@@ -312,6 +368,7 @@ impl<'s, 'k> Reader<'s, 'k> {
             }],
             marks: Vec::new(),
             nodes: 0,
+            files,
         }
     }
 
@@ -363,11 +420,29 @@ impl<'s, 'k> Reader<'s, 'k> {
         let patched = self.patch();
         for (event, range) in Parser::new_ext(&patched, options()).into_offset_iter() {
             let line = self.line(range.start);
-            if let Open::Image(open) = &mut self.top().open {
+            if let Open::Image { open, alt } = &mut self.top().open {
                 match event {
                     Event::Start(Tag::Image { .. }) => *open += 1,
-                    Event::End(TagEnd::Image) if *open == 0 => drop(self.stack.pop()),
+                    Event::End(TagEnd::Image) if *open == 0 => {
+                        let alt = alt.take();
+                        self.stack.pop();
+                        if let Some(alt) = alt
+                            && let Some(Value::Object(file)) = self.top().children.last_mut()
+                        {
+                            file["attrs"]["alt"] = alt.into();
+                        }
+                    }
                     Event::End(TagEnd::Image) => *open -= 1,
+                    Event::Text(s) | Event::Code(s) => {
+                        if let Some(alt) = alt {
+                            alt.push_str(&s);
+                        }
+                    }
+                    Event::SoftBreak | Event::HardBreak => {
+                        if let Some(alt) = alt {
+                            alt.push(' ');
+                        }
+                    }
                     _ => {}
                 }
                 continue;
@@ -756,7 +831,9 @@ impl<'s, 'k> Reader<'s, 'k> {
                     format!("`{}{name}` is never closed", ":".repeat(colons)),
                 ));
             }
-            Open::Doc | Open::Loose | Open::Image(_) => unreachable!("never ended by the parser"),
+            Open::Doc | Open::Loose | Open::Image { .. } => {
+                unreachable!("never ended by the parser")
+            }
         }
         Ok(())
     }
@@ -777,18 +854,32 @@ impl<'s, 'k> Reader<'s, 'k> {
                 "an image can't be linked or marked; give it a paragraph of its own".into(),
             ));
         }
-        if !dest.starts_with("media:") {
+        let local = !dest.starts_with("media:");
+        if local && (is_url(dest) || !self.files) {
             return Err((line, if is_url(dest) { URLS } else { IMAGES }.into()));
         }
-        let (to, id) = self.file(dest, line)?;
+        let attrs = match local {
+            // The collection is the reader's, for the check: the caller chooses its own.
+            true => match self.kind().upload_targets().first() {
+                Some(to) => json!({"relationTo": to, "path": dest, "alt": "", "line": line}),
+                None => return Err((line, "this field can't hold files".into())),
+            },
+            false => {
+                let (to, id) = self.file(dest, line)?;
+                json!({"relationTo": to, "value": id})
+            }
+        };
         self.inline(line)?;
         let mut n = node("upload", line);
-        n.insert("attrs".into(), json!({"relationTo": to, "value": id}));
+        n.insert("attrs".into(), attrs);
         self.push(n)?;
         // Not a node: it only reads the alt text past.
         self.stack.push(Frame {
             line,
-            open: Open::Image(0),
+            open: Open::Image {
+                open: 0,
+                alt: local.then(String::new),
+            },
             children: Vec::new(),
         });
         Ok(())
@@ -1436,7 +1527,7 @@ mod tests {
                 &b,
                 "text\n\n![cat](/cat.png)",
                 "",
-                "line 3: images must be media:<id>; local paths arrive with content push".into(),
+                "line 3: images must be media:<id>; `tachyon content push` uploads local paths".into(),
             ),
             (
                 &b,
@@ -1640,6 +1731,116 @@ mod tests {
         let mut seen = Vec::new();
         slug_refs_mut(&mut doc, &kind, &mut |at, _| seen.push(at.to_owned()));
         assert_eq!(seen, Vec::<String>::new());
+    }
+
+    /// What content push reads: an image naming a local file keeps its path as written and
+    /// its alt text, for the CLI to upload; `media:` and URLs read as the server reads them.
+    #[test]
+    fn local_images_keep_path_and_alt() {
+        use super::super::tests::M1;
+        let kind = files(json!({"media": {}})).kind;
+        let local = |path: &str, alt: &str, line: u64| json!({"type": "upload", "attrs": {"path": path, "alt": alt, "line": line}});
+        let doc = from_markdown_with_files(
+            "text\n\n![A *big* `cat`](<../img/My Cat.png>)\n\n![](C:/a.png)",
+            &kind,
+        );
+        assert_eq!(
+            doc.as_ref().map(|d| &d["content"]),
+            Ok(&json!([
+                {"type": "paragraph", "content": [{"type": "text", "text": "text"}]},
+                local("../img/My Cat.png", "A big cat", 3),
+                local("C:/a.png", "", 5),
+            ]))
+        );
+        // In a list item, as in a paragraph of its own.
+        assert_eq!(
+            from_markdown_with_files("- ![x](a.png)", &kind)
+                .unwrap()
+                .pointer("/content/0/content/0/content/0"),
+            Some(&local("a.png", "x", 1))
+        );
+        assert_eq!(
+            from_markdown_with_files(&format!("![x](media:{M1})"), &kind).unwrap()["content"][0],
+            upload("media", M1)
+        );
+        let refused = |src: &str, kind: &FieldKind, message: &str| {
+            assert_eq!(
+                from_markdown_with_files(src, kind),
+                Err(vec![FieldError {
+                    path: String::new(),
+                    message: message.into(),
+                }]),
+                "{src}"
+            );
+        };
+        refused(
+            "![x](https://x.example/a.png)",
+            &kind,
+            &format!("line 1: {URLS}"),
+        );
+        refused(
+            "![x](./a.png)",
+            &body().kind,
+            "line 1: this field can't hold files",
+        );
+        refused(
+            "a ![x](./a.png) b",
+            &kind,
+            "line 1: an image must stand alone in its paragraph, with a blank line around it",
+        );
+    }
+
+    /// `from_markdown` is the server's: a local path stays refused, and a node holding one
+    /// isn't rich text the server takes.
+    #[test]
+    fn the_server_still_refuses_local_paths() {
+        let kind = files(json!({"media": {}})).kind;
+        assert_eq!(
+            from_markdown("![x](./a.png)", &kind),
+            Err(vec![FieldError {
+                path: String::new(),
+                message: "line 1: images must be media:<id>; \
+                          `tachyon content push` uploads local paths"
+                    .into(),
+            }])
+        );
+        let doc = from_markdown_with_files("![x](./a.png)", &kind).unwrap();
+        assert!(
+            super::super::validate(&doc, &kind, "body").is_err(),
+            "{doc}"
+        );
+    }
+
+    #[test]
+    fn local_files_mut_visits_nested_blocks() {
+        use super::super::tests::M1;
+        let kind = files(json!({"media": {}})).kind;
+        let mut doc = from_markdown_with_files(
+            &format!("![a](a.png)\n\n![m](media:{M1})\n\n:::callout\ntext\n\n![b](./b.png)\n:::"),
+            &kind,
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        local_files_mut(&mut doc, &kind, &mut |at, attrs| {
+            seen.push((at.to_owned(), attrs["path"].clone(), attrs["line"].clone()));
+            *attrs = json!({"relationTo": "media", "value": M1})
+                .as_object()
+                .unwrap()
+                .clone();
+        });
+        assert_eq!(
+            seen,
+            [
+                ("content.0.attrs".to_owned(), json!("a.png"), json!(1)),
+                (
+                    "content.2.attrs.fields.body.content.1.attrs".to_owned(),
+                    json!("./b.png"),
+                    json!(8)
+                ),
+            ]
+        );
+        // Once each names its upload, the server takes it.
+        assert_eq!(super::super::validate(&doc, &kind, "body"), Ok(()));
     }
 
     /// Each document named by slug, by its ID: as the API finds them.
