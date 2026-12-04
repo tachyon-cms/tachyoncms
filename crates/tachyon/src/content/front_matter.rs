@@ -146,9 +146,9 @@ impl serde::Serialize for Out<'_> {
             }
             Out::Value(Value::Object(map), kind) => {
                 match kind.and_then(|k| super::object_fields(k, map)) {
-                    Some(fields) => {
+                    Some((fields, own)) => {
                         let fields = data_fields(fields);
-                        let entries = super::in_order(&fields, map).into_iter();
+                        let entries = super::in_order(&fields, own, map).into_iter();
                         s.collect_map(
                             entries.map(|(k, v, f)| (k, Out::Value(v, f.map(|f| &f.kind)))),
                         )

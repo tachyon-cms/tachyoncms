@@ -218,38 +218,46 @@ pub fn draft_param(r: &Remote) -> &'static str {
 mod support;
 
 /// The fields of `obj` where it's a group's value, or a row of an array or blocks field
-/// `kind` (a row of no known block type has none): `None` for anything else.
-pub fn object_fields<'a>(kind: &'a FieldKind, obj: &Map<String, Value>) -> Option<&'a [Field]> {
+/// `kind` (a row of no known block type has none), with the keys it has besides them: a
+/// block row's `id` and `blockType`, an array row's `id`, none for a group. `None` for
+/// anything else.
+pub fn object_fields<'a>(
+    kind: &'a FieldKind,
+    obj: &Map<String, Value>,
+) -> Option<(&'a [Field], &'static [&'static str])> {
     match kind {
-        FieldKind::Group { fields } | FieldKind::Array { fields, .. } => Some(fields),
+        FieldKind::Group { fields } => Some((fields, &[])),
+        FieldKind::Array { fields, .. } => Some((fields, &["id"])),
         FieldKind::Blocks { .. } => {
             let b = obj.get("blockType").and_then(Value::as_str);
-            Some(b.and_then(|b| kind.block(b)).map_or(&[], |b| &b.fields))
+            let fields = b.and_then(|b| kind.block(b)).map_or(&[][..], |b| &b.fields);
+            Some((fields, BLOCK_ROW_KEYS))
         }
         _ => None,
     }
 }
 
 /// `obj`'s entries in the order pull writes them, each with its field among `fields` (data
-/// fields, layout dissolved): a row's own keys (`id`, `blockType`) first, then the fields
-/// in schema order, then anything else as the map has it. A map is in key order, which
-/// would read a row backwards from its schema.
+/// fields, layout dissolved): its `own` keys first, but for one that's a field's name,
+/// then the fields in schema order, then anything else as the map has it. Each key once.
+/// A map is in key order, which would read a row backwards from its schema.
 pub fn in_order<'o, 'f>(
     fields: &'f [Field],
+    own: &[&str],
     obj: &'o Map<String, Value>,
 ) -> Vec<(&'o String, &'o Value, Option<&'f Field>)> {
-    let own = BLOCK_ROW_KEYS.iter().filter_map(|k| obj.get_key_value(*k));
-    let own = own.map(|(k, v)| (k, v, None));
+    let field = |k: &str| fields.iter().any(|f| f.name == k);
+    let own = (own.iter().filter(|k| !field(k))).filter_map(|k| obj.get_key_value(*k));
+    let own: Vec<_> = own.map(|(k, v)| (k, v, None)).collect();
     let named = fields.iter().filter_map(|f| {
         let (k, v) = obj.get_key_value(&f.name)?;
         Some((k, v, Some(f)))
     });
-    let known = |k: &str| BLOCK_ROW_KEYS.contains(&k) || fields.iter().any(|f| f.name == k);
-    let rest = obj
-        .iter()
-        .filter(|(k, _)| !known(k))
-        .map(|(k, v)| (k, v, None));
-    own.chain(named).chain(rest).collect()
+    let known = |k: &str| field(k) || own.iter().any(|(o, ..)| *o == k);
+    let rest: Vec<_> = (obj.iter().filter(|(k, _)| !known(k)))
+        .map(|(k, v)| (k, v, None))
+        .collect();
+    own.into_iter().chain(named).chain(rest).collect()
 }
 
 #[cfg(test)]

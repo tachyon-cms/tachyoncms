@@ -4843,6 +4843,49 @@ mod round_trip {
         admin.close().await;
     }
 
+    /// A group field named `id` and an array row field named `blockType` are fields, not a
+    /// row's own keys: each is written once, in JSON and Markdown, and reads back.
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn nested_fields_named_like_row_keys_are_written_once(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        support::apply_schema(
+            &admin,
+            json!({"slug": "specs", "fields": [
+                {"name": "slug", "type": "slug"},
+                {"name": "meta", "type": "group", "fields": [
+                    {"name": "z", "type": "text"}, {"name": "id", "type": "text"},
+                ]},
+                {"name": "rows", "type": "array", "fields": [
+                    {"name": "label", "type": "text"}, {"name": "blockType", "type": "text"},
+                ]},
+                {"name": "body", "type": "richText"},
+            ]}),
+        )
+        .await;
+        let key = support::key(&admin, &["*:write"]).await;
+        let body = json!({"slug": "s", "meta": {"z": "z1", "id": "i1"},
+            "rows": [{"label": "l1", "blockType": "b1"}]});
+        create(&admin, "specs", body).await;
+        for extra in [&[][..], &["--markdown"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let run = pull(port, &key, dir.path(), extra).await;
+            assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""), "{run:?}");
+            let file = match extra.is_empty() {
+                true => "specs/s.json",
+                false => "specs/s.md",
+            };
+            let src = std::fs::read_to_string(dir.path().join(file)).unwrap();
+            for once in ["i1", "b1"] {
+                assert_eq!(src.matches(once).count(), 1, "{src}");
+            }
+            // In schema order: `z` before `id`, `label` before `blockType`.
+            assert!(src.find("z1") < src.find("i1"), "{src}");
+            assert!(src.find("l1") < src.find("b1"), "{src}");
+            nothing(&pool, port, &key, dir.path()).await;
+        }
+        admin.close().await;
+    }
+
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_json_draft_differing_from_published_writes_nothing(pool: PgPool) {
         let (port, admin, key) = site(pool.clone()).await;

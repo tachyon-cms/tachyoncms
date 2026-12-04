@@ -1140,9 +1140,9 @@ impl serde::Serialize for Ordered<'_> {
                 s.collect_seq(items.iter().map(|v| Ordered(v, rows)))
             }
             Value::Object(o) => match self.1.and_then(|k| super::object_fields(k, o)) {
-                Some(fields) => {
+                Some((fields, own)) => {
                     let fields = data_fields(fields);
-                    let entries = super::in_order(&fields, o).into_iter();
+                    let entries = super::in_order(&fields, own, o).into_iter();
                     s.collect_map(entries.map(|(k, v, f)| (k, Ordered(v, f.map(|f| &f.kind)))))
                 }
                 None => self.0.serialize(s),
