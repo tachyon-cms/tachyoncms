@@ -955,6 +955,37 @@ async fn other_bytes_than_the_sidecar_says_fail_the_file() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stale_upload_of_a_document_that_failed_says_so() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("site");
+    // The last pull's file of A under an old name, with its sidecar.
+    fs::create_dir_all(out.join("media")).unwrap();
+    fs::write(out.join("media/old.png"), "old").unwrap();
+    fs::write(out.join("media/old.png.json"), json!({"id": A}).to_string()).unwrap();
+    let schemas = media();
+    let port = stub(move |path| {
+        if let Some(r) = site(path, &schemas) {
+            return r;
+        }
+        match path {
+            "/api/media/file/card.png" => "PNG".into_response(),
+            _ => page(json!([upload_doc(A, "card.png", b"png")])),
+        }
+    })
+    .await;
+
+    let ran = pull(&out, port, &["--files"]).await;
+
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr,
+        "✗ media/card.png: the server sent a different file than the document describes\n\
+         ? media/old.png: its document failed to write this run; left as it is\n"
+    );
+    assert_eq!(files_under(&out), ["media/old.png", "media/old.png.json"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_file_past_its_filesize_is_cut_and_deleted() {
     let root = tempfile::tempdir().unwrap();
     let out = root.path().join("site");
