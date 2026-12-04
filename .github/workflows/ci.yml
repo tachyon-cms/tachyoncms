@@ -87,9 +87,9 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y nasm
       # A hung test fails the step with its log, which names it ("has been running for
       # over 60 seconds"), instead of running on until the job is lost with every log.
-      # The suite takes about 10 minutes, building included. The runner's timeout (uutils)
-      # exits 137 when the limit is reached, which reads like the out-of-memory killer, so
-      # the step says which it was.
+      # The suite takes 10 to 15 minutes, building included, longer on a cold cache. The
+      # runner's timeout (uutils) exits 137 when the limit is reached, which reads like the
+      # out-of-memory killer, so the step says which it was.
       - run: |
           timeout --signal=INT --kill-after=1m 60m cargo test --workspace || {
             status=$?
