@@ -390,6 +390,12 @@ fn write_and_check(
     let mut stored = Value::Object(stored.into_iter().map(|(k, v)| (k.into(), v)).collect());
     let mut lost = None;
     each_field(schema.data(), &mut stored, "", &mut |f, v, at| {
+        // Push reads a point's front matter coordinates as text, never as numbers.
+        if lost.is_none() && !v.is_null() && matches!(f.kind, FieldKind::Point) {
+            lost = Some(format!(
+                "the point in {at}, which front matter can't keep exactly"
+            ));
+        }
         if lost.is_none() && v.is_object() && matches!(f.kind, FieldKind::RichText { .. }) {
             lost = richtext::markdown_round_trip_loss(v, &f.kind, ctx, &id_of)
                 .map(|what| format!("{what} in {at}"));
@@ -506,9 +512,20 @@ fn write_and_check(
     let names = schema.data().iter().map(|f| f.name.as_str());
     let names = names.filter(|n| want.contains_key(*n) || back.fields.contains_key(*n));
     for n in names {
-        if want.get(n) != back.fields.get(n) {
-            return Err(format!("a difference at {n}"));
+        // As push compares: numbers by value, so `3.0` read back as `3` is the same.
+        let same = match (want.get(n), back.fields.get(n)) {
+            (Some(w), Some(b)) => tachyon_core::publish::same(w, b),
+            (w, b) => w == b,
+        };
+        if same {
+            continue;
         }
+        let number = (schema.data().iter())
+            .any(|f| f.name == n && matches!(f.kind, FieldKind::Number { .. }));
+        return Err(match number {
+            true => format!("the number in {n}, which front matter can't keep exactly"),
+            false => format!("a difference at {n}"),
+        });
     }
     if back.fields.len() != want.len() {
         return Err("a difference".into());
@@ -660,5 +677,56 @@ mod tests {
             .unwrap();
         assert!(known.broken.contains_key("authors"), "{:?}", known.broken);
         assert!(known.pushed.is_empty(), "{:?}", known.pushed);
+    }
+
+    /// `places`, a point, a number and a body, as push's reader and the check see it.
+    fn places(draft: Value) -> Option<Result<String, String>> {
+        let schema = json!({"slug": "places", "fields": [
+            {"name": "at", "type": "point"},
+            {"name": "n", "type": "number"},
+            {"name": "body", "type": "richText"},
+        ]});
+        let schema = CollectionSchema::deserialize(schema).unwrap();
+        let remote = Remote {
+            schema: schema.clone(),
+            drafts: false,
+            access: json!({"read": true}),
+        };
+        let site = Site {
+            collections: BTreeMap::from([("places".to_owned(), remote)]),
+            globals: BTreeMap::new(),
+            allow_id_on_create: false,
+        };
+        let Value::Object(draft) = draft else {
+            unreachable!()
+        };
+        let rel = Path::new("places/p.md");
+        to_markdown_file(
+            &site,
+            "places",
+            rel,
+            &schema,
+            &draft,
+            None,
+            ANN,
+            &Known::default(),
+        )
+    }
+
+    #[test]
+    fn a_whole_float_that_reads_back_equal_is_markdown() {
+        let md = places(json!({"n": 3.0, "at": null})).unwrap().unwrap();
+        assert!(md.contains("\n\"n\": 3.0\n"), "{md}");
+    }
+
+    #[test]
+    fn a_point_says_why_it_isnt_markdown() {
+        let why = places(json!({"at": [1.5, 2.5], "n": 3}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            why,
+            "the point in at, which front matter can't keep exactly"
+        );
     }
 }
