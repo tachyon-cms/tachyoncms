@@ -174,9 +174,7 @@ async fn publish_doc(
     .await?;
     let (at, body) = body?;
     if at.is_some_and(|at| at != updated_at) {
-        return Err(ApiError::Conflict(
-            "the draft changed since you read it".into(),
-        ));
+        return Err(ApiError::Stale);
     }
     if body.skip_unchanged || body.only_fields.is_some() {
         let published = match documents::get(&mut *tx, c.id, d.id, DocCopy::Published).await {
