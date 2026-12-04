@@ -469,7 +469,7 @@ pub async fn run(
         ready.sort_by_key(rank);
         // With `--publish`, a document goes before an update that links it, so that one's
         // publish doesn't link a draft (spec D13, n5). Renames and the rest are one rank
-        // here: only creates need renames first. A cycle keeps the order it has.
+        // here: only creates need renames first. A cycle's order is arbitrary.
         if publish {
             let ranks: Vec<i8> = (ready.iter())
                 .map(|j| match rank(j) {
@@ -1912,18 +1912,25 @@ fn linked_first(
                 .collect()
         })
         .collect();
-    fn visit(i: usize, links: &[Vec<usize>], seen: &mut [bool], order: &mut Vec<usize>) {
-        if std::mem::replace(&mut seen[i], true) {
-            return;
-        }
-        for &d in &links[i] {
-            visit(d, links, seen, order);
-        }
-        order.push(i);
-    }
+    // Depth first on a stack of its own, so a long chain can't run out of stack: each
+    // entry is a job and how many of its links are seen to.
     let (mut seen, mut order) = (vec![false; ready.len()], Vec::new());
     for i in 0..ready.len() {
-        visit(i, &links, &mut seen, &mut order);
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let mut stack = vec![(i, 0)];
+        while let Some((j, k)) = stack.pop() {
+            match links[j].get(k) {
+                Some(&d) => {
+                    stack.push((j, k + 1));
+                    if !std::mem::replace(&mut seen[d], true) {
+                        stack.push((d, 0));
+                    }
+                }
+                None => order.push(j),
+            }
+        }
     }
     let mut ready: Vec<Option<(usize, Job)>> = ready.into_iter().map(Some).collect();
     (order.into_iter())
@@ -2108,4 +2115,54 @@ pub(super) fn extras(
         out.push("alt".into());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chain of updates each linking the next, far longer than a stack of calls would
+    /// take: each still goes after the one it links.
+    #[test]
+    fn a_long_chain_goes_linked_first_without_running_out_of_stack() {
+        const N: usize = 50_000;
+        let site = Site {
+            collections: BTreeMap::new(),
+            globals: BTreeMap::new(),
+            allow_id_on_create: false,
+        };
+        let input = |i: usize| Input {
+            collection: "parts".into(),
+            file: PathBuf::from(format!("parts/p{i}.md")),
+            id: None,
+            slug: Some(format!("p{i}")),
+            slug_from_name: true,
+            fields: Map::new(),
+            refs: (i + 1 < N)
+                .then(|| SlugRef {
+                    at: "next".into(),
+                    collection: "parts".into(),
+                    slug: format!("p{}", i + 1),
+                    line: None,
+                    rich: false,
+                })
+                .into_iter()
+                .collect(),
+            body_field: None,
+            status: None,
+            published: None,
+            locals: Vec::new(),
+            markdown: BTreeMap::new(),
+            own: None,
+        };
+        let inputs: Vec<Input> = (0..N).map(input).collect();
+        let ready = (0..N)
+            .map(|n| (n, Job::Doc(Matched::Failed(String::new()))))
+            .collect();
+        let order: Vec<usize> = linked_first(&site, &inputs, ready, &[1; N])
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(order, (0..N).rev().collect::<Vec<_>>());
+    }
 }
