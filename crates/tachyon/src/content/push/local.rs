@@ -151,16 +151,6 @@ pub(super) async fn upload(
         let data = data(site, inputs, wants, waits, &wants[n]);
         let w = &mut wants[n];
         let l = &inputs[w.input].locals[w.local];
-        // What the key can't create is refused before the file is sent, as a document's
-        // create is (the server would refuse it with a 403 too).
-        if w.got.is_some_and(|g| g.1 == Outcome::Uploaded) && l.spot == Spot::Own {
-            let keys: Vec<String> = data.keys().filter(|k| *k != "id").cloned().collect();
-            let refused = refused(&site.collections[&w.target], &data, &keys, "create");
-            if !refused.is_empty() {
-                failed.entry(w.input).or_default().extend(refused);
-                continue;
-            }
-        }
         match (uploads.resolve(client, site, &w.target, &w.rel, w.sidecar, &data, false)).await {
             Ok(got) => {
                 w.got = Some(got);
@@ -182,6 +172,47 @@ pub(super) async fn upload(
         out.fail(&inputs[*n].file.to_string_lossy(), errors);
     }
     Ok(failed.into_keys().collect())
+}
+
+/// The inputs whose new upload folder file sets, from its sidecar, a field the key can't
+/// create, as a document's create is refused (the server would answer 403); and each
+/// input naming the same bytes, which fails with it rather than upload them without the
+/// sidecar. Checked before anything is sent, so a dry run fails them too.
+pub(super) fn refusals(
+    site: &Site,
+    inputs: &[Input],
+    wants: &[Want],
+    waits: &Waits,
+    uploads: &Uploads,
+) -> BTreeMap<usize, Vec<String>> {
+    let mut failed: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut files: HashMap<(&str, &str), &Path> = HashMap::new();
+    for w in wants.iter().filter(|w| own(inputs, w)) {
+        if !w.got.is_some_and(|g| g.1 == Outcome::Uploaded) {
+            continue;
+        }
+        let data = data(site, inputs, wants, waits, w);
+        let keys: Vec<String> = data.keys().filter(|k| *k != "id").cloned().collect();
+        let refused = refused(&site.collections[&w.target], &data, &keys, "create");
+        if !refused.is_empty() {
+            failed.entry(w.input).or_default().extend(refused);
+            if let Some(hash) = uploads.hash_of(&w.rel) {
+                files.insert((&w.target, hash), &w.rel);
+            }
+        }
+    }
+    for w in wants.iter().filter(|w| !own(inputs, w)) {
+        let hash = uploads.hash_of(&w.rel).unwrap_or_default();
+        if let Some(file) = files.get(&(w.target.as_str(), hash)) {
+            let why = format!(
+                "{} wasn't uploaded: its file failed",
+                q(&file.to_string_lossy())
+            );
+            let l = &inputs[w.input].locals[w.local];
+            failed.entry(w.input).or_default().push(about(l, &why));
+        }
+    }
+    failed
 }
 
 /// What a dry run would upload: a line per file, as `upload` says it.

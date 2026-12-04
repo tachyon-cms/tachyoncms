@@ -6839,6 +6839,51 @@ mod image {
             admin.close().await;
         }
 
+        /// A new upload folder file whose sidecar sets a field the key can't create is
+        /// refused before it's sent, though a post naming it is read first.
+        #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+        async fn a_sidecar_field_the_key_cant_create_is_refused_unsent(pool: PgPool) {
+            let (port, admin, _) = images(pool.clone()).await;
+            support::apply_schema(
+                &admin,
+                json!({"slug": "media", "upload": true, "fields": [
+                    {"name": "alt", "type": "text", "access": {"create": {"role": "admin"}}},
+                ]}),
+            )
+            .await;
+            support::apply_schema(
+                &admin,
+                json!({"slug": "blog", "fields": [
+                    {"name": "slug", "type": "slug"},
+                    {"name": "cover", "type": "upload", "relationTo": "media"},
+                ]}),
+            )
+            .await;
+            let key = support::user_key(&admin, "editor", &["*:write"]).await;
+            let dir = tempfile::tempdir().unwrap();
+            put_bytes(dir.path(), "media/x.png", &png());
+            put(dir.path(), "media/x.png.json", r#"{"alt": "x"}"#);
+            put(dir.path(), "blog/a.md", "---\ncover: ../media/x.png\n---\n");
+            let before = files(&pool).await;
+            // The post naming it fails with it, rather than upload it without its sidecar;
+            // the dry run says so too.
+            let post = "✗ blog/a.md: cover: `../media/x.png`: `media/x.png` wasn't uploaded: its file failed";
+            for extra in [&["--dry-run"][..], &[]] {
+                let run = push(port, &key, dir.path(), extra).await;
+                assert_eq!(run.code, Some(1), "{run:?}");
+                assert!(
+                    run.stderr
+                        .contains("✗ media/x.png: this key can't create `alt` in media"),
+                    "{run:?}"
+                );
+                assert!(run.stderr.contains(post), "{run:?}");
+                assert!(!run.stdout.contains("+ "), "{run:?}");
+            }
+            assert_eq!(files(&pool).await, before);
+            assert!(all(&admin, "media").await.is_empty());
+            admin.close().await;
+        }
+
         /// A sidecar's link is written once what it names is (spec D6): after the upload.
         #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
         async fn a_sidecar_linking_a_new_document_links_it_after_the_upload(pool: PgPool) {

@@ -355,6 +355,15 @@ pub async fn run(
     }
     // A file that won't be written uploads nothing, and needs no right to.
     wants.retain(|w| jobs.iter().any(|(n, _)| *n == w.input));
+    // What the key can't create in a new upload fails its file before anything is sent,
+    // dry run or not, and the files naming the same bytes with it.
+    let refused = refusals(site, &inputs, &wants, &by_id, &uploads);
+    for (n, errors) in &refused {
+        out.fail(&inputs[*n].file.to_string_lossy(), errors);
+    }
+    jobs.retain(|(n, _)| !refused.contains_key(n));
+    lost.extend(refused.keys().filter_map(|n| key(&inputs[*n])));
+    wants.retain(|w| !refused.contains_key(&w.input));
     if dry_run {
         forecast(site, &inputs, &wants, &uploads, &mut out);
     }
@@ -363,7 +372,7 @@ pub async fn run(
 
     // The files go up just before the documents that use them; a file that fails fails
     // those documents.
-    let mut dropped = HashSet::new();
+    let mut dropped: HashSet<usize> = refused.into_keys().collect();
     if !dry_run && !wants.is_empty() {
         let failed = upload(
             client,
@@ -377,7 +386,7 @@ pub async fn run(
         .await?;
         jobs.retain(|(n, _)| !failed.contains(n));
         lost.extend(failed.iter().filter_map(|n| key(&inputs[*n])));
-        dropped = failed;
+        dropped.extend(failed);
     }
 
     let (images, linked) = images(&inputs, &wants, &uploads);
