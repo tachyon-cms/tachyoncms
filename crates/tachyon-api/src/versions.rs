@@ -15,6 +15,7 @@ use tachyon_core::CollectionKind;
 use tachyon_core::auth::Action;
 use tachyon_core::history::diff_documents;
 use tachyon_core::publish::changes;
+use tachyon_core::query::Readable;
 use tachyon_core::uploads::SERVER_SET;
 use tachyon_core::validate::Mode;
 use tachyon_db::DbError;
@@ -34,8 +35,8 @@ use crate::files::{direct_urls, fill_upload_urls};
 use crate::globals::global;
 use crate::params::{diff_params, no_params, page_params};
 use crate::populate::{
-    Sent, check_links, filtered_links, link_ids, link_targets, prepare, published_links,
-    vouched_links,
+    LinkTargets, Sent, check_links, filtered_links, link_ids, link_targets, prepare,
+    published_links, vouched_links,
 };
 use crate::uploads::{file_writes, keep_server_set};
 use crate::{ApiError, AppState};
@@ -113,12 +114,16 @@ struct PublishBody {
 
 impl PublishBody {
     /// No body at all (or only whitespace) is none of it, as before there was one.
-    fn read(body: &[u8]) -> Result<Self, ApiError> {
+    fn read(body: &[u8]) -> Result<Checked, ApiError> {
         if body.trim_ascii().is_empty() {
-            return Ok(Self::default());
+            return Ok((None, Self::default()));
         }
-        let body: Self =
-            serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(format!("body: {e}")))?;
+        Self::checked(serde_json::from_slice(body))
+    }
+
+    /// `body` as parsed, refused as a publish refuses it, with its `updatedAt` read.
+    fn checked(body: serde_json::Result<Self>) -> Result<Checked, ApiError> {
+        let body = body.map_err(|e| ApiError::BadRequest(format!("body: {e}")))?;
         if body
             .only_fields
             .as_ref()
@@ -128,7 +133,7 @@ impl PublishBody {
                 "onlyFields can name at most {MAX_ONLY_FIELDS} fields"
             )));
         }
-        Ok(body)
+        Ok((body.updated_at()?, body))
     }
 
     fn updated_at(&self) -> Result<Option<OffsetDateTime>, ApiError> {
@@ -139,6 +144,13 @@ impl PublishBody {
             .map_err(|_| ApiError::BadRequest("`updatedAt` must be an RFC 3339 date-time".into()))
     }
 }
+
+/// A publish body that passed its checks, with its `updatedAt` read.
+type Checked = (Option<OffsetDateTime>, PublishBody);
+
+/// A draft as `lock_with_time_in` locked it: its data, `updatedAt` and creator, and
+/// whether its file differs from the published copy's.
+type Locked = (Map<String, Value>, OffsetDateTime, Option<Uuid>, bool);
 
 /// Publishes the draft: it must pass full validation, and link only to documents that are
 /// published and that the caller may read.
@@ -159,80 +171,124 @@ async fn publish_doc(
     let targets = link_targets(state, c).await?;
     // Read now, not under the lock; refused only once the lock says they may publish it,
     // so whoever may not is refused whatever they sent.
-    let body = PublishBody::read(&body).and_then(|b| Ok((b.updated_at()?, b)));
+    let body = PublishBody::read(&body);
     paused("publish", d.id).await;
     let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-    let (draft, updated_at, created_by, other_file) = documents::lock_with_time_in(
-        &mut tx,
-        c.id,
-        c.schema_version,
+    let locked = lock(&mut tx, &d, &guard).await?;
+    let body = body?;
+    if let Some(p) = judged(&mut tx, access, &d, &body, &locked).await? {
+        tx.rollback().await.map_err(DbError::from)?;
+        return answer(state, access, &d, &p, DocCopy::Published).await;
+    }
+    let draft = &locked.0;
+    let prepared = validated(access, &targets, c, draft)?;
+    published_links(&mut tx, state, access, c, &prepared)
+        .await
+        .map_err(|e| access.hide(c, e, Some(draft)))?;
+    let doc = published(&mut tx, access, &d, &prepared).await?;
+    tx.commit().await.map_err(DbError::from)?;
+    answer(state, access, &d, &doc, DocCopy::Published).await
+}
+
+/// Locks the draft of `d` for publishing, as `guard` (from `publish_guard`) allows.
+async fn lock(tx: &mut sqlx::PgConnection, d: &Doc, guard: &Readable) -> Result<Locked, ApiError> {
+    Ok(documents::lock_with_time_in(
+        tx,
+        d.c.id,
+        d.c.schema_version,
         d.id,
         DocCopy::Draft,
         guard.filter.as_ref(),
         guard.owner,
     )
-    .await?;
-    let (at, body) = body?;
-    if at.is_some_and(|at| at != updated_at) {
+    .await?)
+}
+
+/// Judges a locked draft of `d` against what the publish asked: its `updatedAt`, then
+/// its `onlyFields`. The published copy when `skipUnchanged` finds nothing to publish.
+async fn judged(
+    tx: &mut sqlx::PgConnection,
+    access: &Access,
+    d: &Doc,
+    (at, body): &Checked,
+    (draft, updated_at, created_by, other_file): &Locked,
+) -> Result<Option<Document>, ApiError> {
+    let c = &d.c;
+    if at.is_some_and(|at| at != *updated_at) {
         return Err(ApiError::Stale);
     }
-    if body.skip_unchanged || body.only_fields.is_some() {
-        let published = match documents::get(&mut *tx, c.id, d.id, DocCopy::Published).await {
-            Ok(doc) => Some(doc),
-            Err(DbError::NotFound) => None,
-            Err(e) => return Err(e.into()),
-        };
-        let fields = c.schema.data();
-        let copy = published.as_ref().map(|p| &p.data.0);
-        let mut differ = changes(fields, &draft, copy, created_by);
-        // A new file can look the same as the live one, down to its name and length.
-        if other_file && copy.is_some() {
-            for f in SERVER_SET {
-                if !differ.iter().any(|d| d == f) {
-                    differ.push(f.to_string());
-                }
-            }
-        }
-        // Skipping for a caller who can't read every field would tell them whether a
-        // hidden one matches the live copy, so for them it always publishes.
-        if body.skip_unchanged
-            && fields.iter().all(|f| access.reads_whole(c, &f.name))
-            && let Some(p) = &published
-            && differ.is_empty()
-        {
-            tx.rollback().await.map_err(DbError::from)?;
-            return answer(state, access, &d, p, DocCopy::Published).await;
-        }
-        if let Some(only) = &body.only_fields {
-            let only: HashSet<&str> = only.iter().map(String::as_str).collect();
-            let changed = outside_paths(fields, "", differ, &draft, copy, &only);
-            // A field the caller can't read, or that holds one, blocks even when named, so
-            // naming hidden fields can't find out which of them changed.
-            let (fields, hidden): (Vec<_>, Vec<_>) = changed
-                .into_iter()
-                .map(|(f, named)| (access.reads_whole(c, &f), named, f))
-                .filter(|(read, named, _)| !read || !named)
-                .partition(|(read, _, _)| *read);
-            if !fields.is_empty() || !hidden.is_empty() {
-                let fields = fields.into_iter().map(|(_, _, f)| f).collect();
-                let hidden = hidden.len();
-                return Err(ApiError::OutsideFields { fields, hidden });
+    if !body.skip_unchanged && body.only_fields.is_none() {
+        return Ok(None);
+    }
+    let published = match documents::get(&mut *tx, c.id, d.id, DocCopy::Published).await {
+        Ok(doc) => Some(doc),
+        Err(DbError::NotFound) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let fields = c.schema.data();
+    let copy = published.as_ref().map(|p| &p.data.0);
+    let mut differ = changes(fields, draft, copy, *created_by);
+    // A new file can look the same as the live one, down to its name and length.
+    if *other_file && copy.is_some() {
+        for f in SERVER_SET {
+            if !differ.iter().any(|d| d == f) {
+                differ.push(f.to_string());
             }
         }
     }
-    let prepared = access
-        .validate(c, Mode::Full, &json!({}), Some(&draft))
+    // Skipping for a caller who can't read every field would tell them whether a
+    // hidden one matches the live copy, so for them it always publishes.
+    if body.skip_unchanged
+        && fields.iter().all(|f| access.reads_whole(c, &f.name))
+        && published.is_some()
+        && differ.is_empty()
+    {
+        return Ok(published);
+    }
+    if let Some(only) = &body.only_fields {
+        let only: HashSet<&str> = only.iter().map(String::as_str).collect();
+        let changed = outside_paths(fields, "", differ, draft, copy, &only);
+        // A field the caller can't read, or that holds one, blocks even when named, so
+        // naming hidden fields can't find out which of them changed.
+        let (fields, hidden): (Vec<_>, Vec<_>) = changed
+            .into_iter()
+            .map(|(f, named)| (access.reads_whole(c, &f), named, f))
+            .filter(|(read, named, _)| !read || !named)
+            .partition(|(read, _, _)| *read);
+        if !fields.is_empty() || !hidden.is_empty() {
+            let fields = fields.into_iter().map(|(_, _, f)| f).collect();
+            let hidden = hidden.len();
+            return Err(ApiError::OutsideFields { fields, hidden });
+        }
+    }
+    Ok(None)
+}
+
+/// The locked `draft` of `c`, validated in full and ready to publish.
+fn validated(
+    access: &Access,
+    targets: &LinkTargets,
+    c: &Collection,
+    draft: &Map<String, Value>,
+) -> Result<Prepared, ApiError> {
+    access
+        .validate(c, Mode::Full, &json!({}), Some(draft))
         .map_err(ApiError::Validation)
-        .and_then(|data| prepare(&targets, c, data, Some(&draft)))
-        .map_err(|e| access.hide(c, e, Some(&draft)))?;
-    published_links(&mut tx, state, access, c, &prepared)
+        .and_then(|data| prepare(targets, c, data, Some(draft)))
+        .map_err(|e| access.hide(c, e, Some(draft)))
+}
+
+/// Writes `prepared` as the published copy of `d`.
+async fn published(
+    tx: &mut sqlx::PgConnection,
+    access: &Access,
+    d: &Doc,
+    prepared: &Prepared,
+) -> Result<Document, ApiError> {
+    let c = &d.c;
+    documents::publish_in(tx, c, d.id, Some(prepared), access.user_id())
         .await
-        .map_err(|e| access.hide(c, e, Some(&draft)))?;
-    let doc = documents::publish_in(&mut tx, c, d.id, Some(&prepared), access.user_id())
-        .await
-        .map_err(|e| access.hide(c, unique_error(c, e.into()), None))?;
-    tx.commit().await.map_err(DbError::from)?;
-    answer(state, access, &d, &doc, DocCopy::Published).await
+        .map_err(|e| access.hide(c, unique_error(c, e.into()), None))
 }
 
 /// The paths under `prefix` whose change publishing would ship, each with whether `only`
@@ -286,6 +342,195 @@ fn outside_paths(
 #[doc(hidden)]
 pub fn pause_next_publish(id: Uuid) -> Arc<Pause> {
     pause_next("publish", id)
+}
+
+/// Pauses the next batch publish that names document `id` just before it locks that
+/// document's draft, after it locked those that come before it.
+#[doc(hidden)]
+pub fn pause_next_batch_lock(id: Uuid) -> Arc<Pause> {
+    pause_next("publish-batch", id)
+}
+
+/// The most documents one batch publish may name.
+const MAX_BATCH: usize = 100;
+
+/// What a batch publish is sent.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    documents: Vec<Entry>,
+}
+
+/// One document of a batch. The rest of it stays raw until its draft is locked, so a bad
+/// key in it is refused only where a single publish would refuse it: after the rights.
+#[derive(Deserialize)]
+struct Entry {
+    collection: String,
+    id: String,
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+}
+
+/// A document of a batch whose rights passed.
+struct Member {
+    d: Doc,
+    guard: Readable,
+    targets: LinkTargets,
+    rest: Map<String, Value>,
+}
+
+/// `e`, the refusal of entry `i` of a batch, naming it. A deadlock is the batch's, not the
+/// entry's, so it names none; nor does a failure of the server's own.
+fn entry_error(i: usize, e: ApiError) -> ApiError {
+    match e {
+        ApiError::Conflict(d) if d == crate::error::TRY_AGAIN => ApiError::Conflict(d),
+        e @ ApiError::Internal(_) => e,
+        ApiError::Validation(errors) => ApiError::InBatch {
+            documents: vec![i],
+            error: Box::new(ApiError::Validation(under_entry(i, errors))),
+        },
+        e => ApiError::InBatch {
+            documents: vec![i],
+            error: Box::new(e),
+        },
+    }
+}
+
+/// Entry `i`'s errors, each path under `documents.i`. Called after `access.hide`: a path
+/// naming no field counts as visible, so hiding a prefixed one would show it.
+fn under_entry(i: usize, errors: Vec<tachyon_core::FieldError>) -> Vec<tachyon_core::FieldError> {
+    errors
+        .into_iter()
+        .map(|e| tachyon_core::FieldError {
+            path: match e.path.is_empty() {
+                true => format!("documents.{i}"),
+                false => format!("documents.{i}.{}", e.path),
+            },
+            ..e
+        })
+        .collect()
+}
+
+/// An entry's body, as a single publish takes it, less `skipUnchanged`: a document on a
+/// loop of links is never unchanged, since a single publish would have been refused.
+fn entry_body(rest: Map<String, Value>) -> Result<Checked, ApiError> {
+    if rest.contains_key("skipUnchanged") {
+        return Err(ApiError::BadRequest(
+            "body: `skipUnchanged` isn't taken in a batch".into(),
+        ));
+    }
+    PublishBody::checked(serde_json::from_value(Value::Object(rest)))
+}
+
+/// Publishes several drafts together, or none of them: each is judged as a single publish
+/// would judge it, but their links are checked only once all are written, so drafts that
+/// link each other can go live at once.
+pub async fn publish_batch(
+    State(state): State<AppState>,
+    access: Access,
+    RawQuery(raw): RawQuery,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    // Checked before any rights: none of it says anything about the server.
+    no_params(raw.as_deref())?;
+    let Batch { documents: entries } =
+        serde_json::from_slice(&body).map_err(|e| ApiError::BadRequest(format!("body: {e}")))?;
+    if entries.is_empty() || entries.len() > MAX_BATCH {
+        return Err(ApiError::BadRequest(format!(
+            "`documents` must name 1 to {MAX_BATCH} documents"
+        )));
+    }
+    let mut seen = std::collections::HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        // The same document however its ID is spelled.
+        let id =
+            e.id.parse::<Uuid>()
+                .map_or(e.id.clone(), |id| id.to_string());
+        if let Some(j) = seen.insert((e.collection.as_str(), id), i) {
+            return Err(ApiError::BadRequest(format!(
+                "documents.{i}: names the same document as documents.{j}"
+            )));
+        }
+    }
+    // Every entry's rights, in entry order, as a single publish checks them.
+    let mut members = Vec::with_capacity(entries.len());
+    for (i, e) in entries.into_iter().enumerate() {
+        let rights = async {
+            let d = in_collection(&state, &access, Action::Publish, &e.collection, &e.id)?;
+            let guard = access.publish_guard(&state.pool, &d.c, d.id).await?;
+            let targets = link_targets(&state, &d.c).await?;
+            Ok::<_, ApiError>((d, guard, targets))
+        };
+        let (d, guard, targets) = rights.await.map_err(|err| entry_error(i, err))?;
+        members.push(Member {
+            d,
+            guard,
+            targets,
+            rest: e.rest,
+        });
+    }
+    // Locked in one order whatever the list's, so two batches over the same documents
+    // can't each hold one the other waits on.
+    let mut order: Vec<usize> = (0..members.len()).collect();
+    order.sort_by_key(|&i| (members[i].d.c.id, members[i].d.id));
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    let mut locked = Vec::with_capacity(members.len());
+    for i in order {
+        let m = &mut members[i];
+        paused("publish-batch", m.d.id).await;
+        let draft = lock(&mut tx, &m.d, &m.guard)
+            .await
+            .map_err(|e| entry_error(i, e))?;
+        // The body is refused only once the lock says they may publish the document.
+        let body = entry_body(std::mem::take(&mut m.rest)).map_err(|e| entry_error(i, e))?;
+        locked.push((i, draft, body));
+    }
+    locked.sort_by_key(|l| l.0);
+    let mut written = Vec::with_capacity(locked.len());
+    for (i, draft, body) in locked {
+        let m = &members[i];
+        let entry = |e| entry_error(i, e);
+        // It took no `skipUnchanged`, so it never answers with the published copy.
+        judged(&mut tx, &access, &m.d, &body, &draft)
+            .await
+            .map_err(entry)?;
+        let prepared = validated(&access, &m.targets, &m.d.c, &draft.0).map_err(entry)?;
+        let doc = published(&mut tx, &access, &m.d, &prepared)
+            .await
+            .map_err(entry)?;
+        written.push((prepared, draft.0, doc));
+    }
+    // Only now, with every member's published copy written, does a link to another
+    // member find it. Every entry is checked, so each one refused is named.
+    let (mut refused, mut errors) = (vec![], vec![]);
+    for (i, (m, (prepared, draft, _))) in members.iter().zip(&written).enumerate() {
+        let c = &m.d.c;
+        match published_links(&mut tx, &state, &access, c, prepared).await {
+            Ok(()) => {}
+            Err(e) => match access.hide(c, e, Some(draft)) {
+                ApiError::Validation(e) => {
+                    refused.push(i);
+                    errors.extend(under_entry(i, e));
+                }
+                e => return Err(entry_error(i, e)),
+            },
+        }
+    }
+    if !refused.is_empty() {
+        return Err(ApiError::InBatch {
+            documents: refused,
+            error: Box::new(ApiError::Validation(errors)),
+        });
+    }
+    tx.commit().await.map_err(DbError::from)?;
+    let docs: Vec<Value> = written
+        .iter()
+        .map(|(_, _, doc)| {
+            let doc = json!(doc);
+            json!({"id": doc["id"], "updatedAt": doc["updatedAt"], "publishedAt": doc["publishedAt"]})
+        })
+        .collect();
+    Ok(Json(json!({ "docs": docs })))
 }
 
 /// Takes the published copy down; the draft stays.
