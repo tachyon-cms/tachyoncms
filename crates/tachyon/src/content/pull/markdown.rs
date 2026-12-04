@@ -2,7 +2,7 @@
 //! back as stored (spec D10, M13).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use tachyon_core::CollectionSchema;
@@ -14,8 +14,10 @@ use super::{BUDGET, hold, input, published_copy, weight};
 use crate::client::{self, Client, Fatal};
 use crate::content::front_matter;
 use crate::content::out::shown;
-use crate::content::push::{self, MAX_IN, MAX_URL, Status, Why, page, read_document, value_at};
-use crate::content::{Site, as_id};
+use crate::content::push::{
+    self, MAX_IN, MAX_URL, Spot, Status, Why, page, read_document, value_at,
+};
+use crate::content::{Site, as_id, files};
 
 /// What pull knows of the documents the pulled ones link to, gathered by [`Known::lookup`]
 /// over the whole run: each linked document is asked for once.
@@ -38,6 +40,13 @@ pub struct Known {
     held: HashMap<String, usize>,
     /// Collections whose lookup failed, with why: asked no more this run.
     broken: BTreeMap<String, String>,
+    /// Each upload pulled this run with its file, by collection and id: its file under
+    /// `dir`, which a `.md` names by its path (spec D10).
+    files: HashMap<(String, Uuid), PathBuf>,
+    /// The same, the other way round.
+    by_file: HashMap<PathBuf, (String, Uuid)>,
+    /// The folder pulled into.
+    dir: PathBuf,
 }
 
 /// The one top-level rich text field of `schema`, which a body holds; `None` with none or
@@ -165,6 +174,52 @@ pub fn wanted<'a>(
 }
 
 impl Known {
+    /// Notes upload `id` of `collection` as pulled this run to `file`, under `dir`.
+    pub fn pulled(&mut self, dir: &Path, collection: &str, id: Uuid, file: &Path) {
+        self.dir = dir.to_owned();
+        self.files
+            .insert((collection.to_owned(), id), file.to_owned());
+        (self.by_file).insert(file.to_owned(), (collection.to_owned(), id));
+    }
+
+    /// The path a file in folder `from` names upload `id` of `collection` by, when it was
+    /// pulled this run: `../media/card.png`. Pull's names need no escaping (`upload_name`).
+    fn path(&self, from: &Path, collection: &str, id: Uuid) -> Option<String> {
+        let file = self.files.get(&(collection.to_owned(), id))?;
+        let up = "../".repeat(from.components().count());
+        Some(format!("{up}{}", file.display()))
+    }
+
+    /// The upload a file in folder `from` names by `path`, found as push finds it.
+    fn named(&self, from: &Path, path: &str) -> Option<(String, Uuid)> {
+        let (rel, ..) = files::open_local(&self.dir, from, path).ok()?;
+        self.by_file.get(&rel).cloned()
+    }
+
+    /// Markdown `md`, of a rich text field of `kind`, with each image of an upload pulled
+    /// this run named by its path from folder `from`, where the field takes uploads from
+    /// that collection alone: push can't pick among several for a path.
+    fn with_paths(&self, md: String, kind: &FieldKind, from: &Path) -> String {
+        let [only] = kind.upload_targets()[..] else {
+            return md;
+        };
+        let (mut out, mut rest) = (String::with_capacity(md.len()), md.as_str());
+        while let Some(i) = rest.find("](media:") {
+            let (head, tail) = rest.split_at(i + 2);
+            out.push_str(head);
+            let end = tail.find(')').unwrap_or(tail.len());
+            let dest = &tail[..end];
+            let path = (dest.strip_prefix("media:"))
+                .and_then(|d| d.split_once('/'))
+                .filter(|(c, _)| *c == only)
+                .and_then(|(c, id)| self.path(from, c, as_id(id)?));
+            out.push_str(path.as_deref().unwrap_or(dest));
+            rest = &tail[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
     /// Finds the slug of each document in `wanted` not asked for yet, and how each upload
     /// shows, from `where[id][in]` lists as long as fit in 4 KB of URL (spec M8): drafts
     /// first where the key reads them, then published copies for the rest. Each slug is
@@ -326,9 +381,10 @@ impl Known {
 /// file `rel` of `collection` (`globals` for a global), or why it can't be one: `None`
 /// when `schema` has no one rich text field for a body, which isn't a loss. Front matter
 /// holds `id`, `_status`, then the fields in schema order: links by slug where `known`
-/// has one (`ann`, `authors/ann`), else by id; uploads as `media:<collection>/<id>`; other
-/// rich text as Markdown. Then the whole-file check (M13): the text, read back by push's
-/// reader with its slugs mapped back to ids, must hold every field as stored.
+/// has one (`ann`, `authors/ann`), else by id; uploads by path where this run pulled them
+/// (`../media/card.png`), else as `media:<collection>/<id>`; other rich text as Markdown.
+/// Then the whole-file check (M13): the text, read back by push's reader with its slugs
+/// and paths mapped back to ids, must hold every field as stored.
 #[allow(clippy::too_many_arguments)]
 pub fn to_markdown_file(
     site: &Site,
@@ -408,41 +464,56 @@ fn write_and_check(
     // links as stored.
     let mut want = stored.clone();
     let mut file = stored;
-    each_field(schema.data(), &mut file, "", &mut |f, v, _| match &f.kind {
-        FieldKind::RichText { .. } if v.is_object() => {
-            *v = richtext::to_markdown(v, &f.kind, ctx).into()
-        }
-        FieldKind::Relationship {
-            relation_to,
-            has_many,
-            ..
-        } => {
-            for v in items(v, *has_many) {
-                let Some((c, id)) = target(v, relation_to) else {
-                    continue;
-                };
-                let slug = known.slugs.get(&(c.clone(), id));
-                *v = match (slug, relation_to.is_polymorphic()) {
-                    (Some(s), false) => s.clone().into(),
-                    (Some(s), true) => format!("{c}/{s}").into(),
-                    (None, false) => json!({"id": id.to_string()}),
-                    (None, true) => json!({"relationTo": c, "id": id.to_string()}),
-                };
+    let from = rel.parent().unwrap_or(Path::new(""));
+    each_field(
+        schema.data(),
+        &mut file,
+        "",
+        &mut |f, v, at| match &f.kind {
+            // The body's paths go in once its text is read below.
+            FieldKind::RichText { .. } if v.is_object() => {
+                let md = richtext::to_markdown(v, &f.kind, ctx);
+                *v = match at == body {
+                    true => md,
+                    false => known.with_paths(md, &f.kind, from),
+                }
+                .into()
             }
-        }
-        FieldKind::Upload {
-            relation_to,
-            has_many,
-            ..
-        } => {
-            for v in items(v, *has_many) {
-                if let Some((c, id)) = target(v, relation_to) {
-                    *v = format!("media:{c}/{id}").into();
+            FieldKind::Relationship {
+                relation_to,
+                has_many,
+                ..
+            } => {
+                for v in items(v, *has_many) {
+                    let Some((c, id)) = target(v, relation_to) else {
+                        continue;
+                    };
+                    let slug = known.slugs.get(&(c.clone(), id));
+                    *v = match (slug, relation_to.is_polymorphic()) {
+                        (Some(s), false) => s.clone().into(),
+                        (Some(s), true) => format!("{c}/{s}").into(),
+                        (None, false) => json!({"id": id.to_string()}),
+                        (None, true) => json!({"relationTo": c, "id": id.to_string()}),
+                    };
                 }
             }
-        }
-        _ => {}
-    });
+            FieldKind::Upload {
+                relation_to,
+                has_many,
+                ..
+            } => {
+                for v in items(v, *has_many) {
+                    if let Some((c, id)) = target(v, relation_to) {
+                        let path = (!relation_to.is_polymorphic())
+                            .then(|| known.path(from, &c, id))
+                            .flatten();
+                        *v = path.unwrap_or_else(|| format!("media:{c}/{id}")).into();
+                    }
+                }
+            }
+            _ => {}
+        },
+    );
     let Value::Object(mut file) = file else {
         unreachable!("an object stays an object")
     };
@@ -459,6 +530,10 @@ fn write_and_check(
     if !text.is_empty() {
         want[body] = json!({"format": "markdown", "value": text});
     }
+    let text = match schema.data().iter().find(|f| f.name == body) {
+        Some(f) => known.with_paths(text, &f.kind, from),
+        None => text,
+    };
     each_field(schema.data(), &mut want, "", &mut |f, v, at| {
         let written = at == body && !text.is_empty();
         if !written && matches!(f.kind, FieldKind::RichText { .. }) && v.is_object() {
@@ -498,6 +573,44 @@ fn write_and_check(
     });
     if back.status != want_status {
         return Err("its _status".into());
+    }
+    // Each path back to the upload it names, as push finds it: a field's value becomes its
+    // id, an image's destination `media:<collection>/<id>`.
+    let mut images: BTreeMap<&str, Vec<(std::ops::Range<usize>, String)>> = BTreeMap::new();
+    for l in &back.locals {
+        let named = known.named(from, &l.path);
+        let Some((c, id)) = named.filter(|(c, _)| l.targets == [c.clone()]) else {
+            return Err(format!(
+                "the upload {} in {}, which push wouldn't find",
+                l.path, l.at
+            ));
+        };
+        match &l.spot {
+            Spot::Field(false) => match value_at(&mut back.fields, &l.at) {
+                Some(v) => *v = id.to_string().into(),
+                None => return Err(format!("a difference at {}", l.at)),
+            },
+            Spot::Image(span) => {
+                (images.entry(&l.at).or_default()).push((span.clone(), format!("media:{c}/{id}")))
+            }
+            _ => return Err(format!("a difference at {}", l.at)),
+        }
+    }
+    for (at, mut edits) in images {
+        let src = value_at(&mut back.fields, at).and_then(|v| v.get_mut("value"));
+        let Some(Value::String(src)) = src else {
+            return Err(format!("a difference at {at}"));
+        };
+        edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        for (span, dest) in edits {
+            // `![alt](<path>)`: the destination is all after the last `](`.
+            let image = src.get(span.clone()).filter(|image| image.ends_with(')'));
+            let start = image.and_then(|image| image.rfind("]("));
+            let Some(start) = start else {
+                return Err(format!("a difference at {at}"));
+            };
+            src.replace_range(span.start + start + 2..span.end - 1, &dest);
+        }
     }
     for r in back.refs.iter().filter(|r| !r.rich) {
         let found = known.ids.get(&(r.collection.clone(), r.slug.clone()));
@@ -705,6 +818,89 @@ mod tests {
             ANN,
             &Known::default(),
         )
+    }
+
+    /// `shots`, an upload field and a body taking `media`, as a `.md` with `known`.
+    fn shot(known: &Known) -> Result<String, String> {
+        let schema = json!({"slug": "shots", "fields": [
+            {"name": "cover", "type": "upload", "relationTo": "media"},
+            {"name": "body", "type": "richText", "relationTo": ["media"],
+                "upload": {"collections": {"media": {}}}},
+        ]});
+        let schema = CollectionSchema::deserialize(schema).unwrap();
+        let media = json!({"slug": "media", "upload": true, "fields": []});
+        let remote = |schema| Remote {
+            schema,
+            drafts: false,
+            access: json!({"read": true}),
+        };
+        let site = Site {
+            collections: BTreeMap::from([
+                ("shots".to_owned(), remote(schema.clone())),
+                (
+                    "media".to_owned(),
+                    remote(CollectionSchema::deserialize(media).unwrap()),
+                ),
+            ]),
+            globals: BTreeMap::new(),
+            allow_id_on_create: false,
+        };
+        let kind = &body_field(&schema).unwrap().kind;
+        let body = richtext::from_markdown(&format!("![](media:media/{ANN})"), kind).unwrap();
+        let draft = json!({"cover": ANN.to_string(), "body": body});
+        let Value::Object(draft) = draft else {
+            unreachable!()
+        };
+        let rel = Path::new("shots/s.md");
+        to_markdown_file(&site, "shots", rel, &schema, &draft, None, ANN, known).unwrap()
+    }
+
+    fn with_upload(dir: &Path) -> Known {
+        let mut known = Known::default();
+        let view = UploadView {
+            url: String::new(),
+            width: None,
+            height: None,
+            alt: Some("A".into()),
+            mime_type: "image/png".into(),
+            filename: "a.png".into(),
+            srcset: Vec::new(),
+            sources: Vec::new(),
+        };
+        known.uploads.insert(("media".to_owned(), ANN), view);
+        known.pulled(dir, "media", ANN, Path::new("media/a.png"));
+        known
+    }
+
+    #[test]
+    fn a_pulled_upload_is_its_path_and_reads_back_as_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("media")).unwrap();
+        std::fs::write(dir.path().join("media/a.png"), b"png").unwrap();
+        let md = shot(&with_upload(dir.path())).unwrap();
+        assert!(md.contains("\ncover: ../media/a.png\n"), "{md}");
+        assert!(md.ends_with("![A](../media/a.png)\n"), "{md}");
+        // Not pulled this run: by id.
+        let md = shot(&Known {
+            files: HashMap::new(),
+            by_file: HashMap::new(),
+            ..with_upload(dir.path())
+        })
+        .unwrap();
+        assert!(
+            md.contains(&format!("\ncover: media:media/{ANN}\n")),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn a_path_push_wouldnt_find_is_json_and_says_why() {
+        // The file isn't there: push couldn't open it.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            shot(&with_upload(dir.path())).unwrap_err(),
+            "the upload ../media/a.png in cover, which push wouldn't find"
+        );
     }
 
     #[test]

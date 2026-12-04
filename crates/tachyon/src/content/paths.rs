@@ -141,6 +141,11 @@ impl Claims {
         free && distinct
     }
 
+    /// Whether this run claimed `rel`, written or not.
+    pub fn taken(&self, rel: &Path) -> bool {
+        self.folded.contains(&fold(&rel.to_string_lossy()))
+    }
+
     /// Records a file this run wrote, by device and inode.
     pub fn wrote(&mut self, meta: &Metadata) {
         self.written.insert((meta.dev(), meta.ino()));
