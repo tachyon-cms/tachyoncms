@@ -42,6 +42,3 @@ export function prune(fields: Field[], keep: (f: Field, path: string) => boolean
  * their own. */
 export const whereConditionsHold = (fields: Field[], doc: Record<string, unknown>): Field[] =>
   prune(fields, (f) => conditionHolds(f, [], doc));
-
-/** Whether any of the top-level `fields` shows in `doc`, as their conditions say. */
-export const anyShown = (fields: Field[], doc: Record<string, unknown>): boolean => fields.some((f) => conditionHolds(f, [], doc));

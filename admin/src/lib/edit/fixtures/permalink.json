@@ -1,0 +1,476 @@
+[
+  {
+    "name": "a slug fills its placeholder",
+    "url": "/blog/{slug}",
+    "fields": [
+      {
+        "name": "title",
+        "type": "text"
+      },
+      {
+        "name": "slug",
+        "type": "slug",
+        "from": "title"
+      }
+    ],
+    "values": {
+      "title": "Hello world",
+      "slug": "hello-world"
+    },
+    "expected": "/blog/hello-world"
+  },
+  {
+    "name": "each value is one segment, percent-encoded",
+    "url": "/blog/{slug}?t={title}",
+    "fields": [
+      {
+        "name": "title",
+        "type": "text"
+      },
+      {
+        "name": "slug",
+        "type": "slug"
+      }
+    ],
+    "values": {
+      "title": "A b/c?&\"<é",
+      "slug": "about/team"
+    },
+    "expected": "/blog/about%2Fteam?t=A%20b%2Fc%3F%26%22%3C%C3%A9"
+  },
+  {
+    "name": "the unreserved marks stay, the others are encoded",
+    "url": "/{title}",
+    "fields": [
+      {
+        "name": "title",
+        "type": "text"
+      }
+    ],
+    "values": {
+      "title": "a-b_c.d~e!f'g(h)i*j"
+    },
+    "expected": "/a-b_c.d~e%21f%27g%28h%29i%2Aj"
+  },
+  {
+    "name": "a text field inside a row or a collapsible counts as top-level",
+    "url": "/p/{code}",
+    "fields": [
+      {
+        "type": "row",
+        "fields": [
+          {
+            "name": "code",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "type": "collapsible",
+        "label": "More",
+        "fields": [
+          {
+            "name": "other",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "values": {
+      "code": "x1"
+    },
+    "expected": "/p/x1"
+  },
+  {
+    "name": "an empty value gives nothing",
+    "url": "/blog/{slug}",
+    "fields": [
+      {
+        "name": "slug",
+        "type": "slug"
+      }
+    ],
+    "values": {
+      "slug": ""
+    },
+    "expected": null
+  },
+  {
+    "name": "a missing value gives nothing",
+    "url": "/blog/{slug}",
+    "fields": [
+      {
+        "name": "slug",
+        "type": "slug"
+      }
+    ],
+    "values": {},
+    "expected": null
+  },
+  {
+    "name": "a .. value gives nothing",
+    "url": "/blog/{slug}",
+    "fields": [
+      {
+        "name": "slug",
+        "type": "slug"
+      }
+    ],
+    "values": {
+      "slug": ".."
+    },
+    "expected": null
+  },
+  {
+    "name": "a . value gives nothing",
+    "url": "/blog/{slug}/x",
+    "fields": [
+      {
+        "name": "slug",
+        "type": "slug"
+      }
+    ],
+    "values": {
+      "slug": "."
+    },
+    "expected": null
+  },
+  {
+    "name": "a value that only becomes a dot segment beside the template gives nothing",
+    "url": "/blog/%2e{slug}",
+    "fields": [
+      {
+        "name": "slug",
+        "type": "slug"
+      }
+    ],
+    "values": {
+      "slug": "."
+    },
+    "expected": null
+  },
+  {
+    "name": "dots inside a name are just characters",
+    "url": "/blog/{slug}",
+    "fields": [
+      {
+        "name": "slug",
+        "type": "slug"
+      }
+    ],
+    "values": {
+      "slug": "..."
+    },
+    "expected": "/blog/..."
+  },
+  {
+    "name": "a number field can't fill a placeholder",
+    "url": "/n/{n}",
+    "fields": [
+      {
+        "name": "n",
+        "type": "number"
+      }
+    ],
+    "values": {
+      "n": 3
+    },
+    "expected": null
+  },
+  {
+    "name": "a field inside a group can't fill a placeholder",
+    "url": "/g/{deep}",
+    "fields": [
+      {
+        "name": "meta",
+        "type": "group",
+        "fields": [
+          {
+            "name": "deep",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "values": {
+      "meta": {
+        "deep": "x"
+      },
+      "deep": "y"
+    },
+    "expected": null
+  },
+  {
+    "name": "a virtual field can't fill a placeholder",
+    "url": "/a/{authorName}",
+    "fields": [
+      {
+        "name": "author",
+        "type": "relationship",
+        "relationTo": "users"
+      },
+      {
+        "name": "authorName",
+        "type": "text",
+        "virtual": "author.name"
+      }
+    ],
+    "values": {
+      "authorName": "Ann"
+    },
+    "expected": null
+  },
+  {
+    "name": "a placeholder naming no field gives nothing",
+    "url": "/x/{nothing}",
+    "fields": [
+      {
+        "name": "title",
+        "type": "text"
+      }
+    ],
+    "values": {
+      "title": "t"
+    },
+    "expected": null
+  },
+  {
+    "name": "a template without placeholders is itself",
+    "url": "https://www.example.com/about",
+    "fields": [
+      {
+        "name": "title",
+        "type": "text"
+      }
+    ],
+    "values": {},
+    "expected": "https://www.example.com/about"
+  },
+  {
+    "name": "a placeholder used twice fills both",
+    "url": "/{slug}/{slug}",
+    "fields": [
+      {
+        "name": "slug",
+        "type": "slug"
+      }
+    ],
+    "values": {
+      "slug": "a"
+    },
+    "expected": "/a/a"
+  },
+  {
+    "name": "an unclosed { gives nothing",
+    "url": "/blog/{slug",
+    "fields": [
+      {
+        "name": "slug",
+        "type": "slug"
+      }
+    ],
+    "values": {
+      "slug": "a"
+    },
+    "expected": null
+  },
+  {
+    "name": "two values that make .. together give nothing",
+    "url": "/x/{a}{b}",
+    "fields": [
+      {
+        "name": "a",
+        "type": "text"
+      },
+      {
+        "name": "b",
+        "type": "text"
+      }
+    ],
+    "values": {
+      "a": ".",
+      "b": "."
+    },
+    "expected": null
+  },
+  {
+    "name": "an uppercase %2E in the template counts as a dot",
+    "url": "/blog/{slug}%2E",
+    "fields": [
+      {
+        "name": "slug",
+        "type": "slug"
+      }
+    ],
+    "values": {
+      "slug": "."
+    },
+    "expected": null
+  },
+  {
+    "name": "a field in a named tab sits in a group, so can't fill",
+    "url": "/c/{code}",
+    "fields": [
+      {
+        "type": "tabs",
+        "tabs": [
+          {
+            "name": "meta",
+            "label": "Meta",
+            "fields": [
+              {
+                "name": "code",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "values": {
+      "code": "x",
+      "meta": {
+        "code": "x"
+      }
+    },
+    "expected": null
+  },
+  {
+    "name": "an upload's filename fills a placeholder",
+    "url": "/media/{filename}",
+    "upload": {},
+    "fields": [
+      {
+        "name": "alt",
+        "type": "text"
+      }
+    ],
+    "dataOnly": [
+      {
+        "name": "filename",
+        "type": "text",
+        "builtin": true,
+        "admin": {
+          "readOnly": true
+        }
+      },
+      {
+        "name": "mimeType",
+        "type": "text",
+        "builtin": true,
+        "admin": {
+          "readOnly": true
+        }
+      },
+      {
+        "name": "filesize",
+        "type": "number",
+        "builtin": true,
+        "admin": {
+          "readOnly": true
+        },
+        "integer": true,
+        "min": 0.0
+      },
+      {
+        "name": "width",
+        "type": "number",
+        "builtin": true,
+        "admin": {
+          "readOnly": true
+        },
+        "integer": true,
+        "min": 0.0
+      },
+      {
+        "name": "height",
+        "type": "number",
+        "builtin": true,
+        "admin": {
+          "readOnly": true
+        },
+        "integer": true,
+        "min": 0.0
+      },
+      {
+        "name": "focalX",
+        "type": "number",
+        "builtin": true,
+        "default": 50,
+        "max": 100.0,
+        "min": 0.0
+      },
+      {
+        "name": "focalY",
+        "type": "number",
+        "builtin": true,
+        "default": 50,
+        "max": 100.0,
+        "min": 0.0
+      },
+      {
+        "name": "url",
+        "type": "text",
+        "builtin": true,
+        "admin": {
+          "readOnly": true
+        },
+        "computed": true
+      },
+      {
+        "name": "thumbnailURL",
+        "type": "text",
+        "builtin": true,
+        "admin": {
+          "readOnly": true
+        },
+        "computed": true
+      },
+      {
+        "name": "sizes",
+        "type": "group",
+        "builtin": true,
+        "admin": {
+          "readOnly": true
+        },
+        "fields": []
+      },
+      {
+        "name": "blurhash",
+        "type": "text",
+        "builtin": true,
+        "admin": {
+          "readOnly": true
+        }
+      },
+      {
+        "name": "sha256",
+        "type": "text",
+        "builtin": true,
+        "admin": {
+          "readOnly": true
+        }
+      },
+      {
+        "name": "storedSha256",
+        "type": "text",
+        "builtin": true,
+        "admin": {
+          "readOnly": true
+        }
+      },
+      {
+        "name": "hashSkipped",
+        "type": "boolean",
+        "builtin": true,
+        "admin": {
+          "readOnly": true
+        }
+      }
+    ],
+    "values": {
+      "filename": "a b.png"
+    },
+    "expected": "/media/a%20b.png"
+  }
+]

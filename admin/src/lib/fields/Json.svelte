@@ -6,7 +6,8 @@
   import { reportInvalid } from "./invalid.svelte.ts";
   import type { FieldProps } from "./props.ts";
 
-  // Edited as text and parsed when the box is left; what's sent is the parsed value.
+  // Edited as text; each parseable state is the value at once, so Save, Ctrl+S and the leave
+  // guard see it while focus stays in the box. Text that doesn't parse is named on leaving.
   let { field, path, value = $bindable(), readOnly, errors, compact }: FieldProps = $props();
   const show = (v: unknown) => (v == null ? "" : JSON.stringify(v, null, 2));
   let text = $state(show(value));
@@ -42,14 +43,15 @@
     });
   });
 
-  function parse() {
-    wrong = problem;
+  function commit(e: Event & { currentTarget: HTMLTextAreaElement }) {
+    // Not left to the binding, which may run after this.
+    text = e.currentTarget.value;
     if (!problem) value = text.trim() ? JSON.parse(text) : null;
   }
 </script>
 
 <Field {field} errors={wrong ? [...errors, wrong] : errors} {readOnly} {compact}>
   {#snippet children(a)}
-    <textarea {...a} class="mono" rows="6" spellcheck="false" autocapitalize="off" readonly={readOnly} bind:value={text} onblur={parse}></textarea>
+    <textarea {...a} class="mono" rows="6" spellcheck="false" autocapitalize="off" readonly={readOnly} bind:value={text} oninput={commit} onblur={() => (wrong = problem)}></textarea>
   {/snippet}
 </Field>

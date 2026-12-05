@@ -1,0 +1,88 @@
+import { goto } from "$app/navigation";
+import { request } from "#lib/api/client.ts";
+import { ApiError } from "#lib/api/errors.ts";
+import type { Form } from "#lib/form/form.svelte.ts";
+import { docHref } from "#lib/nav.ts";
+import { heldRequest } from "#lib/session.svelte.ts";
+
+type Obj = Record<string, unknown>;
+type Answers = { read?: boolean; create?: boolean; update?: boolean };
+/** S5's answer for one document: `/api/access`'s entry with each "conditional" settled. */
+export type DocAccess = { update?: boolean; delete?: boolean; fields?: Record<string, Answers> };
+
+/** What the create screen hands the edit screen when the save after its POST failed. */
+export type Unsaved = App.PageState["unsaved"];
+
+const docPath = (slug: string, id: string) => `/api/${slug}/${encodeURIComponent(id)}`;
+const globalPath = (slug: string) => `/api/globals/${encodeURIComponent(slug)}`;
+
+let moving: string | null = null;
+/** Whether `to` is where Create is moving, while it does: the one navigation the leave
+ * guard lets through. */
+export const isCreateRedirect = (to: URL | undefined): boolean => !!to && moving !== null && to.pathname === moving;
+
+/** A document as the edit screen opens it (D13), and what the caller may do with it (S5). */
+export async function loadDocument(
+  slug: string,
+  id: string,
+  { draft, signal, global }: { draft: boolean; signal?: AbortSignal; global?: boolean },
+): Promise<{ doc: Obj; access: DocAccess }> {
+  const path = global ? globalPath(slug) : docPath(slug, id);
+  const [doc, access] = await Promise.all([
+    request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined }, signal }),
+    request<DocAccess>("GET", `${path}/access`, { signal }),
+  ]);
+  return { doc, access };
+}
+
+/** Saves `form` (D15): a new document is posted and the screen moves to its id, an existing
+ * one or a global is patched on the `updatedAt` it was loaded or last saved at (a global's
+ * first save makes it). Throws what the API throws, leaving the form's values and dirty
+ * state as they were. */
+export async function save(
+  form: Form,
+  { slug, id, draft, global }: { slug: string; id?: string; draft: boolean; global?: boolean },
+): Promise<Obj> {
+  if (global) return patch(form, globalPath(slug), draft);
+  if (id === undefined) {
+    const sent = form.beginSave();
+    const json = form.patch();
+    const doc = await heldRequest<Obj & { id: string }>("POST", `/api/${slug}`, { json });
+    await form.markSaved(doc, sent);
+    let unsaved: Unsaved;
+    try {
+      // What was typed while it was on its way goes to the new document, so it isn't lost
+      // and a second Create can't make a second one.
+      while (form.dirty) await patch(form, docPath(slug, doc.id), draft);
+    } catch (err) {
+      if (!(err instanceof ApiError)) throw err;
+      // This screen goes either way, so the edit screen gets the typing and the refusal to show.
+      const { status, title, detail, code, errors, requestId } = err;
+      unsaved = {
+        values: JSON.parse(JSON.stringify(form.values)) as Obj,
+        updatedAt: form.updatedAt,
+        error: { status, title, detail, code, errors, requestId },
+      };
+    }
+    // The edit screen reads it back, as saved. `docHref` is built with resolve().
+    moving = docHref(slug, doc.id);
+    try {
+      // eslint-disable-next-line svelte/no-navigation-without-resolve
+      await goto(moving, { replace: true, state: unsaved ? { created: true, unsaved } : { created: true } });
+    } finally {
+      moving = null;
+    }
+    return doc;
+  }
+  return patch(form, docPath(slug, id), draft);
+}
+
+async function patch(form: Form, path: string, draft: boolean): Promise<Obj> {
+  const sent = form.beginSave();
+  const json = form.patch();
+  // Without a known `updatedAt` no precondition can be right, so none is sent.
+  const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
+  const answer = await heldRequest<Obj>("PATCH", path, { json, headers });
+  await form.markSaved(answer, sent, () => request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined } }));
+  return answer;
+}

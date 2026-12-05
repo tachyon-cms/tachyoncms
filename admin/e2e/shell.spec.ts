@@ -100,7 +100,8 @@ test.describe("the shell", { tag: "@cross" }, () => {
     await expectAccessible(page);
     await page.unroute(gone);
     await banner.getByRole("button", { name: "Reload" }).click();
-    await expect(glance(page).getByRole("link", { name: /^\d+ Events$/ })).toBeVisible();
+    // "1 Event" once another test has made exactly one.
+    await expect(glance(page).getByRole("link", { name: /^\d+ Events?$/ })).toBeVisible();
     await expect(page.getByRole("alert")).toHaveCount(0);
   });
 
