@@ -17,6 +17,12 @@ const withQuery = (path: string, query?: Query) => {
 };
 
 let writesBlocked = false;
+let failed: (e: ApiError, path: string) => void = () => {};
+
+/** Calls `cb` with every error answer the API gives, before the caller sees it. */
+export function onFailure(cb: (e: ApiError, path: string) => void): void {
+  failed = cb;
+}
 
 /** Another account took over this tab: from now on until the page reloads, no write leaves it,
  * so nothing typed for one user is saved as another. */
@@ -62,7 +68,9 @@ export async function request<T>(method: string, path: string, opts: Options = {
 function answer<T>(method: string, path: string, status: number, header: (name: string) => string | null, text: string): T {
   if (status < 200 || status > 299) {
     noteFailure(status, path);
-    throw toApiError(status, header, text);
+    const e = toApiError(status, header, text);
+    failed(e, path);
+    throw e;
   }
   let body: T;
   try {

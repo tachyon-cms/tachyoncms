@@ -1,5 +1,5 @@
 import type { APIRequestContext, Page } from "@playwright/test";
-import { PASSWORD, apiAs, expect, expectAccessible, newUser, signIn, test, uniqueTitle } from "./fixtures.ts";
+import { PASSWORD, accountMenu, apiAs, expect, expectAccessible, newUser, signIn, signOut, test, uniqueTitle } from "./fixtures.ts";
 
 // No screen saves anything yet, so a save here is the page's own API client, reached through
 // the handle an e2e build (`npm run build:e2e`) leaves on window.
@@ -78,7 +78,7 @@ test("a session ended elsewhere asks for the password on save, then saves once",
   await expect(dialog).toBeVisible();
   expect(await page.evaluate(() => document.querySelector("dialog")?.matches(":modal"))).toBe(true);
   expect(await page.evaluate(() => document.querySelector("dialog")?.contains(document.activeElement))).toBe(true);
-  const behind = page.getByRole("button", { name: "Sign out" });
+  const behind = accountMenu(page);
   await expect(behind).toHaveCount(1);
   await expect(behind.click({ trial: true, timeout: 1000 })).rejects.toThrow();
 
@@ -89,7 +89,7 @@ test("a session ended elsewhere asks for the password on save, then saves once",
   // The refused one, then the one replay.
   expect(sent.filter((w) => w.startsWith("PATCH"))).toEqual([`PATCH /api/topics/${topic.id}`, `PATCH /api/topics/${topic.id}`]);
   expect(await topicName(admin, topic.id)).toBe(name);
-  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(accountMenu(page)).toBeVisible();
 });
 
 test("signing in as someone else meanwhile drops the held save", async ({ page, context, admin }) => {
@@ -113,7 +113,7 @@ test("signing in as someone else meanwhile drops the held save", async ({ page, 
 
   await dialog.getByRole("button", { name: "Reload" }).click();
   await expect(dialog).toBeHidden();
-  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(accountMenu(page)).toBeVisible();
   expect(sent.filter((w) => w.startsWith("PATCH"))).toEqual([`PATCH /api/topics/${topic.id}`]);
   expect(await topicName(admin, topic.id)).toBe(topic.name);
 });
@@ -126,7 +126,7 @@ test("an account switch in another tab blocks every write here", async ({ page, 
 
   const other = await context.newPage();
   await other.goto("/admin/");
-  await other.getByRole("button", { name: "Sign out" }).click();
+  await signOut(other);
   await expect(other).toHaveURL(/\/admin\/sign-in\/$/);
   // Told by the other tab, not on its next focus.
   await expect(expiredDialog(page)).toBeVisible();
@@ -154,13 +154,13 @@ test("an account switch in another tab blocks every write here", async ({ page, 
   await reloaded;
   await expect(dialog).toBeHidden();
   await expect(page).toHaveURL(/\/admin\/$/);
-  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(accountMenu(page)).toBeVisible();
   expect(sent).toEqual([]);
   expect(await topicName(admin, topic.id)).toBe(topic.name);
   const me = (await (await other.request.get("/api/auth/me")).json()) as { email: string };
   expect(me.email).toBe(bob.email);
   await other.reload();
-  await expect(other.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(accountMenu(other)).toBeVisible();
 });
 
 test("a dead session is noticed when the tab comes back into view", async ({ page, admin }) => {

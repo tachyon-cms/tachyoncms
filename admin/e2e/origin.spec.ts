@@ -1,5 +1,5 @@
 import { chromium } from "@playwright/test";
-import { ADMIN, PASSWORD, expect, test } from "./fixtures.ts";
+import { ADMIN, PASSWORD, expect, signOut, test } from "./fixtures.ts";
 
 test("off https and localhost, sign-in says why it can't work", async ({ browserName }) => {
   test.skip(browserName !== "chromium", "needs Chromium's --host-resolver-rules");
@@ -27,7 +27,7 @@ test("at an address other than public_url, a refused write names both", async ({
   await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page).toHaveURL(`${base}/admin/`);
-  await page.getByRole("button", { name: "Sign out" }).click();
+  await signOut(page);
   // The words around `public_url` and `[auth] allowed_origins`, which show as code.
   await expect(page.getByRole("alert")).toContainText(
     `The server expects to be used at https://localhost:3443, but this page is at ${base}. Open the admin there, or add this address to public_url or [auth] allowed_origins.`,

@@ -111,6 +111,39 @@
     ]
   },
   {
+    "slug": "pages",
+    "labels": { "singular": "Page", "plural": "Pages" },
+    "fields": [{ "name": "title", "type": "text", "required": true }]
+  },
+  {
+    "slug": "events",
+    "labels": { "singular": "Event", "plural": "Events" },
+    "fields": [{ "name": "title", "type": "text", "required": true }]
+  },
+  {
+    "slug": "faqs",
+    "labels": { "singular": "FAQ", "plural": "FAQs" },
+    "fields": [{ "name": "title", "type": "text", "required": true }]
+  },
+  {
+    "slug": "products",
+    "labels": { "singular": "Product", "plural": "Products" },
+    "admin": { "group": "Shop" },
+    "fields": [{ "name": "title", "type": "text", "required": true }]
+  },
+  {
+    "slug": "orders",
+    "labels": { "singular": "Order", "plural": "Orders" },
+    "admin": { "group": "Shop" },
+    "fields": [{ "name": "title", "type": "text", "required": true }]
+  },
+  {
+    "slug": "redirects",
+    "labels": { "singular": "Redirect", "plural": "Redirects" },
+    "admin": { "hidden": true },
+    "fields": [{ "name": "title", "type": "text", "required": true }]
+  },
+  {
     "slug": "settings",
     "kind": "global",
     "labels": { "singular": "Settings", "plural": "Settings" },

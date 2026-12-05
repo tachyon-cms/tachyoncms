@@ -46,6 +46,11 @@
   src: url("@fontsource/geist-mono/files/geist-mono-latin-400-normal.woff2") format("woff2");
 }
 
+/* The top bar is sticky and 3rem tall: focus and anchors scroll to below it (WCAG 2.4.11). */
+html {
+  scroll-padding-top: 3.5rem;
+}
+
 body {
   margin: 0;
   background: var(--c-bg);
