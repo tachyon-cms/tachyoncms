@@ -24,4 +24,4 @@ export function compress(buildDir) {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) compress(process.argv[2] ?? "build");
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) compress(process.argv[2] ?? "build");

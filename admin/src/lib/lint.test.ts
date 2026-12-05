@@ -37,3 +37,21 @@ test("t(key) with a variable is an error", () =>
   expect(rules("t(key);")).toContain("no-restricted-syntax"));
 
 test("t() with a literal key passes", () => expect(rules('t("test.hello");')).toEqual([]));
+
+test("a run-time <script> or <iframe> is an error", () => {
+  expect(rules('document.createElement("script");')).toContain("no-restricted-syntax");
+  expect(rules('document.createElement("iframe");')).toContain("no-restricted-syntax");
+});
+
+test("srcdoc is an error", () => {
+  expect(rules('f.setAttribute("srcdoc", x);')).toContain("no-restricted-syntax");
+  expect(rules("f.srcdoc = x;")).toContain("no-restricted-properties");
+});
+
+test("<iframe>, <object> and <embed> elements are errors", () => {
+  for (const tag of ["iframe", "object", "embed"])
+    expect(rules(`<${tag} />`, "src/lib/x.svelte")).toContain("svelte/no-restricted-html-elements");
+});
+
+test("tests keep the run-time <style> rule", () =>
+  expect(rules('document.createElement("style");', "src/lib/x.test.ts")).toContain("no-restricted-syntax"));

@@ -1,7 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 import { measure, overBudget } from "./size.mjs";
 
@@ -44,7 +46,31 @@ test("an oversized chunk, CSS and total each fail", () => {
   expect(overBudget(measure(fixture(files))).join("\n")).toMatch(/together/);
 });
 
-test("importing size.mjs doesn't run the CLI", () => {
-  // The CLI would exit the test process or print; reaching this line shows it didn't.
-  expect(typeof measure).toBe("function");
+const cli = fileURLToPath(new URL("./size.mjs", import.meta.url));
+const exit = (dir: string) => {
+  try {
+    execFileSync("node", [cli, dir], { stdio: "pipe" });
+    return 0;
+  } catch (e) {
+    return (e as { status: number }).status;
+  }
+};
+
+test("the CLI exits 1 on a .map and 0 on a clean build", () => {
+  expect(exit(fixture({ "a.js.map": "{}" }))).toBe(1);
+  expect(exit(fixture({ "index.html": modulepreload("_app/x.js"), "_app/x.js": "let a = 1;" }))).toBe(0);
+});
+
+test("a compressed .map sibling counts as a map", () =>
+  expect(measure(fixture({ "a.js.map.br": "x" })).maps).toEqual(["a.js.map.br"]));
+
+test("reordered link attributes still count toward sign-in JS", () => {
+  const html = '<link rel="modulepreload" href="/admin/_app/x.js">';
+  const m = measure(fixture({ "index.html": html, "_app/x.js": random(101 * 1024) }));
+  expect(overBudget(m)[0]).toMatch(/sign-in/);
+});
+
+test("an index.html with no preload links fails", () => {
+  const m = measure(fixture({ "index.html": "<html></html>" }));
+  expect(overBudget(m)[0]).toMatch(/no modulepreload/);
 });
