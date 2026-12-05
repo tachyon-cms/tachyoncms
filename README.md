@@ -11,7 +11,7 @@
 A headless CMS written in Rust. One binary, one Postgres database, and an API generated from the content types you define.
 
 > [!WARNING]
-> TachyonCMS is pre-alpha. The core content API, sign-in, access rules, drafts, publishing and uploads work today. The admin UI and GraphQL don't exist yet, so don't put it on a public network. Watch the repo to follow along, or jump in.
+> TachyonCMS is pre-alpha. The core content API, sign-in, access rules, drafts, publishing, uploads, live preview's server side and content as files work today. The admin UI and GraphQL don't exist yet, so don't put it on a public network. Watch the repo to follow along, or jump in.
 
 The full documentation, with a step-by-step tutorial and a complete API reference, is at **[docs.tachyoncms.com](https://docs.tachyoncms.com)**.
 
@@ -44,6 +44,8 @@ We think you can have both. Here's what we're building toward:
 - Build pages from blocks, and write long-form text as rich text, in JSON or Markdown. Read it back as JSON, HTML, Markdown or plain text with `?format=`. [Pages and rich text](#pages-and-rich-text) shows how.
 - Write in drafts and publish when you're ready, now or at a set time. Every document can keep its history, show what changed between any two versions and go back to one, and a deleted document waits in the trash until you restore it or delete it for good. [Drafts, versions and publishing](#drafts-versions-and-publishing) shows how.
 - Upload images and files into any collection you like, get each image back resized in AVIF and WebP, crop it, paste it from a URL, and keep it on disk, S3, R2, Azure or Google Cloud Storage. Files answer to the same access rules as everything else. [Uploads and the media library](#uploads-and-the-media-library) shows how.
+- See a draft on your own site before it's live, redraw the page as unsaved changes come in, and send a share link to someone with no account. [Live preview](#live-preview) shows how.
+- Keep content as Markdown in Git. `tachyon content push` puts a folder of Markdown and JSON on a server, images included, and publishes it from CI if you ask; `tachyon content pull` writes a server back out as the same files. [Pushing and pulling content](#pushing-and-pulling-content) shows how.
 
 ## Try it
 
@@ -59,7 +61,7 @@ docker run -d --name tachyon-db --network tachyon \
 docker run --rm --network tachyon -p 127.0.0.1:3000:3000 \
   -e TACHYON_DATABASE_URL=postgres://tachyon:tachyon@tachyon-db:5432/tachyon \
   -e TACHYON_PUBLIC_URL=http://localhost:3000 \
-  ghcr.io/tachyon-cms/tachyoncms:v0.3.0
+  ghcr.io/tachyon-cms/tachyoncms:v0.4.0
 ```
 
 ### From a release
@@ -67,8 +69,8 @@ docker run --rm --network tachyon -p 127.0.0.1:3000:3000 \
 Download the archive for your platform from the [latest release](https://github.com/tachyon-cms/tachyoncms/releases). There are Linux builds (x86_64 and arm64, static) and macOS builds (Intel and Apple silicon). Then point it at a Postgres database:
 
 ```bash
-tar xzf tachyon_0.3.0_*.tar.gz
-TACHYON_DATABASE_URL=postgres://user:pass@localhost:5432/tachyon ./tachyon_0.3.0_*/tachyon serve
+tar xzf tachyon_0.4.0_*.tar.gz
+TACHYON_DATABASE_URL=postgres://user:pass@localhost:5432/tachyon ./tachyon_0.4.0_*/tachyon serve
 ```
 
 The release notes show how to check a download's signature with cosign.
@@ -379,15 +381,15 @@ Without drafts, saving is publishing. Fix a typo in a live post and the fix is l
 
 `"versions": true` keeps history and nothing more: every update goes live, and every update is recorded. `"drafts": true` adds the draft copy. The `autosave` form also allows `PATCH ?autosave=true`, which saves the draft without recording a version, so an editor that saves every couple of seconds doesn't bury your history; `interval` is kept with the schema, in milliseconds, for that editor to use. `maxVersions` is how many versions each document keeps, oldest dropped first. It's 100 unless you say otherwise, and 0 keeps every one. Globals take the same option.
 
-Sending the same document twice records two versions, because every update counts. Add `?skipUnchanged=true` to a `PATCH` and a save that changes nothing writes nothing: you get the stored document back with a `200`, no new version, and `updatedAt` left alone. Blocks you send without an `id`, in a blocks field or in rich text, keep the stored ids by position. A file upload or an image edit always writes, and so does a patch that names a field you can't read. On main, not in a release yet; collections and globals both take it.
+Sending the same document twice records two versions, because every update counts. Add `?skipUnchanged=true` to a `PATCH` and a save that changes nothing writes nothing: you get the stored document back with a `200`, no new version, and `updatedAt` left alone. Blocks you send without an `id`, in a blocks field or in rich text, keep the stored ids by position. A file upload or an image edit always writes, and so does a patch that names a field you can't read. Collections and globals both take it.
 
 Publishing makes the whole draft live, including an edit someone else made after you last looked. To publish only what you meant to, give `POST …/publish` a JSON body:
 
 - `updatedAt`: the draft's `updatedAt` as you read it. If the draft changed since, you get a `409` and nothing goes live.
-- `onlyFields`: the fields you changed. If the draft differs from the live copy anywhere else, you get a `409` whose `fields` lists those fields. A field you can't read, or one that holds a subfield you can't read, is counted in the message, never named, and always blocks. A file replaced in the draft counts as a change to its built-in fields.
+- `onlyFields`: the fields you changed. If the draft differs from the live copy anywhere else, you get a `409` whose `fields` lists those fields. A field you can't read, or one that holds a subfield you can't read, is counted in the message, never named, and always blocks. A file replaced in the draft counts as a change to its built-in fields. Inside a group, name one subfield by its path, `seo.title`, and the rest of the group is checked one field at a time.
 - `skipUnchanged`: `true` publishes nothing when the draft and the live copy already match. It never skips for a caller who can't read every field, since a skip would tell them a hidden field matches.
 
-With no body, publishing works as it always has. On main, not in a release yet; collections and globals both take it.
+With no body, publishing works as it always has. Collections and globals both take it. Each refusal a script can act on carries a `code`, so you never match on the message: `stale`, `outside` (with `hidden`, the count of fields you can't read) and `missing-link`.
 
 #### Writing a draft
 
@@ -402,7 +404,7 @@ curl -X POST localhost:3000/api/posts/$ID/publish -H "authorization: Bearer $TOK
 curl -X POST localhost:3000/api/posts/$ID/unpublish -H "authorization: Bearer $TOKEN"
 ```
 
-Publishing copies the draft over what's live, and this is where the full validation happens. A missing required field is a 422 naming its path, and every link has to point at a published document you can read. Unique values are only compared between published copies, so two drafts can share a slug; the clash turns up when you publish the second, as a 422 at the field. Unpublishing takes a document off the site and leaves its draft as it was. Unpublishing something that was never published is a 409. A global publishes at `/api/globals/{slug}/publish`.
+Publishing copies the draft over what's live, and this is where the full validation happens. A missing required field is a 422 naming its path, and every link has to point at a published document you can read. Unique values are only compared between published copies, so two drafts can share a slug; the clash turns up when you publish the second, as a 422 at the field. That leaves two drafts that link each other stuck, each waiting for the other, so `POST /api/publish-batch` publishes up to 100 drafts together, all or none, and a link between them counts as live. Unpublishing takes a document off the site and leaves its draft as it was. Unpublishing something that was never published is a 409. A global publishes at `/api/globals/{slug}/publish`.
 
 A published copy carries `publishedAt`. That makes it a reserved name in collections with drafts: a schema that turns drafts on while it has a top-level `publishedAt` field of its own gets a 422 naming it. Collections without drafts keep any `publishedAt` field they already had.
 
@@ -464,7 +466,7 @@ API keys have a third kind of scope. `posts:read` reads what's published and not
 
 #### Live preview
 
-> On main, not in a release yet. This is the server half, share links and the front-end packages. The admin's preview pane comes later, and so do the helpers for your site's preview route.
+> This is the server half, share links and the front-end packages. The admin's preview pane comes with the admin, and so do the helpers for your site's preview route.
 
 A draft is only half reviewed until you've seen it on the page. Tell the schema where a document lives on your site, and the server will hand the admin a link to it:
 
@@ -608,7 +610,7 @@ Scripts mint with a `posts:share` key (or `*:share`). It reads drafts as `read:d
 
 ##### On your site
 
-Your front-end needs a few lines to listen. Three packages do it, and they're on main now, published to npm from the next release:
+Your front-end needs a few lines to listen. Three packages do it:
 
 ```bash
 npm install @tachyoncms/live-preview-react   # or -vue, or plain @tachyoncms/live-preview
@@ -640,9 +642,9 @@ subscribe({
 
 Each change goes through `POST .../live-preview` with the populate token, so what you get back is what reading the draft would give you if it were saved: links populated, read rules applied. Nothing is written and no hooks run, and a value a save would refuse is just left out. Messages count only when they come from `serverURL`'s origin, and from the window that frames or opened your page. `serverURL` is that origin and nothing more; a path prefix for the API goes in `apiRoute`. The token lives in memory, never in a URL or storage. A change that lands before the token waits for it, and an expired token waits for the next one. Once there's a token, typing is debounced, and a newer change cancels the request still out. If your site reads drafts on its own server instead, `RefreshRouteOnSave` (React) calls your `refresh` after each create, save, autosave, publish or delete.
 
-#### Also changed since v0.2.0
+#### Also changed since v0.3.0
 
-`POST`, `PATCH` and `DELETE` on documents now refuse query parameters they don't take, with a 400 that names the parameter. v0.2.0 ignored them, so a client that sends extra ones will start getting errors. And a write that collides with another one in the database (a deadlock or a serialization failure) is a 409 that asks you to try again; nothing was saved, so retrying is safe.
+`GET /api/users/{id}` takes `depth`, `select`, `populate` and `joins` like any other single read now, so with no parameters it populates relationships to depth 1, where v0.3.0 answered IDs. Send `?depth=0` if your code expects IDs. One answer copies in 32 MiB at most, links, joins and virtual fields together, and past that a read is a 400 telling you how to trim it. A create that sends `id` is no longer a 422: the id is ignored, unless [`allow_id_on_create`](#putting-it-online) is on. Changing only a collection's `url` shows in the schema-change preview as `urlChanged`, not `layoutChanged`, and a `url` with a `.` or `..` segment of its own is refused when you save. `"default": "$user.id"` is refused anywhere but a top-level, single relationship to `users` (see [Access rules](#access-rules)); a schema stored with one elsewhere keeps it until you next save it. Tightening a link field's `filterOptions` over documents that no longer fit waits for `"confirm": true`. And after the upgrade a background job hashes every file you'd already stored, which means reading each one once: on a bucket, that's one full download of your media library. It needs a server with `workers` above 0. A number too big for JSON, sent anywhere, is now a 400 naming its field where it used to be a 500, and an upload refused after its file was stored leaves nothing behind.
 
 ### Uploads and the media library
 
@@ -666,7 +668,7 @@ curl -X POST localhost:3000/api/media \
 
 You get the document straight back, with `filename`, `mimeType`, `filesize`, `width`, `height`, a `url` and a `blurhash` for a blurred placeholder. What you don't get yet is `sizes`. Each one reads `null` until a job worker has made it, a second or so later, as a JPEG with AVIF and WebP copies beside it. Resizing a big photo five ways in three formats takes longer than a save should, so we answer first. Need them in the response? Add `?wait=true`.
 
-Every file also carries two SHA-256 hashes, as lowercase hex: `sha256` is the bytes you sent, `storedSha256` the bytes we kept after stripping metadata or cleaning an SVG. They're read-only, and they let you find a file by its bytes: `GET /api/media?where[storedSha256][equals]=<hex>`, or `where[or][0][sha256][equals]=<hex>&where[or][1][storedSha256][equals]=<hex>` to catch either an original or a cleaned copy. Files stored before this change get their hashes from a background job after the upgrade. If that job can't read a file's bytes, it gives up and marks the file `hashSkipped: true`, readable wherever `sha256` is, so `where[sha256][exists]=false&where[hashSkipped][exists]=false` lists only the files still waiting. On main, not in a release yet.
+Every file also carries two SHA-256 hashes, as lowercase hex: `sha256` is the bytes you sent, `storedSha256` the bytes we kept after stripping metadata or cleaning an SVG. They're read-only, and they let you find a file by its bytes: `GET /api/media?where[storedSha256][equals]=<hex>`, or `where[or][0][sha256][equals]=<hex>&where[or][1][storedSha256][equals]=<hex>` to catch either an original or a cleaned copy. Files stored before v0.4.0 get their hashes from a background job after the upgrade. If that job can't read a file's bytes, it gives up and marks the file `hashSkipped: true`, readable wherever `sha256` is, so `where[sha256][exists]=false&where[hashSkipped][exists]=false` lists only the files still waiting.
 
 What happens to the file before it's saved matters more than how fast. Its type is read from its bytes, so `holiday.jpg` that's really a Windows program gets a 415, and executables and scripts are refused everywhere unless a collection says otherwise. Images decode on their own threads under a pixel cap, so a 100-megapixel bomb is turned away before it costs anything. Two decode at once by default, and the rest wait their turn, since each can hold a full `max_pixels` image in memory. A big machine can raise `decodes` under `[uploads]` (1 to 64, `TACHYON_UPLOADS__DECODES`); a small shared one can drop it to 1. Background size jobs take at most `job_decodes` of them (one by default; 1 to `decodes` minus 1, `TACHYON_UPLOADS__JOB_DECODES`), so uploads always keep one of their own, unless `decodes` is 1 and the two take turns. GPS and other EXIF data is stripped unless you keep it, a photo shot sideways is turned upright, and SVGs lose their scripts. Nothing from the request ever becomes a path on disk or a key in a bucket: the server makes those itself.
 
@@ -707,7 +709,7 @@ A few honest limits. A signed upload URL can't carry a size, so the size is chec
 
 Set `public_url` to the address people use, such as `https://cms.example.com`, and serve it over HTTPS. Set it behind a reverse proxy too, even though the server itself listens on `127.0.0.1`: browser sign-ins compare against it. The server won't start on a public address without it, because browser sign-ins only accept changes coming from that address. Other settings live under `[auth]` in `tachyon.toml` (see `tachyon.example.toml`), or in the environment as `TACHYON_AUTH__SETTING`.
 
-Moving content from one server to another? Links only survive the trip if every document keeps its id. Set `allow_id_on_create = true` at the top of `tachyon.toml` (`TACHYON_ALLOW_ID_ON_CREATE`) and a create that sends a UUID `id`, on `POST /api/{collection}` or `POST /api/users`, keeps it. Some ids are never handed out: one in use, one in the trash, a collection's own, the all-zeros and all-`f` UUIDs, and, from this release on, any id a deleted document had, since old links may still point at it. A document deleted before the upgrade is retired only if a column such as `created_by` still names it; an id held only inside JSON, like a relationship value, isn't. They all get the same 409, so a caller can't tell which. Leave the setting off and a sent `id` is ignored, where it used to be a 422. Turn it on only where everyone who can create is trusted to pick ids, and that includes signed-out visitors wherever a collection's create rule is public. On main, not in a release yet.
+Moving content from one server to another? Links only survive the trip if every document keeps its id. Set `allow_id_on_create = true` at the top of `tachyon.toml` (`TACHYON_ALLOW_ID_ON_CREATE`) and a create that sends a UUID `id`, on `POST /api/{collection}` or `POST /api/users`, keeps it. Some ids are never handed out: one in use, one in the trash, a collection's own, the all-zeros and all-`f` UUIDs, and, from v0.4.0 on, any id a deleted document had, since old links may still point at it. A document deleted before the upgrade is retired only if a column such as `created_by` still names it; an id held only inside JSON, like a relationship value, isn't. They all get the same 409, so a caller can't tell which. Leave the setting off and a sent `id` is ignored, where it used to be a 422. Turn it on only where everyone who can create is trusted to pick ids, and that includes signed-out visitors wherever a collection's create rule is public.
 
 ## Changing your content types
 
@@ -735,11 +737,9 @@ cargo run -p tachyon -- schema diff schema.json --rename posts:title=headline
 cargo run -p tachyon -- schema apply schema.json --rename posts:title=headline
 ```
 
-## Pushing content from files
+## Pushing and pulling content
 
-> On main, not in a release yet.
-
-Keep posts as Markdown in a repository, and `tachyon content push` puts them on a server. It works over HTTP with an API key, so it needs no database and no `tachyon.toml`:
+Keep posts as Markdown in a repository, and `tachyon content push` puts them on a server. `tachyon content pull` brings a server's content back out as the same files. Both work over HTTP with an API key, so they need no database and no `tachyon.toml`:
 
 ```bash
 export TACHYON_SERVER=https://cms.example.com
@@ -769,7 +769,9 @@ Each document gets one line: `+` created, `~` updated with the fields that chang
 | 1 | A file failed or a publish was refused. The rest went through. |
 | 2 | The run stopped: a bad flag or folder, no key, a key missing a right the run needs, or a server it couldn't reach or that refused the key. |
 
-`--dry-run` prints the same lines and writes nothing, and it exits the way the real push would: 1 if a file would fail. `--collection posts` (repeatable) pushes only that folder. Images and upload folders come in a later release.
+`--dry-run` prints the same lines and writes nothing, and it exits the way the real push would: 1 if a file would fail. `--collection posts` (repeatable) pushes only that folder.
+
+Put an image beside a post and point at it, `![A cat](img/cat.png)` in the body or `cover: img/cat.png` in front matter, and push uploads it to the field's upload collection and links the post to it: `+ upload posts/img/cat.png → media (412 KB)`. The alt text you wrote becomes the new upload's `alt`, where the collection has one. An image goes up once. Push hashes the file and asks the server for an upload with the same bytes first, so the next push, the next post that uses it and a colleague's clone all find the same one. Where a field takes uploads from several collections, `--upload-to media` says which. An upload collection's own folder pushes too: `media/card.png` with a `media/card.png.json` sidecar beside it uploads with the sidecar's fields, and editing the sidecar updates them. Images come only from inside the folder you push, so a path that climbs out, a symlink, or anything under a dot-name or `_`-name fails its file before anything is read. The key needs to read `sha256` and `storedSha256` in the upload collection, or push couldn't find an image again, and it checks that before uploading anything. Links to local files that aren't images, like a PDF, aren't uploaded yet.
 
 Where a collection has drafts, push writes drafts. Add `--publish` and each one goes live after its write, marked `^ publish posts/hello-world`. The key needs to publish and to read drafts there too (`posts:publish` and `posts:read:drafts`, or the same with `*`), since push judges the draft before it publishes it. It checks both before it writes anything, so a missing right stops the run with one line saying which to add.
 
@@ -779,7 +781,7 @@ What it won't do is publish someone else's work. Say an editor fixed a typo in t
 ! posts/intro: not published; the draft and your files differ on summary
 ```
 
-The same goes for a file that says `_status: draft`, a post somebody scheduled (their date wins), a draft edited while the push ran, and a post linking an author who isn't published yet. Each gets a `!` line, the summary counts it, and the exit code stays 0. Run `--dry-run --publish` first and you get the forecast: `^ publish posts/intro (forecast)`, or the `!` line it expects. A forecast can miss a skip only the server decides, such as a link to an unpublished document.
+The same goes for a file that says `_status: draft`, a post somebody scheduled (their date wins), a draft edited while the push ran, and a post linking an author who isn't published yet. Each gets a `!` line, the summary counts it, and the exit code stays 0. Run `--dry-run --publish` first and you get the forecast: `^ publish posts/intro (forecast)`, or the `!` line it expects. Images go live before the posts that use them, and an image an editor has changed waits like any other document. Drafts that link each other go live together, a loop at a time, through `POST /api/publish-batch`. A forecast can still miss what only the server decides.
 
 A `.json` file can carry the live copy too, under `_published`. When that differs from what's live, `--publish` puts it live and keeps the rest of the file as the draft. Only the fields `_published` names go live. If the draft holds someone else's edit anywhere else, nothing changes on the live copy and you're told so:
 
@@ -791,15 +793,28 @@ Without `--publish`, you get a note that it wasn't restored.
 
 Give push a key that can read everything it writes. If yours reads a collection, or its drafts, only when a condition holds, push still updates what it can find there but won't create anything new. It couldn't find the new document on the next run, and you'd get another copy every time. With `--publish`, give it every field too. If it can't read one, the server can't treat the document as unchanged, so every push publishes every document again: a `^ publish` line and a new version each time. And an edit in that field holds the publish back without push being able to name it.
 
+### Pulling it back out
+
+`tachyon content pull site` goes the other way: one JSON file per document, in the shape push reads. Pull a folder, push it straight back, and nothing on the server changes. Drafts come with their published copy as `_published`, so pushing them back publishes nothing by accident. Globals come with `--globals` or by name, and users only by name.
+
+```bash
+tachyon content pull site --markdown --files
+```
+
+`--markdown` writes posts you can edit, front matter and a body with links by slug, but only where the Markdown reads back exactly as the server stores it. A post with a superscript, say, is written as JSON, with a line saying why. `--files` downloads the uploads, each with a sidecar, and checks every file against the hash the server stored. Use both and posts link their images by path, so the folder pushes to another server with each file going up once. Turn on [`allow_id_on_create`](#putting-it-online) there, and every document keeps its id and its links.
+
+Pull doesn't trust the server it reads. It writes nothing outside the folder or through a link, follows a download's redirect only to a public `https` address, and never sends your key to a bucket. Files in the folder it didn't write get a `?` line and are left alone, old images in a post folder included. Pull holds one collection in memory while it writes it, so it takes up to 100,000 documents from each; `--max-documents` raises that, and the memory allowed with it.
+
+The [content as files](https://docs.tachyoncms.com/content-files) docs walk through every line push and pull print.
+
 ## Roadmap
 
-Done: content types, validation and REST CRUD; filters, sorting, relationships and globals; sign-in, sessions, API keys and access rules; rich text and blocks; drafts, versions, scheduled publishing and the trash; uploads, image sizes and the media library. v0.3.0 ships all of it as signed binaries and a Docker image.
+Done: content types, validation and REST CRUD; filters, sorting, relationships and globals; sign-in, sessions, API keys and access rules; rich text and blocks; drafts, versions, scheduled publishing and the trash; uploads, image sizes and the media library; live preview's server side, share links and the packages for your site; pushing and pulling content as Markdown and files. v0.4.0 ships all of it as signed binaries and a Docker image.
 
 Next, in this order, with no dates:
 
-1. Live preview
-2. Authoring tools: push and pull content as Markdown files, bulk import
-3. The admin, as easy as WordPress for the people who publish, uploads included
+1. The admin, as easy as WordPress for the people who publish, uploads and the live preview pane included
+2. Authoring tools: bulk import
 
 After that: localization and full-text search, GraphQL and OpenAPI, passkeys, two-factor and single sign-on, WebAssembly plugins and webhooks, a WordPress importer, a Helm chart and published benchmarks. [Discussion #35](https://github.com/tachyon-cms/tachyoncms/discussions/35) has the reasoning, and the polls in [#38](https://github.com/tachyon-cms/tachyoncms/discussions/38) and [#39](https://github.com/tachyon-cms/tachyoncms/discussions/39) can change the order.
 
