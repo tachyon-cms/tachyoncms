@@ -9,7 +9,8 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Json;
-use axum::extract::{FromRequestParts, MatchedPath, RawPathParams, State};
+use axum::extract::rejection::PathRejection;
+use axum::extract::{FromRequestParts, MatchedPath, Path, RawPathParams, State};
 use axum::http::request::Parts;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
@@ -32,6 +33,8 @@ use uuid::Uuid;
 use crate::auth::authorize;
 use crate::auth::principal::Principal;
 use crate::auth::users::{account_answers, manages_users};
+use crate::documents::{collection, may_change, parse_id};
+use crate::globals::global;
 use crate::schemas::Schemas;
 use crate::{ApiError, AppState};
 
@@ -1633,6 +1636,134 @@ impl Access {
     }
 }
 
+impl Access {
+    /// `/api/access`'s answers for `c`, without its fields.
+    fn answers(&self, c: &Collection) -> Value {
+        let mut a = if c.schema.slug == USERS {
+            let mut a = account_answers(&self.principal);
+            a["read"] = answer(&self.allows(Action::Read, c));
+            a
+        } else if c.schema.kind == CollectionKind::Global {
+            json!({
+                "read": answer(&self.allows(Action::Read, c)),
+                "update": self.write_answer(Action::UpdateGlobal, c),
+            })
+        } else {
+            json!({
+                "read": answer(&self.allows(Action::Read, c)),
+                "create": self.may_create(c),
+                "update": self.write_answer(Action::Update, c),
+                "delete": self.write_answer(Action::Delete, c),
+            })
+        };
+        if c.schema.slug != USERS {
+            self.history_answers(c, &mut a);
+        }
+        a
+    }
+
+    /// `a`, the answers for `c`, with its `fields`: none allowing more than `a` does.
+    fn with_fields(&self, c: &Collection, mut a: Value) -> Value {
+        let caller = self.caller();
+        let gate = ["read", "create", "update"].map(|k| a[k] != false && !a[k].is_null());
+        a["fields"] = field_map(c, &caller, gate);
+        if c.schema.slug == USERS && !self.manages_users() {
+            // What a rule trusts, editing their own profile won't change.
+            let fields = a["fields"].as_object_mut().expect("a map");
+            for name in crate::auth::users::rule_fields(self.schemas(), c, &caller) {
+                let Some(f) = fields.get_mut(&name) else {
+                    continue;
+                };
+                f["update"] = false.into();
+                if f.as_object()
+                    .is_some_and(|m| m.values().all(|v| v == false))
+                {
+                    fields.remove(&name);
+                }
+            }
+        }
+        a
+    }
+
+    /// `c`'s entry in `/api/access`, or `None` when every answer would be false.
+    fn entry(&self, c: &Collection) -> Option<Value> {
+        let a = self.answers(c);
+        (!none(&a)).then(|| self.with_fields(c, a))
+    }
+
+    /// `a`, the answers for `c`, with each `"conditional"` settled for document `id` by
+    /// the checks the routes themselves run, so the two can't disagree.
+    async fn settle(
+        &self,
+        state: &AppState,
+        c: &Collection,
+        id: Uuid,
+        mut a: Value,
+    ) -> Result<Value, ApiError> {
+        let pool = &state.pool;
+        let global = c.schema.kind == CollectionKind::Global;
+        let keys: Vec<String> = a.as_object().expect("a map").keys().cloned().collect();
+        for k in keys {
+            if a[&k] != "conditional" {
+                continue;
+            }
+            let yes = match k.as_str() {
+                "read" => self
+                    .read_copy(pool, c, id, DocCopy::Published)
+                    .await?
+                    .is_some(),
+                "readDrafts" => self.read_copy(pool, c, id, DocCopy::Draft).await?.is_some(),
+                "readVersions" => passes(self.versions_of(pool, c, id).await)?,
+                "publish" => {
+                    self.scope(Action::Publish, &c.schema.slug).is_ok()
+                        && passes(self.publish_guard(pool, c, id).await)?
+                }
+                "update" if global => self.may_update_global(pool, c).await?,
+                "update" => passes(may_change(state, self, Action::Update, c, id).await)?,
+                "delete" => passes(may_change(state, self, Action::Delete, c, id).await)?,
+                _ => unreachable!("no other answer is conditional"),
+            };
+            a[&k] = yes.into();
+        }
+        Ok(a)
+    }
+
+    /// Whether the caller may update global `c` as it's stored: `global_guard` judged on
+    /// the copy the update writes, as the update's lock judges it. One never saved has
+    /// nothing for a filter to match, so only a rule without one lets them save it.
+    async fn may_update_global(&self, pool: &PgPool, c: &Collection) -> Result<bool, ApiError> {
+        let guard = match self.global_guard(c) {
+            Ok(None) => return Ok(true),
+            Ok(Some(f)) => f,
+            Err(e) => return passes(Err::<(), _>(e)),
+        };
+        let may = Readable {
+            filter: Some(guard),
+            copy: self.write_copy(c)?,
+            owner: None,
+            otherwise: None,
+        };
+        let one = HashMap::from([(c.id, may)]);
+        Ok(!get_many_readable(pool, &[c.id], &one).await?.is_empty())
+    }
+}
+
+/// Whether every answer in `a` is false: nothing `/api/access` would list.
+fn none(a: &Value) -> bool {
+    a.as_object()
+        .is_some_and(|m| m.values().all(|v| v == false))
+}
+
+/// Whether a route's check let the caller through: a refusal is a no, anything else
+/// that went wrong is an error.
+fn passes<T>(r: Result<T, ApiError>) -> Result<bool, ApiError> {
+    match r {
+        Ok(_) => Ok(true),
+        Err(ApiError::Forbidden(_) | ApiError::NotFound | ApiError::Unauthorized(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// An answer for `/api/access`.
 fn answer(c: &Compiled) -> Value {
     match c {
@@ -1687,55 +1818,12 @@ pub(crate) async fn report(
 ) -> Result<Json<Value>, ApiError> {
     let schemas = authorize(&principal, Action::Schemas, "").is_ok();
     let users = manages_users(&principal);
-    let accounts = account_answers(&principal);
     let access = Access::new(&state, principal, Reach::EveryRule).await?;
-    let caller = access.caller();
     let (mut collections, mut globals) = (Map::new(), Map::new());
     let mut creates = false;
     for c in access.schemas().all().iter() {
-        let mut a = if c.schema.slug == USERS {
-            let mut a = accounts.clone();
-            a["read"] = answer(&access.allows(Action::Read, c));
-            a
-        } else if c.schema.kind == CollectionKind::Global {
-            json!({
-                "read": answer(&access.allows(Action::Read, c)),
-                "update": access.write_answer(Action::UpdateGlobal, c),
-            })
-        } else {
-            json!({
-                "read": answer(&access.allows(Action::Read, c)),
-                "create": access.may_create(c),
-                "update": access.write_answer(Action::Update, c),
-                "delete": access.write_answer(Action::Delete, c),
-            })
-        };
-        if c.schema.slug != USERS {
-            access.history_answers(c, &mut a);
-        }
-        if a.as_object()
-            .is_some_and(|m| m.values().all(|v| v == false))
-        {
-            continue;
-        }
-        let gate = ["read", "create", "update"].map(|k| a[k] != false && !a[k].is_null());
-        creates |= gate[1];
-        a["fields"] = field_map(c, &caller, gate);
-        if c.schema.slug == USERS && !users {
-            // What a rule trusts, editing their own profile won't change.
-            let fields = a["fields"].as_object_mut().expect("a map");
-            for name in crate::auth::users::rule_fields(access.schemas(), c, &caller) {
-                let Some(f) = fields.get_mut(&name) else {
-                    continue;
-                };
-                f["update"] = false.into();
-                if f.as_object()
-                    .is_some_and(|m| m.values().all(|v| v == false))
-                {
-                    fields.remove(&name);
-                }
-            }
-        }
+        let Some(a) = access.entry(c) else { continue };
+        creates |= a["create"] == true;
         match c.schema.kind {
             CollectionKind::Global => globals.insert(c.schema.slug.clone(), a),
             _ => collections.insert(c.schema.slug.clone(), a),
@@ -1751,6 +1839,40 @@ pub(crate) async fn report(
         body["allowIDOnCreate"] = state.allow_id_on_create.into();
     }
     Ok(Json(body))
+}
+
+/// `GET /api/{collection}/{id}/access`: `/api/access`'s entry for the collection, each
+/// `"conditional"` settled for this document, and its fields allowing no more than that.
+/// A document the caller can't read in either copy is a 404, as one that isn't there.
+pub(crate) async fn document_report(
+    State(state): State<AppState>,
+    access: Access,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
+    let c = collection(&state, &slug)?;
+    let id = parse_id(&id)?;
+    if !access.sees(&state.pool, &c, id).await? {
+        return Err(ApiError::NotFound);
+    }
+    let a = access.settle(&state, &c, id, access.answers(&c)).await?;
+    Ok(Json(access.with_fields(&c, a)))
+}
+
+/// `GET /api/globals/{slug}/access`: `/api/access`'s entry for the global, each
+/// `"conditional"` settled against what's stored. A 404 where `/api/access` leaves it out.
+pub(crate) async fn global_report(
+    State(state): State<AppState>,
+    access: Access,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let c = global(&state, path)?;
+    let a = access.answers(&c);
+    if none(&a) {
+        return Err(ApiError::NotFound);
+    }
+    let a = access.settle(&state, &c, c.id, a).await?;
+    Ok(Json(access.with_fields(&c, a)))
 }
 
 #[cfg(test)]

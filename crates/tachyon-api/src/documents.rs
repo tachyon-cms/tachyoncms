@@ -654,13 +654,15 @@ pub(crate) fn read_back(
     Ok(())
 }
 
-/// The copy an update of document `id` of `c` writes, the guard it runs under and who it
-/// runs as, or the refusal it gets. The update rule and ownership are judged on the stored
-/// document before a byte of the body is read, so a refused caller never has a file spooled
-/// or stored; the lock judges again. Upload instructions for a replacement ask the same.
-pub(crate) async fn may_update(
+/// The copy an update (or a delete: `action`) of document `id` of `c` writes, the guard it
+/// runs under and who it runs as, or the refusal it gets. The update rule and ownership are
+/// judged on the stored document before a byte of the body is read, so a refused caller
+/// never has a file spooled or stored; the lock judges again. Upload instructions for a
+/// replacement ask the same, and the document's access answer asks it of both actions.
+pub(crate) async fn may_change(
     state: &AppState,
     access: &Access,
+    action: Action,
     c: &Collection,
     id: Uuid,
 ) -> Result<
@@ -672,10 +674,8 @@ pub(crate) async fn may_update(
     ApiError,
 > {
     let copy = access.write_copy(c)?;
-    let guard = access
-        .write_guard(&state.pool, Action::Update, c, id)
-        .await?;
-    let actor = access.actor(Action::Update, c);
+    let guard = access.write_guard(&state.pool, action, c, id).await?;
+    let actor = access.actor(action, c);
     // The update rule and ownership, judged on the stored document before a byte of the
     // body is read, so a refused caller never has a file spooled or
     // stored. The lock judges again.
@@ -721,7 +721,7 @@ pub async fn update(
         skip_unchanged,
     } = update_params(raw.as_deref(), &c)?;
     let deadline = deadline(&req);
-    let (copy, guard, actor) = may_update(&state, &access, &c, id).await?;
+    let (copy, guard, actor) = may_change(&state, &access, Action::Update, &c, id).await?;
     // Read only now, so a caller who may not change this document never gets a byte spooled.
     let body = UploadBody::read(req, file_limit(&state, &c), &state.media.temp_dir).await?;
     let (mut sent, file) = match body {

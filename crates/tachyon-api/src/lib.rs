@@ -269,6 +269,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             post(versions::restore_global),
         )
         .route("/api/globals/{slug}/diff", get(versions::diff_global))
+        .route("/api/globals/{slug}/access", get(access::global_report))
         .route("/api/globals/{slug}/preview", post(preview::global))
         .route(
             "/api/globals/{slug}/share",
@@ -338,6 +339,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             post(versions::restore),
         )
         .route("/api/{collection}/{id}/diff", get(versions::diff))
+        .route(
+            "/api/{collection}/{id}/access",
+            get(access::document_report),
+        )
         .route("/api/{collection}/{id}/preview", post(preview::document))
         .route(
             "/api/{collection}/{id}/share",
