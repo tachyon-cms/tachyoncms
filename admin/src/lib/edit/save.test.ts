@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createForm } from "#lib/form/form.svelte.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
-import { isCreateRedirect, loadDocument, save } from "./save.ts";
+import { cancelSchedule, isCreateRedirect, loadDocument, loadPublishing, publish, save, schedule, unpublish } from "./save.ts";
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 const { goto } = await import("$app/navigation");
@@ -150,4 +150,55 @@ test("a global is read and saved at its own address", async () => {
   expect(new Headers(init.headers).get("tachyon-if-updated-at")).toBe("2026-12-05T10:00:00.000Z");
   expect(form.updatedAt).toBe("2026-12-05T10:05:00.000Z");
   expect(goto).not.toHaveBeenCalled();
+});
+
+const drafted: SchemaEntry = { ...entry, schema: { ...entry.schema, versions: { drafts: true } } };
+const T0 = "2026-12-05T10:00:00.000Z";
+const T1 = "2026-12-05T10:05:00.000Z";
+
+test("publish sends the held updatedAt and takes the answer's", async () => {
+  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit");
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "Hi", status: "published", updatedAt: T1 }));
+  const doc = await publish(form, { slug: "pages", id: ID });
+  const [url, init] = sent(0);
+  expect([url, init.method, JSON.parse(String(init.body))]).toEqual([`/api/pages/${ID}/publish`, "POST", { updatedAt: T0 }]);
+  expect(doc.status).toBe("published");
+  expect(form.updatedAt).toBe(T1);
+});
+
+test("unpublish takes the answer's updatedAt", async () => {
+  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit");
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "Hi", status: "draft", updatedAt: T1 }));
+  await unpublish(form, { slug: "pages", id: ID });
+  expect([sent(0)[0], sent(0)[1].method]).toEqual([`/api/pages/${ID}/unpublish`, "POST"]);
+  expect(form.updatedAt).toBe(T1);
+});
+
+test("schedule puts both times, then reads the document for its updatedAt", async () => {
+  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit");
+  const times = { publishAt: "2030-01-01T09:00:00.000Z", unpublishAt: null };
+  fetchMock.mockResolvedValueOnce(json(200, times));
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "Hi", status: "draft", updatedAt: T1 }));
+  expect(await schedule(form, { slug: "pages", id: ID }, times)).toEqual({ schedule: times, doc: { id: ID, title: "Hi", status: "draft", updatedAt: T1 } });
+  expect([sent(0)[0], sent(0)[1].method, JSON.parse(String(sent(0)[1].body))]).toEqual([`/api/pages/${ID}/schedule`, "PUT", times]);
+  expect([sent(1)[0], sent(1)[1].method]).toEqual([`/api/pages/${ID}?depth=1&draft=true`, "GET"]);
+  expect(form.updatedAt).toBe(T1);
+});
+
+test("cancelling a schedule deletes it", async () => {
+  fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  await cancelSchedule({ slug: "pages", id: ID });
+  expect([sent(0)[0], sent(0)[1].method]).toEqual([`/api/pages/${ID}/schedule`, "DELETE"]);
+});
+
+test("loading asks for the diff only when published, and the schedule", async () => {
+  fetchMock.mockResolvedValueOnce(json(200, { publishAt: null, unpublishAt: null }));
+  expect(await loadPublishing({ slug: "pages", id: ID }, false)).toEqual({ diff: null, schedule: { publishAt: null, unpublishAt: null } });
+  expect(fetchMock).toHaveBeenCalledOnce();
+  fetchMock.mockReset();
+  fetchMock.mockResolvedValueOnce(json(200, { publishAt: null, unpublishAt: null }));
+  fetchMock.mockResolvedValueOnce(json(200, { from: "published", to: "draft", changes: [{ path: "title" }] }));
+  const got = await loadPublishing({ slug: "pages", id: ID }, true);
+  expect(got.diff?.changes).toHaveLength(1);
+  expect(fetchMock.mock.calls.map((c) => c[0])).toEqual([`/api/pages/${ID}/schedule`, `/api/pages/${ID}/diff?from=published&to=draft`]);
 });

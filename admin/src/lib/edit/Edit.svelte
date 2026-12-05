@@ -7,7 +7,21 @@
   import PublishBox from "#lib/edit/PublishBox.svelte";
   import DocFooter from "#lib/edit/DocFooter.svelte";
   import Permalink from "#lib/edit/Permalink.svelte";
-  import { type DocAccess, loadDocument, isCreateRedirect, save as saveForm, type Unsaved } from "#lib/edit/save.ts";
+  import {
+    cancelSchedule,
+    diffOf,
+    type DocAccess,
+    isCreateRedirect,
+    loadDocument,
+    loadPublishing,
+    publish,
+    save as saveForm,
+    schedule as scheduleDoc,
+    type Target,
+    unpublish,
+    type Unsaved,
+  } from "#lib/edit/save.ts";
+  import { type Button, type Diff, legacyStatus, publishState, type Schedule } from "#lib/edit/state.ts";
   import { failuresOf } from "#lib/fields/invalid.svelte.ts";
   import Fields from "#lib/fields/Fields.svelte";
   import { isLayout, prune, splitSidebar, whereConditionsHold } from "#lib/fields/layout.ts";
@@ -59,6 +73,14 @@
   // Set on the way out after a trash, which the leave guard has no reason to stop.
   let leaving = false;
   let status = $state("");
+  // The publish box's view of the document (D15): the latest read or write answer, whether the
+  // draft differs from the published copy, what's scheduled, and whether a save came since.
+  let stored = $state.raw<Obj | null>(null);
+  let diff = $state.raw<Diff | null>(null);
+  let sched = $state.raw<Schedule | null>(null);
+  let waiting = $state(false);
+  let busy = $state<Button | null>(null);
+  let scheduleErrors = $state<{ publishAt?: string[]; unpublishAt?: string[] }>({});
   let formEl = $state<HTMLFormElement>();
   let title = $state<HTMLElement>();
   let summary = $state<HTMLElement>();
@@ -78,6 +100,9 @@
 
   function load(s: string, i: string, e: SchemaEntry | undefined, m: "create" | "edit", draft: boolean) {
     form = access = loadError = problem = undefined;
+    stored = diff = sched = null;
+    waiting = false;
+    scheduleErrors = {};
     status = "";
     failures = [];
     fieldErrors.clear();
@@ -90,6 +115,7 @@
     if (created) void goto(page.url.href, { shallow: true, replace: true, state: {} });
     const start = (doc: Obj | null, a: DocAccess) => {
       access = a;
+      stored = doc;
       // Typing the create screen couldn't store: put back over what was loaded, on the
       // `updatedAt` it was sent with.
       form = createForm(e, left && doc ? { ...doc, updatedAt: left.updatedAt } : doc, m, a.fields);
@@ -109,7 +135,20 @@
     }
     const ctl = new AbortController();
     loadDocument(s, i, { draft, signal: ctl.signal, global })
-      .then(({ doc, access: a }) => start(doc, a))
+      .then(async ({ doc, access: a }) => {
+        if (draft) {
+          const published = doc.status === "published" && !legacyStatus(e.schema);
+          // Without these the box still saves and publishes; it just can't tell what's
+          // scheduled or whether the draft differs.
+          const extra = await loadPublishing({ slug: s, id: i, global }, published, ctl.signal).catch((err: unknown) => {
+            if (err instanceof DOMException && err.name === "AbortError") throw err;
+            return null;
+          });
+          diff = extra?.diff ?? null;
+          sched = extra?.schedule ?? null;
+        }
+        start(doc, a);
+      })
       .catch((err: unknown) => {
         if (!(err instanceof DOMException && err.name === "AbortError")) loadError = errorText(err);
       });
@@ -149,11 +188,15 @@
     title?.focus();
   }
 
-  /** A save the server refused or never answered: what it said, and each field it named. */
+  /** A save the server refused or never answered: what it said, and each field it named. A
+   * publish refused for links to unpublished drafts names each such field (D15). */
   async function refused(err: unknown) {
     problem = err instanceof ApiError && err.status === 0 ? { text: t("save.failed") } : errorText(err);
     await tick();
-    if (err instanceof ApiError && err.errors.length) await showErrors(err.errors);
+    if (!(err instanceof ApiError) || !err.errors.length) return;
+    if (err.code !== "missing-link") return showErrors(err.errors);
+    await showErrors(err.errors.map((x) => ({ ...x, message: t("publish.missingLinkField") })));
+    failures = failures.map((f) => ({ ...f, label: "", message: t("publish.missingLink", { label: f.label }) }));
   }
 
   /** Shows `errors` on the form (D13): each on its field, what holds it opened, all listed in the
@@ -208,34 +251,134 @@
     mode === "create" || schema?.admin?.hideAPIURL ? null : global ? `/api/globals/${encodeURIComponent(slug)}?draft=true` : `/api/${encodeURIComponent(slug)}/${encodeURIComponent(id)}?draft=true`,
   );
 
-  async function save(e: SubmitEvent) {
-    e.preventDefault();
-    if (!form || !schema || saving) return;
+  /** Starts an action on the form: clears what the last one said, then checks the values as
+   * the server will. A draft save checks as a draft, where `required` waits for publishing:
+   * the server's `write_copy` (access.rs) and `mode_for` (documents.rs). False when a field
+   * needs fixing first, which the summary then lists. */
+  function begin(draft: boolean): boolean {
+    if (!form || !schema || saving) return false;
     status = "";
     problem = undefined;
+    scheduleErrors = {};
     fieldErrors.clear();
     // An entry an editor couldn't read, at any depth, left the value as it was, so its field
     // isn't checked: the editor shows its own message, which the summary repeats.
-    // A collection with drafts saves to its draft, where `required` waits for publishing:
-    // the server's `write_copy` (access.rs) and `mode_for` (documents.rs).
     // A field a condition hides can't be fixed, so it isn't checked (D13).
     const found = failuresOf(whereConditionsHold(fields, form.values), context.invalid, (f, path) => {
       if (readOnly(f, path) || filledByServer(f)) return;
-      return clientCheck(f, at(form!.values, path), { draft: drafts });
+      return clientCheck(f, at(form!.values, path), { draft });
     });
     // Focusing the summary takes focus from the field, whose leaving shows its own message.
     failures = [];
-    if (found.length) return void showErrors(found);
+    if (!found.length) return true;
+    void showErrors(found);
+    return false;
+  }
 
+  /** Runs `act` as the box's `button`, showing what the server says if it refuses. */
+  async function run<T>(button: Button, act: () => Promise<T>): Promise<T | undefined> {
     saving = true;
+    busy = button;
     try {
-      await saveForm(form, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global });
-      if (mode === "edit") status = t("edit.saved");
+      return await act();
     } catch (err) {
       await refused(err);
     } finally {
       saving = false;
+      busy = null;
     }
+  }
+
+  const target = $derived<Target>({ slug, id, global });
+  const legacy = $derived(!!schema && legacyStatus(schema));
+  /** Saves the draft if anything is unsaved, as Publish and Schedule do first (D15). */
+  async function saveFirst() {
+    if (form!.dirty || context.invalid.size) await saved(await saveForm(form!, { slug, id, draft: drafts, global }));
+  }
+  /** Takes a draft save's answer: a published document's draft may now differ, and a scheduled
+   * publish won't ship it. */
+  async function saved(answer: Obj) {
+    if (!drafts) return;
+    stored = answer;
+    if (sched?.publishAt) waiting = true;
+    if (answer.status === "published" && !legacy && can(slug, "readDrafts")) diff = await diffOf(target).catch(() => diff);
+  }
+
+  async function save(e: SubmitEvent) {
+    e.preventDefault();
+    if (!begin(drafts)) return;
+    await run("saveDraft", async () => {
+      const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global });
+      if (mode !== "edit") return;
+      status = t("edit.saved");
+      await saved(answer);
+    });
+  }
+
+  /** Publish, Update, Publish changes and Publish now: save if dirty, then publish what's
+   * stored. A new document is made first and published before the screen moves to it. */
+  async function onpublish() {
+    if (!begin(false)) return;
+    const button = publishButton;
+    await run(button, async () => {
+      if (mode === "create") {
+        await saveForm(form!, { slug, draft: drafts, then: (newId) => publish(form!, { slug, id: newId }) });
+        return;
+      }
+      await saveFirst();
+      stored = await publish(form!, target);
+      diff = { changes: [] };
+      waiting = false;
+      status = t("publish.published");
+      // A pending publish would later ship the older snapshot over this one.
+      if (sched?.publishAt) sched = (await scheduleDoc(form!, target, { publishAt: null })).schedule;
+    });
+  }
+
+  async function onunpublish() {
+    if (!form || saving || !confirm(t("publish.confirmUnpublish", { title: heading }))) return;
+    problem = undefined;
+    await run("unpublish", async () => {
+      stored = await unpublish(form!, target);
+      diff = null;
+      status = t("publish.unpublished");
+    });
+  }
+
+  /** Saves if dirty, then sets the times; true once scheduled. The schedule snapshots the
+   * draft, which must pass full validation, as a publish's must. */
+  async function onschedule(publishAt: string | null, unpublishAt: string | null): Promise<boolean> {
+    if (!begin(false)) return false;
+    let done = false;
+    await run("schedule", async () => {
+      try {
+        await saveFirst();
+        const answer = await scheduleDoc(form!, target, { publishAt, unpublishAt });
+        [sched, stored, waiting, done] = [answer.schedule, answer.doc, false, true];
+        status = t("publish.scheduled");
+      } catch (err) {
+        // A time the server refused shows by its input; anything else as a save's would.
+        const times = err instanceof ApiError ? err.errors.filter((x) => x.path === "publishAt" || x.path === "unpublishAt") : [];
+        if (!times.length) throw err;
+        problem = errorText(err);
+        scheduleErrors = {
+          publishAt: times.filter((x) => x.path === "publishAt").map((x) => x.message),
+          unpublishAt: times.filter((x) => x.path === "unpublishAt").map((x) => x.message),
+        };
+      }
+    });
+    return done;
+  }
+
+  async function oncancelschedule() {
+    if (saving) return;
+    problem = undefined;
+    await run("schedule", async () => {
+      await cancelSchedule(target);
+      sched = { publishAt: null, unpublishAt: null };
+      waiting = false;
+      status = t("publish.unscheduled");
+    });
   }
 
   /** Move to Trash (D15): no confirm, as WordPress; the list says so and offers Undo. */
@@ -255,6 +398,12 @@
   }
 
   const editable = $derived(!!form && (mode === "create" || access?.update === true));
+  // On create nothing is stored for a document's own answer to judge, so the collection's says.
+  const mayPublish = $derived(mode === "create" ? can(slug, "publish") : access?.publish === true);
+  const where = $derived(schema ? publishState(mode === "create" ? null : stored, diff, schema, legacy ? null : sched) : "new");
+  const publishButton = $derived<Button>(
+    where === "published" ? "update" : where === "changed" ? "publishChanges" : where === "scheduled" ? "publishNow" : "publish",
+  );
   // An entry an editor couldn't read counts as a change: saving is how it gets named.
   const blocked = $derived(saving || (mode === "edit" && !form?.dirty && !context.invalid.size));
 
@@ -340,6 +489,21 @@
               problem={failures.length ? undefined : problem}
               mayTrash={!global && access?.delete === true}
               ontrash={trash}
+              drafts={drafts
+                ? {
+                    state: where,
+                    mayPublish,
+                    schedule: legacy ? null : sched,
+                    noSchedule: legacy,
+                    waiting,
+                    busy,
+                    scheduleErrors,
+                    onpublish,
+                    onunpublish,
+                    onschedule,
+                    oncancelschedule,
+                  }
+                : undefined}
             />
             {#if docId || apiUrl}<DocFooter id={docId} {apiUrl} />{/if}
           </div>

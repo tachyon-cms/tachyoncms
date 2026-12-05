@@ -4,11 +4,12 @@ import { ApiError } from "#lib/api/errors.ts";
 import type { Form } from "#lib/form/form.svelte.ts";
 import { docHref } from "#lib/nav.ts";
 import { heldRequest } from "#lib/session.svelte.ts";
+import type { Diff, Schedule } from "./state.ts";
 
 type Obj = Record<string, unknown>;
 type Answers = { read?: boolean; create?: boolean; update?: boolean };
 /** S5's answer for one document: `/api/access`'s entry with each "conditional" settled. */
-export type DocAccess = { update?: boolean; delete?: boolean; fields?: Record<string, Answers> };
+export type DocAccess = { update?: boolean; delete?: boolean; publish?: boolean; fields?: Record<string, Answers> };
 
 /** What the create screen hands the edit screen when the save after its POST failed. */
 export type Unsaved = App.PageState["unsaved"];
@@ -41,7 +42,20 @@ export async function loadDocument(
  * state as they were. */
 export async function save(
   form: Form,
-  { slug, id, draft, global }: { slug: string; id?: string; draft: boolean; global?: boolean },
+  {
+    slug,
+    id,
+    draft,
+    global,
+    then,
+  }: {
+    slug: string;
+    id?: string;
+    draft: boolean;
+    global?: boolean;
+    /** On create, what to do with the new document before the screen moves to it (Publish). */
+    then?: (id: string) => Promise<unknown>;
+  },
 ): Promise<Obj> {
   if (global) return patch(form, globalPath(slug), draft);
   if (id === undefined) {
@@ -54,6 +68,7 @@ export async function save(
       // What was typed while it was on its way goes to the new document, so it isn't lost
       // and a second Create can't make a second one.
       while (form.dirty) await patch(form, docPath(slug, doc.id), draft);
+      await then?.(doc.id);
     } catch (err) {
       if (!(err instanceof ApiError)) throw err;
       // This screen goes either way, so the edit screen gets the typing and the refusal to show.
@@ -86,3 +101,53 @@ async function patch(form: Form, path: string, draft: boolean): Promise<Obj> {
   await form.markSaved(answer, sent, () => request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined } }));
   return answer;
 }
+
+/** Which document the publishing calls act on: a collection's, or a global. */
+export type Target = { slug: string; id?: string; global?: boolean };
+const pathOf = ({ slug, id, global }: Target) => (global ? globalPath(slug) : docPath(slug, id ?? ""));
+
+/** A write that isn't a save (publish, unpublish), taken as one: its answer is the new
+ * baseline and `updatedAt`, so the next save's precondition holds (D15). */
+async function written(form: Form, target: Target, send: () => Promise<Obj>): Promise<Obj> {
+  const sent = form.beginSave();
+  const answer = await send();
+  await form.markSaved(answer, sent, () => request<Obj>("GET", pathOf(target), { query: { depth: 1, draft: true } }));
+  return answer;
+}
+
+/** Publishes the draft as stored, on the `updatedAt` the form holds; the caller saves first. */
+export const publish = (form: Form, target: Target): Promise<Obj> =>
+  written(form, target, () =>
+    heldRequest<Obj>("POST", `${pathOf(target)}/publish`, { json: form.updatedAt ? { updatedAt: form.updatedAt } : {} }),
+  );
+
+/** Takes the published copy down; the answer is the draft. */
+export const unpublish = (form: Form, target: Target): Promise<Obj> =>
+  written(form, target, () => heldRequest<Obj>("POST", `${pathOf(target)}/unpublish`));
+
+/** Sets the publish and unpublish times. Its answer has no `updatedAt`, so the document is read
+ * again for it (D15). */
+export async function schedule(form: Form, target: Target, times: Schedule | Partial<Schedule>): Promise<{ schedule: Schedule; doc: Obj }> {
+  const answer = await heldRequest<Schedule>("PUT", `${pathOf(target)}/schedule`, { json: times });
+  const doc = await written(form, target, () => request<Obj>("GET", pathOf(target), { query: { depth: 1, draft: true } }));
+  return { schedule: answer, doc };
+}
+
+/** Cancels both times. */
+export async function cancelSchedule(target: Target): Promise<void> {
+  await heldRequest("DELETE", `${pathOf(target)}/schedule`);
+}
+
+/** What the publish box needs besides the document: what's scheduled, and, for a published
+ * one, whether the draft differs from it (a draft save never changes `status`). */
+export async function loadPublishing(target: Target, published: boolean, signal?: AbortSignal): Promise<{ diff: Diff | null; schedule: Schedule | null }> {
+  const path = pathOf(target);
+  const [schedule, diff] = await Promise.all([
+    request<Schedule>("GET", `${path}/schedule`, { signal }),
+    published ? diffOf(target, signal) : null,
+  ]);
+  return { diff, schedule };
+}
+
+export const diffOf = (target: Target, signal?: AbortSignal): Promise<Diff> =>
+  request<Diff>("GET", `${pathOf(target)}/diff`, { query: { from: "published", to: "draft" }, signal });

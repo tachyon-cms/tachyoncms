@@ -45,6 +45,7 @@
       { "name": "title", "type": "text", "required": true },
       { "name": "slug", "type": "slug", "from": "title" },
       { "name": "topic", "type": "relationship", "relationTo": "topics" },
+      { "name": "related", "type": "relationship", "relationTo": "articles" },
       { "name": "body", "type": "richText", "relationTo": ["articles"] }
     ]
   },
