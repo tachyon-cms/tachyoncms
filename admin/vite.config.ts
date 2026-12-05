@@ -1,15 +1,31 @@
+import { execSync } from "node:child_process";
 import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { defineConfig } from "vite";
+
+// A fixed version name keeps two builds of one commit byte-identical; the default is the build time.
+function versionName(): string {
+  if (process.env.SOURCE_DATE_EPOCH) return process.env.SOURCE_DATE_EPOCH;
+  try {
+    return execSync("git rev-parse --short HEAD", { encoding: "utf8" }).trim();
+  } catch {
+    return "unversioned";
+  }
+}
 
 export default defineConfig({
   plugins: [
     sveltekit({
       adapter: adapter({ fallback: "index.html" }),
       paths: { base: "/admin" },
+      version: { name: versionName() },
     }),
   ],
-  // The binary serves build/ as is, and a source map would ship the sources with it.
-  build: { sourcemap: false },
+  build: {
+    // The binary serves build/ as is, and a source map would ship the sources with it.
+    sourcemap: false,
+    // The CSP allows fonts and styles only from 'self', so no asset may become a data: URI.
+    assetsInlineLimit: 0,
+  },
   server: { proxy: { "/api": "http://localhost:3000" } },
 });

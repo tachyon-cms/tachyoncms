@@ -4,5 +4,6 @@
   "home.placeholder": "There's nothing to manage here yet.",
   "test.hello": "Hello, {name}",
   "test.items_one": "{count} item",
-  "test.items_other": "{count} items"
+  "test.items_other": "{count} items",
+  "test.showing": "Showing {count} of {total}"
 }
