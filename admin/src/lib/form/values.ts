@@ -16,21 +16,58 @@ const isDoc = (v: unknown): v is Doc => isObj(v) && typeof v.id === "string";
 export const defaultsToCaller = (f: Field): boolean =>
   f.default === "$user.id" && f.type === "relationship" && f.relationTo === "users" && !f.hasMany;
 
-/** The static defaults a new document (or row) starts with, groups and named tabs included.
+/** What a new document (or row) starts with: every static default, nested ones included.
  * A `$user.id` default is left for the server, so it's never seeded and never sent. */
-export function defaults(fields: Field[]): Obj {
-  return Object.fromEntries(
-    dataFields(fields).flatMap((f): [string, unknown][] => {
-      if (!f.name || defaultsToCaller(f)) return [];
-      const inner = f.type === "group" ? defaults(f.fields ?? []) : {};
-      // As the server's `apply_defaults`: a group's own default over its fields' ones.
-      if (f.default != null) {
-        const own = structuredClone(f.default);
-        return [[f.name, f.type === "group" && isObj(own) ? { ...inner, ...own } : own]];
-      }
-      return Object.keys(inner).length ? [[f.name, inner]] : [];
-    }),
-  );
+export const defaults = (fields: Field[]): Obj => applyDefaults(fields, {});
+
+/** `obj` with each missing value that has a default filled in, inside groups, rows and rich
+ * text nodes too, as the server's `apply_defaults` fills a create. `obj` itself is left as
+ * it is; what's filled in is a copy. */
+export const applyDefaults = (fields: Field[], obj: Obj): Obj => fill(dataFields(fields), obj);
+
+/** `fields` are data fields already. The arms follow the server's `apply_defaults` in order. */
+function fill(fields: Field[], obj: Obj): Obj {
+  const out: Obj = { ...obj };
+  for (const f of fields) {
+    if (!f.name) continue;
+    const has = Object.hasOwn(out, f.name);
+    const v = out[f.name];
+    // `default: null` is no default, as the server reads it.
+    const own = f.default != null;
+    let next: unknown = v;
+    if (!has && f.type === "group" && own) {
+      const g = structuredClone(f.default);
+      next = isObj(g) ? fill(f.fields ?? [], g) : g;
+    } else if (!has && own && !defaultsToCaller(f)) next = structuredClone(f.default);
+    else if (!has && f.type === "group") {
+      const inner = fill(f.fields ?? [], {});
+      if (!Object.keys(inner).length) continue;
+      next = inner;
+    } else if (!has) continue;
+    else if (f.type === "group" && isObj(v)) next = fill(f.fields ?? [], v);
+    else if ((f.type === "array" || f.type === "blocks") && Array.isArray(v))
+      next = v.map((row) => (isObj(row) ? fill((f.type === "array" ? f.fields : blockFields(f, row.blockType)) ?? [], row) : row));
+    else if (f.type === "richText") next = nodeDefaults(f, v);
+    // Field names start with a letter, so this never sets `__proto__`.
+    out[f.name] = next;
+  }
+  return out;
+}
+
+/** Rich text with defaults filled into the fields of each block and upload node. */
+function nodeDefaults(field: Field, node: unknown): unknown {
+  if (!isObj(node)) return node;
+  const out = { ...node };
+  if (Array.isArray(node.content)) out.content = node.content.map((n) => nodeDefaults(field, n));
+  const attrs = node.attrs;
+  if (!isObj(attrs) || (node.type !== "block" && node.type !== "upload")) return out;
+  const fields = (node.type === "block" ? blockFields(field, attrs.blockType) : uploadFields(field, attrs.relationTo)) ?? [];
+  if (isObj(attrs.fields)) out.attrs = { ...attrs, fields: fill(fields, attrs.fields) };
+  else if (!("fields" in attrs)) {
+    const filled = fill(fields, {});
+    if (Object.keys(filled).length) out.attrs = { ...attrs, fields: filled };
+  }
+  return out;
 }
 
 /** Remembers how a populated document reads, as the list's cells title it. */
@@ -67,6 +104,12 @@ function blockFields(field: Field, blockType: unknown): Field[] | undefined {
   return shared && dataFields(shared);
 }
 
+/** The fields an upload node of collection `relationTo` carries in a rich text field. */
+function uploadFields(field: Field, relationTo: unknown): Field[] | undefined {
+  if (typeof relationTo !== "string") return undefined;
+  return (field.upload as { collections?: Record<string, { fields?: Field[] }> } | undefined)?.collections?.[relationTo]?.fields;
+}
+
 /** Every node of a rich text value with its links turned into what a write takes, and its block
  * and upload nodes' fields walked like a document's. */
 function richText(field: Field, node: unknown, cache: LinkCache): unknown {
@@ -86,11 +129,7 @@ function richText(field: Field, node: unknown, cache: LinkCache): unknown {
     if (link !== attrs) out.attrs = { ...attrs, value: (link as Obj).value };
   }
   const fields =
-    node.type === "block"
-      ? blockFields(field, attrs.blockType)
-      : node.type === "upload" && typeof attrs.relationTo === "string"
-        ? (field.upload as { collections?: Record<string, { fields?: Field[] }> } | undefined)?.collections?.[attrs.relationTo]?.fields
-        : undefined;
+    node.type === "block" ? blockFields(field, attrs.blockType) : node.type === "upload" ? uploadFields(field, attrs.relationTo) : undefined;
   if (fields && isObj(attrs.fields)) out.attrs = { ...(out.attrs as Obj), fields: walk(fields, attrs.fields, cache) };
   return out;
 }

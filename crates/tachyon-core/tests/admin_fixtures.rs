@@ -104,3 +104,25 @@ fn admin_data_fields_fixtures_match_the_server() {
         );
     }
 }
+
+#[test]
+fn admin_defaults_fixtures_match_the_server() {
+    // A new document opens with the admin's defaults, and the server fills a create with its
+    // own, so the two must agree or a create would differ from what the editor saw.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/form/fixtures/defaults.json"
+    );
+    let text = std::fs::read_to_string(path).expect("the admin's defaults fixtures");
+    let fixtures: Vec<Value> = serde_json::from_str(&text).unwrap();
+    assert!(!fixtures.is_empty());
+    for f in fixtures {
+        let fields = serde_json::from_value::<Vec<Field>>(f["fields"].clone()).unwrap();
+        assert_eq!(
+            Value::Object(tachyon_core::validate::defaults(&fields)),
+            f["expected"],
+            "{}",
+            f["name"]
+        );
+    }
+}

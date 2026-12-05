@@ -1,6 +1,7 @@
 import { beforeEach, expect, test } from "vitest";
 import { type Field, type Schema, session } from "#lib/session.svelte.ts";
-import { defaults, type LinkCache, linkToWritable, toWritable } from "./values.ts";
+import fixtures from "./fixtures/defaults.json";
+import { applyDefaults, defaults, type LinkCache, linkToWritable, toWritable } from "./values.ts";
 
 const A = "0193a5b2-7c1d-7000-8000-00000000000a";
 const B = "0193a5b2-7c1d-7000-8000-00000000000b";
@@ -69,6 +70,22 @@ test("a group's own default goes over its fields' defaults, as the server fills 
       },
     ]),
   ).toStrictEqual({ seo: { title: "Mine", noindex: false } }));
+
+test.each(fixtures.map((f) => [f.name, f] as const))("defaults as the server fills them: %s", (_, f) =>
+  expect(defaults(f.fields as Field[])).toStrictEqual(f.expected));
+
+test("applyDefaults fills only what's missing and leaves its input alone", () => {
+  const fields: Field[] = [
+    { name: "seo", type: "group", fields: [{ name: "noindex", type: "boolean", default: false }] },
+    { name: "items", type: "array", fields: [{ name: "x", type: "text", default: "y" }] },
+    { name: "title", type: "text", default: "Hello" },
+  ];
+  const doc = { seo: {}, items: [{}, { x: null }], title: null };
+  const before = structuredClone(doc);
+  // A null that's there is a value: only a missing key takes the default.
+  expect(applyDefaults(fields, doc)).toStrictEqual({ seo: { noindex: false }, items: [{ x: "y" }, { x: null }], title: null });
+  expect(doc).toStrictEqual(before);
+});
 
 test("a relationship node with no value gains no value key", () => {
   const body = { type: "doc", content: [{ type: "relationship", attrs: { relationTo: "posts" } }] };
