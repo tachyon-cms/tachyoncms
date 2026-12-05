@@ -525,7 +525,7 @@ test.describe("stale", { tag: "@cross" }, () => {
     // The choice that loses nothing takes focus first.
     await expect(dialog(page).getByRole("button", { name: "Keep editing" })).toBeFocused();
     await expectAccessible(page);
-    await dialog(page).getByRole("button", { name: "Save mine anyway" }).click();
+    await dialog(page).getByRole("button", { name: "Save my changes" }).click();
     await expect(dialog(page)).toHaveCount(0);
     await expect(page.getByRole("status").filter({ hasText: "Saved." })).toBeVisible();
     expect(await title(admin, doc.id)).toBe(`${doc.title} mine`);
@@ -586,6 +586,101 @@ test.describe("stale", { tag: "@cross" }, () => {
     await page.getByLabel("Title").pressSequentially(" more");
     await page.waitForTimeout(INTERVAL + 1000);
     await expect(page.getByRole("dialog")).toHaveCount(0);
+  });
+
+  test("Save my changes keeps their other changes", async ({ page, admin }) => {
+    const doc = await newArticle(admin);
+    await signIn(page, "editor");
+    await page.goto(doc.href);
+    await expect(statusLine(page)).toHaveText("Status: Draft");
+    expect((await admin.patch(`/api/articles/${doc.id}`, { data: { slug: "theirs-elsewhere" } })).status()).toBe(200);
+    await page.getByLabel("Title").fill(`${doc.title} mine`);
+    await button(page, "Save draft").click();
+    const dialog = page.getByRole("dialog", { name: "Changed since you opened it" });
+    await expect(dialog).toContainText("Their changes to Slug stay.");
+    await dialog.getByRole("button", { name: "Save my changes" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(async () => (await stored(admin, doc.id)).title).toBe(`${doc.title} mine`);
+    expect(((await stored(admin, doc.id)) as unknown as { slug: string }).slug).toBe("theirs-elsewhere");
+  });
+
+  test("Keep editing also holds an autosave already waiting", async ({ page, admin }) => {
+    const doc = await newArticle(admin);
+    await signIn(page, "editor");
+    await page.goto(doc.href);
+    await expect(statusLine(page)).toHaveText("Status: Draft");
+    expect((await admin.patch(`/api/articles/${doc.id}`, { data: { slug: "elsewhere-too" } })).status()).toBe(200);
+    // Typing starts the autosave wait; the save by hand gets there first and finds it stale.
+    await page.getByLabel("Title").fill(`${doc.title} mine`);
+    await button(page, "Save draft").click();
+    const dialog = page.getByRole("dialog", { name: "Changed since you opened it" });
+    await expect(dialog).toBeVisible();
+    await page.waitForTimeout(INTERVAL + 500);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await page.waitForTimeout(INTERVAL + 1000);
+    await expect(dialog).toHaveCount(0);
+    await expect(box(page).getByText("Autosave is paused until you save.")).toBeVisible();
+  });
+});
+
+test.describe("autosave on create", { tag: "@cross" }, () => {
+  test("a queued autosave doesn't make a second document after Save draft", async ({ page, admin }) => {
+    await signIn(page, "editor");
+    await page.goto("/admin/collections/articles/new/");
+    const posts: string[] = [];
+    page.on("response", async (r) => {
+      if (r.request().method() === "POST" && new URL(r.url()).pathname === "/api/articles") posts.push(((await r.json()) as { id: string }).id);
+    });
+    let release = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    await page.route("**/api/articles", async (route) => {
+      if (route.request().method() === "POST") await held;
+      await route.fallback();
+    });
+    // The save after the POST fails, so the screen hands over and goes.
+    await page.route("**/api/articles/*", (route) => (route.request().method() === "PATCH" ? route.abort() : route.fallback()));
+    const name = uniqueTitle("Once");
+    await page.getByLabel("Title").fill(name);
+    await button(page, "Save draft").click();
+    await page.getByLabel("Title").pressSequentially(" more");
+    // The autosave wait passes while the POST is held, so one is queued behind it.
+    await page.waitForTimeout(INTERVAL + 500);
+    release();
+    await expect(page).toHaveURL(/\/admin\/collections\/articles\/[0-9a-f-]{36}\/$/);
+    await page.waitForTimeout(INTERVAL + 1000);
+    expect(posts).toHaveLength(1);
+    expect(page.url()).toContain(posts[0]);
+    expect((await stored(admin, posts[0])).title).toBe(name);
+  });
+
+  test("a role that can create but not update isn't autosaved into a read-only form", async ({ page, admin }) => {
+    const slug = `jots${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}`;
+    const made = await admin.post("/api/admin/collections", {
+      data: {
+        slug,
+        labels: { singular: "Jot", plural: "Jots" },
+        versions: { drafts: { autosave: { interval: 500 } } },
+        access: { update: { role: "admin" } },
+        fields: [{ name: "title", type: "text" }],
+      },
+    });
+    expect(made.status(), await made.text()).toBe(201);
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/new/`);
+    const posts: string[] = [];
+    page.on("request", (r) => {
+      if (r.method() === "POST" && new URL(r.url()).pathname === `/api/${slug}`) posts.push(r.url());
+    });
+    await page.getByLabel("Title").fill("Typed by an editor");
+    await page.waitForTimeout(2000);
+    expect(posts).toEqual([]);
+    await expect(page.getByLabel("Title")).toBeEditable();
+    await expect(page).toHaveURL(new RegExp(`/collections/${slug}/new/$`));
+    // Saving by hand still makes it.
+    await page.getByRole("button", { name: "Save draft" }).click();
+    await expect(page).toHaveURL(new RegExp(`/collections/${slug}/[0-9a-f-]{36}/$`));
+    expect(posts).toHaveLength(1);
   });
 });
 

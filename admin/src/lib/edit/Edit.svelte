@@ -315,12 +315,12 @@
   }
 
   // The stale dialog's question, while it's open.
-  let staleAsk = $state<{ labels: string[]; answer: (c: StaleChoice) => void; returnTo: HTMLElement | null }>();
+  let staleAsk = $state<{ labels: string[]; answer: (c: StaleChoice) => void; returnTo: HTMLElement | null; publishing: boolean }>();
   // What had focus when a box action began, before its buttons were disabled.
   let actionFocus: HTMLElement | null = null;
   /** Runs `act`; a stale answer (409 `stale`) reads the document again and retries silently when
    * only the time moved, else asks whose version stays (D15). Undefined when kept or reloaded. */
-  async function withStale<T>(act: () => Promise<T>): Promise<T | undefined> {
+  async function withStale<T>(act: () => Promise<T>, publishing = false): Promise<T | undefined> {
     try {
       return await act();
     } catch (err) {
@@ -329,7 +329,7 @@
         form,
         () => readDoc(target, drafts && can(slug, "readDrafts")),
         act,
-        (labels) => new Promise<StaleChoice>((answer) => (staleAsk = { labels, answer, returnTo: actionFocus })),
+        (labels) => new Promise<StaleChoice>((answer) => (staleAsk = { labels, answer, returnTo: actionFocus, publishing })),
       );
       if (got.outcome === "reloaded") reload(got.doc);
       // Kept: an autosave would only ask again every interval, so it waits for a save by hand.
@@ -359,9 +359,7 @@
     saving = true;
     busy = button;
     try {
-      const value = await serial(() => withStale(act));
-      if (button === "saveDraft" && value !== undefined) held = false;
-      return value;
+      return await serial(() => withStale(act, button !== "saveDraft" && button !== "unpublish" && button !== "schedule"));
     } catch (err) {
       await refused(err);
     } finally {
@@ -380,11 +378,21 @@
     return typeof d === "object" ? (d.autosave?.interval ?? 0) : 0;
   });
   let auto = $state<AutoState>(null);
+  // This screen was taken away (a create handed over to the new document's screen): what's
+  // still queued here must not write.
+  let gone = false;
+  $effect(() => () => {
+    gone = true;
+  });
+  // Create or Publish by hand on a new document, which makes it; the autosave doesn't as well.
+  let creating = false;
   // Autosave held after "Keep editing" in the stale dialog, until a save by hand.
   let held = $state(false);
   let saver: Autosaver | undefined;
   $effect(() => {
-    const [f, ms, may] = [form, interval, editable];
+    // A role that may create but not update would see the form turn read-only once an autosave
+    // made the document, mid-typing; it creates by hand, as without autosave.
+    const [f, ms, may] = [form, interval, editable && (mode !== "create" || can(slug, "update"))];
     if (!f || !ms || !may) return;
     const a = autosaver(f, ms, autosend);
     saver = a;
@@ -395,19 +403,23 @@
   });
   // Only a change the editor made makes the form dirty, and only that waits to be saved: opening
   // a document or taking a save's answer doesn't (D17).
+  // shortcut: builds the whole patch on every keystroke, as `dirty` does; upgrade both together
+  // to per-field change tracking if long rich text or big block lists lag (step 19).
   $effect(() => {
     if (form && canonicalJson(form.patch()) !== "{}") untrack(() => saver?.poke());
   });
 
   async function autosend() {
-    if (!form?.dirty || held) return;
+    if (!form?.dirty || held || gone) return;
     auto = { kind: "saving" };
     try {
       const done = await serial(() =>
         withStale(async () => {
-          if (!form?.dirty) return true;
-          if (mode === "create") await created();
-          else await saved(await saveForm(form, { slug, id, draft: drafts, global, autosave: true }));
+          // Queued behind another write, which may have saved it all, been answered "Keep
+          // editing", or taken this screen away: then there's nothing for it to do.
+          if (!form?.dirty || held || gone) return false;
+          if (mode === "create") return await created();
+          await saved(await saveForm(form, { slug, id, draft: drafts, global, autosave: true }));
           return true;
         }),
       );
@@ -422,7 +434,9 @@
 
   /** A new document's first autosave: stored as a draft, and the address takes its id without
    * leaving the screen, so whoever is typing goes on typing. */
-  async function created() {
+  async function created(): Promise<boolean> {
+    // Create by hand is under way: it makes the document, and this screen hands over to it.
+    if (creating) return false;
     const { doc, access: a } = await createDraft(form!, slug);
     // Without the document's own answer, the collection's: the server judges each write anyway.
     access = a ?? { ...access, update: can(slug, "update"), delete: false, publish: can(slug, "publish") };
@@ -431,6 +445,7 @@
     context.mode = "edit";
     // `docHref` is built with resolve().
     await goto(docHref(slug, doc.id), { shallow: true, replace: true, state: {} });
+    return true;
   }
   const legacy = $derived(!!schema && legacyStatus(schema));
   /** Saves the draft while anything is unsaved, typing during the save too, as Publish,
@@ -441,6 +456,9 @@
   /** Takes a draft save's answer: a published document's draft may now differ, and a scheduled
    * publish won't ship it. */
   async function saved(answer: Obj) {
+    // A save by hand landed (Save, or the save before Publish, Unpublish or Schedule):
+    // autosave held after "Keep editing" can go on.
+    held = false;
     if (!drafts) return;
     stored = answer;
     if (sched?.publishAt) waiting = true;
@@ -457,7 +475,10 @@
     e.preventDefault();
     if (!begin(drafts)) return;
     await run("saveDraft", async () => {
-      const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global });
+      if (mode === "create") creating = true;
+      const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global }).finally(() => {
+        if (!gone) creating = false;
+      });
       if (mode !== "edit") return;
       status = t("edit.saved");
       await saved(answer);
@@ -472,7 +493,10 @@
     let done = false;
     await run(publishButton, async () => {
       if (mode === "create") {
-        await saveForm(form!, { slug, draft: drafts, publish: (newId) => publish(form!, { slug, id: newId }) });
+        creating = true;
+        await saveForm(form!, { slug, draft: drafts, publish: (newId) => publish(form!, { slug, id: newId }) }).finally(() => {
+          if (!gone) creating = false;
+        });
         return;
       }
       // Not blind: a pending publish this box can't see would replace this one later.
@@ -581,7 +605,7 @@
     saving = true;
     problem = undefined;
     try {
-      await heldRequest("DELETE", `/api/${slug}/${encodeURIComponent(id)}`);
+      await serial(() => heldRequest("DELETE", `/api/${slug}/${encodeURIComponent(id)}`));
       leaving = true;
       await goto(listHref(slug), { state: { trashed: { slug, id, title: heading } } });
     } catch (err) {
@@ -726,7 +750,13 @@
           </div>
         </div>
       </form>
-      {#if staleAsk}<StaleDialog label={inline} fields={staleAsk.labels} returnTo={staleAsk.returnTo} onchoose={choose} />{/if}
+      {#if staleAsk}<StaleDialog
+          label={inline}
+          fields={staleAsk.labels}
+          publishing={staleAsk.publishing}
+          returnTo={staleAsk.returnTo}
+          onchoose={choose}
+        />{/if}
     {/if}
   {/if}
 </main>

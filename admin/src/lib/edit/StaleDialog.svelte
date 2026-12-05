@@ -8,11 +8,14 @@
   let {
     label,
     fields,
+    publishing = false,
     returnTo = null,
     onchoose,
   }: {
     label: string;
     fields: string[];
+    /** The write was a publish, which ships their changes too. */
+    publishing?: boolean;
     /** Where focus goes after: what had it when the write began, a button the write then
      * disabled. Without it, what had focus as this opened (a field an autosave left). */
     returnTo?: HTMLElement | null;
@@ -38,6 +41,9 @@
     };
   });
 
+  // "Slug and Summary": a sentence's list.
+  const named = $derived(new Intl.ListFormat("en", { type: "conjunction" }).format(fields));
+
   function reload() {
     if (confirm(t("stale.discard"))) onchoose("reload");
   }
@@ -59,6 +65,9 @@
     <ul>
       {#each fields as f, i (i)}<li>{f}</li>{/each}
     </ul>
+    <!-- Save my changes sends only the fields changed here, so theirs stay. -->
+    <p class="note">{t("stale.theirsStay", { fields: named })}</p>
+    {#if publishing}<p class="note">{t("stale.publishIncludes", { fields: named })}</p>{/if}
   {/if}
   <div class="actions">
     <button type="button" class="primary" onclick={() => onchoose("mine")}>{t("stale.mine")}</button>
@@ -91,8 +100,11 @@
     margin-bottom: 0.25rem;
     font-weight: 600;
   }
+  .note {
+    color: var(--c-muted);
+  }
   ul {
-    margin: 0 0 1.25rem;
+    margin: 0 0 0.75rem;
     padding-left: 1.25rem;
   }
   /* One choice per row, full width: three in a row wrap unevenly at any width the dialog has. */
