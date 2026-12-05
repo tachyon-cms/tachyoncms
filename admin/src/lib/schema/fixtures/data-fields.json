@@ -1,0 +1,128 @@
+[
+  {
+    "name": "plain fields stay as they are",
+    "fields": [
+      { "name": "title", "type": "text", "required": true },
+      { "name": "seo", "type": "group", "fields": [{ "name": "title", "type": "text" }] }
+    ],
+    "data": [
+      { "name": "title", "type": "text", "required": true },
+      { "name": "seo", "type": "group", "fields": [{ "name": "title", "type": "text" }] }
+    ]
+  },
+  {
+    "name": "rows and collapsibles dissolve into their parent",
+    "fields": [
+      { "type": "row", "fields": [{ "name": "first", "type": "text" }, { "name": "last", "type": "text" }] },
+      { "type": "collapsible", "label": "More", "fields": [{ "name": "bio", "type": "textarea" }] }
+    ],
+    "data": [
+      { "name": "first", "type": "text" },
+      { "name": "last", "type": "text" },
+      { "name": "bio", "type": "textarea" }
+    ]
+  },
+  {
+    "name": "unnamed tabs dissolve and named tabs become groups",
+    "fields": [
+      {
+        "type": "tabs",
+        "tabs": [
+          { "label": "Content", "fields": [{ "name": "title", "type": "text" }] },
+          {
+            "name": "meta",
+            "label": "Meta",
+            "fields": [{ "type": "row", "fields": [{ "name": "keywords", "type": "text" }] }]
+          }
+        ]
+      }
+    ],
+    "data": [
+      { "name": "title", "type": "text" },
+      { "name": "meta", "label": "Meta", "type": "group", "fields": [{ "name": "keywords", "type": "text" }] }
+    ]
+  },
+  {
+    "name": "layout inside groups and arrays dissolves too",
+    "fields": [
+      {
+        "name": "seo",
+        "type": "group",
+        "fields": [{ "type": "collapsible", "label": "Advanced", "fields": [{ "name": "canonical", "type": "url" }] }]
+      },
+      {
+        "name": "links",
+        "type": "array",
+        "maxRows": 3,
+        "fields": [{ "type": "row", "fields": [{ "name": "label", "type": "text" }, { "name": "href", "type": "url" }] }]
+      }
+    ],
+    "data": [
+      { "name": "seo", "type": "group", "fields": [{ "name": "canonical", "type": "url" }] },
+      {
+        "name": "links",
+        "type": "array",
+        "maxRows": 3,
+        "fields": [
+          { "name": "label", "type": "text" },
+          { "name": "href", "type": "url" }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "block types' fields dissolve; a shared block stays a reference",
+    "fields": [
+      {
+        "name": "layout",
+        "type": "blocks",
+        "blocks": [
+          {
+            "slug": "hero",
+            "fields": [{ "type": "row", "fields": [{ "name": "heading", "type": "text" }] }]
+          },
+          { "blockRef": "cta" }
+        ]
+      }
+    ],
+    "data": [
+      {
+        "name": "layout",
+        "type": "blocks",
+        "blocks": [{ "slug": "hero", "fields": [{ "name": "heading", "type": "text" }] }, { "blockRef": "cta" }]
+      }
+    ]
+  },
+  {
+    "name": "rich text block and upload nodes' fields dissolve",
+    "fields": [
+      {
+        "name": "body",
+        "type": "richText",
+        "relationTo": ["media"],
+        "blocks": [
+          {
+            "slug": "quote",
+            "fields": [{ "type": "row", "fields": [{ "name": "text", "type": "textarea" }] }]
+          }
+        ],
+        "upload": {
+          "collections": {
+            "media": {
+              "fields": [{ "type": "collapsible", "label": "Caption", "fields": [{ "name": "caption", "type": "text" }] }]
+            }
+          }
+        }
+      }
+    ],
+    "data": [
+      {
+        "name": "body",
+        "type": "richText",
+        "relationTo": ["media"],
+        "blocks": [{ "slug": "quote", "fields": [{ "name": "text", "type": "textarea" }] }],
+        "upload": { "collections": { "media": { "fields": [{ "name": "caption", "type": "text" }] } } }
+      }
+    ]
+  }
+]
