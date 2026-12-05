@@ -597,10 +597,14 @@ fn check_origin(origin: &str) -> Result<(), String> {
 }
 
 /// While no account exists the API is waiting for its first Admin; point the owner at the
-/// admin's setup, so they get there before anyone else does.
+/// admin's setup, so they get there before anyone else does. Only the origin: the admin is
+/// served at its root, and userinfo has no place in a log.
 pub fn setup_warning(has_accounts: bool, public_url: &str) -> Option<String> {
     (!has_accounts).then(|| {
-        let base = public_url.trim_end_matches('/');
+        let origin = url::Url::parse(public_url)
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_else(|_| public_url.to_owned());
+        let base = origin.trim_end_matches('/');
         format!("setup needed: open {base}/admin/ to create the first Admin")
     })
 }
@@ -1261,6 +1265,10 @@ mod tests {
         for url in ["http://localhost:3000/", "http://localhost:3000"] {
             assert_eq!(super::setup_warning(false, url).as_deref(), Some(want));
         }
+        assert_eq!(
+            super::setup_warning(false, "https://user:secret@cms.example.com/base/").as_deref(),
+            Some("setup needed: open https://cms.example.com/admin/ to create the first Admin")
+        );
         assert!(super::setup_warning(true, "http://localhost:3000").is_none());
     }
 
