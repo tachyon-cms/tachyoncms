@@ -47,13 +47,15 @@
     publishAt: said(all.publishAt, fillPublish || leftPublish),
     unpublishAt: said(all.unpublishAt, fillUnpublish || leftUnpublish),
   });
+  // From the date to the time stays inside the pair, which isn't leaving it.
+  const left = (e: FocusEvent & { currentTarget: HTMLElement }) => !e.currentTarget.contains(e.relatedTarget as Node | null);
   $effect(() => {
     invalid = all.publishAt.length + all.unpublishAt.length > 0;
   });
 </script>
 
 <div class="schedule">
-  <div onfocusout={() => (leftPublish = true)}>
+  <div onfocusout={(e) => left(e) && (leftPublish = true)}>
     <DateField
       field={{ name: "publishAt", type: "date", label: t("schedule.publishAt") }}
       path="publishAt"
@@ -66,7 +68,7 @@
       {timeZone}
     />
   </div>
-  <div onfocusout={() => (leftUnpublish = true)}>
+  <div onfocusout={(e) => left(e) && (leftUnpublish = true)}>
     <DateField
       field={{ name: "unpublishAt", type: "date", label: t("schedule.unpublishAt") }}
       optional

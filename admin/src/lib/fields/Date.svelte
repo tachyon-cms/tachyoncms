@@ -36,6 +36,7 @@
     untrack(() => {
       const mine = instant(date, time);
       if ((mine && Date.parse(mine)) !== (v && Date.parse(v))) ({ date, time } = v ? fromUtc(v, timeZone) : { date: "", time: "" });
+      filled = !!(date && time);
     });
   });
 

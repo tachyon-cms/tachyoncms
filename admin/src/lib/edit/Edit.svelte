@@ -393,7 +393,7 @@
       try {
         sched = await getSchedule(target);
       } catch {
-        schedUnknown = true;
+        [sched, schedUnknown] = [null, true];
       }
     });
     return done;

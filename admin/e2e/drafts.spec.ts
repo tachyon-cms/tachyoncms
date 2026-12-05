@@ -322,4 +322,18 @@ test.describe("drafts", { tag: "@cross" }, () => {
     const describedBy = await box(page).getByRole("group", { name: "Unpublish on (optional)", exact: true }).getAttribute("aria-describedby");
     expect(describedBy?.split(" ")).toContain(await message.locator("..").getAttribute("id"));
   });
+
+  test("a schedule that can't be read after Unpublish isn't shown as it was", async ({ page, admin }) => {
+    const doc = await newArticle(admin);
+    expect((await admin.post(`/api/articles/${doc.id}/publish`)).status()).toBe(200);
+    expect((await admin.put(`/api/articles/${doc.id}/schedule`, { data: { publishAt: "2030-01-01T00:00:00Z" } })).status()).toBe(200);
+    await signIn(page, "editor");
+    await page.goto(doc.href);
+    await expect(box(page).getByText(/^Scheduled for Jan 1, 2030/)).toBeVisible();
+    await page.route(`**/api/articles/${doc.id}/schedule`, (route) => (route.request().method() === "GET" ? route.abort() : route.fallback()));
+    page.once("dialog", (d) => void d.accept());
+    await button(page, "Unpublish").click();
+    await expect(box(page).getByText("Couldn't check the schedule; reload to see it.")).toBeVisible();
+    await expect(box(page).getByText(/^Scheduled for/)).toHaveCount(0);
+  });
 });

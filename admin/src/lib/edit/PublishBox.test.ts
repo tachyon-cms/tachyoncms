@@ -216,6 +216,15 @@ test("a past time is said once it's whole, or on leaving it, not while it's type
   const g = screen.getByRole("group", { name: "Publish on" });
   await fireEvent.input(g.querySelector('input[type="date"]')!, { target: { value: "2001-01-01" } });
   expect(screen.queryByText("Publish on must be in the future")).toBeNull();
-  await fireEvent.focusOut(g.querySelector('input[type="date"]')!);
+  // From the date to the time is still inside the pair.
+  await fireEvent.focusOut(g.querySelector('input[type="date"]')!, { relatedTarget: g.querySelector('input[type="time"]') });
+  expect(screen.queryByText("Publish on must be in the future")).toBeNull();
+  await fireEvent.focusOut(g.querySelector('input[type="time"]')!, { relatedTarget: document.body });
+  expect(screen.getByText("Publish on must be in the future")).toBeTruthy();
+});
+
+test("a stored time that has passed says why Schedule waits, as the picker opens", async () => {
+  render(PublishBox, { props: { ...drafted("scheduled", true, { schedule: { publishAt: "2001-01-01T09:00:00Z", unpublishAt: null } }), timeZone: "UTC" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Edit publish time" }));
   expect(screen.getByText("Publish on must be in the future")).toBeTruthy();
 });
