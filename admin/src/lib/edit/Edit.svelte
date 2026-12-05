@@ -508,19 +508,13 @@
       diff = { changes: [] };
       [waiting, diffUnknown, done] = [false, false, true];
       status = t("publish.published");
-      // shortcut: a publish doesn't cancel a pending scheduled publish on the server yet, which
-      // would later ship the older snapshot over this one; drop once #460 cancels it there.
-      const pending = sched?.publishAt;
-      const times = { ...(pending ? { publishAt: null } : {}), ...(unpublishAt ? { unpublishAt } : {}) };
-      if (!Object.keys(times).length) return;
+      // The server cancels a pending publish on a manual one (#460); an unpublish time stays.
+      if (sched) sched = { ...sched, publishAt: null };
+      if (!unpublishAt) return;
       try {
-        sched = await putSchedule(target, times);
+        sched = await putSchedule(target, { unpublishAt });
       } catch (err) {
-        const why = errorText(err);
-        const text = pending
-          ? [t("publish.stillScheduled", { time: zoned(pending) }), ...(unpublishAt ? [t("publish.unpublishAlsoNotSet")] : [])].join(" ")
-          : t("publish.unpublishNotSet");
-        problem = { ...why, text };
+        problem = { ...errorText(err), text: t("publish.unpublishNotSet") };
       }
     });
     return done;

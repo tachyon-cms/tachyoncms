@@ -185,25 +185,6 @@ test.describe("drafts", { tag: "@cross" }, () => {
     expect(await (await admin.get(`/api/articles/${doc.id}/schedule`)).json()).toEqual({ publishAt: null, unpublishAt: null });
   });
 
-  test("a pending publish that couldn't be dropped is said, with Cancel", async ({ page, admin }) => {
-    const doc = await newArticle(admin);
-    expect((await admin.put(`/api/articles/${doc.id}/schedule`, { data: { publishAt: "2030-01-01T00:00:00Z" } })).status()).toBe(200);
-    await signIn(page, "editor");
-    await page.goto(doc.href);
-    await page.route(`**/api/articles/${doc.id}/schedule`, (route) => (route.request().method() === "PUT" ? route.abort() : route.fallback()));
-    await button(page, "Publish now").click();
-    await expect(
-      box(page).getByText(/^Published, but the scheduled publish is still set for Jan 1, 2030(,| at) 1:00\sPM GMT\+13\. Cancel it, or it will replace this\.$/),
-    ).toBeVisible();
-    await expect(statusLine(page)).toHaveText("Status: Published");
-    await expect(button(page, "Cancel the schedule")).toBeVisible();
-    await expect(button(page, "Unpublish")).toBeVisible();
-    await page.unrouteAll();
-    await button(page, "Cancel the schedule").click();
-    await expect(button(page, "Cancel the schedule")).toHaveCount(0);
-    expect(await (await admin.get(`/api/articles/${doc.id}/schedule`)).json()).toEqual({ publishAt: null, unpublishAt: null });
-  });
-
   test("picked times are checked before anything is sent", async ({ page, admin }) => {
     const doc = await newArticle(admin);
     await signIn(page, "editor");
@@ -266,10 +247,6 @@ test.describe("drafts", { tag: "@cross" }, () => {
     await signIn(page, "editor");
     await page.goto(doc.href);
     await expect(box(page).getByText(/^Scheduled for Jan 1, 2030/)).toBeVisible();
-    // The server cancels both jobs on a manual unpublish once that lands; stand in for it here.
-    await page.route(`**/api/articles/${doc.id}/schedule`, (route) =>
-      route.request().method() === "GET" ? route.fulfill({ json: { publishAt: null, unpublishAt: null } }) : route.fallback(),
-    );
     const asked: string[] = [];
     page.once("dialog", (d) => {
       asked.push(d.message());
@@ -280,6 +257,7 @@ test.describe("drafts", { tag: "@cross" }, () => {
     expect(asked[0]).toMatch(/It will no longer be on the site\. Unpublishing also cancels the publish scheduled for Jan 1, 2030(,| at) 1:00\sPM GMT\+13\.$/);
     await expect(box(page).getByText(/^Scheduled for/)).toHaveCount(0);
     await expect(box(page).getByText("Publish: Immediately")).toBeVisible();
+    expect(await (await admin.get(`/api/articles/${doc.id}/schedule`)).json()).toEqual({ publishAt: null, unpublishAt: null });
   });
 
   test("Schedule reads an unknown schedule first, and refuses blind", async ({ page, admin }) => {
@@ -663,6 +641,8 @@ test.describe("autosave on create", { tag: "@cross" }, () => {
       data: {
         slug,
         labels: { singular: "Jot", plural: "Jots" },
+        // Out of the menu and the dashboard, which other tests count.
+        admin: { hidden: true },
         versions: { drafts: { autosave: { interval: 500 } } },
         access: { update: { role: "admin" } },
         fields: [{ name: "title", type: "text" }],
