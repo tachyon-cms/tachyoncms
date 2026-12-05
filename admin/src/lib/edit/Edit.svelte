@@ -53,6 +53,7 @@
   let leaving = false;
   let status = $state("");
   let formEl = $state<HTMLFormElement>();
+  let title = $state<HTMLElement>();
   let summary = $state<HTMLElement>();
   let failures = $state.raw<SummaryItem[]>([]);
   // Messages by the data path of the field showing them, until it's edited.
@@ -78,6 +79,12 @@
       access = a;
       form = createForm(e, doc, m, a.fields);
       Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields });
+      // Just made on the create screen, which this one replaced: say so, and start focus here
+      // rather than on the page itself.
+      if (m === "edit" && page.state.created) {
+        status = t("edit.saved");
+        void tick().then(() => title?.focus());
+      }
     };
     if (m === "create") {
       // Nothing is stored yet for a document's own answer to judge.
@@ -199,6 +206,8 @@
   beforeNavigate((nav) => {
     // A tab another account took over can't save anything, so there's nothing to keep.
     if (leaving || !form?.dirty || session.switched) return;
+    // Create moving to the id it made: what was typed on the way has been sent after it.
+    if (saving && mode === "create" && nav.type === "goto") return;
     // Closing or reloading the tab: the browser asks, in its own words.
     if (nav.type === "leave") nav.cancel();
     else if (!confirm(t("edit.leave"))) nav.cancel();
@@ -227,7 +236,7 @@
       <span aria-hidden="true">›</span>
       {mode === "create" ? t("edit.addNew", { label: inline }) : t("edit.heading", { label: inline })}
     </p>
-    <h1>{heading}</h1>
+    <h1 tabindex="-1" bind:this={title}>{heading}</h1>
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
     {#if form}
       {#if failures.length}<ErrorSummary items={failures} onreveal={reveal} bind:element={summary} />{/if}
@@ -294,11 +303,13 @@
     .columns {
       grid-template-columns: minmax(0, 1fr);
     }
-    /* On top: on a narrow screen a sticky box would cover the form. */
+    /* Only the publish box goes on top, where a sticky one would cover the form; the sidebar
+       fields follow the main ones. */
     .side {
-      position: static;
+      display: contents;
+    }
+    .side > :global(:first-child) {
       order: -1;
-      max-height: none;
     }
   }
   .crumb {

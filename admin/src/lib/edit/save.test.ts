@@ -34,8 +34,26 @@ test("create posts then replaces the URL with the id", async () => {
   expect(doc.id).toBe(ID);
   const [url, init] = sent(0);
   expect([url, init.method, JSON.parse(String(init.body))]).toEqual(["/api/pages", "POST", { title: "Hello" }]);
-  expect(goto).toHaveBeenCalledWith(`/admin/collections/pages/${ID}/`, { replace: true });
+  expect(goto).toHaveBeenCalledWith(`/admin/collections/pages/${ID}/`, { replace: true, state: { created: true } });
   // Saved, so the leave guard has nothing to ask about on the way.
+  expect(form.dirty).toBe(false);
+});
+
+test("what was typed while the create was on its way is patched onto the new id", async () => {
+  const form = createForm(entry, null, "create");
+  form.values.title = "Hello";
+  let answer: (r: Response) => void = () => {};
+  fetchMock.mockReturnValueOnce(new Promise<Response>((r) => (answer = r)));
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "Hello again", updatedAt: "2026-12-05T10:01:00.000Z" }));
+  const saving = save(form, { slug: "pages", draft: false });
+  form.values.title = "Hello again";
+  answer(json(201, { id: ID, title: "Hello", updatedAt: "2026-12-05T10:00:00.000Z" }));
+  await saving;
+  const [url, init] = sent(1);
+  expect([url, init.method, JSON.parse(String(init.body))]).toEqual([`/api/pages/${ID}`, "PATCH", { title: "Hello again" }]);
+  expect(new Headers(init.headers).get("tachyon-if-updated-at")).toBe("2026-12-05T10:00:00.000Z");
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(goto).toHaveBeenCalledOnce();
   expect(form.dirty).toBe(false);
 });
 

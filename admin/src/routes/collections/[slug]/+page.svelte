@@ -105,10 +105,15 @@
   let missing = $state<string>();
   let error = $state<Problem>();
   let trashed = $state<{ slug: string; id: string; title: string; restored?: boolean }>();
-  // One trashed from its edit screen arrives with the navigation here.
+  // One trashed from its edit screen arrives with the navigation here. Read once, then taken
+  // off the history entry, so Back to it later doesn't offer the Undo again.
   $effect(() => {
     const from = page.state.trashed;
-    if (from) trashed = { ...from };
+    if (!from) return;
+    trashed = { ...from };
+    // Same address, so `resolve` has nothing to add.
+    // eslint-disable-next-line svelte/no-navigation-without-resolve
+    void goto(page.url.href, { shallow: true, replace: true, state: {} });
   });
   // Bumped after a trash or an undo, so the rows and counts are read again.
   let changed = $state(0);

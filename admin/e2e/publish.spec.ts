@@ -26,6 +26,9 @@ test.describe("publish box", { tag: "@cross" }, () => {
     await expect(page).toHaveURL(/\/admin\/collections\/pages\/[0-9a-f-]{36}\/$/);
     const id = /pages\/([^/]+)\//.exec(page.url())![1];
     await expect(page.getByRole("heading", { level: 1, name })).toBeVisible();
+    // The new screen says it saved, and focus starts on its heading rather than nowhere.
+    await expect(saved(page)).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1, name })).toBeFocused();
     await expect(page.getByText(/^Last saved (now|\d+s ago)$/)).toBeVisible();
     await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
     await expectAccessible(page);
@@ -133,5 +136,110 @@ test.describe("publish box", { tag: "@cross" }, () => {
     await expect(saved(page)).toBeVisible();
     await expect(save).toBeDisabled();
     expect(((await (await admin.get(`/api/pages/${doc.id}`)).json()) as { title: string }).title).toBe(`${doc.name} kept`);
+  });
+
+  test("typing while Create is on its way saves that too, in one document", async ({ page, admin }) => {
+    const name = uniqueTitle("Racing");
+    const asked: string[] = [];
+    page.on("dialog", (d) => {
+      asked.push(d.message());
+      void d.dismiss();
+    });
+    await signIn(page, "editor");
+    await page.goto("/admin/collections/pages/new/");
+    let release = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    await page.route("**/api/pages", async (route) => {
+      if (route.request().method() === "POST") await held;
+      await route.continue();
+    });
+    await title(page).fill(name);
+    const posted = page.waitForRequest((r) => r.method() === "POST" && new URL(r.url()).pathname === "/api/pages");
+    await page.getByRole("button", { name: "Create" }).click();
+    await posted;
+    await title(page).fill(`${name} more`);
+    release();
+
+    await expect(page).toHaveURL(/\/admin\/collections\/pages\/[0-9a-f-]{36}\/$/);
+    await expect(title(page)).toHaveValue(`${name} more`);
+    const found = (await (await admin.get("/api/pages", { params: { "where[title][like]": name } })).json()) as {
+      docs: { title: string }[];
+    };
+    expect(found.docs.map((d) => d.title)).toEqual([`${name} more`]);
+    expect(asked).toEqual([]);
+  });
+
+  test("Ctrl+S with focus still in a Json box saves what it holds", async ({ page, admin }) => {
+    const res = await admin.post("/api/kinds", { data: { text: uniqueTitle("Json") } });
+    expect(res.status(), await res.text()).toBe(201);
+    const { id } = (await res.json()) as { id: string };
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/kinds/${id}/`);
+    const json = page.getByLabel("Json");
+    await json.fill('{"kept": true}');
+    await expect(json).toBeFocused();
+    await page.keyboard.press("ControlOrMeta+s");
+    await expect(saved(page)).toBeVisible();
+    expect(((await (await admin.get(`/api/kinds/${id}`)).json()) as { json: unknown }).json).toEqual({ kept: true });
+  });
+
+  test("Ctrl+S on an unchanged form sends nothing", async ({ page, admin }) => {
+    const doc = await newPage(admin);
+    await signIn(page, "editor");
+    await page.goto(doc.href);
+    await expect(title(page)).toHaveValue(doc.name);
+    const writes: string[] = [];
+    page.on("request", (r) => {
+      if (r.method() !== "GET") writes.push(`${r.method()} ${r.url()}`);
+    });
+    await title(page).focus();
+    await page.keyboard.press("ControlOrMeta+s");
+    // Long enough for a save to have left.
+    await page.waitForTimeout(500);
+    expect(writes).toEqual([]);
+  });
+
+  test("a document whose access can't be read shows the error, not a form", async ({ page, admin }) => {
+    const doc = await newPage(admin);
+    await page.route(`**/api/pages/${doc.id}/access`, (route) =>
+      route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ title: "Boom", requestId: "req-access" }) }),
+    );
+    await signIn(page, "editor");
+    await page.goto(doc.href);
+    await expect(page.getByRole("alert")).toContainText("Boom");
+    await expect(page.getByRole("alert")).toContainText("Request ID: req-access");
+    await expect(title(page)).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Save" })).toHaveCount(0);
+  });
+
+  test("Back to the list after an Undo doesn't bring the trash notice back", async ({ page, admin }) => {
+    const doc = await newPage(admin);
+    await signIn(page, "editor");
+    await page.goto(doc.href);
+    await page.getByRole("button", { name: "Move to Trash" }).click();
+    await expect(page.getByText(`Moved “${doc.name}” to the Trash.`)).toBeVisible();
+    await page.getByRole("button", { name: "Undo" }).click();
+    await expect(page.getByText(`“${doc.name}” is back from the Trash.`)).toBeVisible();
+    await page.getByRole("link", { name: doc.name, exact: true }).click();
+    await expect(title(page)).toHaveValue(doc.name);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/admin\/collections\/pages\/$/);
+    await expect(page.getByRole("link", { name: doc.name, exact: true })).toBeVisible();
+    await expect(page.getByText("to the Trash.")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Undo" })).toHaveCount(0);
+  });
+
+  test("under 960 px only the publish box goes above the fields", async ({ page }) => {
+    await page.setViewportSize({ width: 600, height: 900 });
+    await signIn(page, "admin");
+    await page.goto("/admin/collections/layouts/new/");
+    const publish = page.getByRole("group", { name: "Publish" });
+    const [box, first, side] = [
+      await publish.boundingBox(),
+      await page.getByLabel(/^Title/).boundingBox(),
+      await page.locator(".side").getByLabel("Side").boundingBox(),
+    ];
+    expect(box!.y + box!.height).toBeLessThanOrEqual(first!.y);
+    expect(side!.y).toBeGreaterThan(first!.y);
   });
 });

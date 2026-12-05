@@ -40,3 +40,8 @@ test("Last saved reads relative time", () => {
     vi.useRealTimers();
   }
 });
+
+test("update without delete hides Move to Trash", () => {
+  render(PublishBox, { props: { ...base, mayTrash: false } });
+  expect(screen.getAllByRole("button").map((b) => b.textContent?.trim())).toEqual(["Save"]);
+});

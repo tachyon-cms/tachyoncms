@@ -29,17 +29,29 @@ export async function loadDocument(
  * one is patched on the `updatedAt` it was loaded or last saved at. Throws what the API
  * throws, leaving the form's values and dirty state as they were. */
 export async function save(form: Form, { slug, id, draft }: { slug: string; id?: string; draft: boolean }): Promise<Obj> {
-  const sent = form.beginSave();
-  const json = form.patch();
   if (id === undefined) {
+    const sent = form.beginSave();
+    const json = form.patch();
     const doc = await heldRequest<Obj & { id: string }>("POST", `/api/${slug}`, { json });
     await form.markSaved(doc, sent);
-    // The edit screen reads it back, as saved. `docHref` is built with resolve().
-    // eslint-disable-next-line svelte/no-navigation-without-resolve
-    await goto(docHref(slug, doc.id), { replace: true });
+    try {
+      // What was typed while it was on its way goes to the new document, so it isn't lost
+      // and a second Create can't make a second one.
+      while (form.dirty) await patch(form, docPath(slug, doc.id), draft);
+    } finally {
+      // The edit screen reads it back, as saved; it's there to fix whatever a patch refused.
+      // `docHref` is built with resolve().
+      // eslint-disable-next-line svelte/no-navigation-without-resolve
+      await goto(docHref(slug, doc.id), { replace: true, state: { created: true } });
+    }
     return doc;
   }
-  const path = docPath(slug, id);
+  return patch(form, docPath(slug, id), draft);
+}
+
+async function patch(form: Form, path: string, draft: boolean): Promise<Obj> {
+  const sent = form.beginSave();
+  const json = form.patch();
   // Without a known `updatedAt` no precondition can be right, so none is sent.
   const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
   const answer = await heldRequest<Obj>("PATCH", path, { json, headers });
