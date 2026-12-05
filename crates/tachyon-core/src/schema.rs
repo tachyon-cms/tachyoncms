@@ -2756,6 +2756,11 @@ impl CollectionSchema {
         })
     }
 
+    /// Whether each placeholder in `url` names a field `link_url` fills from.
+    pub(crate) fn url_names_only_url_fields(&self, url: &str) -> bool {
+        fill_url(url, |name| self.url_field(name).map(|_| String::new())).is_some()
+    }
+
     /// Where `doc`, one of this collection's documents, lives: `url` with each placeholder
     /// filled from it, percent-encoded. `None` when there's no `url`, or a placeholder's
     /// field is empty or missing, as a field the caller can't read is, or when the filled
@@ -5519,6 +5524,49 @@ mod tests {
             let s = schema(json!({"slug": "posts", "url": url,
                 "fields": [{"name": "slug", "type": "slug"}]}));
             assert_eq!(s.check(), Ok(()), "{url}");
+        }
+    }
+
+    #[test]
+    fn admin_permalink_fixtures_match_link_url() {
+        // The admin fills the permalink line itself, so it must give the link this does.
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../admin/src/lib/edit/fixtures/permalink.json"
+        );
+        let text = std::fs::read_to_string(path).expect("the admin's permalink fixtures");
+        let fixtures: Vec<Value> = serde_json::from_str(&text).unwrap();
+        assert!(!fixtures.is_empty());
+        for f in fixtures {
+            let mut input = json!({"slug": "posts", "url": f["url"], "fields": f["fields"]});
+            if let Some(upload) = f.get("upload") {
+                input["upload"] = upload.clone();
+            }
+            let posts = schema(input);
+            // The built-ins an upload adds, as the admin is given them (S2), so its side
+            // fills from the same fields.
+            if f.get("upload").is_some() {
+                assert_eq!(
+                    built_in_fields_json(&posts.data_only()),
+                    f["dataOnly"],
+                    "{}",
+                    f["name"]
+                );
+            }
+            // A template naming a field that can't fill it is refused when the schema is
+            // saved; the admin can still meet one only as no link at all.
+            if posts.check().is_err() {
+                assert_eq!(f["expected"], Value::Null, "{}", f["name"]);
+            }
+            assert_eq!(
+                posts
+                    .link_url(f["values"].as_object().unwrap())
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
+                f["expected"],
+                "{}",
+                f["name"]
+            );
         }
     }
 

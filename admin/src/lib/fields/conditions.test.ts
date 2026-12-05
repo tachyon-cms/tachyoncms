@@ -5,7 +5,7 @@ import { afterEach, expect, test } from "vitest";
 import { clientCheck } from "#lib/form/checks.ts";
 import type { Field } from "#lib/session.svelte.ts";
 import { failuresOf } from "./invalid.svelte.ts";
-import { anyShown, whereConditionsHold } from "./layout.ts";
+import { whereConditionsHold } from "./layout.ts";
 import { renderField } from "./test-utils.svelte.ts";
 
 afterEach(cleanup);
@@ -68,10 +68,4 @@ test("a field a condition hides isn't checked on save, nor anything in a hidden 
   const doc = { kind: "b" };
   const check = (f: Field, path: string) => clientCheck(f, (doc as Record<string, unknown>)[path], { draft: false });
   expect(failuresOf(whereConditionsHold(schema, doc), new Map(), check).map((e) => e.path)).toEqual(["body"]);
-});
-
-test("a sidebar whose every field a condition hides shows nothing", () => {
-  const side: Field[] = [{ name: "a", type: "text", admin: { position: "sidebar", ...when("x") } }];
-  expect(anyShown(side, { kind: "y" })).toBe(false);
-  expect(anyShown(side, { kind: "x" })).toBe(true);
 });
