@@ -1,0 +1,55 @@
+# TachyonCMS admin
+
+The admin is a SvelteKit single-page app. `npm run build` writes it to
+`build/`, and the `tachyon` binary embeds that folder and serves it at
+`/admin`. It's its own npm project, not one of the published `packages/`,
+because it ships inside the binary rather than on npm.
+
+You need Node 22.23.4 (see `.nvmrc`).
+
+## Build it into the binary
+
+```sh
+npm --prefix admin ci
+npm --prefix admin run build
+cargo run -p tachyon -- serve
+```
+
+Then open <http://localhost:3000/admin/>. A debug binary reads `admin/build/`
+from disk on each request, so after another `npm run build` a reload is
+enough; a release binary embeds the files when it's compiled.
+
+## Work on it with live reload
+
+Run the server on port 3000 as usual, then start Vite beside it:
+
+```sh
+npm --prefix admin run dev
+```
+
+Vite serves the admin at <http://localhost:5173/admin/> and passes `/api`
+through to `http://localhost:3000`. The server refuses cookie-signed
+changes from an origin it doesn't know, so allow Vite's in your
+`tachyon.toml`:
+
+```toml
+[auth]
+allowed_origins = ["http://localhost:5173"]
+```
+
+Chrome and Firefox keep the `Secure` session cookie on `http://localhost`,
+so you can sign in there without https.
+
+## Checks
+
+```sh
+npm --prefix admin run lint
+npm --prefix admin run check
+npm --prefix admin test
+```
+
+## Text
+
+Every string the admin shows comes from `src/lib/i18n/en.json` through
+`t("some.key")`. A test fails when a key is used but missing, or present but
+unused. Plurals are `key_one` and `key_other`, picked by `values.count`.
