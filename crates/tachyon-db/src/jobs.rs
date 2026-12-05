@@ -436,7 +436,10 @@ pub async fn defer(pool: &PgPool, job: &Job, after: Duration, why: &str) -> Resu
 }
 
 /// `document_id`'s queued and running jobs, soonest first.
-pub async fn pending(pool: &PgPool, document_id: Uuid) -> Result<Vec<Job>, DbError> {
+pub async fn pending<'e>(
+    conn: impl sqlx::PgExecutor<'e>,
+    document_id: Uuid,
+) -> Result<Vec<Job>, DbError> {
     let jobs = sqlx::query_as!(
         Job,
         r#"SELECT id, kind, document_id, collection_id, payload, attempts, max_attempts,
@@ -447,7 +450,7 @@ pub async fn pending(pool: &PgPool, document_id: Uuid) -> Result<Vec<Job>, DbErr
         DEFAULT_TENANT,
         document_id,
     )
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await?;
     Ok(jobs)
 }
