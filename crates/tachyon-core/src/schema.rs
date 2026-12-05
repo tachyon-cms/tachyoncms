@@ -2478,6 +2478,27 @@ impl CollectionSchema {
                 check_breakpoints(b).map_err(|m| bad("admin.livePreview.breakpoints", m))?;
             }
         }
+        for (key, text, max) in [
+            ("group", &admin.group, 100),
+            ("description", &admin.description, 500),
+        ] {
+            let Some(text) = text else { continue };
+            let wrong = if text.trim().is_empty() {
+                Some("can't be empty".to_owned())
+            } else if text.chars().any(char::is_control) {
+                Some("can't hold control characters".to_owned())
+            } else if text.chars().count() > max {
+                Some(format!("must be {max} characters at most"))
+            } else {
+                None
+            };
+            if let Some(message) = wrong {
+                return Err(SchemaError::At {
+                    path: format!("admin.{key}"),
+                    message,
+                });
+            }
+        }
         self.check_admin_names(admin)?;
         if let Some(p) = &admin.pagination {
             check_pagination(p)?;
@@ -2491,8 +2512,14 @@ impl CollectionSchema {
         let at = |path: String, message: String| Err(SchemaError::At { path, message });
         let top = |name: &str| self.data().iter().find(|f| f.name == name);
         if let Some(name) = &admin.use_as_title {
+            // A list of values reads badly as a title.
             let titled = top(name).is_some_and(|f| {
-                f.virtual_path.is_some()
+                !matches!(
+                    f.kind,
+                    FieldKind::Text { has_many: true, .. }
+                        | FieldKind::Number { has_many: true, .. }
+                        | FieldKind::Select { multiple: true, .. }
+                ) && (f.virtual_path.is_some()
                     || matches!(
                         f.kind,
                         FieldKind::Text { .. }
@@ -2502,14 +2529,26 @@ impl CollectionSchema {
                             | FieldKind::Number { .. }
                             | FieldKind::Date { .. }
                             | FieldKind::Select { .. }
-                    )
+                    ))
             });
             if !titled {
                 return at(
                     "admin.useAsTitle".into(),
                     format!(
-                        "`{name}` must be a top-level text, textarea, email, slug, number, date, select or virtual field"
+                        "`{name}` must be a top-level text, textarea, email, slug, number, date, select or virtual field holding one value"
                     ),
+                );
+            }
+        }
+        for (key, names) in [
+            ("defaultColumns", &admin.default_columns),
+            ("listSearchableFields", &admin.list_searchable_fields),
+        ] {
+            let names = names.as_deref().unwrap_or_default();
+            if let Some(i) = (1..names.len()).find(|&i| names[..i].contains(&names[i])) {
+                return at(
+                    format!("admin.{key}.{i}"),
+                    format!("`{}` is listed more than once", names[i]),
                 );
             }
         }
@@ -6429,6 +6468,9 @@ mod tests {
             {"name": "seo", "type": "group", "fields": [{"name": "title", "type": "text"}]},
             {"name": "author", "type": "relationship", "relationTo": "users"},
             {"name": "authorName", "type": "text", "virtual": "author.email"},
+            {"name": "tags", "type": "text", "hasMany": true},
+            {"name": "scores", "type": "number", "hasMany": true},
+            {"name": "topics", "type": "select", "options": ["a"], "multiple": true},
         ]}))
     }
 
@@ -6477,6 +6519,24 @@ mod tests {
                 json!({"listSearchableFields": ["authorName"]}),
                 "admin.listSearchableFields.0",
             ),
+            (json!({"useAsTitle": "tags"}), "admin.useAsTitle"),
+            (json!({"useAsTitle": "scores"}), "admin.useAsTitle"),
+            (json!({"useAsTitle": "topics"}), "admin.useAsTitle"),
+            (
+                json!({"defaultColumns": ["title", "id", "title"]}),
+                "admin.defaultColumns.2",
+            ),
+            (
+                json!({"listSearchableFields": ["title", "title"]}),
+                "admin.listSearchableFields.1",
+            ),
+            (json!({"group": ""}), "admin.group"),
+            (json!({"group": "  "}), "admin.group"),
+            (json!({"group": "Blog\n"}), "admin.group"),
+            (json!({"group": "g".repeat(101)}), "admin.group"),
+            (json!({"description": " \t"}), "admin.description"),
+            (json!({"description": "a\u{7}b"}), "admin.description"),
+            (json!({"description": "d".repeat(501)}), "admin.description"),
         ] {
             let e = posts_with(admin.clone()).check().unwrap_err();
             assert_eq!(path_of(e), path, "{admin}");
@@ -6488,6 +6548,7 @@ mod tests {
             json!({"defaultColumns": ["status"]}),
             json!({"defaultColumns": ["id", "createdAt", "updatedAt", "seo", "author"]}),
             json!({"listSearchableFields": ["title"]}),
+            json!({"group": "é".repeat(100), "description": "d".repeat(500)}),
         ] {
             assert_eq!(posts_with(admin.clone()).check(), Ok(()), "{admin}");
         }
@@ -6502,6 +6563,10 @@ mod tests {
             (json!({"defaultLimit": 0}), "admin.pagination.defaultLimit"),
             (
                 json!({"defaultLimit": 25, "limits": [10, 20]}),
+                "admin.pagination.defaultLimit",
+            ),
+            (
+                json!({"defaultLimit": 10, "limits": []}),
                 "admin.pagination.defaultLimit",
             ),
         ] {
