@@ -1,6 +1,6 @@
 import { SvelteMap } from "svelte/reactivity";
 import { dataFields } from "#lib/schema/data-fields.ts";
-import type { SchemaEntry } from "#lib/session.svelte.ts";
+import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
 import { canonicalJson } from "./canonical.ts";
 import { buildPatch } from "./patch.ts";
 import { applyDefaults, type LinkCache, toWritable } from "./values.ts";
@@ -22,11 +22,14 @@ export type Form = {
   readonly links: LinkCache;
   /** What a save sends now (D13). */
   patch(): Obj;
-  /** The values as a save sends them, taken when it starts; hand them back to `markSaved`. */
+  /** The values as a save sends them, taken when it starts; hand them back to `markSaved`. One
+   * save at a time: the caller waits for each answer before the next save, since a save
+   * started earlier carries an `updatedAt` the first answer makes stale (D15). */
   beginSave(): Obj;
   /** Takes a write's answer as the new baseline and `updatedAt`, keeping whatever was changed
    * since `sent` was taken. An answer of only the id (the caller can't read what they wrote)
-   * is followed by `refetch`, which reads the document again. */
+   * is followed by `refetch`, which reads the document again. An answer to a save older than
+   * the latest `beginSave` is ignored. */
   markSaved(answer: Obj, sent: Obj, refetch?: () => Promise<Obj>): Promise<void>;
 };
 
@@ -48,16 +51,13 @@ export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create
   const patch = () => buildPatch(fields, baseline, $state.snapshot(values) as Obj, may);
   // shortcut: every change rebuilds the whole patch; revisit if long rich text lags (19.x).
   const dirty = $derived(Object.keys(patch()).length > 0);
-  const names = dataFields(fields).flatMap((f) => (f.name ? [f.name] : []));
+  let latest: Obj | null = null;
 
-  /** `saved` as the new baseline. A field changed since `sent` was taken keeps its change, so
+  /** `saved` as the new baseline. What changed since `sent` was taken keeps its change, so
    * what was typed during the save stays, and stays dirty. */
   function settle(saved: Obj, sent: Obj) {
-    const kept = names.filter((n) => canonicalJson(values[n]) !== canonicalJson(sent[n]));
-    const next: Obj = structuredClone(saved);
-    for (const n of kept) next[n] = $state.snapshot(values[n]);
+    values = keep(dataFields(fields), structuredClone(saved), $state.snapshot(values) as Obj, sent);
     baseline = saved;
-    values = next;
   }
 
   return {
@@ -79,8 +79,9 @@ export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create
     },
     links,
     patch,
-    beginSave: () => $state.snapshot(values) as Obj,
+    beginSave: () => (latest = $state.snapshot(values) as Obj),
     async markSaved(answer, sent, refetch) {
+      if (sent !== latest) return;
       let doc = answer;
       if (typeof doc.updatedAt !== "string") {
         try {
@@ -88,6 +89,7 @@ export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create
         } catch {
           doc = {};
         }
+        if (sent !== latest) return;
       }
       if (typeof doc.updatedAt !== "string") {
         // Nothing tells us the stored updatedAt, so a precondition could only fail: none is sent.
@@ -99,4 +101,36 @@ export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create
       updatedAt = doc.updatedAt;
     },
   };
+}
+
+const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Writes into `saved` each value of `now` that differs from `sent`. A group merges leaf by
+ * leaf, as the patch goes, so a leaf the server set in the answer isn't reverted by a sibling
+ * typed during the save. */
+function keep(fields: Field[], saved: Obj, now: Obj, sent: Obj): Obj {
+  for (const f of fields) {
+    const n = f.name;
+    if (!n || canonicalJson(now[n]) === canonicalJson(sent[n])) continue;
+    const [s, w, a] = [saved[n], now[n], sent[n]];
+    if (f.type === "group" && isObj(s) && isObj(w) && isObj(a)) keep(f.fields ?? [], s, w, a);
+    else saved[n] = withIds(f, w, a, s);
+  }
+  return saved;
+}
+
+/** A list kept from before the answer gets back the ids the answer gave the rows that went
+ * without one, so the next save doesn't send them as new rows again. */
+function withIds(f: Field, now: unknown, sent: unknown, saved: unknown): unknown {
+  if ((f.type !== "array" && f.type !== "blocks") || !Array.isArray(now) || !Array.isArray(sent) || !Array.isArray(saved)) return now;
+  if (sent.length !== saved.length) return now;
+  const given = sent.flatMap((r, i) => {
+    const row = saved[i];
+    return isObj(r) && r.id == null && isObj(row) && row.id != null ? [row.id] : [];
+  });
+  // shortcut: id-less rows are matched by order and count; a row added and another removed
+  // during one save can swap ids. Upgrade to client row keys if that shows up.
+  if (now.filter((r) => isObj(r) && r.id == null).length !== given.length) return now;
+  let i = 0;
+  return now.map((r) => (isObj(r) && r.id == null ? { ...r, id: given[i++] } : r));
 }

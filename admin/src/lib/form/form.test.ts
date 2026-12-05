@@ -189,6 +189,48 @@ test("what's typed while a save is in flight survives it and is sent next", asyn
   expect(form.patch()).toStrictEqual({ summary: "Typed meanwhile" });
 });
 
+test("a value the server changed in its answer replaces what was sent", async () => {
+  const form = createForm(posts, structuredClone(read), "edit");
+  form.values.title = "  Saved  ";
+  const sent = form.beginSave();
+  await form.markSaved({ ...structuredClone(read), title: "Saved", updatedAt: later }, sent);
+  expect(form.values.title).toBe("Saved");
+  expect(form.dirty).toBe(false);
+});
+
+test("a group leaf typed during a save keeps the leaf the server set beside it", async () => {
+  const form = createForm(posts, structuredClone(read), "edit");
+  form.values.seo = { noindex: true, title: null };
+  const sent = form.beginSave();
+  (form.values.seo as Record<string, unknown>).noindex = false;
+  await form.markSaved({ ...structuredClone(read), seo: { noindex: true, title: "Set by a hook" }, updatedAt: later }, sent);
+  expect(form.values.seo).toStrictEqual({ noindex: false, title: "Set by a hook" });
+  expect(form.patch()).toStrictEqual({ seo: { noindex: false } });
+});
+
+test("rows saved without an id keep the id the answer gave them when the list changes during the save", async () => {
+  const form = createForm(posts, structuredClone(read), "edit");
+  form.values.layout = [{ blockType: "hero", heading: "New" }];
+  const sent = form.beginSave();
+  (form.values.layout as Record<string, unknown>[])[0].heading = "Newer";
+  await form.markSaved({ ...structuredClone(read), layout: [{ id: "r1", blockType: "hero", heading: "New" }], updatedAt: later }, sent);
+  expect(form.values.layout).toStrictEqual([{ id: "r1", blockType: "hero", heading: "Newer" }]);
+  expect(form.patch()).toStrictEqual({ layout: [{ id: "r1", blockType: "hero", heading: "Newer" }] });
+});
+
+test("an answer to an older save than the latest is ignored", async () => {
+  const form = createForm(posts, structuredClone(read), "edit");
+  form.values.title = "First";
+  const first = form.beginSave();
+  form.values.title = "Second";
+  const second = form.beginSave();
+  await form.markSaved({ ...structuredClone(read), title: "Second", updatedAt: later }, second);
+  await form.markSaved({ ...structuredClone(read), title: "First", updatedAt: "2026-12-05T00:30:00.000Z" }, first);
+  expect(form.updatedAt).toBe(later);
+  expect(form.values.title).toBe("Second");
+  expect(form.dirty).toBe(false);
+});
+
 test("an answer of only the id is followed by a read for its updatedAt", async () => {
   const form = createForm(posts, structuredClone(read), "edit");
   form.values.title = "Saved";
