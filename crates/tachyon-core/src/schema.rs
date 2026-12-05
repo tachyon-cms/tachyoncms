@@ -2531,7 +2531,13 @@ impl CollectionSchema {
                             | FieldKind::Select { .. }
                     ))
             });
-            if !titled {
+            // Through a hasMany link a virtual holds one value per linked document. Its
+            // other segments are groups, and what it reads must match its own kind.
+            let through_many = self
+                .virtual_fields()
+                .iter()
+                .any(|v| v.path == *name && v.many);
+            if !titled || through_many {
                 return at(
                     "admin.useAsTitle".into(),
                     format!(
@@ -6471,6 +6477,14 @@ mod tests {
             {"name": "tags", "type": "text", "hasMany": true},
             {"name": "scores", "type": "number", "hasMany": true},
             {"name": "topics", "type": "select", "options": ["a"], "multiple": true},
+            {"name": "editors", "type": "relationship", "relationTo": "users", "hasMany": true},
+            {"name": "editorName", "type": "text", "virtual": "editors.email"},
+            {"name": "meta", "type": "group", "fields": [
+                {"name": "owner", "type": "relationship", "relationTo": "users"},
+                {"name": "owners", "type": "relationship", "relationTo": "users", "hasMany": true},
+            ]},
+            {"name": "ownerName", "type": "text", "virtual": "meta.owner.email"},
+            {"name": "ownersName", "type": "text", "virtual": "meta.owners.email"},
         ]}))
     }
 
@@ -6522,6 +6536,8 @@ mod tests {
             (json!({"useAsTitle": "tags"}), "admin.useAsTitle"),
             (json!({"useAsTitle": "scores"}), "admin.useAsTitle"),
             (json!({"useAsTitle": "topics"}), "admin.useAsTitle"),
+            (json!({"useAsTitle": "editorName"}), "admin.useAsTitle"),
+            (json!({"useAsTitle": "ownersName"}), "admin.useAsTitle"),
             (
                 json!({"defaultColumns": ["title", "id", "title"]}),
                 "admin.defaultColumns.2",
@@ -6545,6 +6561,7 @@ mod tests {
             json!({"useAsTitle": "title"}),
             json!({"useAsTitle": "count"}),
             json!({"useAsTitle": "authorName"}),
+            json!({"useAsTitle": "ownerName"}),
             json!({"defaultColumns": ["status"]}),
             json!({"defaultColumns": ["id", "createdAt", "updatedAt", "seo", "author"]}),
             json!({"listSearchableFields": ["title"]}),
