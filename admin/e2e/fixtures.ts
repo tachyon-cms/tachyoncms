@@ -21,7 +21,7 @@ export const USERS: Record<Role, { email: string; name: string }> = {
 
 /** A title no other test or run uses. */
 export const uniqueTitle = (prefix = "E2E") =>
-  `${prefix} ${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+  `${prefix} ${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
 
 /** Fails the test on any CSP violation in the context's pages: that's how a run-time
  * `<style>` or an inline script would show. */

@@ -1,0 +1,120 @@
+import { expect, test } from "vitest";
+import { encodeQuery } from "#lib/api/where.ts";
+import type { Schema } from "#lib/session.svelte.ts";
+import { forSchema, listQuery, listState, listUrl, pageSizes, searchFields, type ListState } from "./query.ts";
+
+const posts: Schema = {
+  slug: "posts",
+  versions: { drafts: true },
+  fields: [
+    { name: "title", type: "text" },
+    { name: "summary", type: "textarea" },
+  ],
+};
+const at = (qs: string) => listState(new URL(`https://cms.test/admin/collections/posts/${qs}`));
+const empty: ListState = { search: "", where: undefined, sort: undefined, page: 1, limit: undefined, status: undefined, folder: undefined };
+
+test("listState ↔ listUrl round trip", () => {
+  const full: ListState = {
+    search: "50% off & more",
+    where: { and: [{ topic: { equals: "news" } }] },
+    sort: "-title",
+    page: 3,
+    limit: 20,
+    status: "draft",
+    folder: "0193a5b2-7c1d-7000-8000-000000000001",
+  };
+  for (const s of [full, empty]) expect(at(listUrl(s))).toEqual(s);
+  expect(listUrl(empty)).toBe("");
+  // Junk in the address falls back to the defaults rather than failing.
+  expect(at("?page=-2&limit=x&status=live&where=%7Bnope")).toEqual(empty);
+});
+
+test("search sends where[or][i][f][like] per field and nests under and with filters", () => {
+  const s = { ...posts, admin: { listSearchableFields: ["title", "summary"] } };
+  expect(encodeQuery({ where: listQuery(s, { ...empty, search: "a_b" }, true).where })).toBe(
+    "where[or][0][title][like]=a_b&where[or][1][summary][like]=a_b",
+  );
+  const filtered = listQuery(s, { ...empty, search: "x", where: { and: [{ a: { equals: 1 } }, { b: { equals: 2 } }] } }, true);
+  expect(encodeQuery({ where: filtered.where })).toBe(
+    "where[and][0][or][0][title][like]=x&where[and][0][or][1][summary][like]=x" +
+      "&where[and][1][a][equals]=1&where[and][2][b][equals]=2",
+  );
+  expect(listQuery(s, empty, true).where).toBeUndefined();
+});
+
+test("searchFields: listSearchableFields, else a text title, else none", () => {
+  expect(searchFields({ ...posts, admin: { listSearchableFields: ["summary"] } })).toEqual(["summary"]);
+  expect(searchFields(posts)).toEqual(["title"]);
+  expect(searchFields({ slug: "x", fields: [{ name: "body", type: "richText" }] })).toEqual([]);
+});
+
+test("tabs filter on _status", () => {
+  expect(listQuery(posts, { ...empty, status: "scheduled" }, true).where).toEqual({ _status: { equals: "scheduled" } });
+  expect(encodeQuery({ where: listQuery(posts, { ...empty, status: "draft", search: "x" }, true).where })).toBe(
+    "where[and][0][or][0][title][like]=x&where[and][1][_status][equals]=draft",
+  );
+  // A collection without drafts has no tabs, and the server refuses `_status` there.
+  expect(listQuery({ ...posts, versions: undefined }, { ...empty, status: "draft" }, true).where).toBeUndefined();
+});
+
+test("page size from admin.pagination, default 10", () => {
+  expect(pageSizes(posts)).toEqual({ limits: [10, 20, 50, 100], defaultLimit: 10 });
+  expect(pageSizes({ ...posts, admin: { pagination: { defaultLimit: 20, limits: [20, 40] } } })).toEqual({
+    limits: [20, 40],
+    defaultLimit: 20,
+  });
+  expect(pageSizes({ ...posts, admin: { pagination: { limits: [25, 50] } } }).defaultLimit).toBe(25);
+  expect(listQuery(posts, empty, true).limit).toBe(10);
+  expect(listQuery(posts, { ...empty, limit: 50 }, true).limit).toBe(50);
+});
+
+test("the GET: depth 1, a count, the columns selected, drafts where allowed, newest first", () => {
+  expect(listQuery(posts, { ...empty, page: 2 }, true)).toEqual({
+    depth: 1,
+    page: 2,
+    limit: 10,
+    count: true,
+    sort: "-updatedAt",
+    draft: true,
+    where: undefined,
+    select: { title: true, summary: true, status: true, updatedAt: true },
+  });
+  expect(listQuery(posts, { ...empty, sort: "title" }, false)).toMatchObject({ sort: "title", draft: undefined });
+});
+
+test("a where that isn't a filter is dropped, never thrown", () => {
+  const deep = JSON.stringify(Array.from({ length: 12 }).reduce<object>((w) => ({ and: [w] }), { a: { equals: 1 } }));
+  for (const junk of ["5", "{}x", '"abc"', "null", "[]", '{"and":5}', '{"and":{}}', '{"or":[5]}', '{"and":[{"or":[{"a":3}]}]}', '{"a":"b"}', deep]) {
+    const state = at(`?where=${encodeURIComponent(junk)}`);
+    expect(state.where, junk).toBeUndefined();
+    expect(() => listQuery(posts, state, true)).not.toThrow();
+  }
+  // {} filters nothing, so it's no filter.
+  expect(at("?where=%7B%7D").where).toBeUndefined();
+  const ok = { and: [{ or: [{ a: { equals: 1 } }] }, { b: { exists: true } }] };
+  expect(at(`?where=${encodeURIComponent(JSON.stringify(ok))}`).where).toEqual(ok);
+});
+
+test("what the schema can't take falls back to the defaults", () => {
+  const s = { ...posts, admin: { pagination: { limits: [10, 20] } } };
+  expect(forSchema(s, { ...empty, limit: 500 }).limit).toBeUndefined();
+  expect(listQuery(s, { ...empty, limit: 500 }, true).limit).toBe(10);
+  expect(forSchema(s, { ...empty, limit: 20 }).limit).toBe(20);
+  expect(forSchema(s, { ...empty, sort: "-title" }).sort).toBe("-title");
+  for (const sort of ["-nope", "summary.x", "status", "_status"]) expect(forSchema(s, { ...empty, sort }).sort, sort).toBeUndefined();
+  expect(forSchema(s, { ...empty, sort: "title" }, true, (f) => f !== "title").sort).toBeUndefined();
+  expect(listQuery(s, { ...empty, sort: "nope" }, true).sort).toBe("-updatedAt");
+  expect(forSchema({ ...posts, versions: undefined }, { ...empty, status: "draft" }).status).toBeUndefined();
+  // Someone who can't read drafts has no tabs, so the address can't pick one either.
+  expect(forSchema(posts, { ...empty, status: "draft" }, false).status).toBeUndefined();
+  expect(listQuery(posts, { ...empty, status: "draft" }, false).where).toBeUndefined();
+  expect(forSchema(posts, { ...empty, status: "draft" }, true).status).toBe("draft");
+});
+
+test("the search leaves out fields the caller can't read", () => {
+  const s = { ...posts, admin: { listSearchableFields: ["title", "summary"] } };
+  expect(encodeQuery({ where: listQuery(s, { ...empty, search: "x" }, true, (f) => f !== "summary").where })).toBe(
+    "where[or][0][title][like]=x",
+  );
+});
