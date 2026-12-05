@@ -26,7 +26,7 @@
   function jump(e: SubmitEvent) {
     e.preventDefault();
     const n = Number(new FormData(e.currentTarget as HTMLFormElement).get("page"));
-    if (Number.isInteger(n)) void goto(href(Math.min(Math.max(n, 1), pages), limit));
+    if (Number.isInteger(n)) void goto(href(Math.min(Math.max(n, 1), pages), limit), { reset: false });
   }
 </script>
 
@@ -34,18 +34,18 @@
   <p class="total">{t("list.items", { count: total })}</p>
   <form onsubmit={jump}>
     {#if page > 1}
-      <a href={href(page - 1, limit)} aria-label={t("list.previous")}>‹</a>
+      <a data-sveltekit-reset="false" href={href(page - 1, limit)} aria-label={t("list.previous")}>‹</a>
     {/if}
     <label for="pager-page">{t("list.page")}</label>
     <input id="pager-page" name="page" type="number" min="1" max={pages} value={page} />
     <span>{t("list.of", { pages: numbers.format(pages) })}</span>
     {#if page < pages}
-      <a href={href(page + 1, limit)} aria-label={t("list.next")}>›</a>
+      <a data-sveltekit-reset="false" href={href(page + 1, limit)} aria-label={t("list.next")}>›</a>
     {/if}
   </form>
   <div class="size">
     <label for="pager-limit">{t("list.show")}</label>
-    <select id="pager-limit" value={limit} onchange={(e) => goto(href(1, Number(e.currentTarget.value)))}>
+    <select id="pager-limit" value={limit} onchange={(e) => goto(href(1, Number(e.currentTarget.value)), { reset: false })}>
       {#each sizes as n (n)}<option value={n}>{n}</option>{/each}
     </select>
     <span>{t("list.perPage")}</span>

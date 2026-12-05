@@ -32,6 +32,8 @@ export const sortable = (schema: Schema, column: string): boolean =>
 export function plainText(value: unknown, max: number): string {
   const parts: string[] = [];
   const walk = (node: unknown) => {
+    // Rich text stored before the JSON format is plain text already.
+    if (typeof node === "string") return void parts.push(node);
     if (!node || typeof node !== "object") return;
     const n = node as { text?: unknown; content?: unknown };
     if (typeof n.text === "string") parts.push(n.text);

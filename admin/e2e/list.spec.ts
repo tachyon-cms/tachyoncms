@@ -46,11 +46,15 @@ test.describe("the list", { tag: "@cross" }, () => {
     // Newest first by default, two a page.
     await expect(header(page, "Updated")).toHaveAttribute("aria-sort", "descending");
     await expect(titles(page)).toHaveText(["Apple", "100% Date"]);
-    await expect(page.getByText("4 items")).toBeVisible();
+    await expect(page.locator(".pager").getByText("4 items")).toBeVisible();
     await expectAccessible(page);
 
-    await header(page, "Title").getByRole("link").click();
+    // By keyboard, and focus stays on the header after the list reloads.
+    await header(page, "Title").getByRole("link").focus();
+    await page.keyboard.press("Enter");
     await expect(page).toHaveURL(/[?&]sort=title\b/);
+    await expect(header(page, "Title").getByRole("link")).toBeFocused();
+    await expect(page.getByRole("status").filter({ hasText: "4 items" })).toBeAttached();
     await expect(header(page, "Title")).toHaveAttribute("aria-sort", "ascending");
     await expect(header(page, "Updated")).not.toHaveAttribute("aria-sort");
     await expect(titles(page)).toHaveText(["100% Date", "Apple"]);
@@ -94,6 +98,12 @@ test.describe("the list", { tag: "@cross" }, () => {
     await expect(titles(page)).toHaveText(["Plain"]);
     await expect(page.getByRole("navigation", { name: "Filter by status" })).toHaveCount(0);
     await expect(page.getByRole("columnheader")).toHaveText([/^Title/, /^Updated/]);
+
+    // An address the collection can't take falls back to the defaults instead of breaking.
+    await page.goto(`${list}?where=${encodeURIComponent('{"and":5}')}&limit=500&sort=nope&status=draft`);
+    await expect(titles(page)).toHaveText(["Plain"]);
+    await expect(page.getByLabel("Show")).toHaveValue("10");
+    await expect(header(page, "Updated")).toHaveAttribute("aria-sort", "descending");
   });
 
   test("empty and no-match states show their text and actions", async ({ page, admin }) => {
@@ -103,6 +113,9 @@ test.describe("the list", { tag: "@cross" }, () => {
     await expect(page.getByText("No notes yet.")).toBeVisible();
     await expect(page.getByRole("link", { name: "Add new" })).toHaveCount(2);
     await expectAccessible(page);
+    // A tab where there are no drafts isn't a filter.
+    await page.goto(`${empty}?status=draft`);
+    await expect(page.getByText("No notes yet.")).toBeVisible();
 
     const one = await notes(admin, [{ title: "Only" }]);
     await page.goto(`${one}?search=nothing-like-it`);
@@ -114,13 +127,13 @@ test.describe("the list", { tag: "@cross" }, () => {
     await expect(page).not.toHaveURL(/search=/);
   });
 
-  test("Viewer: no Add new, no checkboxes, no Trash", async ({ page, admin, newContext }) => {
+  // Step 20 adds the row checkboxes, and with them the Viewer's "no checkboxes" check.
+  test("Viewer: no Add new, no Trash", async ({ page, admin, newContext }) => {
     const list = await notes(admin, [{ title: "Read me" }, { title: "Keep me" }]);
     await signIn(page, "viewer");
     await page.goto(list);
     await expect(titles(page)).toHaveText(["Keep me", "Read me"]);
     await expect(page.getByRole("link", { name: "Add new" })).toHaveCount(0);
-    await expect(page.getByRole("checkbox")).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Trash/ })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Edit" }).first()).toBeVisible();
     await expectAccessible(page);

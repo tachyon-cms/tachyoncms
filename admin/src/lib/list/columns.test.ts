@@ -44,5 +44,7 @@ test("plainText flattens rich text to its first characters", () => {
   expect(plainText(doc, 80)).toBe("Hello big world");
   expect(plainText(doc, 8)).toBe("Hello bi…");
   expect(plainText(null, 80)).toBe("");
+  // Rich text stored as a string before the JSON format.
+  expect(plainText("Old <b>text</b>", 80)).toBe("Old <b>text</b>");
   expect(plainText({ type: "paragraph", content: [{ type: "text", text: "  a \n b " }] }, 80)).toBe("a b");
 });

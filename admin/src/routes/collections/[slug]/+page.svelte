@@ -5,7 +5,7 @@
   import { t } from "#lib/i18n/t.ts";
   import Cell from "#lib/list/Cell.svelte";
   import { BUILT_INS, columnsFor, fieldOf, sortable } from "#lib/list/columns.ts";
-  import { listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
+  import { forSchema, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
   import { adminHref, listHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
@@ -38,13 +38,15 @@
     session.schemas.find((e) => e.schema.slug === slug && (e.schema.kind ?? "collection") === "collection" && can(slug, "read"))
       ?.schema,
   );
-  const list = $derived(listState(page.url));
+  // Built-ins are on every document; a field shows only when the caller may read it.
+  const readable = (name: string) => BUILT_INS.includes(name) || fieldAccess(slug, name.split(".")[0]).read;
+  // What the address asks for, less what this collection can't take (a page size it doesn't
+  // offer, a sort it can't do, a tab where there are no drafts).
+  const list = $derived(schema ? forSchema(schema, listState(page.url), readable) : listState(page.url));
   const label = $derived(schema ? labelOf(schema) : { singular: "", plural: "" });
   // In a sentence: "No articles yet", but "No FAQs yet".
   const inline = $derived(/^.[a-z]/.test(label.plural) ? label.plural.charAt(0).toLowerCase() + label.plural.slice(1) : label.plural);
   const readDrafts = $derived(!!schema?.versions?.drafts && can(slug, "readDrafts"));
-  // Built-ins are on every document; a field shows only when the caller may read it.
-  const readable = (name: string) => BUILT_INS.includes(name) || fieldAccess(slug, name.split(".")[0]).read;
   const columns = $derived(schema ? columnsFor(schema).filter(readable) : []);
   const title = $derived(schema && titleField(schema));
   // The title links to the edit screen; without a title column, the first column does.
@@ -64,6 +66,13 @@
   let trashed = $state<{ slug: string; id: string; title: string; restored?: boolean }>();
   // Bumped after a trash or an undo, so the rows and counts are read again.
   let changed = $state(0);
+  // A trash or an undo on its way, so neither is sent twice.
+  let busy = $state(false);
+  let searchBox = $state<HTMLInputElement>();
+  // Back, Clear and a tab put the box's text back in step with the address.
+  $effect(() => {
+    if (searchBox) searchBox.value = list.search;
+  });
 
   const go = (s: Partial<ListState>) => listHref(slug, listUrl({ ...list, ...s }));
 
@@ -121,10 +130,12 @@
   function search(e: SubmitEvent) {
     e.preventDefault();
     const q = String(new FormData(e.currentTarget as HTMLFormElement).get("search") ?? "").trim();
-    void goto(go({ search: q, page: 1 }));
+    void goto(go({ search: q, page: 1 }), { reset: false });
   }
 
   async function trash(doc: Doc) {
+    if (busy) return;
+    busy = true;
     error = undefined;
     try {
       await request("DELETE", `/api/${slug}/${encodeURIComponent(doc.id)}`);
@@ -132,11 +143,14 @@
       changed++;
     } catch (e) {
       fail(e);
+    } finally {
+      busy = false;
     }
   }
 
   async function undo() {
-    if (!trashed) return;
+    if (!trashed || busy) return;
+    busy = true;
     error = undefined;
     try {
       await request("POST", `/api/${trashed.slug}/trash/${encodeURIComponent(trashed.id)}/restore`);
@@ -144,6 +158,8 @@
       changed++;
     } catch (e) {
       fail(e);
+    } finally {
+      busy = false;
     }
   }
 </script>
@@ -171,6 +187,7 @@
             {#each tabs as s (s)}
               <li>
                 <a
+                  data-sveltekit-reset="false"
                   href={go({ status: s === "all" ? undefined : s, page: 1 })}
                   aria-current={(list.status ?? "all") === s ? "page" : undefined}
                 >
@@ -183,24 +200,23 @@
         </nav>
       {/if}
       {#if searchable.length}
-        <!-- Keyed, so Back and the Clear link put the box's text back in step with the address. -->
-        {#key list.search}
           <form role="search" onsubmit={search}>
             <label class="vh" for="list-search">{t("list.search", { label: inline })}</label>
-            <input id="list-search" name="search" type="search" value={list.search} />
+            <input id="list-search" name="search" type="search" bind:this={searchBox} />
             <button type="submit">{t("list.searchButton")}</button>
           </form>
-        {/key}
       {/if}
     </div>
 
+    <!-- Says how many there are after a search, a tab or a page change, as focus stays put. -->
+    <p class="vh" role="status">{rows ? t("list.items", { count: rows.totalDocs }) : ""}</p>
     {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
     {#if trashed?.slug === slug}
       <Banner
         tone="info"
         text={trashed.restored ? t("list.restored", { title: trashed.title }) : t("list.trashed", { title: trashed.title })}
       >
-        {#if !trashed.restored}<button type="button" onclick={undo}>{t("list.undo")}</button>{/if}
+        {#if !trashed.restored}<button type="button" disabled={busy} onclick={undo}>{t("list.undo")}</button>{/if}
       </Banner>
     {/if}
 
@@ -230,7 +246,7 @@
                   <a href={adminHref("collections", slug, doc.id)}>{t("list.edit")}</a>
                   {#if mayTrash}
                     <span aria-hidden="true">|</span>
-                    <button type="button" class="link" onclick={() => trash(doc)}>
+                    <button type="button" class="link" disabled={busy} onclick={() => trash(doc)}>
                       {t("list.trash")}<span class="vh"> {name}</span>
                     </button>
                   {/if}

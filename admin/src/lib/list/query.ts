@@ -1,7 +1,7 @@
 import type { Query, Where } from "#lib/api/where.ts";
 import { titleField } from "#lib/schema/title.ts";
 import type { Schema } from "#lib/session.svelte.ts";
-import { columnsFor, fieldOf } from "./columns.ts";
+import { columnsFor, fieldOf, sortable } from "./columns.ts";
 
 export const STATUSES = ["published", "draft", "scheduled"] as const;
 export type Status = (typeof STATUSES)[number];
@@ -19,11 +19,22 @@ export type ListState = {
 
 const whole = (s: string | null) => (s && /^[1-9]\d{0,5}$/.test(s) ? Number(s) : undefined);
 
+const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** Whether `w` has the API's filter shape: `and`/`or` hold lists of filters, every other key
+ * an object of operators. Deeper than 8 groups is refused, as no real filter goes there. */
+function isWhere(w: unknown, depth = 0): w is Where {
+  if (!plain(w) || depth > 8) return false;
+  return Object.entries(w).every(([k, v]) =>
+    k === "and" || k === "or" ? Array.isArray(v) && v.every((x) => isWhere(x, depth + 1)) : plain(v),
+  );
+}
+
 function parseWhere(s: string | null): Where | undefined {
   if (!s) return undefined;
   try {
     const w: unknown = JSON.parse(s);
-    return w && typeof w === "object" && !Array.isArray(w) ? (w as Where) : undefined;
+    return isWhere(w) ? w : undefined;
   } catch {
     return undefined;
   }
@@ -59,6 +70,19 @@ export function listUrl(state: ListState): "" | `?${string}` {
   return s ? `?${s}` : "";
 }
 
+/** `state` with what `schema` can't take put back to the defaults: a page size it doesn't
+ * offer (the server would cap it, and the pager would count wrong), a sort by a field that
+ * can't sort or that the caller can't read, and a status tab where there are no drafts. */
+export function forSchema(schema: Schema, state: ListState, readable: (field: string) => boolean = () => true): ListState {
+  const field = state.sort?.replace(/^-/, "");
+  return {
+    ...state,
+    limit: state.limit && pageSizes(schema).limits.includes(state.limit) ? state.limit : undefined,
+    sort: field && sortable(schema, field) && readable(field) ? state.sort : undefined,
+    status: schema.versions?.drafts ? state.status : undefined,
+  };
+}
+
 /** The page sizes offered and the first one (D11, R9). */
 export function pageSizes(schema: Schema): { limits: number[]; defaultLimit: number } {
   const p = schema.admin?.pagination;
@@ -76,22 +100,22 @@ export function searchFields(schema: Schema): string[] {
 
 /** `GET /api/{slug}`'s query for the list (D11): one page of the columns, counted, with
  * the search, the filters and the status tab ANDed. `readable` keeps out of `select` what
- * the caller can't read, which the server would refuse as unknown. */
+ * the caller can't read, which the server would refuse as unknown; the search skips them too. */
 export function listQuery(
   schema: Schema,
   state: ListState,
   canReadDrafts: boolean,
   readable: (field: string) => boolean = () => true,
 ): Query {
+  state = forSchema(schema, state, readable);
   const parts: Where[] = [];
-  const fields = searchFields(schema);
+  const fields = searchFields(schema).filter(readable);
   if (state.search && fields.length) parts.push({ or: fields.map((f) => ({ [f]: { like: state.search } })) });
   if (state.where) {
     const w = state.where as { and?: Where[] };
     parts.push(...(Object.keys(w).length === 1 && w.and ? w.and : [state.where]));
   }
-  // The server refuses `_status` where there are no drafts.
-  if (state.status && schema.versions?.drafts) parts.push({ _status: { equals: state.status } });
+  if (state.status) parts.push({ _status: { equals: state.status } });
   const title = titleField(schema);
   // A title read through a relationship (`author.name`) is selected by its first step.
   const selected = [...(title ? [title.split(".")[0]] : []), ...columnsFor(schema).map((c) => c.split(".")[0])];

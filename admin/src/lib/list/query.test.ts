@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import { encodeQuery } from "#lib/api/where.ts";
 import type { Schema } from "#lib/session.svelte.ts";
-import { listQuery, listState, listUrl, pageSizes, searchFields, type ListState } from "./query.ts";
+import { forSchema, listQuery, listState, listUrl, pageSizes, searchFields, type ListState } from "./query.ts";
 
 const posts: Schema = {
   slug: "posts",
@@ -81,4 +81,36 @@ test("the GET: depth 1, a count, the columns selected, drafts where allowed, new
     select: { title: true, summary: true, status: true, updatedAt: true },
   });
   expect(listQuery(posts, { ...empty, sort: "title" }, false)).toMatchObject({ sort: "title", draft: undefined });
+});
+
+test("a where that isn't a filter is dropped, never thrown", () => {
+  const deep = JSON.stringify(Array.from({ length: 12 }).reduce<object>((w) => ({ and: [w] }), { a: { equals: 1 } }));
+  for (const junk of ["5", "{}x", '"abc"', "null", "[]", '{"and":5}', '{"and":{}}', '{"or":[5]}', '{"and":[{"or":[{"a":3}]}]}', '{"a":"b"}', deep]) {
+    const state = at(`?where=${encodeURIComponent(junk)}`);
+    expect(state.where, junk).toBeUndefined();
+    expect(() => listQuery(posts, state, true)).not.toThrow();
+  }
+  // {} is a filter with no conditions: harmless, and kept.
+  expect(at("?where=%7B%7D").where).toEqual({});
+  const ok = { and: [{ or: [{ a: { equals: 1 } }] }, { b: { exists: true } }] };
+  expect(at(`?where=${encodeURIComponent(JSON.stringify(ok))}`).where).toEqual(ok);
+});
+
+test("what the schema can't take falls back to the defaults", () => {
+  const s = { ...posts, admin: { pagination: { limits: [10, 20] } } };
+  expect(forSchema(s, { ...empty, limit: 500 }).limit).toBeUndefined();
+  expect(listQuery(s, { ...empty, limit: 500 }, true).limit).toBe(10);
+  expect(forSchema(s, { ...empty, limit: 20 }).limit).toBe(20);
+  expect(forSchema(s, { ...empty, sort: "-title" }).sort).toBe("-title");
+  for (const sort of ["-nope", "summary.x", "status", "_status"]) expect(forSchema(s, { ...empty, sort }).sort, sort).toBeUndefined();
+  expect(forSchema(s, { ...empty, sort: "title" }, (f) => f !== "title").sort).toBeUndefined();
+  expect(listQuery(s, { ...empty, sort: "nope" }, true).sort).toBe("-updatedAt");
+  expect(forSchema({ ...posts, versions: undefined }, { ...empty, status: "draft" }).status).toBeUndefined();
+});
+
+test("the search leaves out fields the caller can't read", () => {
+  const s = { ...posts, admin: { listSearchableFields: ["title", "summary"] } };
+  expect(encodeQuery({ where: listQuery(s, { ...empty, search: "x" }, true, (f) => f !== "summary").where })).toBe(
+    "where[or][0][title][like]=x",
+  );
 });

@@ -8,6 +8,9 @@ const schema: Schema = {
   slug: "kinds",
   fields: [
     { name: "text", type: "text" },
+    { name: "tags", type: "text", hasMany: true },
+    { name: "scores", type: "number", hasMany: true },
+    { name: "old", type: "richText" },
     { name: "flag", type: "boolean" },
     { name: "count", type: "number" },
     { name: "choice", type: "select", hasMany: true, options: ["one", { label: "Two", value: "two" }] },
@@ -26,6 +29,9 @@ session.schemas = [
 const doc = {
   id: "0193a5b2-7c1d-7000-8000-000000000001",
   text: "<b>plain</b>",
+  tags: ["a", "b"],
+  scores: [1000, 2],
+  old: "<p>legacy</p>",
   flag: false,
   count: 1234.5,
   choice: ["one", "two"],
@@ -41,6 +47,9 @@ const doc = {
 test("each kind renders as D11 says", () => {
   const text = (column: string) => render(Cell, { schema, column, doc }).container.textContent?.trim();
   expect(text("text")).toBe("<b>plain</b>");
+  expect(text("tags")).toBe("a, b");
+  expect(text("scores")).toBe("1,000, 2");
+  expect(text("old")).toBe("<p>legacy</p>");
   expect(text("flag")).toBe("No");
   expect(text("count")).toBe("1,234.5");
   expect(text("choice")).toBe("one, Two");

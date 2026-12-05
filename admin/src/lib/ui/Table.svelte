@@ -27,7 +27,7 @@
         {#each columns as c (c.key)}
           <th scope="col" aria-sort={c.sort}>
             {#if c.href}
-              <a href={c.href}>
+              <a href={c.href} data-sveltekit-reset="false">
                 {c.label}<span aria-hidden="true" class="arrow">{c.sort === "ascending" ? "▲" : c.sort === "descending" ? "▼" : ""}</span>
               </a>
             {:else}

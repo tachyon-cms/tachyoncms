@@ -59,17 +59,19 @@
 {:else if kind === "boolean"}
   {value ? t("list.yes") : t("list.no")}
 {:else if kind === "number"}
-  {typeof value === "number" ? numbers.format(value) : String(value)}
+  {many(value)
+    .map((v) => (typeof v === "number" ? numbers.format(v) : String(v)))
+    .join(", ")}
 {:else if kind === "select" || kind === "radio"}
   {many(value).map(label).join(", ")}
 {:else if kind === "richText"}
   {plainText(value, 80)}
 {:else if kind === "array" || kind === "blocks"}
   {t("list.rows", { count: many(value).length })}
-{:else if kind === "json" || kind === "code" || typeof value === "object"}
+{:else if kind === "json" || kind === "code" || (typeof value === "object" && !Array.isArray(value)) || many(value).some((v) => typeof v === "object")}
   {t("list.object")}
 {:else}
-  {String(value)}
+  {many(value).map(String).join(", ")}
 {/if}
 
 <style>
