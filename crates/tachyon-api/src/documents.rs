@@ -31,8 +31,8 @@ use crate::folders;
 use crate::joins::fill_joins;
 use crate::media_jobs::queue_sizes;
 use crate::params::{
-    Format, Joins, ReadParams, UpdateParams, create_params, list_params, move_params, no_params,
-    page_params, read_params, update_params,
+    Format, Joins, ReadParams, UpdateParams, create_params, if_updated_at, list_params,
+    move_params, no_params, page_params, read_params, update_params,
 };
 use crate::populate::{
     Budget, Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown,
@@ -720,6 +720,7 @@ pub async fn update(
         wait,
         skip_unchanged,
     } = update_params(raw.as_deref(), &c)?;
+    let seen = if_updated_at(req.headers())?;
     let deadline = deadline(&req);
     let (copy, guard, actor) = may_change(&state, &access, Action::Update, &c, id).await?;
     // Read only now, so a caller who may not change this document never gets a byte spooled.
@@ -848,6 +849,11 @@ pub async fn update(
             let mut filed_before = None;
             // The locked copy, when the write would change nothing.
             let mut unchanged = None;
+            // A copy not there is the update's to answer; any other failure, at once.
+            let stale = match stale_in(&mut tx, &c, id, copy, seen).await {
+                Err(ApiError::NotFound) => false,
+                stale => stale?,
+            };
             let doc = documents::update_in(
                 &mut tx,
                 c.id,
@@ -857,6 +863,11 @@ pub async fn update(
                 actor,
                 guard.as_ref(),
                 |current| {
+                    // Told only once the write's own checks pass, so it says nothing of a
+                    // document the caller may not change.
+                    if stale {
+                        return Err(ApiError::Stale);
+                    }
                     filed_before = current.get("folder").cloned();
                     let (mut next, own) = apply(current, saved.as_ref().map(|s| &s.fields))?;
                     let own = own.as_ref().unwrap_or(&next);
@@ -929,6 +940,26 @@ pub async fn update(
     };
     let doc = waited(&state, &c, doc, copy, sizes.filter(|_| wait), deadline).await;
     respond(&state, &access, c, &doc, copy, 1).await
+}
+
+/// Whether `copy` of document `id` changed since `seen`, the `updatedAt` a client last
+/// saw, locking it in `tx` first so nothing can change it before the write that follows.
+/// Compared to the millisecond, as `read_back` compares times a client sends back. A copy
+/// not there is `NotFound`, for the caller's own checks to judge.
+pub(crate) async fn stale_in(
+    tx: &mut sqlx::PgConnection,
+    c: &Collection,
+    id: Uuid,
+    copy: DocCopy,
+    seen: Option<OffsetDateTime>,
+) -> Result<bool, ApiError> {
+    let Some(seen) = seen else {
+        return Ok(false);
+    };
+    let ms = |t: OffsetDateTime| t.unix_timestamp_nanos() / 1_000_000;
+    let (_, at, ..) =
+        documents::lock_with_time_in(tx, c.id, c.schema_version, id, copy, None, None).await?;
+    Ok(ms(at) != ms(seen))
 }
 
 /// Writes to pause, by kind and document, once each: how a test puts another write between

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, RawQuery, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use serde_json::{Map, Value};
 use tachyon_core::access::{Caller, field_allows, lets_through_as_far};
 use tachyon_core::auth::{Abilities, Action, Decision, check_password};
@@ -22,8 +22,8 @@ use super::principal::Principal;
 use super::routes::{check_attempt, check_new_password, user_json};
 use super::{actor, authorize};
 use crate::access::{Access, Reach, caller_of, hide_errors, refuse_fields, validate_as};
-use crate::documents::{any_collection, json_body, read_shaped, unique_error};
-use crate::params::read_params;
+use crate::documents::{any_collection, json_body, read_shaped, stale_in, unique_error};
+use crate::params::{if_updated_at, read_params};
 use crate::populate::{
     Held, Sent, Unseen, check_links, filtered_links, from_markdown, link_ids, link_targets,
     prepare, prepare_kept, vouched_links,
@@ -606,10 +606,12 @@ pub(crate) async fn update(
     principal: Principal,
     client: Client,
     path: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let id = user_id(path)?;
     self_or_admin(&principal, id)?;
+    let seen = if_updated_at(&headers)?;
     let mine = my_profile(&state, &principal).await?;
     let admin = manages_users(&principal);
     let (account, profile) = split(json_body(body)?)?;
@@ -741,6 +743,14 @@ pub(crate) async fn update(
         .await
         .map_err(tachyon_db::DbError::from)?;
     guard_locked(&mut tx, &state, &principal, &users, id, &mine).await?;
+    // Judged once the caller is known to reach this account, so it tells no one else a
+    // thing. The profile's time is the account's `updatedAt`.
+    match stale_in(&mut tx, &users, id, DocCopy::Published, seen).await {
+        Ok(false) => {}
+        // No profile to hold a time: nothing the client saw can match.
+        Ok(true) | Err(ApiError::NotFound) => return Err(ApiError::Stale),
+        Err(e) => return Err(e),
+    }
     if let Some((apply, vouched, access)) = &profile_write {
         let who = principal.identity().map(|i| Actor {
             id: i.user_id,
@@ -816,6 +826,11 @@ pub(crate) async fn update(
         // Its keys are revoked too.
         auth::revoke_other_sessions(&mut *tx, id, keep).await?;
         auth::revoke_api_keys(&mut *tx, id).await?;
+    }
+    // The account's fields live outside the profile, so the profile's time is moved for
+    // them too: the `updatedAt` every read gives then covers the whole account.
+    if profile_write.is_none() && (role.is_some() || email.is_some() || password_hash.is_some()) {
+        documents::touch_in(&mut tx, users.id, id).await?;
     }
     tx.commit().await.map_err(tachyon_db::DbError::from)?;
     Ok(Json(user_json(&state, id, &caller_of(&principal)).await?))
