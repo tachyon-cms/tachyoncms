@@ -1,0 +1,269 @@
+//! `/admin`: the redirects, the app's files, its fallback, cache classes and encodings.
+
+use std::borrow::Cow;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, Request, StatusCode};
+use http_body_util::BodyExt;
+use sqlx::PgPool;
+use tachyon_api::{AdminFile, AdminFiles, Options};
+use tower::ServiceExt;
+
+const INDEX: &[u8] = b"<!doctype html><script>boot()</script><script type=\"module\" src=\"/admin/_app/immutable/a.js\"></script>";
+
+fn fixture(path: &str) -> Option<AdminFile> {
+    let (bytes, etag): (&'static [u8], &str) = match path {
+        "index.html" => (INDEX, "\"index\""),
+        "_app/immutable/a.js" => (b"console.log(1)", "\"a\""),
+        "_app/immutable/a.js.br" => (b"BROTLI", "\"a-br\""),
+        "_app/immutable/a.js.gz" => (b"GZIP", "\"a-gz\""),
+        "favicon.ico" => (b"ICO", "\"ico\""),
+        "robots.txt" => (b"User-agent: *\n", "\"robots\""),
+        _ => return None,
+    };
+    Some(AdminFile {
+        bytes: Cow::Borrowed(bytes),
+        etag: etag.to_owned(),
+    })
+}
+
+/// `fixture`, but a refused path reaching it panics, which answers 500, not 404.
+fn guarded(path: &str) -> Option<AdminFile> {
+    assert!(
+        !path.split('/').any(|s| s == "..") && !path.contains(['\\', '\0']),
+        "looked up {path:?}"
+    );
+    fixture(path)
+}
+
+fn unbuilt(_: &str) -> Option<AdminFile> {
+    None
+}
+
+async fn app_with(pool: PgPool, files: fn(&str) -> Option<AdminFile>) -> Router {
+    let options = Options {
+        admin: AdminFiles(files),
+        ..Options::default()
+    };
+    tachyon_api::router_with(pool, options).await.unwrap()
+}
+
+async fn app(pool: PgPool) -> Router {
+    app_with(pool, fixture).await
+}
+
+struct Res {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+async fn get(app: &Router, uri: &str, headers: &[(&str, &str)]) -> Res {
+    request(app, "GET", uri, headers).await
+}
+
+async fn request(app: &Router, method: &str, uri: &str, headers: &[(&str, &str)]) -> Res {
+    let mut req = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let res = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    Res {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn header<'a>(res: &'a Res, name: &str) -> &'a str {
+    res.headers.get(name).map_or("", |v| v.to_str().unwrap())
+}
+
+fn assert_problem_404(res: &Res) {
+    assert_eq!(res.status, 404);
+    assert_eq!(header(res, "content-type"), "application/problem+json");
+    let json: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!(json["status"], 404);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn root_and_bare_admin_redirect_307(pool: PgPool) {
+    let app = app(pool).await;
+    for uri in ["/", "/admin"] {
+        let res = get(&app, uri, &[]).await;
+        assert_eq!(res.status, 307, "{uri}");
+        assert_eq!(header(&res, "location"), "/admin/", "{uri}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_deep_link_gets_index_html_200(pool: PgPool) {
+    let app = app(pool).await;
+    for uri in ["/admin/", "/admin/collections/posts/0193"] {
+        let res = get(&app, uri, &[("accept-encoding", "br, gzip")]).await;
+        assert_eq!(res.status, 200, "{uri}");
+        assert_eq!(header(&res, "content-type"), "text/html; charset=utf-8");
+        assert_eq!(header(&res, "cache-control"), "no-store");
+        assert_eq!(header(&res, "content-encoding"), "");
+        assert_eq!(res.body, INDEX);
+        // The security headers still apply.
+        assert_eq!(header(&res, "x-content-type-options"), "nosniff");
+        assert!(!header(&res, "x-request-id").is_empty());
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_missing_chunk_is_a_404_not_html(pool: PgPool) {
+    let app = app(pool).await;
+    assert_problem_404(&get(&app, "/admin/_app/immutable/gone.js", &[]).await);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn dot_dot_backslash_and_nul_are_404_raw_and_encoded(pool: PgPool) {
+    let app = app_with(pool, guarded).await;
+    for uri in [
+        "/admin/../x",
+        "/admin/a/../../x",
+        "/admin/%2e%2e/x",
+        "/admin/%2E%2E",
+        "/admin/a%5cb",
+        "/admin/a\\b",
+        "/admin/a%00",
+        "/admin/%ff",
+    ] {
+        assert_problem_404(&get(&app, uri, &[]).await);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn immutable_assets_cache_for_a_year(pool: PgPool) {
+    let app = app(pool).await;
+    let res = get(&app, "/admin/_app/immutable/a.js", &[]).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        header(&res, "content-type"),
+        "text/javascript; charset=utf-8"
+    );
+    assert_eq!(
+        header(&res, "cache-control"),
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(res.body, &b"console.log(1)"[..]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn other_files_revalidate_with_an_etag(pool: PgPool) {
+    let app = app(pool).await;
+    let res = get(&app, "/admin/robots.txt", &[]).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(header(&res, "content-type"), "text/plain; charset=utf-8");
+    assert_eq!(header(&res, "cache-control"), "no-cache");
+    assert_eq!(header(&res, "etag"), "\"robots\"");
+
+    for tag in ["\"robots\"", "W/\"robots\"", "\"x\", \"robots\"", "*"] {
+        let again = get(&app, "/admin/robots.txt", &[("if-none-match", tag)]).await;
+        assert_eq!(again.status, 304, "{tag}");
+        assert!(again.body.is_empty());
+        assert_eq!(header(&again, "etag"), "\"robots\"");
+    }
+    let changed = get(&app, "/admin/robots.txt", &[("if-none-match", "\"old\"")]).await;
+    assert_eq!(changed.status, 200);
+
+    let icon = get(&app, "/admin/favicon.ico", &[]).await;
+    assert_eq!(header(&icon, "content-type"), "image/x-icon");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn br_then_gzip_by_accept_encoding(pool: PgPool) {
+    let app = app(pool).await;
+    for (accept, encoding, body) in [
+        (Some("br, gzip"), "br", &b"BROTLI"[..]),
+        (Some("gzip, deflate, br;q=0"), "gzip", b"GZIP"),
+        (Some("gzip"), "gzip", b"GZIP"),
+        (Some("identity"), "", b"console.log(1)"),
+        (None, "", b"console.log(1)"),
+    ] {
+        let headers: Vec<_> = accept.map(|a| ("accept-encoding", a)).into_iter().collect();
+        let res = get(&app, "/admin/_app/immutable/a.js", &headers).await;
+        assert_eq!(res.status, 200, "{accept:?}");
+        assert_eq!(header(&res, "content-encoding"), encoding, "{accept:?}");
+        assert_eq!(header(&res, "vary"), "accept-encoding", "{accept:?}");
+        assert_eq!(
+            header(&res, "content-type"),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(res.body, body, "{accept:?}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn siblings_arent_served_by_name(pool: PgPool) {
+    let app = app(pool).await;
+    for uri in [
+        "/admin/_app/immutable/a.js.br",
+        "/admin/_app/immutable/a.js.gz",
+    ] {
+        assert_problem_404(&get(&app, uri, &[]).await);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn head_works_like_get_without_a_body(pool: PgPool) {
+    let app = app(pool).await;
+    for uri in ["/admin/robots.txt", "/admin/collections"] {
+        let got = get(&app, uri, &[]).await;
+        let head = request(&app, "HEAD", uri, &[]).await;
+        assert_eq!(head.status, 200, "{uri}");
+        assert!(head.body.is_empty(), "{uri}");
+        for name in ["content-type", "cache-control", "etag"] {
+            assert_eq!(header(&head, name), header(&got, name), "{uri} {name}");
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_unbuilt_admin_answers_the_placeholder_503(pool: PgPool) {
+    let app = app_with(pool, unbuilt).await;
+    for uri in [
+        "/admin/",
+        "/admin/collections",
+        "/admin/_app/immutable/a.js",
+    ] {
+        let res = get(&app, uri, &[]).await;
+        assert_eq!(res.status, 503, "{uri}");
+        assert_eq!(header(&res, "content-type"), "text/plain; charset=utf-8");
+        assert_eq!(header(&res, "cache-control"), "no-store");
+        assert_eq!(
+            res.body,
+            "The admin isn't in this build. Run npm --prefix admin ci && npm --prefix admin \
+             run build, then build tachyon again."
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_garbage_session_cookie_still_gets_the_file(pool: PgPool) {
+    let app = app(pool).await;
+    let cookie = [("cookie", "__Host-tachyon_session=garbage")];
+    for uri in ["/admin/", "/admin/robots.txt"] {
+        assert_eq!(get(&app, uri, &cookie).await.status, 200, "{uri}");
+    }
+    // The API still checks it.
+    assert_eq!(get(&app, "/api/auth/me", &cookie).await.status, 401);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_post_to_the_admin_is_405(pool: PgPool) {
+    let app = app(pool).await;
+    let res = request(&app, "POST", "/admin/", &[]).await;
+    assert_eq!(res.status, 405);
+    assert_eq!(header(&res, "content-type"), "application/problem+json");
+}

@@ -3444,6 +3444,7 @@ dependencies = [
  "sha2",
  "sqlx",
  "subtle",
+ "tachyon-admin",
  "tachyon-core",
  "tachyon-db",
  "tachyon-media",

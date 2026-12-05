@@ -1,6 +1,7 @@
 //! HTTP API for TachyonCMS.
 
 mod access;
+mod admin;
 pub mod auth;
 mod collections;
 mod documents;
@@ -42,6 +43,7 @@ use tachyon_db::DbError;
 use tachyon_media::storage::Storages;
 use tower_http::catch_panic::CatchPanicLayer;
 
+pub use admin::{AdminFile, AdminFiles};
 pub use collections::check_upload;
 #[doc(hidden)]
 pub use documents::{Pause, pause_next_create, pause_next_update};
@@ -70,6 +72,7 @@ pub(crate) struct AppState {
     pub live_preview: Arc<LivePreviewConfig>,
     /// See `Options::allow_id_on_create`.
     pub allow_id_on_create: bool,
+    pub admin: Arc<admin::AdminState>,
 }
 
 /// `[uploads]` and the `[storage.*]` they go to.
@@ -147,6 +150,8 @@ pub struct Options {
     pub live_preview: LivePreviewConfig,
     /// A create that sends `id` keeps it; off, a sent `id` is ignored. Install-wide.
     pub allow_id_on_create: bool,
+    /// The admin app's files; `Default` is those built into this binary.
+    pub admin: AdminFiles,
 }
 
 /// Why the API couldn't start.
@@ -373,6 +378,9 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         media: Arc::new(options.uploads),
         live_preview: Arc::new(options.live_preview),
         allow_id_on_create: options.allow_id_on_create,
+        admin: Arc::new(admin::AdminState {
+            files: options.admin,
+        }),
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -385,7 +393,10 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::principal::resolve,
-        ));
+        ))
+        // After `resolve`, so admin files skip the session; before `layers`, so they still
+        // get the request ID and security headers.
+        .merge(admin::routes());
     jobs::spawn_workers(state.clone(), &options.jobs);
     // Over https, browsers keep to https from then on.
     let hsts = state.auth.config.public_url.starts_with("https://");
@@ -857,6 +868,7 @@ mod tests {
             fetch: tachyon_media::fetch::SafeFetch::new(limits.uploads).unwrap(),
             live_preview: Default::default(),
             allow_id_on_create: false,
+            admin: Default::default(),
         };
         let fast = serve(|_| vec![response("200 OK", &["Content-Length: 2"], b"hi")]).await;
         let slow = serve(|_| {
