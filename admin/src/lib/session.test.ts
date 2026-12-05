@@ -24,6 +24,8 @@ const access = {
   users: true,
 };
 
+const posts = { id: "c1", schemaVersion: 1, schema: { slug: "posts", fields: [] }, builtin: false, dataOnly: [] };
+
 let s: typeof import("./session.svelte.ts");
 
 // One bus per test, so a channel left open by an earlier test's module hears nothing.
@@ -56,7 +58,7 @@ afterEach(() => vi.unstubAllGlobals());
 async function signedIn() {
   on("GET /api/auth/me", json(200, ann));
   on("GET /api/access", json(200, access));
-  on("GET /api/admin/collections", json(200, { docs: [{ slug: "posts" }] }));
+  on("GET /api/admin/collections", json(200, { docs: [posts] }));
   expect(await s.loadSession()).toBe("ok");
 }
 
@@ -70,13 +72,36 @@ test("signed out: access and schemas aren't fetched", async () => {
 test("signed in: me, access and schemas are held", async () => {
   await signedIn();
   expect(s.session.me?.email).toBe("ann@example.com");
-  expect(s.session.schemas).toEqual([{ slug: "posts" }]);
+  expect(s.session.schemas).toEqual([posts]);
   expect(s.can("posts", "update")).toBe(true);
   expect(s.can("posts", "delete")).toBe(false);
   expect(s.can("site", "update")).toBe(true);
   expect(s.can("nothing", "create")).toBe(false);
   expect(s.fieldAccess("posts", "title")).toEqual({ read: true, create: false, update: true });
   expect(s.fieldAccess("posts", "secret")).toEqual({ read: false, create: false, update: false });
+});
+
+test("a 404 for a sidebar collection means the content model changed", async () => {
+  await signedIn();
+  on("GET /api/nothing", problem(404));
+  await s.heldRequest("GET", "/api/nothing").catch(() => {});
+  expect(s.session.modelChanged).toBe(false);
+  on("GET /api/posts/9", problem(404));
+  await s.heldRequest("GET", "/api/posts/9").catch(() => {}); // a document, not the collection
+  expect(s.session.modelChanged).toBe(false);
+  on("GET /api/posts", problem(404));
+  await s.heldRequest("GET", "/api/posts").catch(() => {});
+  expect(s.session.modelChanged).toBe(true);
+});
+
+test("a 422 naming an unknown field means the content model changed", async () => {
+  await signedIn();
+  on("PATCH /api/posts/1", problem(422, { errors: [{ path: "title", message: "is required" }] }));
+  await s.heldRequest("PATCH", "/api/posts/1", { json: {} }).catch(() => {});
+  expect(s.session.modelChanged).toBe(false);
+  on("PATCH /api/posts/1", problem(422, { errors: [{ path: "subtitle", message: "unknown field" }] }));
+  await s.heldRequest("PATCH", "/api/posts/1", { json: {} }).catch(() => {});
+  expect(s.session.modelChanged).toBe(true);
 });
 
 test("login 200 then me 401 reports the cookie and checks me only once", async () => {

@@ -1,7 +1,5 @@
 {
   "app.title": "TachyonCMS admin",
-  "home.heading": "TachyonCMS admin",
-  "home.placeholder": "There's nothing to manage here yet.",
   "test.hello": "Hello, {name}",
   "test.items_one": "{count} item",
   "test.items_other": "{count} items",
@@ -46,5 +44,23 @@
   "errors.notFound": "There's no admin page at this address.",
   "errors.unexpected": "Something went wrong in the admin. Try again, and if it keeps happening, report it.",
   "errors.retry": "Try again",
-  "errors.heading": "This page couldn't load"
+  "errors.heading": "This page couldn't load",
+  "app.updated": "The admin was updated since this page loaded. Reload to continue.",
+  "app.modelChanged": "The content model changed since this page loaded. Reload to see it.",
+  "doc.untitled": "Untitled {id}",
+  "nav.label": "Main",
+  "nav.brand": "TachyonCMS",
+  "nav.dashboard": "Dashboard",
+  "nav.media": "Media",
+  "nav.settings": "Settings",
+  "nav.menu": "Menu",
+  "account.label": "{name} ({role})",
+  "dashboard.heading": "Dashboard",
+  "dashboard.glance": "At a glance",
+  "dashboard.recent": "Recently edited",
+  "dashboard.count": "{count} {label}",
+  "dashboard.addNew": "Add new",
+  "dashboard.upload": "Upload",
+  "dashboard.empty": "Nothing here yet. Create a collection with `tachyon schema apply`.",
+  "dashboard.noRecent": "Nothing has been edited yet."
 }

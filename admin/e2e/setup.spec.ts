@@ -1,4 +1,4 @@
-import { ADMIN, BASE, PASSWORD, expect, expectAccessible, ownInstall, test } from "./fixtures.ts";
+import { ADMIN, BASE, PASSWORD, accountMenu, expect, expectAccessible, ownInstall, test } from "./fixtures.ts";
 
 // The `setup` project runs this first, on the shared server, and its Admin is the one every
 // other test signs in with. Any other project gets an empty install of its own.
@@ -16,7 +16,7 @@ test("an empty install opens on setup, and setup signs you in", { tag: "@cross" 
     await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
     await page.getByRole("button", { name: "Create account" }).click();
     await expect(page).toHaveURL(`${base}/admin/`);
-    await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+    await expect(accountMenu(page)).toBeVisible();
 
     // Done once: from now on setup sends a newcomer to sign in.
     const other = await (await newContext()).newPage();
