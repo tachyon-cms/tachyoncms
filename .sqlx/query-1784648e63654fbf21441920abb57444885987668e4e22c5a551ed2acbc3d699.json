@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE documents SET updated_at = now(), published_updated_at = now()\n         WHERE tenant_id = $1 AND collection_id = $2 AND id = $3 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1784648e63654fbf21441920abb57444885987668e4e22c5a551ed2acbc3d699"
+}
