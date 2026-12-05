@@ -1,0 +1,55 @@
+<script lang="ts">
+  import type { Snippet } from "svelte";
+
+  let { title, children }: { title: string; children: Snippet } = $props();
+  const id = $props.id();
+  let el: HTMLDialogElement;
+  let mounted = false;
+
+  // A modal <dialog> makes the page behind it inert and keeps focus inside, and the page's
+  // state stays as it was underneath. It's shown while mounted.
+  $effect(() => {
+    mounted = true;
+    el.showModal();
+    return () => {
+      mounted = false;
+      el.close();
+    };
+  });
+
+  // A browser may close a modal on Escape even when `cancel` is refused (it can't be
+  // refused twice without a fresh click or key), so it opens again: only a choice ends it.
+  function reopen() {
+    if (mounted && el.isConnected) el.showModal();
+  }
+</script>
+
+<dialog
+  bind:this={el}
+  aria-labelledby="{id}-title"
+  closedby="none"
+  oncancel={(e) => e.preventDefault()}
+  onclose={reopen}
+>
+  <h2 id="{id}-title">{title}</h2>
+  {@render children()}
+</dialog>
+
+<style>
+  dialog {
+    width: min(26rem, calc(100vw - 2rem));
+    box-sizing: border-box;
+    border: 1px solid var(--c-border);
+    border-radius: 8px;
+    padding: 1.5rem;
+    background: var(--c-surface);
+    color: var(--c-text);
+  }
+  dialog::backdrop {
+    background: rgb(17 19 21 / 0.6);
+  }
+  h2 {
+    margin: 0 0 0.75rem;
+    font-size: 1.25rem;
+  }
+</style>

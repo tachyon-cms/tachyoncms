@@ -1,0 +1,61 @@
+//! The admin encodes queries itself, so its fixtures must parse here as it expects.
+
+use serde_json::{Value, json};
+use tachyon_core::query::{
+    Cond, Filter, Op, Operand, Scalar, Target, ValueKind, parse_filter_with, parse_query,
+};
+
+fn fixtures() -> Vec<Value> {
+    // Read at run time: the fixture lives in the admin's tree, outside this crate.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/api/fixtures/where.json"
+    );
+    let text = std::fs::read_to_string(path).expect("the admin's where fixtures");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn admin_where_fixtures_parse_as_the_admin_expects() {
+    let fixtures = fixtures();
+    assert!(!fixtures.is_empty());
+    for f in fixtures {
+        let encoded = f["encoded"].as_str().unwrap();
+        let parsed = parse_query(encoded).unwrap();
+        assert_eq!(Value::Object(parsed), f["parsed"], "{encoded}");
+    }
+}
+
+#[test]
+fn admin_list_and_exists_fixture_becomes_the_filter_it_means() {
+    // A comma-joined `in` list has to come out as separate values, not one string.
+    let encoded = "where[color][in]=red,blue&where[summary][exists]=true";
+    assert!(fixtures().iter().any(|f| f["encoded"] == encoded));
+    let fields = serde_json::from_value::<Vec<_>>(json!([
+        {"name": "color", "type": "select", "options": ["red", "blue"]},
+        {"name": "summary", "type": "text"}
+    ]))
+    .unwrap();
+    let params = parse_query(encoded).unwrap();
+    let filter = parse_filter_with(&fields, &params["where"], &|_| None).unwrap();
+    let field = |name: &str| Target::Field {
+        path: vec![name.to_owned()],
+        kind: ValueKind::Text,
+    };
+    let text = |s: &str| Scalar::Text(s.to_owned());
+    assert_eq!(
+        filter,
+        Filter::All(vec![
+            Filter::Cond(Cond {
+                target: field("color"),
+                op: Op::In,
+                value: Operand::Many(vec![text("red"), text("blue")]),
+            }),
+            Filter::Cond(Cond {
+                target: field("summary"),
+                op: Op::Exists,
+                value: Operand::One(Scalar::Bool(true)),
+            }),
+        ])
+    );
+}

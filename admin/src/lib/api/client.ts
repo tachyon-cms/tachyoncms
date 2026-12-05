@@ -1,0 +1,106 @@
+import { t } from "#lib/i18n/t.ts";
+import { ApiError, networkError, toApiError } from "./errors.ts";
+import { noteFailure, noteRead } from "./watch.ts";
+import { encodeQuery, type Query } from "./where.ts";
+
+type Options = {
+  query?: Query;
+  json?: unknown;
+  form?: FormData;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+};
+
+const withQuery = (path: string, query?: Query) => {
+  const qs = query ? encodeQuery(query) : "";
+  return qs ? `${path}?${qs}` : path;
+};
+
+let writesBlocked = false;
+
+/** Another account took over this tab: from now on until the page reloads, no write leaves it,
+ * so nothing typed for one user is saved as another. */
+export function blockWrites(): void {
+  writesBlocked = true;
+}
+
+const blocked = (method: string) =>
+  writesBlocked && method.toUpperCase() !== "GET"
+    ? new ApiError({ status: 401, title: t("session.dropped") })
+    : undefined;
+
+/** Calls the API with the session cookie. Throws `ApiError` on any non-2xx answer or none. */
+export async function request<T>(method: string, path: string, opts: Options = {}): Promise<T> {
+  const refused = blocked(method);
+  if (refused) throw refused;
+  const headers = new Headers(opts.headers);
+  // The session is the HttpOnly cookie; a token never travels from here.
+  headers.delete("authorization");
+  let body: BodyInit | undefined = opts.form;
+  if (opts.json !== undefined) {
+    headers.set("content-type", "application/json");
+    body = JSON.stringify(opts.json);
+  }
+  let res: Response, text: string;
+  try {
+    res = await fetch(withQuery(path, opts.query), {
+      method,
+      headers,
+      body,
+      signal: opts.signal,
+      credentials: "same-origin",
+      redirect: "error",
+    });
+    text = await res.text();
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError") throw e;
+    throw networkError();
+  }
+  return answer(method, path, res.status, (n) => res.headers.get(n), text);
+}
+
+function answer<T>(method: string, path: string, status: number, header: (name: string) => string | null, text: string): T {
+  if (status < 200 || status > 299) {
+    noteFailure(status, path);
+    throw toApiError(status, header, text);
+  }
+  let body: T;
+  try {
+    body = text ? JSON.parse(text) : undefined;
+  } catch {
+    throw new ApiError({ status, title: t("errors.badAnswer"), requestId: header("x-request-id") ?? undefined });
+  }
+  if (method === "GET") noteRead(path);
+  return body;
+}
+
+const aborted = () => new DOMException("The upload was cancelled.", "AbortError");
+
+/** POSTs `form` with upload progress, which fetch can't report. */
+export function upload<T>(
+  path: string,
+  form: FormData,
+  onProgress: (loaded: number, total: number) => void,
+  signal?: AbortSignal,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    // An XHR aborted before send() fires no abort event, so it would never settle.
+    if (signal?.aborted) return reject(aborted());
+    const refused = blocked("POST");
+    if (refused) return reject(refused);
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", path);
+    xhr.upload.onprogress = (e) => onProgress(e.loaded, e.total);
+    xhr.onload = () => {
+      try {
+        resolve(answer<T>("POST", path, xhr.status, (n) => xhr.getResponseHeader(n), xhr.responseText));
+      } catch (e) {
+        reject(e);
+      }
+    };
+    xhr.onerror = () => reject(networkError());
+    xhr.onabort = () => reject(aborted());
+    signal?.addEventListener("abort", () => xhr.abort(), { once: true });
+    xhr.send(form);
+  });
+}

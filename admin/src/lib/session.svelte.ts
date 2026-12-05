@@ -1,0 +1,215 @@
+import { blockWrites, request } from "#lib/api/client.ts";
+import { ApiError, networkError } from "#lib/api/errors.ts";
+import { checkMe, onMe, wasRead } from "#lib/api/watch.ts";
+import { t } from "#lib/i18n/t.ts";
+
+export type User = { id: string; email: string; role: string; name?: string } & Record<string, unknown>;
+type Answer = boolean | "conditional";
+type FieldAnswers = { read?: boolean; create?: boolean; update?: boolean };
+type Entry = Record<string, Answer | undefined> & { fields?: Record<string, FieldAnswers> };
+export type Access = {
+  collections: Record<string, Entry>;
+  globals: Record<string, Entry>;
+  schemas: boolean;
+  users: boolean;
+};
+export type SchemaEntry = { slug: string; kind?: string } & Record<string, unknown>;
+export type Action = "create" | "update" | "delete" | "publish" | "readDrafts" | "read" | "readVersions";
+
+/** Who is signed in, what they may do, and the schemas: the admin's only global state. */
+export const session = $state({
+  me: null as User | null,
+  access: null as Access | null,
+  schemas: [] as SchemaEntry[],
+  setup: { needed: false, publicUrl: "" },
+  /** The session died mid-way and the re-sign-in dialog is up. */
+  expired: false,
+  /** Another account took over this tab; writes are blocked until it reloads. */
+  switched: false,
+  /** That account's name, once known. */
+  otherUser: "",
+});
+
+let unwatch: (() => void) | undefined;
+let channel: BroadcastChannel | undefined;
+// Module-level, not reactive: once set, nothing undoes it but a reload.
+let switched = false;
+
+/** Tells this browser's other admin tabs that who is signed in changed, so they ask `me` now
+ * instead of on their next focus. */
+function announce() {
+  channel?.postMessage("changed");
+}
+
+/** What `me` said after a hint, a focus or another tab's sign-in or sign-out. */
+function onAnswer(id: string | null) {
+  if (!session.me || switched) return;
+  if (id === null) session.expired = true;
+  else if (id !== session.me.id) switchedAway();
+}
+
+/** Another account is signed in now: block writes at once, drop what's held, then say who. */
+function switchedAway(other?: User) {
+  if (!switched) {
+    switched = true;
+    blockWrites();
+  }
+  Object.assign(session, { switched: true, expired: true });
+  settle("other");
+  if (other) session.otherUser = other.name || other.email;
+  else
+    void fetchMe()
+      .then((u) => u && (session.otherUser = u.name || u.email))
+      .catch(() => {});
+}
+
+/** `GET /api/setup`: whether the first Admin is still to be made, and the server's own address. */
+export async function loadSetup(): Promise<void> {
+  const s = await request<{ needed: boolean; publicUrl: string }>("GET", "/api/setup");
+  session.setup = { needed: s.needed, publicUrl: s.publicUrl };
+}
+
+/** The signed-in user, or null when `me` says 401. */
+async function fetchMe(): Promise<User | null> {
+  try {
+    return await request<User>("GET", "/api/auth/me");
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) return null;
+    throw e;
+  }
+}
+
+/** Loads `me`, then access and schemas. Signed out, nothing else is fetched: a signed-out
+ * `/api/access` answers 200 with the public view, which would look like a session. */
+export async function loadSession(): Promise<"signed-out" | "ok"> {
+  const me = await fetchMe();
+  if (!me) {
+    clear();
+    return "signed-out";
+  }
+  const [access, schemas] = await Promise.all([
+    request<Access>("GET", "/api/access"),
+    request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections"),
+  ]);
+  Object.assign(session, { me, access, schemas: schemas.docs });
+  // Watch only while signed in: the watcher's focus checks would call a signed-out tab dead.
+  unwatch ??= onMe(onAnswer);
+  if (!channel && typeof BroadcastChannel !== "undefined") {
+    channel = new BroadcastChannel("tachyon-session");
+    channel.onmessage = () => void checkMe();
+  }
+  return "ok";
+}
+
+function clear() {
+  unwatch?.();
+  unwatch = undefined;
+  channel?.close();
+  channel = undefined;
+  Object.assign(session, { me: null, access: null, schemas: [] });
+}
+
+/** `POST /api/auth/login`, then the session. "cookie" when the login worked but the browser
+ * didn't keep the cookie, which happens over plain http away from localhost. */
+export async function signIn(email: string, password: string): Promise<"ok" | "cookie"> {
+  await request("POST", "/api/auth/login", { json: { email, password } });
+  if ((await loadSession()) !== "ok") return "cookie";
+  announce();
+  return "ok";
+}
+
+/** Signs out and loads the sign-in page afresh, so nothing of the session stays in memory
+ * and Back doesn't return to it. Throws any other error, such as the origin 403. */
+export async function signOut(): Promise<void> {
+  try {
+    await request("POST", "/api/auth/logout");
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 401)) throw e;
+  }
+  announce();
+  location.replace("/admin/sign-in/");
+}
+
+const entry = (slug: string) => session.access?.collections[slug] ?? session.access?.globals[slug];
+
+/** Whether the user may `action` in `slug`. "conditional" counts as yes; the document's own
+ * answer settles it on the edit screen. */
+export function can(slug: string, action: Action): boolean {
+  const a = entry(slug)?.[action];
+  return a === true || a === "conditional";
+}
+
+/** What the user may do with one field. A field missing from the answer allows nothing. */
+export function fieldAccess(slug: string, path: string): Required<FieldAnswers> {
+  const f = entry(slug)?.fields?.[path];
+  return { read: f?.read === true, create: f?.create === true, update: f?.update === true };
+}
+
+/** An error as the admin shows it: its words, and the request ID a bug report can quote. */
+export type Problem = { text: string; requestId?: string };
+
+/** The words for an error: the origin 403 gets its own, naming both addresses. */
+export function errorText(e: unknown): Problem {
+  if (!(e instanceof ApiError)) return { text: t("errors.network") };
+  const text =
+    e.code === "origin"
+      ? t("errors.origin", { publicUrl: session.setup.publicUrl, origin: location.origin })
+      : e.detail || e.title;
+  return { text, requestId: e.requestId };
+}
+
+type Outcome = "same" | "other";
+let waiting: ((o: Outcome) => void)[] = [];
+
+function settle(o: Outcome) {
+  const w = waiting;
+  waiting = [];
+  for (const resolve of w) resolve(o);
+}
+
+const dropped = () => new ApiError({ status: 401, title: t("session.dropped") });
+
+/** `request`, held over a re-sign-in when the session died under it. Sent again once only
+ * if the same user signs back in; a write never runs under another account. */
+export async function heldRequest<T>(...args: Parameters<typeof request>): Promise<T> {
+  try {
+    return await request<T>(...args);
+  } catch (e) {
+    if (!(e instanceof ApiError) || !session.me || switched) throw e;
+    // The same hints the watcher takes (D7); only `me`'s answer decides.
+    const hint = e.status === 401 || ((e.status === 403 || e.status === 404) && wasRead(args[1]));
+    if (!hint) throw e;
+    const id = await checkMe();
+    if (id === undefined || id === session.me.id) throw e;
+    if (id !== null) throw dropped(); // the listener has switched the tab away
+    for (;;) {
+      session.expired = true;
+      const outcome = await new Promise<Outcome>((resolve) => waiting.push(resolve));
+      if (outcome !== "same") throw dropped();
+      // Once more right before sending: another tab may have signed in since the dialog.
+      const now = await checkMe();
+      if (now === session.me?.id) return request<T>(...args);
+      if (now === undefined) throw networkError();
+      if (now !== null) throw dropped();
+    }
+  }
+}
+
+/** The re-sign-in dialog's submit: signs in as the same email, then asks `me` who it is. */
+export async function reSignIn(password: string): Promise<"same" | "other" | "cookie"> {
+  const before = session.me;
+  if (!before) throw new Error("nobody was signed in");
+  await request("POST", "/api/auth/login", { json: { email: before.email, password } });
+  const me = await fetchMe();
+  if (!me) return "cookie";
+  if (me.id !== before.id) {
+    // Another tab signed in as someone else in between.
+    switchedAway(me);
+    return "other";
+  }
+  session.me = me;
+  session.expired = false;
+  announce();
+  settle("same");
+  return "same";
+}

@@ -1,7 +1,8 @@
 import { execSync } from "node:child_process";
 import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
-import { defineConfig } from "vite";
+import { svelteTesting } from "@testing-library/svelte/vite";
+import { configDefaults, defineConfig } from "vitest/config";
 
 // A fixed version name keeps two builds of one commit byte-identical; the default is the build time.
 function versionName(): string {
@@ -20,6 +21,8 @@ export default defineConfig({
       paths: { base: "/admin" },
       version: { name: versionName() },
     }),
+    // Only under Vitest: Svelte's browser build and DOM cleanup for component tests.
+    svelteTesting(),
   ],
   build: {
     // The binary serves build/ as is, and a source map would ship the sources with it.
@@ -28,4 +31,6 @@ export default defineConfig({
     assetsInlineLimit: 0,
   },
   server: { proxy: { "/api": "http://localhost:3000" } },
+  // e2e/ is Playwright's, against a real server.
+  test: { exclude: [...configDefaults.exclude, "e2e/**"] },
 });

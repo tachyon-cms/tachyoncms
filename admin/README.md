@@ -48,6 +48,29 @@ npm --prefix admin run check
 npm --prefix admin test
 ```
 
+## End-to-end tests
+
+Playwright runs the admin in real browsers against a real server: the debug
+binary on a fresh database, behind an https proxy on
+`https://localhost:3443`. It needs Postgres (`DATABASE_URL`, where it makes
+a database per server and drops it afterwards), `psql` and `openssl`.
+
+```sh
+npm --prefix admin run build:e2e
+cargo build -p tachyon
+npx --prefix admin playwright install chromium firefox
+DATABASE_URL=postgres://tachyon:tachyon@localhost:5432/tachyon \
+  npm --prefix admin run e2e -- --project=chromium --project=firefox
+```
+
+`build:e2e` is the same app with a handle on its API client left on
+`window`, for saves no screen makes yet; `npm run build` leaves it out.
+`build:e2e` also leaves `build/.e2e-build`, and a release build of the
+binary (or one with `TACHYON_REQUIRE_ADMIN=1`) refuses to embed a build
+that has it, so run `npm run build` again before one. CI
+runs every test on Chromium and those tagged `@cross` on Firefox; the
+`firefox-full` and `webkit` projects run the whole suite.
+
 ## Text
 
 Every string the admin shows comes from `src/lib/i18n/en.json` through

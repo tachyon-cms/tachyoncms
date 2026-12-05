@@ -1,0 +1,74 @@
+[
+  {
+    "query": { "where": { "live": { "equals": true } }, "sort": "-price" },
+    "encoded": "where[live][equals]=true&sort=-price",
+    "parsed": { "where": { "live": { "equals": "true" } }, "sort": "-price" }
+  },
+  {
+    "query": { "where": { "or": [{ "price": { "lt": 2 } }, { "title": { "equals": "c" } }] }, "sort": "title" },
+    "encoded": "where[or][0][price][lt]=2&where[or][1][title][equals]=c&sort=title",
+    "parsed": {
+      "where": { "or": { "0": { "price": { "lt": "2" } }, "1": { "title": { "equals": "c" } } } },
+      "sort": "title"
+    }
+  },
+  {
+    "query": {
+      "where": {
+        "and": [
+          { "or": [{ "title": { "like": "news" } }, { "summary": { "exists": false } }] },
+          { "_status": { "not_equals": "draft" } }
+        ]
+      }
+    },
+    "encoded": "where[and][0][or][0][title][like]=news&where[and][0][or][1][summary][exists]=false&where[and][1][_status][not_equals]=draft",
+    "parsed": {
+      "where": {
+        "and": {
+          "0": { "or": { "0": { "title": { "like": "news" } }, "1": { "summary": { "exists": "false" } } } },
+          "1": { "_status": { "not_equals": "draft" } }
+        }
+      }
+    }
+  },
+  {
+    "query": { "where": { "_status": { "in": ["draft", "scheduled"] } }, "count": true, "limit": 1 },
+    "encoded": "where[_status][in]=draft,scheduled&count=true&limit=1",
+    "parsed": { "where": { "_status": { "in": "draft,scheduled" } }, "count": "true", "limit": "1" }
+  },
+  {
+    "query": { "where": { "author.name": { "equals": "Ann" }, "price": { "gte": 2, "lt": 10 } } },
+    "encoded": "where[author.name][equals]=Ann&where[price][gte]=2&where[price][lt]=10",
+    "parsed": { "where": { "author.name": { "equals": "Ann" }, "price": { "gte": "2", "lt": "10" } } }
+  },
+  {
+    "query": { "where": { "createdAt": { "gt": "2026-10-12T09:30:00+02:00" } } },
+    "encoded": "where[createdAt][gt]=2026-10-12T09%3A30%3A00%2B02%3A00",
+    "parsed": { "where": { "createdAt": { "gt": "2026-10-12T09:30:00+02:00" } } }
+  },
+  {
+    "query": { "where": { "title": { "equals": "50% off & more [a]=b c" } } },
+    "encoded": "where[title][equals]=50%25%20off%20%26%20more%20%5Ba%5D%3Db%20c",
+    "parsed": { "where": { "title": { "equals": "50% off & more [a]=b c" } } }
+  },
+  {
+    "query": { "where": { "title": { "like": "café" } }, "sort": "title", "after": "abc" },
+    "encoded": "where[title][like]=caf%C3%A9&sort=title&after=abc",
+    "parsed": { "where": { "title": { "like": "café" } }, "sort": "title", "after": "abc" }
+  },
+  {
+    "query": { "select": { "title": true, "author": true }, "depth": 2, "draft": true },
+    "encoded": "select[title]=true&select[author]=true&depth=2&draft=true",
+    "parsed": { "select": { "title": "true", "author": "true" }, "depth": "2", "draft": "true" }
+  },
+  {
+    "query": { "joins": { "posts": { "page": 2 } }, "limit": 2, "page": 2 },
+    "encoded": "joins[posts][page]=2&limit=2&page=2",
+    "parsed": { "joins": { "posts": { "page": "2" } }, "limit": "2", "page": "2" }
+  },
+  {
+    "query": { "where": { "color": { "in": ["red", "blue"] }, "summary": { "exists": true } } },
+    "encoded": "where[color][in]=red,blue&where[summary][exists]=true",
+    "parsed": { "where": { "color": { "in": "red,blue" }, "summary": { "exists": "true" } } }
+  }
+]
