@@ -443,3 +443,49 @@ async fn a_rename_follows_into_admin_keys(pool: PgPool) {
     assert_eq!(admin["useAsTitle"], "summary");
     assert_eq!(admin["listSearchableFields"], json!(["summary"]));
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_hash_hides_whether_hashing_was_skipped(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    // `hashSkipped` is read where `sha256` is, so it hides with it.
+    let media = json!({"slug": "media", "upload": true, "fields": [
+        {"name": "sha256", "type": "text", "access": {"read": {"role": ["admin"]}}},
+    ]});
+    ok(&app, "POST", "/api/admin/collections", media).await;
+    assert_eq!(
+        named(&entry(&app, "media").await["dataOnly"], "hashSkipped")["builtin"],
+        true
+    );
+    let editor = common::app_as(&pool, "e@example.com", "editor").await;
+    let shown = entry(&editor, "media").await;
+    let names: Vec<&Value> = shown["dataOnly"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| &f["name"])
+        .collect();
+    assert!(names.contains(&&json!("filename")), "{shown}");
+    assert!(!names.contains(&&json!("sha256")), "{shown}");
+    assert!(!names.contains(&&json!("hashSkipped")), "{shown}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_virtual_title_that_cant_reach_is_pruned(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let authors = json!({"slug": "authors", "fields": [
+        {"name": "name", "type": "text", "access": {"read": {"role": ["admin"]}}},
+    ]});
+    ok(&app, "POST", "/api/admin/collections", authors).await;
+    let posts = json!({"slug": "posts", "admin": {"useAsTitle": "authorName"}, "fields": [
+        {"name": "author", "type": "relationship", "relationTo": "authors"},
+        {"name": "authorName", "type": "text", "virtual": "author.name"},
+    ]});
+    ok(&app, "POST", "/api/admin/collections", posts).await;
+    assert_eq!(
+        entry(&app, "posts").await["schema"]["admin"]["useAsTitle"],
+        "authorName"
+    );
+    let editor = common::app_as(&pool, "e@example.com", "editor").await;
+    let shown = entry(&editor, "posts").await;
+    assert!(!shown.to_string().contains("authorName"), "{shown}");
+}

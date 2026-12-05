@@ -1011,9 +1011,6 @@ fn flatten(fields: &[Field]) -> Vec<Field> {
     out
 }
 
-/// Drops keys that hold their default from a serialized field list: `null`, `false`, an
-/// empty `name`, admin options left as they were. `default` values and options are data,
-/// so they're kept whole.
 /// Built-in fields (see `CollectionSchema::data_only`) as a schema's JSON has fields, each
 /// marked `builtin`, and `computed` when the server fills it on read, which `serde` skips.
 pub fn built_in_fields_json(fields: &[Field]) -> Value {
@@ -1037,6 +1034,9 @@ pub fn built_in_fields_json(fields: &[Field]) -> Value {
     json
 }
 
+/// Drops keys that hold their default from a serialized field list: `null`, `false`, an
+/// empty `name`, admin options left as they were. `default` values and options are data,
+/// so they're kept whole.
 fn compact_fields(fields: &mut Value) {
     let Value::Array(fields) = fields else { return };
     for field in fields {
@@ -2633,7 +2633,9 @@ impl CollectionSchema {
     }
 
     /// Points `useAsTitle`, `defaultColumns` and `listSearchableFields` at top-level
-    /// fields' new names, so a rename doesn't leave them naming a field that's gone.
+    /// fields' new names, so a rename doesn't leave them naming a field that's gone. Only
+    /// names this schema lacks move: with renames `{b: c, a: b}`, a key still naming `b`
+    /// stays `b`, which is now the old `a`.
     pub fn rename_admin_names(&mut self, renames: &crate::diff::Renames) {
         // Only names this schema lacks: one it has was written for it already, which a
         // swap would otherwise flip back.
