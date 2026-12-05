@@ -849,7 +849,11 @@ pub async fn update(
             let mut filed_before = None;
             // The locked copy, when the write would change nothing.
             let mut unchanged = None;
-            let stale = stale_in(&mut tx, &c, id, copy, seen).await;
+            // A copy not there is the update's to answer; any other failure, at once.
+            let stale = match stale_in(&mut tx, &c, id, copy, seen).await {
+                Err(ApiError::NotFound) => false,
+                stale => stale?,
+            };
             let doc = documents::update_in(
                 &mut tx,
                 c.id,
@@ -861,7 +865,7 @@ pub async fn update(
                 |current| {
                     // Told only once the write's own checks pass, so it says nothing of a
                     // document the caller may not change.
-                    if stale? {
+                    if stale {
                         return Err(ApiError::Stale);
                     }
                     filed_before = current.get("folder").cloned();

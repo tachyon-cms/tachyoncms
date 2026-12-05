@@ -1,13 +1,23 @@
-//! `Tachyon-If-Updated-At` on a collection's and a global's PATCH: the copy written must
-//! still have the `updatedAt` the client last saw, judged under the row lock.
+//! `Tachyon-If-Updated-At` on a collection's, a global's and a user's PATCH: the copy
+//! written must still have the `updatedAt` the client last saw, judged under the row lock.
 
 mod common;
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use axum::Router;
+use axum::body::Body;
 use axum::http::Request;
-use common::{Res, admin_app, assert_problem, send, send_with};
+use common::{
+    ADMIN, PASSWORD, Res, admin_app, app_as, assert_problem, multipart, png, send, send_body,
+    send_with, signed_in, upload,
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tachyon_api::{Options, UploadsConfig};
+use tachyon_media::storage::{StorageConfig, Storages};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 const HEADER: &str = "tachyon-if-updated-at";
@@ -76,6 +86,10 @@ fn at(v: &Value) -> String {
 fn assert_stale(res: &Res) {
     assert_problem(res, 409);
     assert_eq!(res.json["code"], "stale", "{}", res.json);
+    assert_eq!(
+        res.json["detail"],
+        "This document changed since you read it."
+    );
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -228,4 +242,116 @@ async fn publish_moves_updated_at(pool: PgPool) {
     ok(&admin, "POST", &format!("{one}/publish"), None).await;
     let res = patch_if(&admin, &one, &at(&created), json!({"title": "B"})).await;
     assert_stale(&res);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_user_checks_it_too(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let body = json!({"email": "ed@example.com", "name": "Ed", "password": PASSWORD,
+                      "role": "editor"});
+    let created = ok(&admin, "POST", "/api/users", Some(body)).await;
+    let one = format!("/api/users/{}", created["id"].as_str().unwrap());
+    let fresh = patch_if(&admin, &one, &at(&created), json!({"name": "Eddie"})).await;
+    assert_eq!(fresh.status, 200, "{}", fresh.json);
+    assert_eq!(fresh.json["name"], "Eddie");
+    let res = patch_if(
+        &admin,
+        &one,
+        &at(&created),
+        json!({"name": "Edward", "role": "author"}),
+    )
+    .await;
+    assert_stale(&res);
+    let now = ok(&admin, "GET", &one, None).await;
+    assert_eq!(
+        (&now["name"], &now["role"]),
+        (&json!("Eddie"), &json!("editor"))
+    );
+    assert_eq!(now["updatedAt"], fresh.json["updatedAt"]);
+    // Someone who can't change the account is refused as before: a 409 would say it moved.
+    let other = app_as(&pool, "bo@example.com", "editor").await;
+    let res = patch_if(&other, &one, &at(&created), json!({"name": "Bo"})).await;
+    assert_problem(&res, 403);
+}
+
+/// An admin over an API with file storage under `base`, and an `images` upload collection.
+async fn images(pool: &PgPool, base: &std::path::Path) -> Router {
+    let (temp, root) = (base.join("spool"), base.join("store"));
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let storages = Storages::open(&BTreeMap::from([(
+        "default".into(),
+        StorageConfig::local(&root),
+    )]))
+    .unwrap();
+    let options = Options {
+        uploads: UploadsConfig {
+            temp_dir: temp,
+            storages: Arc::new(storages),
+            ..UploadsConfig::default()
+        },
+        ..Options::default()
+    };
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    ok(&app, "POST", "/api/setup", Some(body)).await;
+    let admin = signed_in(app, ADMIN).await;
+    let images = json!({"slug": "images", "upload": true,
+                        "fields": [{"name": "alt", "type": "text"}]});
+    ok(&admin, "POST", "/api/admin/collections", Some(images)).await;
+    admin
+}
+
+async fn files_kept(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM files WHERE state <> 'gone'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stale_file_replace_keeps_the_old_file(pool: PgPool) {
+    let base = tempfile::tempdir().unwrap();
+    let admin = images(&pool, base.path()).await;
+    let old = png(2, 2);
+    let created = upload(&admin, "POST", "/api/images", Some(&old), "a.png", None).await;
+    assert_eq!(created.status, 201, "{}", created.json);
+    let one = format!("/api/images/{}", created.json["id"].as_str().unwrap());
+    let saved = ok(&admin, "PATCH", &one, Some(json!({"alt": "A"}))).await;
+    let kept = files_kept(&pool).await;
+    let (kind, body) = multipart(Some(&png(3, 3)), "b.png", None);
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(&one)
+        .header("content-type", kind)
+        .header(HEADER, at(&created.json));
+    assert_stale(&send_body(&admin, req, Body::from(body)).await);
+    let now = ok(&admin, "GET", &one, None).await;
+    assert_eq!(now["updatedAt"], saved["updatedAt"]);
+    assert_eq!(
+        (&now["filename"], &now["width"]),
+        (&json!("a.png"), &json!(2))
+    );
+    let served = now["url"]
+        .as_str()
+        .unwrap()
+        .replace("http://localhost:3000", "");
+    let req = Request::builder().method("GET").uri(served);
+    let res = admin
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        bytes.as_ref(),
+        old.as_slice(),
+        "the old file is still served"
+    );
+    assert_eq!(files_kept(&pool).await, kept, "no new file is left behind");
 }

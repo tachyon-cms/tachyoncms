@@ -5,8 +5,9 @@ use tachyon_core::FieldError;
 use tachyon_db::DbError;
 use tachyon_db::documents::MISSING_LINK;
 
-/// What a publish whose `updatedAt` no longer matches the draft is told.
-const STALE: &str = "the draft changed since you read it";
+/// What a write whose `updatedAt` no longer matches the copy it writes is told: a publish's
+/// draft, or what a PATCH with `Tachyon-If-Updated-At` saves.
+const STALE: &str = "This document changed since you read it.";
 
 /// A write that met another's locks and was undone, which may safely run again.
 pub(crate) const TRY_AGAIN: &str =
@@ -63,7 +64,8 @@ pub enum ApiError {
         fields: Vec<String>,
         hidden: usize,
     },
-    /// A publish whose `updatedAt` no longer matches the draft.
+    /// A publish whose `updatedAt`, or a PATCH whose `Tachyon-If-Updated-At`, no longer
+    /// matches the copy it writes.
     Stale,
     /// A `skipUnchanged` update that would change nothing. Never sent: the update handler
     /// answers it with the stored copy.

@@ -202,7 +202,8 @@ pub async fn update(
         let stale = match stale_in(&mut tx, &c, c.id, copy, seen).await {
             // Never saved: no time the client saw can match, and the guard judges as below.
             Err(ApiError::NotFound) if guard.is_none() => return Err(ApiError::Stale),
-            stale => stale,
+            Err(ApiError::NotFound) => false,
+            stale => stale?,
         };
         let updated = documents::update_in(
             &mut tx,
@@ -214,7 +215,7 @@ pub async fn update(
             guard.as_ref(),
             |current| {
                 // Told only once the write's own checks pass, as for a collection.
-                if stale? {
+                if stale {
                     return Err(ApiError::Stale);
                 }
                 let (next, own) = apply(Some(current))?;
