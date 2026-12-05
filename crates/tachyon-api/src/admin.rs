@@ -1,6 +1,8 @@
 //! `/admin`: the admin app's files, with the app's own page for any path it routes itself.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::State;
@@ -38,13 +40,64 @@ impl Default for AdminFiles {
 #[derive(Default)]
 pub(crate) struct AdminState {
     pub files: AdminFiles,
+    /// Where the browser may load media from besides `'self'`: each storage's origins.
+    pub origins: BTreeSet<String>,
+    /// `index.html` split at each `<script`, or `None` when the admin isn't built.
+    pub index: Option<Vec<Vec<u8>>>,
+}
+
+impl AdminState {
+    pub fn new(files: AdminFiles, origins: BTreeSet<String>) -> Self {
+        let index = files.0("index.html").map(|f| split(&f.bytes));
+        Self {
+            files,
+            origins,
+            index,
+        }
+    }
+}
+
+/// D4's policy for every admin response, `nonce` allowing the page's own scripts.
+pub(crate) fn csp(nonce: &str, media: &BTreeSet<String>) -> String {
+    let media: String = media.iter().map(|o| format!(" {o}")).collect();
+    format!(
+        "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self'; \
+         style-src-attr 'unsafe-inline'; img-src 'self' data: blob:{media}; \
+         media-src 'self' blob:{media}; font-src 'self'; connect-src 'self'; \
+         manifest-src 'self'; form-action 'self'; frame-src 'none'; frame-ancestors 'none'; \
+         base-uri 'none'; object-src 'none'"
+    )
+}
+
+/// 16 random bytes, as session tokens are made, in standard base64.
+fn nonce() -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8; 16]>())
+}
+
+/// `index` cut just after each `<script`, so rejoining with a nonce attribute tags them all.
+fn split(index: &[u8]) -> Vec<Vec<u8>> {
+    const TAG: &[u8] = b"<script";
+    let mut parts = Vec::new();
+    let mut start = 0;
+    while let Some(at) = index[start..].windows(TAG.len()).position(|w| w == TAG) {
+        parts.push(index[start..start + at + TAG.len()].to_vec());
+        start += at + TAG.len();
+    }
+    parts.push(index[start..].to_vec());
+    parts
+}
+
+/// The split page rejoined with every `<script` as `<script nonce="{nonce}"`.
+fn with_nonce(parts: &[Vec<u8>], nonce: &str) -> Vec<u8> {
+    parts.join(format!(" nonce=\"{nonce}\"").as_bytes())
 }
 
 const PLACEHOLDER: &str = "The admin isn't in this build. Run npm --prefix admin ci && npm \
                            --prefix admin run build, then build tachyon again.";
 
 /// Outside the session layer: a broken cookie never turns one of these into a 401.
-pub(crate) fn routes() -> Router<AppState> {
+pub(crate) fn routes(admin: Arc<AdminState>) -> Router<AppState> {
     let to_admin = || async { Redirect::temporary("/admin/") };
     Router::new()
         .route("/", get(to_admin))
@@ -52,16 +105,54 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/admin/", get(serve))
         .route("/admin/{*path}", get(serve))
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
+        .layer(axum::middleware::map_response_with_state(admin, headers))
+}
+
+/// D4's headers, on every admin response. A response with its own policy keeps it.
+async fn headers(State(admin): State<Arc<AdminState>>, mut res: Response) -> Response {
+    let h = res.headers_mut();
+    if !h.contains_key(header::CONTENT_SECURITY_POLICY)
+        && let Ok(policy) = HeaderValue::from_str(&csp(&nonce(), &admin.origins))
+    {
+        h.insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
+    h.insert(
+        "cross-origin-opener-policy",
+        HeaderValue::from_static("same-origin-allow-popups"),
+    );
+    h.insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        "permissions-policy",
+        HeaderValue::from_static(
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()",
+        ),
+    );
+    res
 }
 
 async fn serve(State(state): State<AppState>, uri: Uri, headers: HeaderMap) -> Response {
     let files = state.admin.files.0;
-    let Some(index) = files("index.html") else {
+    // In debug the files are read from disk each time, so a rebuilt admin shows up.
+    let fresh;
+    let index = if cfg!(debug_assertions) {
+        fresh = files("index.html").map(|f| split(&f.bytes));
+        fresh.as_deref()
+    } else {
+        state.admin.index.as_deref()
+    };
+    let Some(index) = index else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [
                 (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
                 (header::CACHE_CONTROL, "no-store"),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+                ),
             ],
             PLACEHOLDER,
         )
@@ -70,7 +161,7 @@ async fn serve(State(state): State<AppState>, uri: Uri, headers: HeaderMap) -> R
     // The raw path, decoded once here, so `%2e%2e` is caught like `..`.
     let raw = uri.path().strip_prefix("/admin/").unwrap_or_default();
     if raw.is_empty() {
-        return page(index);
+        return page(index, &state.admin.origins);
     }
     let Some(path) = safe_path(raw) else {
         return ApiError::NotFound.into_response();
@@ -80,19 +171,21 @@ async fn serve(State(state): State<AppState>, uri: Uri, headers: HeaderMap) -> R
     match files(&path).filter(|_| !sibling && path != "index.html") {
         Some(file) => asset(files, &path, file, &headers),
         None if path.starts_with("_app/") => ApiError::NotFound.into_response(),
-        None => page(index),
+        None => page(index, &state.admin.origins),
     }
 }
 
 /// `index.html`, for `/admin/` and every path the app routes itself. Never precompressed,
-/// and never stored, since each copy will carry its own nonce.
-fn page(index: AdminFile) -> Response {
+/// and never stored, since each copy carries its own nonce.
+fn page(index: &[Vec<u8>], media: &BTreeSet<String>) -> Response {
+    let nonce = nonce();
     (
         [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::CONTENT_SECURITY_POLICY, csp(&nonce, media)),
         ],
-        index.bytes,
+        with_nonce(index, &nonce),
     )
         .into_response()
 }
@@ -253,6 +346,18 @@ mod tests {
         ] {
             assert_eq!(safe_path(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn every_script_tag_gets_the_nonce() {
+        let tag = |page: &str| String::from_utf8(with_nonce(&split(page.as_bytes()), "n")).unwrap();
+        assert_eq!(tag("<p>no scripts</p>"), "<p>no scripts</p>");
+        assert_eq!(tag(""), "");
+        assert_eq!(
+            tag("<script><script>x</script>"),
+            "<script nonce=\"n\"><script nonce=\"n\">x</script>"
+        );
+        assert_eq!(tag("a<script"), "a<script nonce=\"n\"");
     }
 
     #[test]

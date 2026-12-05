@@ -1,13 +1,16 @@
 //! `/admin`: the redirects, the app's files, its fallback, cache classes and encodings.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use sqlx::PgPool;
-use tachyon_api::{AdminFile, AdminFiles, Options};
+use tachyon_api::{AdminFile, AdminFiles, Options, UploadsConfig};
+use tachyon_media::storage::{Adapter, Storage, StorageConfig, Storages};
 use tower::ServiceExt;
 
 const INDEX: &[u8] = b"<!doctype html><script>boot()</script><script type=\"module\" src=\"/admin/_app/immutable/a.js\"></script>";
@@ -120,7 +123,12 @@ async fn a_deep_link_gets_index_html_200(pool: PgPool) {
         assert_eq!(header(&res, "content-type"), "text/html; charset=utf-8");
         assert_eq!(header(&res, "cache-control"), "no-store");
         assert_eq!(header(&res, "content-encoding"), "");
-        assert_eq!(res.body, INDEX);
+        let nonce = nonce_of(&res);
+        let body = std::str::from_utf8(&res.body).unwrap();
+        assert_eq!(
+            body.replace(&format!(" nonce=\"{nonce}\""), ""),
+            std::str::from_utf8(INDEX).unwrap()
+        );
         // The security headers still apply.
         assert_eq!(header(&res, "x-content-type-options"), "nosniff");
         assert!(!header(&res, "x-request-id").is_empty());
@@ -279,4 +287,164 @@ async fn a_post_to_the_admin_is_405(pool: PgPool) {
         assert_eq!(res.status, 405, "{uri}");
         assert_eq!(header(&res, "content-type"), "application/problem+json");
     }
+}
+
+fn csp(res: &Res) -> &str {
+    header(res, "content-security-policy")
+}
+
+/// The policy's `name` directive, its values space-joined.
+fn directive<'a>(res: &'a Res, name: &str) -> &'a str {
+    csp(res)
+        .split("; ")
+        .find_map(|d| d.strip_prefix(name)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("no {name} in {}", csp(res)))
+}
+
+fn nonce_of(res: &Res) -> &str {
+    directive(res, "script-src")
+        .strip_prefix("'self' 'nonce-")
+        .and_then(|n| n.strip_suffix('\''))
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_nonce_differs_per_response_and_matches_every_script(pool: PgPool) {
+    let app = app(pool).await;
+    let mut nonces = Vec::new();
+    for _ in 0..2 {
+        let res = get(&app, "/admin/", &[]).await;
+        let nonce = nonce_of(&res).to_owned();
+        let body = std::str::from_utf8(&res.body).unwrap();
+        assert_eq!(body.matches("<script").count(), 2);
+        assert_eq!(
+            body.matches(&format!("<script nonce=\"{nonce}\"")).count(),
+            2
+        );
+        nonces.push(nonce);
+    }
+    assert_ne!(nonces[0], nonces[1]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn styles_are_self_with_attributes_allowed(pool: PgPool) {
+    let app = app(pool).await;
+    let res = get(&app, "/admin/", &[]).await;
+    assert!(
+        csp(&res).contains("style-src 'self'; style-src-attr 'unsafe-inline'"),
+        "{}",
+        csp(&res)
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn media_origins_are_exactly_the_storages(pool: PgPool) {
+    let root = tempfile::tempdir().unwrap();
+    let mut local = StorageConfig::local(root.path());
+    local.public_url = Some("https://files.example.com/media/".parse().unwrap());
+    let s3 = StorageConfig {
+        adapter: Adapter::S3 {
+            bucket: "b".into(),
+            endpoint: None,
+            region: Some("eu-west-2".into()),
+        },
+        ..StorageConfig::local("unused")
+    };
+    // Throwaway keys: nothing here reaches the network.
+    let keys = |var: &str| {
+        let var = var.to_ascii_lowercase();
+        (var.ends_with("access_key_id") || var.ends_with("secret_access_key"))
+            .then(|| "fake".to_owned())
+    };
+    let storages = Storages(HashMap::from([
+        (
+            "default".to_owned(),
+            Arc::new(Storage::open("default", &local).unwrap()),
+        ),
+        (
+            "s3".to_owned(),
+            Arc::new(Storage::open_with("s3", &s3, keys).unwrap()),
+        ),
+    ]));
+    let options = Options {
+        admin: AdminFiles(fixture),
+        uploads: UploadsConfig {
+            storages: Arc::new(storages),
+            ..UploadsConfig::default()
+        },
+        ..Options::default()
+    };
+    let app = tachyon_api::router_with(pool, options).await.unwrap();
+    let res = get(&app, "/admin/", &[]).await;
+    let origins = "https://b.s3.eu-west-2.amazonaws.com https://files.example.com \
+                   https://s3.eu-west-2.amazonaws.com";
+    assert_eq!(
+        directive(&res, "img-src"),
+        format!("'self' data: blob: {origins}")
+    );
+    assert_eq!(
+        directive(&res, "media-src"),
+        format!("'self' blob: {origins}")
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn coop_allows_popups_and_is_never_same_origin(pool: PgPool) {
+    let app = app(pool).await;
+    for uri in [
+        "/admin/",
+        "/admin/robots.txt",
+        "/admin/_app/immutable/gone.js",
+    ] {
+        let res = get(&app, uri, &[]).await;
+        // Live preview's opener has to survive the hop to the site (D7.5).
+        assert_eq!(
+            header(&res, "cross-origin-opener-policy"),
+            "same-origin-allow-popups",
+            "{uri}"
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn corp_permissions_and_frame_headers(pool: PgPool) {
+    let app = app(pool.clone()).await;
+    for uri in [
+        "/admin/",
+        "/admin/collections",
+        "/admin/robots.txt",
+        "/admin/_app/immutable/a.js",
+        "/admin/_app/immutable/gone.js",
+    ] {
+        let res = get(&app, uri, &[]).await;
+        assert_eq!(
+            header(&res, "cross-origin-resource-policy"),
+            "same-origin",
+            "{uri}"
+        );
+        assert_eq!(
+            header(&res, "permissions-policy"),
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()",
+            "{uri}"
+        );
+        assert_eq!(header(&res, "x-frame-options"), "DENY", "{uri}");
+        assert_eq!(directive(&res, "frame-ancestors"), "'none'", "{uri}");
+        assert_eq!(directive(&res, "default-src"), "'none'", "{uri}");
+    }
+    let unbuilt = app_with(pool, unbuilt).await;
+    let res = get(&unbuilt, "/admin/", &[]).await;
+    assert_eq!(
+        csp(&res),
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+    );
+    assert_eq!(header(&res, "cross-origin-resource-policy"), "same-origin");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn api_responses_carry_no_csp(pool: PgPool) {
+    let app = app(pool).await;
+    let res = get(&app, "/api/access", &[]).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(csp(&res), "");
+    assert_eq!(header(&res, "cross-origin-opener-policy"), "");
 }

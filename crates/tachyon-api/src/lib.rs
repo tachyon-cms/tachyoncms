@@ -366,6 +366,8 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         )
         .merge(auth::routes())
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed });
+    // Fixed at startup, as the storages are.
+    let origins = options.uploads.storages.browser_origins();
     let state = AppState {
         pool,
         schemas,
@@ -378,9 +380,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         media: Arc::new(options.uploads),
         live_preview: Arc::new(options.live_preview),
         allow_id_on_create: options.allow_id_on_create,
-        admin: Arc::new(admin::AdminState {
-            files: options.admin,
-        }),
+        admin: Arc::new(admin::AdminState::new(options.admin, origins)),
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -396,7 +396,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         ))
         // After `resolve`, so admin files skip the session; before `layers`, so they still
         // get the request ID and security headers.
-        .merge(admin::routes());
+        .merge(admin::routes(state.admin.clone()));
     jobs::spawn_workers(state.clone(), &options.jobs);
     // Over https, browsers keep to https from then on.
     let hsts = state.auth.config.public_url.starts_with("https://");
