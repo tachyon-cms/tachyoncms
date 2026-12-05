@@ -102,7 +102,7 @@ impl PartialEq for CollectionSchema {
 /// where it shows one on the site. Each `url` is a path such as `/blog/{slug}`, joined to
 /// `[live_preview] site_url` from the server's config, so one schema serves every
 /// environment. None of it changes what the API does.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectionAdmin {
     /// The page a "Preview" button opens.
@@ -151,7 +151,7 @@ pub struct Pagination {
 }
 
 /// What `admin.defaultColumns` may name besides the fields: what every document has.
-const DOCUMENT_COLUMNS: &[&str] = &["id", "createdAt", "updatedAt", "status"];
+pub(crate) const DOCUMENT_COLUMNS: &[&str] = &["id", "createdAt", "updatedAt", "status"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1014,6 +1014,29 @@ fn flatten(fields: &[Field]) -> Vec<Field> {
 /// Drops keys that hold their default from a serialized field list: `null`, `false`, an
 /// empty `name`, admin options left as they were. `default` values and options are data,
 /// so they're kept whole.
+/// Built-in fields (see `CollectionSchema::data_only`) as a schema's JSON has fields, each
+/// marked `builtin`, and `computed` when the server fills it on read, which `serde` skips.
+pub fn built_in_fields_json(fields: &[Field]) -> Value {
+    fn mark(fields: &[Field], json: &mut Value) {
+        let Value::Array(json) = json else { return };
+        for (f, v) in fields.iter().zip(json) {
+            v["builtin"] = Value::Bool(true);
+            if f.computed {
+                v["computed"] = Value::Bool(true);
+            }
+            if let FieldKind::Group { fields } | FieldKind::Array { fields, .. } = &f.kind
+                && let Some(inner) = v.get_mut("fields")
+            {
+                mark(fields, inner);
+            }
+        }
+    }
+    let mut json = serde_json::to_value(fields).expect("fields always serialize");
+    compact_fields(&mut json);
+    mark(fields, &mut json);
+    json
+}
+
 fn compact_fields(fields: &mut Value) {
     let Value::Array(fields) = fields else { return };
     for field in fields {
@@ -1810,6 +1833,18 @@ impl CollectionSchema {
         })
     }
 
+    /// The fields only `data()` has, such as an upload's built-ins and `folder`: worked out
+    /// from the options on read, never stored.
+    pub fn data_only(&self) -> Vec<Field> {
+        let own = data_fields(&self.fields);
+        let own = |name: &str| own.iter().any(|f| f.name == name);
+        self.data()
+            .iter()
+            .filter(|f| !own(&f.name))
+            .cloned()
+            .collect()
+    }
+
     /// This schema with other fields, such as only those a caller may read.
     pub fn with_fields(&self, fields: Vec<Field>) -> Self {
         Self {
@@ -2600,10 +2635,15 @@ impl CollectionSchema {
     /// Points `useAsTitle`, `defaultColumns` and `listSearchableFields` at top-level
     /// fields' new names, so a rename doesn't leave them naming a field that's gone.
     pub fn rename_admin_names(&mut self, renames: &crate::diff::Renames) {
+        // Only names this schema lacks: one it has was written for it already, which a
+        // swap would otherwise flip back.
+        let have: HashSet<String> = self.data().iter().map(|f| f.name.clone()).collect();
         let Some(admin) = &mut self.admin else { return };
         // Nested paths have a `.`, which no name these keys hold has.
         let rename = |name: &mut String| {
-            if let Some(to) = renames.get(name.as_str()) {
+            if !have.contains(name.as_str())
+                && let Some(to) = renames.get(name.as_str())
+            {
                 name.clone_from(to);
             }
         };
@@ -6606,10 +6646,13 @@ mod tests {
 
     #[test]
     fn renames_follow_into_admin_names() {
-        let mut s = posts_with(json!({
+        // The new schema, whose admin keys still name the old field.
+        let mut s = schema(json!({"slug": "posts", "fields": [
+            {"name": "headline", "type": "text"}, {"name": "count", "type": "number"},
+        ], "admin": {
             "useAsTitle": "title", "defaultColumns": ["title", "count"],
             "listSearchableFields": ["title"],
-        }));
+        }}));
         let renames: crate::diff::Renames = [
             ("title".to_owned(), "headline".to_owned()),
             ("seo.title".to_owned(), "metaTitle".to_owned()),
@@ -6620,6 +6663,23 @@ mod tests {
         assert_eq!(admin.use_as_title.as_deref(), Some("headline"));
         assert_eq!(admin.default_columns.unwrap(), ["headline", "count"]);
         assert_eq!(admin.list_searchable_fields.unwrap(), ["headline"]);
+    }
+
+    #[test]
+    fn a_swap_named_as_saved_isnt_flipped_back() {
+        let admin = json!({
+            "useAsTitle": "b", "defaultColumns": ["b", "a"], "listSearchableFields": ["a"],
+        });
+        let mut s = schema(json!({"slug": "posts", "admin": admin, "fields": [
+            {"name": "a", "type": "text"}, {"name": "b", "type": "text"},
+        ]}));
+        let renames: crate::diff::Renames = [
+            ("a".to_owned(), "b".to_owned()),
+            ("b".to_owned(), "a".to_owned()),
+        ]
+        .into();
+        s.rename_admin_names(&renames);
+        assert_eq!(s.to_compact_json()["admin"], admin);
     }
 
     #[test]
