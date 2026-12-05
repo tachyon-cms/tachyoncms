@@ -57,6 +57,34 @@ test("what was typed while the create was on its way is patched onto the new id"
   expect(form.dirty).toBe(false);
 });
 
+test("a refused follow-up patch hands what was typed to the new screen", async () => {
+  const form = createForm(entry, null, "create");
+  form.values.title = "Hello";
+  let answer: (r: Response) => void = () => {};
+  fetchMock.mockReturnValueOnce(new Promise<Response>((r) => (answer = r)));
+  fetchMock.mockResolvedValueOnce(
+    new Response(JSON.stringify({ title: "Unprocessable", errors: [{ path: "title", message: "is too dull" }], requestId: "r1" }), {
+      status: 422,
+      headers: { "content-type": "application/problem+json" },
+    }),
+  );
+  const saving = save(form, { slug: "pages", draft: false });
+  form.values.title = "Hello again";
+  answer(json(201, { id: ID, title: "Hello", updatedAt: "2026-12-05T10:00:00.000Z" }));
+  await saving;
+  expect(goto).toHaveBeenCalledWith(`/admin/collections/pages/${ID}/`, {
+    replace: true,
+    state: {
+      created: true,
+      unsaved: {
+        values: expect.objectContaining({ title: "Hello again" }),
+        updatedAt: "2026-12-05T10:00:00.000Z",
+        error: expect.objectContaining({ status: 422, errors: [{ path: "title", message: "is too dull" }], requestId: "r1" }),
+      },
+    },
+  });
+});
+
 test("PATCH carries Tachyon-If-Updated-At and takes the answer's updatedAt", async () => {
   const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit");
   form.values.title = "New";

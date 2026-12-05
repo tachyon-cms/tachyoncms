@@ -242,4 +242,43 @@ test.describe("publish box", { tag: "@cross" }, () => {
     expect(box!.y + box!.height).toBeLessThanOrEqual(first!.y);
     expect(side!.y).toBeGreaterThan(first!.y);
   });
+
+  test("a refused patch after Create opens the new document with the typing kept", async ({ page, admin }) => {
+    const name = uniqueTitle("Refused");
+    await signIn(page, "editor");
+    await page.goto("/admin/collections/pages/new/");
+    let release = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    await page.route("**/api/pages", async (route) => {
+      if (route.request().method() === "POST") await held;
+      await route.continue();
+    });
+    await page.route("**/api/pages/*", (route) =>
+      route.request().method() === "PATCH"
+        ? route.fulfill({
+            status: 422,
+            contentType: "application/problem+json",
+            body: JSON.stringify({ title: "Unprocessable", errors: [{ path: "title", message: "is too dull" }] }),
+          })
+        : route.continue(),
+    );
+    await title(page).fill(name);
+    const posted = page.waitForRequest((r) => r.method() === "POST" && new URL(r.url()).pathname === "/api/pages");
+    await page.getByRole("button", { name: "Create" }).click();
+    await posted;
+    await title(page).fill(`${name} dull`);
+    release();
+
+    await expect(page).toHaveURL(/\/admin\/collections\/pages\/[0-9a-f-]{36}\/$/);
+    await expect(title(page)).toHaveValue(`${name} dull`);
+    const summary = page.locator(".summary");
+    await expect(summary).toBeFocused();
+    await summary.getByRole("link", { name: "Title: is too dull" }).click();
+    await expect(title(page)).toBeFocused();
+    await expect(page.getByRole("button", { name: "Save" })).toBeEnabled();
+    const found = (await (await admin.get("/api/pages", { params: { "where[title][like]": name } })).json()) as {
+      docs: { title: string }[];
+    };
+    expect(found.docs.map((d) => d.title)).toEqual([name]);
+  });
 });

@@ -10,6 +10,13 @@ declare global {
     interface PageState {
       trashed?: { slug: string; id: string; title: string };
       created?: boolean;
+      // What was typed during Create that the follow-up save didn't store, with that save's
+      // error and the `updatedAt` it was sent on; the new screen puts it back after its load.
+      unsaved?: {
+        values: Record<string, unknown>;
+        updatedAt: string | null;
+        error: Pick<import("#lib/api/errors.ts").ApiError, "status" | "title" | "detail" | "code" | "errors" | "requestId">;
+      };
     }
   }
 }

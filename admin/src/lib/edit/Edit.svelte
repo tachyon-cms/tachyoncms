@@ -5,7 +5,7 @@
   import { page } from "$app/state";
   import { ApiError } from "#lib/api/errors.ts";
   import PublishBox from "#lib/edit/PublishBox.svelte";
-  import { type DocAccess, loadDocument, save as saveForm } from "#lib/edit/save.ts";
+  import { type DocAccess, loadDocument, save as saveForm, type Unsaved } from "#lib/edit/save.ts";
   import { failuresOf } from "#lib/fields/invalid.svelte.ts";
   import Fields from "#lib/fields/Fields.svelte";
   import { isLayout, prune, splitSidebar, whereConditionsHold } from "#lib/fields/layout.ts";
@@ -76,15 +76,15 @@
     fieldErrors.clear();
     if (!e) return;
     const start = (doc: Obj | null, a: DocAccess) => {
+      const created = m === "edit" && page.state.created;
+      // Typing the create screen couldn't store: put back over what was loaded, on the
+      // `updatedAt` it was sent with.
+      const left = created ? page.state.unsaved : undefined;
       access = a;
-      form = createForm(e, doc, m, a.fields);
+      form = createForm(e, left && doc ? { ...doc, updatedAt: left.updatedAt } : doc, m, a.fields);
+      if (left) form.values = structuredClone(left.values);
       Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields });
-      // Just made on the create screen, which this one replaced: say so, and start focus here
-      // rather than on the page itself.
-      if (m === "edit" && page.state.created) {
-        status = t("edit.saved");
-        void tick().then(() => title?.focus());
-      }
+      if (created) void arrived(left);
     };
     if (m === "create") {
       // Nothing is stored yet for a document's own answer to judge.
@@ -118,6 +118,35 @@
   context.edited = (path) => {
     for (const k of fieldErrors.keys()) if (k === path || k.startsWith(`${path}.`)) fieldErrors.delete(k);
   };
+
+  /** Just made on the create screen, which this one replaced. Says so and starts focus here,
+   * rather than on the page itself; or shows why what was typed meanwhile wasn't saved. */
+  async function arrived(left: Unsaved) {
+    // Taken off the history entry, so Back to it later doesn't repeat it. Not a leaving.
+    leaving = true;
+    try {
+      // eslint-disable-next-line svelte/no-navigation-without-resolve
+      await goto(page.url.href, { shallow: true, replace: true, state: {} });
+    } finally {
+      leaving = false;
+    }
+    if (left) {
+      await refused(new ApiError(left.error));
+      // The summary took focus when there is one.
+      if (!failures.length) title?.focus();
+      return;
+    }
+    status = t("edit.saved");
+    await tick();
+    title?.focus();
+  }
+
+  /** A save the server refused or never answered: what it said, and each field it named. */
+  async function refused(err: unknown) {
+    problem = err instanceof ApiError && err.status === 0 ? { text: t("save.failed") } : errorText(err);
+    await tick();
+    if (err instanceof ApiError && err.errors.length) await showErrors(err.errors);
+  }
 
   /** Shows `errors` on the form (D13): each on its field, what holds it opened, all listed in the
    * summary, which takes focus. Entries an editor couldn't read are its own to show. */
@@ -176,8 +205,7 @@
       await saveForm(form, { slug, id: mode === "edit" ? id : undefined, draft: drafts });
       if (mode === "edit") status = t("edit.saved");
     } catch (err) {
-      problem = err instanceof ApiError && err.status === 0 ? { text: t("save.failed") } : errorText(err);
-      if (err instanceof ApiError && err.errors.length) await showErrors(err.errors);
+      await refused(err);
     } finally {
       saving = false;
     }
