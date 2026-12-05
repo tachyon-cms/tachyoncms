@@ -19,8 +19,8 @@ pub use schema::{
     Admin, Autosave, BlockDef, BlockSource, Breakpoint, CollectionAdmin, CollectionKind,
     CollectionSchema, Condition, ConditionTest, Drafts, FOLDERS, Field, FieldKind,
     LIVE_PREVIEW_TOKEN, Labels, LivePreview, Position, RelationTo, SchemaError, SelectOption, Tab,
-    Versions, built_in_fields_json, check_breakpoints, check_preview_url, check_upload_referrers,
-    data_fields, explain_parse_error,
+    Versions, built_in_fields_json, check_breakpoints, check_preview_url, check_status_referrers,
+    check_upload_referrers, data_fields, explain_parse_error,
 };
 pub use validate::{
     FieldError, RelationRef, adopt_ids, defaults, is_email, is_slug, map_relations, merged,

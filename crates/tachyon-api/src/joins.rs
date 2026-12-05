@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use tachyon_core::CollectionKind;
 use tachyon_core::joins::{JoinField, on_pattern};
-use tachyon_core::query::{Filter, parse_filter_with, parse_sort};
+use tachyon_core::query::{Filter, check_status, parse_filter_with, parse_sort};
 use tachyon_core::select::{Select, project};
 use tachyon_db::collections::Collection;
 use tachyon_db::query::{self, JoinQuery, Readable};
@@ -79,7 +79,16 @@ fn plan(state: &AppState, access: &Access, j: &JoinField, req: &mut JoinRequest)
             // The schema's author wrote it, like an access rule, so it reads past the caller's rights.
             Some(
                 parse_filter_with(target.schema.data(), &Value::Object(w.clone()), &lookup)
-                    .ok()?
+                    .ok()
+                    // Refused at save; one stored another way, or whose target has since
+                    // dropped drafts, joins nothing.
+                    .filter(|f| match check_status(f, &target.schema) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            tracing::warn!("the join `{}` joins nothing: {e}", j.path);
+                            false
+                        }
+                    })?
                     .unguarded(),
             )
         }

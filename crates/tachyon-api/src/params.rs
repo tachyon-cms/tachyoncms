@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value};
-use tachyon_core::query::{Cursor, Filter, Sort, parse_filter_with, parse_query, parse_sort};
+use tachyon_core::query::{
+    Cursor, Filter, Sort, check_status, parse_filter_with, parse_query, parse_sort,
+};
 use tachyon_core::schema::NEAR_IN_JOIN;
 use tachyon_core::select::{Select, parse_select};
 use tachyon_core::{CollectionKind, Field};
@@ -450,6 +452,11 @@ fn joins(params: &Map<String, Value>, c: &Collection, access: &Access) -> Result
                     if filter.near().is_some() {
                         return Err(bad(format!("{param}: {NEAR_IN_JOIN}")));
                     }
+                    // A target the caller can't see stays unnamed; its join comes back empty.
+                    if let Some(t) = &target {
+                        check_status(&filter, &t.schema)
+                            .map_err(|m| bad(format!("{param}: {m}")))?;
+                    }
                     req.filter = Some(access.guard(filter));
                 }
                 _ => {
@@ -550,8 +557,11 @@ fn list_params_of(
             parse_filter_with(&visible, w, &|slug: &str| access.lookup(slug))
                 .map_err(|e| bad(e.to_string()))
         })
-        .transpose()?
-        .map(|f| access.guard(f));
+        .transpose()?;
+    if let Some(f) = &filter {
+        check_status(f, &c.schema).map_err(bad)?;
+    }
+    let filter = filter.map(|f| access.guard(f));
     let (sort, oldest_first) = match single(&params, "sort")? {
         Some("deletedAt") if trash => (None, true),
         Some("-deletedAt") if trash => (None, false),

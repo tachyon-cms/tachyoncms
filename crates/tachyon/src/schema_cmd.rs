@@ -265,6 +265,7 @@ pub async fn run(
     };
     for s in &wanted {
         tachyon_core::check_upload_referrers(s, &world)?;
+        tachyon_core::check_status_referrers(s, &world)?;
     }
     for s in &world {
         // `check_users_schema` here too for a `users` the file creates, which skips the
