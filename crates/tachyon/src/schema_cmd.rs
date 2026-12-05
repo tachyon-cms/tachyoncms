@@ -39,7 +39,12 @@ pub fn parse_renames(args: &[String]) -> anyhow::Result<BTreeMap<String, Renames
     Ok(out)
 }
 
-fn parse_bundle(text: &str) -> anyhow::Result<Vec<CollectionSchema>> {
+/// The file's schemas, each checked, its admin options following `renames` first (see
+/// `CollectionSchema::rename_admin_names`).
+fn parse_bundle(
+    text: &str,
+    renames: &BTreeMap<String, Renames>,
+) -> anyhow::Result<Vec<CollectionSchema>> {
     let bundle: Value = serde_json::from_str(text).context("the schema file isn't valid JSON")?;
     let items = bundle
         .get("collections")
@@ -59,11 +64,14 @@ fn parse_bundle(text: &str) -> anyhow::Result<Vec<CollectionSchema>> {
         .map(|item| {
             let slug = item.get("slug").and_then(Value::as_str).unwrap_or("?");
             CollectionSchema::check_option_types(item).with_context(|| slug.to_owned())?;
-            let schema = CollectionSchema::deserialize(item)
+            let mut schema = CollectionSchema::deserialize(item)
                 .map_err(|e| anyhow!("{slug}: {}", explain_parse_error(item, &e)))?;
             schema
                 .reject_unknown_options(item)
                 .with_context(|| slug.to_owned())?;
+            if let Some(r) = renames.get(slug) {
+                schema.rename_admin_names(r);
+            }
             // One naming shared blocks is checked once they're in place, in `run`, and the
             // folders once it's known whether they're the system's.
             if schema.block_refs().is_empty() && schema.slug != FOLDERS {
@@ -159,7 +167,7 @@ pub async fn run(
     renames: &BTreeMap<String, Renames>,
     apply: Option<bool>,
 ) -> anyhow::Result<String> {
-    let wanted = parse_bundle(text)?;
+    let wanted = parse_bundle(text, renames)?;
     let stored = collections::list(pool).await?;
     let built_in = stored.iter().find(|c| c.is_folders());
     // The file's `folders` is the owner's own, for which unused built-in folders give way,
@@ -412,6 +420,60 @@ mod tests {
             .await
             .unwrap();
         assert!(out.contains("= posts unchanged"), "{out}");
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn admin_options_round_trip_through_the_cli(pool: PgPool) {
+        let posts = json!({"slug": "posts", "kind": "collection",
+            "labels": {"singular": "Post", "plural": "Posts"},
+            "admin": {
+                "useAsTitle": "title", "defaultColumns": ["title", "updatedAt"],
+                "listSearchableFields": ["title"], "group": "Content",
+                "description": "Articles", "hidden": true, "hideAPIURL": true,
+                "pagination": {"defaultLimit": 20, "limits": [10, 20]},
+            },
+            "fields": [{"name": "title", "type": "text"}]});
+        let file = json!({"collections": [posts]}).to_string();
+        run(&pool, &limits(), &file, &BTreeMap::new(), Some(false))
+            .await
+            .unwrap();
+        let exported: Value = serde_json::from_str(&export(&pool).await.unwrap()).unwrap();
+        let found = exported["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["slug"] == "posts");
+        assert_eq!(found, Some(&posts), "{exported}");
+        // What the schema list works out on read is never written to a file.
+        let text = exported.to_string();
+        assert!(
+            !text.contains("dataOnly") && !text.contains("builtin"),
+            "{text}"
+        );
+        let out = run(&pool, &limits(), &text, &BTreeMap::new(), Some(false))
+            .await
+            .unwrap();
+        assert!(out.contains("= posts unchanged"), "{out}");
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_cli_rename_updates_use_as_title(pool: PgPool) {
+        collections::create(&pool, &posts(json!([{"name": "title", "type": "text"}])))
+            .await
+            .unwrap();
+        // The file still names `title` in its admin keys; the rename carries them across.
+        let file = json!({"collections": [{"slug": "posts",
+            "admin": {"useAsTitle": "title", "listSearchableFields": ["title"]},
+            "fields": [{"name": "headline", "type": "text"}]}]})
+        .to_string();
+        let renames = parse_renames(&["posts:title=headline".into()]).unwrap();
+        run(&pool, &limits(), &file, &renames, Some(false))
+            .await
+            .unwrap();
+        let stored = collections::get_by_slug(&pool, "posts").await.unwrap();
+        let admin = stored.schema.0.admin.unwrap();
+        assert_eq!(admin.use_as_title.as_deref(), Some("headline"));
+        assert_eq!(admin.list_searchable_fields.unwrap(), ["headline"]);
     }
 
     /// A file can turn folders on before any server has made the folders collection, and
@@ -729,7 +791,7 @@ mod tests {
     fn the_access_slug_is_reserved() {
         for kind in ["collection", "global"] {
             let file = json!({"collections": [{"slug": "access", "kind": kind, "fields": []}]});
-            let err = parse_bundle(&file.to_string()).unwrap_err();
+            let err = parse_bundle(&file.to_string(), &BTreeMap::new()).unwrap_err();
             assert_eq!(
                 format!("{err:#}"),
                 "access: collection slug `access` is reserved"

@@ -987,9 +987,10 @@ pub fn readable_schema(schema: &CollectionSchema, caller: &Caller) -> Collection
 /// Access rules go, which would say what's hidden and from whom; so do a link's targets
 /// they can't read (the link itself when none is left), a join of a collection or through
 /// a field they can't read, and a virtual field reaching anything they can't. A join's
-/// `where` and `defaultSort`, a link's `filterOptions`, `defaultPopulate`, `url` and `admin`
-/// always go, being filters and templates that may name anything; a slug's `from` and a
-/// condition go unless what they name is readable.
+/// `where` and `defaultSort`, a link's `filterOptions`, `defaultPopulate`, `url` and the
+/// admin's preview pages always go, being filters and templates that may name anything; a
+/// slug's `from`, a condition and the admin's title, columns and search fields go unless
+/// what they name is readable.
 pub fn shown_schema(
     schema: &CollectionSchema,
     caller: &Caller,
@@ -1007,7 +1008,29 @@ pub fn shown_schema(
     shown.access = None;
     shown.default_populate = None;
     shown.url = None;
-    shown.admin = None;
+    shown.admin = schema.admin.clone().map(|mut a| {
+        // Read in `root`, and still in what's shown, which drops virtuals that can't reach.
+        let readable =
+            |name: &str| path_exists(&root, name) && shown.data().iter().any(|f| f.name == name);
+        let keep = |names: &mut Option<Vec<String>>, also: &[&str]| {
+            if let Some(list) = names {
+                list.retain(|n| also.contains(&n.as_str()) || readable(n));
+                if list.is_empty() {
+                    *names = None;
+                }
+            }
+        };
+        a.preview = None;
+        a.live_preview = None;
+        a.use_as_title = a.use_as_title.filter(|n| readable(n));
+        keep(&mut a.default_columns, crate::schema::DOCUMENT_COLUMNS);
+        keep(&mut a.list_searchable_fields, &[]);
+        a
+    });
+    // One left with nothing in it says no more than none.
+    if shown.admin == Some(crate::schema::CollectionAdmin::default()) {
+        shown.admin = None;
+    }
     if let Some(u) = &mut shown.upload {
         // The filename index names fields, which may be hidden; the hosts a pasted URL may
         // come from can be internal ones. Whether pasting is on is all the admin needs.
@@ -1022,6 +1045,14 @@ pub fn shown_schema(
         }
     }
     shown
+}
+
+/// `schema.data_only()` as `shown_schema` shows fields: those the caller can read, without
+/// access rules.
+pub fn shown_data_only(schema: &CollectionSchema, caller: &Caller, lookup: Lookup) -> Vec<Field> {
+    let root = readable_fields(schema.data(), caller);
+    let readable = |slug: &str| slug == schema.slug || lookup(slug).is_some();
+    shown_fields(&schema.data_only(), &root, caller, lookup, &readable)
 }
 
 fn shown_fields(

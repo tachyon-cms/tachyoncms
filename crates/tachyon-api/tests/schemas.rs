@@ -3,6 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::send;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -197,4 +198,294 @@ async fn published_at_is_reserved_only_where_drafts_are_on(pool: PgPool) {
         res.json["errors"][0]["message"],
         "field name `publishedAt` is reserved"
     );
+}
+
+/// `body` sent as JSON, answering 2xx.
+async fn ok(app: &axum::Router, method: &str, uri: &str, body: Value) -> Value {
+    let body = (!body.is_null()).then(|| body.to_string());
+    let res = send(app, method, uri, body.as_deref()).await;
+    assert!(res.status.is_success(), "{method} {uri}: {}", res.json);
+    res.json
+}
+
+/// A collection's entry in the schema list.
+async fn entry(app: &axum::Router, slug: &str) -> Value {
+    let list = ok(app, "GET", "/api/admin/collections", Value::Null).await;
+    let found = list["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["schema"]["slug"] == slug);
+    found
+        .cloned()
+        .unwrap_or_else(|| panic!("no {slug} in {list}"))
+}
+
+/// Posts with labels and every admin option, as an export writes it.
+fn posts_with_every_key() -> Value {
+    json!({"slug": "posts", "kind": "collection",
+        "labels": {"singular": "Post", "plural": "Posts"},
+        "admin": {
+            "useAsTitle": "title", "defaultColumns": ["title", "summary", "updatedAt"],
+            "listSearchableFields": ["title", "summary"], "group": "Content",
+            "description": "Articles for the blog", "hidden": true, "hideAPIURL": true,
+            "pagination": {"defaultLimit": 20, "limits": [10, 20, 50]},
+        },
+        "fields": [{"name": "title", "type": "text"}, {"name": "summary", "type": "textarea"}]})
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn admin_options_survive_export_and_apply(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let posts = posts_with_every_key();
+    ok(&app, "POST", "/api/admin/collections", posts.clone()).await;
+    let read = entry(&app, "posts").await;
+    assert_eq!(read["schema"], posts);
+    // Sent back unchanged, it's no change.
+    let res = ok(
+        &app,
+        "PUT",
+        "/api/admin/collections/posts",
+        json!({"schema": read["schema"]}),
+    )
+    .await;
+    assert_eq!(res["collection"]["schemaVersion"], 1, "{res}");
+    assert_eq!(entry(&app, "posts").await["schema"], posts);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_reader_doesnt_see_hidden_names_in_admin_keys(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let mut posts = posts_with_every_key();
+    posts["fields"][0]["access"] = json!({"read": {"role": ["admin"]}});
+    posts["admin"]["defaultColumns"] = json!(["title", "summary", "id"]);
+    posts["admin"]["preview"] = json!({"url": "/posts/{title}"});
+    ok(&app, "POST", "/api/admin/collections", posts.clone()).await;
+    assert_eq!(
+        entry(&app, "posts").await["schema"]["admin"],
+        posts["admin"]
+    );
+
+    let editor = common::app_as(&pool, "e@example.com", "editor").await;
+    let shown = entry(&editor, "posts").await;
+    assert_eq!(
+        shown["schema"]["admin"],
+        json!({
+            "defaultColumns": ["summary", "id"], "listSearchableFields": ["summary"],
+            "group": "Content", "description": "Articles for the blog", "hidden": true,
+            "hideAPIURL": true, "pagination": {"defaultLimit": 20, "limits": [10, 20, 50]},
+        })
+    );
+    assert!(!shown.to_string().contains("title"), "{shown}");
+
+    // With nothing readable left, a list key goes rather than naming no fields.
+    posts["fields"][1]["access"] = json!({"read": {"role": ["admin"]}});
+    posts["admin"]["defaultColumns"] = json!(["title", "summary"]);
+    ok(
+        &app,
+        "PUT",
+        "/api/admin/collections/posts",
+        json!({"schema": posts}),
+    )
+    .await;
+    let admin = &entry(&editor, "posts").await["schema"]["admin"];
+    assert!(admin.get("defaultColumns").is_none(), "{admin}");
+    assert!(admin.get("listSearchableFields").is_none(), "{admin}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn builtin_marks_users_and_folders_only(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        posts_with_every_key(),
+    )
+    .await;
+    for (slug, builtin) in [("users", true), ("folders", true), ("posts", false)] {
+        assert_eq!(entry(&app, slug).await["builtin"], builtin, "{slug}");
+    }
+    // A `folders` of the owner's own isn't the system's.
+    let mine = json!({"slug": "folders", "fields": [{"name": "title", "type": "text"}]});
+    ok(&app, "POST", "/api/admin/collections", mine).await;
+    assert_eq!(entry(&app, "folders").await["builtin"], false);
+}
+
+/// The entry in `fields` (a JSON list) named `name`.
+fn named<'v>(fields: &'v Value, name: &str) -> &'v Value {
+    let found = fields
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == name);
+    found.unwrap_or_else(|| panic!("no {name} in {fields}"))
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn data_only_lists_upload_built_ins_marked(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let media = json!({"slug": "media", "folders": true,
+        "upload": {"imageSizes": [{"name": "thumbnail", "width": 10}]},
+        "fields": [{"name": "alt", "type": "text"}]});
+    ok(&app, "POST", "/api/admin/collections", media).await;
+    let read = entry(&app, "media").await;
+    let data_only = &read["dataOnly"];
+    let filename = named(data_only, "filename");
+    assert_eq!(filename["builtin"], true);
+    assert!(filename.get("computed").is_none(), "{filename}");
+    assert_eq!(named(data_only, "url")["computed"], true);
+    let thumbnail = named(&named(data_only, "sizes")["fields"], "thumbnail");
+    assert_eq!(thumbnail["builtin"], true);
+    assert_eq!(named(&thumbnail["fields"], "url")["computed"], true);
+    assert!(
+        named(&thumbnail["fields"], "width")
+            .get("computed")
+            .is_none()
+    );
+    let folder = named(data_only, "folder");
+    assert_eq!(folder["type"], "relationship");
+    assert_eq!(folder["builtin"], true);
+    assert!(
+        data_only
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["name"] != "alt"),
+        "{data_only}"
+    );
+    assert_eq!(
+        read["schema"]["fields"],
+        json!([{"name": "alt", "type": "text"}])
+    );
+    assert_eq!(read["schema"]["folders"], true);
+    // Everything else has none.
+    assert_eq!(entry(&app, "users").await["dataOnly"], json!([]));
+
+    // A reader without the Schemas ability gets them too, pruned as fields are.
+    let editor = common::app_as(&pool, "e@example.com", "editor").await;
+    let shown = entry(&editor, "media").await;
+    assert_eq!(named(&shown["dataOnly"], "filename")["builtin"], true);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn data_only_isnt_exported_or_needed_back(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let media = json!({"slug": "media", "upload": true,
+        "fields": [{"name": "alt", "type": "text"}]});
+    ok(&app, "POST", "/api/admin/collections", media).await;
+    let read = entry(&app, "media").await;
+    assert!(read["schema"].get("dataOnly").is_none());
+    assert!(read["schema"].get("builtin").is_none());
+    let res = ok(
+        &app,
+        "PUT",
+        "/api/admin/collections/media",
+        json!({"schema": read["schema"]}),
+    )
+    .await;
+    assert_eq!(res["collection"]["schemaVersion"], 1, "{res}");
+    assert_eq!(entry(&app, "media").await, read);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn removing_a_named_field_is_refused_with_the_key(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let mut posts = posts_with_every_key();
+    posts["admin"] = json!({"useAsTitle": "title"});
+    ok(&app, "POST", "/api/admin/collections", posts.clone()).await;
+    posts["fields"] = json!([{"name": "summary", "type": "textarea"}]);
+    let body = json!({"schema": posts, "confirm": true}).to_string();
+    let res = send(&app, "PUT", "/api/admin/collections/posts", Some(&body)).await;
+    common::assert_problem(&res, 422);
+    assert_eq!(res.json["errors"][0]["path"], "admin.useAsTitle");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_rename_follows_into_admin_keys(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let posts = posts_with_every_key();
+    ok(&app, "POST", "/api/admin/collections", posts.clone()).await;
+    // The admin keys still name `title`; the rename carries them across.
+    let mut renamed = posts.clone();
+    renamed["fields"][0]["name"] = json!("headline");
+    let change = json!({"schema": renamed, "renames": {"title": "headline"}});
+    ok(
+        &app,
+        "POST",
+        "/api/admin/collections/posts/preview",
+        change.clone(),
+    )
+    .await;
+    ok(&app, "PUT", "/api/admin/collections/posts", change).await;
+    let admin = &entry(&app, "posts").await["schema"]["admin"];
+    assert_eq!(admin["useAsTitle"], "headline");
+    assert_eq!(
+        admin["defaultColumns"],
+        json!(["headline", "summary", "updatedAt"])
+    );
+    assert_eq!(
+        admin["listSearchableFields"],
+        json!(["headline", "summary"])
+    );
+
+    // A swap whose admin keys already use the new names is left as it was sent.
+    let mut swapped = renamed.clone();
+    swapped["fields"] = json!([
+        {"name": "summary", "type": "text"},
+        {"name": "headline", "type": "textarea"},
+    ]);
+    swapped["admin"] = json!({"useAsTitle": "summary", "listSearchableFields": ["summary"]});
+    let change =
+        json!({"schema": swapped, "renames": {"headline": "summary", "summary": "headline"}});
+    ok(&app, "PUT", "/api/admin/collections/posts", change).await;
+    let admin = &entry(&app, "posts").await["schema"]["admin"];
+    assert_eq!(admin["useAsTitle"], "summary");
+    assert_eq!(admin["listSearchableFields"], json!(["summary"]));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_hash_hides_whether_hashing_was_skipped(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    // `hashSkipped` is read where `sha256` is, so it hides with it.
+    let media = json!({"slug": "media", "upload": true, "fields": [
+        {"name": "sha256", "type": "text", "access": {"read": {"role": ["admin"]}}},
+    ]});
+    ok(&app, "POST", "/api/admin/collections", media).await;
+    assert_eq!(
+        named(&entry(&app, "media").await["dataOnly"], "hashSkipped")["builtin"],
+        true
+    );
+    let editor = common::app_as(&pool, "e@example.com", "editor").await;
+    let shown = entry(&editor, "media").await;
+    let names: Vec<&Value> = shown["dataOnly"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| &f["name"])
+        .collect();
+    assert!(names.contains(&&json!("filename")), "{shown}");
+    assert!(!names.contains(&&json!("sha256")), "{shown}");
+    assert!(!names.contains(&&json!("hashSkipped")), "{shown}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_virtual_title_that_cant_reach_is_pruned(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let authors = json!({"slug": "authors", "fields": [
+        {"name": "name", "type": "text", "access": {"read": {"role": ["admin"]}}},
+    ]});
+    ok(&app, "POST", "/api/admin/collections", authors).await;
+    let posts = json!({"slug": "posts", "admin": {"useAsTitle": "authorName"}, "fields": [
+        {"name": "author", "type": "relationship", "relationTo": "authors"},
+        {"name": "authorName", "type": "text", "virtual": "author.name"},
+    ]});
+    ok(&app, "POST", "/api/admin/collections", posts).await;
+    assert_eq!(
+        entry(&app, "posts").await["schema"]["admin"]["useAsTitle"],
+        "authorName"
+    );
+    let editor = common::app_as(&pool, "e@example.com", "editor").await;
+    let shown = entry(&editor, "posts").await;
+    assert!(!shown.to_string().contains("authorName"), "{shown}");
 }
