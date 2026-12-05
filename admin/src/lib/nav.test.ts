@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { navItems } from "./nav.ts";
+import { adminHref, navItems } from "./nav.ts";
 import type { Access, Schema, SchemaEntry } from "./session.svelte.ts";
 
 const entry = (schema: Partial<Schema> & { slug: string }, builtin = false): SchemaEntry => ({
@@ -83,4 +83,10 @@ test("hidden, blocks, builtin and unreadable are left out", () => {
   };
   expect(navItems(schemas, access).map((i) => i.href)).toEqual(["/admin/collections/posts/"]);
   expect(navItems(schemas, null)).toEqual([]);
+});
+
+test("adminHref keeps each segment inside one segment", () => {
+  expect(adminHref("collections", "posts", "new")).toBe("/admin/collections/posts/new/");
+  expect(adminHref("collections", "a/b", "x?y=1#z")).toBe("/admin/collections/a%2Fb/x%3Fy%3D1%23z/");
+  for (const bad of ["..", ".", ""]) expect(() => adminHref("collections", bad)).toThrow("not a path segment");
 });

@@ -16,7 +16,7 @@
   // Only the first 8 sidebar collections the user can read, so a large install doesn't send
   // dozens of requests; the sidebar reaches the rest (D10).
   const shown = navItems(session.schemas, session.access)
-    .map((item) => session.schemas.find((e) => adminHref(`collections/${e.schema.slug}/`) === item.href)?.schema)
+    .map((item) => session.schemas.find((e) => adminHref("collections", e.schema.slug) === item.href)?.schema)
     .filter((s): s is Schema => !!s && can(s.slug, "read"))
     .slice(0, 8);
 
@@ -49,7 +49,7 @@
     });
     const { singular } = labelOf(s);
     return docs.map((d) => ({
-      href: adminHref(`collections/${s.slug}/${d.id}/`),
+      href: adminHref("collections", s.slug, d.id),
       title: titleOf(s, d),
       type: singular,
       updatedAt: d.updatedAt,
@@ -87,14 +87,14 @@
             {@const label = labelOf(s)}
             {@const count = counts[s.slug]}
             <li>
-              <a href={adminHref(`collections/${s.slug}/`)}>
+              <a href={adminHref("collections", s.slug)}>
                 {count === undefined
                   ? label.plural
                   : t("dashboard.count", { count: number.format(count), label: count === 1 ? label.singular : label.plural })}
               </a>
               {#if can(s.slug, "create")}
                 <span aria-hidden="true">·</span>
-                <a href={adminHref(`collections/${s.slug}/new/`)}>
+                <a href={adminHref("collections", s.slug, "new")}>
                   {s.upload ? t("dashboard.upload") : t("dashboard.addNew")}
                 </a>
               {/if}

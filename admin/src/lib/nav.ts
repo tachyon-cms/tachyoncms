@@ -7,7 +7,14 @@ import type { Access, SchemaEntry } from "#lib/session.svelte.ts";
 /** A link under the admin's base to a route a later step adds. `resolve()` types only routes
  * that exist, so this one place casts; the lint rule still checks every other `href`.
  * shortcut: once the collection and global routes exist, call resolve() with their ids. */
-export const adminHref = (path: string): ResolvedPathname => `${resolve("/")}${path}` as ResolvedPathname;
+export function adminHref(...segments: string[]): ResolvedPathname {
+  // Each segment encoded, so a `/` or `?` in one can't leave it. URLs read `.` and `..` (even
+  // percent-encoded) as steps up the path, so those are refused outright.
+  if (segments.some((s) => s === "" || s === "." || s === "..")) {
+    throw new Error(`not a path segment: ${segments.join("/")}`);
+  }
+  return `${resolve("/")}${segments.map((s) => `${encodeURIComponent(s)}/`).join("")}` as ResolvedPathname;
+}
 
 /** One sidebar link. A plain list, so later steps and plugins can add to it (D10). */
 export type NavItem = { href: ResolvedPathname; label: string; icon: string; group: string | null };
@@ -27,7 +34,7 @@ export function navItems(schemas: SchemaEntry[], access: Access | null): NavItem
     if (builtin || s.kind === "block" || s.admin?.hidden || !listed) continue;
     const { singular, plural } = labelOf(s);
     const item: NavItem = {
-      href: adminHref(`${global ? "globals" : "collections"}/${s.slug}/`),
+      href: adminHref(global ? "globals" : "collections", s.slug),
       label: global ? singular : plural,
       icon: global ? "settings" : s.upload ? "media" : "collection",
       group: s.admin?.group || null,
