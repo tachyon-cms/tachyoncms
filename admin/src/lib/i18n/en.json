@@ -154,6 +154,8 @@
   "permalink.label": "Permalink:",
   "permalink.pending": "(set when you first save)",
   "permalink.missing": "(no permalink until {field} is filled in)",
+  "permalink.none": "(no permalink yet)",
+  "time.justNow": "just now",
   "permalink.edit": "Edit",
   "permalink.editLabel": "Edit permalink",
   "footer.id": "ID",

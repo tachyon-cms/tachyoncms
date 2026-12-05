@@ -29,7 +29,7 @@ test.describe("publish box", { tag: "@cross" }, () => {
     // The new screen says it saved, and focus starts on its heading rather than nowhere.
     await expect(saved(page)).toBeVisible();
     await expect(page.getByRole("heading", { level: 1, name })).toBeFocused();
-    await expect(page.getByText(/^Last saved (now|\d+s ago)$/)).toBeVisible();
+    await expect(page.getByText("Last saved just now")).toBeVisible();
     await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
     await expectAccessible(page);
 

@@ -50,3 +50,8 @@ test("a global's read-only line names it as written", () => {
   render(PublishBox, { props: { ...base, label: "Settings", global: true, readOnly: true } });
   expect(screen.getByText("You can view Settings but not change it.")).toBeTruthy();
 });
+
+test("Last saved reads just now right after a save", () => {
+  render(PublishBox, { props: { ...base, updatedAt: new Date().toISOString() } });
+  expect(screen.getByText("Last saved just now")).toBeTruthy();
+});

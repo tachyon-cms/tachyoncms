@@ -26,7 +26,7 @@
     // The server fills a slug made from another field on create, so a new one just waits.
     if (path || mode === "create") return t("permalink.pending");
     const f = waitingOn(fields, url, values);
-    return t("permalink.missing", { field: f ? fieldLabel(f) : "" });
+    return f ? t("permalink.missing", { field: fieldLabel(f) }) : t("permalink.none");
   });
 </script>
 

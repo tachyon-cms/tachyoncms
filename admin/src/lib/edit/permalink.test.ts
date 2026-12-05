@@ -15,6 +15,9 @@ test("the field a permalink waits on is the first placeholder without a value", 
     { name: "slug", type: "slug", label: "URL name" },
   ];
   expect(waitingOn(fields, "/{section}/{slug}", { section: "news" })?.label).toBe("URL name");
-  // Each has one, but together they make no path: the first is named.
-  expect(waitingOn(fields, "/{section}/{slug}", { section: "..", slug: "a" })?.name).toBe("section");
+  // Each has one, but together they make no path: nothing to fill in, so no field is named.
+  expect(waitingOn(fields, "/{section}/{slug}", { section: "..", slug: "a" })).toBeUndefined();
+  // A placeholder naming no field this caller can fill from, or one never closed.
+  expect(waitingOn(fields, "/{hidden}", {})).toBeUndefined();
+  expect(waitingOn(fields, "/{slug", {})).toBeUndefined();
 });

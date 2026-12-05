@@ -29,3 +29,8 @@ test("Edit shows only with somewhere to go", () => {
   render(Permalink, { props: { fields, url: "/blog/{slug}", values: { slug: "a" }, mode: "edit", onedit: () => {} } });
   expect(screen.getByRole("button", { name: "Edit permalink" })).toBeTruthy();
 });
+
+test("a placeholder naming no field it can fill from says only that there's none yet", () => {
+  render(Permalink, { props: { fields, url: "/blog/{secret}", values: {}, mode: "edit" } });
+  expect(line()).toBe("Permalink: (no permalink yet)");
+});

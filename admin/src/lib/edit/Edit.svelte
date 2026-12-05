@@ -208,7 +208,6 @@
     mode === "create" || schema?.admin?.hideAPIURL ? null : global ? `/api/globals/${encodeURIComponent(slug)}?draft=true` : `/api/${encodeURIComponent(slug)}/${encodeURIComponent(id)}?draft=true`,
   );
 
-
   async function save(e: SubmitEvent) {
     e.preventDefault();
     if (!form || !schema || saving) return;

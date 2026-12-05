@@ -22,11 +22,11 @@ const fillable = (fields: Field[]) =>
 const placeholders = (url: string) => [...url.matchAll(/\{([^}]*)\}/g)].map((m) => m[1]);
 
 /** The field a permalink waits on when `fillUrl` gives none: the first placeholder without
- * a value, else the first placeholder (the values together make no path). */
+ * a value. Undefined when there's no such field to fill in: every placeholder has a value
+ * and together they make no path, or the placeholder names nothing this caller can fill. */
 export function waitingOn(fields: Field[], url: string, values: Record<string, unknown>): Field | undefined {
-  const names = placeholders(url);
-  const name = names.find((n) => typeof values[n] !== "string" || !values[n]) ?? names[0];
-  return fillable(fields).find((f) => f.name === name);
+  const name = placeholders(url).find((n) => typeof values[n] !== "string" || !values[n]);
+  return name === undefined ? undefined : fillable(fields).find((f) => f.name === name);
 }
 
 /** Where a document with `values` lives (R29): `url` with each `{name}` filled from a stored
