@@ -74,3 +74,27 @@ test("an index.html with no preload links fails", () => {
   const m = measure(fixture({ "index.html": "<html></html>" }));
   expect(overBudget(m)[0]).toMatch(/no modulepreload/);
 });
+
+test("the sign-in route's node and what it imports count toward sign-in JS; lazy imports don't", () => {
+  const m = measure(
+    fixture({
+      "index.html": modulepreload("_app/immutable/entry/app.a.js"),
+      "_app/immutable/entry/app.a.js": 'const dictionary={"/":[2],"/sign-in":[4]};',
+      "_app/immutable/nodes/4.b.js": 'import{t}from"../chunks/c.js";import("../chunks/lazy.js");',
+      "_app/immutable/chunks/c.js": random(60 * 1024),
+      "_app/immutable/chunks/lazy.js": random(60 * 1024),
+    }),
+  );
+  expect(m.signIn).toBeGreaterThan(60 * 1024);
+  expect(m.signIn).toBeLessThan(100 * 1024);
+});
+
+test("an app.js with no sign-in route fails", () => {
+  const m = measure(
+    fixture({
+      "index.html": modulepreload("_app/immutable/entry/app.a.js"),
+      "_app/immutable/entry/app.a.js": 'const dictionary={"/":[2]};',
+    }),
+  );
+  expect(overBudget(m)[0]).toMatch(/no \/sign-in route/);
+});

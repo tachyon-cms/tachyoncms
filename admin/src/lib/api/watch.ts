@@ -3,7 +3,7 @@
 
 const read = new Set<string>();
 const listeners = new Set<() => void>();
-let checking: Promise<void> | undefined;
+let checking: Promise<boolean | undefined> | undefined;
 let lastFocusCheck = -Infinity;
 
 /** Remembers that this session could read `key` (an API path), so a later 403/404 on it is suspect. */
@@ -27,12 +27,16 @@ export function noteFailure(status: number, key: string): void {
   if (status === 401 || ((status === 403 || status === 404) && known)) void checkMe();
 }
 
-function checkMe(): Promise<void> {
+/** Asks `GET /api/auth/me`, sharing a check already under way: true when it says signed out
+ * (and the listeners have been told), false when signed in, undefined with no answer. */
+export function checkMe(): Promise<boolean | undefined> {
   checking ??= fetch("/api/auth/me", { credentials: "same-origin", redirect: "error" })
     .then((res) => {
-      if (res.status === 401) for (const cb of listeners) cb();
+      if (res.status !== 401) return res.ok ? false : undefined;
+      for (const cb of listeners) cb();
+      return true;
     })
-    .catch(() => {}) // No answer says nothing about the session.
+    .catch(() => undefined) // No answer says nothing about the session.
     .finally(() => (checking = undefined));
   return checking;
 }

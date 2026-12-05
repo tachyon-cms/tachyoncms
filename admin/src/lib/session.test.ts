@@ -1,0 +1,138 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+
+type Route = (init: RequestInit) => Response;
+let routes: Record<string, Route[]>;
+const fetchMock = vi.fn(async (url: string, init: RequestInit = {}) => {
+  const key = `${init.method ?? "GET"} ${url}`;
+  const next = routes[key]?.shift();
+  if (!next) throw new Error(`unexpected ${key}`);
+  return next(init);
+});
+const json = (status: number, body: unknown, type = "application/json") => () =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": type } });
+const problem = (status: number, extra: object = {}) =>
+  json(status, { title: "Refused", status, ...extra }, "application/problem+json");
+const on = (key: string, ...answers: Route[]) => (routes[key] = [...(routes[key] ?? []), ...answers]);
+const sent = (key: string) => fetchMock.mock.calls.filter(([u, i]) => `${i?.method ?? "GET"} ${u}` === key).length;
+
+const ann = { id: "u1", email: "ann@example.com", role: "admin", name: "Ann" };
+const bob = { id: "u2", email: "bob@example.com", role: "editor", name: "Bob" };
+const access = {
+  collections: { posts: { read: true, create: true, update: "conditional", delete: false, fields: { title: { read: true, update: true } } } },
+  globals: { site: { read: true, update: true } },
+  schemas: true,
+  users: true,
+};
+
+let s: typeof import("./session.svelte.ts");
+
+beforeEach(async () => {
+  vi.resetModules();
+  routes = {};
+  fetchMock.mockClear();
+  vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("location", { origin: "https://cms.test", replace: vi.fn() });
+  s = await import("./session.svelte.ts");
+});
+afterEach(() => vi.unstubAllGlobals());
+
+async function signedIn() {
+  on("GET /api/auth/me", json(200, ann));
+  on("GET /api/access", json(200, access));
+  on("GET /api/admin/collections", json(200, { docs: [{ slug: "posts" }] }));
+  expect(await s.loadSession()).toBe("ok");
+}
+
+test("signed out: access and schemas aren't fetched", async () => {
+  on("GET /api/auth/me", problem(401));
+  expect(await s.loadSession()).toBe("signed-out");
+  expect(fetchMock).toHaveBeenCalledOnce();
+  expect(s.session.me).toBeNull();
+});
+
+test("signed in: me, access and schemas are held", async () => {
+  await signedIn();
+  expect(s.session.me?.email).toBe("ann@example.com");
+  expect(s.session.schemas).toEqual([{ slug: "posts" }]);
+  expect(s.can("posts", "update")).toBe(true);
+  expect(s.can("posts", "delete")).toBe(false);
+  expect(s.can("site", "update")).toBe(true);
+  expect(s.can("nothing", "create")).toBe(false);
+  expect(s.fieldAccess("posts", "title")).toEqual({ read: true, create: false, update: true });
+  expect(s.fieldAccess("posts", "secret")).toEqual({ read: false, create: false, update: false });
+});
+
+test("login 200 then me 401 reports the cookie and checks me only once", async () => {
+  on("POST /api/auth/login", json(200, { user: ann }));
+  on("GET /api/auth/me", problem(401));
+  expect(await s.signIn("ann@example.com", "pw")).toBe("cookie");
+  expect(sent("GET /api/auth/me")).toBe(1);
+});
+
+test("a 403 with code origin names publicUrl and this origin", async () => {
+  on("GET /api/setup", json(200, { needed: false, publicUrl: "https://localhost:3443" }));
+  await s.loadSetup();
+  on("POST /api/auth/logout", problem(403, { code: "origin", detail: "cross-site" }));
+  const e = await s.signOut().catch((e: unknown) => e);
+  const text = s.errorText(e);
+  expect(text).toContain("https://localhost:3443");
+  expect(text).toContain("https://cms.test");
+  expect(location.replace).not.toHaveBeenCalled();
+});
+
+test("sign-out loads the sign-in page, after a 401 too", async () => {
+  on("POST /api/auth/logout", () => new Response(null, { status: 204 }), problem(401));
+  await s.signOut();
+  await s.signOut();
+  expect(location.replace).toHaveBeenCalledTimes(2);
+  expect(location.replace).toHaveBeenCalledWith("/admin/sign-in/");
+});
+
+test("same user after re-sign-in: held write sent once", async () => {
+  await signedIn();
+  on("PATCH /api/posts/1", problem(401), json(200, { id: "1" }));
+  on("GET /api/auth/me", problem(401));
+  const held = s.heldRequest("PATCH", "/api/posts/1", { json: { title: "x" } });
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+  on("POST /api/auth/login", json(200, { user: ann }));
+  on("GET /api/auth/me", json(200, ann));
+  expect(await s.reSignIn("pw")).toBe("same");
+  expect(await held).toEqual({ id: "1" });
+  expect(sent("PATCH /api/posts/1")).toBe(2);
+  expect(s.session.expired).toBe(false);
+  const login = fetchMock.mock.calls.find(([u]) => u === "/api/auth/login");
+  expect(JSON.parse(String(login?.[1]?.body)).email).toBe("ann@example.com");
+});
+
+test("other user: held write dropped, never sent", async () => {
+  await signedIn();
+  on("PATCH /api/posts/1", problem(401));
+  on("GET /api/auth/me", problem(401));
+  const held = s.heldRequest("PATCH", "/api/posts/1", { json: { title: "x" } });
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+  on("POST /api/auth/login", json(200, { user: ann }));
+  on("GET /api/auth/me", json(200, bob));
+  expect(await s.reSignIn("pw")).toBe("other");
+  await expect(held).rejects.toMatchObject({ status: 401 });
+  expect(sent("PATCH /api/posts/1")).toBe(1);
+  expect(s.session.otherUser).toBe("Bob");
+  expect(s.session.me?.id).toBe("u1");
+});
+
+test("a refusal while still signed in isn't held", async () => {
+  await signedIn();
+  on("PATCH /api/posts/1", problem(403));
+  on("GET /api/auth/me", json(200, ann));
+  await expect(s.heldRequest("PATCH", "/api/posts/1", { json: {} })).rejects.toMatchObject({ status: 403 });
+  expect(s.session.expired).toBe(false);
+});
+
+test("a focus check that finds the session dead opens the dialog", async () => {
+  vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible" }));
+  vi.resetModules();
+  s = await import("./session.svelte.ts");
+  await signedIn();
+  on("GET /api/auth/me", problem(401));
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+});

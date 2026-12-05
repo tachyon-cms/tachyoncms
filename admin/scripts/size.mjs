@@ -1,6 +1,6 @@
 // Bundle budgets (gzip). `npm run build` fails when one is broken.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, posix, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 
@@ -23,9 +23,10 @@ export function measure(buildDir) {
   let noPreload = false;
   const sum = (list) => list.reduce((n, f) => n + size(f), 0);
 
-  // shortcut: shell only. The sign-in route's own node and CSS load at run time and aren't in
-  // index.html, so they aren't counted until that route exists (step 7); then resolve it here.
+  // The sign-in page loads index.html's entry and preloads, then its own route node at run
+  // time; the router's dictionary in app.js names that node.
   let signInFiles = [];
+  let noSignInNode = false;
   if (existsSync(join(buildDir, "index.html"))) {
     const html = readFileSync(join(buildDir, "index.html"), "utf8");
     const preloads = [...html.matchAll(/<link\b[^>]*>/g)]
@@ -39,6 +40,14 @@ export function measure(buildDir) {
     );
     // A shell that preloads nothing would make the sign-in budget pass on an empty measure.
     if (!preloads.length) noPreload = true;
+    const entry = files.find((f) => /^_app\/immutable\/entry\/app\.[^/]+\.js$/.test(f));
+    if (entry) {
+      const n = readFileSync(join(buildDir, entry), "utf8").match(/"\/sign-in":\[~?(\d+)/)?.[1];
+      const node = files.find((f) => n !== undefined && f.startsWith(`_app/immutable/nodes/${n}.`) && f.endsWith(".js"));
+      if (node) signInFiles.push(node);
+      else noSignInNode = true;
+    }
+    signInFiles = staticImports(buildDir, signInFiles, files);
   }
   return {
     signIn: sum(signInFiles),
@@ -47,7 +56,24 @@ export function measure(buildDir) {
     css: sum(app.filter((f) => f.endsWith(".css"))),
     maps,
     noPreload,
+    noSignInNode,
   };
+}
+
+/** `start` and every JS file it imports statically, however deep: what loads before the page
+ * can run. Dynamic `import()`s load later, so they don't count. */
+function staticImports(buildDir, start, files) {
+  const seen = new Set();
+  const visit = (f) => {
+    if (seen.has(f) || !files.includes(f)) return;
+    seen.add(f);
+    if (!f.endsWith(".js")) return;
+    for (const [, spec] of readFileSync(join(buildDir, f), "utf8").matchAll(/(?:\bfrom|\bimport)\s*["']([^"']+\.js)["']/g)) {
+      visit(spec.startsWith(".") ? posix.join(posix.dirname(f), spec) : spec.replace(/^\/(admin\/)?/, ""));
+    }
+  };
+  start.forEach(visit);
+  return [...seen];
 }
 
 export function overBudget(m) {
@@ -61,6 +87,7 @@ export function overBudget(m) {
   check("JS and CSS together", m.total, 700);
   check("CSS", m.css, 30);
   if (m.noPreload) out.push("index.html has no modulepreload links, so the sign-in JS could not be measured.");
+  if (m.noSignInNode) out.push("app.js names no /sign-in route, so the sign-in JS could not be measured.");
   for (const f of m.maps) out.push(`${f} is a source map, and build/ must not ship one.`);
   return out;
 }
