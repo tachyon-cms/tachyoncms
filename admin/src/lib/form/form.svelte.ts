@@ -29,6 +29,14 @@ export type Form = {
    * is followed by `refetch`, which reads the document again. An answer to a save older than
    * the latest `beginSave` is ignored. */
   markSaved(answer: Obj, sent: Obj, refetch?: () => Promise<Obj>): Promise<void>;
+  /** The top-level fields whose stored values in `doc` differ from the baseline, compared as a
+   * save compares them (D13): what someone else changed since this form loaded or saved. */
+  differs(doc: Obj): string[];
+  /** Takes `updatedAt` from a refetch, leaving values and baseline as they are, so the next
+   * save is sent on the time of what was seen. */
+  rebase(updatedAt: string): void;
+  /** The schema's fields, with the data-only ones. */
+  readonly fields: Field[];
 };
 
 /** The form for one document (D13). Edit: `loaded` is the `depth=1` read. Create: the defaults,
@@ -74,7 +82,12 @@ export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create
       return updatedAt;
     },
     links,
+    fields,
     patch,
+    differs: (doc) => Object.keys(buildPatch(fields, baseline, writable(doc))),
+    rebase(at) {
+      updatedAt = at;
+    },
     beginSave: () => (latest = $state.snapshot(values) as Obj),
     async markSaved(answer, sent, refetch) {
       if (sent !== latest) return;

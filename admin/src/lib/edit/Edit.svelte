@@ -4,11 +4,15 @@
   import { beforeNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
   import { ApiError } from "#lib/api/errors.ts";
-  import PublishBox from "#lib/edit/PublishBox.svelte";
+  import { type Autosaver, autosaver } from "#lib/edit/autosave.ts";
+  import PublishBox, { type AutoState } from "#lib/edit/PublishBox.svelte";
+  import { onStale, type StaleChoice } from "#lib/edit/stale.ts";
+  import StaleDialog from "#lib/edit/StaleDialog.svelte";
   import DocFooter from "#lib/edit/DocFooter.svelte";
   import Permalink from "#lib/edit/Permalink.svelte";
   import {
     cancelSchedule,
+    createDraft,
     diffOf,
     type DocAccess,
     getSchedule,
@@ -16,6 +20,7 @@
     loadDocument,
     publish,
     putSchedule,
+    readDoc,
     save as saveForm,
     type Target,
     unpublish,
@@ -31,10 +36,11 @@
   import { clientCheck } from "#lib/form/checks.ts";
   import { conditionHolds } from "#lib/form/conditions.ts";
   import { mapErrors, place, type SummaryItem } from "#lib/form/errors.ts";
+  import { canonicalJson } from "#lib/form/canonical.ts";
   import { createForm, type Form } from "#lib/form/form.svelte.ts";
   import { defaultsToCaller } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { listHref } from "#lib/nav.ts";
+  import { docHref, listHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { dataFields } from "#lib/schema/data-fields.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
@@ -48,16 +54,19 @@
   type Obj = Record<string, unknown>;
 
   // A global is edited as a stored document is: no create, no trash; its first save makes it.
-  let { mode, global = false }: { mode: "create" | "edit"; global?: boolean } = $props();
+  let { mode: opened, global = false }: { mode: "create" | "edit"; global?: boolean } = $props();
+  // A new document an autosave made: the screen stays and edits it from then on (D15).
+  let createdId = $state("");
+  const mode = $derived(createdId ? "edit" : opened);
   const slug = $derived(page.params.slug ?? "");
-  const id = $derived(mode === "edit" ? (page.params.id ?? "") : "");
+  const id = $derived(opened === "edit" ? (page.params.id ?? "") : createdId);
   // Hidden collections still open by address; globals, blocks and unknown slugs don't.
   const entry = $derived(
     session.schemas.find(
       (e) =>
         e.schema.slug === slug &&
         (e.schema.kind ?? "collection") === (global ? "global" : "collection") &&
-        can(slug, mode === "create" ? "create" : "read"),
+        can(slug, opened === "create" ? "create" : "read"),
     ),
   );
   const schema = $derived(entry?.schema);
@@ -96,14 +105,17 @@
   setContext(FORM, context);
 
   $effect(() => {
-    const [s, i, e, m, draft] = [slug, id, entry, mode, drafts && can(slug, "readDrafts")];
+    const [s, i, e, m, draft] = [slug, opened === "edit" ? (page.params.id ?? "") : "", entry, opened, drafts && can(slug, "readDrafts")];
     // Only those: what loading reads and writes (the form's own state) mustn't run it again.
     // `session.access` is read untracked too: it changes only on a reload (ruling 7.2).
     return untrack(() => load(s, i, e, m, draft));
   });
 
   function load(s: string, i: string, e: SchemaEntry | undefined, m: "create" | "edit", draft: boolean) {
-    form = access = loadError = problem = undefined;
+    form = access = loadError = problem = staleAsk = undefined;
+    createdId = "";
+    auto = null;
+    held = false;
     stored = diff = sched = null;
     waiting = schedUnknown = diffUnknown = false;
     scheduleErrors = {};
@@ -293,21 +305,133 @@
     failures = [];
   }
 
-  /** Runs `act` as the box's `button`, showing what the server says if it refuses. */
+  // One write at a time, autosaves too: each waits for the one before it to land, so every
+  // write goes on the `updatedAt` the last answer gave.
+  let chain: Promise<unknown> = Promise.resolve();
+  function serial<T>(fn: () => Promise<T>): Promise<T> {
+    const next = chain.then(fn);
+    chain = next.catch(() => {});
+    return next;
+  }
+
+  // The stale dialog's question, while it's open.
+  let staleAsk = $state<{ labels: string[]; answer: (c: StaleChoice) => void; returnTo: HTMLElement | null }>();
+  // What had focus when a box action began, before its buttons were disabled.
+  let actionFocus: HTMLElement | null = null;
+  /** Runs `act`; a stale answer (409 `stale`) reads the document again and retries silently when
+   * only the time moved, else asks whose version stays (D15). Undefined when kept or reloaded. */
+  async function withStale<T>(act: () => Promise<T>): Promise<T | undefined> {
+    try {
+      return await act();
+    } catch (err) {
+      if (!(err instanceof ApiError && err.code === "stale") || !form || !entry) throw err;
+      const got = await onStale(
+        form,
+        () => readDoc(target, drafts && can(slug, "readDrafts")),
+        act,
+        (labels) => new Promise<StaleChoice>((answer) => (staleAsk = { labels, answer, returnTo: actionFocus })),
+      );
+      if (got.outcome === "reloaded") reload(got.doc);
+      // Kept: an autosave would only ask again every interval, so it waits for a save by hand.
+      held = got.outcome === "kept";
+      return got.outcome === "retried" || got.outcome === "mine" ? got.value : undefined;
+    }
+  }
+  function choose(c: StaleChoice) {
+    const ask = staleAsk;
+    staleAsk = undefined;
+    ask?.answer(c);
+  }
+  /** Shows the stored document in place of what was typed: the choice to take theirs. */
+  function reload(doc: Obj) {
+    if (!entry) return;
+    form = createForm(entry, doc, "edit", access?.fields);
+    context.links = form.links;
+    stored = doc;
+    if (doc.status !== "published" || legacy || !can(slug, "readDrafts")) diff = null;
+    else void diffOf(target).then((d) => (diff = d), () => (diffUnknown = true));
+  }
+
+  /** Runs `act` as the box's `button`, after any write before it, showing what the server says
+   * if it refuses. */
   async function run<T>(button: Button, act: () => Promise<T>): Promise<T | undefined> {
+    actionFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     saving = true;
     busy = button;
     try {
-      return await act();
+      const value = await serial(() => withStale(act));
+      if (button === "saveDraft" && value !== undefined) held = false;
+      return value;
     } catch (err) {
       await refused(err);
     } finally {
       saving = false;
       busy = null;
+      actionFocus = null;
     }
   }
 
   const target = $derived<Target>({ slug, id, global });
+
+  // Autosave (D15), where the collection asks for it.
+  const interval = $derived.by(() => {
+    // `true`, or `{autosave: {interval}}` (the server checks the interval).
+    const d = schema?.versions?.drafts as { autosave?: { interval?: number } } | boolean | undefined;
+    return typeof d === "object" ? (d.autosave?.interval ?? 0) : 0;
+  });
+  let auto = $state<AutoState>(null);
+  // Autosave held after "Keep editing" in the stale dialog, until a save by hand.
+  let held = $state(false);
+  let saver: Autosaver | undefined;
+  $effect(() => {
+    const [f, ms, may] = [form, interval, editable];
+    if (!f || !ms || !may) return;
+    const a = autosaver(f, ms, autosend);
+    saver = a;
+    return () => {
+      a.stop();
+      if (saver === a) saver = undefined;
+    };
+  });
+  // Only a change the editor made makes the form dirty, and only that waits to be saved: opening
+  // a document or taking a save's answer doesn't (D17).
+  $effect(() => {
+    if (form && canonicalJson(form.patch()) !== "{}") untrack(() => saver?.poke());
+  });
+
+  async function autosend() {
+    if (!form?.dirty || held) return;
+    auto = { kind: "saving" };
+    try {
+      const done = await serial(() =>
+        withStale(async () => {
+          if (!form?.dirty) return true;
+          if (mode === "create") await created();
+          else await saved(await saveForm(form, { slug, id, draft: drafts, global, autosave: true }));
+          return true;
+        }),
+      );
+      auto = done ? { kind: "saved", at: new Date().toISOString() } : null;
+    } catch (err) {
+      const detail = err instanceof ApiError && err.status === 0 ? t("autosave.offline") : errorText(err).text;
+      auto = { kind: "failed", detail };
+      // The autosaver waits for the next change; Try again is the editor's call.
+      throw err;
+    }
+  }
+
+  /** A new document's first autosave: stored as a draft, and the address takes its id without
+   * leaving the screen, so whoever is typing goes on typing. */
+  async function created() {
+    const { doc, access: a } = await createDraft(form!, slug);
+    // Without the document's own answer, the collection's: the server judges each write anyway.
+    access = a ?? { ...access, update: can(slug, "update"), delete: false, publish: can(slug, "publish") };
+    stored = doc;
+    createdId = doc.id;
+    context.mode = "edit";
+    // `docHref` is built with resolve().
+    await goto(docHref(slug, doc.id), { shallow: true, replace: true, state: {} });
+  }
   const legacy = $derived(!!schema && legacyStatus(schema));
   /** Saves the draft while anything is unsaved, typing during the save too, as Publish,
    * Unpublish and Schedule do first (D15): their answers replace the form's values. */
@@ -480,14 +604,30 @@
   const blocked = $derived(saving || (mode === "edit" && !form?.dirty && !context.invalid.size));
 
   beforeNavigate((nav) => {
+    // The address taking a new document's id isn't leaving it.
+    if (nav.shallow) return;
     // A tab another account took over can't save anything, so there's nothing to keep.
     // Text an editor can't read counts as a change too, as it does for Save.
     if (leaving || !(form?.dirty || context.invalid.size) || session.switched) return;
     // Create moving to the document it made, which gets what was typed on the way.
     if (isCreateRedirect(nav.to?.url)) return;
     // Closing or reloading the tab: the browser asks, in its own words.
-    if (nav.type === "leave") nav.cancel();
-    else if (!confirm(t("edit.leave"))) nav.cancel();
+    if (nav.type === "leave") return nav.cancel();
+    const to = nav.to?.url;
+    if (saver && to && !context.invalid.size) {
+      // What's waiting to autosave goes first (D13 Leaving); the question only if it can't.
+      nav.cancel();
+      const delta = nav.type === "popstate" ? nav.delta : 0;
+      void saver.flush().then(() => {
+        if (form?.dirty && !confirm(t("edit.leave"))) return;
+        leaving = true;
+        if (delta) history.go(delta);
+        // eslint-disable-next-line svelte/no-navigation-without-resolve -- where the editor was going, as given
+        else void goto(to).finally(() => (leaving = false));
+      });
+      return;
+    }
+    if (!confirm(t("edit.leave"))) nav.cancel();
   });
 
   function onkeydown(e: KeyboardEvent) {
@@ -570,6 +710,8 @@
                     waiting,
                     live,
                     unknown: !legacy && schedUnknown,
+                    auto: interval ? (held ? { kind: "held" } : auto) : undefined,
+                    onretry: () => void saver?.flush(),
                     diffUnknown,
                     busy,
                     scheduleErrors,
@@ -584,6 +726,7 @@
           </div>
         </div>
       </form>
+      {#if staleAsk}<StaleDialog label={inline} fields={staleAsk.labels} returnTo={staleAsk.returnTo} onchoose={choose} />{/if}
     {/if}
   {/if}
 </main>

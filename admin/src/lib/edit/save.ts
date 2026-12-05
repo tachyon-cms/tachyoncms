@@ -48,6 +48,7 @@ export async function save(
     draft,
     global,
     publish: publishNew,
+    autosave = false,
   }: {
     slug: string;
     id?: string;
@@ -55,9 +56,11 @@ export async function save(
     global?: boolean;
     /** On create, publishes the new document before the screen moves to it. */
     publish?: (id: string) => Promise<unknown>;
+    /** An autosave: patched without recording a version (D15). */
+    autosave?: boolean;
   },
 ): Promise<Obj> {
-  if (global) return patch(form, globalPath(slug), draft);
+  if (global) return patch(form, globalPath(slug), draft, autosave);
   if (id === undefined) {
     const sent = form.beginSave();
     const json = form.patch();
@@ -94,15 +97,15 @@ export async function save(
     }
     return doc;
   }
-  return patch(form, docPath(slug, id), draft);
+  return patch(form, docPath(slug, id), draft, autosave);
 }
 
-async function patch(form: Form, path: string, draft: boolean): Promise<Obj> {
+async function patch(form: Form, path: string, draft: boolean, autosave = false): Promise<Obj> {
   const sent = form.beginSave();
   const json = form.patch();
   // Without a known `updatedAt` no precondition can be right, so none is sent.
   const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
-  const answer = await heldRequest<Obj>("PATCH", path, { json, headers });
+  const answer = await heldRequest<Obj>("PATCH", path, { json, headers, query: autosave ? { autosave: true } : undefined });
   await form.markSaved(answer, sent, () => request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined } }));
   return answer;
 }
@@ -150,3 +153,17 @@ export const getSchedule = (target: Target, signal?: AbortSignal): Promise<Sched
 /** Whether the draft differs from the published copy (a draft save never changes `status`). */
 export const diffOf = (target: Target, signal?: AbortSignal): Promise<Diff> =>
   request<Diff>("GET", `${pathOf(target)}/diff`, { query: { from: "published", to: "draft" }, signal });
+
+/** The document as stored now, as the edit screen reads it: after a stale answer (D15). */
+export const readDoc = (target: Target, draft: boolean): Promise<Obj> =>
+  request<Obj>("GET", pathOf(target), { query: { depth: 1, draft: draft || undefined } });
+
+/** A new document's first autosave (D15): posted as a draft, and what S5 says the caller may
+ * do with it now that it's stored. The screen stays; the caller moves the address. */
+export async function createDraft(form: Form, slug: string): Promise<{ doc: Obj & { id: string }; access: DocAccess | null }> {
+  const sent = form.beginSave();
+  const doc = await heldRequest<Obj & { id: string }>("POST", `/api/${slug}`, { json: form.patch() });
+  await form.markSaved(doc, sent);
+  const access = await request<DocAccess>("GET", `${docPath(slug, doc.id)}/access`).catch(() => null);
+  return { doc, access };
+}

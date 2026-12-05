@@ -1,6 +1,8 @@
 <script lang="ts" module>
   import type { Button, PublishState, Schedule as Times } from "./state.ts";
 
+  export type AutoState = { kind: "saving" } | { kind: "saved"; at: string } | { kind: "failed"; detail: string } | { kind: "held" } | null;
+
   /** What the box needs for a collection with drafts (D15). */
   export type Drafts = {
     state: PublishState;
@@ -25,6 +27,10 @@
     onunpublish: () => unknown;
     onschedule: (publishAt: string | null, unpublishAt: string | null) => unknown;
     oncancelschedule: () => unknown;
+    /** Where autosave stands, when the collection autosaves; replaces "Last saved". */
+    auto?: AutoState;
+    /** Try again, after a failed autosave. */
+    onretry?: () => void;
     /** Without a schedule line: a legacy `status` field can't tell scheduled apart (R28). */
     noSchedule?: boolean;
   };
@@ -87,6 +93,7 @@
   const saved = $derived(updatedAt ? ago(updatedAt, Math.max(now, Date.parse(updatedAt))) : "");
 
   const fmtZoned = (iso: string) => zonedTime(iso, timeZone);
+  const clock = $derived(new Intl.DateTimeFormat("en", { timeStyle: "short", timeZone }));
   let invalid = $state(false);
   let editBtn = $state<HTMLButtonElement>();
   let statusEl = $state<HTMLElement>();
@@ -212,7 +219,19 @@
       {#if drafts.unknown}<p class="note">{t("publish.unknown")}</p>{/if}
       {#if drafts.diffUnknown}<p class="note">{t("publish.diffUnknown")}</p>{/if}
       {#if drafts.waiting}<p class="note">{t("publish.waiting")}</p>{/if}
-      {#if saved}<p class="meta">{t("publish.lastSaved", { time: saved })}</p>{/if}
+      {#if drafts.auto?.kind === "saving"}
+        <p class="meta">{t("autosave.saving")}</p>
+      {:else if drafts.auto?.kind === "saved"}
+        <p class="meta">{t("autosave.saved", { time: clock.format(Date.parse(drafts.auto.at)) })}</p>
+      {:else if drafts.auto?.kind === "held"}
+        <p class="note">{t("autosave.held")}</p>
+      {:else if drafts.auto?.kind === "failed"}
+        <!-- Said once, when it happens; quiet, since the form is still all here. -->
+        <p class="note" role="status">
+          {t("autosave.failed", { detail: drafts.auto.detail })}
+          <button type="button" class="small" disabled={saving} onclick={drafts.onretry}>{t("autosave.retry")}</button>
+        </p>
+      {:else if saved}<p class="meta">{t("publish.lastSaved", { time: saved })}</p>{/if}
     </div>
     <div class="foot">
       <span class="quiet">

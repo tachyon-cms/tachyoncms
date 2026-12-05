@@ -289,3 +289,13 @@ test("when that read fails, no precondition is sent and nothing typed is lost", 
     expect(form.patch()).toStrictEqual({ summary: "Typed meanwhile" });
   }
 });
+
+test("differs names the fields stored values changed from the baseline; rebase takes only the time", () => {
+  const e = entry({ slug: "posts", fields: [{ name: "title", type: "text" }, { name: "body", type: "textarea" }] });
+  const form = createForm(e, { id: A, title: "Hi", body: "x", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit");
+  form.values.title = "mine";
+  expect(form.differs({ id: A, title: "Hi", body: "x", updatedAt: "2026-12-05T10:05:00.000Z" })).toEqual([]);
+  expect(form.differs({ id: A, title: "theirs", body: "y", updatedAt: "2026-12-05T10:05:00.000Z" })).toEqual(["title", "body"]);
+  form.rebase("2026-12-05T10:05:00.000Z");
+  expect([form.updatedAt, form.values.title, form.dirty]).toEqual(["2026-12-05T10:05:00.000Z", "mine", true]);
+});

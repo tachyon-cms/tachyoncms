@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createForm } from "#lib/form/form.svelte.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
-import { cancelSchedule, diffOf, getSchedule, isCreateRedirect, loadDocument, publish, putSchedule, save, unpublish } from "./save.ts";
+import { cancelSchedule, createDraft, diffOf, getSchedule, isCreateRedirect, loadDocument, publish, putSchedule, save, unpublish } from "./save.ts";
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 const { goto } = await import("$app/navigation");
@@ -244,4 +244,27 @@ test("publish on create still says published when the save after it is refused",
   const state = vi.mocked(goto).mock.calls[0][1]?.state as { published?: boolean; unsaved?: unknown };
   expect(state.published).toBe(true);
   expect(state.unsaved).toBeTruthy();
+});
+
+test("an autosave patches with ?autosave=true", async () => {
+  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit");
+  form.values.title = "typed";
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "typed", updatedAt: T1 }));
+  await save(form, { slug: "pages", id: ID, draft: true, autosave: true });
+  expect([sent(0)[0], sent(0)[1].method]).toEqual([`/api/pages/${ID}?autosave=true`, "PATCH"]);
+});
+
+test("a new document's first autosave posts it and reads its access", async () => {
+  const form = createForm(drafted, null, "create");
+  form.values.title = "Hello";
+  fetchMock.mockResolvedValueOnce(json(201, { id: ID, title: "Hello", updatedAt: T0 }));
+  fetchMock.mockResolvedValueOnce(json(200, { update: true, delete: true }));
+  const got = await createDraft(form, "pages");
+  expect(fetchMock.mock.calls.map((c) => [c[0], (c[1] as RequestInit).method])).toEqual([
+    ["/api/pages", "POST"],
+    [`/api/pages/${ID}/access`, "GET"],
+  ]);
+  expect(got.access).toEqual({ update: true, delete: true });
+  expect([form.dirty, form.updatedAt]).toEqual([false, T0]);
+  expect(goto).not.toHaveBeenCalled();
 });
