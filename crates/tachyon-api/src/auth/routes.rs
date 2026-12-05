@@ -120,9 +120,11 @@ pub(crate) async fn user_json(
 }
 
 async fn setup_needed(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        json!({ "needed": !auth::has_accounts(&state.pool).await? }),
-    ))
+    // The admin names this address when a write is refused as cross-site, before sign-in.
+    Ok(Json(json!({
+        "needed": !auth::has_accounts(&state.pool).await?,
+        "publicUrl": super::principal::origin_of(&state.auth.config.public_url),
+    })))
 }
 
 #[derive(Deserialize)]

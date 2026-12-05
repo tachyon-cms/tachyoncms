@@ -3397,6 +3397,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sqlx",
+ "tachyon-admin",
  "tachyon-api",
  "tachyon-core",
  "tachyon-db",

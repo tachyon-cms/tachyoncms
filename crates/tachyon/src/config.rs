@@ -596,11 +596,13 @@ fn check_origin(origin: &str) -> Result<(), String> {
     }
 }
 
-/// While no account exists the API is waiting for its first Admin; say how to make one.
-pub fn setup_warning(has_accounts: bool) -> Option<&'static str> {
-    (!has_accounts).then_some(
-        "setup needed: create the first Admin with POST /api/setup (see the README's First run)",
-    )
+/// While no account exists the API is waiting for its first Admin; point the owner at the
+/// admin's setup, so they get there before anyone else does.
+pub fn setup_warning(has_accounts: bool, public_url: &str) -> Option<String> {
+    (!has_accounts).then(|| {
+        let base = public_url.trim_end_matches('/');
+        format!("setup needed: open {base}/admin/ to create the first Admin")
+    })
 }
 
 impl Config {
@@ -1254,13 +1256,12 @@ mod tests {
     }
 
     #[test]
-    fn setup_is_flagged_until_it_runs() {
-        assert!(
-            super::setup_warning(false)
-                .unwrap()
-                .contains("POST /api/setup")
-        );
-        assert!(super::setup_warning(true).is_none());
+    fn setup_warning_points_at_the_admin() {
+        let want = "setup needed: open http://localhost:3000/admin/ to create the first Admin";
+        for url in ["http://localhost:3000/", "http://localhost:3000"] {
+            assert_eq!(super::setup_warning(false, url).as_deref(), Some(want));
+        }
+        assert!(super::setup_warning(true, "http://localhost:3000").is_none());
     }
 
     #[test]
