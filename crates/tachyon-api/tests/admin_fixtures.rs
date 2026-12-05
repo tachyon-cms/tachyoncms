@@ -28,7 +28,7 @@ fn suffix_slugs(v: &mut Value, slugs: &[String], suffix: &str) {
             }
             for (k, inner) in o.iter_mut() {
                 match (k.as_str(), inner) {
-                    ("blockRef" | "relationTo", Value::String(s)) => rename(s),
+                    ("blockRef" | "relationTo" | "collection", Value::String(s)) => rename(s),
                     ("relationTo", Value::Array(a)) => a
                         .iter_mut()
                         .filter_map(|x| match x {

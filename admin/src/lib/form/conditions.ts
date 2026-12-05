@@ -20,8 +20,8 @@ const read = (doc: unknown, path: string): unknown =>
 
 export const conditionOf = (f: Field): Condition | undefined => (f.admin as { condition?: Condition } | undefined)?.condition;
 
-/** Nothing there, as the save's `required` check sees it: missing, null, an empty list, or
- * rich text with nothing typed. */
+/** Nothing there: missing, null, an empty list, or rich text with nothing typed, as the save's
+ * `required` check sees those. Text is read as typed, so `""` and blank text count as present. */
 const isAbsent = (v: unknown): boolean =>
   v == null || (Array.isArray(v) && !v.length) || (isObj(v) && v.type === "doc" && emptyRichText(v));
 
