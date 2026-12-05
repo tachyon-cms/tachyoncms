@@ -122,19 +122,33 @@ async fn wrong_password_unknown_email_and_lockout_look_the_same(pool: PgPool) {
             (res, start.elapsed())
         }
     };
-    let (unknown, t_unknown) = timed("nobody@example.com", PASSWORD).await;
-    let (wrong, t_wrong) = timed("admin@example.com", "not the right password").await;
-    for res in [&unknown, &wrong] {
-        assert_problem(res, 401);
-        assert_eq!(res.json["detail"], "Email or password is wrong.");
-    }
+    // Untimed first, so neither side pays for warm-up (a cold pool connection, first use of
+    // the login path). An address nobody has, so no account's lockout moves.
+    login(&app, "warm-up@example.com", PASSWORD, false).await;
+    // The fastest of three each: one Argon2 run can stall on a busy machine, and the claim is
+    // about the work done, not one sample. Three wrong passwords stay under the lockout of five.
+    let fastest = |email: &'static str, password: &'static str| {
+        let timed = &timed;
+        async move {
+            let mut best = None;
+            for _ in 0..3 {
+                let (res, took) = timed(email, password).await;
+                assert_problem(&res, 401);
+                assert_eq!(res.json["detail"], "Email or password is wrong.");
+                best = Some(best.map_or(took, |b: Duration| b.min(took)));
+            }
+            best.unwrap()
+        }
+    };
+    let t_unknown = fastest("nobody@example.com", PASSWORD).await;
+    let t_wrong = fastest("admin@example.com", "not the right password").await;
     let (lo, hi) = (t_unknown.min(t_wrong), t_unknown.max(t_wrong));
     assert!(
         hi < lo * 3 + Duration::from_millis(20),
         "unknown {t_unknown:?} vs wrong {t_wrong:?}"
     );
 
-    for _ in 0..4 {
+    for _ in 0..2 {
         login(&app, "admin@example.com", "not the right password", false).await;
     }
     let (locked, _) = timed("admin@example.com", PASSWORD).await;
