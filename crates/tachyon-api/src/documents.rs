@@ -659,6 +659,7 @@ pub(crate) fn read_back(
 /// judged on the stored document before a byte of the body is read, so a refused caller
 /// never has a file spooled or stored; the lock judges again. Upload instructions for a
 /// replacement ask the same, and the document's access answer asks it of both actions.
+
 pub(crate) async fn may_change(
     state: &AppState,
     access: &Access,
@@ -692,11 +693,30 @@ pub(crate) async fn may_change(
             .await?
             .is_empty()
         {
-            return Err(match (own, &guard) {
+            let error = match (own, &guard) {
                 (Some(_), None) => DbError::NotOwner,
+                (Some(_), Some(_)) => {
+                    // Keep the access filter, but remove the ownership
+                    // restriction to identify an ownership-only refusal.
+                    let may = Readable {
+                        filter: guard.clone(),
+                        copy,
+                        owner: None,
+                        otherwise: None,
+                    };
+                    let one = HashMap::from([(c.id, may)]);
+                    if get_many_readable(&state.pool, &[id], &one)
+                        .await?
+                        .is_empty()
+                    {
+                        DbError::Forbidden
+                    } else {
+                        DbError::NotOwner
+                    }
+                }
                 _ => DbError::Forbidden,
-            }
-            .into());
+            };
+            return Err(error.into());
         }
     }
     Ok((copy, guard, actor))
