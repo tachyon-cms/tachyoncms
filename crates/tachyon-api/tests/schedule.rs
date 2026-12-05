@@ -457,6 +457,131 @@ async fn schedule_needs_publish_right(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_manual_publish_cancels_the_scheduled_one(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let _worker = worker(&pool).await;
+    let (id, batched) = (post(&admin, "Old").await, post(&admin, "Old").await);
+    for id in [&id, &batched] {
+        let one = format!("/api/posts/{id}");
+        ok(
+            &admin,
+            "PUT",
+            &format!("{one}/schedule"),
+            Some(json!({"publishAt": at(1)})),
+        )
+        .await;
+        ok(&admin, "PATCH", &one, Some(json!({"title": "New"}))).await;
+    }
+    ok(&admin, "POST", &format!("/api/posts/{id}/publish"), None).await;
+    let batch = json!({"documents": [{"collection": "posts", "id": batched}]});
+    ok(&admin, "POST", "/api/publish-batch", Some(batch)).await;
+
+    run_due(&pool).await;
+    for id in [&id, &batched] {
+        assert_eq!(jobs(&pool, id).await, [job("publish", "cancelled")]);
+        let live = ok(&anon, "GET", &format!("/api/posts/{id}"), None).await;
+        assert_eq!(live["title"], "New", "the manual publish stays live");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_manual_unpublish_cancels_the_schedule(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let _worker = worker(&pool).await;
+    let id = post(&admin, "Live").await;
+    let one = format!("/api/posts/{id}");
+    ok(&admin, "POST", &format!("{one}/publish"), None).await;
+    ok(
+        &admin,
+        "PUT",
+        &format!("{one}/schedule"),
+        Some(json!({"publishAt": at(1), "unpublishAt": at(2)})),
+    )
+    .await;
+    ok(&admin, "POST", &format!("{one}/unpublish"), None).await;
+
+    run_due(&pool).await;
+    assert_eq!(
+        jobs(&pool, &id).await,
+        [job("publish", "cancelled"), job("unpublish", "cancelled")]
+    );
+    assert_problem(&call(&anon, "GET", &one, None).await, 404);
+    let draft = ok(&admin, "GET", &format!("{one}?draft=true"), None).await;
+    assert_eq!(draft["status"], "draft");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_manual_publish_keeps_the_scheduled_unpublish(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let _worker = worker(&pool).await;
+    let id = post(&admin, "Live").await;
+    let one = format!("/api/posts/{id}");
+    ok(
+        &admin,
+        "PUT",
+        &format!("{one}/schedule"),
+        Some(json!({"publishAt": at(1), "unpublishAt": at(2)})),
+    )
+    .await;
+    ok(&admin, "POST", &format!("{one}/publish"), None).await;
+    assert_eq!(
+        ok(&admin, "GET", &format!("{one}/schedule"), None).await["publishAt"],
+        Value::Null
+    );
+
+    run_due(&pool).await;
+    assert_eq!(
+        jobs(&pool, &id).await,
+        [job("publish", "cancelled"), job("unpublish", "done")]
+    );
+    assert_problem(&call(&anon, "GET", &one, None).await, 404);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_unpublish_must_come_after_the_publish(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let id = post(&admin, "Post").await;
+    let schedule = format!("/api/posts/{id}/schedule");
+    let same = at(2);
+    for body in [
+        json!({"publishAt": at(2), "unpublishAt": at(1)}),
+        json!({"publishAt": same, "unpublishAt": same}),
+    ] {
+        let res = call(&admin, "PUT", &schedule, Some(body.clone())).await;
+        assert_problem(&res, 422);
+        assert_eq!(res.json["errors"][0]["path"], "unpublishAt", "{body}");
+        assert_eq!(res.json["errors"][0]["message"], "must be after publishAt");
+    }
+    // Judged against the side already stored, either way round.
+    ok(&admin, "PUT", &schedule, Some(json!({"publishAt": at(2)}))).await;
+    let res = call(
+        &admin,
+        "PUT",
+        &schedule,
+        Some(json!({"unpublishAt": at(1)})),
+    )
+    .await;
+    assert_problem(&res, 422);
+    ok(
+        &admin,
+        "PUT",
+        &schedule,
+        Some(json!({"publishAt": null, "unpublishAt": at(1)})),
+    )
+    .await;
+    let res = call(&admin, "PUT", &schedule, Some(json!({"publishAt": at(3)}))).await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["errors"][0]["path"], "unpublishAt", "{}", res.json);
+    assert_eq!(
+        jobs(&pool, &id).await,
+        [job("publish", "cancelled"), job("unpublish", "queued")]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn trashing_cancels_schedule(pool: PgPool) {
     let admin = blog(&pool).await;
     let id = post(&admin, "Doomed").await;
