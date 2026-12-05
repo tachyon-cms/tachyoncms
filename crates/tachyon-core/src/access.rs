@@ -296,6 +296,12 @@ fn compile_group(
         };
         let one = json!({ name: { op: value } });
         match parse_filter_with(fields, &one, lookup) {
+            // Refused when rules are checked; a schema written straight to the database
+            // still never lets the state decide what a reader sees.
+            Ok(f) if crate::query::uses_status(&f) => {
+                tracing::warn!("an access rule names `_status`, so its condition matches nothing");
+                Compiled::Deny
+            }
             Ok(f) => Compiled::Filter(f.unguarded()),
             Err(e) => {
                 tracing::warn!("an access rule's condition matches nothing for this caller: {e}");
@@ -612,6 +618,7 @@ impl Checker<'_> {
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             };
+            check_target(self.fields, name, op, self.lookup).map_err(|e| e.to_string())?;
             if refs.is_empty() {
                 parse(value)?;
                 continue;
@@ -619,7 +626,6 @@ impl Checker<'_> {
             if NO_USER_VALUES.contains(&op) {
                 return Err("`$user` values can't be used with exists or near".into());
             }
-            check_target(self.fields, name, op, self.lookup).map_err(|e| e.to_string())?;
             // The literal members of a list beside `$user` values are known now.
             if let Value::Array(items) = value {
                 let literals: Vec<&Value> = items
@@ -3027,6 +3033,9 @@ mod tests {
             filter(json!({"team": {"in": ["red", "blue"]}}))
         );
 
+        // A rule naming the state, stored without being checked, matches nothing.
+        assert_eq!(run(json!({"_status": "published"}), &me), Compiled::Deny);
+
         // Signed out, a `$user` condition matches nothing: its group is refused, and an
         // `or` keeps only its other branches.
         assert_eq!(run(json!({"author": "$user.id"}), &anon), Compiled::Deny);
@@ -3269,6 +3278,18 @@ mod tests {
             read(json!({"team": {"exists": "$user.team"}})),
             Err("access.read: `$user` values can't be used with exists or near".into())
         );
+        // A rule on the document's state would decide which drafts a reader sees.
+        for (rule, op) in [
+            (json!({"_status": "published"}), "equals"),
+            (json!({"_status": {"in": ["$user.team"]}}), "in"),
+        ] {
+            assert_eq!(
+                read(rule),
+                Err(format!(
+                    "access.read: where[_status][{op}]: `_status` can't be used in an access rule"
+                ))
+            );
+        }
         assert_eq!(
             read(json!({"team": "$user.nope"})),
             Err("access.read: `$user.nope` isn't id, role or a users field".into())

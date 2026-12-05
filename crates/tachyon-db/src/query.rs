@@ -212,6 +212,7 @@ fn expr_in(target: &Target, base: &Base) -> String {
     match target {
         Target::Id => format!("{columns}id"),
         Target::CreatedAt => format!("{columns}created_at"),
+        Target::Status => format!("{columns}status"),
         // A published copy's own time (see `updated_at`); a source row has it already.
         Target::UpdatedAt if base.json.ends_with(DocCopy::Published.as_str()) => {
             format!("{columns}published_updated_at")
@@ -279,7 +280,7 @@ fn bind_list(qb: &mut QueryBuilder<Postgres>, target: &Target, values: &[Scalar]
                 .collect();
             qb.push_bind(numbers).push("::numeric[]");
         }
-        Target::Field { .. } => {
+        Target::Status | Target::Field { .. } => {
             qb.push_bind(texts().collect::<Vec<_>>());
         }
         Target::Via { .. } | Target::Row { .. } => {
@@ -1359,6 +1360,7 @@ fn sort_value(sort: Option<&Sort>, doc: &Document) -> Option<Scalar> {
     match &sort?.target {
         Target::Via { .. } | Target::Row { .. } => None,
         Target::Id => Some(Scalar::Text(doc.id.to_string())),
+        Target::Status => Some(Scalar::Text(doc.status.clone())),
         Target::CreatedAt => doc.created_at.format(&Rfc3339).ok().map(Scalar::Text),
         Target::UpdatedAt => doc.updated_at.format(&Rfc3339).ok().map(Scalar::Text),
         Target::Field { path, kind } => {

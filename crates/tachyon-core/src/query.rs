@@ -195,6 +195,8 @@ pub enum Target {
     Id,
     CreatedAt,
     UpdatedAt,
+    /// The document's state, `_status` in a query: draft, published or scheduled.
+    Status,
     /// A path of schema-validated field names, outermost first.
     Field {
         path: Vec<String>,
@@ -253,7 +255,7 @@ impl Target {
 
     pub fn kind(&self) -> ValueKind {
         match self.innermost() {
-            Self::Id => ValueKind::Text,
+            Self::Id | Self::Status => ValueKind::Text,
             Self::CreatedAt | Self::UpdatedAt => ValueKind::Date,
             Self::Field { kind, .. } => *kind,
             Self::Via { .. } | Self::Row { .. } => unreachable!("innermost is never Via or Row"),
@@ -391,6 +393,9 @@ impl Op {
 
     fn allowed(self, target: &Target) -> bool {
         use Op::*;
+        if *target == Target::Status {
+            return matches!(self, Equals | NotEquals | In);
+        }
         if target.is_builtin() && matches!(self, Exists | Like) {
             return false;
         }
@@ -449,6 +454,26 @@ fn err(param: &str, message: impl Into<String>) -> FilterError {
 /// Finds another collection's schema by slug, so a filter can reach through a relationship.
 pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<crate::CollectionSchema>;
 
+/// The query name of a document's state; reads give it as `status`.
+const STATUS: &str = "_status";
+
+/// Whether `f` filters on the document's state (`_status`).
+pub fn uses_status(f: &Filter) -> bool {
+    match f {
+        Filter::All(parts) | Filter::Any(parts) => parts.iter().any(uses_status),
+        Filter::Cond(c) => c.target == Target::Status,
+    }
+}
+
+/// Refuses a filter on `_status` over `target` when it has no drafts, whose documents
+/// are all published.
+pub fn check_status(f: &Filter, target: &crate::CollectionSchema) -> Result<(), String> {
+    if uses_status(f) && !target.drafts() {
+        return Err(format!("`_status`: `{}` has no drafts", target.slug));
+    }
+    Ok(())
+}
+
 /// The most relationships, and the most nested lists, one filter path may reach through.
 const MAX_HOPS: u8 = 3;
 
@@ -488,6 +513,13 @@ pub(crate) fn check_target(
     op: &str,
     lookup: Lookup<'_>,
 ) -> Result<(), FilterError> {
+    // A rule on the state would decide which drafts a reader sees; listing is its only use.
+    if name == STATUS {
+        return Err(err(
+            &format!("where[{name}][{op}]"),
+            "`_status` can't be used in an access rule",
+        ));
+    }
     let fields = data_fields(fields);
     Parser {
         fields: &fields,
@@ -645,10 +677,11 @@ impl Parser<'_> {
             ));
         }
         if !op.allowed(&target) {
-            return Err(err(
-                param,
-                format!("{} can't be used on this field", op.as_str()),
-            ));
+            let message = match target {
+                Target::Status => "`_status` takes equals, not_equals or in".to_owned(),
+                _ => format!("{} can't be used on this field", op.as_str()),
+            };
+            return Err(err(param, message));
         }
         Ok((op, target, field))
     }
@@ -686,6 +719,9 @@ fn resolve(
             "id" => return Ok((Target::Id, None)),
             "createdAt" => return Ok((Target::CreatedAt, None)),
             "updatedAt" => return Ok((Target::UpdatedAt, None)),
+            // Only the listed document's own: no field can take the name (they start with
+            // a letter), so a legacy field named `status` keeps that key.
+            STATUS if scope.collection.is_none() => return Ok((Target::Status, None)),
             _ => {}
         }
     }
@@ -1076,6 +1112,14 @@ fn not_a_date_time(v: &Value) -> String {
 }
 
 fn scalar(target: &Target, field: Option<&Field>, v: &Value) -> Result<Scalar, String> {
+    if *target == Target::Status {
+        // The `documents.status` check constraint.
+        return v
+            .as_str()
+            .filter(|s| matches!(*s, "draft" | "published" | "scheduled"))
+            .map(|s| Scalar::Text(s.to_owned()))
+            .ok_or_else(|| "`_status` is draft, published or scheduled".into());
+    }
     let kind = field.map(|f| &f.kind);
     match (target.kind(), kind) {
         (ValueKind::List, Some(FieldKind::Number { .. })) => number(v)
@@ -1174,6 +1218,9 @@ pub fn parse_sort(fields: &[Field], input: &str) -> Result<Sort, FilterError> {
     };
     let (target, _) =
         resolve(&scope, name, name, "sorted", None, Hops::default()).map_err(|m| err("sort", m))?;
+    if target == Target::Status {
+        return Err(err("sort", "`_status` can't be sorted"));
+    }
     if let Target::Row { .. } = target {
         return Err(err(
             "sort",
@@ -1479,6 +1526,78 @@ mod tests {
             ),
         ] {
             assert_eq!(filter(qs).unwrap_err(), message, "{qs}");
+        }
+    }
+
+    #[test]
+    fn status_takes_its_three_states_and_three_operators() {
+        let cond = |op, value| {
+            Filter::Cond(Cond {
+                target: Target::Status,
+                op,
+                value,
+            })
+        };
+        let text = |s: &str| Scalar::Text(s.into());
+        assert_eq!(
+            filter("where[_status][equals]=scheduled"),
+            Ok(cond(Op::Equals, Operand::One(text("scheduled"))))
+        );
+        assert_eq!(
+            filter("where[_status][not_equals]=draft"),
+            Ok(cond(Op::NotEquals, Operand::One(text("draft"))))
+        );
+        assert_eq!(
+            filter("where[_status][in]=draft,published"),
+            Ok(cond(
+                Op::In,
+                Operand::Many(vec![text("draft"), text("published")])
+            ))
+        );
+        assert!(uses_status(
+            &filter("where[or][0][_status][equals]=draft").unwrap()
+        ));
+        assert!(!uses_status(&filter("where[title][equals]=draft").unwrap()));
+        for op in ["not_in", "like", "exists", "gt", "contains", "near"] {
+            assert_eq!(
+                filter(&format!("where[_status][{op}]=draft")),
+                Err(format!(
+                    "where[_status][{op}]: `_status` takes equals, not_equals or in"
+                )),
+            );
+        }
+        for qs in [
+            "where[_status][equals]=live",
+            "where[_status][equals]=Draft",
+            "where[_status][in]=draft,live",
+        ] {
+            let message = filter(qs).unwrap_err();
+            assert!(
+                message.ends_with(": `_status` is draft, published or scheduled"),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            parse_sort(&fields(), "-_status").unwrap_err().to_string(),
+            "sort: `_status` can't be sorted"
+        );
+        // Only the listed document's own state; list rows have none.
+        assert_eq!(
+            filter("where[links._status][equals]=draft"),
+            Err("where[links._status][equals]: unknown field `links._status`".into())
+        );
+    }
+
+    #[test]
+    fn status_isnt_allowed_in_rules() {
+        let none = |_: &str| None;
+        for op in ["equals", "in"] {
+            assert_eq!(
+                check_target(&fields(), "_status", op, &none)
+                    .unwrap_err()
+                    .to_string(),
+                format!("where[_status][{op}]: `_status` can't be used in an access rule")
+            );
         }
     }
 

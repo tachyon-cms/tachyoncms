@@ -768,11 +768,64 @@ pub fn check_upload_referrers<'a>(
     if referrers.is_empty() {
         return Ok(());
     }
+    // Collections come in no set order; the message shouldn't change with it.
+    referrers.sort_unstable();
     Err(SchemaError::Referenced(format!(
         "{} can't stop holding files while these upload fields point at it: {}; change them first",
         changed.slug,
         referrers.join(", ")
     )))
+}
+
+/// Refuses `changed` without drafts while another collection's join `where` or
+/// `filterOptions` filters it on `_status`, naming them. Its own fields are left to
+/// `check_join_targets` and `check_link_targets`.
+pub fn check_status_referrers<'a>(
+    changed: &CollectionSchema,
+    others: impl IntoIterator<Item = &'a CollectionSchema>,
+) -> Result<(), SchemaError> {
+    if changed.drafts() {
+        return Ok(());
+    }
+    let slug = changed.slug.as_str();
+    let mut referrers = Vec::new();
+    for other in others.into_iter().filter(|o| o.slug != slug) {
+        for j in other.join_fields() {
+            if j.collection == slug && j.r#where.as_ref().is_some_and(names_status) {
+                referrers.push(format!("{}.{}", other.slug, j.path));
+            }
+        }
+        let filtered = |k: &FieldKind| k.link().is_some_and(|l| l.filter_options.is_some());
+        for (path, f) in other.fields_where(&filtered) {
+            let link = f.kind.link().expect("kept for its link");
+            if link.relation_to.allows(slug) && link.filter_options.is_some_and(names_status) {
+                referrers.push(format!("{}.{path}", other.slug));
+            }
+        }
+    }
+    if referrers.is_empty() {
+        return Ok(());
+    }
+    // Collections come in no set order; the message shouldn't change with it.
+    referrers.sort_unstable();
+    Err(SchemaError::InvalidChange(format!(
+        "{slug} can't turn drafts off while these filters use `_status` on it: {}; change them first",
+        referrers.join(", ")
+    )))
+}
+
+/// Whether a stored `where` names `_status`, at its top or inside `and`/`or`, the only
+/// places the parser takes it.
+fn names_status(group: &Map<String, Value>) -> bool {
+    group.iter().any(|(k, v)| match k.as_str() {
+        "_status" => true,
+        "and" | "or" => match v {
+            Value::Array(items) => items.iter().filter_map(Value::as_object).any(names_status),
+            Value::Object(m) => m.values().filter_map(Value::as_object).any(names_status),
+            _ => false,
+        },
+        _ => false,
+    })
 }
 
 /// A `relationship` or `upload` field's link options; see `FieldKind::link`.
@@ -1982,6 +2035,7 @@ impl CollectionSchema {
                 if filter.near().is_some() {
                     return Err(invalid(NEAR_IN_JOIN.into()));
                 }
+                crate::query::check_status(&filter, target).map_err(invalid)?;
             }
             if let Some(sort) = &j.sort {
                 crate::query::parse_sort(target.data(), sort)
@@ -2254,11 +2308,17 @@ impl CollectionSchema {
                             .filter(|s| s.kind == CollectionKind::Collection)
                     }
                 };
-                crate::query::parse_filter_with(target.data(), &Value::Object(w.clone()), &reach)
-                    .map_err(|e| SchemaError::At {
+                let at = |message: String| SchemaError::At {
                     path: format!("fields.{path}.filterOptions"),
-                    message: format!("in {slug}: {e}"),
-                })?;
+                    message: format!("in {slug}: {message}"),
+                };
+                let filter = crate::query::parse_filter_with(
+                    target.data(),
+                    &Value::Object(w.clone()),
+                    &reach,
+                )
+                .map_err(|e| at(e.to_string()))?;
+                crate::query::check_status(&filter, target).map_err(at)?;
             }
         }
         Ok(())
@@ -5780,6 +5840,72 @@ mod tests {
         assert_eq!(check_upload_referrers(&off, [&tags]), Ok(()));
         let on = schema(json!({"slug": "media", "upload": true, "fields": []}));
         assert_eq!(check_upload_referrers(&on, [&posts]), Ok(()));
+    }
+
+    #[test]
+    fn turning_drafts_off_is_refused_while_filters_use_status_on_it() {
+        let off = schema(json!({"slug": "posts", "fields": [
+            {"name": "category", "type": "relationship", "relationTo": "categories"}
+        ]}));
+        let on = schema(
+            json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+                {"name": "category", "type": "relationship", "relationTo": "categories"}
+            ]}),
+        );
+        let status = json!({"or": [{"_status": {"equals": "published"}}]});
+        let categories = schema(json!({"slug": "categories", "fields": [
+            {"name": "g", "type": "group", "fields": [
+                {"name": "posts", "type": "join", "collection": "posts", "on": "category",
+                 "where": status}
+            ]}
+        ]}));
+        let picks = schema(json!({"slug": "picks", "fields": [
+            {"name": "post", "type": "relationship", "relationTo": ["posts", "pages"],
+             "filterOptions": status}
+        ]}));
+        let plain = schema(json!({"slug": "plain", "fields": [
+            {"name": "post", "type": "relationship", "relationTo": "posts",
+             "filterOptions": {"category": {"exists": true}}}
+        ]}));
+        assert_eq!(
+            check_status_referrers(&off, [&categories, &picks, &plain, &off]),
+            Err(SchemaError::InvalidChange(
+                "posts can't turn drafts off while these filters use `_status` on it: categories.g.posts, picks.post; change them first".into()
+            ))
+        );
+        assert_eq!(check_status_referrers(&off, [&plain]), Ok(()));
+        assert_eq!(check_status_referrers(&on, [&categories, &picks]), Ok(()));
+    }
+
+    #[test]
+    fn referrers_are_named_in_order_whatever_order_they_come_in() {
+        let media = schema(json!({"slug": "media", "fields": []}));
+        let cover = |slug: &str| {
+            schema(json!({"slug": slug, "fields": [
+                {"name": "cover", "type": "upload", "relationTo": "media"}
+            ]}))
+        };
+        let (a, b) = (cover("apples"), cover("pears"));
+        assert_eq!(
+            check_upload_referrers(&media, [&b, &a]),
+            Err(SchemaError::Referenced(
+                "media can't stop holding files while these upload fields point at it: apples.cover, pears.cover; change them first".into()
+            ))
+        );
+        let posts = schema(json!({"slug": "posts", "fields": []}));
+        let pick = |slug: &str| {
+            schema(json!({"slug": slug, "fields": [
+                {"name": "post", "type": "relationship", "relationTo": "posts",
+                 "filterOptions": {"_status": {"equals": "published"}}}
+            ]}))
+        };
+        let (a, b) = (pick("apples"), pick("pears"));
+        assert_eq!(
+            check_status_referrers(&posts, [&b, &a]),
+            Err(SchemaError::InvalidChange(
+                "posts can't turn drafts off while these filters use `_status` on it: apples.post, pears.post; change them first".into()
+            ))
+        );
     }
 
     #[test]
