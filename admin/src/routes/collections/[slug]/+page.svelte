@@ -105,6 +105,11 @@
   let missing = $state<string>();
   let error = $state<Problem>();
   let trashed = $state<{ slug: string; id: string; title: string; restored?: boolean }>();
+  // One trashed from its edit screen arrives with the navigation here.
+  $effect(() => {
+    const from = page.state.trashed;
+    if (from) trashed = { ...from };
+  });
   // Bumped after a trash or an undo, so the rows and counts are read again.
   let changed = $state(0);
   // A trash or an undo on its way, so neither is sent twice.

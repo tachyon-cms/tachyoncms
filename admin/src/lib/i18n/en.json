@@ -143,5 +143,12 @@
   "edit.addNew": "Add new {label}",
   "edit.save": "Save",
   "edit.saving": "Saving…",
-  "edit.saved": "Saved."
+  "edit.saved": "Saved.",
+  "edit.leave": "Leave without saving? Your changes will be lost.",
+  "publish.heading": "Publish",
+  "publish.create": "Create",
+  "publish.trash": "Move to Trash",
+  "publish.lastSaved": "Last saved {time}",
+  "publish.readOnly": "You can view this {label} but not change it.",
+  "save.failed": "Couldn't save: the server didn't answer. Nothing was saved; your changes are still here."
 }

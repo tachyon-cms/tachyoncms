@@ -1,0 +1,73 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { createForm } from "#lib/form/form.svelte.ts";
+import type { SchemaEntry } from "#lib/session.svelte.ts";
+import { loadDocument, save } from "./save.ts";
+
+vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
+const { goto } = await import("$app/navigation");
+
+const fetchMock = vi.fn<typeof fetch>();
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const entry: SchemaEntry = {
+  id: "pages",
+  schemaVersion: 1,
+  schema: { slug: "pages", fields: [{ name: "title", type: "text" }] },
+  builtin: false,
+  dataOnly: [],
+};
+const ID = "0193a5b2-7c1d-7000-8000-00000000000a";
+const sent = (i: number) => fetchMock.mock.calls[i] as [string, RequestInit];
+
+beforeEach(() => vi.stubGlobal("fetch", fetchMock));
+afterEach(() => {
+  fetchMock.mockReset();
+  vi.mocked(goto).mockReset();
+  vi.unstubAllGlobals();
+});
+
+test("create posts then replaces the URL with the id", async () => {
+  const form = createForm(entry, null, "create");
+  form.values.title = "Hello";
+  fetchMock.mockResolvedValueOnce(json(201, { id: ID, title: "Hello", updatedAt: "2026-12-05T10:00:00.000Z" }));
+  const doc = await save(form, { slug: "pages", draft: false });
+  expect(doc.id).toBe(ID);
+  const [url, init] = sent(0);
+  expect([url, init.method, JSON.parse(String(init.body))]).toEqual(["/api/pages", "POST", { title: "Hello" }]);
+  expect(goto).toHaveBeenCalledWith(`/admin/collections/pages/${ID}/`, { replace: true });
+  // Saved, so the leave guard has nothing to ask about on the way.
+  expect(form.dirty).toBe(false);
+});
+
+test("PATCH carries Tachyon-If-Updated-At and takes the answer's updatedAt", async () => {
+  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit");
+  form.values.title = "New";
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "New", updatedAt: "2026-12-05T10:05:00.000Z" }));
+  await save(form, { slug: "pages", id: ID, draft: false });
+  const [url, init] = sent(0);
+  expect([url, init.method, JSON.parse(String(init.body))]).toEqual([`/api/pages/${ID}`, "PATCH", { title: "New" }]);
+  expect(new Headers(init.headers).get("tachyon-if-updated-at")).toBe("2026-12-05T10:00:00.000Z");
+  expect(form.updatedAt).toBe("2026-12-05T10:05:00.000Z");
+  expect(form.dirty).toBe(false);
+  expect(goto).not.toHaveBeenCalled();
+});
+
+test("a save the server never answered leaves the values and dirty as they were", async () => {
+  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit");
+  form.values.title = "New";
+  fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  await expect(save(form, { slug: "pages", id: ID, draft: false })).rejects.toMatchObject({ status: 0 });
+  expect(form.values.title).toBe("New");
+  expect(form.dirty).toBe(true);
+  expect(form.updatedAt).toBe("2026-12-05T10:00:00.000Z");
+});
+
+test("loading reads the document and its own access together", async () => {
+  fetchMock.mockImplementation(async (url) =>
+    String(url).endsWith("/access") ? json(200, { update: false, fields: {} }) : json(200, { id: ID, title: "T" }),
+  );
+  const { doc, access } = await loadDocument("pages", ID, { draft: true });
+  expect(fetchMock.mock.calls.map((c) => c[0]).sort()).toEqual([`/api/pages/${ID}/access`, `/api/pages/${ID}?depth=1&draft=true`]);
+  expect(doc.title).toBe("T");
+  expect(access.update).toBe(false);
+});

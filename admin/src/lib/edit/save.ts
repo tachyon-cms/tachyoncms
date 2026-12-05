@@ -1,0 +1,48 @@
+import { goto } from "$app/navigation";
+import { request } from "#lib/api/client.ts";
+import type { Form } from "#lib/form/form.svelte.ts";
+import { docHref } from "#lib/nav.ts";
+import { heldRequest } from "#lib/session.svelte.ts";
+
+type Obj = Record<string, unknown>;
+type Answers = { read?: boolean; create?: boolean; update?: boolean };
+/** S5's answer for one document: `/api/access`'s entry with each "conditional" settled. */
+export type DocAccess = { update?: boolean; delete?: boolean; fields?: Record<string, Answers> };
+
+const docPath = (slug: string, id: string) => `/api/${slug}/${encodeURIComponent(id)}`;
+
+/** A document as the edit screen opens it (D13), and what the caller may do with it (S5). */
+export async function loadDocument(
+  slug: string,
+  id: string,
+  { draft, signal }: { draft: boolean; signal?: AbortSignal },
+): Promise<{ doc: Obj; access: DocAccess }> {
+  const path = docPath(slug, id);
+  const [doc, access] = await Promise.all([
+    request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined }, signal }),
+    request<DocAccess>("GET", `${path}/access`, { signal }),
+  ]);
+  return { doc, access };
+}
+
+/** Saves `form` (D15): a new document is posted and the screen moves to its id, an existing
+ * one is patched on the `updatedAt` it was loaded or last saved at. Throws what the API
+ * throws, leaving the form's values and dirty state as they were. */
+export async function save(form: Form, { slug, id, draft }: { slug: string; id?: string; draft: boolean }): Promise<Obj> {
+  const sent = form.beginSave();
+  const json = form.patch();
+  if (id === undefined) {
+    const doc = await heldRequest<Obj & { id: string }>("POST", `/api/${slug}`, { json });
+    await form.markSaved(doc, sent);
+    // The edit screen reads it back, as saved. `docHref` is built with resolve().
+    // eslint-disable-next-line svelte/no-navigation-without-resolve
+    await goto(docHref(slug, doc.id), { replace: true });
+    return doc;
+  }
+  const path = docPath(slug, id);
+  // Without a known `updatedAt` no precondition can be right, so none is sent.
+  const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
+  const answer = await heldRequest<Obj>("PATCH", path, { json, headers });
+  await form.markSaved(answer, sent, () => request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined } }));
+  return answer;
+}
