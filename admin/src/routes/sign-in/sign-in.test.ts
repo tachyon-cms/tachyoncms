@@ -74,6 +74,22 @@ test("signed in, it goes to a safe next", async () => {
   expect(String(fetchMock.mock.calls[0][0])).not.toContain("pw");
 });
 
+test("a next the router can't place is opened as a page load", async () => {
+  history.replaceState(null, "", "/admin/sign-in/?next=%2Fadmin%2Fcollections%2Farticles%2F");
+  fetchMock
+    .mockResolvedValueOnce(answer(200, { user: { id: "u1" } }))
+    .mockResolvedValueOnce(answer(200, { id: "u1", email: "ann@example.com" }))
+    .mockResolvedValueOnce(answer(200, { collections: {}, globals: {} }))
+    .mockResolvedValueOnce(answer(200, { docs: [] }));
+  vi.mocked(goto).mockRejectedValueOnce(new Error("no route"));
+  const replace = vi.fn();
+  vi.stubGlobal("location", { ...location, search: location.search, origin: location.origin, replace });
+  render(Page);
+  await fill();
+  await vi.waitFor(() => expect(replace).toHaveBeenCalledWith("/admin/collections/articles/"));
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 test("the password fields let a password manager in", () => {
   render(Page);
   expect(screen.getByLabelText("Email").getAttribute("autocomplete")).toBe("username");

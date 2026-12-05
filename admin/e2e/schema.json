@@ -1,0 +1,122 @@
+[
+  {
+    "slug": "callout",
+    "kind": "block",
+    "labels": { "singular": "Callout", "plural": "Callouts" },
+    "fields": [
+      { "name": "tone", "type": "select", "options": ["info", "warning"] },
+      { "name": "text", "type": "textarea", "required": true },
+      {
+        "name": "warningCode",
+        "type": "text",
+        "admin": { "condition": { "field": "tone", "equals": "warning" } }
+      }
+    ]
+  },
+  {
+    "slug": "topics",
+    "labels": { "singular": "Topic", "plural": "Topics" },
+    "access": { "read": { "signedIn": true } },
+    "admin": { "useAsTitle": "name" },
+    "fields": [{ "name": "name", "type": "text", "required": true }]
+  },
+  {
+    "slug": "library",
+    "labels": { "singular": "File", "plural": "Library" },
+    "folders": true,
+    "upload": {
+      "mimeTypes": ["image/*", "application/pdf"],
+      "crop": true,
+      "focalPoint": true,
+      "imageSizes": [{ "name": "thumbnail", "width": 300, "height": 300 }],
+      "adminThumbnail": "thumbnail"
+    },
+    "fields": [{ "name": "alt", "type": "text" }]
+  },
+  {
+    "slug": "articles",
+    "labels": { "singular": "Article", "plural": "Articles" },
+    "folders": true,
+    "url": "/articles/{slug}",
+    "versions": { "drafts": { "autosave": { "interval": 2000 } } },
+    "admin": { "useAsTitle": "title", "defaultColumns": ["title", "topic"] },
+    "fields": [
+      { "name": "title", "type": "text", "required": true },
+      { "name": "slug", "type": "slug", "from": "title" },
+      { "name": "topic", "type": "relationship", "relationTo": "topics" },
+      { "name": "body", "type": "richText", "relationTo": ["articles"] }
+    ]
+  },
+  {
+    "slug": "kinds",
+    "labels": { "singular": "Kind", "plural": "Kinds" },
+    "admin": { "useAsTitle": "text" },
+    "fields": [
+      { "name": "text", "type": "text", "required": true },
+      { "name": "textarea", "type": "textarea" },
+      { "name": "number", "type": "number" },
+      { "name": "boolean", "type": "boolean" },
+      { "name": "date", "type": "date" },
+      { "name": "email", "type": "email" },
+      { "name": "url", "type": "url" },
+      { "name": "select", "type": "select", "options": ["one", { "label": "Two", "value": "two" }] },
+      { "name": "radio", "type": "radio", "options": ["left", "right"] },
+      { "name": "code", "type": "code", "language": "html" },
+      { "name": "point", "type": "point" },
+      { "name": "slug", "type": "slug", "from": "text" },
+      { "name": "relationship", "type": "relationship", "relationTo": ["articles", "topics", "users"] },
+      { "name": "upload", "type": "upload", "relationTo": "library" },
+      { "name": "json", "type": "json" },
+      { "name": "group", "type": "group", "fields": [{ "name": "inner", "type": "text" }] },
+      {
+        "name": "array",
+        "type": "array",
+        "fields": [
+          {
+            "type": "row",
+            "fields": [
+              { "name": "kind", "type": "select", "options": ["plain", "linked"] },
+              {
+                "name": "href",
+                "type": "url",
+                "admin": { "condition": { "field": "array.kind", "equals": "linked" } }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "blocks",
+        "type": "blocks",
+        "blocks": [
+          { "blockRef": "callout" },
+          { "slug": "quote", "fields": [{ "name": "quote", "type": "textarea" }] }
+        ]
+      },
+      { "name": "richText", "type": "richText", "relationTo": ["articles", "library"] },
+      {
+        "type": "collapsible",
+        "label": "More",
+        "initiallyCollapsed": true,
+        "fields": [{ "name": "note", "type": "text" }]
+      },
+      {
+        "type": "tabs",
+        "tabs": [
+          { "label": "First", "fields": [{ "name": "first", "type": "text" }] },
+          { "name": "second", "label": "Second", "fields": [{ "name": "value", "type": "text" }] }
+        ]
+      },
+      { "name": "side", "type": "text", "admin": { "position": "sidebar" } }
+    ]
+  },
+  {
+    "slug": "settings",
+    "kind": "global",
+    "labels": { "singular": "Settings", "plural": "Settings" },
+    "fields": [
+      { "name": "siteName", "type": "text" },
+      { "name": "tagline", "type": "text" }
+    ]
+  }
+]

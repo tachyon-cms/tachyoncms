@@ -1,0 +1,127 @@
+import AxeBuilder from "@axe-core/playwright";
+import { test as base, expect, request as newRequest } from "@playwright/test";
+import type { APIRequestContext, BrowserContext, BrowserContextOptions, Page } from "@playwright/test";
+import { freePort, startServer } from "./server.ts";
+import { startProxy } from "./tls-proxy.ts";
+
+export { expect };
+
+export const BASE = "https://localhost:3443";
+/** Every account the suite makes has this password. */
+export const PASSWORD = "e2e-correct-horse-battery";
+export const ADMIN = { email: "admin@e2e.test", name: "Ada Admin" };
+export type Role = "admin" | "editor" | "author" | "viewer";
+/** The accounts seed.setup.ts makes, besides the Admin from setup.spec.ts. */
+export const USERS: Record<Role, { email: string; name: string }> = {
+  admin: ADMIN,
+  editor: { email: "editor@e2e.test", name: "Eddie Editor" },
+  author: { email: "author@e2e.test", name: "Aubrey Author" },
+  viewer: { email: "viewer@e2e.test", name: "Vic Viewer" },
+};
+
+/** A title no other test or run uses. */
+export const uniqueTitle = (prefix = "E2E") =>
+  `${prefix} ${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+
+/** Fails the test on any CSP violation in the context's pages: that's how a run-time
+ * `<style>` or an inline script would show. */
+async function watchCsp(context: BrowserContext, seen: string[]) {
+  await context.exposeBinding("tachyonCspViolation", (_source, text: string) => {
+    seen.push(text);
+  });
+  await context.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (e) => {
+      const report = (window as unknown as { tachyonCspViolation: (t: string) => void }).tachyonCspViolation;
+      report(`${e.effectiveDirective} blocked ${e.blockedURI || "inline"} at ${e.sourceFile}:${e.lineNumber}`);
+    });
+  });
+}
+
+/** An API client signed in as `email`, sending the admin's Origin as a browser would. */
+export async function apiAs(email: string, password = PASSWORD, baseURL = BASE): Promise<APIRequestContext> {
+  const api = await newRequest.newContext({ baseURL, ignoreHTTPSErrors: true, extraHTTPHeaders: { origin: baseURL } });
+  const res = await api.post("/api/auth/login", { data: { email, password } });
+  expect(res.status(), await res.text()).toBe(200);
+  return api;
+}
+
+type Fixtures = {
+  /** Another browser context like the test's own, its CSP watched too; closed afterwards. */
+  newContext: (opts?: BrowserContextOptions) => Promise<BrowserContext>;
+};
+type WorkerFixtures = {
+  /** The API as the seeded Admin. */
+  admin: APIRequestContext;
+};
+
+export const test = base.extend<Fixtures & { csp: string[] }, WorkerFixtures>({
+  // eslint-disable-next-line no-empty-pattern -- Playwright reads the fixtures from the pattern.
+  csp: async ({}, use) => {
+    const seen: string[] = [];
+    await use(seen);
+    expect(seen, "CSP violations").toEqual([]);
+  },
+  context: async ({ context, csp }, use) => {
+    await watchCsp(context, csp);
+    await use(context);
+  },
+  newContext: async ({ browser, csp, contextOptions }, use) => {
+    const made: BrowserContext[] = [];
+    await use(async (opts) => {
+      const context = await browser.newContext({ ...contextOptions, ignoreHTTPSErrors: true, ...opts });
+      await watchCsp(context, csp);
+      made.push(context);
+      return context;
+    });
+    for (const c of made) await c.close();
+  },
+  admin: [
+    // eslint-disable-next-line no-empty-pattern -- as above
+    async ({}, use) => {
+      const api = await apiAs(ADMIN.email);
+      await use(api);
+      await api.dispose();
+    },
+    { scope: "worker" },
+  ],
+});
+
+/** Runs axe with the WCAG 2.2 AA tags on what the page shows now; any violation fails. */
+export async function expectAccessible(page: Page): Promise<void> {
+  const { violations } = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
+  expect(violations).toEqual([]);
+}
+
+/** Signs in through the sign-in page, landing on the dashboard. */
+export async function signIn(page: Page, role: Role | { email: string }, base = ""): Promise<void> {
+  const email = typeof role === "string" ? USERS[role].email : role.email;
+  await page.goto(`${base}/admin/sign-in/`);
+  await page.getByLabel("Email").fill(email);
+  await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page).toHaveURL(/\/admin\/$/);
+}
+
+/** A new account of `role` that no other test uses, made through `/api/users`. */
+export async function newUser(admin: APIRequestContext, role: Role, name = uniqueTitle(role)) {
+  const email = `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}@e2e.test`;
+  const res = await admin.post("/api/users", { data: { name, email, password: PASSWORD, role } });
+  expect(res.status(), await res.text()).toBe(201);
+  const { id } = (await res.json()) as { id: string };
+  return { id, email, name };
+}
+
+/** An empty install of its own, server and proxy, for a test that can't share the main one. */
+export async function ownInstall(opts: { lockoutAttempts?: number | null } = {}) {
+  const port = await freePort();
+  const base = `https://localhost:${port}`;
+  const server = await startServer({ ...opts, publicUrl: base });
+  const proxy = await startProxy(server.url, port);
+  return {
+    base,
+    async stop() {
+      await proxy.stop();
+      await server.stop();
+    },
+  };
+}

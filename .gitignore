@@ -3,3 +3,5 @@
 /uploads
 crates/*/uploads
 /admin/build/
+/admin/test-results/
+/admin/playwright-report/

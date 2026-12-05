@@ -20,10 +20,15 @@
     error = undefined;
     try {
       if ((await signIn(email.trim(), password)) === "ok") {
-        const next = new URLSearchParams(location.search).get("next");
-        // safeNext gives a path under /admin/ already, so it isn't resolved again.
-        // eslint-disable-next-line svelte/no-navigation-without-resolve
-        await goto(safeNext(next, location.origin), { replaceState: true });
+        const next = safeNext(new URLSearchParams(location.search).get("next"), location.origin);
+        try {
+          // safeNext gives a path under /admin/ already, so it isn't resolved again.
+          // eslint-disable-next-line svelte/no-navigation-without-resolve
+          await goto(next, { replaceState: true });
+        } catch {
+          // The router refuses a path it has no route for; a page load shows the admin's 404.
+          location.replace(next);
+        }
         return;
       }
       error = { text: t("errors.cookie") };

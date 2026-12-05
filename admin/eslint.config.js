@@ -57,7 +57,7 @@ export default defineConfig(
   },
   // Node runs only the config files and tests; the app itself runs in the browser.
   {
-    files: ["*.{js,ts}", "scripts/*.mjs", "**/*.test.ts"],
+    files: ["*.{js,ts}", "scripts/*.mjs", "**/*.test.ts", "e2e/**/*.ts"],
     languageOptions: { globals: globals.node },
     rules: { "no-restricted-globals": "off" },
   },
