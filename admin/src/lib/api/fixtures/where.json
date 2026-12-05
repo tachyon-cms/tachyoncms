@@ -62,8 +62,13 @@
     "parsed": { "select": { "title": "true", "author": "true" }, "depth": "2", "draft": "true" }
   },
   {
-    "query": { "joins": { "posts": { "page": 2 } }, "limit": 2, "page": 2, "sort": null },
+    "query": { "joins": { "posts": { "page": 2 } }, "limit": 2, "page": 2 },
     "encoded": "joins[posts][page]=2&limit=2&page=2",
     "parsed": { "joins": { "posts": { "page": "2" } }, "limit": "2", "page": "2" }
+  },
+  {
+    "query": { "where": { "color": { "in": ["red", "blue"] }, "summary": { "exists": true } } },
+    "encoded": "where[color][in]=red,blue&where[summary][exists]=true",
+    "parsed": { "where": { "color": { "in": "red,blue" }, "summary": { "exists": "true" } } }
   }
 ]

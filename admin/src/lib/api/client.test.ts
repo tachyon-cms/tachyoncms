@@ -77,3 +77,83 @@ test("a form body goes as is, without a JSON content type", async () => {
   expect(init?.body).toBe(form);
   expect(new Headers(init?.headers).has("content-type")).toBe(false);
 });
+
+test("a 2xx answer that isn't JSON is an ApiError", async () => {
+  fetchMock.mockResolvedValueOnce(new Response("<html>", { status: 200, headers: { "x-request-id": "r9" } }));
+  const e = await api.request("GET", "/api/posts").catch((e: unknown) => e);
+  expect(e).toBeInstanceOf(errors.ApiError);
+  expect(e).toMatchObject({ status: 200, requestId: "r9" });
+});
+
+// Just enough of XMLHttpRequest for upload(): each test drives the instance by hand.
+class FakeXhr {
+  static last: FakeXhr | undefined;
+  status = 0;
+  responseText = "";
+  headers: Record<string, string> = {};
+  upload: { onprogress?: (e: { loaded: number; total: number }) => void } = {};
+  onload?: () => void;
+  onerror?: () => void;
+  onabort?: () => void;
+  sent = false;
+  opened: string[] = [];
+  constructor() {
+    FakeXhr.last = this;
+  }
+  open(method: string, url: string) {
+    this.opened = [method, url];
+  }
+  send() {
+    this.sent = true;
+  }
+  abort() {
+    this.onabort?.();
+  }
+  getResponseHeader(name: string) {
+    return this.headers[name.toLowerCase()] ?? null;
+  }
+  answer(status: number, body: string, headers: Record<string, string>) {
+    Object.assign(this, { status, responseText: body, headers });
+    this.onload?.();
+  }
+}
+
+test("upload reports progress and parses the answer", async () => {
+  vi.stubGlobal("XMLHttpRequest", FakeXhr);
+  const progress: number[][] = [];
+  const done = api.upload("/api/media", new FormData(), (loaded, total) => progress.push([loaded, total]));
+  const xhr = FakeXhr.last!;
+  expect(xhr.opened).toEqual(["POST", "/api/media"]);
+  xhr.upload.onprogress?.({ loaded: 5, total: 10 });
+  xhr.answer(201, '{"id":"m1"}', { "content-type": "application/json" });
+  expect(await done).toEqual({ id: "m1" });
+  expect(progress).toEqual([[5, 10]]);
+});
+
+test("upload turns a problem answer into an ApiError", async () => {
+  vi.stubGlobal("XMLHttpRequest", FakeXhr);
+  const done = api.upload("/api/media", new FormData(), () => {});
+  FakeXhr.last!.answer(413, '{"title":"Too large","status":413,"requestId":"r1"}', {
+    "content-type": "application/problem+json",
+  });
+  await expect(done).rejects.toMatchObject({ name: "ApiError", status: 413, title: "Too large", requestId: "r1" });
+});
+
+test("aborting an upload mid-flight rejects with an AbortError", async () => {
+  vi.stubGlobal("XMLHttpRequest", FakeXhr);
+  const ctl = new AbortController();
+  const done = api.upload("/api/media", new FormData(), () => {}, ctl.signal);
+  ctl.abort();
+  await expect(done).rejects.toMatchObject({ name: "AbortError" });
+});
+
+test("an upload aborted before it starts rejects without sending", async () => {
+  vi.stubGlobal("XMLHttpRequest", FakeXhr);
+  FakeXhr.last = undefined;
+  const ctl = new AbortController();
+  ctl.abort();
+  await expect(api.upload("/api/media", new FormData(), () => {}, ctl.signal)).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  expect(FakeXhr.last).toBeUndefined();
+});

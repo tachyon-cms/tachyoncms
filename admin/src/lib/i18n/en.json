@@ -8,5 +8,6 @@
   "test.showing": "Showing {count} of {total}",
   "errors.busy": "The server is busy; try again in {seconds} seconds",
   "errors.network": "The server didn't answer. Check your connection, then try again.",
-  "errors.status": "The server answered with an error ({status})."
+  "errors.status": "The server answered with an error ({status}).",
+  "errors.badAnswer": "The server's answer didn't make sense. Try again, and if it keeps happening, report it with the request ID."
 }

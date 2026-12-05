@@ -1,3 +1,4 @@
+import { t } from "#lib/i18n/t.ts";
 import { ApiError, networkError, toApiError } from "./errors.ts";
 import { noteFailure, noteRead } from "./watch.ts";
 import { encodeQuery, type Query } from "./where.ts";
@@ -15,7 +16,6 @@ const withQuery = (path: string, query?: Query) => {
   return qs ? `${path}?${qs}` : path;
 };
 
-const parse = (text: string) => (text ? JSON.parse(text) : undefined);
 
 /** Calls the API with the session cookie. Throws `ApiError` on any non-2xx answer or none. */
 export async function request<T>(method: string, path: string, opts: Options = {}): Promise<T> {
@@ -50,9 +50,17 @@ function answer<T>(method: string, path: string, status: number, header: (name: 
     noteFailure(status, path);
     throw toApiError(status, header, text);
   }
+  let body: T;
+  try {
+    body = text ? JSON.parse(text) : undefined;
+  } catch {
+    throw new ApiError({ status, title: t("errors.badAnswer"), requestId: header("x-request-id") ?? undefined });
+  }
   if (method === "GET") noteRead(path);
-  return parse(text) as T;
+  return body;
 }
+
+const aborted = () => new DOMException("The upload was cancelled.", "AbortError");
 
 /** POSTs `form` with upload progress, which fetch can't report. */
 export function upload<T>(
@@ -62,6 +70,8 @@ export function upload<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
+    // An XHR aborted before send() fires no abort event, so it would never settle.
+    if (signal?.aborted) return reject(aborted());
     const xhr = new XMLHttpRequest();
     xhr.open("POST", path);
     xhr.upload.onprogress = (e) => onProgress(e.loaded, e.total);
@@ -69,13 +79,12 @@ export function upload<T>(
       try {
         resolve(answer<T>("POST", path, xhr.status, (n) => xhr.getResponseHeader(n), xhr.responseText));
       } catch (e) {
-        reject(e as ApiError);
+        reject(e);
       }
     };
     xhr.onerror = () => reject(networkError());
-    xhr.onabort = () => reject(new DOMException("The upload was cancelled.", "AbortError"));
+    xhr.onabort = () => reject(aborted());
     signal?.addEventListener("abort", () => xhr.abort(), { once: true });
-    if (signal?.aborted) return xhr.abort();
     xhr.send(form);
   });
 }

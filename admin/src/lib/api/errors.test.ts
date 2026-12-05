@@ -10,7 +10,7 @@ test("problem+json becomes ApiError with requestId", () => {
     detail: "Fix the fields shown.",
     requestId: "req-1",
     code: "stale",
-    errors: [{ path: "title", message: "is required" }],
+    errors: [{ path: "title", message: "is required", extra: 1 }, { path: 2 }, "x", null],
   };
   const e = toApiError(400, headers({ "content-type": "application/problem+json" }), JSON.stringify(body));
   expect(e).toMatchObject({
@@ -39,4 +39,11 @@ test("a broken problem body still becomes an ApiError", () => {
 test("a 503 with Retry-After says how long to wait", () => {
   const e = toApiError(503, headers({ "content-type": "application/problem+json", "retry-after": "7" }), "{}");
   expect(e.detail).toBe("The server is busy; try again in 7 seconds");
+});
+
+test("a Retry-After that isn't a positive number of seconds gives no wait time", () => {
+  for (const retry of ["0", "-3", "1.5", "Wed, 21 Oct 2026 07:28:00 GMT", ""]) {
+    const e = toApiError(503, headers({ "content-type": "application/problem+json", "retry-after": retry }), '{"detail":"d"}');
+    expect(e.detail).toBe("d");
+  }
 });

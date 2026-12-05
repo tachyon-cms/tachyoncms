@@ -23,6 +23,10 @@ export class ApiError extends Error {
 
 const text = (v: unknown) => (typeof v === "string" ? v : undefined);
 
+const isFieldError = (e: unknown): e is { path: string; message: string } =>
+  typeof e === "object" && e !== null && "path" in e && "message" in e &&
+  typeof e.path === "string" && typeof e.message === "string";
+
 /** The `ApiError` for a non-2xx answer, from its status, headers and body text. */
 export function toApiError(status: number, header: (name: string) => string | null, body: string): ApiError {
   let p: Record<string, unknown> = {};
@@ -33,14 +37,15 @@ export function toApiError(status: number, header: (name: string) => string | nu
       // A broken body still leaves the status to report.
     }
   }
-  const seconds = Number(header("retry-after"));
-  const busy = status === 503 && header("retry-after") !== null && Number.isInteger(seconds);
+  const retry = header("retry-after")?.trim() ?? "";
+  const seconds = /^\d+$/.test(retry) ? Number(retry) : 0;
+  const busy = status === 503 && seconds > 0;
   return new ApiError({
     status,
     title: text(p.title) ?? t("errors.status", { status }),
     detail: busy ? t("errors.busy", { seconds }) : text(p.detail),
     code: text(p.code),
-    errors: Array.isArray(p.errors) ? p.errors : [],
+    errors: Array.isArray(p.errors) ? p.errors.filter(isFieldError).map(({ path, message }) => ({ path, message })) : [],
     requestId: text(p.requestId) ?? header("x-request-id") ?? undefined,
   });
 }

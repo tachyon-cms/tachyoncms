@@ -21,8 +21,10 @@ export function onMaybeSignedOut(cb: () => void): () => void {
 /** What the client reports after each failed answer. */
 export function noteFailure(status: number, key: string): void {
   // Sign-in refusals are 401 by design, and `me`'s own 401 is the answer, not a hint.
-  if (key.startsWith("/api/auth/")) return;
-  if (status === 401 || ((status === 403 || status === 404) && read.has(key))) void checkMe();
+  if (key === "/api/auth/login" || key === "/api/auth/me") return;
+  // A document or global counts as read when its collection's list was.
+  const known = read.has(key) || read.has(key.slice(0, key.lastIndexOf("/")));
+  if (status === 401 || ((status === 403 || status === 404) && known)) void checkMe();
 }
 
 function checkMe(): Promise<void> {

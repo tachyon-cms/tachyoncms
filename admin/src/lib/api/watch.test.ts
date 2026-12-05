@@ -94,6 +94,23 @@ test("only me's 401 signs out; a 200 doesn't", async () => {
   expect(signedOut).not.toHaveBeenCalled();
 });
 
+test("a 401 from another auth route checks me", async () => {
+  fetchMock.mockResolvedValueOnce(answer(401)).mockResolvedValueOnce(answer(401));
+  await api.request("POST", "/api/auth/password", { json: {} }).catch(() => {});
+  await settle();
+  expect(meCalls()).toBe(1);
+  expect(signedOut).toHaveBeenCalledOnce();
+});
+
+test("a 404 on a document whose collection was listed checks me", async () => {
+  fetchMock.mockResolvedValueOnce(answer(200));
+  await api.request("GET", "/api/posts", { query: { limit: 10 } });
+  fetchMock.mockResolvedValueOnce(answer(404)).mockResolvedValueOnce(answer(200));
+  await api.request("GET", "/api/posts/9").catch(() => {});
+  await settle();
+  expect(meCalls()).toBe(1);
+});
+
 test("a refused sign-in doesn't check me", async () => {
   fetchMock.mockResolvedValueOnce(answer(401));
   await api.request("POST", "/api/auth/login", { json: {} }).catch(() => {});
