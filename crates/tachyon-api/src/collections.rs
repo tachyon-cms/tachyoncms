@@ -17,8 +17,8 @@ use tachyon_core::access;
 use tachyon_core::auth::Action;
 use tachyon_core::diff::Renames;
 use tachyon_core::{
-    CollectionKind, CollectionSchema, FieldError, SchemaError, check_upload_referrers,
-    explain_parse_error,
+    CollectionKind, CollectionSchema, Field, FieldError, SchemaError, built_in_fields_json,
+    check_upload_referrers, explain_parse_error,
 };
 use tachyon_db::DbError;
 use tachyon_db::collections::{self, Collection};
@@ -48,8 +48,21 @@ pub(crate) const SCHEMA_PREVIEW: &str = "schema_preview";
 /// A new collection whose indexes take too long to build inside its request.
 pub(crate) const SCHEMA_CREATE: &str = "schema_create";
 
+/// A schema as the routes answer it, beside what's worked out on read and never stored or
+/// taken back: `builtin`, for the system's own collections, and `dataOnly`, the fields only
+/// stored data has (see `CollectionSchema::data_only`).
 fn to_json(c: &Collection) -> Value {
-    json!({ "id": c.id, "schemaVersion": c.schema_version, "schema": c.schema.to_compact_json() })
+    entry_json(c, &c.schema.data_only())
+}
+
+fn entry_json(c: &Collection, data_only: &[Field]) -> Value {
+    json!({
+        "id": c.id,
+        "schemaVersion": c.schema_version,
+        "schema": c.schema.to_compact_json(),
+        "builtin": c.is_folders() || c.schema.slug == tachyon_db::auth::USERS,
+        "dataOnly": built_in_fields_json(data_only),
+    })
 }
 
 fn schema_error(e: SchemaError) -> ApiError {
@@ -218,14 +231,18 @@ const STORAGE_INTERNALS: &[&str] = &[
     "modifyResponseHeaders",
 ];
 
+/// A schema as `shown` gives it, with its `dataOnly` fields.
+type Shown = (Collection, Vec<Field>);
+
 /// The schemas a caller without the Schemas ability is shown: each collection and global
 /// they can read, pruned to the fields they can read and without its access rules, and the
-/// shared blocks those still reach, pruned the same way. `None` when they may see them all.
+/// shared blocks those still reach, pruned the same way, each with its `dataOnly` fields
+/// pruned as well. `None` when they may see them all.
 fn shown(
     principal: &Principal,
     access: &Access,
     all: &[Collection],
-) -> Result<Option<Vec<Collection>>, ApiError> {
+) -> Result<Option<Vec<Shown>>, ApiError> {
     if matches!(principal, Principal::Anonymous) {
         return Err(ApiError::Unauthorized("Sign in first.".into()));
     }
@@ -234,11 +251,14 @@ fn shown(
     }
     let caller = access.caller();
     let lookup = |slug: &str| access.lookup(slug);
-    let show = |c: &Collection| Collection {
-        schema: sqlx::types::Json(access::shown_schema(&c.schema, &caller, &lookup)),
-        ..c.clone()
+    let show = |c: &Collection| {
+        let shown = Collection {
+            schema: sqlx::types::Json(access::shown_schema(&c.schema, &caller, &lookup)),
+            ..c.clone()
+        };
+        (shown, access::shown_data_only(&c.schema, &caller, &lookup))
     };
-    let mut out: Vec<Collection> = all
+    let mut out: Vec<Shown> = all
         .iter()
         .filter(|c| c.schema.kind != CollectionKind::Block)
         .filter(|c| access.permits_any(Action::Read, c))
@@ -246,25 +266,25 @@ fn shown(
         .collect();
     let mut i = 0;
     while i < out.len() {
-        for slug in out[i].schema.block_refs() {
+        for slug in out[i].0.schema.block_refs() {
             let block = all
                 .iter()
                 .find(|b| b.schema.slug == slug && b.schema.kind == CollectionKind::Block);
             if let Some(b) = block
-                && !out.iter().any(|o| o.schema.slug == slug)
+                && !out.iter().any(|(o, _)| o.schema.slug == slug)
             {
                 out.push(show(b));
             }
         }
         i += 1;
     }
-    out.sort_by(|a, b| a.schema.slug.cmp(&b.schema.slug));
+    out.sort_by(|(a, _), (b, _)| a.schema.slug.cmp(&b.schema.slug));
     Ok(Some(out))
 }
 
 /// `to_json` for a schema `shown` gave.
-fn shown_json(c: &Collection) -> Value {
-    let mut v = to_json(c);
+fn shown_json((c, data_only): &Shown) -> Value {
+    let mut v = entry_json(c, data_only);
     if let Some(Value::Object(upload)) = v["schema"].get_mut("upload") {
         upload.retain(|k, _| !STORAGE_INTERNALS.contains(&k.as_str()));
     }
@@ -377,7 +397,10 @@ pub async fn get_one(
     };
     Ok(Json(match shown(&principal, &access, &all)? {
         None => to_json(&found(&all)?),
-        Some(shown) => shown_json(&found(&shown)?),
+        Some(shown) => {
+            let entry = shown.into_iter().find(|(c, _)| c.schema.slug == slug);
+            shown_json(&entry.ok_or(ApiError::NotFound)?)
+        }
     }))
 }
 
@@ -472,8 +495,16 @@ fn change_request(
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
     let req: ChangeRequest = serde_json::from_value(json_body(body)?)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let schema = parse_schema(&req.schema)?;
+    let schema = changed_schema(&req)?;
     Ok((slug, req, schema))
+}
+
+/// A change's schema, its admin options following its renames before it's checked: a
+/// renamed field they still name by its old name is named by its new one.
+fn changed_schema(req: &ChangeRequest) -> Result<CollectionSchema, ApiError> {
+    let mut schema = parse_schema(&req.schema)?;
+    schema.rename_admin_names(&req.renames);
+    Ok(schema)
 }
 
 fn change_error(e: ChangeError) -> ApiError {
@@ -772,7 +803,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
             failed(job, ApiError::Forbidden(why.into()), false)
         })?;
     authorize(&principal, Action::Schemas, "").map_err(api)?;
-    let schema = parse_schema(&req.schema).map_err(api)?;
+    let schema = changed_schema(&req).map_err(api)?;
     let creating = job.kind == SCHEMA_CREATE;
     if creating {
         check_create(state, &schema).await.map_err(api)?;
