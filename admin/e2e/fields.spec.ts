@@ -127,6 +127,8 @@ test.describe("field editors", { tag: "@cross" }, () => {
     await field(page, "Number").fill("12x");
     await group(page, "Point").getByLabel("Longitude").fill("1");
     await field(page, "Json").fill("{");
+    // Left first: the message leaving draws would move Save between press and release.
+    await field(page, "Json").blur();
     await save(page).click();
     const summary = page.locator(".summary");
     await expect(summary).toBeFocused();
