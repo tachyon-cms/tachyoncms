@@ -33,6 +33,46 @@ test.describe("the shell", { tag: "@cross" }, () => {
     await expect(sidebar(page)).toBeHidden();
   });
 
+  test("widening past 960 px with the slide-over open leaves the normal sidebar", async ({ page }) => {
+    await page.setViewportSize({ width: 800, height: 900 });
+    await signIn(page, "editor");
+    await page.getByRole("button", { name: "Menu" }).click();
+    await expect(sidebar(page)).toBeVisible();
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await expect.poll(() => page.locator("#sidebar").evaluate((n) => n.matches(":popover-open"))).toBe(false);
+    await expect(sidebar(page)).toBeVisible();
+    // Nothing covers the page: a click reaches the content.
+    await glance(page).getByRole("link", { name: /Articles$/ }).click({ trial: true, timeout: 2000 });
+  });
+
+  test("focus moving up a scrolled page stays below the top bar", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 260 });
+    await signIn(page, "editor");
+    const links = glance(page).getByRole("link");
+    await expect(links).toHaveCount(16);
+    const first = links.first();
+    // The first row just under the top edge, where the sticky bar covers it.
+    await first.evaluate((n) => scrollTo(0, n.getBoundingClientRect().top + scrollY - 10));
+    await links.nth(1).evaluate((n) => (n as HTMLElement).focus({ preventScroll: true }));
+    await page.keyboard.press("Shift+Tab");
+    await expect(first).toBeFocused();
+    const bar = (await page.getByRole("banner").boundingBox())!;
+    expect((await first.boundingBox())!.y).toBeGreaterThanOrEqual(bar.y + bar.height);
+  });
+
+  test("a Viewer who can read nothing gets empty panels, not the install hint", async ({ page }) => {
+    await page.route(
+      (url) => url.pathname === "/api/access",
+      (r) => r.fulfill({ json: { collections: {}, globals: {}, schemas: false, users: false } }),
+    );
+    await signIn(page, "viewer");
+    await expect(page.getByText("Recently edited")).toBeVisible();
+    await expect(page.getByText("Nothing has been edited yet.")).toBeVisible();
+    await expect(page.getByText("tachyon schema apply")).toHaveCount(0);
+    await expect(glance(page).getByRole("listitem")).toHaveCount(0);
+    await expectAccessible(page);
+  });
+
   test("dashboard counts cap at 8 collections", async ({ page }) => {
     const asked = new Set<string>();
     page.on("request", (r) => {

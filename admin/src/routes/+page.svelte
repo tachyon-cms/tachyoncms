@@ -1,24 +1,28 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import type { ResolvedPathname } from "$app/types";
   import { request } from "#lib/api/client.ts";
   import { ago } from "#lib/i18n/ago.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { navItems } from "#lib/nav.ts";
+  import { adminHref, navItems } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, session, type Problem, type Schema } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
 
   type Doc = { id: string; updatedAt: string } & Record<string, unknown>;
-  type Recent = { href: string; title: string; type: string; updatedAt: string };
+  type Recent = { href: ResolvedPathname; title: string; type: string; updatedAt: string };
 
   // Only the first 8 sidebar collections the user can read, so a large install doesn't send
   // dozens of requests; the sidebar reaches the rest (D10).
   const shown = navItems(session.schemas, session.access)
-    .map((item) => session.schemas.find((e) => `/admin/collections/${e.schema.slug}/` === item.href)?.schema)
+    .map((item) => session.schemas.find((e) => adminHref(`collections/${e.schema.slug}/`) === item.href)?.schema)
     .filter((s): s is Schema => !!s && can(s.slug, "read"))
     .slice(0, 8);
 
+  // The install hint is for an install with no collections of its own, not for a user who can
+  // read none of them.
+  const noCollections = !session.schemas.some((e) => !e.builtin && (e.schema.kind ?? "collection") === "collection");
   const number = new Intl.NumberFormat("en");
   let counts = $state<Record<string, number>>({});
   let recent = $state<Recent[]>();
@@ -45,7 +49,7 @@
     });
     const { singular } = labelOf(s);
     return docs.map((d) => ({
-      href: `/admin/collections/${s.slug}/${d.id}/`,
+      href: adminHref(`collections/${s.slug}/${d.id}/`),
       title: titleOf(s, d),
       type: singular,
       updatedAt: d.updatedAt,
@@ -70,7 +74,7 @@
 <main>
   <h1>{t("dashboard.heading")}</h1>
   {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
-  {#if shown.length === 0}
+  {#if noCollections}
     <p>{#each empty as part, i (i)}{#if i % 2}<code>{part}</code>{:else}{part}{/if}{/each}</p>
   {:else}
     <div class="panels">
@@ -83,14 +87,14 @@
             {@const label = labelOf(s)}
             {@const count = counts[s.slug]}
             <li>
-              <a href="/admin/collections/{s.slug}/">
+              <a href={adminHref(`collections/${s.slug}/`)}>
                 {count === undefined
                   ? label.plural
                   : t("dashboard.count", { count: number.format(count), label: count === 1 ? label.singular : label.plural })}
               </a>
               {#if can(s.slug, "create")}
                 <span aria-hidden="true">·</span>
-                <a href="/admin/collections/{s.slug}/new/">
+                <a href={adminHref(`collections/${s.slug}/new/`)}>
                   {s.upload ? t("dashboard.upload") : t("dashboard.addNew")}
                 </a>
               {/if}

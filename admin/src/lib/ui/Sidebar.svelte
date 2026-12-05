@@ -1,5 +1,6 @@
 <script lang="ts">
   import { afterNavigate } from "$app/navigation";
+  import { resolve } from "$app/paths";
   import { page } from "$app/state";
   import { t } from "#lib/i18n/t.ts";
   import type { NavItem } from "#lib/nav.ts";
@@ -18,12 +19,20 @@
     }, []),
   );
 
+  const home = resolve("/");
   const current = (href: string) =>
-    (href === "/admin/" ? page.url.pathname === href : page.url.pathname.startsWith(href)) ? "page" : undefined;
+    (href === home ? page.url.pathname === href : page.url.pathname.startsWith(href)) ? "page" : undefined;
 
-  // Under 960 px the sidebar is a popover the Menu button opens; going somewhere closes it.
-  afterNavigate(() => {
+  // Under 960 px the sidebar is a popover the Menu button opens. Going somewhere closes it, and
+  // so does widening the window, or its backdrop would stay over the page.
+  const close = () => {
     if (nav?.matches(":popover-open")) nav.hidePopover();
+  };
+  afterNavigate(close);
+  $effect(() => {
+    const wide = matchMedia("(min-width: 960px)");
+    wide.addEventListener("change", close);
+    return () => wide.removeEventListener("change", close);
   });
 </script>
 
@@ -31,7 +40,7 @@
   <p class="brand"><Icon name="logo" />{t("nav.brand")}</p>
   <ul>
     <li>
-      <a href="/admin/" aria-current={current("/admin/")}><Icon name="dashboard" />{t("nav.dashboard")}</a>
+      <a href={home} aria-current={current(home)}><Icon name="dashboard" />{t("nav.dashboard")}</a>
     </li>
   </ul>
   {#each groups as group, i (i)}

@@ -42,6 +42,29 @@ test("navItems orders ungrouped, Media, named groups A-Z, Settings", () => {
   ]);
 });
 
+test("a group named Media or Settings joins that built-in section", () => {
+  const schemas = [
+    entry({ slug: "media", upload: {} }),
+    entry({ slug: "authors", admin: { group: "Blog" } }),
+    entry({ slug: "videos", admin: { group: "Media" } }),
+    entry({ slug: "site", kind: "global" }),
+    entry({ slug: "seo", admin: { group: "Settings" } }),
+  ];
+  const access: Access = {
+    collections: readable("media", "authors", "videos", "seo"),
+    globals: readable("site"),
+    schemas: false,
+    users: false,
+  };
+  expect(navItems(schemas, access).map((i) => `${i.group}: ${i.label}`)).toEqual([
+    "Media: Media",
+    "Media: Videos",
+    "Blog: Authors",
+    "Settings: Site",
+    "Settings: Seo",
+  ]);
+});
+
 test("hidden, blocks, builtin and unreadable are left out", () => {
   const schemas = [
     entry({ slug: "posts" }),

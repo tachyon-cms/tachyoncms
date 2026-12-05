@@ -11,12 +11,11 @@ export function humanise(name: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-/** A collection's or global's names: its `labels`, else its slug as words. */
+/** A collection's or global's names: its `labels`, else its slug as words (D8). The slug isn't
+ * made singular: guessing English plurals reads "news" as "New". */
 export function labelOf(schema: Pick<Schema, "slug" | "labels">): { singular: string; plural: string } {
-  const plural = humanise(schema.slug);
-  // shortcut: English plurals in -s and -ies only; a schema says anything else with `labels`.
-  const singular = plural.replace(/ies$/, "y").replace(/([^s])s$/, "$1");
-  return { singular: schema.labels?.singular ?? singular, plural: schema.labels?.plural ?? plural };
+  const { singular, plural } = schema.labels ?? {};
+  return { singular: singular ?? plural ?? humanise(schema.slug), plural: plural ?? singular ?? humanise(schema.slug) };
 }
 
 /** A field's label: its `label`, else its name as words. */

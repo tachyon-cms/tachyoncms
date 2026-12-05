@@ -55,3 +55,6 @@ test("<iframe>, <object> and <embed> elements are errors", () => {
 
 test("tests keep the run-time <style> rule", () =>
   expect(rules('document.createElement("style");', "src/lib/x.test.ts")).toContain("no-restricted-syntax"));
+
+test("a link not built with resolve() is an error", () =>
+  expect(rules('<a href="/admin/x/">x</a>', "src/lib/x.svelte")).toContain("svelte/no-navigation-without-resolve"));
