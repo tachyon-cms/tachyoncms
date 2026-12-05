@@ -399,7 +399,8 @@ async fn other_update_rules_keep_the_generic_refusal(pool: PgPool) {
     let id = post.json["id"].as_str().unwrap();
     let uri = format!("/api/posts/{id}");
 
-    // The author owns the document and can read it.
+    // An explicit update rule replaces the default ownership-only restriction.
+    // This test guards the existing generic refusal behavior.
     let read = send(&author, "GET", &uri, None).await;
     assert_eq!(read.status, 200, "{}", read.json);
 

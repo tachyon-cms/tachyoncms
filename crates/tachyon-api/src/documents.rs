@@ -692,30 +692,12 @@ pub(crate) async fn may_change(
             .await?
             .is_empty()
         {
-            let error = match (own, &guard) {
-                (Some(_), None) => DbError::NotOwner,
-                (Some(_), Some(_)) => {
-                    // Keep the access filter, but remove the ownership
-                    // restriction to identify an ownership-only refusal.
-                    let may = Readable {
-                        filter: guard.clone(),
-                        copy,
-                        owner: None,
-                        otherwise: None,
-                    };
-                    let one = HashMap::from([(c.id, may)]);
-                    if get_many_readable(&state.pool, &[id], &one)
-                        .await?
-                        .is_empty()
-                    {
-                        DbError::Forbidden
-                    } else {
-                        DbError::NotOwner
-                    }
-                }
+            return Err(match (own, &guard) {
+                // With ownership-only access, the guard is just the read filter already checked by write_guard.
+                (Some(_), _) => DbError::NotOwner,
                 _ => DbError::Forbidden,
-            };
-            return Err(error.into());
+            }
+            .into());
         }
     }
     Ok((copy, guard, actor))
