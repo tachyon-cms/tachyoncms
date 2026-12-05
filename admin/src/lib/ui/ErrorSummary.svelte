@@ -47,7 +47,14 @@
     padding-left: 1.25rem;
     overflow-wrap: anywhere;
   }
+  /* WCAG 2.5.8: each link gets a 24px target, whatever the font's line height. */
+  li + li {
+    margin-top: 0.25rem;
+  }
   a {
+    display: inline-block;
+    min-height: 24px;
+    padding-block: 2px;
     color: var(--c-danger);
   }
 </style>
