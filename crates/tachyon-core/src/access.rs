@@ -280,7 +280,7 @@ fn members(v: &Value) -> Option<Vec<&Map<String, Value>>> {
 
 /// Compiled one condition at a time, so a `$user` value that can't be used rules out only
 /// its own condition.
-// ponytail: the parser's MAX_CONDITIONS and MAX_DEPTH apply per condition here, not to the
+// NOTE: the parser's MAX_CONDITIONS and MAX_DEPTH apply per condition here, not to the
 // whole rule. Rules are written by admins and serde bounds JSON depth; count conditions
 // across the rule in `check_rules` if rules ever come from less trusted hands.
 fn compile_group(

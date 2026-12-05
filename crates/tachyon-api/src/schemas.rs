@@ -125,7 +125,7 @@ impl Schemas {
     /// the same slug is replaced, and a shared block's new definition reaches every schema
     /// naming it. `changed` itself is first in the list, expanded.
     /// Refuses when `changed` names a shared block that doesn't exist.
-    // ponytail: expands every schema per schema save; fine for admin-rate saves, keep the
+    // NOTE: expands every schema per schema save; fine for admin-rate saves, keep the
     // expanded snapshot and redo only the schemas naming `changed` if that ever shows.
     pub fn with_saved(
         &self,
@@ -152,7 +152,7 @@ impl Schemas {
 
     /// A collection's schema by slug, for filters that reach through relationships. Globals
     /// aren't linkable, so they're left out.
-    // ponytail: clones the schema per relationship a filter crosses; borrow from the
+    // NOTE: clones the schema per relationship a filter crosses; borrow from the
     // snapshot if that shows up in a profile.
     pub fn lookup(&self, slug: &str) -> Option<CollectionSchema> {
         self.get(slug)

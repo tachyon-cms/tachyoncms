@@ -692,7 +692,7 @@ pub(crate) type Shapes = HashMap<String, Select>;
 
 /// How a populated document of `c` is cut down: `populate[its collection]`, or else its
 /// collection's `defaultPopulate`, or not at all.
-// ponytail: defaultPopulate is parsed per populated document; cache the parsed Select on the
+// NOTE: defaultPopulate is parsed per populated document; cache the parsed Select on the
 // collection if it shows up in a profile.
 pub(crate) fn child_shape(c: &Collection, shapes: &Shapes) -> Option<Select> {
     if let Some(select) = shapes.get(&c.schema.slug) {
@@ -819,7 +819,7 @@ pub(crate) fn json_size(value: &Value) -> usize {
 /// as the caller may read it, whatever the depth, in one query for all of `items`: a link
 /// to a document they can't read, or whose collection has no `url`, is its text alone, and
 /// an upload node holding a file they can't read is left out.
-// ponytail: a second query per level beside populate's own, and it also reads the targets
+// NOTE: a second query per level beside populate's own, and it also reads the targets
 // of relationship fields inside block nodes, which render as IDs. Fold it into populate's
 // query if rendered reads show up in a profile.
 async fn render(
