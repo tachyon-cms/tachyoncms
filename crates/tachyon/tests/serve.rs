@@ -277,3 +277,23 @@ async fn schema_apply_prints_no_postgres_notices(pool: sqlx::PgPool) {
     let (ok, _, stderr) = tachyon(&pool, dir.path(), &apply);
     assert!(!ok && !stderr.is_empty(), "{stderr}");
 }
+
+/// The second line says whether this binary carries the admin, so a release can check it
+/// without a database.
+#[test]
+fn version_reports_the_admin_on_line_two() {
+    let out = Command::new(env!("CARGO_BIN_EXE_tachyon"))
+        .arg("--version")
+        .env_remove("TACHYON_DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert_eq!(lines[0], concat!("tachyon ", env!("CARGO_PKG_VERSION")));
+    assert!(
+        ["admin: built", "admin: not built"].contains(&lines[1]),
+        "{stdout}"
+    );
+}

@@ -57,7 +57,7 @@ async fn setup_creates_the_first_admin_once(pool: PgPool) {
     let app = tachyon_api::router(pool).await.unwrap();
     assert_eq!(
         send(&app, "GET", "/api/setup", None).await.json,
-        json!({"needed": true})
+        json!({"needed": true, "publicUrl": "http://localhost:3000"})
     );
     let (a, b) = tokio::join!(setup(&app), setup(&app));
     let mut statuses = [a.status.as_u16(), b.status.as_u16()];
@@ -72,8 +72,28 @@ async fn setup_creates_the_first_admin_once(pool: PgPool) {
     );
     assert_eq!(
         send(&app, "GET", "/api/setup", None).await.json,
-        json!({"needed": false})
+        json!({"needed": false, "publicUrl": "http://localhost:3000"})
     );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn setup_answers_public_url_before_and_after_setup(pool: PgPool) {
+    let options = tachyon_api::Options {
+        auth: tachyon_api::auth::AuthConfig {
+            public_url: "https://user:secret@cms.example.com/base/".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let app = tachyon_api::router_with(pool, options).await.unwrap();
+    // Only the origin goes out: never the path, never userinfo.
+    let before = send(&app, "GET", "/api/setup", None).await.json;
+    assert_eq!(before["publicUrl"], "https://cms.example.com");
+    assert_eq!(before["needed"], true);
+    assert_eq!(setup(&app).await.status, 201);
+    let after = send(&app, "GET", "/api/setup", None).await.json;
+    assert_eq!(after["publicUrl"], "https://cms.example.com");
+    assert_eq!(after["needed"], false);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -478,6 +498,23 @@ async fn bearer_tokens_skip_the_origin_check(pool: PgPool) {
         .header("authorization", format!("Bearer {token}"))
         .header("origin", "https://another-front-end.example");
     assert_eq!(send_with(&app, req, None).await.status, 204);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_cross_site_write_carries_code_origin(pool: PgPool) {
+    let app = tachyon_api::router(pool).await.unwrap();
+    setup(&app).await;
+    let session = cookie(&login(&app, "admin@example.com", PASSWORD, false).await);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/auth/logout")
+        .header("cookie", &session)
+        .header("origin", "https://evil.test");
+    let res = send_with(&app, req, None).await;
+    assert_problem(&res, 403);
+    assert_eq!(res.json["code"], "origin");
+    assert_eq!(res.json["title"], "Forbidden");
+    assert_eq!(res.json["detail"], "This request came from another site.");
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

@@ -120,9 +120,11 @@ pub(crate) async fn user_json(
 }
 
 async fn setup_needed(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        json!({ "needed": !auth::has_accounts(&state.pool).await? }),
-    ))
+    // The admin names this address when a write is refused as cross-site, before sign-in.
+    Ok(Json(json!({
+        "needed": !auth::has_accounts(&state.pool).await?,
+        "publicUrl": super::principal::origin_of(&state.auth.config.public_url),
+    })))
 }
 
 #[derive(Deserialize)]
@@ -444,6 +446,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            admin: crate::admin::AdminState::unbuilt(),
         };
         // Every turn taken, as by a flood of other checks.
         let cores = std::thread::available_parallelism().map_or(1, usize::from);

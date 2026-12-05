@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
@@ -80,6 +80,13 @@ enum SchemaCommand {
     },
 }
 
+/// What `--version` prints after the name: a release checks the second line, since a binary
+/// built without `admin/build` serves only a placeholder at `/admin/`.
+fn version_text(built: bool) -> String {
+    let admin = if built { "built" } else { "not built" };
+    format!("{}\nadmin: {admin}", env!("CARGO_PKG_VERSION"))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -92,7 +99,13 @@ async fn main() -> anyhow::Result<()> {
         }))
         .init();
 
-    let cli = Cli::parse();
+    let cli = Cli::from_arg_matches(
+        &Cli::command()
+            // Leaked once at startup: clap takes a `String` only with its `string` feature.
+            .version(&*version_text(tachyon_admin::built()).leak())
+            .get_matches(),
+    )
+    .unwrap_or_else(|e| e.exit());
     // Client commands talk to a server over HTTP: they never read tachyon.toml or connect to
     // the database, so a laptop's broken local config can't block them.
     if let Command::Content { command } = cli.command {
@@ -157,20 +170,23 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve => {
             let jobs = jobs.expect("checked before connecting");
             let running = jobs.running.clone();
+            let auth = config.auth_config().map_err(anyhow::Error::msg)?;
+            let public_url = auth.public_url.clone();
             let options = tachyon_api::Options {
-                auth: config.auth_config().map_err(anyhow::Error::msg)?,
+                auth,
                 jobs,
                 schema_inline_rows: None,
                 request_timeout: None,
                 uploads: config.uploads_config().map_err(anyhow::Error::msg)?,
                 live_preview: config.live_preview_config().map_err(anyhow::Error::msg)?,
                 allow_id_on_create: config.allow_id_on_create,
+                admin: tachyon_api::AdminFiles::default(),
             };
             let app = tachyon_api::router_with(pool.clone(), options).await?;
             let listener = tokio::net::TcpListener::bind(config.listen).await?;
             tracing::info!(addr = %config.listen, "listening");
             if let Some(warning) =
-                config::setup_warning(tachyon_db::auth::has_accounts(&pool).await?)
+                config::setup_warning(tachyon_db::auth::has_accounts(&pool).await?, &public_url)
             {
                 tracing::warn!("{warning}");
             }

@@ -1919,6 +1919,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            admin: crate::admin::AdminState::unbuilt(),
         };
         let spool = |name: &str, bytes: &[u8]| {
             let mut file = tachyon_media::spool_in(&std::env::temp_dir()).unwrap();
@@ -1966,6 +1967,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            admin: crate::admin::AdminState::unbuilt(),
         };
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
         let mut file = tachyon_media::spool_in(&std::env::temp_dir()).unwrap();
