@@ -14,8 +14,6 @@ export type Form = {
   /** What was last loaded or saved, as `values` held it then. */
   readonly baseline: Obj;
   readonly dirty: boolean;
-  /** Error messages by data path. */
-  errors: Record<string, string>;
   /** The document's `updatedAt` as last loaded or saved, for `Tachyon-If-Updated-At`. */
   readonly updatedAt: string | null;
   /** Titles and thumbnails of the documents the links point at. */
@@ -47,7 +45,6 @@ export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create
   let values = $state(structuredClone(start));
   let baseline = $state.raw(start);
   let updatedAt = $state(mode === "edit" && typeof loaded?.updatedAt === "string" ? loaded.updatedAt : null);
-  const errors = $state<Record<string, string>>({});
   const patch = () => buildPatch(fields, baseline, $state.snapshot(values) as Obj, may);
   // shortcut: every change rebuilds the whole patch; revisit if long rich text lags (19.x).
   const dirty = $derived(Object.keys(patch()).length > 0);
@@ -73,7 +70,6 @@ export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create
     get dirty() {
       return dirty;
     },
-    errors,
     get updatedAt() {
       return updatedAt;
     },

@@ -42,15 +42,18 @@ export function place(fields: Field[], path: string, where: Where): Placed | und
     const rest = path.slice(p.length + 1).split(".");
     if (f.type === "group") return place(f.fields ?? [], path, { doc, lists, prefix: p, name: n });
     if (f.type === "array" || f.type === "blocks") {
+      // The row itself, or its own keys, are the list's to show; a field in it, its own.
+      if (rest.length === 1 || (rest.length === 2 && (rest[1] === "id" || rest[1] === "blockType"))) return own;
       const row = join(p, rest[0]);
       const inner = f.type === "array" ? f.fields : blockFields(f, (read(doc, row) as Obj | undefined)?.blockType, n);
       const r = inner && place(inner, path, { doc, prefix: row, name: n, lists: [...lists, { name: n, row }] });
-      return r ? (r.containers.unshift(row), r) : own;
+      return r ? (r.containers.unshift(row), r) : undefined;
     }
     if (f.type === "richText") {
       let i = 0;
       while (rest[i] === "content" && rest[i + 1] != null) i += 2;
-      if (!i || rest[i] !== "attrs" || rest[i + 1] !== "fields") return own;
+      // The node's structure is the rich text's to show; a field in the node, its own.
+      if (!i || rest[i] !== "attrs" || rest[i + 1] !== "fields" || rest.length === i + 2) return own;
       const at = join(p, rest.slice(0, i).join("."));
       const node = read(doc, at) as Obj | undefined;
       const attrs = (node?.attrs ?? {}) as Obj;
@@ -63,7 +66,7 @@ export function place(fields: Field[], path: string, where: Where): Placed | und
             : undefined;
       const row = join(at, "attrs.fields");
       const r = inner && place(inner, path, { doc, prefix: row, name: n, lists: [...lists, { name: n, row }] });
-      return r ? (r.containers.unshift(at), r) : own;
+      return r ? (r.containers.unshift(at), r) : undefined;
     }
     return own;
   }
@@ -88,7 +91,11 @@ export function mapErrors(
   for (const { path, message } of errors) {
     const at = path ? place(fields, path, { doc }) : undefined;
     if (!at) {
-      const known = path ? locate(schema, path, doc)?.field : undefined;
+      // A path into a field's value (`secret.1`) takes the field's label: the longest prefix
+      // that names one.
+      const segs = path ? path.split(".") : [];
+      let known: Field | undefined;
+      for (let k = segs.length; k > 0 && !known; k--) known = locate(schema, segs.slice(0, k).join("."), doc)?.field;
       summary.push({ label: known ? fieldLabel(known) : path, message });
       continue;
     }

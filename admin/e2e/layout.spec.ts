@@ -55,7 +55,8 @@ test.describe("layout, conditions and errors", { tag: "@cross" }, () => {
     // Editing a field clears its error, and the tab's mark with it.
     await field(page, "Code").fill("ok");
     await expect(field(page, "Code")).not.toHaveAttribute("aria-invalid", "true");
-    await expect(tab(page, "Meta")).toBeVisible();
+    // Exactly "Meta": a name still saying "(has errors)" would also match the bare word.
+    await expect(page.getByRole("tab", { name: "Meta", exact: true })).toBeVisible();
   });
 
   test("conditions hide and show live", async ({ page }) => {

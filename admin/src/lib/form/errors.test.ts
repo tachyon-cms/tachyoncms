@@ -79,3 +79,36 @@ test("a path into a field's value marks the field; groups and collapsibles nest"
   expect([...m.open]).toEqual([box]);
   expect(m.summary.map((s) => s.target)).toEqual(["tags", "seo.title", "seo.title"]);
 });
+
+test("a field in a row that a condition hides, or that can't be read, is listed by its label without a link", () => {
+  const kind = { name: "kind", type: "text" };
+  const x = { name: "x", type: "text", label: "Extra", admin: { condition: { field: "blocks.kind", equals: "a" } } };
+  const secret = { name: "secret", type: "text", label: "Secret note" };
+  const schema: Field[] = [{ name: "blocks", type: "blocks", blocks: [{ slug: "hero", fields: [kind, x, secret] }] }];
+  // As drawn: `secret` isn't readable.
+  const fields: Field[] = [{ name: "blocks", type: "blocks", blocks: [{ slug: "hero", fields: [kind, x] }] }];
+  const doc = { blocks: [{ blockType: "hero", kind: "b" }] };
+  const m = mapErrors(
+    [
+      { path: "blocks.0.x", message: "is required" },
+      { path: "blocks.0.secret", message: "is too long" },
+      { path: "blocks.0.blockType", message: "isn't a block type" },
+      { path: "blocks.0", message: "is wrong" },
+    ],
+    fields,
+    { doc, schema },
+  );
+  expect(m.summary).toEqual([
+    { label: "Extra", message: "is required" },
+    { label: "Secret note", message: "is too long" },
+    { label: "Blocks", message: "isn't a block type", target: "blocks" },
+    { label: "Blocks", message: "is wrong", target: "blocks" },
+  ]);
+  expect([...m.byPath.keys()]).toEqual(["blocks"]);
+});
+
+test("a path into the value of a field that isn't drawn takes that field's label", () => {
+  const schema: Field[] = [{ name: "secret", type: "text", label: "Secret tags", hasMany: true }];
+  const m = mapErrors([{ path: "secret.1", message: "is too long" }], [], { doc: {}, schema });
+  expect(m.summary).toEqual([{ label: "Secret tags", message: "is too long" }]);
+});
