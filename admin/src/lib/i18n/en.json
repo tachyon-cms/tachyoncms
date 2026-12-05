@@ -126,7 +126,7 @@
   "fields.remove": "Remove {label}",
   "fields.newTab": " (opens in a new tab)",
   "fields.url.open": "Open",
-  "fields.json.invalid": "Not valid JSON: {message}",
+  "fields.json.invalid": "not valid JSON: {message}",
   "fields.slug.fromHint": "Made from {label} when you first save",
   "fields.date.date": "Date",
   "fields.date.time": "Time",

@@ -50,12 +50,13 @@
   let summary = $state<HTMLElement>();
   let failures = $state<{ path: string; message: string }[]>([]);
   // What the editors read of the form: whether it's new, the links' titles, the fields.
-  const context = $state<FormContext>({ mode: "edit", links: new SvelteMap(), fields: [] });
+  const context = $state<FormContext>({ mode: "edit", links: new SvelteMap(), fields: [], invalid: new SvelteMap() });
   setContext(FORM, context);
 
   $effect(() => {
     const [s, i, e, m, draft] = [slug, id, entry, mode, drafts && can(slug, "readDrafts")];
     // Only those: what loading reads and writes (the form's own state) mustn't run it again.
+    // `session.access` is read untracked too: it changes only on a reload (ruling 7.2).
     return untrack(() => load(s, i, e, m, draft));
   });
 
@@ -95,7 +96,7 @@
   // server fills it on create.
   const filledByServer = (f: Field) => mode === "create" && (defaultsToCaller(f) || (f.type === "slug" && !!f.from));
   const heading = $derived(
-    mode === "create" ? t("edit.addNew", { label: inline }) : schema && form ? titleOf(schema, { ...form.baseline, id }) : "",
+    mode === "create" ? t("edit.addNew", { label: inline }) : schema && form ? titleOf(schema, { ...form.baseline, id }) : label.singular,
   );
 
   async function save(e: SubmitEvent) {
@@ -104,12 +105,22 @@
     status = "";
     problem = undefined;
     for (const k of Object.keys(form.errors)) delete form.errors[k];
+    const found: typeof failures = [];
     for (const f of fields) {
       if (readOnly(f) || filledByServer(f)) continue;
-      const why = clientCheck(f, form.values[f.name!], { draft: drafts });
-      if (why) form.errors[f.name!] = why;
+      const name = f.name!;
+      // An entry its editor couldn't read left the value as it was, so that isn't checked: the
+      // editor shows its own message, which the summary repeats.
+      const typed = context.invalid.get(name);
+      // A collection with drafts saves to its draft, where `required` waits for publishing:
+      // the server's `write_copy` (access.rs) and `mode_for` (documents.rs).
+      const why = typed ?? clientCheck(f, form.values[name], { draft: drafts });
+      if (!why) continue;
+      if (!typed) form.errors[name] = why;
+      found.push({ path: name, message: why });
     }
-    failures = Object.entries(form.errors).map(([path, message]) => ({ path, message }));
+    failures = found;
+    // Focusing the summary takes focus from the field, whose leaving shows its own message.
     if (failures.length) return void tick().then(() => summary?.focus());
 
     saving = true;
@@ -188,7 +199,7 @@
           />
         {/each}
         <div class="actions">
-          <button class="primary" type="submit" disabled={saving || (mode === "edit" && !form.dirty)}>
+          <button class="primary" type="submit" disabled={saving || (mode === "edit" && !form.dirty && !context.invalid.size)}>
             {saving ? t("edit.saving") : t("edit.save")}
           </button>
           <p role="status">{status}</p>

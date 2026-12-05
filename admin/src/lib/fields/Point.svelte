@@ -1,11 +1,13 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { canonicalJson } from "#lib/form/canonical.ts";
   import { t } from "#lib/i18n/t.ts";
   import Field from "./Field.svelte";
+  import { reportInvalid } from "./invalid.svelte.ts";
   import { parseNumber, type FieldProps } from "./props.ts";
 
   // Stored `[longitude, latitude]`, as the server takes it; no map (R12).
-  let { field, value = $bindable(), readOnly, errors, compact }: FieldProps = $props();
+  let { field, path, value = $bindable(), readOnly, errors, compact }: FieldProps = $props();
   const axes = [
     { key: "lng", label: t("fields.point.lng"), min: -180, max: 180 },
     { key: "lat", label: t("fields.point.lat"), min: -90, max: 90 },
@@ -19,17 +21,33 @@
     return n !== null && n >= a.min && n <= a.max ? n : null;
   };
   const why = (s: string, a: (typeof axes)[number]): string | undefined => {
-    if (!s.trim()) return undefined;
+    // One axis without the other is no point, and leaves the value as it was.
+    if (!s.trim()) return axes.some((o) => text[o.key].trim()) ? t("check.required") : undefined;
     const n = parseNumber(s);
     if (n === null) return t("check.number");
     if (n < a.min) return t("check.min", { min: a.min });
     if (n > a.max) return t("check.max", { max: a.max });
   };
 
-  // A new value from outside replaces what's shown, unless it's what's typed.
+  // The first axis that can't be saved as typed, for the form's error summary.
+  const problem = $derived.by(() => {
+    for (const a of axes) {
+      const m = why(text[a.key], a);
+      if (m) return t("fields.point.error", { axis: a.label, message: m });
+    }
+    return "";
+  });
+  reportInvalid(() => path, () => problem);
+  let seen = canonicalJson(value);
+
+  // A new value from outside replaces what's shown, unless it's what's typed. A save hands back
+  // a new copy of the same value, which leaves even an unreadable entry be.
   $effect(() => {
     const v = value;
+    const c = canonicalJson(v);
     untrack(() => {
+      if (c === seen) return;
+      seen = c;
       const [x, y] = [read(text.lng, axes[0]), read(text.lat, axes[1])];
       if (!(Array.isArray(v) && v[0] === x && v[1] === y) && !(v == null && !text.lng.trim() && !text.lat.trim()))
         text = { lng: show(v, 0), lat: show(v, 1) };

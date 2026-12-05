@@ -67,9 +67,11 @@
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       if (open) active = Math.max(active - 1, 0);
-    } else if (e.key === "Enter" && open && options[active]) {
+    } else if (e.key === "Enter" && (open || q.trim())) {
+      // Enter here is meant for the box, never to submit the form around it.
       e.preventDefault();
-      pick(options[active]);
+      const o = open ? (options[active] ?? (options.length === 1 ? options[0] : undefined)) : undefined;
+      if (o) pick(o);
     } else if (e.key === "Escape" && open) {
       e.preventDefault();
       close();
@@ -109,7 +111,8 @@
       </li>
     {/each}
   </ul>
-  {#if open && !options.length}<p class="none" role="status">{t("combobox.none")}</p>{/if}
+  <!-- Always there, so a screen reader is watching it when "No matches" is set. -->
+  <p class="none" role="status">{open && !options.length ? t("combobox.none") : ""}</p>
 </div>
 
 <style>
@@ -153,5 +156,10 @@
   .none {
     padding: 0.5rem 0.625rem;
     color: var(--c-muted);
+  }
+  .none:empty {
+    padding: 0;
+    border: 0;
+    box-shadow: none;
   }
 </style>

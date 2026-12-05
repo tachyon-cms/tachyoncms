@@ -123,14 +123,27 @@ test.describe("field editors", { tag: "@cross" }, () => {
     await signIn(page, "editor");
     await page.goto("/admin/collections/kinds/new/");
     await field(page, "Email").fill("not an email");
+    // Entries the editors can't read block the save too, rather than saving the old value.
+    await field(page, "Number").fill("12x");
+    await group(page, "Point").getByLabel("Longitude").fill("1");
+    await field(page, "Json").fill("{");
     await save(page).click();
     const summary = page.locator(".summary");
     await expect(summary).toBeFocused();
-    await expect(summary.getByRole("heading")).toHaveText("There are 2 things to fix:");
-    await expect(summary.getByRole("listitem")).toHaveText(["Text: is required", "Email: expected an email address"]);
+    await expect(summary.getByRole("heading")).toHaveText("There are 5 things to fix:");
+    await expect(summary.getByRole("listitem")).toHaveText([
+      "Text: is required",
+      "Number: expected a number",
+      "Email: expected an email address",
+      "Point: Latitude is required",
+      /^Json: not valid JSON: /,
+    ]);
     await expect(page.getByText("Text is required")).toBeVisible();
+    await expect(page.getByText("Json not valid JSON:")).toBeVisible();
     await expect(field(page, "Text")).toHaveAttribute("aria-invalid", "true");
     await expect(field(page, "Email")).toHaveValue("not an email");
+    await expect(field(page, "Number")).toHaveValue("12x");
+    await expect(field(page, "Json")).toHaveValue("{");
     await expectAccessible(page);
   });
 });

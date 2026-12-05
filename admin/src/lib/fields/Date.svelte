@@ -30,8 +30,10 @@
 {#if field.dateOnly}
   <Field {field} {errors} {readOnly} {compact}>
     {#snippet children(a)}
+      <!-- ARIA doesn't allow aria-readonly on a date input; the native attribute says it. -->
       <input
         {...a}
+        aria-readonly={undefined}
         type="date"
         readonly={readOnly}
         value={typeof value === "string" ? value : ""}
@@ -45,11 +47,11 @@
       <div class="pair">
         <span>
           <label for="{a.id}-date">{t("fields.date.date")}</label>
-          <input id="{a.id}-date" aria-readonly={a["aria-readonly"]} type="date" readonly={readOnly} bind:value={date} oninput={emit} />
+          <input id="{a.id}-date" type="date" readonly={readOnly} bind:value={date} oninput={emit} />
         </span>
         <span>
           <label for="{a.id}-time">{t("fields.date.time")}</label>
-          <input id="{a.id}-time" aria-readonly={a["aria-readonly"]} type="time" readonly={readOnly} bind:value={time} oninput={emit} />
+          <input id="{a.id}-time" type="time" readonly={readOnly} bind:value={time} oninput={emit} />
         </span>
         <span class="zone">{timeZone}</span>
       </div>

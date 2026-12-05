@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { clientCheck } from "#lib/form/checks.ts";
 import Combobox from "#lib/ui/Combobox.svelte";
 import { editorFor, registry } from "./registry.ts";
@@ -94,7 +94,9 @@ test.each(SCALAR_KINDS)("$type renders label, description, (required), placehold
   // Read-only: still there to focus and copy, marked for assistive tech, never disabled.
   renderField(k.type, { ...k.extra, admin }, k.expected, { readOnly: true });
   const ro = (k.ro ?? control)();
-  expect(ro.getAttribute("aria-readonly")).toBe("true");
+  // A date or time input takes only the native attribute; ARIA doesn't allow aria-readonly there.
+  if (k.type === "date") expect([ro.hasAttribute("readonly"), ro.hasAttribute("aria-readonly")]).toEqual([true, false]);
+  else expect(ro.getAttribute("aria-readonly")).toBe("true");
   expect(ro.hasAttribute("disabled")).toBe(false);
   cleanup();
 
@@ -112,7 +114,7 @@ test("admin.hidden isn't rendered, and kinds a later step edits have no editor y
 });
 
 test("number keeps partial input and errors on non-numbers on blur", async () => {
-  const { emitted } = renderField("number", {}, 3);
+  const { emitted, invalid } = renderField("number", {}, 3);
   const box = label() as HTMLInputElement;
   expect(box.value).toBe("3");
   expect(box.getAttribute("inputmode")).toBe("decimal");
@@ -126,11 +128,14 @@ test("number keeps partial input and errors on non-numbers on blur", async () =>
   await fireEvent.blur(box);
   expect(screen.getByText("Thing expected a number")).toBeTruthy();
   expect(box.value).toBe("abc");
+  // The value is still the last number, so the form is told the entry can't be saved.
   expect(emitted()).toBe(1);
+  expect(invalid.get("f")).toBe("expected a number");
   await typeIn(box, "");
   await fireEvent.blur(box);
   expect(screen.queryByText(/expected a number/)).toBeNull();
   expect(emitted()).toBeNull();
+  expect(invalid.size).toBe(0);
   cleanup();
   renderField("number", { integer: true });
   expect(label().getAttribute("inputmode")).toBe("numeric");
@@ -183,7 +188,7 @@ test("json shows Not valid JSON: <message>", async () => {
   expect(box.getAttribute("spellcheck")).toBe("false");
   await typeIn(box, "{");
   await fireEvent.blur(box);
-  expect(screen.getByText(/^Thing Not valid JSON: .+/)).toBeTruthy();
+  expect(screen.getByText(/^Thing not valid JSON: .+/)).toBeTruthy();
   expect(emitted()).toEqual({ a: 1 });
   await typeIn(box, "");
   await fireEvent.blur(box);
@@ -233,12 +238,26 @@ test("the counter reads 5 / 5 for five emoji", () => {
 });
 
 test("dateOnly never shifts a day", async () => {
-  for (const tz of ["Pacific/Auckland", "America/Los_Angeles"]) {
-    const { emitted } = renderField("date", { dateOnly: true }, "2026-03-08", { timeZone: tz });
-    expect((label() as HTMLInputElement).value).toBe("2026-03-08");
-    await fireEvent.blur(label());
-    expect(emitted()).toBe("2026-03-08");
-    cleanup();
+  const resolved = Intl.DateTimeFormat.prototype.resolvedOptions;
+  const tz0 = process.env.TZ;
+  try {
+    for (const tz of ["Pacific/Auckland", "America/Los_Angeles"]) {
+      // The zone as dates.ts reads it, and as `Date` would use it.
+      process.env.TZ = tz;
+      vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockImplementation(function (this: Intl.DateTimeFormat) {
+        return { ...resolved.call(this), timeZone: tz };
+      });
+      const { emitted } = renderField("date", { dateOnly: true }, "2026-03-08");
+      expect((label() as HTMLInputElement).value).toBe("2026-03-08");
+      await typeIn(label(), "2026-03-09");
+      await fireEvent.blur(label());
+      expect(emitted()).toBe("2026-03-09");
+      cleanup();
+      vi.restoreAllMocks();
+    }
+  } finally {
+    process.env.TZ = tz0;
+    vi.restoreAllMocks();
   }
 });
 
@@ -331,4 +350,69 @@ test("the combobox follows ARIA 1.2: expanded, active option, Escape closes", as
   expect(picked).toEqual(["banana"]);
   expect((box as HTMLInputElement).value).toBe("banana");
   expect(box.getAttribute("aria-expanded")).toBe("false");
+});
+
+test("an entry that can't be read is reported to the form until it's fixed", async () => {
+  const point = renderField("point", {}, [10, 20]);
+  await typeIn(screen.getByLabelText("Longitude"), "west");
+  expect(point.invalid.get("f")).toBe("Longitude expected a number");
+  await typeIn(screen.getByLabelText("Longitude"), "11");
+  expect(point.invalid.size).toBe(0);
+  cleanup();
+
+  const json = renderField("json", {}, { a: 1 });
+  await typeIn(label(), "{");
+  expect(json.invalid.get("f")).toMatch(/^not valid JSON: /);
+  await typeIn(label(), "[]");
+  expect(json.invalid.size).toBe(0);
+});
+
+test("what's typed survives a save that hands back the same value", async () => {
+  for (const [type, start, typed, box] of [
+    ["number", 3, "3x", () => label()],
+    ["point", [10, 20], "west", () => screen.getByLabelText("Longitude")],
+    ["json", { a: 1 }, "{", () => label()],
+  ] as const) {
+    const { set } = renderField(type, {}, structuredClone(start));
+    await typeIn(box(), typed);
+    // markSaved hands back a new copy of the value the form already held.
+    set(structuredClone(start));
+    await Promise.resolve();
+    expect((box() as HTMLInputElement).value).toBe(typed);
+    cleanup();
+  }
+});
+
+test("Enter in the combobox never submits the form: it picks the active or only match", async () => {
+  const picked: string[] = [];
+  const submitted = vi.fn((e: Event) => e.preventDefault());
+  const form = document.createElement("form");
+  form.addEventListener("submit", submitted);
+  document.body.append(form);
+  render(Combobox, {
+    target: form,
+    props: {
+      label: "Find",
+      search: async (q: string) => ["apple", "apricot", "banana"].filter((s) => s.startsWith(q)).map((s) => ({ value: s, label: s })),
+      onpick: (o: { value: string }) => picked.push(o.value),
+    },
+  });
+  const box = screen.getByRole("combobox", { name: "Find" });
+  // An empty status is there from the start, so "No matches" is announced when it's set.
+  const status = screen.getByRole("status");
+  expect(status.textContent).toBe("");
+  const enter = () => fireEvent.keyDown(box, { key: "Enter" });
+  await typeIn(box, "ap");
+  await screen.findByRole("listbox");
+  expect(await enter()).toBe(false);
+  expect(picked).toEqual([]);
+  await typeIn(box, "ban");
+  await screen.findByRole("option", { name: "banana" });
+  await enter();
+  expect(picked).toEqual(["banana"]);
+  await typeIn(box, "zz");
+  await vi.waitFor(() => expect(status.textContent).toBe("No matches"));
+  expect(await enter()).toBe(false);
+  expect(picked).toEqual(["banana"]);
+  form.remove();
 });

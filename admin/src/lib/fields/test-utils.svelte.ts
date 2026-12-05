@@ -33,13 +33,16 @@ export function renderField(type: string, extra: Record<string, unknown> = {}, v
     access: { create: true, update: true },
     ...(opts.timeZone ? { timeZone: opts.timeZone } : {}),
   };
-  const context = new SvelteMap([[FORM, { mode: opts.mode ?? "edit", links: opts.links ?? new SvelteMap(), fields: opts.fields ?? [] }]]);
+  const invalid = new SvelteMap<string, string>();
+  const context = new SvelteMap([[FORM, { mode: opts.mode ?? "edit", links: opts.links ?? new SvelteMap(), fields: opts.fields ?? [], invalid }]]);
   const editor = editorFor(field);
   if (!editor) throw new Error(`no editor for ${type}`);
   const result = render(editor, { props, context });
   return {
     ...result,
     emitted: () => $state.snapshot(current),
+    /** What the editor told the form it couldn't read, by path. */
+    invalid,
     set: (v: unknown) => (current = v),
   };
 }

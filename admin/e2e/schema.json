@@ -70,6 +70,8 @@
       { "name": "tags", "type": "text", "hasMany": true },
       { "name": "scores", "type": "number", "hasMany": true },
       { "name": "day", "type": "date", "dateOnly": true },
+      { "name": "stamped", "type": "date", "admin": { "readOnly": true } },
+      { "name": "stampedOn", "type": "date", "dateOnly": true, "admin": { "readOnly": true } },
       {
         "name": "colours",
         "type": "select",

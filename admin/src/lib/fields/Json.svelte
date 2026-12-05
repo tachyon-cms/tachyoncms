@@ -3,18 +3,34 @@
   import { canonicalJson } from "#lib/form/canonical.ts";
   import { t } from "#lib/i18n/t.ts";
   import Field from "./Field.svelte";
+  import { reportInvalid } from "./invalid.svelte.ts";
   import type { FieldProps } from "./props.ts";
 
   // Edited as text and parsed when the box is left; what's sent is the parsed value.
-  let { field, value = $bindable(), readOnly, errors, compact }: FieldProps = $props();
+  let { field, path, value = $bindable(), readOnly, errors, compact }: FieldProps = $props();
   const show = (v: unknown) => (v == null ? "" : JSON.stringify(v, null, 2));
   let text = $state(show(value));
   let wrong = $state("");
+  // Known as it's typed, so a save can refuse text that was never left.
+  const problem = $derived.by(() => {
+    try {
+      if (text.trim()) JSON.parse(text);
+      return "";
+    } catch (e) {
+      return t("fields.json.invalid", { message: (e as Error).message });
+    }
+  });
+  reportInvalid(() => path, () => problem);
+  let seen = canonicalJson(value);
 
-  // A new value from outside replaces the text, unless the text already says it.
+  // A new value from outside replaces the text, unless the text already says it. A save hands
+  // back a new copy of the same value, which leaves even unreadable text be.
   $effect(() => {
     const v = value;
+    const c = canonicalJson(v);
     untrack(() => {
+      if (c === seen) return;
+      seen = c;
       let mine: unknown;
       try {
         mine = text.trim() ? JSON.parse(text) : null;
@@ -26,16 +42,8 @@
   });
 
   function parse() {
-    wrong = "";
-    if (!text.trim()) {
-      value = null;
-      return;
-    }
-    try {
-      value = JSON.parse(text);
-    } catch (e) {
-      wrong = t("fields.json.invalid", { message: (e as Error).message });
-    }
+    wrong = problem;
+    if (!problem) value = text.trim() ? JSON.parse(text) : null;
   }
 </script>
 
