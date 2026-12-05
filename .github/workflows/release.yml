@@ -135,7 +135,7 @@ jobs:
         run: |
           bin=target/${{ matrix.target }}/release/tachyon
           "$bin" --version | tee version.txt
-          [ "$(cat version.txt)" = "tachyon $VERSION" ] || { echo "wrong version" >&2; exit 1; }
+          [ "$(head -n1 version.txt)" = "tachyon $VERSION" ] || { echo "wrong version" >&2; exit 1; }
       - name: The Linux binary is static
         if: contains(matrix.target, 'musl')
         run: |

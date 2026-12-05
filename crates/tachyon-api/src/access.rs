@@ -1968,6 +1968,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            admin: crate::admin::AdminState::unbuilt(),
         };
         let viewer = builtin_roles()
             .into_iter()
@@ -2037,6 +2038,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            admin: crate::admin::AdminState::unbuilt(),
         };
         let principal = Principal::User {
             identity: Identity {
@@ -2080,6 +2082,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
+            admin: crate::admin::AdminState::unbuilt(),
         };
         let posts = state.schemas.get("posts").unwrap();
         let pages = state.schemas.get("pages").unwrap();

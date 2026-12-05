@@ -184,7 +184,7 @@ pub(crate) async fn resolve(
         && !req.method().is_safe()
         && !same_site(state, req.headers())
     {
-        return ApiError::Forbidden("This request came from another site.".into()).into_response();
+        return ApiError::CrossSite.into_response();
     }
     if let Principal::Preview { token, .. } = &p {
         let (mut parts, body) = req.into_parts();
@@ -277,18 +277,20 @@ fn same_site(state: &AppState, headers: &HeaderMap) -> bool {
         return false;
     }
     let config = &state.auth.config;
-    // Compared as origins (scheme, host, port), so a public URL with a path still matches.
-    let normal = |s: &str| {
-        url::Url::parse(s)
-            .ok()
-            .map(|u| u.origin().ascii_serialization())
-    };
-    let Some(origin) = normal(origin) else {
+    let Some(origin) = origin_of(origin) else {
         return false;
     };
     std::iter::once(&config.public_url)
         .chain(&config.allowed_origins)
-        .any(|o| normal(o).as_deref() == Some(origin.as_str()))
+        .any(|o| origin_of(o).as_deref() == Some(origin.as_str()))
+}
+
+/// `url`'s origin (scheme, host, port), as the Origin check compares it: a public URL with
+/// a path still matches, and its path and userinfo never show.
+pub(crate) fn origin_of(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
 }
 
 async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, ApiError> {
