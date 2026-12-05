@@ -1,0 +1,34 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { expect, test } from "vitest";
+import en from "./en.json";
+import { t } from "./t.ts";
+
+test("fills placeholders", () => expect(t("test.hello", { name: "Ann" })).toBe("Hello, Ann"));
+
+test("picks plural forms", () => {
+  expect(t("test.items", { count: 1 })).toBe("1 item");
+  expect(t("test.items", { count: 3 })).toBe("3 items");
+});
+
+test("uses a key without plurals even when given a count", () =>
+  expect(t("test.showing", { count: 3, total: 9 })).toBe("Showing 3 of 9"));
+
+test("throws on a missing key outside a shipped build", () => {
+  const missing = "test.missing"; // not a literal, so the key scan skips it
+  expect(() => t(missing)).toThrow('no admin text for "test.missing"');
+});
+
+test("every literal key exists and every key is used", () => {
+  const src = fileURLToPath(new URL("../../", import.meta.url));
+  const used = new Set<string>();
+  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
+    if (!/\.(ts|svelte)$/.test(file)) continue;
+    for (const [, , key] of readFileSync(src + file, "utf8").matchAll(/\bt\(\s*(["'`])([^"'`]+)\1/g)) {
+      used.add(key);
+    }
+  }
+  const keys = new Set(Object.keys(en).map((key) => key.replace(/_(one|other)$/, "")));
+  expect([...used].filter((key) => !keys.has(key))).toEqual([]);
+  expect([...keys].filter((key) => !used.has(key))).toEqual([]);
+});
