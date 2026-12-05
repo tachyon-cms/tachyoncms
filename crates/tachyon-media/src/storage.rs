@@ -3,7 +3,7 @@
 //! Every key is made here or by `object_key`, never taken from a request: a key that would
 //! leave its storage (`..`, an empty segment, NUL) is refused before any store sees it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -789,6 +789,54 @@ impl Storage {
             .extend(key.as_ref().split('/'));
         Some(url.into())
     }
+
+    /// The origins a browser loads this storage's files from: the `public_url`'s, and
+    /// where its signed links point. Read from the config alone, so it's the same
+    /// offline; local storage has none, as the page's own origin covers it.
+    pub fn browser_origins(&self) -> Vec<String> {
+        // `open` ran `endpoint_url` on each endpoint, so it parses and is http(s).
+        let origin = |raw: &str| {
+            Url::parse(raw)
+                .ok()
+                .map(|u| u.origin().ascii_serialization())
+        };
+        // The config's `public_url` is http(s) only (tachyon/src/config.rs), so no opaque "null".
+        let mut out: Vec<String> = self
+            .config
+            .public_url
+            .iter()
+            .map(|u| u.origin().ascii_serialization())
+            .collect();
+        match &self.config.adapter {
+            Adapter::Local { .. } => {}
+            Adapter::S3 {
+                bucket,
+                endpoint,
+                region,
+            } => match endpoint {
+                Some(e) => out.extend(origin(e)),
+                None => {
+                    // object_store's default when no region is set.
+                    let region = region.as_deref().unwrap_or("us-east-1");
+                    out.push(format!("https://{bucket}.s3.{region}.amazonaws.com"));
+                    out.push(format!("https://s3.{region}.amazonaws.com"));
+                }
+            },
+            Adapter::Azure {
+                account, endpoint, ..
+            } => match endpoint {
+                Some(e) => out.extend(origin(e)),
+                None => out.push(format!("https://{account}.blob.core.windows.net")),
+            },
+            Adapter::Gcs { endpoint, .. } => match endpoint {
+                Some(e) => out.extend(origin(e)),
+                None => out.extend(origin(GCS_BASE)),
+            },
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
 }
 
 /// The longest a signed link may last: what S3 itself allows.
@@ -1059,6 +1107,12 @@ impl Storages {
 
     pub fn get(&self, name: &str) -> Option<&Arc<Storage>> {
         self.0.get(name)
+    }
+
+    /// Every storage's `browser_origins`, sorted and without repeats. Worked out once at
+    /// startup, as the config doesn't change.
+    pub fn browser_origins(&self) -> BTreeSet<String> {
+        self.0.values().flat_map(|s| s.browser_origins()).collect()
     }
 
     /// `Storage::check_signing` on each: the first that fails.
