@@ -97,6 +97,15 @@ export async function expectAccessible(page: Page): Promise<void> {
   expect(violations).toEqual([]);
 }
 
+/** The top bar's account menu button, "Name (Role)", there whenever someone is signed in. */
+export const accountMenu = (page: Page) => page.getByRole("banner").getByRole("button", { name: /\(\w+\)$/ });
+
+/** Signs out through the account menu. */
+export async function signOut(page: Page): Promise<void> {
+  await accountMenu(page).click();
+  await page.getByRole("button", { name: "Sign out" }).click();
+}
+
 /** Signs in through the sign-in page, landing on the dashboard. */
 export async function signIn(page: Page, role: Role | { email: string }, base = ""): Promise<void> {
   const email = typeof role === "string" ? USERS[role].email : role.email;

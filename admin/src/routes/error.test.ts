@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
 import { ApiError } from "#lib/api/errors.ts";
+import { session } from "#lib/session.svelte.ts";
 import { handleError } from "../hooks.client.ts";
 
 type Caught = Parameters<typeof handleError>[0];
@@ -20,3 +21,15 @@ test("anything else is said plainly", () =>
   expect(caught({ kind: "unknown", error: new TypeError("x") })).toEqual({
     message: "Something went wrong in the admin. Try again, and if it keeps happening, report it.",
   }));
+
+test.each([
+  "Failed to fetch dynamically imported module: https://cms.test/admin/_app/immutable/nodes/2.js",
+  "error loading dynamically imported module: https://cms.test/admin/_app/immutable/nodes/2.js",
+  "Importing a module script failed.",
+])("a missing chunk says the admin was updated: %s", (message) => {
+  session.appUpdated = false;
+  expect(caught({ kind: "unknown", error: new TypeError(message) })).toEqual({
+    message: "The admin was updated since this page loaded. Reload to continue.",
+  });
+  expect(session.appUpdated).toBe(true);
+});

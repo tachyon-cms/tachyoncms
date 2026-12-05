@@ -1,4 +1,4 @@
-import { BASE, PASSWORD, expect, expectAccessible, newUser, signIn, test } from "./fixtures.ts";
+import { BASE, PASSWORD, accountMenu, expect, expectAccessible, newUser, signIn, signOut, test } from "./fixtures.ts";
 
 test.describe("sign-in", { tag: "@cross" }, () => {
   test("the sign-in page passes axe", async ({ page }) => {
@@ -23,10 +23,10 @@ test.describe("sign-in", { tag: "@cross" }, () => {
   test("signing out lands on sign-in, and Back doesn't return", async ({ page, admin }) => {
     const user = await newUser(admin, "editor");
     await signIn(page, user);
-    await page.getByRole("button", { name: "Sign out" }).click();
+    await signOut(page);
     await expect(page).toHaveURL(`${BASE}/admin/sign-in/`);
     await page.goBack();
-    await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
+    await expect(accountMenu(page)).toHaveCount(0);
     expect(page.url()).not.toBe(`${BASE}/admin/`);
     expect((await page.request.get("/api/auth/me")).status()).toBe(401);
   });

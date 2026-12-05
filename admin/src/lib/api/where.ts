@@ -20,6 +20,13 @@ export type Query = {
   autosave?: boolean;
   wait?: boolean;
   skipUnchanged?: boolean;
+  /** A shared file's document, on its file routes. */
+  id?: string;
+  /** Where a deleted folder's contents go. */
+  moveContentsTo?: string;
+  /** The two versions a diff compares. */
+  from?: string;
+  to?: string;
 };
 
 /** `q` in the bracket syntax the server parses: `where[or][0][title][like]=x`. */
