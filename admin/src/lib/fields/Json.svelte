@@ -20,7 +20,8 @@
       return t("fields.json.invalid", { message: (e as Error).message });
     }
   });
-  reportInvalid(() => path, () => problem);
+  // A read-only field isn't saved, so what it shows never blocks a save.
+  reportInvalid(() => path, () => (readOnly ? "" : problem));
   let seen = canonicalJson(value);
 
   // A new value from outside replaces the text, unless the text already says it. A save hands

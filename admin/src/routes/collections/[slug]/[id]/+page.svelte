@@ -5,7 +5,8 @@
   import { page } from "$app/state";
   import { request } from "#lib/api/client.ts";
   import { ApiError } from "#lib/api/errors.ts";
-  import { adminOf, FORM, type FormContext } from "#lib/fields/props.ts";
+  import { failuresOf } from "#lib/fields/invalid.svelte.ts";
+import { adminOf, FORM, type FormContext } from "#lib/fields/props.ts";
   import { editorFor } from "#lib/fields/registry.ts";
   import { clientCheck } from "#lib/form/checks.ts";
   import { createForm, type Form } from "#lib/form/form.svelte.ts";
@@ -105,21 +106,16 @@
     status = "";
     problem = undefined;
     for (const k of Object.keys(form.errors)) delete form.errors[k];
-    const found: typeof failures = [];
-    for (const f of fields) {
-      if (readOnly(f) || filledByServer(f)) continue;
-      const name = f.name!;
-      // An entry its editor couldn't read left the value as it was, so that isn't checked: the
-      // editor shows its own message, which the summary repeats.
-      const typed = context.invalid.get(name);
-      // A collection with drafts saves to its draft, where `required` waits for publishing:
-      // the server's `write_copy` (access.rs) and `mode_for` (documents.rs).
-      const why = typed ?? clientCheck(f, form.values[name], { draft: drafts });
-      if (!why) continue;
-      if (!typed) form.errors[name] = why;
-      found.push({ path: name, message: why });
-    }
-    failures = found;
+    // An entry an editor couldn't read, at any depth, left the value as it was, so its field
+    // isn't checked: the editor shows its own message, which the summary repeats.
+    // A collection with drafts saves to its draft, where `required` waits for publishing:
+    // the server's `write_copy` (access.rs) and `mode_for` (documents.rs).
+    failures = failuresOf(fields, context.invalid, (f) => {
+      if (readOnly(f) || filledByServer(f)) return;
+      const why = clientCheck(f, form!.values[f.name!], { draft: drafts });
+      if (why) form!.errors[f.name!] = why;
+      return why;
+    });
     // Focusing the summary takes focus from the field, whose leaving shows its own message.
     if (failures.length) return void tick().then(() => summary?.focus());
 

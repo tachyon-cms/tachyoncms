@@ -36,6 +36,8 @@
   let active = $state(-1);
   // Only the latest search's answer counts.
   let asked = 0;
+  // What a single pick left in the box: Enter on it is for the form.
+  let shown = "";
 
   async function find(text: string) {
     const n = ++asked;
@@ -55,6 +57,7 @@
   function pick(o: Option) {
     onpick(o);
     q = multiple ? "" : o.label;
+    shown = q;
     close();
   }
 
@@ -67,7 +70,7 @@
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       if (open) active = Math.max(active - 1, 0);
-    } else if (e.key === "Enter" && (open || q.trim())) {
+    } else if (e.key === "Enter" && (open || (q.trim() !== "" && q !== shown))) {
       // Enter here is meant for the box, never to submit the form around it.
       e.preventDefault();
       const o = open ? (options[active] ?? (options.length === 1 ? options[0] : undefined)) : undefined;

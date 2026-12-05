@@ -14,7 +14,8 @@
   let wrong = $state(false);
   const list = $derived(Array.isArray(value) ? (value as number[]) : []);
   const problem = $derived(!field.hasMany && text.trim() !== "" && parseNumber(text) === null ? t("check.number") : "");
-  reportInvalid(() => path, () => problem);
+  // A read-only field isn't saved, so what it shows never blocks a save.
+  reportInvalid(() => path, () => (readOnly ? "" : problem));
   let seen = value;
 
   // A new value from outside (the server's answer) replaces what's shown, unless it's what's

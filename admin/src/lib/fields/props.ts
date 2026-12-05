@@ -30,8 +30,14 @@ export const adminOf = (f: Field): FieldAdmin => (f.admin ?? {}) as FieldAdmin;
 
 /** What the form around an editor knows: whether the document is new, the titles of the
  * documents its links point at, and its fields. `invalid` holds, by path, what an editor
- * couldn't read of what was typed (its value is still the old one), so Save refuses it. */
-export type FormContext = { mode: "create" | "edit"; links: LinkCache; fields: Field[]; invalid: Map<string, string> };
+ * couldn't read of what was typed (its value is still the old one), so Save refuses it, and
+ * which editor said so. */
+export type FormContext = {
+  mode: "create" | "edit";
+  links: LinkCache;
+  fields: Field[];
+  invalid: Map<string, { message: string; owner: object }>;
+};
 export const FORM = Symbol("form");
 /** The form's context; outside a form (a filter row), an edit with nothing known. */
 export const formContext = (): FormContext =>

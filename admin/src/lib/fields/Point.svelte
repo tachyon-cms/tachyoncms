@@ -15,6 +15,7 @@
   const show = (v: unknown, i: number) => (Array.isArray(v) && typeof v[i] === "number" ? String(v[i]) : "");
   let text = $state({ lng: show(value, 0), lat: show(value, 1) });
   let wrong = $state<Record<string, string>>({});
+  let pairEl = $state<HTMLElement>();
 
   const read = (s: string, a: (typeof axes)[number]) => {
     const n = parseNumber(s);
@@ -37,7 +38,8 @@
     }
     return "";
   });
-  reportInvalid(() => path, () => problem);
+  // A read-only field isn't saved, so what it shows never blocks a save.
+  reportInvalid(() => path, () => (readOnly ? "" : problem));
   let seen = canonicalJson(value);
 
   // A new value from outside replaces what's shown, unless it's what's typed. A save hands back
@@ -65,7 +67,14 @@
 <!-- Each axis's own problem reads with the axis's name, so it goes under the pair as is. -->
 <Field {field} {errors} {readOnly} {compact} layout="fieldset">
   {#snippet children(a)}
-    <div class="pair">
+    <!-- Leaving the pair, not just one axis, names an axis left empty. -->
+    <div
+      class="pair"
+      bind:this={pairEl}
+      onfocusout={(e) => {
+        if (!pairEl?.contains(e.relatedTarget as Node)) for (const x of axes) wrong[x.key] = why(text[x.key], x) ?? "";
+      }}
+    >
       {#each axes as axis (axis.key)}
         <span>
           <label for="{a.id}-{axis.key}">{axis.label}</label>

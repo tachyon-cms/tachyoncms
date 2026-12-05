@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
+import { tick } from "svelte";
+import { SvelteMap } from "svelte/reactivity";
 import { afterEach, expect, test, vi } from "vitest";
 import { clientCheck } from "#lib/form/checks.ts";
 import Combobox from "#lib/ui/Combobox.svelte";
+import { failuresOf } from "./invalid.svelte.ts";
 import { editorFor, registry } from "./registry.ts";
 import Text from "./Text.svelte";
 import { renderField } from "./test-utils.svelte.ts";
@@ -130,7 +133,7 @@ test("number keeps partial input and errors on non-numbers on blur", async () =>
   expect(box.value).toBe("abc");
   // The value is still the last number, so the form is told the entry can't be saved.
   expect(emitted()).toBe(1);
-  expect(invalid.get("f")).toBe("expected a number");
+  expect(invalid.get("f")?.message).toBe("expected a number");
   await typeIn(box, "");
   await fireEvent.blur(box);
   expect(screen.queryByText(/expected a number/)).toBeNull();
@@ -355,14 +358,14 @@ test("the combobox follows ARIA 1.2: expanded, active option, Escape closes", as
 test("an entry that can't be read is reported to the form until it's fixed", async () => {
   const point = renderField("point", {}, [10, 20]);
   await typeIn(screen.getByLabelText("Longitude"), "west");
-  expect(point.invalid.get("f")).toBe("Longitude expected a number");
+  expect(point.invalid.get("f")?.message).toBe("Longitude expected a number");
   await typeIn(screen.getByLabelText("Longitude"), "11");
   expect(point.invalid.size).toBe(0);
   cleanup();
 
   const json = renderField("json", {}, { a: 1 });
   await typeIn(label(), "{");
-  expect(json.invalid.get("f")).toMatch(/^not valid JSON: /);
+  expect(json.invalid.get("f")?.message).toMatch(/^not valid JSON: /);
   await typeIn(label(), "[]");
   expect(json.invalid.size).toBe(0);
 });
@@ -414,5 +417,86 @@ test("Enter in the combobox never submits the form: it picks the active or only 
   await vi.waitFor(() => expect(status.textContent).toBe("No matches"));
   expect(await enter()).toBe(false);
   expect(picked).toEqual(["banana"]);
+  form.remove();
+});
+
+test("a read-only editor never reports what it shows as unreadable", () => {
+  // Stored out of range: nothing typed it, and a read-only field isn't saved.
+  const { invalid } = renderField("point", {}, [500, 20], { readOnly: true });
+  expect(invalid.size).toBe(0);
+});
+
+test("editors that swap paths keep each other's unread entries", async () => {
+  const invalid: SvelteMap<string, { message: string; owner: object }> = new SvelteMap();
+  const a = renderField("number", {}, 1, { invalid, path: "items.0.n" });
+  const b = renderField("number", {}, 2, { invalid, path: "items.1.n" });
+  const [boxA, boxB] = screen.getAllByLabelText(/^Thing/);
+  await typeIn(boxA, "1x");
+  await typeIn(boxB, "2x");
+  expect([...invalid.keys()].sort()).toEqual(["items.0.n", "items.1.n"]);
+  a.setPath("items.1.n");
+  b.setPath("items.0.n");
+  await tick();
+  expect([...invalid.keys()].sort()).toEqual(["items.0.n", "items.1.n"]);
+  await typeIn(boxA, "1");
+  await typeIn(boxB, "2");
+  expect(invalid.size).toBe(0);
+});
+
+test("the failures list an unread entry at any depth, in field order", () => {
+  const owner = {};
+  const invalid = new Map([
+    ["items.0.n", { message: "expected a number", owner }],
+    ["gone", { message: "expected a number", owner }],
+    ["n", { message: "expected a number", owner }],
+  ]);
+  const fields = [
+    { name: "title", type: "text" },
+    { name: "n", type: "number" },
+    { name: "items", type: "array" },
+  ];
+  // An unread entry stands in for its field's own check, which reads the old value.
+  expect(failuresOf(fields, invalid, (f) => (f.name === "n" ? "never asked" : "is required"))).toEqual([
+    { path: "title", message: "is required" },
+    { path: "n", message: "expected a number" },
+    { path: "items.0.n", message: "expected a number" },
+    { path: "gone", message: "expected a number" },
+  ]);
+});
+
+test("a half-filled point names the empty axis once the pair is left", async () => {
+  renderField("point", {}, null);
+  const [lng, lat] = [screen.getByLabelText("Longitude"), screen.getByLabelText("Latitude")];
+  await typeIn(lng, "1");
+  // Moving on to the other axis isn't leaving the pair.
+  await fireEvent.focusOut(lng, { relatedTarget: lat });
+  expect(screen.queryByText("Latitude is required")).toBeNull();
+  await fireEvent.focusOut(lng, { relatedTarget: null });
+  expect(screen.getByText("Latitude is required")).toBeTruthy();
+});
+
+test("Enter after a pick in a single-pick combobox submits the form", async () => {
+  const submitted = vi.fn((e: Event) => e.preventDefault());
+  const form = document.createElement("form");
+  form.addEventListener("submit", submitted);
+  document.body.append(form);
+  render(Combobox, {
+    target: form,
+    props: {
+      label: "Find",
+      search: async (q: string) => ["apple", "banana"].filter((s) => s.startsWith(q)).map((s) => ({ value: s, label: s })),
+      onpick: () => {},
+    },
+  });
+  const box = screen.getByRole("combobox", { name: "Find" });
+  await typeIn(box, "ban");
+  await fireEvent.click(await screen.findByRole("option", { name: "banana" }));
+  expect((box as HTMLInputElement).value).toBe("banana");
+  expect(await fireEvent.keyDown(box, { key: "Enter" })).toBe(true);
+  // Typed again, the text is a search once more.
+  await typeIn(box, "banan");
+  await screen.findByRole("option", { name: "banana" });
+  await fireEvent.keyDown(box, { key: "Escape" });
+  expect(await fireEvent.keyDown(box, { key: "Enter" })).toBe(false);
   form.remove();
 });
