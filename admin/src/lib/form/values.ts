@@ -22,9 +22,12 @@ export function defaults(fields: Field[]): Obj {
   return Object.fromEntries(
     dataFields(fields).flatMap((f): [string, unknown][] => {
       if (!f.name || defaultsToCaller(f)) return [];
-      if (f.default != null) return [[f.name, structuredClone(f.default)]];
-      if (f.type !== "group") return [];
-      const inner = defaults(f.fields ?? []);
+      const inner = f.type === "group" ? defaults(f.fields ?? []) : {};
+      // As the server's `apply_defaults`: a group's own default over its fields' ones.
+      if (f.default != null) {
+        const own = structuredClone(f.default);
+        return [[f.name, f.type === "group" && isObj(own) ? { ...inner, ...own } : own]];
+      }
       return Object.keys(inner).length ? [[f.name, inner]] : [];
     }),
   );
@@ -79,8 +82,8 @@ function richText(field: Field, node: unknown, cache: LinkCache): unknown {
   const attrs = node.attrs;
   if (!isObj(attrs)) return out;
   if (node.type === "relationship" || node.type === "upload") {
-    const link = linkToWritable(attrs, [], cache) as Obj;
-    out.attrs = { ...attrs, value: link.value };
+    const link = linkToWritable(attrs, [], cache);
+    if (link !== attrs) out.attrs = { ...attrs, value: (link as Obj).value };
   }
   const fields =
     node.type === "block"

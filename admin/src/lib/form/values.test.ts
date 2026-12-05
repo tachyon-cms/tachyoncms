@@ -55,6 +55,26 @@ test("defaults reach into groups and named tabs, and are copies", () => {
   expect((seeded.meta as { tags: unknown }).tags).not.toBe(tags);
 });
 
+test("a group's own default goes over its fields' defaults, as the server fills them", () =>
+  expect(
+    defaults([
+      {
+        name: "seo",
+        type: "group",
+        default: { title: "Mine" },
+        fields: [
+          { name: "title", type: "text", default: "Theirs" },
+          { name: "noindex", type: "boolean", default: false },
+        ],
+      },
+    ]),
+  ).toStrictEqual({ seo: { title: "Mine", noindex: false } }));
+
+test("a relationship node with no value gains no value key", () => {
+  const body = { type: "doc", content: [{ type: "relationship", attrs: { relationTo: "posts" } }] };
+  expect(toWritable([{ name: "body", type: "richText" }], { id: A, body }, new Map())).toStrictEqual({ id: A, body });
+});
+
 test("linkToWritable turns one populated link into an id and remembers it", () => {
   const cache: LinkCache = new Map();
   expect(linkToWritable({ id: A, name: "Ann" }, "authors", cache)).toBe(A);

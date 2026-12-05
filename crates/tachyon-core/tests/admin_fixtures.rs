@@ -93,6 +93,8 @@ fn admin_data_fields_fixtures_match_the_server() {
     for f in fixtures {
         let parse = |v: &Value| serde_json::from_value::<Vec<Field>>(v.clone()).unwrap();
         // Both through `Field`, since serializing spells out every default the fixture leaves out.
+        // `Field` has no deny_unknown_fields, so a key it doesn't model in `data` is caught only
+        // by the admin's own test.
         let data = serde_json::to_value(parse(&f["data"])).unwrap();
         assert_eq!(
             serde_json::to_value(data_fields(&parse(&f["fields"]))).unwrap(),
