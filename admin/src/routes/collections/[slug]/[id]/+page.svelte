@@ -186,6 +186,14 @@
         </div>
       {/if}
       <form onsubmit={save} novalidate>
+        <!-- Above the fields, so a message a field draws as it's left can't move Save from
+             under the pointer between press and release. -->
+        <div class="actions">
+          <button class="primary" type="submit" disabled={saving || (mode === "edit" && !form.dirty && !context.invalid.size)}>
+            {saving ? t("edit.saving") : t("edit.save")}
+          </button>
+          <p role="status">{status}</p>
+        </div>
         {#each fields as f (f.name)}
           {@const Editor = editorFor(f)!}
           {@const name = f.name!}
@@ -198,12 +206,6 @@
             access={{ create: access?.fields?.[name]?.create === true, update: access?.fields?.[name]?.update === true }}
           />
         {/each}
-        <div class="actions">
-          <button class="primary" type="submit" disabled={saving || (mode === "edit" && !form.dirty && !context.invalid.size)}>
-            {saving ? t("edit.saving") : t("edit.save")}
-          </button>
-          <p role="status">{status}</p>
-        </div>
       </form>
     {/if}
   {/if}
@@ -241,6 +243,7 @@
     overflow-wrap: anywhere;
   }
   .actions {
+    margin: 0 0 1.5rem;
     display: flex;
     gap: 1rem;
     align-items: center;
