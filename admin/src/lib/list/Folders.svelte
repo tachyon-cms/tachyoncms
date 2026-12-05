@@ -13,6 +13,8 @@
     folder,
     href,
     mayCreate,
+    found = $bindable(),
+    onstart,
     oncreated,
     onmissing,
     onerror,
@@ -24,15 +26,20 @@
     folder: string | undefined;
     href: (folder: string | undefined) => ResolvedPathname;
     mayCreate: boolean;
+    /** The folder whose trail has loaded: until it's `folder`, the list doesn't show it. */
+    found?: string;
+    /** A write is on its way; old errors go. */
+    onstart: () => void;
     oncreated: () => void;
     /** The folder isn't there, or the caller can't read it. */
     onmissing: () => void;
     onerror: (e: unknown) => void;
   } = $props();
 
-  let trail = $state<{ at: string; crumbs: Crumb[] }>();
+  let trail = $state<{ at: string; crumbs: Crumb[]; cut: boolean }>();
   // Only the trail read for this folder shows, never the last one's.
-  const crumbs = $derived(folder && trail?.at === folder ? trail.crumbs : []);
+  const shown = $derived(folder && trail?.at === folder ? trail : undefined);
+  const crumbs = $derived(shown?.crumbs ?? []);
   let open = $state(false);
   let busy = $state(false);
   let nameBox = $state<HTMLInputElement>();
@@ -43,7 +50,10 @@
     const ctl = new AbortController();
     const at = folder;
     trailTo(at, ctl.signal)
-      .then((c) => (trail = { at, crumbs: c }))
+      .then((c) => {
+        trail = { at, ...c };
+        found = at;
+      })
       .catch((e) => {
         if (e instanceof ApiError && e.status === 404) onmissing();
         else onerror(e);
@@ -63,6 +73,7 @@
     const name = String(new FormData(e.currentTarget as HTMLFormElement).get("name") ?? "").trim();
     if (!name || busy) return;
     busy = true;
+    onstart();
     try {
       // Made for this collection, so it doesn't show in every other one with folders.
       await request("POST", `/api/${FOLDERS}`, { json: { name, folder: folder ?? null, collections: [slug] } });
@@ -86,6 +97,10 @@
           <span aria-current="page">{t("list.folders.all", { label })}</span>
         {/if}
       </li>
+      {#if shown?.cut}
+        <!-- A folder above that the caller can't read: there, but not named. -->
+        <li><span class="sep" aria-hidden="true">›</span><span>…</span></li>
+      {/if}
       {#each crumbs as c, i (c.id)}
         <li>
           <span class="sep" aria-hidden="true">›</span>

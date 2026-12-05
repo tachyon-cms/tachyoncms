@@ -104,5 +104,8 @@
   "list.folders.name": "Folder name",
   "list.folders.create": "Create folder",
   "list.folders.missing": "That folder isn’t there, or you can’t see it.",
-  "list.folders.empty": "This folder is empty."
+  "list.folders.empty": "This folder is empty.",
+  "list.folders.searchingAll": "Searching all folders.",
+  "list.folders.more_one": "Show {count} more folder",
+  "list.folders.more_other": "Show {count} more folders"
 }

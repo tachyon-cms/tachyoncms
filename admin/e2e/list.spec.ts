@@ -238,6 +238,122 @@ test.describe("the list", { tag: "@cross" }, () => {
     await expect(viewer.getByRole("button", { name: "New folder" })).toHaveCount(0);
   });
 
+  test("a status tab keeps to the folder and counts by it; a search looks in every folder", async ({ page, admin }) => {
+    const list = await notes(admin, [{ title: "Loose" }], { folders: true, versions: { drafts: true } });
+    const slug = list.split("/")[3];
+    const made = await admin.post("/api/folders", { data: { name: "Box", collections: [slug] } });
+    expect(made.status(), await made.text()).toBe(201);
+    const box = ((await made.json()) as { id: string }).id;
+    for (const [title, draft] of [["Boxed live", false], ["Boxed draft", true]] as const) {
+      const res = await admin.post(`/api/${slug}`, { data: { title, folder: box } });
+      expect(res.status(), await res.text()).toBe(201);
+      const { id } = (await res.json()) as { id: string };
+      if (!draft) expect((await admin.post(`/api/${slug}/${id}/publish`)).status()).toBe(200);
+    }
+    const boxRow = page.getByRole("row").filter({ has: page.getByRole("link", { name: "Box", exact: true }) });
+    await signIn(page, "editor");
+    await page.goto(list);
+    await expect(boxRow).toContainText("2 items");
+    await tab(page, /^Drafts/).click();
+    await expect(boxRow).toContainText("1 item");
+    await expect(titles(page)).toHaveCount(0);
+    await expect(page.getByText("No notes match.")).toHaveCount(0);
+
+    await page.getByRole("link", { name: "Box", exact: true }).click();
+    await expect(titles(page)).toHaveText(["Boxed draft"]);
+    await tab(page, /^All/).click();
+    await expect(titles(page)).toHaveText(["Boxed draft", "Boxed live"]);
+
+    // From inside Box, a search finds what's outside it.
+    await page.getByRole("searchbox").fill("Loose");
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await expect(titles(page)).toHaveText(["Loose"]);
+    await expect(page.getByText("Searching all folders.")).toBeVisible();
+    await expect(page.locator("tbody .folder")).toHaveCount(0);
+    await expectAccessible(page);
+    await page.getByRole("searchbox").fill("");
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await expect(titles(page)).toHaveText(["Boxed draft", "Boxed live"]);
+    await expect(page.getByText("Searching all folders.")).toHaveCount(0);
+  });
+
+  test("paging and sorting don't read the folders again; past 100 folders, Show more", async ({ page, admin }) => {
+    const list = await notes(admin, [{ title: "One" }, { title: "Two" }, { title: "Three" }], {
+      folders: true,
+      admin: { hidden: true, pagination: { defaultLimit: 2, limits: [2, 5] } },
+    });
+    const slug = list.split("/")[3];
+    for (let i = 1; i <= 101; i += 10) {
+      await Promise.all(
+        Array.from({ length: Math.min(10, 102 - i) }, async (_, k) => {
+          const name = `F${String(i + k).padStart(3, "0")}`;
+          const res = await admin.post("/api/folders", { data: { name, collections: [slug] } });
+          expect(res.status(), await res.text()).toBe(201);
+        }),
+      );
+    }
+    const reads: string[] = [];
+    page.on("request", (r) => {
+      const url = decodeURIComponent(r.url());
+      if (url.includes("/api/folders") || url.includes("[folder][equals]")) reads.push(url);
+    });
+    const loaded = async (n: number) => {
+      await expect(page.locator("tbody .folder")).toHaveCount(n);
+      await expect(page.locator("tbody .count").filter({ hasText: "…" })).toHaveCount(0);
+    };
+    await signIn(page, "editor");
+    await page.goto(list);
+    await loaded(100);
+    await expect(page.locator("tbody .folder").last()).toHaveText("F100");
+    // One list of folders, then a document count and a folder count for each.
+    expect(reads.filter((u) => u.includes("sort=name"))).toHaveLength(1);
+    expect(reads).toHaveLength(201);
+
+    await page.getByRole("link", { name: "Next page" }).click();
+    await expect(titles(page)).toHaveText(["One"]);
+    await expect(page.locator("tbody .folder")).toHaveCount(0);
+    await page.getByRole("link", { name: "Previous page" }).click();
+    await loaded(100);
+    await header(page, "Title").getByRole("link").click();
+    await expect(titles(page)).toHaveText(["One", "Three"]);
+    await loaded(100);
+    expect(reads).toHaveLength(201);
+
+    await page.getByRole("button", { name: "Show 1 more folder" }).click();
+    await loaded(101);
+    await expect(page.locator("tbody .folder").last()).toHaveText("F101");
+    await expect(page.getByRole("button", { name: /more folder/ })).toHaveCount(0);
+  });
+
+  test("a folder above one the caller can't read shows as …", async ({ page, admin }) => {
+    const list = await notes(admin, [], { folders: true, labels: { singular: "Article", plural: "Articles" } });
+    const slug = list.split("/")[3];
+    // Only an Admin reads this collection, so only an Admin reads a folder made for it alone.
+    const secret = `secret_${slug}`;
+    const made = await admin.post("/api/admin/collections", {
+      data: { slug: secret, admin: { hidden: true }, access: { read: { role: "admin" } }, fields: [{ name: "title", type: "text" }] },
+    });
+    expect(made.status(), await made.text()).toBe(201);
+    const folder = async (name: string, parent: string | null, collections: string[]) => {
+      const res = await admin.post("/api/folders", { data: { name, folder: parent, collections } });
+      expect(res.status(), await res.text()).toBe(201);
+      return ((await res.json()) as { id: string }).id;
+    };
+    const hidden = await folder("Hidden", null, [secret]);
+    const inner = await folder("Inner", hidden, [slug]);
+    const res = await admin.post(`/api/${slug}`, { data: { title: "Deep", folder: inner } });
+    expect(res.status(), await res.text()).toBe(201);
+
+    await signIn(page, "editor");
+    await page.goto(`${list}?folder=${inner}`);
+    await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toHaveText(/^All articles\s*›\s*…\s*›\s*Inner$/);
+    await expect(titles(page)).toHaveText(["Deep"]);
+    // The hidden one itself is as unknown as one that isn't there.
+    await page.goto(`${list}?folder=${hidden}`);
+    await expect(page.getByText("That folder isn’t there, or you can’t see it.")).toBeVisible();
+    await expect(page).not.toHaveURL(/folder=/);
+  });
+
   test("markup-like and unbroken titles render as text", async ({ page, admin }) => {
     // Each browser's run makes its own pair on the shared server, hence first().
     const markup = "<img src=x onerror=alert(1)>";

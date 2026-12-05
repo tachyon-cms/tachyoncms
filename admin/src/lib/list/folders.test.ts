@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import { encodeQuery } from "#lib/api/where.ts";
 import type { Schema } from "#lib/session.svelte.ts";
-import { folderWhere, subfolderWhere, unroll } from "./folders.ts";
+import { folderWhere, limited, subfolderWhere, unroll } from "./folders.ts";
 import { forSchema, listQuery, listState, type ListState } from "./query.ts";
 
 const id = "0193a5b2-7c1d-7000-8000-000000000001";
@@ -12,9 +12,33 @@ test("root lists exists:false", () => {
   expect(folderWhere(null)).toEqual({ folder: { exists: false } });
   expect(folderWhere(id)).toEqual({ folder: { equals: id } });
   expect(encodeQuery({ where: listQuery(posts, empty, true).where })).toBe("where[folder][exists]=false");
-  expect(encodeQuery({ where: listQuery(posts, { ...empty, folder: id, search: "x" }, true).where })).toBe(
-    `where[and][0][or][0][title][like]=x&where[and][1][folder][equals]=${id}`,
-  );
+  expect(encodeQuery({ where: listQuery(posts, { ...empty, folder: id }, true).where })).toBe(`where[folder][equals]=${id}`);
+});
+
+test("a search or a filter looks in every folder; a status tab keeps to this one", () => {
+  for (const s of [{ search: "x" }, { where: { a: { equals: 1 } } }]) {
+    expect(JSON.stringify(listQuery(posts, { ...empty, folder: id, ...s }, true).where)).not.toContain("folder");
+  }
+  // A search with nothing to search in doesn't count.
+  expect(listQuery({ ...posts, fields: [] }, { ...empty, folder: id, search: "x" }, true).where).toEqual(folderWhere(id));
+  const drafts = { ...posts, versions: { drafts: true } };
+  expect(listQuery(drafts, { ...empty, folder: id, status: "draft" }, true).where).toEqual({
+    and: [{ _status: { equals: "draft" } }, folderWhere(id)],
+  });
+});
+
+test("limited runs at most n at once, in order", async () => {
+  let now = 0;
+  let most = 0;
+  const out = await limited([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 3, async (x) => {
+    most = Math.max(most, ++now);
+    await new Promise((r) => setTimeout(r, 1));
+    now--;
+    return x * 2;
+  });
+  expect(most).toBe(3);
+  expect(out).toEqual([2, 4, 6, 8, 10, 12, 14, 16, 18, 20]);
+  expect(await limited([], 6, async () => 1)).toEqual([]);
 });
 
 test("no folder filter without folders, or without the right to read them", () => {

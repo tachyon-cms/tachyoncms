@@ -1,14 +1,15 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
   import { request } from "#lib/api/client.ts";
+  import type { Where } from "#lib/api/where.ts";
   import { t } from "#lib/i18n/t.ts";
   import Cell from "#lib/list/Cell.svelte";
   import { BUILT_INS, columnsFor, fieldOf, sortable } from "#lib/list/columns.ts";
   import Folders from "#lib/list/Folders.svelte";
-  import { FOLDERS, folderWhere, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
-  import { foldersOn, forSchema, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
+  import { FOLDERS, folderWhere, limited, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
+  import { foldersOn, forSchema, searches, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
   import { adminHref, listHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
@@ -20,7 +21,11 @@
 
   type Doc = { id: string } & Record<string, unknown>;
   type Answer = { docs: Doc[]; totalDocs: number };
-  type Sub = Crumb & { count: number };
+  type Sub = Crumb & { count?: number };
+  // The row under the folders that loads the next lot of them.
+  const MORE = { id: "folders-more" };
+  // As many as the API gives at once.
+  const FOLDER_PAGE = 100;
 
   const builtIn: Record<string, string> = {
     id: t("list.column.id"),
@@ -67,16 +72,32 @@
   // A folder is a document of `folders`, and filing into it changes this collection's.
   const mayFolder = $derived(can(FOLDERS, "create") && can(slug, "update"));
 
+  // A search or a filter looks in every folder, so no folder rows show with one.
+  const searching = $derived(!!schema && searches(schema, list, readable));
+  // The folder whose breadcrumb has loaded: until then a folder in the address shows
+  // nothing, so one that isn't there and one the caller can't read look alike.
+  let found = $state<string>();
+  const ready = $derived(!list.folder || found === list.folder);
+
   // Each answer is tagged with its collection, so another collection's rows never show
   // while this one's load.
   let answer = $state<Answer & { slug: string }>();
-  const rows = $derived(answer?.slug === slug ? answer : undefined);
+  const rows = $derived(answer?.slug === slug && ready ? answer : undefined);
   let counts = $state<Record<string, number>>({});
-  // The folders in the one being viewed, tagged as the rows are.
-  let subs = $state<{ at: string; folders: Sub[] }>();
-  const here = $derived(`${slug}/${list.folder ?? ""}`);
-  // First rows on the first page, and not among a search's or a filter's results.
-  const shown = $derived(browsing && list.page === 1 && !filtered && subs?.at === here ? subs.folders : []);
+  // Bumped when a folder is made here, so the folders are read again.
+  let madeFolder = $state(0);
+  // The folder rows depend on these alone, so paging, sorting and the rows' own reloads
+  // don't read the folders again.
+  const parent = $derived(list.folder ?? null);
+  const status = $derived(list.status);
+  const wantFolders = $derived(browsing && list.page === 1 && !searching);
+  const folderKey = $derived(`${slug}/${parent ?? ""}/${status ?? ""}/${madeFolder}`);
+  // The folders in the one being viewed, tagged with what they were read for.
+  let subs = $state<{ at: string; folders: Sub[]; total: number; page: number }>();
+  const subsReady = $derived(!wantFolders || subs?.at === folderKey);
+  const shown = $derived(wantFolders && subs?.at === folderKey ? subs.folders : []);
+  const moreFolders = $derived(shown.length && subs ? subs.total - shown.length : 0);
+  let folderCtl: AbortController | undefined;
   // Where the list went from an address naming a folder that isn't there, or that the
   // caller can't read; the notice stays only while the list stays there.
   let missing = $state<string>();
@@ -123,33 +144,46 @@
     return () => ctl.abort();
   });
 
-  $effect(() => {
-    void changed;
-    if (!browsing) return;
-    const ctl = new AbortController();
-    const [at, from, parent, draft] = [here, slug, list.folder ?? null, readDrafts || undefined];
-    const total = (path: string, where: ReturnType<typeof folderWhere>, d?: boolean) =>
+  /** Reads page `p` of the folders in `parent` (for the key `at`), then each one's count, a
+   * few at a time: its documents (on the status tab, if any) and its folders. */
+  function loadFolders(at: string, p: number, ctl: AbortController) {
+    const [from, inside, tab, draft] = [slug, parent, status, readDrafts || undefined];
+    const total = (path: string, where: Where, d?: boolean) =>
       request<{ totalDocs: number }>("GET", path, { query: { limit: 1, count: true, draft: d, where, select: { id: true } }, signal: ctl.signal }).then(
         (a) => a.totalDocs,
       );
-    // shortcut: two counts per folder and the first 100 folders only; page them, or count
-    // in one call, once folders that full turn up.
-    request<{ docs: Crumb[] }>("GET", `/api/${FOLDERS}`, {
-      query: { where: subfolderWhere(from, parent), sort: "name", limit: 100, select: { name: true } },
+    request<{ docs: Crumb[]; totalDocs: number }>("GET", `/api/${FOLDERS}`, {
+      query: { where: subfolderWhere(from, inside), sort: "name", page: p, limit: FOLDER_PAGE, count: true, select: { name: true } },
       signal: ctl.signal,
     })
-      .then((a) =>
-        Promise.all(
-          a.docs.map(async (f) => {
-            const [docs, folders] = await Promise.all([total(`/api/${from}`, folderWhere(f.id), draft), total(`/api/${FOLDERS}`, subfolderWhere(from, f.id))]);
-            return { id: f.id, name: f.name, count: docs + folders };
-          }),
-        ),
-      )
-      .then((folders) => (subs = { at, folders }))
+      .then((a) => {
+        const fresh: Sub[] = a.docs.map((f) => ({ id: f.id, name: f.name }));
+        if (p === 1 || subs?.at !== at) subs = { at, folders: fresh, total: a.totalDocs, page: p };
+        else subs = { ...subs, folders: [...subs.folders, ...fresh], total: a.totalDocs, page: p };
+        // The rows show at once; their counts fill in after.
+        const added = subs.folders.slice(-fresh.length);
+        return limited(added, 6, async (f) => {
+          const where = tab ? { and: [folderWhere(f.id), { _status: { equals: tab } }] } : folderWhere(f.id);
+          const [docs, folders] = await Promise.all([total(`/api/${from}`, where, draft), total(`/api/${FOLDERS}`, subfolderWhere(from, f.id))]);
+          f.count = docs + folders;
+        });
+      })
       .catch(fail);
+  }
+
+  $effect(() => {
+    if (!wantFolders) return;
+    const at = folderKey;
+    // A fresh one each time, so "Show more" works after coming back too.
+    const ctl = (folderCtl = new AbortController());
+    // Back on the first page with every count in: nothing to read again.
+    if (!untrack(() => subs?.at === at && subs.folders.every((f) => f.count !== undefined))) untrack(() => loadFolders(at, 1, ctl));
     return () => ctl.abort();
   });
+
+  function moreOfThem() {
+    if (subs && folderCtl && !folderCtl.signal.aborted) loadFolders(subs.at, subs.page + 1, folderCtl);
+  }
 
   // The tabs count the whole collection, as WordPress's do, not what the search finds.
   $effect(() => {
@@ -268,7 +302,9 @@
         folder={list.folder}
         href={(f) => go({ folder: f, page: 1 })}
         mayCreate={mayFolder}
-        oncreated={() => changed++}
+        bind:found
+        onstart={() => (error = undefined)}
+        oncreated={() => madeFolder++}
         onmissing={() => {
           missing = go({ folder: undefined, page: 1 });
           void goto(go({ folder: undefined, page: 1 }), { replaceState: true });
@@ -276,6 +312,7 @@
         onerror={fail}
       />
     {/if}
+    {#if browsing && searching}<p class="note">{t("list.folders.searchingAll")}</p>{/if}
     {#if missing === page.url.pathname + page.url.search}<Banner tone="info" text={t("list.folders.missing")} />{/if}
     {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
     {#if trashed?.slug === slug}
@@ -287,7 +324,7 @@
       </Banner>
     {/if}
 
-    {#if rows && rows.totalDocs === 0 && !shown.length}
+    {#if rows && subsReady && rows.totalDocs === 0 && !shown.length}
       <div class="empty">
         {#if filtered}
           <p>{t("list.noMatch", { label: inline })}</p>
@@ -299,16 +336,33 @@
           {/if}
         {/if}
       </div>
-    {:else if rows}
-      <Table label={label.plural} columns={columns.map(header)} rows={[...shown, ...rows.docs]} key={(d) => d.id}>
+    {:else if rows && subsReady}
+      <Table
+        label={label.plural}
+        columns={columns.map(header)}
+        rows={[...shown, ...(moreFolders > 0 ? [MORE] : []), ...rows.docs]}
+        key={(d) => d.id}
+      >
         {#snippet row(r: Doc | Sub)}
-          {#if shown.includes(r as Sub)}
-            {@const f = r as Sub}
-            <td class="title">
-              <a class="folder" data-sveltekit-reset="false" href={go({ folder: f.id, page: 1 })}><Icon name="folder" />{f.name}</a>
-              {#if columns.length < 2}<div class="count">{t("list.items", { count: f.count })}</div>{/if}
+          {#if r === MORE}
+            <td colspan={columns.length}>
+              <button type="button" class="link more" onclick={moreOfThem}>{t("list.folders.more", { count: moreFolders })}</button>
             </td>
-            {#if columns.length > 1}<td class="cell count" colspan={columns.length - 1}>{t("list.items", { count: f.count })}</td>{/if}
+          {:else if shown.includes(r as Sub)}
+            {@const f = r as Sub}
+            {@const count = f.count === undefined ? "…" : t("list.items", { count: f.count })}
+            <!-- The name where the documents' titles are, the count in the next column. -->
+            {@const countAt = columns.find((c) => c !== linkColumn) ?? linkColumn}
+            {#each columns as c (c)}
+              {#if c === linkColumn}
+                <td class="title">
+                  <a class="folder" data-sveltekit-reset="false" href={go({ folder: f.id, page: 1 })}><Icon name="folder" />{f.name}</a>
+                  {#if countAt === c}<div class="count">{count}</div>{/if}
+                </td>
+              {:else}
+                <td class="cell count">{c === countAt ? count : ""}</td>
+              {/if}
+            {/each}
           {:else}
             {@const doc = r as Doc}
             {#each columns as c (c)}
@@ -398,8 +452,12 @@
     font-weight: 600;
     text-decoration: none;
   }
-  .count {
+  .count,
+  .note {
     color: var(--c-muted);
+  }
+  .note {
+    margin: 0 0 1rem;
   }
   form {
     display: flex;
@@ -459,6 +517,9 @@
     background: none;
     color: var(--c-danger);
     text-decoration: underline;
+  }
+  .link.more {
+    color: var(--c-accent);
   }
   /* Row actions show on hover and on focus within the row, and always on a narrow screen. */
   @media (min-width: 960px) and (hover: hover) {

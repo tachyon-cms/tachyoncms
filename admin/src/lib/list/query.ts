@@ -80,6 +80,11 @@ export function listUrl(state: ListState): "" | `?${string}` {
 export const foldersOn = (schema: Schema, readable: (field: string) => boolean = () => true): boolean =>
   !!schema.folders && readable("folder");
 
+/** Whether the list searches or filters: then it looks through every folder, not the one
+ * being viewed (D11). */
+export const searches = (schema: Schema, state: ListState, readable: (field: string) => boolean = () => true): boolean =>
+  !!state.where || (!!state.search && searchFields(schema).some(readable));
+
 /** `state` with what `schema` can't take put back to the defaults: a page size it doesn't
  * offer (the server would cap it, and the pager would count wrong), a sort by a field that
  * can't sort or that the caller can't read, a status tab where there are no drafts or
@@ -117,7 +122,7 @@ export function searchFields(schema: Schema): string[] {
 }
 
 /** `GET /api/{slug}`'s query for the list (D11): one page of the columns, counted, with
- * the search, the filters, the status tab and the folder ANDed. `readable` keeps out of `select` what
+ * the search, the filters, the status tab and, unless searching, the folder ANDed. `readable` keeps out of `select` what
  * the caller can't read, which the server would refuse as unknown; the search skips them too. */
 export function listQuery(
   schema: Schema,
@@ -134,7 +139,7 @@ export function listQuery(
     parts.push(...(Object.keys(w).length === 1 && w.and ? w.and : [state.where]));
   }
   if (state.status) parts.push({ _status: { equals: state.status } });
-  if (foldersOn(schema, readable)) parts.push(folderWhere(state.folder ?? null));
+  if (foldersOn(schema, readable) && !searches(schema, state, readable)) parts.push(folderWhere(state.folder ?? null));
   const title = titleField(schema);
   // A title read through a relationship (`author.name`) is selected by its first step.
   const selected = [...(title ? [title.split(".")[0]] : []), ...columnsFor(schema).map((c) => c.split(".")[0])];

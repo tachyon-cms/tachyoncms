@@ -1,4 +1,5 @@
 import { request } from "#lib/api/client.ts";
+import { ApiError } from "#lib/api/errors.ts";
 import type { Where } from "#lib/api/where.ts";
 
 /** The built-in folders collection (`tachyon-db/src/folders.rs`). */
@@ -30,22 +31,40 @@ export function unroll(doc: Folder): { trail: Crumb[]; next: string | undefined 
   return { trail, next: typeof at === "string" ? at : undefined };
 }
 
-/** The trail from the top down to folder `id`. Its own 404 is thrown, so an unknown folder
- * and one the caller can't read look alike; above that the trail stops at a parent they
- * can't read. */
-export async function trailTo(id: string, signal: AbortSignal): Promise<Crumb[]> {
+/** The trail from the top down to folder `id`, and whether it stops short of the top at a
+ * parent the caller can't read. Its own 404 is thrown, so an unknown folder and one the
+ * caller can't read look alike. */
+export async function trailTo(id: string, signal: AbortSignal): Promise<{ crumbs: Crumb[]; cut: boolean }> {
   const out: Crumb[] = [];
+  let cut = false;
   // Folders nest at most 64 deep (`tachyon-db`'s MAX_DEPTH), six to a read.
   for (let next: string | undefined = id; next && out.length <= 64; ) {
     const query = { depth: 5, select: { name: true, folder: true } };
-    const doc = await request<Folder>("GET", `/api/${FOLDERS}/${encodeURIComponent(next)}`, { query, signal }).catch((e) => {
-      if (next === id || signal.aborted) throw e;
-      return undefined;
+    const doc = await request<Folder>("GET", `/api/${FOLDERS}/${encodeURIComponent(next)}`, { query, signal }).catch((e: unknown) => {
+      if (next !== id && e instanceof ApiError && e.status === 404) return undefined;
+      throw e;
     });
-    if (!doc) break;
+    if (!doc) {
+      cut = true;
+      break;
+    }
     const part = unroll(doc);
     out.unshift(...part.trail);
     next = part.next;
   }
+  return { crumbs: out, cut };
+}
+
+/** `fn` over `items`, at most `n` at a time, the results in order. */
+export async function limited<T, R>(items: T[], n: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  let i = 0;
+  const worker = async () => {
+    while (i < items.length) {
+      const k = i++;
+      out[k] = await fn(items[k]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
   return out;
 }
