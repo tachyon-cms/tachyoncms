@@ -112,6 +112,10 @@ jobs:
         working-directory: admin
       - run: npm run build
         working-directory: admin
+      # The e2e suite's handle on the API client is only in `npm run build:e2e`.
+      - name: The admin build carries no test handle
+        run: '! grep -rqF tachyonE2E build'
+        working-directory: admin
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: admin-build

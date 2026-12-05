@@ -52,28 +52,37 @@ export async function startServer(
     TACHYON_STORAGE__DEFAULT__ROOT: join(dir, "uploads"),
     TACHYON_UPLOADS__TEMP_DIR: join(dir, "tmp"),
   };
-  // In the temp folder, so no tachyon.toml nearby is read.
-  execFileSync(BIN, ["migrate"], { cwd: dir, env, stdio: "pipe" });
-  const child = spawn(BIN, ["serve"], { cwd: dir, env, stdio: ["ignore", "ignore", "inherit"] });
-  const exited = new Promise<void>((done) => child.once("exit", () => done()));
-  for (let i = 0; ; i++) {
-    if (child.exitCode !== null) throw new Error(`tachyon serve exited with ${child.exitCode}`);
-    try {
-      if ((await fetch(`${url}/api/setup`)).ok) break;
-    } catch {
-      // not listening yet
-    }
-    if (i > 300) throw new Error(`tachyon serve didn't answer on ${url}`);
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  return {
-    url,
-    db,
-    async stop() {
+  let child: ReturnType<typeof spawn> | undefined;
+  let exited: Promise<void> = Promise.resolve();
+  const stop = async () => {
+    if (child && child.exitCode === null) {
       child.kill("SIGTERM");
       await exited;
-      psql(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
-      rmSync(dir, { recursive: true, force: true });
-    },
+    }
+    psql(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+    rmSync(dir, { recursive: true, force: true });
   };
+  try {
+    // In the temp folder, so no tachyon.toml nearby is read.
+    execFileSync(BIN, ["migrate"], { cwd: dir, env, stdio: "pipe" });
+    const server = spawn(BIN, ["serve"], { cwd: dir, env, stdio: ["ignore", "ignore", "inherit"] });
+    child = server;
+    exited = new Promise<void>((done) => server.once("exit", () => done()));
+    for (let i = 0; ; i++) {
+      if (server.exitCode !== null) throw new Error(`tachyon serve exited with ${server.exitCode}`);
+      try {
+        // A timeout, so something else holding the port can't hang the start.
+        if ((await fetch(`${url}/api/setup`, { signal: AbortSignal.timeout(1000) })).ok) break;
+      } catch {
+        // not listening yet
+      }
+      if (i > 300) throw new Error(`tachyon serve didn't answer on ${url}`);
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  } catch (e) {
+    // Nothing left behind: no server, database or temp folder.
+    await stop();
+    throw e;
+  }
+  return { url, db, stop };
 }

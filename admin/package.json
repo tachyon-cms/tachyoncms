@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "vite dev",
     "build": "vite build && node scripts/compress.mjs build && node scripts/size.mjs build",
-    "build:e2e": "vite build --mode e2e && node scripts/compress.mjs build && node scripts/size.mjs build",
+    "build:e2e": "vite build --mode e2e && node scripts/compress.mjs build && node scripts/size.mjs build && node -e \"require('node:fs').writeFileSync('build/.e2e-build', '')\"",
     "e2e": "playwright test",
     "prepare": "svelte-kit sync || echo ''",
     "lint": "eslint .",

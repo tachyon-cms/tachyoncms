@@ -64,7 +64,10 @@ DATABASE_URL=postgres://tachyon:tachyon@localhost:5432/tachyon \
 ```
 
 `build:e2e` is the same app with a handle on its API client left on
-`window`, for saves no screen makes yet; `npm run build` leaves it out. CI
+`window`, for saves no screen makes yet; `npm run build` leaves it out.
+`build:e2e` also leaves `build/.e2e-build`, and a release build of the
+binary (or one with `TACHYON_REQUIRE_ADMIN=1`) refuses to embed a build
+that has it, so run `npm run build` again before one. CI
 runs every test on Chromium and those tagged `@cross` on Firefox; the
 `firefox-full` and `webkit` projects run the whole suite.
 

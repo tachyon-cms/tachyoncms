@@ -65,10 +65,15 @@ export const test = base.extend<Fixtures & { csp: string[] }, WorkerFixtures>({
     await watchCsp(context, csp);
     await use(context);
   },
-  newContext: async ({ browser, csp, contextOptions }, use) => {
+  newContext: async (
+    { browser, csp, contextOptions, baseURL, ignoreHTTPSErrors, viewport, userAgent, deviceScaleFactor, isMobile, hasTouch, locale },
+    use,
+  ) => {
     const made: BrowserContext[] = [];
+    // The project's `use` (its device, baseURL and https setting), as the test's own context has.
+    const project = { baseURL, ignoreHTTPSErrors, viewport, userAgent, deviceScaleFactor, isMobile, hasTouch, locale };
     await use(async (opts) => {
-      const context = await browser.newContext({ ...contextOptions, ignoreHTTPSErrors: true, ...opts });
+      const context = await browser.newContext({ ...contextOptions, ...project, ...opts });
       await watchCsp(context, csp);
       made.push(context);
       return context;

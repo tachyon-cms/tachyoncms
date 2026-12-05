@@ -78,7 +78,9 @@ test("a session ended elsewhere asks for the password on save, then saves once",
   await expect(dialog).toBeVisible();
   expect(await page.evaluate(() => document.querySelector("dialog")?.matches(":modal"))).toBe(true);
   expect(await page.evaluate(() => document.querySelector("dialog")?.contains(document.activeElement))).toBe(true);
-  await expect(page.getByRole("button", { name: "Sign out" }).click({ trial: true, timeout: 1000 })).rejects.toThrow();
+  const behind = page.getByRole("button", { name: "Sign out" });
+  await expect(behind).toHaveCount(1);
+  await expect(behind.click({ trial: true, timeout: 1000 })).rejects.toThrow();
 
   await dialog.getByLabel("Password", { exact: true }).fill(PASSWORD);
   await dialog.getByRole("button", { name: "Sign in" }).click();
@@ -143,11 +145,16 @@ test("an account switch in another tab blocks every write here", async ({ page, 
   );
 
   // Signing out here doesn't sign Bob out: the logout is a write too, and it never leaves.
+  // Sign-out ends in a page load of sign-in, which sends whoever is signed in (Bob) on to
+  // the dashboard; the logout would have gone before that load.
+  const reloaded = page.waitForEvent("load");
   await page.evaluate(() => {
     void (window as unknown as { tachyonE2E: { signOut: () => Promise<void> } }).tachyonE2E.signOut();
   });
-  // Sign-in, which sends whoever is signed in on to the dashboard: Bob, in both tabs.
+  await reloaded;
+  await expect(dialog).toBeHidden();
   await expect(page).toHaveURL(/\/admin\/$/);
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
   expect(sent).toEqual([]);
   expect(await topicName(admin, topic.id)).toBe(topic.name);
   const me = (await (await other.request.get("/api/auth/me")).json()) as { email: string };

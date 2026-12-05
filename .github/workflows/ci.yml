@@ -249,6 +249,10 @@ jobs:
         working-directory: admin
       - run: npm run build
         working-directory: admin
+      # The e2e suite's handle on the API client is only in `npm run build:e2e`.
+      - name: The admin build carries no test handle
+        run: '! grep -rqF tachyonE2E build'
+        working-directory: admin
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: stable
