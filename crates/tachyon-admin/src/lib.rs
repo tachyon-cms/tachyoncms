@@ -14,6 +14,7 @@ mod require;
 #[allow_missing = true]
 struct Files;
 
+/// A path is relative to the build folder, with no leading slash.
 pub fn get(path: &str) -> Option<EmbeddedFile> {
     Files::get(path)
 }
