@@ -746,8 +746,9 @@ pub(crate) async fn update(
     // Judged once the caller is known to reach this account, so it tells no one else a
     // thing. The profile's time is the account's `updatedAt`.
     match stale_in(&mut tx, &users, id, DocCopy::Published, seen).await {
-        Ok(true) => return Err(ApiError::Stale),
-        Ok(false) | Err(ApiError::NotFound) => {}
+        Ok(false) => {}
+        // No profile to hold a time: nothing the client saw can match.
+        Ok(true) | Err(ApiError::NotFound) => return Err(ApiError::Stale),
         Err(e) => return Err(e),
     }
     if let Some((apply, vouched, access)) = &profile_write {
@@ -825,6 +826,11 @@ pub(crate) async fn update(
         // Its keys are revoked too.
         auth::revoke_other_sessions(&mut *tx, id, keep).await?;
         auth::revoke_api_keys(&mut *tx, id).await?;
+    }
+    // The account's fields live outside the profile, so the profile's time is moved for
+    // them too: the `updatedAt` every read gives then covers the whole account.
+    if profile_write.is_none() && (role.is_some() || email.is_some() || password_hash.is_some()) {
+        documents::touch_in(&mut tx, users.id, id).await?;
     }
     tx.commit().await.map_err(tachyon_db::DbError::from)?;
     Ok(Json(user_json(&state, id, &caller_of(&principal)).await?))

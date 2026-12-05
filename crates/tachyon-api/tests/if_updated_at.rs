@@ -268,6 +268,15 @@ async fn a_user_checks_it_too(pool: PgPool) {
         (&json!("Eddie"), &json!("editor"))
     );
     assert_eq!(now["updatedAt"], fresh.json["updatedAt"]);
+    // A change kept outside the profile moves the time too, so it's caught the same way.
+    let role = patch_if(&admin, &one, &at(&fresh.json), json!({"role": "author"})).await;
+    assert_eq!(role.status, 200, "{}", role.json);
+    assert_ne!(role.json["updatedAt"], fresh.json["updatedAt"]);
+    let res = patch_if(&admin, &one, &at(&fresh.json), json!({"role": "viewer"})).await;
+    assert_stale(&res);
+    let now = ok(&admin, "GET", &one, None).await;
+    assert_eq!(now["role"], "author");
+    assert_eq!(now["updatedAt"], role.json["updatedAt"]);
     // Someone who can't change the account is refused as before: a 409 would say it moved.
     let other = app_as(&pool, "bo@example.com", "editor").await;
     let res = patch_if(&other, &one, &at(&created), json!({"name": "Bo"})).await;
@@ -304,6 +313,15 @@ async fn images(pool: &PgPool, base: &std::path::Path) -> Router {
     admin
 }
 
+/// How many files there are anywhere under `dir`.
+fn files_under(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| if p.is_dir() { files_under(&p) } else { 1 })
+        .sum()
+}
+
 async fn files_kept(pool: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM files WHERE state <> 'gone'")
         .fetch_one(pool)
@@ -321,6 +339,9 @@ async fn a_stale_file_replace_keeps_the_old_file(pool: PgPool) {
     let one = format!("/api/images/{}", created.json["id"].as_str().unwrap());
     let saved = ok(&admin, "PATCH", &one, Some(json!({"alt": "A"}))).await;
     let kept = files_kept(&pool).await;
+    let store = base.path().join("store");
+    let stored = files_under(&store);
+    assert!(stored > 0, "the first upload is in the store");
     let (kind, body) = multipart(Some(&png(3, 3)), "b.png", None);
     let req = Request::builder()
         .method("PATCH")
@@ -354,4 +375,5 @@ async fn a_stale_file_replace_keeps_the_old_file(pool: PgPool) {
         "the old file is still served"
     );
     assert_eq!(files_kept(&pool).await, kept, "no new file is left behind");
+    assert_eq!(files_under(&store), stored, "nor in storage");
 }
