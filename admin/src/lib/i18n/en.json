@@ -122,6 +122,7 @@
   "check.url": "expected an http or https URL",
   "check.number": "expected a number",
   "fields.required": "(required)",
+  "fields.hasErrors": "(has errors)",
   "fields.error": "{label} {message}",
   "fields.remove": "Remove {label}",
   "fields.newTab": " (opens in a new tab)",

@@ -487,6 +487,38 @@ test("the failures under one field list in row order, whatever order they came i
   ]);
 });
 
+test("the failures match fields inside rows, collapsibles and tabs by their data paths", () => {
+  const owner = {};
+  const invalid = new Map([
+    ["seo.n", { message: "expected a number", owner }],
+    ["n", { message: "expected a number", owner }],
+    ["g.m", { message: "expected a number", owner }],
+  ]);
+  const fields = [
+    { type: "row", fields: [{ name: "title", type: "text" }] },
+    { type: "collapsible", label: "More", fields: [{ name: "n", type: "number" }] },
+    {
+      type: "tabs",
+      tabs: [
+        { label: "Plain", fields: [{ name: "body", type: "text" }] },
+        { name: "seo", label: "SEO", fields: [{ name: "n", type: "number" }, { name: "title", type: "text" }] },
+      ],
+    },
+    { name: "g", type: "group", fields: [{ name: "m", type: "number" }] },
+  ];
+  const asked: string[] = [];
+  const check = (_f: unknown, path: string) => (asked.push(path), path.endsWith("title") ? "is required" : null);
+  expect(failuresOf(fields, invalid, check)).toEqual([
+    { path: "title", message: "is required" },
+    { path: "n", message: "expected a number" },
+    { path: "seo.n", message: "expected a number" },
+    { path: "seo.title", message: "is required" },
+    { path: "g.m", message: "expected a number" },
+  ]);
+  // Each leaf is asked by its data path, except those whose own entry wasn't read.
+  expect(asked).toEqual(["title", "body", "seo.title"]);
+});
+
 test("a half-filled point names the empty axis once the pair is left", async () => {
   renderField("point", {}, null);
   const [lng, lat] = [screen.getByLabelText("Longitude"), screen.getByLabelText("Latitude")];
