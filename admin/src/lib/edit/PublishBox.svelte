@@ -42,7 +42,7 @@
   import Banner from "#lib/ui/Banner.svelte";
   import LiveRegion from "#lib/ui/LiveRegion.svelte";
   import Schedule from "./Schedule.svelte";
-  import { buttons } from "./state.ts";
+  import { buttons, zonedTime } from "./state.ts";
 
   let {
     mode,
@@ -86,12 +86,7 @@
   // A server clock a little ahead of this one would read "in 2s".
   const saved = $derived(updatedAt ? ago(updatedAt, Math.max(now, Date.parse(updatedAt))) : "");
 
-  const when = $derived(new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short", timeZone }));
-  // `dateStyle` can't take a zone name, so a second format gives it.
-  const zone = $derived(new Intl.DateTimeFormat("en", { timeZone, timeZoneName: "short" }));
-  const fmt = (iso: string) => when.format(Date.parse(iso));
-  const fmtZoned = (iso: string) =>
-    `${fmt(iso)} ${zone.formatToParts(Date.parse(iso)).find((p) => p.type === "timeZoneName")?.value ?? ""}`.trim();
+  const fmtZoned = (iso: string) => zonedTime(iso, timeZone);
   let invalid = $state(false);
   let editBtn = $state<HTMLButtonElement>();
   let statusEl = $state<HTMLElement>();

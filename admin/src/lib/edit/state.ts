@@ -45,3 +45,12 @@ export function buttons(
       return ["saveDraft", ...(live ? (["unpublish"] as const) : []), future ? "schedule" : "publishNow"];
   }
 }
+
+/** `iso` as the publish box writes a time: "Dec 6, 2030, 9:00 AM GMT+13", in `timeZone`.
+ * `dateStyle` can't take a zone name, so a second format gives it. */
+export function zonedTime(iso: string, timeZone: string): string {
+  const at = Date.parse(iso);
+  const when = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short", timeZone }).format(at);
+  const zone = new Intl.DateTimeFormat("en", { timeZone, timeZoneName: "short" }).formatToParts(at).find((p) => p.type === "timeZoneName");
+  return zone ? `${when} ${zone.value}` : when;
+}

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createForm } from "#lib/form/form.svelte.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
-import { cancelSchedule, diffOf, getSchedule, isCreateRedirect, loadDocument, publish, save, schedule, unpublish } from "./save.ts";
+import { cancelSchedule, diffOf, getSchedule, isCreateRedirect, loadDocument, publish, putSchedule, save, unpublish } from "./save.ts";
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 const { goto } = await import("$app/navigation");
@@ -174,15 +174,15 @@ test("unpublish takes the answer's updatedAt", async () => {
   expect(form.updatedAt).toBe(T1);
 });
 
-test("schedule puts both times, then reads the document for its updatedAt", async () => {
+test("scheduling puts both times and leaves the form as it is", async () => {
   const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit");
+  form.values.title = "typed meanwhile";
   const times = { publishAt: "2030-01-01T09:00:00.000Z", unpublishAt: null };
   fetchMock.mockResolvedValueOnce(json(200, times));
-  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "Hi", status: "draft", updatedAt: T1 }));
-  expect(await schedule(form, { slug: "pages", id: ID }, times)).toEqual({ schedule: times, doc: { id: ID, title: "Hi", status: "draft", updatedAt: T1 } });
+  expect(await putSchedule({ slug: "pages", id: ID }, times)).toEqual(times);
   expect([sent(0)[0], sent(0)[1].method, JSON.parse(String(sent(0)[1].body))]).toEqual([`/api/pages/${ID}/schedule`, "PUT", times]);
-  expect([sent(1)[0], sent(1)[1].method]).toEqual([`/api/pages/${ID}?depth=1&draft=true`, "GET"]);
-  expect(form.updatedAt).toBe(T1);
+  expect(fetchMock).toHaveBeenCalledOnce();
+  expect([form.values.title, form.updatedAt, form.dirty]).toEqual(["typed meanwhile", T0, true]);
 });
 
 test("cancelling a schedule deletes it", async () => {
@@ -222,4 +222,26 @@ test("publish on create patches what was typed meanwhile and arrives announcing 
   });
   expect([sent(1)[0], sent(1)[1].method]).toEqual([`/api/pages/${ID}`, "PATCH"]);
   expect(goto).toHaveBeenCalledWith(`/admin/collections/pages/${ID}/`, { replace: true, state: { created: true, published: true } });
+});
+
+test("publish on create still says published when the save after it is refused", async () => {
+  const form = createForm(drafted, null, "create");
+  form.values.title = "Hello";
+  fetchMock.mockResolvedValueOnce(json(201, { id: ID, title: "Hello", updatedAt: T0 }));
+  fetchMock.mockResolvedValueOnce(
+    new Response(JSON.stringify({ title: "Validation failed", status: 422, errors: [{ path: "title", message: "is too long" }] }), {
+      status: 422,
+      headers: { "content-type": "application/problem+json" },
+    }),
+  );
+  await save(form, {
+    slug: "pages",
+    draft: true,
+    publish: async () => {
+      form.values.title = "Hello again";
+    },
+  });
+  const state = vi.mocked(goto).mock.calls[0][1]?.state as { published?: boolean; unsaved?: unknown };
+  expect(state.published).toBe(true);
+  expect(state.unsaved).toBeTruthy();
 });

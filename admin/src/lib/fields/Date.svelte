@@ -15,10 +15,15 @@
     compact,
     timeZone = browserZone(),
     incomplete = $bindable(false),
+    filled = $bindable(false),
+    optional = false,
   }: FieldProps & {
     timeZone?: string;
     /** A time typed without a date, which leaves the value empty. */
     incomplete?: boolean;
+    /** Both the date and the time typed, so the instant is the one meant. */
+    filled?: boolean;
+    optional?: boolean;
   } = $props();
   let date = $state("");
   let time = $state("");
@@ -37,6 +42,7 @@
   function emit() {
     value = instant(date, time);
     incomplete = !date && !!time;
+    filled = !!date && !!time;
   }
 </script>
 
@@ -55,7 +61,7 @@
     {/snippet}
   </Field>
 {:else}
-  <Field {field} {errors} {readOnly} {compact} layout="fieldset">
+  <Field {field} {errors} {readOnly} {compact} {optional} layout="fieldset">
     {#snippet children(a)}
       <div class="pair">
         <span>

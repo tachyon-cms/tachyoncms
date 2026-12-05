@@ -130,7 +130,7 @@ test("Unpublish and Cancel call back", async () => {
 });
 
 const statusP = () => [...document.querySelectorAll("p")].find((p) => p.textContent?.trim().startsWith("Status:"));
-const pick = async (group: string, date: string, time: string) => {
+const pick = async (group: string | RegExp, date: string, time: string) => {
   const g = screen.getByRole("group", { name: group });
   await fireEvent.input(g.querySelector('input[type="date"]')!, { target: { value: date } });
   await fireEvent.input(g.querySelector('input[type="time"]')!, { target: { value: time } });
@@ -174,10 +174,10 @@ test("an unpublish time must come after the publish time", async () => {
   render(PublishBox, { props: { ...drafted("draft", true), timeZone: "UTC" } });
   await fireEvent.click(screen.getByRole("button", { name: "Edit publish time" }));
   await pick("Publish on", "2030-12-06", "09:00");
-  await pick("Unpublish on", "2030-12-06", "09:00");
+  await pick(/^Unpublish on\s\(optional\)$/, "2030-12-06", "09:00");
   expect(screen.getByText("Unpublish on must be after the publish time")).toBeTruthy();
   expect((screen.getByRole("button", { name: "Schedule" }) as HTMLButtonElement).disabled).toBe(true);
-  await pick("Unpublish on", "2030-12-07", "09:00");
+  await pick(/^Unpublish on\s\(optional\)$/, "2030-12-07", "09:00");
   expect(screen.queryByText("Unpublish on must be after the publish time")).toBeNull();
   expect((screen.getByRole("button", { name: "Schedule" }) as HTMLButtonElement).disabled).toBe(false);
 });
@@ -186,7 +186,7 @@ test("an unpublish time alone goes with the publish", async () => {
   const onpublish = vi.fn();
   render(PublishBox, { props: { ...drafted("draft", true, { onpublish }), timeZone: "UTC" } });
   await fireEvent.click(screen.getByRole("button", { name: "Edit publish time" }));
-  await pick("Unpublish on", "2030-12-07", "09:00");
+  await pick(/^Unpublish on\s\(optional\)$/, "2030-12-07", "09:00");
   await fireEvent.click(screen.getByRole("button", { name: "Publish" }));
   expect(onpublish).toHaveBeenCalledWith("2030-12-07T09:00:00.000Z");
 });
@@ -208,4 +208,14 @@ test("a scheduled republish keeps Unpublish and says what's live", () => {
 test("a schedule that couldn't be read says so", () => {
   render(PublishBox, { props: drafted("draft", true, { unknown: true }) });
   expect(screen.getByText("Couldn't check the schedule; reload to see it.")).toBeTruthy();
+});
+
+test("a past time is said once it's whole, or on leaving it, not while it's typed", async () => {
+  render(PublishBox, { props: { ...drafted("draft", true), timeZone: "UTC" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Edit publish time" }));
+  const g = screen.getByRole("group", { name: "Publish on" });
+  await fireEvent.input(g.querySelector('input[type="date"]')!, { target: { value: "2001-01-01" } });
+  expect(screen.queryByText("Publish on must be in the future")).toBeNull();
+  await fireEvent.focusOut(g.querySelector('input[type="date"]')!);
+  expect(screen.getByText("Publish on must be in the future")).toBeTruthy();
 });

@@ -88,7 +88,7 @@ export async function save(
     moving = docHref(slug, doc.id);
     try {
       // eslint-disable-next-line svelte/no-navigation-without-resolve
-      await goto(moving, { replace: true, state: unsaved ? { created: true, unsaved } : published ? { created: true, published } : { created: true } });
+      await goto(moving, { replace: true, state: { created: true, ...(unsaved ? { unsaved } : {}), ...(published ? { published } : {}) } });
     } finally {
       moving = null;
     }
@@ -133,16 +133,8 @@ export const publish = (form: Form, target: Target): Promise<Obj> =>
 export const unpublish = (form: Form, target: Target): Promise<Obj> =>
   written(form, target, () => heldRequest<Obj>("POST", `${pathOf(target)}/unpublish`));
 
-/** Sets the publish and unpublish times. Its answer has no `updatedAt`, so the document is read
- * again for it (D15). */
-export async function schedule(form: Form, target: Target, times: Partial<Schedule>): Promise<{ schedule: Schedule; doc: Obj }> {
-  const answer = await putSchedule(target, times);
-  const doc = await written(form, target, () => request<Obj>("GET", pathOf(target), { query: { depth: 1, draft: true } }));
-  return { schedule: answer, doc };
-}
-
-/** Sets or cancels either time without reading the document again: a side cancelled, or an
- * unpublish time, records no version and leaves `updatedAt` as it was. */
+/** Sets or cancels either time. It never moves `updatedAt` (neither the job nor the version a
+ * publish time records touches the document), so the form is left as it is. */
 export const putSchedule = (target: Target, times: Partial<Schedule>): Promise<Schedule> =>
   heldRequest<Schedule>("PUT", `${pathOf(target)}/schedule`, { json: times });
 

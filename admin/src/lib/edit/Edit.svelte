@@ -17,12 +17,12 @@
     publish,
     putSchedule,
     save as saveForm,
-    schedule as scheduleDoc,
     type Target,
     unpublish,
     type Unsaved,
   } from "#lib/edit/save.ts";
-  import { type Button, type Diff, legacyStatus, publishState, type Schedule } from "#lib/edit/state.ts";
+  import { type Button, type Diff, legacyStatus, publishState, type Schedule, zonedTime } from "#lib/edit/state.ts";
+  import { browserZone } from "#lib/fields/dates.ts";
   import { failuresOf } from "#lib/fields/invalid.svelte.ts";
   import Fields from "#lib/fields/Fields.svelte";
   import { isLayout, prune, splitSidebar, whereConditionsHold } from "#lib/fields/layout.ts";
@@ -114,7 +114,7 @@
     // What the create screen handed over, taken off the history entry at once, so leaving
     // before the load ends can't have Back replay it.
     const created = m === "edit" && !!page.state.created;
-    const announce = page.state.published ? t("publish.published") : t("edit.saved");
+    const published = !!page.state.published;
     const left = created ? page.state.unsaved : undefined;
     // eslint-disable-next-line svelte/no-navigation-without-resolve
     if (created) void goto(page.url.href, { shallow: true, replace: true, state: {} });
@@ -131,7 +131,7 @@
         if (!form.dirty) form = createForm(e, doc, m, a.fields);
       }
       Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields });
-      if (created) void arrived(left, announce);
+      if (created) void arrived(left, published);
     };
     if (m === "create") {
       // Nothing is stored yet for a document's own answer to judge.
@@ -185,14 +185,16 @@
 
   /** Just made on the create screen, which this one replaced. Says so and starts focus here,
    * rather than on the page itself; or shows why what was typed meanwhile wasn't saved. */
-  async function arrived(left: Unsaved, announce: string) {
+  async function arrived(left: Unsaved, published: boolean) {
     if (left) {
       await refused(new ApiError(left.error));
+      // The publish went through; only what was typed after it wasn't stored.
+      if (published) status = t("publish.published");
       // The summary took focus when there is one.
       if (!failures.length) title?.focus();
       return;
     }
-    status = announce;
+    status = published ? t("publish.published") : t("edit.saved");
     await tick();
     title?.focus();
   }
@@ -350,14 +352,14 @@
         return;
       }
       // Not blind: a pending publish this box can't see would replace this one later.
-      if (schedUnknown) [sched, schedUnknown] = [await getSchedule(target), false];
+      await knowSchedule();
       await saveFirst();
       stored = await publish(form!, target);
       diff = { changes: [] };
       [waiting, diffUnknown, done] = [false, false, true];
       status = t("publish.published");
       // shortcut: a publish doesn't cancel a pending scheduled publish on the server yet, which
-      // would later ship the older snapshot over this one; drop when the server cancels it.
+      // would later ship the older snapshot over this one; drop once #460 cancels it there.
       const pending = sched?.publishAt;
       const times = { ...(pending ? { publishAt: null } : {}), ...(unpublishAt ? { unpublishAt } : {}) };
       if (!Object.keys(times).length) return;
@@ -365,14 +367,19 @@
         sched = await putSchedule(target, times);
       } catch (err) {
         const why = errorText(err);
-        problem = pending ? { ...why, text: t("publish.stillScheduled", { time: zoned(pending) }) } : { ...why, text: t("publish.unpublishNotSet") };
+        const text = pending
+          ? [t("publish.stillScheduled", { time: zoned(pending) }), ...(unpublishAt ? [t("publish.unpublishAlsoNotSet")] : [])].join(" ")
+          : t("publish.unpublishNotSet");
+        problem = { ...why, text };
       }
     });
     return done;
   }
 
   async function onunpublish(): Promise<boolean> {
-    if (!form || saving || !confirm(t("publish.confirmUnpublish", { title: heading }))) return false;
+    const pending = sched?.publishAt;
+    const ask = pending ? t("publish.confirmUnpublishScheduled", { title: heading, time: zoned(pending) }) : t("publish.confirmUnpublish", { title: heading });
+    if (!form || saving || !confirm(ask)) return false;
     reset();
     let done = false;
     await run("unpublish", async () => {
@@ -382,6 +389,12 @@
       diff = null;
       done = true;
       status = t("publish.unpublished");
+      // An unpublish may cancel what's scheduled (#460), so what the box shows is read again.
+      try {
+        sched = await getSchedule(target);
+      } catch {
+        schedUnknown = true;
+      }
     });
     return done;
   }
@@ -393,9 +406,11 @@
     let done = false;
     await run("schedule", async () => {
       try {
+        // Not blind: a time this box can't see would be replaced or cancelled unseen.
+        await knowSchedule();
         await saveFirst();
-        const answer = await scheduleDoc(form!, target, { publishAt, unpublishAt });
-        [sched, stored, waiting, done] = [answer.schedule, answer.doc, false, true];
+        sched = await putSchedule(target, { publishAt, unpublishAt });
+        [waiting, done] = [false, true];
         status = t("publish.scheduled");
       } catch (err) {
         // A time the server refused shows by its input; anything else as a save's would.
@@ -428,8 +443,13 @@
     return done;
   }
 
+  /** Reads the schedule when the load couldn't; throws, so nothing acts on a guess, if it still can't. */
+  async function knowSchedule() {
+    if (schedUnknown) [sched, schedUnknown] = [await getSchedule(target), false];
+  }
+
   // The time as the box shows it, for a message.
-  const zoned = (iso: string) => new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(Date.parse(iso));
+  const zoned = (iso: string) => zonedTime(iso, browserZone());
 
   /** Move to Trash (D15): no confirm, as WordPress; the list says so and offers Undo. */
   async function trash() {
@@ -549,7 +569,7 @@
                     noSchedule: legacy,
                     waiting,
                     live,
-                    unknown: schedUnknown,
+                    unknown: !legacy && schedUnknown,
                     diffUnknown,
                     busy,
                     scheduleErrors,
