@@ -697,3 +697,40 @@ async fn a_legacy_status_field_still_filters_as_itself(pool: PgPool) {
     .await;
     assert_eq!(titles(&json), ["p"]);
 }
+
+/// Without `draft=true` only published copies are read, so `draft` finds what has none
+/// yet only by its state: nothing, since a draft-only document has no published copy.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn status_reads_the_state_in_published_copies_too(pool: PgPool) {
+    let app = states(pool).await;
+    let res = send(&app, "GET", "/api/posts?where[_status][equals]=draft", None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert!(titles(&res.json).is_empty(), "{}", res.json);
+    let res = send(
+        &app,
+        "GET",
+        "/api/posts?where[_status][in]=published,scheduled&sort=title",
+        None,
+    )
+    .await;
+    assert_eq!(titles(&res.json), ["bee", "cat"]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn status_filters_the_trash_too(pool: PgPool) {
+    let app = states(pool).await;
+    let list = listed(&app, "").await;
+    for doc in list["docs"].as_array().unwrap() {
+        let uri = format!("/api/posts/{}", doc["id"].as_str().unwrap());
+        assert_eq!(send(&app, "DELETE", &uri, None).await.status, 204);
+    }
+    let res = send(
+        &app,
+        "GET",
+        "/api/posts/trash?where[_status][equals]=draft",
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(titles(&res.json), ["ant"]);
+}

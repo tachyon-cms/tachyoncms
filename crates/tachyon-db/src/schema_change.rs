@@ -20,7 +20,7 @@ use tachyon_core::access::check_rules;
 use tachyon_core::diff::{
     Change, LinkChange, Renames, SchemaDiff, diff, filter_before_renames, migrate_document, relink,
 };
-use tachyon_core::query::{Readable, parse_filter_with};
+use tachyon_core::query::{Readable, check_status, parse_filter_with};
 use tachyon_core::validate::Mode;
 use tachyon_core::validate::RelationRef;
 use tachyon_core::{
@@ -1435,7 +1435,9 @@ async fn unfit(
         };
         // Checked against the target's fields when the schema was; one that doesn't parse
         // (naming a field the change adds to a renamed target) matches nothing.
-        let parsed = parse_filter_with(fields, &Value::Object(filter), &reach).ok();
+        let parsed = parse_filter_with(fields, &Value::Object(filter), &reach)
+            .ok()
+            .filter(|f| check_status(f, &target).is_ok());
         let read = HashMap::from([(*id, Readable::published(None))]);
         let ids: Vec<Uuid> = links.iter().map(|(_, r)| r.id).collect();
         let found = |docs: Vec<(Uuid, crate::documents::Document)>| -> HashSet<Uuid> {

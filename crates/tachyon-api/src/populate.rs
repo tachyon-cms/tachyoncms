@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
-use tachyon_core::query::parse_filter_with;
+use tachyon_core::query::{check_status, parse_filter_with};
 use tachyon_core::richtext::{self, Reads, RenderCtx};
 use tachyon_core::select::{Select, parse_select, project};
 use tachyon_core::validate::{Errors, has_markdown, markdown_inputs, stored_paths, value_at};
@@ -501,7 +501,9 @@ pub(crate) async fn filtered_links_with(
         // Checked at save against the target's fields; one that no longer parses matches nothing.
         let filter = state.schemas.get_by_id(g.collection).and_then(|t| {
             let lookup = |slug: &str| state.schemas.lookup(slug);
-            parse_filter_with(t.schema.data(), &Value::Object(g.filter), &lookup).ok()
+            parse_filter_with(t.schema.data(), &Value::Object(g.filter), &lookup)
+                .ok()
+                .filter(|f| check_status(f, &t.schema).is_ok())
         });
         let matched = match filter {
             Some(f) => {

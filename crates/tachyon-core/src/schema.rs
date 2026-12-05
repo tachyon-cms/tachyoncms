@@ -1982,6 +1982,7 @@ impl CollectionSchema {
                 if filter.near().is_some() {
                     return Err(invalid(NEAR_IN_JOIN.into()));
                 }
+                crate::query::check_status(&filter, target).map_err(invalid)?;
             }
             if let Some(sort) = &j.sort {
                 crate::query::parse_sort(target.data(), sort)
@@ -2254,11 +2255,17 @@ impl CollectionSchema {
                             .filter(|s| s.kind == CollectionKind::Collection)
                     }
                 };
-                crate::query::parse_filter_with(target.data(), &Value::Object(w.clone()), &reach)
-                    .map_err(|e| SchemaError::At {
+                let at = |message: String| SchemaError::At {
                     path: format!("fields.{path}.filterOptions"),
-                    message: format!("in {slug}: {e}"),
-                })?;
+                    message: format!("in {slug}: {message}"),
+                };
+                let filter = crate::query::parse_filter_with(
+                    target.data(),
+                    &Value::Object(w.clone()),
+                    &reach,
+                )
+                .map_err(|e| at(e.to_string()))?;
+                crate::query::check_status(&filter, target).map_err(at)?;
             }
         }
         Ok(())

@@ -487,3 +487,64 @@ async fn join_where_can_reach_through_relationships(pool: PgPool) {
     let res = send(&app, "GET", &format!("/api/categories/{news}"), None).await;
     assert_eq!(titles(&res.json["posts"]), ["c", "b", "a"]);
 }
+
+/// `posts` has no drafts, so nothing that filters it may name `_status`: a request's join,
+/// a join's stored `where`, or `filterOptions`, when saved and when read.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn status_needs_drafts_in_joins_and_filter_options(pool: PgPool) {
+    let (app, news, _) = blog(pool.clone()).await;
+    let res = send(
+        &app,
+        "GET",
+        &format!("/api/categories/{news}?joins[posts][where][_status][equals]=published"),
+        None,
+    )
+    .await;
+    assert_problem(&res, 400);
+    assert_eq!(
+        res.json["detail"],
+        "joins[posts][where]: `_status`: `posts` has no drafts"
+    );
+
+    let status = json!({"_status": {"equals": "published"}});
+    let join = json!({"schema": {"slug": "categories", "fields": [
+        {"name": "name", "type": "text"},
+        {"name": "posts", "type": "join", "collection": "posts", "on": "category",
+         "where": status}
+    ]}});
+    let picks = json!({"slug": "picks", "fields": [
+        {"name": "post", "type": "relationship", "relationTo": "posts", "filterOptions": status}
+    ]});
+    for (method, uri, body, message) in [
+        (
+            "PUT",
+            "/api/admin/collections/categories",
+            join,
+            "field `posts`: `_status`: `posts` has no drafts",
+        ),
+        (
+            "POST",
+            "/api/admin/collections",
+            picks,
+            "in posts: `_status`: `posts` has no drafts",
+        ),
+    ] {
+        let res = send(&app, method, uri, Some(&body.to_string())).await;
+        assert_problem(&res, 422);
+        assert_eq!(res.json["errors"][0]["message"], message, "{}", res.json);
+    }
+
+    // Written behind the check's back, the stored join joins nothing.
+    sqlx::query(
+        "UPDATE collections SET schema = jsonb_set(schema, '{fields,1,where}', $1) \
+         WHERE slug = 'categories'",
+    )
+    .bind(&status)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = tachyon_api::router(pool).await.unwrap();
+    let res = send(&app, "GET", &format!("/api/categories/{news}"), None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["posts"], json!({"docs": [], "hasNextPage": false}));
+}

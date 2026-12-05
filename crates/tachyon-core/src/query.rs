@@ -465,6 +465,15 @@ pub fn uses_status(f: &Filter) -> bool {
     }
 }
 
+/// Refuses a filter on `_status` over `target` when it has no drafts, whose documents
+/// are all published.
+pub fn check_status(f: &Filter, target: &crate::CollectionSchema) -> Result<(), String> {
+    if uses_status(f) && !target.drafts() {
+        return Err(format!("`_status`: `{}` has no drafts", target.slug));
+    }
+    Ok(())
+}
+
 /// The most relationships, and the most nested lists, one filter path may reach through.
 const MAX_HOPS: u8 = 3;
 
@@ -667,14 +676,12 @@ impl Parser<'_> {
                 "near can't be used through a relationship or into a list yet",
             ));
         }
-        if !op.allowed(&target) && target == Target::Status {
-            return Err(err(param, "`_status` takes equals, not_equals or in"));
-        }
         if !op.allowed(&target) {
-            return Err(err(
-                param,
-                format!("{} can't be used on this field", op.as_str()),
-            ));
+            let message = match target {
+                Target::Status => "`_status` takes equals, not_equals or in".to_owned(),
+                _ => format!("{} can't be used on this field", op.as_str()),
+            };
+            return Err(err(param, message));
         }
         Ok((op, target, field))
     }

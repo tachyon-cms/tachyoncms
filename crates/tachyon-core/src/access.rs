@@ -296,6 +296,12 @@ fn compile_group(
         };
         let one = json!({ name: { op: value } });
         match parse_filter_with(fields, &one, lookup) {
+            // Refused when rules are checked; a schema written straight to the database
+            // still never lets the state decide what a reader sees.
+            Ok(f) if crate::query::uses_status(&f) => {
+                tracing::warn!("an access rule names `_status`, so its condition matches nothing");
+                Compiled::Deny
+            }
             Ok(f) => Compiled::Filter(f.unguarded()),
             Err(e) => {
                 tracing::warn!("an access rule's condition matches nothing for this caller: {e}");
@@ -3026,6 +3032,9 @@ mod tests {
             run(json!({"team": {"in": ["$user.team", "blue"]}}), &me),
             filter(json!({"team": {"in": ["red", "blue"]}}))
         );
+
+        // A rule naming the state, stored without being checked, matches nothing.
+        assert_eq!(run(json!({"_status": "published"}), &me), Compiled::Deny);
 
         // Signed out, a `$user` condition matches nothing: its group is refused, and an
         // `or` keeps only its other branches.
