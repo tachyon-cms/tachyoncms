@@ -8,6 +8,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, RawQuery, State};
+use axum::http::HeaderMap;
 use serde_json::{Map, Value};
 use tachyon_core::auth::Action;
 use tachyon_core::validate::adopt_ids;
@@ -19,8 +20,8 @@ use tachyon_db::documents::{self, Document};
 use tachyon_db::query::get_many_readable;
 
 use crate::access::Access;
-use crate::documents::{json_body, mode_for, read_back, record, shaped, unique_error};
-use crate::params::{Format, global_update_params, read_params};
+use crate::documents::{json_body, mode_for, read_back, record, shaped, stale_in, unique_error};
+use crate::params::{Format, global_update_params, if_updated_at, read_params};
 use crate::populate::{
     Budget, Held, Sent, Shapes, check_links, fill_virtuals, filtered_links, from_markdown,
     link_ids, link_targets, or_smaller, populate, prepare_kept, to_value, vouched_links,
@@ -139,12 +140,14 @@ pub async fn update(
     access: Access,
     path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let c = global(&state, path)?;
     access.scope(Action::UpdateGlobal, &c.schema.slug)?;
     let guard = access.global_guard(&c)?;
     let (autosave, skip) = global_update_params(raw.as_deref(), &c)?;
+    let seen = if_updated_at(&headers)?;
     let copy = access.write_copy(&c)?;
     let who = access.actor(Action::UpdateGlobal, &c);
     let by = who.map(|a| a.id);
@@ -196,6 +199,12 @@ pub async fn update(
         let mut tx = state.pool.begin().await.map_err(DbError::from)?;
         // The locked copy, when the write would change nothing.
         let mut unchanged = None;
+        let stale = match stale_in(&mut tx, &c, c.id, copy, seen).await {
+            // Never saved: no time the client saw can match, and the guard judges as below.
+            Err(ApiError::NotFound) if guard.is_none() => return Err(ApiError::Stale),
+            Err(ApiError::NotFound) => false,
+            stale => stale?,
+        };
         let updated = documents::update_in(
             &mut tx,
             c.id,
@@ -205,6 +214,10 @@ pub async fn update(
             who,
             guard.as_ref(),
             |current| {
+                // Told only once the write's own checks pass, as for a collection.
+                if stale {
+                    return Err(ApiError::Stale);
+                }
                 let (next, own) = apply(Some(current))?;
                 let own = own.as_ref().unwrap_or(&next);
                 vouched_links(&access, &c, own, &before(Some(current)), &vouched)?;

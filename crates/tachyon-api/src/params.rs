@@ -2,12 +2,17 @@
 
 use std::collections::HashMap;
 
+use axum::http::HeaderMap;
 use serde_json::{Map, Value};
-use tachyon_core::query::{Cursor, Filter, Sort, parse_filter_with, parse_query, parse_sort};
+use tachyon_core::query::{
+    Cursor, Filter, Sort, check_status, parse_filter_with, parse_query, parse_sort,
+};
 use tachyon_core::schema::NEAR_IN_JOIN;
 use tachyon_core::select::{Select, parse_select};
 use tachyon_core::{CollectionKind, Field};
 use tachyon_db::collections::Collection;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::ApiError;
@@ -248,6 +253,21 @@ pub(crate) fn update_params(raw: Option<&str>, c: &Collection) -> Result<UpdateP
     })
 }
 
+/// A PATCH's `Tachyon-If-Updated-At`: the `updatedAt` the client last saw, which the copy
+/// it writes must still have. A header, because a PATCH body drops `updatedAt` so a read
+/// can be written back.
+pub(crate) fn if_updated_at(headers: &HeaderMap) -> Result<Option<OffsetDateTime>, ApiError> {
+    headers
+        .get("tachyon-if-updated-at")
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|v| OffsetDateTime::parse(v, &Rfc3339).ok())
+                .ok_or_else(|| bad("`Tachyon-If-Updated-At` must be an RFC 3339 date-time"))
+        })
+        .transpose()
+}
+
 /// A global PATCH's `?autosave` and `?skipUnchanged`, as `update_params` reads them.
 pub(crate) fn global_update_params(
     raw: Option<&str>,
@@ -450,6 +470,11 @@ fn joins(params: &Map<String, Value>, c: &Collection, access: &Access) -> Result
                     if filter.near().is_some() {
                         return Err(bad(format!("{param}: {NEAR_IN_JOIN}")));
                     }
+                    // A target the caller can't see stays unnamed; its join comes back empty.
+                    if let Some(t) = &target {
+                        check_status(&filter, &t.schema)
+                            .map_err(|m| bad(format!("{param}: {m}")))?;
+                    }
                     req.filter = Some(access.guard(filter));
                 }
                 _ => {
@@ -550,8 +575,11 @@ fn list_params_of(
             parse_filter_with(&visible, w, &|slug: &str| access.lookup(slug))
                 .map_err(|e| bad(e.to_string()))
         })
-        .transpose()?
-        .map(|f| access.guard(f));
+        .transpose()?;
+    if let Some(f) = &filter {
+        check_status(f, &c.schema).map_err(bad)?;
+    }
+    let filter = filter.map(|f| access.guard(f));
     let (sort, oldest_first) = match single(&params, "sort")? {
         Some("deletedAt") if trash => (None, true),
         Some("-deletedAt") if trash => (None, false),
