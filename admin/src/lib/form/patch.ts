@@ -38,3 +38,15 @@ function diff(fields: Field[], before: Obj, after: Obj, prefix: string, may: (pa
   }
   return out;
 }
+
+/** The paths of what a patch from `buildPatch` changes: a group's (or named tab's) leaves each
+ * by its dotted path, since the server merges those key by key; any other field whole. */
+export function leafPaths(fields: Field[], patch: Obj, prefix = ""): string[] {
+  return dataFields(fields).flatMap((f) => {
+    const name = f.name;
+    if (!name || !Object.hasOwn(patch, name)) return [];
+    const path = prefix ? `${prefix}.${name}` : name;
+    const v = patch[name];
+    return f.type === "group" && isObj(v) ? leafPaths(f.fields ?? [], v, path) : [path];
+  });
+}

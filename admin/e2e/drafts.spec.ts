@@ -706,5 +706,38 @@ test.describe("autosave on create", { tag: "@cross" }, () => {
     await expect(autosaved(page)).toBeVisible({ timeout: INTERVAL + 5000 });
     expect(writes.filter((w) => w.startsWith("PATCH"))).toContain(`PATCH /api/articles/${id}?autosave=true`);
   });
+
+  test("different leaves of a group: their leaf stays, and the dialog says so", async ({ page, admin }) => {
+    const slug = `briefs${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}`;
+    const made = await admin.post("/api/admin/collections", {
+      data: {
+        slug,
+        labels: { singular: "Brief", plural: "Briefs" },
+        // Out of the menu and the dashboard, which other tests count.
+        admin: { hidden: true },
+        fields: [
+          { name: "title", type: "text" },
+          { name: "seo", label: "SEO", type: "group", fields: [{ name: "headline", type: "text" }, { name: "blurb", type: "text" }] },
+        ],
+      },
+    });
+    expect(made.status(), await made.text()).toBe(201);
+    const res = await admin.post(`/api/${slug}`, { data: { title: "Brief", seo: { headline: "old", blurb: "old" } } });
+    const { id } = (await res.json()) as { id: string };
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/${id}/`);
+    await expect(page.getByLabel("Blurb")).toHaveValue("old");
+    expect((await admin.patch(`/api/${slug}/${id}`, { data: { seo: { headline: "theirs" } } })).status()).toBe(200);
+    await page.getByLabel("Blurb").fill("mine");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Changed since you opened it" });
+    await expect(dialog).toContainText("Their changes to SEO › Headline stay.");
+    await expect(dialog).not.toContainText("replaces");
+    await dialog.getByRole("button", { name: "Save my changes" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect
+      .poll(async () => ((await (await admin.get(`/api/${slug}/${id}`)).json()) as { seo: unknown }).seo)
+      .toEqual({ headline: "theirs", blurb: "mine" });
+  });
 });
 

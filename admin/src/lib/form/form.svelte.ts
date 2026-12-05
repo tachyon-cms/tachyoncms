@@ -2,7 +2,7 @@ import { SvelteMap } from "svelte/reactivity";
 import { dataFields } from "#lib/schema/data-fields.ts";
 import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
 import { canonicalJson } from "./canonical.ts";
-import { buildPatch } from "./patch.ts";
+import { buildPatch, leafPaths } from "./patch.ts";
 import { applyDefaults, blockFields, type LinkCache, toWritable } from "./values.ts";
 
 type Obj = Record<string, unknown>;
@@ -29,8 +29,9 @@ export type Form = {
    * is followed by `refetch`, which reads the document again. An answer to a save older than
    * the latest `beginSave` is ignored. */
   markSaved(answer: Obj, sent: Obj, refetch?: () => Promise<Obj>): Promise<void>;
-  /** The top-level fields whose stored values in `doc` differ from the baseline, compared as a
-   * save compares them (D13): what someone else changed since this form loaded or saved. */
+  /** What stored values in `doc` differ from the baseline, compared as a save compares them
+   * (D13): what someone else changed since this form loaded or saved. Paths as `leafPaths`
+   * gives them: a group's leaves each, other fields whole. */
   differs(doc: Obj): string[];
   /** Takes `updatedAt` from a refetch, leaving values and baseline as they are, so the next
    * save is sent on the time of what was seen. */
@@ -84,7 +85,7 @@ export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create
     links,
     fields,
     patch,
-    differs: (doc) => Object.keys(buildPatch(fields, baseline, writable(doc))),
+    differs: (doc) => leafPaths(fields, buildPatch(fields, baseline, writable(doc))),
     rebase(at) {
       updatedAt = at;
     },

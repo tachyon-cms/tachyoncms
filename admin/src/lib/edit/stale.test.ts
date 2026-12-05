@@ -63,3 +63,28 @@ test("fields only they changed are told apart from fields both changed", async (
   await onStale(form, async () => ({ id: ID, title: "Theirs", body: "y", updatedAt: T1 }), vi.fn(), ask);
   expect(ask).toHaveBeenCalledWith({ theirs: ["Body"], both: ["Title"] }, expect.anything());
 });
+
+const grouped: SchemaEntry = {
+  ...entry,
+  schema: {
+    slug: "posts",
+    fields: [
+      { name: "title", type: "text" },
+      { name: "seo", label: "SEO", type: "group", fields: [{ name: "title", type: "text" }, { name: "description", type: "text" }] },
+      { type: "tabs", tabs: [{ name: "meta", label: "Meta", fields: [{ name: "code", type: "text" }, { name: "note", type: "text" }] }] },
+      { name: "tags", type: "json" },
+    ],
+  },
+};
+const base = { id: ID, title: "Hi", seo: { title: "a", description: "b" }, meta: { code: "c", note: "d" }, tags: { a: 1, b: 2 }, updatedAt: T0 };
+
+test("in a group or named tab only a leaf both changed counts as both; a whole value counts whole", async () => {
+  const form = createForm(grouped, base, "edit");
+  form.values.seo = { title: "a", description: "mine" };
+  form.values.meta = { code: "mine", note: "d" };
+  form.values.tags = { a: 9, b: 2 };
+  const ask = vi.fn(async () => "keep" as const);
+  const theirs = { ...base, seo: { title: "theirs", description: "b" }, meta: { code: "theirs", note: "d" }, tags: { a: 1, b: 7 }, updatedAt: T1 };
+  await onStale(form, async () => theirs, vi.fn(), ask);
+  expect(ask).toHaveBeenCalledWith({ theirs: ["SEO › Title"], both: ["Meta › Code", "Tags"] }, expect.anything());
+});
