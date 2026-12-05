@@ -67,6 +67,22 @@
       { "name": "relationship", "type": "relationship", "relationTo": ["articles", "topics", "users"] },
       { "name": "upload", "type": "upload", "relationTo": "library" },
       { "name": "json", "type": "json" },
+      { "name": "tags", "type": "text", "hasMany": true },
+      { "name": "scores", "type": "number", "hasMany": true },
+      { "name": "day", "type": "date", "dateOnly": true },
+      {
+        "name": "colours",
+        "type": "select",
+        "multiple": true,
+        "options": ["red", "orange", "yellow", "green", "teal", "blue", "indigo", "violet", { "label": "Hot pink", "value": "pink" }]
+      },
+      {
+        "name": "owner",
+        "type": "relationship",
+        "relationTo": "users",
+        "default": "$user.id",
+        "access": { "create": false, "update": false }
+      },
       { "name": "group", "type": "group", "fields": [{ "name": "inner", "type": "text" }] },
       {
         "name": "array",

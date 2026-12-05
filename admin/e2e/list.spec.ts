@@ -381,9 +381,17 @@ test.describe("the list", { tag: "@cross" }, () => {
     await page.goto("/admin/collections/articles/?search=onerror");
     await expect(page.getByRole("link", { name: markup, exact: true }).first()).toBeVisible();
     await expect(page.locator("img[src=x]")).toHaveCount(0);
+    // The edit screen's heading too.
+    await page.getByRole("link", { name: markup, exact: true }).first().click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(markup);
+    await expect(page.locator("img[src=x]")).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.goto(`/admin/collections/articles/?search=${long}`);
     await expect(page.getByRole("link", { name: long, exact: true }).first()).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await expectAccessible(page);
+    await page.getByRole("link", { name: long, exact: true }).first().click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(long);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
 });
