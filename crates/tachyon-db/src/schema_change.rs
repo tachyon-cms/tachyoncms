@@ -973,6 +973,8 @@ async fn run_in(
     for (schema, _) in world.iter().filter(|(s, _)| saved(&s.slug).is_some()) {
         tachyon_core::check_upload_referrers(schema, world.iter().map(|(s, _)| s))
             .map_err(ChangeError::Invalid)?;
+        tachyon_core::check_status_referrers(schema, world.iter().map(|(s, _)| s))
+            .map_err(ChangeError::Invalid)?;
     }
     for (schema, placed) in &world {
         let slug = schema.slug.as_str();

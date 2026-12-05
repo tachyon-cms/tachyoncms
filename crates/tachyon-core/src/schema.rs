@@ -775,6 +775,55 @@ pub fn check_upload_referrers<'a>(
     )))
 }
 
+/// Refuses `changed` without drafts while another collection's join `where` or
+/// `filterOptions` filters it on `_status`, naming them. Its own fields are left to
+/// `check_join_targets` and `check_link_targets`.
+pub fn check_status_referrers<'a>(
+    changed: &CollectionSchema,
+    others: impl IntoIterator<Item = &'a CollectionSchema>,
+) -> Result<(), SchemaError> {
+    if changed.drafts() {
+        return Ok(());
+    }
+    let slug = changed.slug.as_str();
+    let mut referrers = Vec::new();
+    for other in others.into_iter().filter(|o| o.slug != slug) {
+        for j in other.join_fields() {
+            if j.collection == slug && j.r#where.as_ref().is_some_and(names_status) {
+                referrers.push(format!("{}.{}", other.slug, j.path));
+            }
+        }
+        let filtered = |k: &FieldKind| k.link().is_some_and(|l| l.filter_options.is_some());
+        for (path, f) in other.fields_where(&filtered) {
+            let link = f.kind.link().expect("kept for its link");
+            if link.relation_to.allows(slug) && link.filter_options.is_some_and(names_status) {
+                referrers.push(format!("{}.{path}", other.slug));
+            }
+        }
+    }
+    if referrers.is_empty() {
+        return Ok(());
+    }
+    Err(SchemaError::InvalidChange(format!(
+        "{slug} can't turn drafts off while these filters use `_status` on it: {}; change them first",
+        referrers.join(", ")
+    )))
+}
+
+/// Whether a stored `where` names `_status`, at its top or inside `and`/`or`, the only
+/// places the parser takes it.
+fn names_status(group: &Map<String, Value>) -> bool {
+    group.iter().any(|(k, v)| match k.as_str() {
+        "_status" => true,
+        "and" | "or" => match v {
+            Value::Array(items) => items.iter().filter_map(Value::as_object).any(names_status),
+            Value::Object(m) => m.values().filter_map(Value::as_object).any(names_status),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
 /// A `relationship` or `upload` field's link options; see `FieldKind::link`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Link<'a> {
@@ -5787,6 +5836,41 @@ mod tests {
         assert_eq!(check_upload_referrers(&off, [&tags]), Ok(()));
         let on = schema(json!({"slug": "media", "upload": true, "fields": []}));
         assert_eq!(check_upload_referrers(&on, [&posts]), Ok(()));
+    }
+
+    #[test]
+    fn turning_drafts_off_is_refused_while_filters_use_status_on_it() {
+        let off = schema(json!({"slug": "posts", "fields": [
+            {"name": "category", "type": "relationship", "relationTo": "categories"}
+        ]}));
+        let on = schema(
+            json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+                {"name": "category", "type": "relationship", "relationTo": "categories"}
+            ]}),
+        );
+        let status = json!({"or": [{"_status": {"equals": "published"}}]});
+        let categories = schema(json!({"slug": "categories", "fields": [
+            {"name": "g", "type": "group", "fields": [
+                {"name": "posts", "type": "join", "collection": "posts", "on": "category",
+                 "where": status}
+            ]}
+        ]}));
+        let picks = schema(json!({"slug": "picks", "fields": [
+            {"name": "post", "type": "relationship", "relationTo": ["posts", "pages"],
+             "filterOptions": status}
+        ]}));
+        let plain = schema(json!({"slug": "plain", "fields": [
+            {"name": "post", "type": "relationship", "relationTo": "posts",
+             "filterOptions": {"category": {"exists": true}}}
+        ]}));
+        assert_eq!(
+            check_status_referrers(&off, [&categories, &picks, &plain, &off]),
+            Err(SchemaError::InvalidChange(
+                "posts can't turn drafts off while these filters use `_status` on it: categories.g.posts, picks.post; change them first".into()
+            ))
+        );
+        assert_eq!(check_status_referrers(&off, [&plain]), Ok(()));
+        assert_eq!(check_status_referrers(&on, [&categories, &picks]), Ok(()));
     }
 
     #[test]
