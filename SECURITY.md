@@ -12,6 +12,28 @@ TachyonCMS is pre-alpha. Until 1.0, security fixes land on `main` and ship in th
 
 How TachyonCMS protects your content, and what it doesn't protect yet, is written up in the [security model](https://docs.tachyoncms.com/security-model).
 
+## What you trust when you run TachyonCMS
+
+An Admin passes every access rule, so a rule can't lock everyone out. That
+also means an Admin account, or an Admin's API key with the `admin` scope,
+is the whole CMS. Keep Admins few, and give CI and scripts a key scoped to
+what they do.
+
+`tachyon content push` acts as the account behind its token. Run it from
+CI with publishing allowed and anyone who can merge to that branch can
+publish. Protect the branch the way you'd protect the CMS.
+
+A live preview share link lets anyone who has it read one draft until it
+expires. Send it the way you'd send the draft itself.
+
+Pasting an upload from a URL refuses private and metadata addresses.
+`skipSafeFetch` turns that check off, and it's for development only. Behind
+a proxy, list it in `trusted_proxies`, and nothing else: a connection from a
+listed address can claim to be any client.
+
+The [security model](https://docs.tachyoncms.com/security-model) covers the
+rest, including what you're responsible for when you deploy it.
+
 ## Reporting a vulnerability
 
 Please don't report security issues in public issues, discussions or pull requests.
