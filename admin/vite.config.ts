@@ -32,5 +32,9 @@ export default defineConfig({
   },
   server: { proxy: { "/api": "http://localhost:3000" } },
   // e2e/ is Playwright's, against a real server.
-  test: { exclude: [...configDefaults.exclude, "e2e/**"] },
+  test: {
+    exclude: [...configDefaults.exclude, "e2e/**"],
+    // Styles stay out of the DOM in tests, except where a test reads what they compute.
+    css: { include: [/Row\.svelte/] },
+  },
 });

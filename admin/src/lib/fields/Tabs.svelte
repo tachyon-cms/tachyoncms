@@ -9,6 +9,8 @@
   const obj = $derived(value as Record<string, unknown>);
   const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
   let selected = $state(0);
+  // The tabs can shrink under a selection (the schema read again); the last one stands in.
+  const current = $derived(Math.min(selected, tabs.length - 1));
   const buttons: HTMLButtonElement[] = $state([]);
 
   // A named tab nests its fields like a group, so it needs an object to land in, as a group does.
@@ -19,7 +21,7 @@
   // The ARIA tabs pattern, selecting as focus moves.
   function onkeydown(e: KeyboardEvent) {
     const n = tabs.length;
-    const to = { ArrowRight: selected + 1, ArrowLeft: selected - 1 + n, Home: 0, End: n - 1 }[e.key];
+    const to = { ArrowRight: current + 1, ArrowLeft: current - 1 + n, Home: 0, End: n - 1 }[e.key];
     if (to == null) return;
     e.preventDefault();
     selected = to % n;
@@ -35,9 +37,9 @@
         type="button"
         role="tab"
         id="{id}-tab-{i}"
-        aria-selected={i === selected}
+        aria-selected={i === current}
         aria-controls="{id}-panel-{i}"
-        tabindex={i === selected ? 0 : -1}
+        tabindex={i === current ? 0 : -1}
         onclick={() => (selected = i)}
         {onkeydown}>{t.label}</button
       >
@@ -46,7 +48,7 @@
   {#each tabs as t, i (i)}
     <!-- Every panel stays drawn, the others hidden: an editor holding something it couldn't
          read must stay to say so. -->
-    <div role="tabpanel" id="{id}-panel-{i}" aria-labelledby="{id}-tab-{i}" tabindex="0" class="panel" hidden={i !== selected}>
+    <div role="tabpanel" id="{id}-panel-{i}" aria-labelledby="{id}-tab-{i}" tabindex="0" class="panel" hidden={i !== current}>
       {#if !t.name}
         <Fields fields={t.fields} {path} {readOnly} bind:value />
       {:else if isObj(obj[t.name])}

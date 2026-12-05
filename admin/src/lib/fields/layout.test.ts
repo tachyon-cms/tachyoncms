@@ -39,3 +39,16 @@ test("prune keeps what may be shown, by data path, and drops emptied layouts", (
     { name: "g", type: "group", admin: { readOnly: true }, fields: [{ name: "x", type: "text", admin: { readOnly: true } }] },
   ]);
 });
+
+test("prune marks children read-only under a read-only row or collapsible", () => {
+  const leaf: Field = { name: "a", type: "text" };
+  const out = prune(
+    [
+      { type: "row", admin: { readOnly: true }, fields: [leaf] },
+      { type: "collapsible", label: "C", admin: { readOnly: true }, fields: [{ name: "b", type: "text" }] },
+    ],
+    () => true,
+  );
+  expect(out[0].fields).toEqual([{ ...leaf, admin: { readOnly: true } }]);
+  expect(out[1].fields).toEqual([{ name: "b", type: "text", admin: { readOnly: true } }]);
+});

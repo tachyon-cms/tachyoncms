@@ -26,8 +26,8 @@
     gap: 0 1rem;
     align-items: start;
   }
-  /* The child's width is its column here, not also a limit inside it. */
-  .row > :global(.field) {
+  /* The child's width is its column here, not also a limit inside it, whatever frames it. */
+  .row > :global(*) {
     max-width: none !important;
   }
   @media (width < 600px) {

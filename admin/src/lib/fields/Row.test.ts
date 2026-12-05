@@ -20,3 +20,26 @@ test("row children take admin.width", async () => {
   await fireEvent.input(first, { target: { value: "Ada" } });
   expect(r.emitted()).toEqual({ other: 1, first: "Ada" });
 });
+
+test("a row's children are asked by their parent's path", () => {
+  const asked: string[] = [];
+  const fieldState = (_f: unknown, path: string) => {
+    asked.push(path);
+    return { readOnly: false, errors: [], access: { create: true, update: true } };
+  };
+  renderField("row", { name: undefined, label: undefined, fields }, {}, { path: "seo", fieldState });
+  expect(asked).toEqual(["seo.first", "seo.last"]);
+});
+
+test("a row with admin.readOnly makes its children read-only", () => {
+  // In a group, so the row is drawn as a form draws it, its readOnly worked out there.
+  renderField("group", { fields: [{ type: "row", admin: { readOnly: true }, fields }] }, {});
+  expect(screen.getByLabelText("First").getAttribute("aria-readonly")).toBe("true");
+});
+
+test("a layout in a row takes its width as its column, not again inside it", () => {
+  const inner = [{ type: "collapsible", label: "More", admin: { width: "50%" }, fields: [{ name: "note", type: "text" }] }];
+  renderField("row", { name: undefined, label: undefined, fields: inner }, {});
+  const box = screen.getByRole("button", { name: "More" }).parentElement as HTMLElement;
+  expect(getComputedStyle(box).maxWidth).toBe("none");
+});

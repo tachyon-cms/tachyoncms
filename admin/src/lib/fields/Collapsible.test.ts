@@ -25,3 +25,9 @@ test("collapsible starts open without initiallyCollapsed", () => {
   renderField("collapsible", { name: undefined, label: "More", fields }, {});
   expect(screen.getByRole("button", { name: "More" }).getAttribute("aria-expanded")).toBe("true");
 });
+
+test("a collapsible with admin.readOnly makes its children read-only", () => {
+  // In a group, so the collapsible is drawn as a form draws it, its readOnly worked out there.
+  renderField("group", { fields: [{ type: "collapsible", label: "More", admin: { readOnly: true }, fields }] }, {});
+  expect(screen.getByLabelText("Note").getAttribute("aria-readonly")).toBe("true");
+});

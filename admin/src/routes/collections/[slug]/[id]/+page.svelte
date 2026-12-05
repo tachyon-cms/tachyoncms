@@ -211,9 +211,8 @@
           {#if columns.sidebar.length}
             <div class="side">
               {#each columns.sidebar as f, i (i)}
-                <!-- A box per field, titled by its label; rows and tabs carry none. -->
+                <!-- A box per field; the editor's own label, legend or button titles it. -->
                 <section class="box">
-                  {#if f.label ?? f.name}<h2>{fieldLabel(f)}</h2>{/if}
                   <Fields fields={[f]} path="" bind:value={form.values} />
                 </section>
               {/each}
@@ -245,10 +244,6 @@
     border: 1px solid var(--c-line);
     border-radius: 8px;
     background: var(--c-surface);
-  }
-  .box h2 {
-    margin: 0 0 0.75rem;
-    font-size: 0.875rem;
   }
   @media (width < 900px) {
     .split {

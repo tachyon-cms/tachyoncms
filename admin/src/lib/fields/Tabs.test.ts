@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, screen } from "@testing-library/svelte";
+import { tick } from "svelte";
 import { afterEach, expect, test } from "vitest";
 import { renderField } from "./test-utils.svelte.ts";
 
@@ -43,4 +44,36 @@ test("tabs: arrow keys move, aria-selected", async () => {
   expect(document.activeElement).toBe(tab("More"));
   await fireEvent.keyDown(tab("More"), { key: "Home" });
   expect(tab("Content").getAttribute("aria-selected")).toBe("true");
+});
+
+test("each tab names the panel it controls", () => {
+  renderField("tabs", { name: undefined, label: undefined, tabs }, {});
+  for (const name of ["Content", "SEO", "More"]) {
+    const panel = document.getElementById(tab(name).getAttribute("aria-controls") ?? "");
+    expect(panel?.getAttribute("role")).toBe("tabpanel");
+    expect(panel?.getAttribute("aria-labelledby")).toBe(tab(name).id);
+  }
+});
+
+test("a selected tab that goes away leaves the last one selected", async () => {
+  const r = renderField("tabs", { name: undefined, label: undefined, tabs }, {});
+  await fireEvent.click(tab("More"));
+  r.setField({ type: "tabs", tabs: tabs.slice(0, 2) });
+  await tick();
+  expect(tab("SEO").getAttribute("aria-selected")).toBe("true");
+  expect(tab("SEO").tabIndex).toBe(0);
+  expect(screen.getByRole("tabpanel", { name: "SEO" })).toBeTruthy();
+});
+
+test("children are asked by data path: a named tab nests, an unnamed one doesn't", () => {
+  const asked: string[] = [];
+  const fieldState = (_f: unknown, path: string) => {
+    asked.push(path);
+    return { readOnly: false, errors: path === "seo.title" ? ["is too long"] : [], access: { create: true, update: true } };
+  };
+  renderField("tabs", { name: undefined, label: undefined, tabs }, {}, { path: "", fieldState });
+  expect(asked).toEqual(expect.arrayContaining(["body", "seo.title", "note"]));
+  expect(asked).not.toContain("title");
+  expect(screen.getByLabelText("Title").getAttribute("aria-invalid")).toBe("true");
+  expect(screen.getByText("Title is too long")).toBeTruthy();
 });

@@ -15,16 +15,19 @@ type Options = {
   path?: string;
   /** Shared by editors rendered side by side, as a form's are. */
   invalid?: FormContext["invalid"];
+  fieldState?: FormContext["fieldState"];
 };
 
 /** Renders the editor `editorFor` picks for a field named `f` of `type`, bound to a value the
  * test reads back with `emitted()`. */
 export function renderField(type: string, extra: Record<string, unknown> = {}, value?: unknown, opts: Options = {}) {
-  const field: Field = { name: "f", type, label: "Thing", ...extra };
+  let field: Field = $state({ name: "f", type, label: "Thing", ...extra });
   let current = $state(value);
   let path = $state(opts.path ?? "f");
   const props = {
-    field,
+    get field() {
+      return field;
+    },
     get path() {
       return path;
     },
@@ -40,7 +43,7 @@ export function renderField(type: string, extra: Record<string, unknown> = {}, v
     ...(opts.timeZone ? { timeZone: opts.timeZone } : {}),
   };
   const invalid: FormContext["invalid"] = opts.invalid ?? new SvelteMap();
-  const context = new SvelteMap([[FORM, { mode: opts.mode ?? "edit", links: opts.links ?? new SvelteMap(), fields: opts.fields ?? [], invalid }]]);
+  const context = new SvelteMap([[FORM, { mode: opts.mode ?? "edit", links: opts.links ?? new SvelteMap(), fields: opts.fields ?? [], invalid, fieldState: opts.fieldState }]]);
   const editor = editorFor(field);
   if (!editor) throw new Error(`no editor for ${type}`);
   const result = render(editor, { props, context });
@@ -51,5 +54,7 @@ export function renderField(type: string, extra: Record<string, unknown> = {}, v
     invalid,
     set: (v: unknown) => (current = v),
     setPath: (p: string) => (path = p),
+    /** The field's schema changed, as when the schemas are read again. */
+    setField: (f: Field) => (field = f),
   };
 }
