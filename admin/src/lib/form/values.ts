@@ -96,7 +96,7 @@ const sharedBlock = (slug: string): Field[] | undefined =>
   session.schemas.find((e) => e.schema.kind === "block" && e.schema.slug === slug)?.schema.fields;
 
 /** The fields of the block type `blockType` names in a `blocks` or rich text field. */
-function blockFields(field: Field, blockType: unknown): Field[] | undefined {
+export function blockFields(field: Field, blockType: unknown): Field[] | undefined {
   if (typeof blockType !== "string") return undefined;
   const b = ((field.blocks ?? []) as Obj[]).find((b) => b.slug === blockType || b.blockRef === blockType);
   if (b?.fields) return b.fields as Field[];

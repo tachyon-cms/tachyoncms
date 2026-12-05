@@ -3,7 +3,7 @@ import { dataFields } from "#lib/schema/data-fields.ts";
 import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
 import { canonicalJson } from "./canonical.ts";
 import { buildPatch } from "./patch.ts";
-import { applyDefaults, type LinkCache, toWritable } from "./values.ts";
+import { applyDefaults, blockFields, type LinkCache, toWritable } from "./values.ts";
 
 type Obj = Record<string, unknown>;
 type FieldAnswers = { create?: boolean; update?: boolean };
@@ -120,17 +120,40 @@ function keep(fields: Field[], saved: Obj, now: Obj, sent: Obj): Obj {
 }
 
 /** A list kept from before the answer gets back the ids the answer gave the rows that went
- * without one, so the next save doesn't send them as new rows again. */
+ * without one, so the next save doesn't send them as new rows again; and so do the lists
+ * inside each row, at any depth. */
 function withIds(f: Field, now: unknown, sent: unknown, saved: unknown): unknown {
   if ((f.type !== "array" && f.type !== "blocks") || !Array.isArray(now) || !Array.isArray(sent) || !Array.isArray(saved)) return now;
-  if (sent.length !== saved.length) return now;
-  const given = sent.flatMap((r, i) => {
-    const row = saved[i];
-    return isObj(r) && r.id == null && isObj(row) && row.id != null ? [row.id] : [];
-  });
+  // Each id-less row sent, with the row the answer holds in its place.
+  const fresh =
+    sent.length === saved.length
+      ? sent.flatMap((r, i) => {
+          const row = saved[i];
+          return isObj(r) && r.id == null && isObj(row) && row.id != null ? [[r, row] as const] : [];
+        })
+      : [];
   // shortcut: id-less rows are matched by order and count; a row added and another removed
   // during one save can swap ids. Upgrade to client row keys if that shows up.
-  if (now.filter((r) => isObj(r) && r.id == null).length !== given.length) return now;
+  const named = now.filter((r) => isObj(r) && r.id == null).length === fresh.length;
+  const byId = (list: unknown[], id: unknown) => list.find((x) => isObj(x) && x.id === id);
   let i = 0;
-  return now.map((r) => (isObj(r) && r.id == null ? { ...r, id: given[i++] } : r));
+  return now.map((r) => {
+    if (!isObj(r) || (r.id == null && !named)) return r;
+    const [a, s] = r.id == null ? fresh[i++] : [byId(sent, r.id), byId(saved, r.id)];
+    const row: Obj = { ...r, id: r.id ?? (s as Obj).id };
+    const fields = f.type === "array" ? f.fields : blockFields(f, row.blockType);
+    return isObj(a) && isObj(s) && fields ? idsIn(dataFields(fields), row, a, s) : row;
+  });
+}
+
+/** `withIds` for each list in a row, through its groups. */
+function idsIn(fields: Field[], now: Obj, sent: Obj, saved: Obj): Obj {
+  const out = { ...now };
+  for (const f of fields) {
+    const n = f.name;
+    if (!n) continue;
+    const [w, a, s] = [now[n], sent[n], saved[n]];
+    out[n] = f.type === "group" && isObj(w) && isObj(a) && isObj(s) ? idsIn(f.fields ?? [], w, a, s) : withIds(f, w, a, s);
+  }
+  return out;
 }

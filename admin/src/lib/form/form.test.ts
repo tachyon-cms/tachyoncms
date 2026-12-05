@@ -218,6 +218,36 @@ test("rows saved without an id keep the id the answer gave them when the list ch
   expect(form.patch()).toStrictEqual({ layout: [{ id: "r1", blockType: "hero", heading: "Newer" }] });
 });
 
+test("rows inside rows keep the ids the answer gave them, in kept rows and in new ones", async () => {
+  const cells = { name: "cells", type: "blocks", blocks: [{ slug: "cell", fields: [{ name: "text", type: "text" }] }] };
+  const items = { name: "items", type: "array", fields: [{ name: "label", type: "text" }] };
+  const pages = entry({ slug: "pages", fields: [{ name: "layout", type: "blocks", blocks: [{ slug: "section", fields: [cells, { name: "box", type: "group", fields: [items] }] }] }] });
+  const form = createForm(pages, { id: A, updatedAt: "2026-12-05T00:00:00.000Z", layout: [{ id: "s1", blockType: "section", cells: [], box: { items: [] } }] }, "edit");
+  type Row = Record<string, unknown>;
+  const layout = () => form.values.layout as Row[];
+  layout()[0].cells = [{ blockType: "cell", text: "a" }];
+  (layout()[0].box as Row).items = [{ id: null, label: "x" }];
+  layout().push({ blockType: "section", cells: [{ blockType: "cell", text: "b" }], box: { items: [] } });
+  const sent = form.beginSave();
+  ((layout()[0].cells as Row[])[0]).text = "a2";
+  ((layout()[1].cells as Row[])[0]).text = "b2";
+  await form.markSaved(
+    {
+      id: A,
+      updatedAt: later,
+      layout: [
+        { id: "s1", blockType: "section", cells: [{ id: "c1", blockType: "cell", text: "a" }], box: { items: [{ id: "i1", label: "x" }] } },
+        { id: "s2", blockType: "section", cells: [{ id: "c2", blockType: "cell", text: "b" }], box: { items: [] } },
+      ],
+    },
+    sent,
+  );
+  expect(form.values.layout).toStrictEqual([
+    { id: "s1", blockType: "section", cells: [{ id: "c1", blockType: "cell", text: "a2" }], box: { items: [{ id: "i1", label: "x" }] } },
+    { id: "s2", blockType: "section", cells: [{ id: "c2", blockType: "cell", text: "b2" }], box: { items: [] } },
+  ]);
+});
+
 test("an answer to an older save than the latest is ignored", async () => {
   const form = createForm(posts, structuredClone(read), "edit");
   form.values.title = "First";
