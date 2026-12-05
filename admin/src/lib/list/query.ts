@@ -1,0 +1,108 @@
+import type { Query, Where } from "#lib/api/where.ts";
+import { titleField } from "#lib/schema/title.ts";
+import type { Schema } from "#lib/session.svelte.ts";
+import { columnsFor, fieldOf } from "./columns.ts";
+
+export const STATUSES = ["published", "draft", "scheduled"] as const;
+export type Status = (typeof STATUSES)[number];
+
+/** A list as its address holds it (D6), so it can be bookmarked and Back returns to it. */
+export type ListState = {
+  search: string;
+  where: Where | undefined;
+  sort: string | undefined;
+  page: number;
+  limit: number | undefined;
+  status: Status | undefined;
+  folder: string | undefined;
+};
+
+const whole = (s: string | null) => (s && /^[1-9]\d{0,5}$/.test(s) ? Number(s) : undefined);
+
+function parseWhere(s: string | null): Where | undefined {
+  if (!s) return undefined;
+  try {
+    const w: unknown = JSON.parse(s);
+    return w && typeof w === "object" && !Array.isArray(w) ? (w as Where) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The list's state from its address; anything malformed is left at its default. */
+export function listState(url: { searchParams: { get(name: string): string | null } }): ListState {
+  const q = url.searchParams;
+  const status = q.get("status");
+  return {
+    search: q.get("search") ?? "",
+    where: parseWhere(q.get("where")),
+    sort: q.get("sort") || undefined,
+    page: whole(q.get("page")) ?? 1,
+    limit: whole(q.get("limit")),
+    status: STATUSES.find((s) => s === status),
+    folder: q.get("folder") || undefined,
+  };
+}
+
+/** The query string for `state` (empty, or starting with `?`), leaving out the defaults. */
+export function listUrl(state: ListState): "" | `?${string}` {
+  const q = new URLSearchParams();
+  if (state.search) q.set("search", state.search);
+  // The filter as JSON: it keeps its shape exactly, and the server checks it anyway.
+  if (state.where) q.set("where", JSON.stringify(state.where));
+  if (state.sort) q.set("sort", state.sort);
+  if (state.page > 1) q.set("page", String(state.page));
+  if (state.limit) q.set("limit", String(state.limit));
+  if (state.status) q.set("status", state.status);
+  if (state.folder) q.set("folder", state.folder);
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}
+
+/** The page sizes offered and the first one (D11, R9). */
+export function pageSizes(schema: Schema): { limits: number[]; defaultLimit: number } {
+  const p = schema.admin?.pagination;
+  const limits = p?.limits?.length ? p.limits : [10, 20, 50, 100];
+  return { limits, defaultLimit: p?.defaultLimit ?? (limits.includes(10) ? 10 : limits[0]) };
+}
+
+/** The fields the search box looks in: `admin.listSearchableFields`, else the title field
+ * when it's text; none hides the box. */
+export function searchFields(schema: Schema): string[] {
+  if (schema.admin?.listSearchableFields?.length) return schema.admin.listSearchableFields;
+  const title = titleField(schema);
+  return title && fieldOf(schema, title)?.type === "text" ? [title] : [];
+}
+
+/** `GET /api/{slug}`'s query for the list (D11): one page of the columns, counted, with
+ * the search, the filters and the status tab ANDed. `readable` keeps out of `select` what
+ * the caller can't read, which the server would refuse as unknown. */
+export function listQuery(
+  schema: Schema,
+  state: ListState,
+  canReadDrafts: boolean,
+  readable: (field: string) => boolean = () => true,
+): Query {
+  const parts: Where[] = [];
+  const fields = searchFields(schema);
+  if (state.search && fields.length) parts.push({ or: fields.map((f) => ({ [f]: { like: state.search } })) });
+  if (state.where) {
+    const w = state.where as { and?: Where[] };
+    parts.push(...(Object.keys(w).length === 1 && w.and ? w.and : [state.where]));
+  }
+  // The server refuses `_status` where there are no drafts.
+  if (state.status && schema.versions?.drafts) parts.push({ _status: { equals: state.status } });
+  const title = titleField(schema);
+  // A title read through a relationship (`author.name`) is selected by its first step.
+  const selected = [...(title ? [title.split(".")[0]] : []), ...columnsFor(schema).map((c) => c.split(".")[0])];
+  return {
+    depth: 1,
+    page: state.page,
+    limit: state.limit ?? pageSizes(schema).defaultLimit,
+    count: true,
+    sort: state.sort ?? "-updatedAt",
+    draft: (!!schema.versions?.drafts && canReadDrafts) || undefined,
+    where: parts.length > 1 ? { and: parts } : parts[0],
+    select: Object.fromEntries(selected.filter(readable).map((c) => [c, true])),
+  };
+}

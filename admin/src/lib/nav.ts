@@ -4,9 +4,14 @@ import { t } from "#lib/i18n/t.ts";
 import { labelOf } from "#lib/schema/labels.ts";
 import type { Access, SchemaEntry } from "#lib/session.svelte.ts";
 
+/** A collection's list (D11), with its query string (`listUrl`) when given. */
+export const listHref = (slug: string, query: "" | `?${string}` = ""): ResolvedPathname =>
+  // The pathname form, as the route id form drops the trailing slash every admin path has.
+  resolve(`collections/${encodeURIComponent(slug)}/${query}`);
+
 /** A link under the admin's base to a route a later step adds. `resolve()` types only routes
  * that exist, so this one place casts; the lint rule still checks every other `href`.
- * shortcut: once the collection and global routes exist, call resolve() with their ids. */
+ * shortcut: once the edit, create and global routes exist, call resolve() with their ids. */
 export function adminHref(...segments: string[]): ResolvedPathname {
   // Each segment encoded, so a `/` or `?` in one can't leave it. URLs read `.` and `..` (even
   // percent-encoded) as steps up the path, so those are refused outright.
@@ -34,7 +39,7 @@ export function navItems(schemas: SchemaEntry[], access: Access | null): NavItem
     if (builtin || s.kind === "block" || s.admin?.hidden || !listed) continue;
     const { singular, plural } = labelOf(s);
     const item: NavItem = {
-      href: adminHref(global ? "globals" : "collections", s.slug),
+      href: global ? adminHref("globals", s.slug) : listHref(s.slug),
       label: global ? singular : plural,
       icon: global ? "settings" : s.upload ? "media" : "collection",
       group: s.admin?.group || null,

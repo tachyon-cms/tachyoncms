@@ -1,0 +1,83 @@
+<script lang="ts" module>
+  import type { ResolvedPathname } from "$app/types";
+
+  /** A header: its text, and for a sortable one the link that sorts by it and its state. */
+  export type Column = { key: string; label: string; href?: ResolvedPathname; sort?: "ascending" | "descending" };
+</script>
+
+<script lang="ts" generics="T">
+  import type { Snippet } from "svelte";
+
+  let {
+    label,
+    columns,
+    rows,
+    key,
+    row,
+  }: { label: string; columns: Column[]; rows: T[]; key: (r: T) => string; row: Snippet<[T]> } = $props();
+</script>
+
+<!-- A wide table scrolls inside its own box, so the page itself still reflows at 320 px; the box
+     takes focus so the keyboard can scroll it. -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<div class="scroll" role="region" aria-label={label} tabindex="0">
+  <table>
+    <thead>
+      <tr>
+        {#each columns as c (c.key)}
+          <th scope="col" aria-sort={c.sort}>
+            {#if c.href}
+              <a href={c.href}>
+                {c.label}<span aria-hidden="true" class="arrow">{c.sort === "ascending" ? "▲" : c.sort === "descending" ? "▼" : ""}</span>
+              </a>
+            {:else}
+              {c.label}
+            {/if}
+          </th>
+        {/each}
+      </tr>
+    </thead>
+    <tbody>
+      {#each rows as r (key(r))}
+        <tr>{@render row(r)}</tr>
+      {/each}
+    </tbody>
+  </table>
+</div>
+
+<style>
+  .scroll {
+    overflow-x: auto;
+    background: var(--c-surface);
+    border: 1px solid var(--c-line);
+    border-radius: 8px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  th {
+    text-align: left;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  th,
+  tr :global(td) {
+    padding: 0.5rem 0.75rem;
+    border-bottom: 1px solid var(--c-line);
+    vertical-align: top;
+  }
+  tbody tr:last-child :global(td) {
+    border-bottom: 0;
+  }
+  th a {
+    display: inline-flex;
+    gap: 0.25rem;
+    align-items: center;
+    min-height: 1.5rem;
+    color: inherit;
+  }
+  .arrow {
+    font-size: 0.75rem;
+  }
+</style>

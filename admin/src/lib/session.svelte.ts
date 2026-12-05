@@ -26,7 +26,15 @@ export type Schema = {
   slug: string;
   kind?: "collection" | "global" | "block";
   labels?: { singular?: string; plural?: string };
-  admin?: { useAsTitle?: string; group?: string; hidden?: boolean } & Record<string, unknown>;
+  admin?: {
+    useAsTitle?: string;
+    group?: string;
+    hidden?: boolean;
+    description?: string;
+    defaultColumns?: string[];
+    listSearchableFields?: string[];
+    pagination?: { defaultLimit?: number; limits?: number[] };
+  } & Record<string, unknown>;
   fields: Field[];
   upload?: unknown;
   versions?: { drafts?: unknown } & Record<string, unknown>;
