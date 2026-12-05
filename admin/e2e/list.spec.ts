@@ -16,12 +16,22 @@ async function notes(admin: APIRequestContext, docs: { title: string; draft?: bo
   });
   expect(res.status(), await res.text()).toBe(201);
   for (const doc of docs) {
-    const made = await admin.post(`/api/${slug}`, { data: { title: doc.title } });
+    const made = await post(admin, `/api/${slug}`, { title: doc.title });
     expect(made.status(), await made.text()).toBe(201);
     const { id } = (await made.json()) as { id: string };
     if (schema.versions && !doc.draft) expect((await admin.post(`/api/${slug}/${id}/publish`)).status()).toBe(200);
   }
   return `/admin/collections/${slug}/`;
+}
+
+/** `admin.post`, sent again while the server answers that the fields just changed: other
+ * workers adding collections change the folders' schema under this test. */
+async function post(admin: APIRequestContext, url: string, data: Record<string, unknown>) {
+  for (let i = 0; ; i++) {
+    const res = await admin.post(url, { data });
+    if (res.status() !== 409 || i === 100 || !(await res.text()).includes("fields just changed")) return res;
+    await new Promise((r) => setTimeout(r, 50));
+  }
 }
 
 const titles = (page: Page) => page.locator("tbody .name");
@@ -162,12 +172,12 @@ test.describe("the list", { tag: "@cross" }, () => {
     });
     const slug = list.split("/")[3];
     const folder = async (name: string, parent: string | null) => {
-      const res = await admin.post("/api/folders", { data: { name, folder: parent, collections: [slug] } });
+      const res = await post(admin, "/api/folders", { name, folder: parent, collections: [slug] });
       expect(res.status(), await res.text()).toBe(201);
       return ((await res.json()) as { id: string }).id;
     };
     const file = async (title: string, into: string) => {
-      const res = await admin.post(`/api/${slug}`, { data: { title, folder: into } });
+      const res = await post(admin, `/api/${slug}`, { title, folder: into });
       expect(res.status(), await res.text()).toBe(201);
     };
     const recipes = await folder("Recipes", null);
@@ -241,11 +251,11 @@ test.describe("the list", { tag: "@cross" }, () => {
   test("a status tab keeps to the folder and counts by it; a search looks in every folder", async ({ page, admin }) => {
     const list = await notes(admin, [{ title: "Loose" }], { folders: true, versions: { drafts: true } });
     const slug = list.split("/")[3];
-    const made = await admin.post("/api/folders", { data: { name: "Box", collections: [slug] } });
+    const made = await post(admin, "/api/folders", { name: "Box", collections: [slug] });
     expect(made.status(), await made.text()).toBe(201);
     const box = ((await made.json()) as { id: string }).id;
     for (const [title, draft] of [["Boxed live", false], ["Boxed draft", true]] as const) {
-      const res = await admin.post(`/api/${slug}`, { data: { title, folder: box } });
+      const res = await post(admin, `/api/${slug}`, { title, folder: box });
       expect(res.status(), await res.text()).toBe(201);
       const { id } = (await res.json()) as { id: string };
       if (!draft) expect((await admin.post(`/api/${slug}/${id}/publish`)).status()).toBe(200);
@@ -290,7 +300,7 @@ test.describe("the list", { tag: "@cross" }, () => {
       await Promise.all(
         Array.from({ length: Math.min(10, 102 - i) }, async (_, k) => {
           const name = `F${String(i + k).padStart(3, "0")}`;
-          const res = await admin.post("/api/folders", { data: { name, collections: [slug] } });
+          const res = await post(admin, "/api/folders", { name, collections: [slug] });
           expect(res.status(), await res.text()).toBe(201);
         }),
       );
@@ -343,13 +353,13 @@ test.describe("the list", { tag: "@cross" }, () => {
     });
     expect(made.status(), await made.text()).toBe(201);
     const folder = async (name: string, parent: string | null, collections: string[]) => {
-      const res = await admin.post("/api/folders", { data: { name, folder: parent, collections } });
+      const res = await post(admin, "/api/folders", { name, folder: parent, collections });
       expect(res.status(), await res.text()).toBe(201);
       return ((await res.json()) as { id: string }).id;
     };
     const hidden = await folder("Hidden", null, [secret]);
     const inner = await folder("Inner", hidden, [slug]);
-    const res = await admin.post(`/api/${slug}`, { data: { title: "Deep", folder: inner } });
+    const res = await post(admin, `/api/${slug}`, { title: "Deep", folder: inner });
     expect(res.status(), await res.text()).toBe(201);
 
     await signIn(page, "editor");
