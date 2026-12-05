@@ -52,11 +52,12 @@ pub use jobs::{JobsConfig, RunningJobs};
 #[doc(hidden)]
 pub use media_jobs::{keep_requeuing_hashes, requeue_hashes};
 pub use preview::LivePreviewConfig;
+#[doc(hidden)]
+pub use schedule::pause_next_scheduled;
 use schemas::Schemas;
 #[doc(hidden)]
 pub use trash::pause_next_purge;
 pub use uploads::decodes_peak;
-#[doc(hidden)]
 pub use versions::{pause_next_batch_lock, pause_next_publish};
 
 #[derive(Clone)]

@@ -178,7 +178,10 @@ async fn publish_doc(
     let locked = lock(&mut tx, &d, &guard).await?;
     let body = body?;
     if let Some(p) = judged(&mut tx, access, &d, &body, &locked).await? {
-        tx.rollback().await.map_err(DbError::from)?;
+        // Nothing to write, but what's live is what they meant: a scheduled publish of an
+        // older snapshot would replace it.
+        jobs::cancel(&mut tx, &dedupe_key(PUBLISH, d.id)).await?;
+        tx.commit().await.map_err(DbError::from)?;
         return answer(state, access, &d, &p, DocCopy::Published).await;
     }
     let draft = &locked.0;

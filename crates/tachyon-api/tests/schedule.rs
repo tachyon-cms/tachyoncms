@@ -490,24 +490,103 @@ async fn a_manual_unpublish_cancels_the_schedule(pool: PgPool) {
     let admin = blog(&pool).await;
     let anon = tachyon_api::router(pool.clone()).await.unwrap();
     let _worker = worker(&pool).await;
-    let id = post(&admin, "Live").await;
+    // One with only a publish scheduled, so that it stays down shows the job was cancelled.
+    let (id, both) = (post(&admin, "Live").await, post(&admin, "Live").await);
+    for (id, schedule) in [
+        (&id, json!({"publishAt": at(1)})),
+        (&both, json!({"publishAt": at(1), "unpublishAt": at(2)})),
+    ] {
+        let one = format!("/api/posts/{id}");
+        ok(&admin, "POST", &format!("{one}/publish"), None).await;
+        ok(&admin, "PUT", &format!("{one}/schedule"), Some(schedule)).await;
+        ok(&admin, "POST", &format!("{one}/unpublish"), None).await;
+    }
+
+    run_due(&pool).await;
+    assert_eq!(jobs(&pool, &id).await, [job("publish", "cancelled")]);
+    assert_eq!(
+        jobs(&pool, &both).await,
+        [job("publish", "cancelled"), job("unpublish", "cancelled")]
+    );
+    for id in [&id, &both] {
+        let one = format!("/api/posts/{id}");
+        assert_problem(&call(&anon, "GET", &one, None).await, 404);
+        let draft = ok(&admin, "GET", &format!("{one}?draft=true"), None).await;
+        assert_eq!(draft["status"], "draft");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_publish_that_skips_as_unchanged_still_cancels_the_scheduled_one(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let _worker = worker(&pool).await;
+    let id = post(&admin, "A").await;
     let one = format!("/api/posts/{id}");
     ok(&admin, "POST", &format!("{one}/publish"), None).await;
+    ok(&admin, "PATCH", &one, Some(json!({"title": "B"}))).await;
     ok(
         &admin,
         "PUT",
         &format!("{one}/schedule"),
-        Some(json!({"publishAt": at(1), "unpublishAt": at(2)})),
+        Some(json!({"publishAt": at(1)})),
     )
     .await;
-    ok(&admin, "POST", &format!("{one}/unpublish"), None).await;
+    ok(&admin, "PATCH", &one, Some(json!({"title": "A"}))).await;
+    let skip = json!({"skipUnchanged": true});
+    ok(&admin, "POST", &format!("{one}/publish"), Some(skip)).await;
 
     run_due(&pool).await;
-    assert_eq!(
-        jobs(&pool, &id).await,
-        [job("publish", "cancelled"), job("unpublish", "cancelled")]
-    );
-    assert_problem(&call(&anon, "GET", &one, None).await, 404);
+    assert_eq!(jobs(&pool, &id).await, [job("publish", "cancelled")]);
+    assert_eq!(ok(&anon, "GET", &one, None).await["title"], "A");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_manual_publish_cancels_a_scheduled_one_already_running(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let id = post(&admin, "Old").await;
+    let one = format!("/api/posts/{id}");
+    ok(
+        &admin,
+        "PUT",
+        &format!("{one}/schedule"),
+        Some(json!({"publishAt": at(1)})),
+    )
+    .await;
+    ok(&admin, "PATCH", &one, Some(json!({"title": "New"}))).await;
+    let pause = tachyon_api::pause_next_scheduled(id.parse().unwrap());
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'publish'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let _worker = worker(&pool).await;
+    // Claimed, its snapshot read, and not yet holding the document's lock.
+    pause.reached().await;
+    ok(&admin, "POST", &format!("{one}/publish"), None).await;
+    pause.resume();
+
+    run_due(&pool).await;
+    assert_eq!(jobs(&pool, &id).await, [job("publish", "cancelled")]);
+    assert_eq!(ok(&anon, "GET", &one, None).await["title"], "New");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_unpublish_with_nothing_live_finishes(pool: PgPool) {
+    let admin = blog(&pool).await;
+    let _worker = worker(&pool).await;
+    let id = post(&admin, "Draft").await;
+    let one = format!("/api/posts/{id}");
+    ok(
+        &admin,
+        "PUT",
+        &format!("{one}/schedule"),
+        Some(json!({"unpublishAt": at(1)})),
+    )
+    .await;
+
+    run_due(&pool).await;
+    assert_eq!(jobs(&pool, &id).await, [job("unpublish", "done")]);
     let draft = ok(&admin, "GET", &format!("{one}?draft=true"), None).await;
     assert_eq!(draft["status"], "draft");
 }
@@ -572,9 +651,14 @@ async fn an_unpublish_must_come_after_the_publish(pool: PgPool) {
         Some(json!({"publishAt": null, "unpublishAt": at(1)})),
     )
     .await;
+    // Only the publish was sent, so it's the one named.
     let res = call(&admin, "PUT", &schedule, Some(json!({"publishAt": at(3)}))).await;
     assert_problem(&res, 422);
-    assert_eq!(res.json["errors"][0]["path"], "unpublishAt", "{}", res.json);
+    assert_eq!(res.json["errors"][0]["path"], "publishAt", "{}", res.json);
+    assert_eq!(
+        res.json["errors"][0]["message"],
+        "must be before unpublishAt"
+    );
     assert_eq!(
         jobs(&pool, &id).await,
         [job("publish", "cancelled"), job("unpublish", "queued")]

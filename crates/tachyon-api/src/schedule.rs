@@ -7,6 +7,8 @@
 //! publish with fails, and nothing is published. Publishing by hand cancels a scheduled
 //! publish, and unpublishing by hand cancels both.
 
+use std::sync::Arc;
+
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, RawQuery, State};
@@ -28,7 +30,7 @@ use uuid::Uuid;
 
 use crate::access::{Access, Reach};
 use crate::auth::principal::Principal;
-use crate::documents::{json_body, unique_error};
+use crate::documents::{Pause, json_body, pause_next, paused, unique_error};
 use crate::jobs::JobError;
 use crate::params::no_params;
 use crate::populate::{link_targets, prepare, published_links};
@@ -97,7 +99,7 @@ fn sides(body: &Value) -> Result<(Side, Side), ApiError> {
 }
 
 /// Refuses an unpublish due no later than the publish, the sides sent judged with those
-/// stored: it would run first, on a draft, and fail, leaving the publish for ever.
+/// stored: it would run first, find nothing live, and leave the publish up for ever.
 async fn in_order(
     tx: &mut PgConnection,
     id: Uuid,
@@ -115,9 +117,16 @@ async fn in_order(
         publish.unwrap_or(publish_at),
         unpublish.unwrap_or(unpublish_at),
     ) {
-        (Some(p), Some(u)) if u <= p => Err(ApiError::Validation(vec![FieldError {
-            path: "unpublishAt".into(),
-            message: "must be after publishAt".into(),
+        // Named by the side sent, or by the unpublish when both were.
+        (Some(p), Some(u)) if u <= p => Err(ApiError::Validation(vec![match unpublish {
+            None => FieldError {
+                path: "publishAt".into(),
+                message: "must be before unpublishAt".into(),
+            },
+            Some(_) => FieldError {
+                path: "unpublishAt".into(),
+                message: "must be after publishAt".into(),
+            },
         }])),
         _ => Ok(()),
     }
@@ -440,6 +449,7 @@ pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
         true => Some(snapshot(state, &c, id, job).await?),
         false => None,
     };
+    paused("scheduled", id).await;
     let mut tx = state
         .pool
         .begin()
@@ -481,13 +491,21 @@ pub(crate) async fn run(state: &AppState, job: &Job) -> Result<(), JobError> {
             .await
             .map(drop)
             .map_err(|e| published(&c, e))?,
-        None => documents::unpublish_in(&mut tx, &c, id, Some(user))
-            .await
-            .map(drop)
-            .map_err(db)?,
+        // Nothing live is what it's for, so it's done; the refusal comes before any write.
+        None => match documents::unpublish_in(&mut tx, &c, id, Some(user)).await {
+            Ok(_) | Err(DbError::Refused(_)) => {}
+            Err(e) => return Err(db(e)),
+        },
     }
     tx.commit().await.map_err(DbError::from).map_err(db)?;
     Ok(())
+}
+
+/// Pauses the next scheduled publish or unpublish of document `id` once its job is claimed
+/// and before it locks the document, as `pause_next_publish` does a publish.
+#[doc(hidden)]
+pub fn pause_next_scheduled(id: Uuid) -> Arc<Pause> {
+    pause_next("scheduled", id)
 }
 
 type Body = Result<Json<Value>, JsonRejection>;
