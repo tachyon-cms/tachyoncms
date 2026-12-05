@@ -248,7 +248,10 @@ async fn a_stale_updated_at_is_409_and_nothing_is_published(pool: PgPool) {
     let before = versions(&pool, &id).await;
     let res = publish(&admin, &one, json!({"updatedAt": read["updatedAt"]})).await;
     assert_problem(&res, 409);
-    assert_eq!(res.json["detail"], "the draft changed since you read it");
+    assert_eq!(
+        res.json["detail"],
+        "This document changed since you read it."
+    );
     assert_eq!(res.json["code"], "stale");
     assert_eq!(live(&admin, &one).await["title"], "A");
     assert_eq!(versions(&pool, &id).await, before);
@@ -282,7 +285,10 @@ async fn a_draft_change_between_read_and_lock_is_409(pool: PgPool) {
     pause.resume();
     let res = publishing.await.unwrap();
     assert_problem(&res, 409);
-    assert_eq!(res.json["detail"], "the draft changed since you read it");
+    assert_eq!(
+        res.json["detail"],
+        "This document changed since you read it."
+    );
     assert_eq!(res.json["code"], "stale");
     assert_eq!(live(&admin, &one).await["title"], "A");
 }
@@ -854,7 +860,10 @@ async fn global_publish_takes_the_same_body(pool: PgPool) {
     .await;
     let res = publish(&admin, one, json!({"updatedAt": read["updatedAt"]})).await;
     assert_problem(&res, 409);
-    assert_eq!(res.json["detail"], "the draft changed since you read it");
+    assert_eq!(
+        res.json["detail"],
+        "This document changed since you read it."
+    );
     assert_eq!(res.json["code"], "stale");
     let res = publish(&admin, one, json!({"onlyFields": ["title"]})).await;
     assert_problem(&res, 409);

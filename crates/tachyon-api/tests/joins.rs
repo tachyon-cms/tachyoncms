@@ -487,3 +487,146 @@ async fn join_where_can_reach_through_relationships(pool: PgPool) {
     let res = send(&app, "GET", &format!("/api/categories/{news}"), None).await;
     assert_eq!(titles(&res.json["posts"]), ["c", "b", "a"]);
 }
+
+/// `posts` has no drafts, so nothing that filters it may name `_status`: a request's join,
+/// a join's stored `where`, or `filterOptions`, when saved and when read.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn status_needs_drafts_in_joins_and_filter_options(pool: PgPool) {
+    let (app, news, _) = blog(pool.clone()).await;
+    let res = send(
+        &app,
+        "GET",
+        &format!("/api/categories/{news}?joins[posts][where][_status][equals]=published"),
+        None,
+    )
+    .await;
+    assert_problem(&res, 400);
+    assert_eq!(
+        res.json["detail"],
+        "joins[posts][where]: `_status`: `posts` has no drafts"
+    );
+
+    let status = json!({"_status": {"equals": "published"}});
+    let join = json!({"schema": {"slug": "categories", "fields": [
+        {"name": "name", "type": "text"},
+        {"name": "posts", "type": "join", "collection": "posts", "on": "category",
+         "where": status}
+    ]}});
+    let picks = json!({"slug": "picks", "fields": [
+        {"name": "post", "type": "relationship", "relationTo": "posts", "filterOptions": status}
+    ]});
+    for (method, uri, body, message) in [
+        (
+            "PUT",
+            "/api/admin/collections/categories",
+            join,
+            "field `posts`: `_status`: `posts` has no drafts",
+        ),
+        (
+            "POST",
+            "/api/admin/collections",
+            picks,
+            "in posts: `_status`: `posts` has no drafts",
+        ),
+    ] {
+        let res = send(&app, method, uri, Some(&body.to_string())).await;
+        assert_problem(&res, 422);
+        assert_eq!(res.json["errors"][0]["message"], message, "{}", res.json);
+    }
+
+    // Written behind the check's back, the stored join joins nothing.
+    sqlx::query(
+        "UPDATE collections SET schema = jsonb_set(schema, '{fields,1,where}', $1) \
+         WHERE slug = 'categories'",
+    )
+    .bind(&status)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = tachyon_api::router(pool).await.unwrap();
+    let res = send(&app, "GET", &format!("/api/categories/{news}"), None).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["posts"], json!({"docs": [], "hasNextPage": false}));
+}
+
+/// Drafts can't be turned off under another collection's filter on `_status`: a join's
+/// `where` or `filterOptions`. Once those drop it, the change goes through.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn drafts_stay_on_while_a_filter_uses_status(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let put = |slug: &'static str, schema: Value| {
+        let app = app.clone();
+        async move {
+            let body = json!({"schema": schema, "confirm": true}).to_string();
+            send(
+                &app,
+                "PUT",
+                &format!("/api/admin/collections/{slug}"),
+                Some(&body),
+            )
+            .await
+        }
+    };
+    let posts = |drafts: bool| {
+        let mut s = json!({"slug": "posts", "fields": [
+            {"name": "category", "type": "relationship", "relationTo": "categories"}
+        ]});
+        if drafts {
+            s["versions"] = json!({"drafts": true});
+        }
+        s
+    };
+    let status = json!({"_status": {"equals": "published"}});
+    let categories = |w: &Value| {
+        json!({"slug": "categories", "fields": [
+            {"name": "posts", "type": "join", "collection": "posts", "on": "category", "where": w}
+        ]})
+    };
+    let picks = |w: &Value| {
+        json!({"slug": "picks", "fields": [
+            {"name": "post", "type": "relationship", "relationTo": "posts", "filterOptions": w}
+        ]})
+    };
+    for schema in [
+        json!({"slug": "categories", "fields": []}),
+        posts(true),
+        picks(&status),
+    ] {
+        let res = send(
+            &app,
+            "POST",
+            "/api/admin/collections",
+            Some(&schema.to_string()),
+        )
+        .await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    let res = put("categories", categories(&status)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+
+    let refused = |referrers: &str| {
+        format!(
+            "posts can't turn drafts off while these filters use `_status` on it: {referrers}; change them first"
+        )
+    };
+    let res = put("posts", posts(false)).await;
+    assert_problem(&res, 422);
+    assert_eq!(
+        res.json["errors"][0]["message"],
+        refused("categories.posts, picks.post"),
+        "{}",
+        res.json
+    );
+
+    let other = json!({"category": {"exists": true}});
+    let res = put("categories", categories(&other)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = put("posts", posts(false)).await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["errors"][0]["message"], refused("picks.post"));
+
+    let res = put("picks", picks(&other)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = put("posts", posts(false)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+}

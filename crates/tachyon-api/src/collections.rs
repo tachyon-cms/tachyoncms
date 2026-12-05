@@ -18,7 +18,7 @@ use tachyon_core::auth::Action;
 use tachyon_core::diff::Renames;
 use tachyon_core::{
     CollectionKind, CollectionSchema, Field, FieldError, SchemaError, built_in_fields_json,
-    check_upload_referrers, explain_parse_error,
+    check_status_referrers, check_upload_referrers, explain_parse_error,
 };
 use tachyon_db::DbError;
 use tachyon_db::collections::{self, Collection};
@@ -547,6 +547,7 @@ pub async fn preview(
     let world = saved(&state, &schema, false)?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
+    check_status_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_dependents(&world)?;
     check_rules(&state, &world).await?;
     let inline = schema_change::inline(&state.pool, &slug, None, state.inline_rows).await?;
@@ -570,6 +571,7 @@ pub async fn update(
     let world = saved(&state, &schema, false)?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
+    check_status_referrers(&world[0], &world[1..]).map_err(schema_error)?;
     check_dependents(&world)?;
     check_rules(&state, &world).await?;
     let inline =

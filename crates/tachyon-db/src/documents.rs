@@ -566,6 +566,22 @@ pub async fn update_any_in<E: From<DbError>>(
     Ok(doc)
 }
 
+/// Marks live document `id` of collection `collection_id` as changed now, both copies'
+/// times, without touching its data or recording a version: how a change kept outside
+/// the document, such as a user's role, shows in the `updatedAt` a client compares.
+pub async fn touch_in(tx: &mut PgConnection, collection_id: Uuid, id: Uuid) -> Result<(), DbError> {
+    sqlx::query!(
+        "UPDATE documents SET updated_at = now(), published_updated_at = now()
+         WHERE tenant_id = $1 AND collection_id = $2 AND id = $3 AND deleted_at IS NULL",
+        DEFAULT_TENANT,
+        collection_id,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 /// Locks live document `id` of collection `collection_id` for a write inside `tx`, and
 /// returns its `copy`: `NotFound` without that copy, `Forbidden` unless that copy matches
 /// `guard` and, with an `owner`, they created it. The collection is locked first, as every
