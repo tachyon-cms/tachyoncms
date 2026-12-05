@@ -16,9 +16,23 @@ const withQuery = (path: string, query?: Query) => {
   return qs ? `${path}?${qs}` : path;
 };
 
+let writesBlocked = false;
+
+/** Another account took over this tab: from now on until the page reloads, no write leaves it,
+ * so nothing typed for one user is saved as another. */
+export function blockWrites(): void {
+  writesBlocked = true;
+}
+
+const blocked = (method: string) =>
+  writesBlocked && method.toUpperCase() !== "GET"
+    ? new ApiError({ status: 401, title: t("session.dropped") })
+    : undefined;
 
 /** Calls the API with the session cookie. Throws `ApiError` on any non-2xx answer or none. */
 export async function request<T>(method: string, path: string, opts: Options = {}): Promise<T> {
+  const refused = blocked(method);
+  if (refused) throw refused;
   const headers = new Headers(opts.headers);
   // The session is the HttpOnly cookie; a token never travels from here.
   headers.delete("authorization");
@@ -72,6 +86,8 @@ export function upload<T>(
   return new Promise((resolve, reject) => {
     // An XHR aborted before send() fires no abort event, so it would never settle.
     if (signal?.aborted) return reject(aborted());
+    const refused = blocked("POST");
+    if (refused) return reject(refused);
     const xhr = new XMLHttpRequest();
     xhr.open("POST", path);
     xhr.upload.onprogress = (e) => onProgress(e.loaded, e.total);

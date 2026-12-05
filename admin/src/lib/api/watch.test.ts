@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 const fetchMock = vi.fn<typeof fetch>();
 let api: typeof import("./client.ts");
 let watch: typeof import("./watch.ts");
-let signedOut: ReturnType<typeof vi.fn<() => void>>;
+let signedOut: ReturnType<typeof vi.fn<(id: string | null) => void>>;
 let doc: EventTarget & { visibilityState: string };
 
 const answer = (status: number) =>
@@ -21,8 +21,8 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", fetchMock);
   api = await import("./client.ts");
   watch = await import("./watch.ts");
-  signedOut = vi.fn<() => void>();
-  watch.onMaybeSignedOut(signedOut);
+  signedOut = vi.fn<(id: string | null) => void>();
+  watch.onMe(signedOut);
 });
 afterEach(() => {
   fetchMock.mockReset();
@@ -35,7 +35,7 @@ test("a 401 anywhere checks me", async () => {
   await api.request("POST", "/api/posts", { json: {} }).catch(() => {});
   await settle();
   expect(meCalls()).toBe(1);
-  expect(signedOut).toHaveBeenCalledOnce();
+  expect(signedOut).toHaveBeenCalledExactlyOnceWith(null);
 });
 
 test("a 404 on something read before checks me; a 404 on something never read doesn't", async () => {
@@ -49,7 +49,7 @@ test("a 404 on something read before checks me; a 404 on something never read do
   await api.request("GET", "/api/posts/1").catch(() => {});
   await settle();
   expect(meCalls()).toBe(1);
-  expect(signedOut).toHaveBeenCalledOnce();
+  expect(signedOut).toHaveBeenCalledExactlyOnceWith(null);
 });
 
 test("a 403 on a key noted by hand checks me", async () => {
@@ -82,12 +82,19 @@ test("focus checks me at most once a minute", async () => {
   expect(meCalls()).toBe(2);
 });
 
-test("only me's 401 signs out; a 200 doesn't", async () => {
+test("me's 200 reports who is signed in; no answer reports nothing", async () => {
   fetchMock.mockResolvedValueOnce(answer(401)).mockResolvedValueOnce(answer(200));
   await api.request("DELETE", "/api/posts/1").catch(() => {});
   await settle();
   expect(meCalls()).toBe(1);
-  expect(signedOut).not.toHaveBeenCalled();
+  expect(signedOut).not.toHaveBeenCalledWith(null);
+  fetchMock
+    .mockResolvedValueOnce(answer(401))
+    .mockResolvedValueOnce(new Response('{"id":"u2"}', { status: 200, headers: { "content-type": "application/json" } }));
+  await api.request("DELETE", "/api/posts/1").catch(() => {});
+  await settle();
+  expect(signedOut).toHaveBeenLastCalledWith("u2");
+  signedOut.mockClear();
   fetchMock.mockResolvedValueOnce(answer(401)).mockRejectedValueOnce(new TypeError("offline"));
   await api.request("GET", "/api/posts").catch(() => {});
   await settle();
@@ -99,7 +106,7 @@ test("a 401 from another auth route checks me", async () => {
   await api.request("POST", "/api/auth/password", { json: {} }).catch(() => {});
   await settle();
   expect(meCalls()).toBe(1);
-  expect(signedOut).toHaveBeenCalledOnce();
+  expect(signedOut).toHaveBeenCalledExactlyOnceWith(null);
 });
 
 test("a 404 on a document whose collection was listed checks me", async () => {

@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { session } from "#lib/session.svelte.ts";
-import ReSignIn from "./ReSignIn.svelte";
+
+let session: typeof import("#lib/session.svelte.ts").session;
+let { cleanup, fireEvent, render, screen } = await import("@testing-library/svelte");
+let ReSignIn: typeof import("./ReSignIn.svelte").default;
 
 const fetchMock = vi.fn<typeof fetch>();
 const answer = (status: number, body: unknown = {}) =>
@@ -11,7 +12,13 @@ const answer = (status: number, body: unknown = {}) =>
     headers: { "content-type": status < 300 ? "application/json" : "application/problem+json" },
   });
 
-beforeEach(() => {
+beforeEach(async () => {
+  // A switched tab stays switched until it reloads, so each test loads afresh.
+  vi.resetModules();
+  // Svelte and the testing library load afresh with it, so they share one runtime.
+  ({ cleanup, fireEvent, render, screen } = await import("@testing-library/svelte"));
+  ({ session } = await import("#lib/session.svelte.ts"));
+  ({ default: ReSignIn } = await import("./ReSignIn.svelte"));
   vi.stubGlobal("fetch", fetchMock);
   // jsdom has no modal dialogs.
   HTMLDialogElement.prototype.showModal = function () {
@@ -23,6 +30,7 @@ beforeEach(() => {
   Object.assign(session, { me: { id: "u1", email: "ann@example.com", role: "admin" }, expired: true, otherUser: "" });
 });
 afterEach(() => {
+  cleanup(); // the automatic one belongs to the first copy of the library
   fetchMock.mockReset();
   vi.unstubAllGlobals();
 });
@@ -47,6 +55,7 @@ test("another user signing in is said, with a reload", async () => {
   );
   expect(document.activeElement).toBe(screen.getByRole("button", { name: "Reload" }));
   expect(session.me?.id).toBe("u1");
+  expect(screen.queryByLabelText("Password")).toBeNull();
 });
 
 test("a wrong password keeps the dialog up with the server's words", async () => {
@@ -62,4 +71,13 @@ test("a wrong password keeps the dialog up with the server's words", async () =>
 test("the dialog opens on the password", () => {
   render(ReSignIn);
   expect(screen.getByLabelText("Password").hasAttribute("autofocus")).toBe(true);
+});
+
+test("Escape can't close it: a closed dialog opens again while it's up", async () => {
+  render(ReSignIn);
+  const dialog = screen.getByRole<HTMLDialogElement>("dialog");
+  expect(dialog.getAttribute("closedby")).toBe("none");
+  dialog.close();
+  dialog.dispatchEvent(new Event("close"));
+  expect(dialog.open).toBe(true);
 });

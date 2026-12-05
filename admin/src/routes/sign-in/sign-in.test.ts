@@ -78,4 +78,5 @@ test("the password fields let a password manager in", () => {
   render(Page);
   expect(screen.getByLabelText("Email").getAttribute("autocomplete")).toBe("username");
   expect(screen.getByLabelText("Password").getAttribute("autocomplete")).toBe("current-password");
+  expect(screen.getByLabelText("Password").closest("form")?.getAttribute("method")).toBe("post");
 });

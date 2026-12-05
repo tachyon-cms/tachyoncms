@@ -8,6 +8,14 @@
     ...rest
   }: { value?: string; input?: HTMLInputElement } & HTMLInputAttributes = $props();
   let shown = $state(false);
+
+  // Hidden again on submit, so the password isn't left on screen after signing in.
+  $effect(() => {
+    const form = input?.form;
+    const hide = () => (shown = false);
+    form?.addEventListener("submit", hide);
+    return () => form?.removeEventListener("submit", hide);
+  });
 </script>
 
 <span class="password">

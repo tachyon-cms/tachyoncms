@@ -1,6 +1,6 @@
-import { request } from "#lib/api/client.ts";
-import { ApiError } from "#lib/api/errors.ts";
-import { checkMe, onMaybeSignedOut } from "#lib/api/watch.ts";
+import { blockWrites, request } from "#lib/api/client.ts";
+import { ApiError, networkError } from "#lib/api/errors.ts";
+import { checkMe, onMe, wasRead } from "#lib/api/watch.ts";
 import { t } from "#lib/i18n/t.ts";
 
 export type User = { id: string; email: string; role: string; name?: string } & Record<string, unknown>;
@@ -24,11 +24,44 @@ export const session = $state({
   setup: { needed: false, publicUrl: "" },
   /** The session died mid-way and the re-sign-in dialog is up. */
   expired: false,
-  /** Who signed in in the dialog when it wasn't the same account. */
+  /** Another account took over this tab; writes are blocked until it reloads. */
+  switched: false,
+  /** That account's name, once known. */
   otherUser: "",
 });
 
 let unwatch: (() => void) | undefined;
+let channel: BroadcastChannel | undefined;
+// Module-level, not reactive: once set, nothing undoes it but a reload.
+let switched = false;
+
+/** Tells this browser's other admin tabs that who is signed in changed, so they ask `me` now
+ * instead of on their next focus. */
+function announce() {
+  channel?.postMessage("changed");
+}
+
+/** What `me` said after a hint, a focus or another tab's sign-in or sign-out. */
+function onAnswer(id: string | null) {
+  if (!session.me || switched) return;
+  if (id === null) session.expired = true;
+  else if (id !== session.me.id) switchedAway();
+}
+
+/** Another account is signed in now: block writes at once, drop what's held, then say who. */
+function switchedAway(other?: User) {
+  if (!switched) {
+    switched = true;
+    blockWrites();
+  }
+  Object.assign(session, { switched: true, expired: true });
+  settle("other");
+  if (other) session.otherUser = other.name || other.email;
+  else
+    void fetchMe()
+      .then((u) => u && (session.otherUser = u.name || u.email))
+      .catch(() => {});
+}
 
 /** `GET /api/setup`: whether the first Admin is still to be made, and the server's own address. */
 export async function loadSetup(): Promise<void> {
@@ -60,15 +93,19 @@ export async function loadSession(): Promise<"signed-out" | "ok"> {
   ]);
   Object.assign(session, { me, access, schemas: schemas.docs });
   // Watch only while signed in: the watcher's focus checks would call a signed-out tab dead.
-  unwatch ??= onMaybeSignedOut(() => {
-    if (session.me) session.expired = true;
-  });
+  unwatch ??= onMe(onAnswer);
+  if (!channel && typeof BroadcastChannel !== "undefined") {
+    channel = new BroadcastChannel("tachyon-session");
+    channel.onmessage = () => void checkMe();
+  }
   return "ok";
 }
 
 function clear() {
   unwatch?.();
   unwatch = undefined;
+  channel?.close();
+  channel = undefined;
   Object.assign(session, { me: null, access: null, schemas: [] });
 }
 
@@ -76,7 +113,9 @@ function clear() {
  * didn't keep the cookie, which happens over plain http away from localhost. */
 export async function signIn(email: string, password: string): Promise<"ok" | "cookie"> {
   await request("POST", "/api/auth/login", { json: { email, password } });
-  return (await loadSession()) === "ok" ? "ok" : "cookie";
+  if ((await loadSession()) !== "ok") return "cookie";
+  announce();
+  return "ok";
 }
 
 /** Signs out and loads the sign-in page afresh, so nothing of the session stays in memory
@@ -87,6 +126,7 @@ export async function signOut(): Promise<void> {
   } catch (e) {
     if (!(e instanceof ApiError && e.status === 401)) throw e;
   }
+  announce();
   location.replace("/admin/sign-in/");
 }
 
@@ -105,13 +145,17 @@ export function fieldAccess(slug: string, path: string): Required<FieldAnswers> 
   return { read: f?.read === true, create: f?.create === true, update: f?.update === true };
 }
 
+/** An error as the admin shows it: its words, and the request ID a bug report can quote. */
+export type Problem = { text: string; requestId?: string };
+
 /** The words for an error: the origin 403 gets its own, naming both addresses. */
-export function errorText(e: unknown): string {
-  if (!(e instanceof ApiError)) return t("errors.network");
-  if (e.code === "origin") {
-    return t("errors.origin", { publicUrl: session.setup.publicUrl, origin: location.origin });
-  }
-  return e.detail || e.title;
+export function errorText(e: unknown): Problem {
+  if (!(e instanceof ApiError)) return { text: t("errors.network") };
+  const text =
+    e.code === "origin"
+      ? t("errors.origin", { publicUrl: session.setup.publicUrl, origin: location.origin })
+      : e.detail || e.title;
+  return { text, requestId: e.requestId };
 }
 
 type Outcome = "same" | "other";
@@ -123,20 +167,31 @@ function settle(o: Outcome) {
   for (const resolve of w) resolve(o);
 }
 
+const dropped = () => new ApiError({ status: 401, title: t("session.dropped") });
+
 /** `request`, held over a re-sign-in when the session died under it. Sent again once only
  * if the same user signs back in; a write never runs under another account. */
 export async function heldRequest<T>(...args: Parameters<typeof request>): Promise<T> {
   try {
     return await request<T>(...args);
   } catch (e) {
-    if (!(e instanceof ApiError) || ![401, 403, 404].includes(e.status) || !session.me) throw e;
-    // A dead cookie reads as signed out, not always as a 401: only `me` decides, and no
-    // answer from it says nothing.
-    if (!(await checkMe())) throw e;
-    session.expired = true;
-    const outcome = await new Promise<Outcome>((resolve) => waiting.push(resolve));
-    if (outcome !== "same") throw new ApiError({ status: 401, title: t("session.dropped") });
-    return request<T>(...args);
+    if (!(e instanceof ApiError) || !session.me || switched) throw e;
+    // The same hints the watcher takes (D7); only `me`'s answer decides.
+    const hint = e.status === 401 || ((e.status === 403 || e.status === 404) && wasRead(args[1]));
+    if (!hint) throw e;
+    const id = await checkMe();
+    if (id === undefined || id === session.me.id) throw e;
+    if (id !== null) throw dropped(); // the listener has switched the tab away
+    for (;;) {
+      session.expired = true;
+      const outcome = await new Promise<Outcome>((resolve) => waiting.push(resolve));
+      if (outcome !== "same") throw dropped();
+      // Once more right before sending: another tab may have signed in since the dialog.
+      const now = await checkMe();
+      if (now === session.me?.id) return request<T>(...args);
+      if (now === undefined) throw networkError();
+      if (now !== null) throw dropped();
+    }
   }
 }
 
@@ -148,13 +203,13 @@ export async function reSignIn(password: string): Promise<"same" | "other" | "co
   const me = await fetchMe();
   if (!me) return "cookie";
   if (me.id !== before.id) {
-    // Another tab signed in as someone else in between: drop what was held, then reload.
-    session.otherUser = me.name || me.email;
-    settle("other");
+    // Another tab signed in as someone else in between.
+    switchedAway(me);
     return "other";
   }
   session.me = me;
   session.expired = false;
+  announce();
   settle("same");
   return "same";
 }

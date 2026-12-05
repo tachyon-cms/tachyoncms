@@ -5,7 +5,7 @@
   import { ApiError } from "#lib/api/errors.ts";
   import { resolve } from "$app/paths";
   import { t } from "#lib/i18n/t.ts";
-  import { errorText, session, signIn } from "#lib/session.svelte.ts";
+  import { errorText, session, signIn, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import Password from "#lib/ui/Password.svelte";
 
@@ -13,7 +13,7 @@
   let tryAnyway = $state(false);
   let values = $state({ name: "", email: "", password: "" });
   let errors = $state<{ path: string; message: string }[]>([]);
-  let error = $state("");
+  let error = $state<Problem>();
   let done = $state(false);
   let busy = $state(false);
   let summary = $state<HTMLElement>();
@@ -22,10 +22,16 @@
   const label = (path: string) =>
     path === "name" ? t("setup.name") : path === "email" ? t("signIn.email") : path === "password" ? t("signIn.password") : path;
 
+  // The router would treat the hash as a navigation; move focus to the field instead.
+  function toField(e: MouseEvent, id: string) {
+    e.preventDefault();
+    document.getElementById(id)?.focus();
+  }
+
   async function submit(e: SubmitEvent) {
     e.preventDefault();
     busy = true;
-    error = "";
+    error = undefined;
     errors = [];
     const email = values.email.trim();
     try {
@@ -36,6 +42,7 @@
         // Someone finished setup first; from here sign-in is the way in.
         session.setup.needed = false;
         done = true;
+        values.password = "";
       } else if (err instanceof ApiError && err.status === 422 && err.errors.length) {
         errors = err.errors;
         // Focus the summary once it's drawn, so the errors are read out first.
@@ -53,7 +60,8 @@
         await goto(resolve("/"), { replaceState: true });
         return;
       }
-      error = t("errors.cookie");
+      error = { text: t("errors.cookie") };
+      values.password = "";
     } catch (err) {
       error = errorText(err);
     } finally {
@@ -74,19 +82,20 @@
     </Banner>
   {:else if done}
     <Banner text={t("setup.done")}>
-      <a href={resolve("/sign-in")}>{t("setup.signInInstead")}</a>
+      <a href={resolve("sign-in/")}>{t("setup.signInInstead")}</a>
     </Banner>
   {:else}
     <p>{t("setup.welcome")}</p>
-    {#if error}<Banner text={error} />{/if}
+    {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
     {#if errors.length}
-      <div class="summary" role="alert" tabindex="-1" bind:this={summary}>
+      <!-- Focused when drawn, so it is read out; a live role as well would read it twice. -->
+      <div class="summary" tabindex="-1" bind:this={summary}>
         <h2>{t("form.errorsHeading", { count: errors.length })}</h2>
         <ul>
           {#each errors as e (e.path + e.message)}
             <li>
               {#if (fields as readonly string[]).includes(e.path)}
-                <a href="#{e.path}">{label(e.path)}: {e.message}</a>
+                <a href="#{e.path}" onclick={(ev) => toField(ev, e.path)}>{label(e.path)}: {e.message}</a>
               {:else}
                 {label(e.path)}: {e.message}
               {/if}
@@ -95,7 +104,7 @@
         </ul>
       </div>
     {/if}
-    <form onsubmit={submit} novalidate>
+    <form method="post" onsubmit={submit} novalidate>
       <label for="name">{t("setup.name")}</label>
       <input
         id="name"

@@ -2,8 +2,10 @@
 // public reads. These are the hints that the session may have died; only `me` decides.
 
 const read = new Set<string>();
-const listeners = new Set<() => void>();
-let checking: Promise<boolean | undefined> | undefined;
+/** `me`'s answer: the user's id, null when signed out, undefined when there was none. */
+export type MeAnswer = string | null | undefined;
+const listeners = new Set<(id: string | null) => void>();
+let checking: Promise<MeAnswer> | undefined;
 let lastFocusCheck = -Infinity;
 
 /** Remembers that this session could read `key` (an API path), so a later 403/404 on it is suspect. */
@@ -11,8 +13,9 @@ export function noteRead(key: string): void {
   read.add(key);
 }
 
-/** Calls `cb` when `GET /api/auth/me` answers 401 after a hint. Returns the unsubscribe. */
-export function onMaybeSignedOut(cb: () => void): () => void {
+/** Calls `cb` with each answer `GET /api/auth/me` gives after a hint: null when signed out,
+ * else the user's id, which may not be the one this page has. Returns the unsubscribe. */
+export function onMe(cb: (id: string | null) => void): () => void {
   listen();
   listeners.add(cb);
   return () => listeners.delete(cb);
@@ -22,21 +25,27 @@ export function onMaybeSignedOut(cb: () => void): () => void {
 export function noteFailure(status: number, key: string): void {
   // Sign-in refusals are 401 by design, and `me`'s own 401 is the answer, not a hint.
   if (key === "/api/auth/login" || key === "/api/auth/me") return;
-  // A document or global counts as read when its collection's list was.
-  const known = read.has(key) || read.has(key.slice(0, key.lastIndexOf("/")));
-  if (status === 401 || ((status === 403 || status === 404) && known)) void checkMe();
+  if (status === 401 || ((status === 403 || status === 404) && wasRead(key))) void checkMe();
 }
 
-/** Asks `GET /api/auth/me`, sharing a check already under way: true when it says signed out
- * (and the listeners have been told), false when signed in, undefined with no answer. */
-export function checkMe(): Promise<boolean | undefined> {
+/** Whether this session read `key`; a document or global counts when its collection's list was. */
+export function wasRead(key: string): boolean {
+  return read.has(key) || read.has(key.slice(0, key.lastIndexOf("/")));
+}
+
+/** Asks `GET /api/auth/me`, sharing a check already under way, and tells the listeners. */
+export function checkMe(): Promise<MeAnswer> {
   checking ??= fetch("/api/auth/me", { credentials: "same-origin", redirect: "error" })
-    .then((res) => {
-      if (res.status !== 401) return res.ok ? false : undefined;
-      for (const cb of listeners) cb();
-      return true;
+    .then(async (res): Promise<MeAnswer> => {
+      if (res.status === 401) return null;
+      const id: unknown = res.ok ? (await res.json())?.id : undefined;
+      return typeof id === "string" ? id : undefined;
     })
     .catch(() => undefined) // No answer says nothing about the session.
+    .then((id) => {
+      if (id !== undefined) for (const cb of listeners) cb(id);
+      return id;
+    })
     .finally(() => (checking = undefined));
   return checking;
 }

@@ -26,12 +26,29 @@ const access = {
 
 let s: typeof import("./session.svelte.ts");
 
+// One bus per test, so a channel left open by an earlier test's module hears nothing.
+let bus: Set<FakeChannel>;
+class FakeChannel {
+  onmessage: ((e: MessageEvent) => void) | null = null;
+  constructor(readonly name: string) {
+    bus.add(this);
+  }
+  postMessage(data: unknown) {
+    for (const c of bus) if (c !== this && c.name === this.name) c.onmessage?.(new MessageEvent("message", { data }));
+  }
+  close() {
+    bus.delete(this);
+  }
+}
+
 beforeEach(async () => {
   vi.resetModules();
   routes = {};
   fetchMock.mockClear();
   vi.stubGlobal("fetch", fetchMock);
   vi.stubGlobal("location", { origin: "https://cms.test", replace: vi.fn() });
+  bus = new Set();
+  vi.stubGlobal("BroadcastChannel", FakeChannel);
   s = await import("./session.svelte.ts");
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -74,7 +91,7 @@ test("a 403 with code origin names publicUrl and this origin", async () => {
   await s.loadSetup();
   on("POST /api/auth/logout", problem(403, { code: "origin", detail: "cross-site" }));
   const e = await s.signOut().catch((e: unknown) => e);
-  const text = s.errorText(e);
+  const { text } = s.errorText(e);
   expect(text).toContain("https://localhost:3443");
   expect(text).toContain("https://cms.test");
   expect(location.replace).not.toHaveBeenCalled();
@@ -95,7 +112,7 @@ test("same user after re-sign-in: held write sent once", async () => {
   const held = s.heldRequest("PATCH", "/api/posts/1", { json: { title: "x" } });
   await vi.waitFor(() => expect(s.session.expired).toBe(true));
   on("POST /api/auth/login", json(200, { user: ann }));
-  on("GET /api/auth/me", json(200, ann));
+  on("GET /api/auth/me", json(200, ann), json(200, ann)); // the dialog's, then the one before sending
   expect(await s.reSignIn("pw")).toBe("same");
   expect(await held).toEqual({ id: "1" });
   expect(sent("PATCH /api/posts/1")).toBe(2);
@@ -135,4 +152,71 @@ test("a focus check that finds the session dead opens the dialog", async () => {
   on("GET /api/auth/me", problem(401));
   document.dispatchEvent(new Event("visibilitychange"));
   await vi.waitFor(() => expect(s.session.expired).toBe(true));
+});
+
+test("a focus check that finds another user signed in switches the tab away and blocks writes", async () => {
+  vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible" }));
+  vi.resetModules();
+  s = await import("./session.svelte.ts");
+  await signedIn();
+  on("GET /api/auth/me", json(200, bob), json(200, bob));
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.waitFor(() => expect(s.session.otherUser).toBe("Bob"));
+  expect(s.session.switched).toBe(true);
+  expect(s.session.expired).toBe(true);
+  const { request } = await import("#lib/api/client.ts");
+  await expect(request("PATCH", "/api/posts/1", { json: {} })).rejects.toMatchObject({ status: 401 });
+  await expect(s.heldRequest("POST", "/api/posts", { json: {} })).rejects.toMatchObject({ status: 401 });
+  expect(sent("PATCH /api/posts/1") + sent("POST /api/posts")).toBe(0);
+  on("GET /api/posts", json(200, { docs: [] }));
+  await expect(request("GET", "/api/posts")).resolves.toEqual({ docs: [] });
+});
+
+test("a 403 on something read, then me as another user, isn't a plain refusal", async () => {
+  await signedIn();
+  on("GET /api/posts/1", json(200, { id: "1" }));
+  await s.heldRequest("GET", "/api/posts/1");
+  on("PATCH /api/posts/1", problem(403));
+  on("GET /api/auth/me", json(200, bob), json(200, bob));
+  await expect(s.heldRequest("PATCH", "/api/posts/1", { json: {} })).rejects.toMatchObject({
+    status: 401,
+    title: "Your unsaved changes weren't saved, because someone else is signed in now.",
+  });
+  expect(s.session.switched).toBe(true);
+  expect(sent("PATCH /api/posts/1")).toBe(1);
+});
+
+test("a 403 on something never read doesn't ask me", async () => {
+  await signedIn();
+  on("PATCH /api/posts/9", problem(403));
+  await expect(s.heldRequest("PATCH", "/api/posts/9", { json: {} })).rejects.toMatchObject({ status: 403 });
+  expect(sent("GET /api/auth/me")).toBe(1); // only signedIn's
+});
+
+test("another user signing in after the dialog, before the resend: dropped, not sent", async () => {
+  await signedIn();
+  on("PATCH /api/posts/1", problem(401));
+  on("GET /api/auth/me", problem(401));
+  const held = s.heldRequest("PATCH", "/api/posts/1", { json: {} });
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+  on("POST /api/auth/login", json(200, { user: ann }));
+  on("GET /api/auth/me", json(200, ann), json(200, bob), json(200, bob));
+  expect(await s.reSignIn("pw")).toBe("same");
+  await expect(held).rejects.toMatchObject({ status: 401 });
+  expect(sent("PATCH /api/posts/1")).toBe(1);
+  expect(s.session.switched).toBe(true);
+});
+
+test("signing in or out tells the other tabs, which ask me at once", async () => {
+  await signedIn();
+  const other = new FakeChannel("tachyon-session");
+  const heard = vi.fn();
+  other.onmessage = heard;
+  on("POST /api/auth/logout", () => new Response(null, { status: 204 }));
+  await s.signOut();
+  expect(heard).toHaveBeenCalledOnce();
+  // And a message from another tab makes this one ask.
+  on("GET /api/auth/me", json(200, bob), json(200, bob));
+  other.postMessage("changed");
+  await vi.waitFor(() => expect(s.session.switched).toBe(true));
 });

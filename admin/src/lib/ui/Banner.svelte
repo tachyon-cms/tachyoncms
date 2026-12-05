@@ -2,12 +2,20 @@
   import type { Snippet } from "svelte";
 
   // `text` may hold `code` spans in backticks, as the spec's messages do; they render as <code>.
-  let { text, tone = "error", children }: { text: string; tone?: "error" | "info"; children?: Snippet } = $props();
+  import { t } from "#lib/i18n/t.ts";
+
+  let {
+    text,
+    requestId,
+    tone = "error",
+    children,
+  }: { text: string; requestId?: string; tone?: "error" | "info"; children?: Snippet } = $props();
   const parts = $derived(text.split("`"));
 </script>
 
 <div class="banner {tone}" role={tone === "error" ? "alert" : "status"}>
   <p>{#each parts as part, i (i)}{#if i % 2}<code>{part}</code>{:else}{part}{/if}{/each}</p>
+  {#if requestId}<p class="request">{t("errors.requestId", { id: requestId })}</p>{/if}
   {@render children?.()}
 </div>
 
@@ -25,6 +33,11 @@
   }
   .info {
     color: var(--c-accent);
+  }
+  .request {
+    margin-top: 0.25rem;
+    font-size: 0.8125rem;
+    color: var(--c-muted);
   }
   p {
     margin: 0;

@@ -2,7 +2,7 @@
   import { goto } from "$app/navigation";
   import { t } from "#lib/i18n/t.ts";
   import { safeNext } from "#lib/next.ts";
-  import { errorText, signIn } from "#lib/session.svelte.ts";
+  import { errorText, signIn, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import Password from "#lib/ui/Password.svelte";
 
@@ -11,13 +11,13 @@
   let email = $state("");
   let password = $state("");
   let input = $state<HTMLInputElement>();
-  let error = $state("");
+  let error = $state<Problem>();
   let busy = $state(false);
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
     busy = true;
-    error = "";
+    error = undefined;
     try {
       if ((await signIn(email.trim(), password)) === "ok") {
         const next = new URLSearchParams(location.search).get("next");
@@ -26,7 +26,7 @@
         await goto(safeNext(next, location.origin), { replaceState: true });
         return;
       }
-      error = t("errors.cookie");
+      error = { text: t("errors.cookie") };
     } catch (err) {
       error = errorText(err);
     } finally {
@@ -47,8 +47,8 @@
       <button type="button" onclick={() => (tryAnyway = true)}>{t("errors.tryAnyway")}</button>
     </Banner>
   {:else}
-    {#if error}<Banner text={error} />{/if}
-    <form onsubmit={submit}>
+    {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
+    <form method="post" onsubmit={submit}>
       <label for="email">{t("signIn.email")}</label>
       <input id="email" type="email" bind:value={email} autocomplete="username" required />
       <label for="password">{t("signIn.password")}</label>
@@ -76,7 +76,7 @@
     font-size: 1.25rem;
   }
   h1::before {
-    content: "◆ ";
+    content: "◆ " / "";
     color: var(--c-accent);
   }
   .primary {
