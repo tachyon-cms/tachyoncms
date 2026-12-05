@@ -1,0 +1,69 @@
+import { getContext } from "svelte";
+import type { LinkCache } from "#lib/form/values.ts";
+import type { Field } from "#lib/session.svelte.ts";
+
+/** What every field editor takes (D12). Layout kinds, relationships, rich text and plugins
+ * take the same. */
+export type FieldProps = {
+  field: Field;
+  /** The field's data path, such as `seo.title` or `items.2.label`. */
+  path: string;
+  value: unknown;
+  readOnly: boolean;
+  /** Messages for this path, each read after the field's label ("Title is required"). */
+  errors: string[];
+  access: { create: boolean; update: boolean };
+  /** A one-line form, for filter rows: no description, the label for screen readers only. */
+  compact?: boolean;
+};
+
+/** The field options under `admin` the editors read. */
+export type FieldAdmin = {
+  description?: string;
+  placeholder?: string;
+  hidden?: boolean;
+  readOnly?: boolean;
+  width?: string;
+  position?: "main" | "sidebar";
+};
+export const adminOf = (f: Field): FieldAdmin => (f.admin ?? {}) as FieldAdmin;
+
+/** What the form around an editor knows: whether the document is new, the titles of the
+ * documents its links point at, and its fields. `invalid` holds, by path, what an editor
+ * couldn't read of what was typed (its value is still the old one), so Save refuses it, and
+ * which editor said so. */
+export type FormContext = {
+  mode: "create" | "edit";
+  links: LinkCache;
+  fields: Field[];
+  invalid: Map<string, { message: string; owner: object }>;
+};
+export const FORM = Symbol("form");
+/** The form's context; outside a form (a filter row), an edit with nothing known. */
+export const formContext = (): FormContext =>
+  getContext<FormContext>(FORM) ?? { mode: "edit", links: new Map(), fields: [], invalid: new Map() };
+
+export type Option = { value: string; label: string };
+/** A select's or radio's options, each with a label (a bare value is its own). */
+export const optionsOf = (f: Field): Option[] =>
+  ((f.options ?? []) as (string | Option)[]).map((o) => (typeof o === "string" ? { value: o, label: o } : o));
+
+/** A number as typed: digits with an optional sign, point and exponent; `null` otherwise.
+ * Stricter than `Number()`, which takes `0x10` and spaces. */
+export function parseNumber(s: string): number | null {
+  const t = s.trim();
+  if (!/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(t)) return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Lets a textarea grow with what's typed into it. */
+export function grow(node: HTMLTextAreaElement) {
+  const fit = () => {
+    node.style.height = "auto";
+    node.style.height = `${node.scrollHeight + 2}px`;
+  };
+  fit();
+  node.addEventListener("input", fit);
+  return { destroy: () => node.removeEventListener("input", fit) };
+}

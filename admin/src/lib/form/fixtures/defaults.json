@@ -1,0 +1,121 @@
+[
+  {
+    "name": "a group's own default is filled underneath, at any depth",
+    "fields": [
+      {
+        "name": "outer",
+        "type": "group",
+        "default": { "inner": { "a": 1 } },
+        "fields": [
+          {
+            "name": "inner",
+            "type": "group",
+            "fields": [
+              { "name": "a", "type": "number" },
+              { "name": "b", "type": "number", "default": 2 }
+            ]
+          },
+          { "type": "row", "fields": [{ "name": "c", "type": "text", "default": "row" }] }
+        ]
+      }
+    ],
+    "expected": { "outer": { "inner": { "a": 1, "b": 2 }, "c": "row" } }
+  },
+  {
+    "name": "rows inside a group's default get their fields' defaults",
+    "fields": [
+      {
+        "name": "g",
+        "type": "group",
+        "default": { "items": [{}, { "x": "mine" }], "layout": [{ "blockType": "hero" }, { "blockType": "gone" }] },
+        "fields": [
+          { "name": "items", "type": "array", "fields": [{ "name": "x", "type": "text", "default": "y" }] },
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [{ "slug": "hero", "fields": [{ "name": "h", "type": "text", "default": "Hi" }] }]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "g": { "items": [{ "x": "y" }, { "x": "mine" }], "layout": [{ "blockType": "hero", "h": "Hi" }, { "blockType": "gone" }] }
+    }
+  },
+  {
+    "name": "a list's own default is taken as it is",
+    "fields": [
+      { "name": "items", "type": "array", "default": [{}], "fields": [{ "name": "x", "type": "text", "default": "y" }] }
+    ],
+    "expected": { "items": [{}] }
+  },
+  {
+    "name": "a default of null is no default",
+    "fields": [
+      { "name": "g", "type": "group", "default": null, "fields": [{ "name": "b", "type": "number", "default": 2 }] },
+      { "name": "t", "type": "text", "default": null }
+    ],
+    "expected": { "g": { "b": 2 } }
+  },
+  {
+    "name": "rich text nodes inside a group's default get their fields' defaults",
+    "fields": [
+      {
+        "name": "g",
+        "type": "group",
+        "default": {
+          "body": {
+            "type": "doc",
+            "content": [
+              { "type": "block", "attrs": { "blockType": "note", "id": "n1" } },
+              { "type": "block", "attrs": { "blockType": "note", "id": "n2", "fields": { "tone": "loud" } } },
+              { "type": "upload", "attrs": { "relationTo": "media", "value": "0193a5b2-7c1d-7000-8000-00000000000c" } }
+            ]
+          }
+        },
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "blocks": [{ "slug": "note", "fields": [{ "name": "tone", "type": "text", "default": "calm" }] }],
+            "relationTo": ["media"],
+            "upload": { "collections": { "media": { "fields": [{ "name": "caption", "type": "text", "default": "c" }] } } }
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "g": {
+        "body": {
+          "type": "doc",
+          "content": [
+            { "type": "block", "attrs": { "blockType": "note", "id": "n1", "fields": { "tone": "calm" } } },
+            { "type": "block", "attrs": { "blockType": "note", "id": "n2", "fields": { "tone": "loud" } } },
+            {
+              "type": "upload",
+              "attrs": { "relationTo": "media", "value": "0193a5b2-7c1d-7000-8000-00000000000c", "fields": { "caption": "c" } }
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "$user.id inside a group is left for the server",
+    "fields": [
+      {
+        "name": "g",
+        "type": "group",
+        "fields": [
+          { "name": "by", "type": "relationship", "relationTo": "users", "default": "$user.id" },
+          { "name": "t", "type": "text", "default": "x" }
+        ]
+      },
+      {
+        "type": "tabs",
+        "tabs": [{ "name": "meta", "label": "Meta", "fields": [{ "name": "tags", "type": "text", "hasMany": true, "default": ["a"] }] }]
+      }
+    ],
+    "expected": { "g": { "t": "x" }, "meta": { "tags": ["a"] } }
+  }
+]

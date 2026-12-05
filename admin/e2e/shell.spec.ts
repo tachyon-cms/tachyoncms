@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { PASSWORD, USERS, accountMenu, expect, expectAccessible, signIn, test } from "./fixtures.ts";
+import { PASSWORD, USERS, accountMenu, expect, expectAccessible, shiftTab, signIn, test } from "./fixtures.ts";
 
 const sidebar = (page: Page) => page.getByRole("navigation", { name: "Main" });
 const glance = (page: Page) => page.getByRole("region", { name: "At a glance" });
@@ -54,7 +54,7 @@ test.describe("the shell", { tag: "@cross" }, () => {
     // The first row just under the top edge, where the sticky bar covers it.
     await first.evaluate((n) => scrollTo(0, n.getBoundingClientRect().top + scrollY - 10));
     await links.nth(1).evaluate((n) => (n as HTMLElement).focus({ preventScroll: true }));
-    await page.keyboard.press("Shift+Tab");
+    await shiftTab(page);
     await expect(first).toBeFocused();
     const bar = (await page.getByRole("banner").boundingBox())!;
     expect((await first.boundingBox())!.y).toBeGreaterThanOrEqual(bar.y + bar.height);

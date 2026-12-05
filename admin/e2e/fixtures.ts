@@ -97,6 +97,13 @@ export async function expectAccessible(page: Page): Promise<void> {
   expect(violations).toEqual([]);
 }
 
+/** Moves focus back one stop. macOS WebKit skips links on a plain Tab unless Safari's "Press
+ * Tab to highlight each item" is on; Alt (Option) with Tab reaches them either way. */
+export async function shiftTab(page: Page): Promise<void> {
+  const webkit = page.context().browser()?.browserType().name() === "webkit";
+  await page.keyboard.press(webkit ? "Alt+Shift+Tab" : "Shift+Tab");
+}
+
 /** The top bar's account menu button, "Name (Role)", there whenever someone is signed in. */
 export const accountMenu = (page: Page) => page.getByRole("banner").getByRole("button", { name: /\(\w+\)$/ });
 
