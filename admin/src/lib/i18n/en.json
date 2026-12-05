@@ -150,14 +150,17 @@
   "publish.trash": "Move to Trash",
   "publish.lastSaved": "Last saved {time}",
   "publish.readOnly": "You can view this {label} but not change it.",
+  "publish.readOnlyGlobal": "You can view {label} but not change it.",
   "permalink.label": "Permalink:",
-  "permalink.pending": "(saved after the first save)",
+  "permalink.pending": "(set when you first save)",
+  "permalink.missing": "(no permalink until {field} is filled in)",
   "permalink.edit": "Edit",
   "permalink.editLabel": "Edit permalink",
   "footer.id": "ID",
   "footer.copy": "Copy",
   "footer.copyLabel": "Copy ID",
   "footer.copied": "Copied.",
+  "footer.copyFailed": "Couldn't copy. Select the ID and copy it.",
   "footer.api": "API URL",
   "save.failed": "Couldn't save: the server didn't answer. Nothing was saved; your changes are still here."
 }

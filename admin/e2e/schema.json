@@ -23,6 +23,7 @@
   {
     "slug": "library",
     "labels": { "singular": "File", "plural": "Library" },
+    "url": "/media/{filename}",
     "folders": true,
     "upload": {
       "mimeTypes": ["image/*", "application/pdf"],

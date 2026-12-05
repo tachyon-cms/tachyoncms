@@ -10,6 +10,7 @@
   let {
     mode,
     label,
+    global = false,
     readOnly = false,
     saving,
     disabled,
@@ -20,8 +21,9 @@
     ontrash,
   }: {
     mode: "create" | "edit";
-    /** The singular label as it reads mid-sentence. */
+    /** The singular label as it reads mid-sentence; a global's as written. */
     label: string;
+    global?: boolean;
     readOnly?: boolean;
     saving: boolean;
     disabled: boolean;
@@ -44,7 +46,7 @@
 </script>
 
 {#if readOnly}
-  <p class="box publish">{t("publish.readOnly", { label })}</p>
+  <p class="box publish">{global ? t("publish.readOnlyGlobal", { label }) : t("publish.readOnly", { label })}</p>
 {:else}
   <!-- A group, not a labelled section: axe on a region landmark here crashed Firefox. -->
   <div class="box publish" role="group" aria-labelledby="publish-heading">

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createForm } from "#lib/form/form.svelte.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
-import { loadDocument, redirecting, save } from "./save.ts";
+import { isCreateRedirect, loadDocument, save } from "./save.ts";
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 const { goto } = await import("$app/navigation");
@@ -27,8 +27,17 @@ afterEach(() => {
 });
 
 test("create posts then replaces the URL with the id", async () => {
-  let seenWhileMoving: string | null = null;
-  vi.mocked(goto).mockImplementationOnce(async () => void (seenWhileMoving = redirecting()));
+  const at = (path: string) => new URL(path, "https://cms.example");
+  const OTHER = "0193a5b2-7c1d-7000-8000-00000000000b";
+  let whileMoving: boolean[] = [];
+  vi.mocked(goto).mockImplementationOnce(async () => {
+    whileMoving = [
+      isCreateRedirect(at(`/admin/collections/pages/${ID}/`)),
+      isCreateRedirect(at(`/admin/collections/pages/${OTHER}/`)),
+      isCreateRedirect(at("/admin/collections/pages/")),
+      isCreateRedirect(undefined),
+    ];
+  });
   const form = createForm(entry, null, "create");
   form.values.title = "Hello";
   fetchMock.mockResolvedValueOnce(json(201, { id: ID, title: "Hello", updatedAt: "2026-12-05T10:00:00.000Z" }));
@@ -37,9 +46,10 @@ test("create posts then replaces the URL with the id", async () => {
   const [url, init] = sent(0);
   expect([url, init.method, JSON.parse(String(init.body))]).toEqual(["/api/pages", "POST", { title: "Hello" }]);
   expect(goto).toHaveBeenCalledWith(`/admin/collections/pages/${ID}/`, { replace: true, state: { created: true } });
-  // The leave guard lets through this one address, while the move to it runs, and no other.
-  expect(seenWhileMoving).toBe(`/admin/collections/pages/${ID}/`);
-  expect(redirecting()).toBeNull();
+  // The leave guard lets through this one address, while the move to it runs, and no other:
+  // another document or the list still asks.
+  expect(whileMoving).toEqual([true, false, false, false]);
+  expect(isCreateRedirect(at(`/admin/collections/pages/${ID}/`))).toBe(false);
   // Saved, so the leave guard has nothing to ask about on the way.
   expect(form.dirty).toBe(false);
 });

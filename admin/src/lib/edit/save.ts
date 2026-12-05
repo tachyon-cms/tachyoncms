@@ -17,9 +17,9 @@ const docPath = (slug: string, id: string) => `/api/${slug}/${encodeURIComponent
 const globalPath = (slug: string) => `/api/globals/${encodeURIComponent(slug)}`;
 
 let moving: string | null = null;
-/** The address Create is moving to the new document at, while it does; otherwise null. The
- * leave guard lets this one navigation through. */
-export const redirecting = (): string | null => moving;
+/** Whether `to` is where Create is moving, while it does: the one navigation the leave
+ * guard lets through. */
+export const isCreateRedirect = (to: URL | undefined): boolean => !!to && moving !== null && to.pathname === moving;
 
 /** A document as the edit screen opens it (D13), and what the caller may do with it (S5). */
 export async function loadDocument(

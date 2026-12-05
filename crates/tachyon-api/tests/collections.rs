@@ -495,6 +495,22 @@ async fn a_shown_schema_names_nothing_the_caller_cant_read(pool: PgPool) {
         ]}),
     )
     .await;
+    // An upload's `filename` is a built-in, readable unless a field declared over it says
+    // otherwise.
+    for (slug, filename) in [
+        ("pics", json!([])),
+        (
+            "photos",
+            json!([{"name": "filename", "type": "text", "access": ed}]),
+        ),
+    ] {
+        post(
+            &admin,
+            "/api/admin/collections",
+            json!({"slug": slug, "upload": true, "url": "/f/{filename}", "fields": filename}),
+        )
+        .await;
+    }
     let authors = json!({"schema": {"slug": "authors", "fields": [
         {"name": "name", "type": "text"},
         {"name": "posts", "type": "join", "collection": "posts", "on": "author",
@@ -549,6 +565,8 @@ async fn a_shown_schema_names_nothing_the_caller_cant_read(pool: PgPool) {
     // A `url` stays while every field it names is readable, as the links it makes reach
     // the caller anyway; one naming a field they can't read goes.
     assert_eq!(shown("memos").await.get("url"), None);
+    assert_eq!(shown("pics").await["url"], "/f/{filename}");
+    assert_eq!(shown("photos").await.get("url"), None);
     // Only the fields stored, none of those an upload collection adds.
     assert_eq!(shown("media").await["fields"], json!([]));
     // Those who may change schemas still see them as saved.

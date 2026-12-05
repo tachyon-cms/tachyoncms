@@ -1,8 +1,20 @@
 import { expect, test } from "vitest";
 import type { Field } from "#lib/session.svelte.ts";
 import fixtures from "./fixtures/permalink.json";
-import { fillUrl } from "./permalink.ts";
+import { fillUrl, waitingOn } from "./permalink.ts";
 
-test.each(fixtures)("$name", ({ fields, url, values, expected }) => {
-  expect(fillUrl(fields as Field[], url, values)).toBe(expected);
+// An upload's built-ins come as the schema list's `dataOnly`, beside its own fields.
+test.each(fixtures)("$name", (f) => {
+  const fields = [...f.fields, ...((f as { dataOnly?: unknown[] }).dataOnly ?? [])] as Field[];
+  expect(fillUrl(fields, f.url, f.values)).toBe(f.expected);
+});
+
+test("the field a permalink waits on is the first placeholder without a value", () => {
+  const fields: Field[] = [
+    { name: "section", type: "text" },
+    { name: "slug", type: "slug", label: "URL name" },
+  ];
+  expect(waitingOn(fields, "/{section}/{slug}", { section: "news" })?.label).toBe("URL name");
+  // Each has one, but together they make no path: the first is named.
+  expect(waitingOn(fields, "/{section}/{slug}", { section: "..", slug: "a" })?.name).toBe("section");
 });

@@ -419,7 +419,7 @@ test.describe("permalink, footer and globals", { tag: "@cross" }, () => {
     await signIn(page, "editor");
     await page.goto("/admin/collections/articles/new/");
     // The server makes the slug from the title on the first save.
-    await expect(page.getByText("Permalink: (saved after the first save)")).toBeVisible();
+    await expect(page.getByText("Permalink: (set when you first save)")).toBeVisible();
     const name = uniqueTitle("Linked");
     await title(page).fill(name);
     await page.getByRole("button", { name: "Create" }).click();
@@ -430,6 +430,9 @@ test.describe("permalink, footer and globals", { tag: "@cross" }, () => {
     await expect(page.getByText(`Permalink: /articles/${stored}`)).toBeVisible();
     await slug.fill("about/team");
     await expect(page.getByText("Permalink: /articles/about%2Fteam")).toBeVisible();
+    await slug.fill("");
+    await expect(page.getByText("Permalink: (no permalink until Slug is filled in)")).toBeVisible();
+    await slug.fill("about/team");
     // A path, not a link: the site's address isn't the admin's.
     await expect(page.getByRole("link", { name: /\/articles\// })).toHaveCount(0);
     await title(page).focus();
@@ -457,27 +460,54 @@ test.describe("permalink, footer and globals", { tag: "@cross" }, () => {
     await expect(page.getByRole("link", { name: "API URL" })).toHaveCount(0);
   });
 
-  test("global saves and reloads", async ({ page, admin }) => {
+  test("global saves and reloads; its first save makes it", async ({ page, admin }) => {
+    // A global of its own, so this run's first save is the first there is.
+    const slug = `site${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}`;
+    const made = await admin.post("/api/admin/collections", {
+      data: { slug, kind: "global", labels: { singular: "Site", plural: "Site" }, fields: [{ name: "siteName", type: "text" }] },
+    });
+    expect(made.status(), await made.text()).toBe(201);
+    const before = (await (await admin.get(`/api/globals/${slug}`)).json()) as { updatedAt?: string };
+    expect(before.updatedAt).toBeUndefined();
+
     const name = uniqueTitle("Site");
     await signIn(page, "admin");
-    await page.getByRole("navigation").getByRole("link", { name: "Settings", exact: true }).click();
-    await expect(page).toHaveURL(/\/admin\/globals\/settings\/$/);
-    await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
+    await page.goto(`/admin/globals/${slug}/`);
+    await expect(page.getByRole("heading", { level: 1, name: "Site" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Move to Trash" })).toHaveCount(0);
-    await expect(page.getByRole("link", { name: "API URL" })).toHaveAttribute("href", "/api/globals/settings?draft=true");
+    await expect(page.getByRole("link", { name: "API URL" })).toHaveAttribute("href", `/api/globals/${slug}?draft=true`);
     await expectAccessible(page);
     await page.getByLabel("Site name").fill(name);
     await page.getByRole("button", { name: "Save" }).click();
     await expect(saved(page)).toBeVisible();
     await page.reload();
     await expect(page.getByLabel("Site name")).toHaveValue(name);
-    expect(((await (await admin.get("/api/globals/settings")).json()) as { siteName: string }).siteName).toBe(name);
+    const after = (await (await admin.get(`/api/globals/${slug}`)).json()) as { siteName: string; updatedAt?: string };
+    expect(after.siteName).toBe(name);
+    expect(after.updatedAt).toEqual(expect.any(String));
   });
 
   test("a Viewer sees a global read-only", async ({ page }) => {
     await signIn(page, "viewer");
     await page.goto("/admin/globals/settings/");
-    await expect(page.getByText("You can view this settings but not change it.")).toBeVisible();
+    await expect(page.getByText("You can view Settings but not change it.")).toBeVisible();
     await expect(page.getByLabel("Site name")).toHaveAttribute("aria-readonly", "true");
+  });
+
+  test("an upload's filename fills its permalink", async ({ page, admin }) => {
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const res = await admin.post("/api/library", {
+      multipart: { file: { name: `${uniqueTitle("pic").replace(/\W+/g, "-")}.png`, mimeType: "image/png", buffer: png } },
+    });
+    expect(res.status(), await res.text()).toBe(201);
+    const doc = (await res.json()) as { id: string; filename: string };
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/library/${doc.id}/`);
+    await expect(page.getByText(`Permalink: /media/${encodeURIComponent(doc.filename)}`)).toBeVisible();
+    // Nothing to change it with: the filename is the server's.
+    await expect(page.getByRole("button", { name: "Edit permalink" })).toHaveCount(0);
   });
 });

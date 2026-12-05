@@ -45,3 +45,8 @@ test("update without delete hides Move to Trash", () => {
   render(PublishBox, { props: { ...base, mayTrash: false } });
   expect(screen.getAllByRole("button").map((b) => b.textContent?.trim())).toEqual(["Save"]);
 });
+
+test("a global's read-only line names it as written", () => {
+  render(PublishBox, { props: { ...base, label: "Settings", global: true, readOnly: true } });
+  expect(screen.getByText("You can view Settings but not change it.")).toBeTruthy();
+});

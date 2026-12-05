@@ -5538,7 +5538,21 @@ mod tests {
         let fixtures: Vec<Value> = serde_json::from_str(&text).unwrap();
         assert!(!fixtures.is_empty());
         for f in fixtures {
-            let posts = schema(json!({"slug": "posts", "url": f["url"], "fields": f["fields"]}));
+            let mut input = json!({"slug": "posts", "url": f["url"], "fields": f["fields"]});
+            if let Some(upload) = f.get("upload") {
+                input["upload"] = upload.clone();
+            }
+            let posts = schema(input);
+            // The built-ins an upload adds, as the admin is given them (S2), so its side
+            // fills from the same fields.
+            if f.get("upload").is_some() {
+                assert_eq!(
+                    built_in_fields_json(&posts.data_only()),
+                    f["dataOnly"],
+                    "{}",
+                    f["name"]
+                );
+            }
             // A template naming a field that can't fill it is refused when the schema is
             // saved; the admin can still meet one only as no link at all.
             if posts.check().is_err() {

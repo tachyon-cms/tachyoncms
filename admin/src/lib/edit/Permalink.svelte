@@ -2,21 +2,37 @@
   // The permalink line under the title (D15, R29): the path only, not a link, since the
   // site's own address is server config the admin doesn't read.
   import { t } from "#lib/i18n/t.ts";
+  import { fieldLabel } from "#lib/schema/labels.ts";
   import type { Field } from "#lib/session.svelte.ts";
-  import { fillUrl } from "./permalink.ts";
+  import { fillUrl, waitingOn } from "./permalink.ts";
 
   let {
     fields,
     url,
     values,
+    mode,
     onedit,
-  }: { fields: Field[]; url: string; values: Record<string, unknown>; onedit?: () => void } = $props();
+  }: {
+    /** The schema's fields and its data-only ones, as the server's `data()` holds them. */
+    fields: Field[];
+    url: string;
+    values: Record<string, unknown>;
+    mode: "create" | "edit";
+    /** Moves to the slug field; left out when there's none to change. */
+    onedit?: () => void;
+  } = $props();
   const path = $derived(fillUrl(fields, url, values));
+  const waiting = $derived.by(() => {
+    // The server fills a slug made from another field on create, so a new one just waits.
+    if (path || mode === "create") return t("permalink.pending");
+    const f = waitingOn(fields, url, values);
+    return t("permalink.missing", { field: f ? fieldLabel(f) : "" });
+  });
 </script>
 
 <p class="permalink">
   {t("permalink.label")}
-  {#if path}<span class="path">{path}</span>{:else}{t("permalink.pending")}{/if}
+  {#if path}<span class="path">{path}</span>{:else}{waiting}{/if}
   {#if onedit}
     <button type="button" aria-label={t("permalink.editLabel")} onclick={onedit}>{t("permalink.edit")}</button>
   {/if}

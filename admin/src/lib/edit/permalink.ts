@@ -15,16 +15,26 @@ const dotSegment = (url: string) =>
       return s === "." || s === "..";
     });
 
+const fillable = (fields: Field[]) =>
+  dataFields(fields).filter((f) => (f.type === "text" || f.type === "slug") && !f.virtual && !f.computed);
+
+/** The names `url`'s placeholders give, in order. */
+const placeholders = (url: string) => [...url.matchAll(/\{([^}]*)\}/g)].map((m) => m[1]);
+
+/** The field a permalink waits on when `fillUrl` gives none: the first placeholder without
+ * a value, else the first placeholder (the values together make no path). */
+export function waitingOn(fields: Field[], url: string, values: Record<string, unknown>): Field | undefined {
+  const names = placeholders(url);
+  const name = names.find((n) => typeof values[n] !== "string" || !values[n]) ?? names[0];
+  return fillable(fields).find((f) => f.name === name);
+}
+
 /** Where a document with `values` lives (R29): `url` with each `{name}` filled from a stored
  * top-level text or slug field, percent-encoded as one segment. `null` when a placeholder's
  * value is empty or missing, names no such field, a `{` isn't closed, or the result has a
  * `.` or `..` segment. The server's `link_url`; the shared fixtures hold the two together. */
 export function fillUrl(fields: Field[], url: string, values: Record<string, unknown>): string | null {
-  const fillable = new Set(
-    dataFields(fields)
-      .filter((f) => (f.type === "text" || f.type === "slug") && !f.virtual && !f.computed)
-      .map((f) => f.name),
-  );
+  const names = new Set(fillable(fields).map((f) => f.name));
   let out = "";
   let rest = url;
   for (let open = rest.indexOf("{"); open >= 0; open = rest.indexOf("{")) {
@@ -32,7 +42,7 @@ export function fillUrl(fields: Field[], url: string, values: Record<string, unk
     if (close < 0) return null;
     const name = rest.slice(open + 1, close);
     const value = values[name];
-    if (!fillable.has(name) || typeof value !== "string" || !value) return null;
+    if (!names.has(name) || typeof value !== "string" || !value) return null;
     try {
       out += rest.slice(0, open) + encode(value);
     } catch {

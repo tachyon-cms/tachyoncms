@@ -5,8 +5,9 @@
   import { page } from "$app/state";
   import { ApiError } from "#lib/api/errors.ts";
   import PublishBox from "#lib/edit/PublishBox.svelte";
+  import DocFooter from "#lib/edit/DocFooter.svelte";
   import Permalink from "#lib/edit/Permalink.svelte";
-  import { type DocAccess, loadDocument, redirecting, save as saveForm, type Unsaved } from "#lib/edit/save.ts";
+  import { type DocAccess, loadDocument, isCreateRedirect, save as saveForm, type Unsaved } from "#lib/edit/save.ts";
   import { failuresOf } from "#lib/fields/invalid.svelte.ts";
   import Fields from "#lib/fields/Fields.svelte";
   import { isLayout, prune, splitSidebar, whereConditionsHold } from "#lib/fields/layout.ts";
@@ -25,7 +26,6 @@
   import { can, errorText, heldRequest, session, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
-  import LiveRegion from "#lib/ui/LiveRegion.svelte";
 
   // The edit and create screens (D15): the fields, and the publish box beside them.
   // shortcut: the kinds later steps edit are left out (what isn't shown isn't sent).
@@ -197,17 +197,17 @@
   const url = $derived(!global && typeof schema?.url === "string" ? schema.url : null);
   const titleAt = $derived(schema ? columns.main.findIndex((f) => f.name === titleField(schema)) + 1 : 0);
   const slugName = $derived(schema ? dataFields(schema.fields).find((f) => f.type === "slug")?.name : undefined);
+  // [Edit] only where the slug can be changed: shown, and neither it nor the form read-only.
+  const slugEditable = $derived.by(() => {
+    const f = slugName ? dataFields(fields).find((d) => d.name === slugName) : undefined;
+    return !!f && editable && !readOnly(f, f.name!);
+  });
   // What the footer names; a global's id is its collection's.
   const docId = $derived(global ? (typeof form?.baseline.id === "string" ? form.baseline.id : "") : mode === "edit" ? id : "");
   const apiUrl = $derived(
-    mode === "create" || schema?.admin?.hideAPIURL ? null : global ? `/api/globals/${encodeURIComponent(slug)}?draft=true` : `/api/${slug}/${encodeURIComponent(id)}?draft=true`,
+    mode === "create" || schema?.admin?.hideAPIURL ? null : global ? `/api/globals/${encodeURIComponent(slug)}?draft=true` : `/api/${encodeURIComponent(slug)}/${encodeURIComponent(id)}?draft=true`,
   );
-  let copied = $state("");
-  async function copyId() {
-    copied = "";
-    await navigator.clipboard.writeText(docId);
-    copied = t("footer.copied");
-  }
+
 
   async function save(e: SubmitEvent) {
     e.preventDefault();
@@ -264,7 +264,7 @@
     // Text an editor can't read counts as a change too, as it does for Save.
     if (leaving || !(form?.dirty || context.invalid.size) || session.switched) return;
     // Create moving to the document it made, which gets what was typed on the way.
-    if (nav.to && nav.to.url.pathname === redirecting()) return;
+    if (isCreateRedirect(nav.to?.url)) return;
     // Closing or reloading the tab: the browser asks, in its own words.
     if (nav.type === "leave") nav.cancel();
     else if (!confirm(t("edit.leave"))) nav.cancel();
@@ -305,10 +305,11 @@
             {#if url}
               <Fields fields={columns.main.slice(0, titleAt)} path="" bind:value={form.values} />
               <Permalink
-                fields={schema.fields}
+                fields={[...schema.fields, ...(entry?.dataOnly ?? [])]}
                 {url}
                 values={form.values}
-                onedit={slugName && dataFields(fields).some((f) => f.name === slugName) ? () => reveal(slugName) : undefined}
+                {mode}
+                onedit={slugEditable ? () => reveal(slugName!) : undefined}
               />
               <Fields fields={columns.main.slice(titleAt)} path="" bind:value={form.values} />
             {:else}
@@ -330,7 +331,8 @@
             {/each}
             <PublishBox
               {mode}
-              label={inline}
+              label={global ? label.singular : inline}
+              {global}
               readOnly={!editable}
               {saving}
               disabled={blocked}
@@ -340,19 +342,7 @@
               mayTrash={!global && access?.delete === true}
               ontrash={trash}
             />
-            {#if docId || apiUrl}
-              <p class="footer">
-                {#if docId}
-                  <span class="id">{t("footer.id")} <span class="mono">{docId}</span></span>
-                  <button type="button" aria-label={t("footer.copyLabel")} onclick={copyId}>{t("footer.copy")}</button>
-                  <LiveRegion text={copied} />
-                {/if}
-                {#if apiUrl}
-                  <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- the API, not an admin route -->
-                  <a href={apiUrl} target="_blank" rel="noopener noreferrer">{t("footer.api")}</a>
-                {/if}
-              </p>
-            {/if}
+            {#if docId || apiUrl}<DocFooter id={docId} {apiUrl} />{/if}
           </div>
         </div>
       </form>
@@ -403,30 +393,6 @@
     .side {
       display: contents;
     }
-  }
-  .footer {
-    margin: 0;
-    padding: 0 0.25rem;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.25rem 0.75rem;
-    align-items: center;
-    font-size: 0.875rem;
-    color: var(--c-muted);
-  }
-  .footer button {
-    min-height: 1.5rem;
-    padding: 0 0.5rem;
-    font-size: 0.875rem;
-  }
-  /* The id on a line of its own, whole where the column allows; Copy and the link under it. */
-  .id {
-    flex-basis: 100%;
-  }
-  .mono {
-    font-family: var(--font-mono);
-    font-size: 0.8125rem;
-    overflow-wrap: anywhere;
   }
   .crumb {
     margin: 0 0 0.25rem;

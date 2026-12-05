@@ -1015,10 +1015,13 @@ pub fn shown_schema(
     shown.default_populate = None;
     // The links it makes already reach the caller, so a template naming only fields they
     // read says nothing new; the admin fills its permalink line from it.
+    // Judged on the stored fields they read, built-ins included with their own rules:
+    // `shown.data()` would add the built-ins back whatever a field declared over one says.
+    let readable_data = readable_schema(schema, caller);
     shown.url = schema
         .url
         .clone()
-        .filter(|u| shown.url_names_only_url_fields(u));
+        .filter(|u| readable_data.url_names_only_url_fields(u));
     shown.admin = schema.admin.clone().map(|mut a| {
         // Read in `root`, and still in what's shown, which drops virtuals that can't reach.
         let readable =
