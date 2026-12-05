@@ -4,7 +4,7 @@ import { expect, expectAccessible, signIn, test } from "./fixtures.ts";
 /** A collection of its own, hidden from the sidebar so the shell's tests don't see it, with
  * these documents in it (each published unless it's a draft). Returns its list's address. */
 async function notes(admin: APIRequestContext, docs: { title: string; draft?: boolean }[], schema: Record<string, unknown> = {}) {
-  const slug = `notes_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+  const slug = `notes_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
   const res = await admin.post("/api/admin/collections", {
     data: {
       slug,
