@@ -794,11 +794,13 @@ impl Storage {
     /// where its signed links point. Read from the config alone, so it's the same
     /// offline; local storage has none, as the page's own origin covers it.
     pub fn browser_origins(&self) -> Vec<String> {
+        // `open` ran `endpoint_url` on each endpoint, so it parses and is http(s).
         let origin = |raw: &str| {
             Url::parse(raw)
                 .ok()
                 .map(|u| u.origin().ascii_serialization())
         };
+        // The config's `public_url` is http(s) only (tachyon/src/config.rs), so no opaque "null".
         let mut out: Vec<String> = self
             .config
             .public_url

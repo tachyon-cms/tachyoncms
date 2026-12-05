@@ -1527,3 +1527,39 @@ fn s3_without_a_region_lists_us_east_1() {
     assert!(origins.contains(&"https://b.s3.us-east-1.amazonaws.com".to_owned()));
     assert!(origins.contains(&"https://s3.us-east-1.amazonaws.com".to_owned()));
 }
+
+#[test]
+fn storages_list_the_union_with_a_shared_origin_once() {
+    let vars = [("access_key_id", "id"), ("secret_access_key", "secret")];
+    let mut a = s3(None, Some("eu-west-2"));
+    a.public_url = Some("https://cdn.example.com/a/".parse().unwrap());
+    let mut b = StorageConfig::local(temp_root().to_path_buf());
+    b.public_url = Some("https://cdn.example.com/b/".parse().unwrap());
+    let all = tachyon_media::storage::Storages(
+        [("a", &a), ("b", &b)]
+            .into_iter()
+            .map(|(n, c)| (n.to_owned(), Arc::new(open(n, c, &vars).unwrap())))
+            .collect(),
+    );
+    assert_eq!(
+        all.browser_origins().into_iter().collect::<Vec<_>>(),
+        [
+            "https://b.s3.eu-west-2.amazonaws.com",
+            "https://cdn.example.com",
+            "https://s3.eu-west-2.amazonaws.com",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_path_style_endpoint_lists_its_origin_without_the_path() {
+    let azurite = "http://127.0.0.1:10000/devstoreaccount1";
+    let mut c = signing(azure(Some(azurite)));
+    if let Adapter::Azure { account, .. } = &mut c.adapter {
+        *account = "devstoreaccount1".into();
+    }
+    let s = open("az", &c, &[("access_key", AZURE_KEY)]).unwrap();
+    let get = s.presign_get("k", Duration::from_secs(60)).await.unwrap();
+    assert!(get.path().starts_with("/devstoreaccount1/"));
+    assert_eq!(s.browser_origins(), ["http://127.0.0.1:10000"]);
+}
