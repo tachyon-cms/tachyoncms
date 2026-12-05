@@ -2,6 +2,8 @@
 //! or the role defaults where a collection has no rule for an action, always narrowed by an
 //! API key's scopes. A join's schema `where` and the relationships inside rule filters are
 //! deliberately left unguarded: Admins write them, so they can't be used to probe.
+//! Likewise a write rule naming a field the caller can't read shows through a document's
+//! `update` answer, as it does through the update's own check before the body is read.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -9,7 +11,8 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Json;
-use axum::extract::{FromRequestParts, MatchedPath, RawPathParams, State};
+use axum::extract::rejection::PathRejection;
+use axum::extract::{FromRequestParts, MatchedPath, Path, RawPathParams, State};
 use axum::http::request::Parts;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
@@ -31,7 +34,9 @@ use uuid::Uuid;
 
 use crate::auth::authorize;
 use crate::auth::principal::Principal;
-use crate::auth::users::{account_answers, manages_users};
+use crate::auth::users::{account_answers, manages_users, self_or_admin};
+use crate::documents::{any_collection, collection, may_change, parse_id};
+use crate::globals::global;
 use crate::schemas::Schemas;
 use crate::{ApiError, AppState};
 
@@ -1157,6 +1162,32 @@ impl Access {
         Ok(false)
     }
 
+    /// Whether account `id` is the caller's own, as the account routes judge it.
+    fn is_own_account(&self, id: Uuid) -> bool {
+        self.principal.require().is_ok_and(|me| me.user_id == id)
+    }
+
+    /// Whether the caller may read account `id`'s profile, as `GET /api/users/{id}` lets
+    /// them: their own always, anyone's when they manage users and the read rule allows.
+    pub(crate) async fn sees_account(
+        &self,
+        pool: &PgPool,
+        users: &Collection,
+        id: Uuid,
+    ) -> Result<bool, ApiError> {
+        if self.is_own_account(id) {
+            return match documents::get(pool, users.id, id, DocCopy::Published).await {
+                Ok(_) => Ok(true),
+                Err(DbError::NotFound) => Ok(false),
+                Err(e) => Err(e.into()),
+            };
+        }
+        if self_or_admin(&self.principal, id).is_err() {
+            return Ok(false);
+        }
+        self.sees(pool, users, id).await
+    }
+
     /// The guard an update or delete of document `id` runs under: the read filter and the
     /// action's filter, both checked on the locked row. A document the caller can't read is
     /// a 404; one they can read but not change is a 403 (from the write, when it's a filter).
@@ -1394,14 +1425,13 @@ impl Access {
     }
 
     /// Refuses unless the caller may read the past versions of document `id` of `c`: its
-    /// `readVersions` and read rules, judged on the copy they may read (the draft where they
-    /// may read drafts, else what's published), and the creator for an own-only right, which
-    /// reaches no global. Refused and missing are both a 404 (W1-R14), as is a document in
-    /// the trash; a global, whose existence isn't secret, is refused with a 403 (Ruling
-    /// T5-5), even before it's saved when a rule limits the caller. Answers whether they may
-    /// also read the versions that were drafts, which takes `readDrafts` on the document too
-    /// (Ruling T5-3); where it doesn't, the published copy is judged as well, since only what
-    /// was published is shown.
+    /// `readVersions` and read rules, and the creator for an own-only right, which reaches
+    /// no global: judged on the draft together with every rule a read of the draft takes
+    /// (`readDrafts` and its owner, Ruling T5-3), and where the draft fails them, on the
+    /// published copy, since only what was published is then shown. Refused and missing are
+    /// both a 404 (W1-R14), as is a document in the trash; a global, whose existence isn't
+    /// secret, is refused with a 403 (Ruling T5-5), even before it's saved when a rule
+    /// limits the caller. Answers whether they may also read the versions that were drafts.
     pub(crate) async fn versions_of(
         &self,
         pool: &PgPool,
@@ -1410,7 +1440,6 @@ impl Access {
     ) -> Result<bool, ApiError> {
         let global = c.schema.kind == CollectionKind::Global;
         let (versions, read) = self.versions_rules(c)?;
-        let copy = versions.copy;
         // A rule could refuse even what isn't saved yet, so a global it limits is refused,
         // saved or not; only a global nothing limits can be missing, a 404.
         let limited = versions.filter.is_some();
@@ -1430,38 +1459,37 @@ impl Access {
             let one = HashMap::from([(c.id, versions.clone())]);
             Ok(!get_many_readable(pool, &[id], &one).await?.is_empty())
         };
-        if !found(&versions).await? {
-            return Err(refused().await);
+        // The draft's history takes every rule a read of the draft takes, `readDrafts` and
+        // its owner included: judged by fewer, a draft hidden from the caller would still
+        // tell them whether it passes the rest.
+        if let Some(d) = self.draft_readable(c, read) {
+            let draft = Readable {
+                filter: both(d.filter, versions.filter.clone()),
+                copy: DocCopy::Draft,
+                owner: versions.owner.or(d.owner),
+                otherwise: None,
+            };
+            if found(&draft).await? {
+                return Ok(true);
+            }
         }
-        // Without drafts, every version is of what was published; judged on the published
-        // copy, the caller may not read drafts.
-        if copy == DocCopy::Published {
-            return Ok(!c.schema.drafts());
-        }
-        // The draft was just found, so only a filter or an owner can still hide it. Not
-        // folded into the query above: each takes one readable per collection, and these
-        // two judge the same copy by different rules.
-        let drafts = match self.draft_readable(c, read) {
-            None => false,
-            Some(d) if d.filter.is_none() && d.owner.is_none() => true,
-            Some(d) => found(&d).await?,
-        };
-        // Without this draft's history they're shown what was published, so that copy must
-        // pass the same rules: one taken down, never published or failing them is hidden.
+        // Otherwise they're shown what was published, so that copy must pass the same
+        // rules: one taken down, never published or failing them is hidden. Without
+        // drafts, every version is of what was published.
         let published = Readable {
             copy: DocCopy::Published,
             ..versions
         };
-        if !drafts && !found(&published).await? {
-            return Err(refused().await);
+        if found(&published).await? {
+            return Ok(!c.schema.drafts());
         }
-        Ok(drafts)
+        Err(refused().await)
     }
 
     /// What reading the past versions of a document of `c` runs under, before any document
-    /// is looked at (see `versions_of`, which also judges the document): the copy they may
-    /// read under the read and `readVersions` rules, and the creator for an own-only right.
-    /// Also the read filter alone. Refusals are as `versions_of` gives them.
+    /// is looked at (see `versions_of`, which also judges the document and picks the copy):
+    /// the read and `readVersions` rules, and the creator for an own-only right. Also the
+    /// read filter alone. Refusals are as `versions_of` gives them.
     fn versions_rules(&self, c: &Collection) -> Result<(Readable, Option<Filter>), ApiError> {
         let slug = &c.schema.slug;
         self.scope(Action::ReadVersions, slug)?;
@@ -1485,15 +1513,10 @@ impl Access {
             true if global => return Err(refused()),
             true => Some(self.principal.identity().ok_or_else(refused)?.user_id),
         };
-        // Judged on the copy the caller may read: the draft only where they may read drafts
-        // at all, else what's published, so a never-published document stays hidden.
-        let copy = match self.draft_readable(c, read.clone()) {
-            Some(_) => DocCopy::Draft,
-            None => DocCopy::Published,
-        };
+        // `versions_of` sets the copy it judges; `history_answers` reads only the rules.
         let versions = Readable {
             filter,
-            copy,
+            copy: DocCopy::Published,
             owner,
             otherwise: None,
         };
@@ -1633,6 +1656,145 @@ impl Access {
     }
 }
 
+impl Access {
+    /// `/api/access`'s answers for `c`, without its fields.
+    fn answers(&self, c: &Collection) -> Value {
+        let mut a = if c.schema.slug == USERS {
+            let mut a = account_answers(&self.principal);
+            a["read"] = answer(&self.allows(Action::Read, c));
+            a
+        } else if c.schema.kind == CollectionKind::Global {
+            json!({
+                "read": answer(&self.allows(Action::Read, c)),
+                "update": self.write_answer(Action::UpdateGlobal, c),
+            })
+        } else {
+            json!({
+                "read": answer(&self.allows(Action::Read, c)),
+                "create": self.may_create(c),
+                "update": self.write_answer(Action::Update, c),
+                "delete": self.write_answer(Action::Delete, c),
+            })
+        };
+        if c.schema.slug != USERS {
+            self.history_answers(c, &mut a);
+        }
+        a
+    }
+
+    /// `a`, the answers for `c`, with its `fields`: none allowing more than `a` does. A
+    /// field is read in whichever copy the caller can read, so `readDrafts` opens it too.
+    fn with_fields(&self, c: &Collection, mut a: Value) -> Value {
+        let caller = self.caller();
+        let yes = |k: &str| a[k] != false && !a[k].is_null();
+        let gate = [
+            yes("read") || yes("readDrafts"),
+            yes("create"),
+            yes("update"),
+        ];
+        a["fields"] = field_map(c, &caller, gate);
+        if c.schema.slug == USERS && !self.manages_users() {
+            // What a rule trusts, editing their own profile won't change.
+            let fields = a["fields"].as_object_mut().expect("a map");
+            for name in crate::auth::users::rule_fields(self.schemas(), c, &caller) {
+                let Some(f) = fields.get_mut(&name) else {
+                    continue;
+                };
+                f["update"] = false.into();
+                if f.as_object()
+                    .is_some_and(|m| m.values().all(|v| v == false))
+                {
+                    fields.remove(&name);
+                }
+            }
+        }
+        a
+    }
+
+    /// `c`'s entry in `/api/access`, or `None` when every answer would be false.
+    fn entry(&self, c: &Collection) -> Option<Value> {
+        let a = self.answers(c);
+        (!none(&a)).then(|| self.with_fields(c, a))
+    }
+
+    /// `a`, the answers for `c`, with each `"conditional"` settled for document `id` by
+    /// the checks the routes themselves run, so the two can't disagree. `read` is settled
+    /// on the published copy, as a read without `draft` sees it; `readDrafts` on the draft.
+    async fn settle(
+        &self,
+        state: &AppState,
+        c: &Collection,
+        id: Uuid,
+        mut a: Value,
+    ) -> Result<Value, ApiError> {
+        let pool = &state.pool;
+        let global = c.schema.kind == CollectionKind::Global;
+        let keys: Vec<String> = a.as_object().expect("a map").keys().cloned().collect();
+        for k in keys {
+            if a[&k] != "conditional" {
+                continue;
+            }
+            let yes = match k.as_str() {
+                "read" => self
+                    .read_copy(pool, c, id, DocCopy::Published)
+                    .await?
+                    .is_some(),
+                "readDrafts" => self.read_copy(pool, c, id, DocCopy::Draft).await?.is_some(),
+                "readVersions" => passes(self.versions_of(pool, c, id).await)?,
+                "publish" => {
+                    self.scope(Action::Publish, &c.schema.slug).is_ok()
+                        && passes(self.publish_guard(pool, c, id).await)?
+                }
+                "update" if global => self.may_update_global(pool, c).await?,
+                // The account routes judge accounts, never the collection's write rules.
+                "update" if c.schema.slug == USERS => self_or_admin(&self.principal, id).is_ok(),
+                "update" => passes(may_change(state, self, Action::Update, c, id).await)?,
+                "delete" => passes(may_change(state, self, Action::Delete, c, id).await)?,
+                _ => unreachable!("no other answer is conditional"),
+            };
+            a[&k] = yes.into();
+        }
+        Ok(a)
+    }
+
+    /// Whether the caller may update global `c` as it's stored: `global_guard` judged on
+    /// the copy the update writes, as the update's lock judges it. One never saved has
+    /// nothing for a filter to match, so only a rule without one lets them save it.
+    async fn may_update_global(&self, pool: &PgPool, c: &Collection) -> Result<bool, ApiError> {
+        // Nobody created a global, so no role default limits its update to its creator.
+        debug_assert!(!self.own_only(Action::UpdateGlobal, c));
+        let guard = match self.global_guard(c) {
+            Ok(None) => return Ok(true),
+            Ok(Some(f)) => f,
+            Err(e) => return passes(Err::<(), _>(e)),
+        };
+        let may = Readable {
+            filter: Some(guard),
+            copy: self.write_copy(c)?,
+            owner: None,
+            otherwise: None,
+        };
+        let one = HashMap::from([(c.id, may)]);
+        Ok(!get_many_readable(pool, &[c.id], &one).await?.is_empty())
+    }
+}
+
+/// Whether every answer in `a` is false: nothing `/api/access` would list.
+fn none(a: &Value) -> bool {
+    a.as_object()
+        .is_some_and(|m| m.values().all(|v| v == false))
+}
+
+/// Whether a route's check let the caller through: a refusal is a no, anything else
+/// that went wrong is an error.
+fn passes<T>(r: Result<T, ApiError>) -> Result<bool, ApiError> {
+    match r {
+        Ok(_) => Ok(true),
+        Err(ApiError::Forbidden(_) | ApiError::NotFound | ApiError::Unauthorized(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// An answer for `/api/access`.
 fn answer(c: &Compiled) -> Value {
     match c {
@@ -1687,55 +1849,12 @@ pub(crate) async fn report(
 ) -> Result<Json<Value>, ApiError> {
     let schemas = authorize(&principal, Action::Schemas, "").is_ok();
     let users = manages_users(&principal);
-    let accounts = account_answers(&principal);
     let access = Access::new(&state, principal, Reach::EveryRule).await?;
-    let caller = access.caller();
     let (mut collections, mut globals) = (Map::new(), Map::new());
     let mut creates = false;
     for c in access.schemas().all().iter() {
-        let mut a = if c.schema.slug == USERS {
-            let mut a = accounts.clone();
-            a["read"] = answer(&access.allows(Action::Read, c));
-            a
-        } else if c.schema.kind == CollectionKind::Global {
-            json!({
-                "read": answer(&access.allows(Action::Read, c)),
-                "update": access.write_answer(Action::UpdateGlobal, c),
-            })
-        } else {
-            json!({
-                "read": answer(&access.allows(Action::Read, c)),
-                "create": access.may_create(c),
-                "update": access.write_answer(Action::Update, c),
-                "delete": access.write_answer(Action::Delete, c),
-            })
-        };
-        if c.schema.slug != USERS {
-            access.history_answers(c, &mut a);
-        }
-        if a.as_object()
-            .is_some_and(|m| m.values().all(|v| v == false))
-        {
-            continue;
-        }
-        let gate = ["read", "create", "update"].map(|k| a[k] != false && !a[k].is_null());
-        creates |= gate[1];
-        a["fields"] = field_map(c, &caller, gate);
-        if c.schema.slug == USERS && !users {
-            // What a rule trusts, editing their own profile won't change.
-            let fields = a["fields"].as_object_mut().expect("a map");
-            for name in crate::auth::users::rule_fields(access.schemas(), c, &caller) {
-                let Some(f) = fields.get_mut(&name) else {
-                    continue;
-                };
-                f["update"] = false.into();
-                if f.as_object()
-                    .is_some_and(|m| m.values().all(|v| v == false))
-                {
-                    fields.remove(&name);
-                }
-            }
-        }
+        let Some(a) = access.entry(c) else { continue };
+        creates |= a["create"] == true;
         match c.schema.kind {
             CollectionKind::Global => globals.insert(c.schema.slug.clone(), a),
             _ => collections.insert(c.schema.slug.clone(), a),
@@ -1751,6 +1870,62 @@ pub(crate) async fn report(
         body["allowIDOnCreate"] = state.allow_id_on_create.into();
     }
     Ok(Json(body))
+}
+
+/// `GET /api/{collection}/{id}/access`: `/api/access`'s entry for the collection, each
+/// `"conditional"` settled for this document, and its fields allowing no more than that.
+/// A document the caller can't read in either copy is a 404, as one that isn't there.
+pub(crate) async fn document_report(
+    State(state): State<AppState>,
+    access: Access,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
+    let users = slug == USERS;
+    let c = match users {
+        true => any_collection(&state, &slug)?,
+        false => collection(&state, &slug)?,
+    };
+    let id = parse_id(&id)?;
+    let seen = match users {
+        true => access.sees_account(&state.pool, &c, id).await?,
+        false => access.sees(&state.pool, &c, id).await?,
+    };
+    if !seen {
+        return Err(ApiError::NotFound);
+    }
+    // Writes judge the draft and fix the request as one on drafts; fixed first, so no
+    // answer settled before them has read it the other way.
+    if c.schema.drafts() {
+        access.write_copy(&c)?;
+    }
+    let mut a = access.answers(&c);
+    // `GET /api/users/{id}` reads your own profile whatever a key's scopes say.
+    if users && access.is_own_account(id) {
+        a["read"] = true.into();
+    }
+    let a = access.settle(&state, &c, id, a).await?;
+    Ok(Json(access.with_fields(&c, a)))
+}
+
+/// `GET /api/globals/{slug}/access`: `/api/access`'s entry for the global, each
+/// `"conditional"` settled against what's stored. A 404 where `/api/access` leaves it out.
+pub(crate) async fn global_report(
+    State(state): State<AppState>,
+    access: Access,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let c = global(&state, path)?;
+    let a = access.answers(&c);
+    if none(&a) {
+        return Err(ApiError::NotFound);
+    }
+    // As for a document: the update judges the draft, so drafts are fixed first.
+    if c.schema.drafts() {
+        access.write_copy(&c)?;
+    }
+    let a = access.settle(&state, &c, c.id, a).await?;
+    Ok(Json(access.with_fields(&c, a)))
 }
 
 #[cfg(test)]

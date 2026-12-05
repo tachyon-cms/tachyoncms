@@ -837,7 +837,7 @@ fn resolve(
                 ));
             }
             FieldKind::Group { fields } if !last => current = fields,
-            // ponytail: nothing inside rich text (nodes, links, block node fields) can be
+            // NOTE: nothing inside rich text (nodes, links, block node fields) can be
             // filtered or sorted in W1; a path into it is refused, not guessed at.
             FieldKind::RichText { .. } if !last => {
                 return Err(format!(

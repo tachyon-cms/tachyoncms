@@ -60,7 +60,7 @@ struct Plan {
     read: Readable,
 }
 
-// ponytail: the schema's `where` and `defaultSort` are parsed on every read; cache them on
+// NOTE: the schema's `where` and `defaultSort` are parsed on every read; cache them on
 // the collection if that shows up in a profile.
 fn plan(state: &AppState, access: &Access, j: &JoinField, req: &mut JoinRequest) -> Option<Plan> {
     let target = state
