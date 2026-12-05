@@ -24,7 +24,8 @@
 
 <style>
   .permalink {
-    margin: 0.5rem 0 0;
+    /* Clear of the next field's label, so the line reads as the title's, not the slug's. */
+    margin: 0.5rem 0 1.25rem;
     color: var(--c-muted);
     font-size: 0.875rem;
     overflow-wrap: anywhere;
@@ -35,6 +36,7 @@
   }
   button {
     min-height: 1.5rem;
+    margin-left: 0.25rem;
     padding: 0 0.5rem;
     font-size: 0.875rem;
   }

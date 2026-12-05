@@ -343,7 +343,7 @@
             {#if docId || apiUrl}
               <p class="footer">
                 {#if docId}
-                  <span>{t("footer.id")} <span class="mono">{docId}</span></span>
+                  <span class="id">{t("footer.id")} <span class="mono">{docId}</span></span>
                   <button type="button" aria-label={t("footer.copyLabel")} onclick={copyId}>{t("footer.copy")}</button>
                   <LiveRegion text={copied} />
                 {/if}
@@ -406,6 +406,7 @@
   }
   .footer {
     margin: 0;
+    padding: 0 0.25rem;
     display: flex;
     flex-wrap: wrap;
     gap: 0.25rem 0.75rem;
@@ -418,8 +419,13 @@
     padding: 0 0.5rem;
     font-size: 0.875rem;
   }
+  /* The id on a line of its own, whole where the column allows; Copy and the link under it. */
+  .id {
+    flex-basis: 100%;
+  }
   .mono {
     font-family: var(--font-mono);
+    font-size: 0.8125rem;
     overflow-wrap: anywhere;
   }
   .crumb {
