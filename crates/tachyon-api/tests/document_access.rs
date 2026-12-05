@@ -643,3 +643,103 @@ async fn accounts_are_settled_as_the_account_routes_judge_them(pool: PgPool) {
     let res = send(&admin, "PATCH", &format!("/api/users/{bob}"), Some(&patch)).await;
     assert_eq!(res.status, 200, "{}", res.json);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_reads_its_own_account_as_the_account_route_does(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ann = add_user(&pool, "ann@example.com", "editor")
+        .await
+        .to_string();
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let ann_app = signed_in(app, "ann@example.com").await;
+    let me = ok(&admin, "GET", "/api/auth/me", None).await;
+    let me = me.get("user").unwrap_or(&me)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let key = async |owner: &Router, scopes: Value| {
+        let made = ok(
+            owner,
+            "POST",
+            "/api/auth/keys",
+            Some(json!({"name": "k", "scopes": scopes})),
+        )
+        .await;
+        let visitor = tachyon_api::router(pool.clone()).await.unwrap();
+        with_key(visitor, made["key"].as_str().unwrap())
+    };
+    // A key the account routes don't serve: refused there, and nothing here.
+    for scopes in [
+        json!(["posts:write"]),
+        json!(["*:read"]),
+        json!(["users:read"]),
+    ] {
+        let k = key(&ann_app, scopes.clone()).await;
+        let get = send(&k, "GET", &format!("/api/users/{ann}"), None).await;
+        assert_eq!(get.status, 403, "{scopes}: {}", get.json);
+        let a = send(&k, "GET", &format!("/api/users/{ann}/access"), None).await;
+        common::assert_problem(&a, 404);
+    }
+    // One they serve reads its own account, fields and all.
+    let k = key(&admin, json!(["admin"])).await;
+    let get = send(&k, "GET", &format!("/api/users/{me}"), None).await;
+    assert_eq!(get.status, 200, "{}", get.json);
+    let a = answers(&k, "users", &me).await;
+    assert_eq!(a["read"], true, "{a}");
+    assert_eq!(a["update"], true, "{a}");
+    assert_eq!(a["fields"]["name"]["read"], true, "{a}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_draft_failing_read_versions_shows_only_what_was_published(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    collection(
+        &admin,
+        json!({"slug": "posts", "versions": {"drafts": {}, "maxVersions": 10},
+               "access": {"readVersions": {"title": {"not_equals": "hidden"}}},
+               "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let editor = app_as(&pool, "ed@example.com", "editor").await;
+    let d = id(&ok(&admin, "POST", "/api/posts", Some(json!({"title": "ok"}))).await);
+    ok(&admin, "POST", &format!("/api/posts/{d}/publish"), None).await;
+    let body = json!({"title": "hidden"});
+    ok(&admin, "PATCH", &format!("/api/posts/{d}"), Some(body)).await;
+    let all = ok(&admin, "GET", &format!("/api/posts/{d}/versions"), None).await;
+    let kinds = |v: &Value| -> Vec<String> {
+        v["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["kind"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let draft = all["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["kind"] == "draft")
+        .unwrap_or_else(|| panic!("a draft version: {all}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // The editor reads the draft, but it fails `readVersions`: only published history.
+    let a = answers(&editor, "posts", &d).await;
+    assert_eq!(a["readDrafts"], true, "{a}");
+    assert_eq!(a["readVersions"], true, "{a}");
+    let seen = ok(&editor, "GET", &format!("/api/posts/{d}/versions"), None).await;
+    assert!(!kinds(&seen).is_empty(), "{seen}");
+    assert!(kinds(&seen).iter().all(|k| k == "published"), "{seen}");
+    let get = send(
+        &editor,
+        "GET",
+        &format!("/api/posts/{d}/versions/{draft}"),
+        None,
+    )
+    .await;
+    common::assert_problem(&get, 404);
+    let restore = format!("/api/posts/{d}/versions/{draft}/restore");
+    let res = send(&editor, "POST", &restore, None).await;
+    assert!(!res.status.is_success(), "{}", res.json);
+}

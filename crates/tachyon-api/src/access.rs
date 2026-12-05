@@ -1162,6 +1162,11 @@ impl Access {
         Ok(false)
     }
 
+    /// Whether account `id` is the caller's own, as the account routes judge it.
+    fn is_own_account(&self, id: Uuid) -> bool {
+        self.principal.require().is_ok_and(|me| me.user_id == id)
+    }
+
     /// Whether the caller may read account `id`'s profile, as `GET /api/users/{id}` lets
     /// them: their own always, anyone's when they manage users and the read rule allows.
     pub(crate) async fn sees_account(
@@ -1170,8 +1175,7 @@ impl Access {
         users: &Collection,
         id: Uuid,
     ) -> Result<bool, ApiError> {
-        let own = self.principal.require().is_ok_and(|me| me.user_id == id);
-        if own {
+        if self.is_own_account(id) {
             return match documents::get(pool, users.id, id, DocCopy::Published).await {
                 Ok(_) => Ok(true),
                 Err(DbError::NotFound) => Ok(false),
@@ -1483,9 +1487,9 @@ impl Access {
     }
 
     /// What reading the past versions of a document of `c` runs under, before any document
-    /// is looked at (see `versions_of`, which also judges the document): the copy they may
-    /// read under the read and `readVersions` rules, and the creator for an own-only right.
-    /// Also the read filter alone. Refusals are as `versions_of` gives them.
+    /// is looked at (see `versions_of`, which also judges the document and picks the copy):
+    /// the read and `readVersions` rules, and the creator for an own-only right. Also the
+    /// read filter alone. Refusals are as `versions_of` gives them.
     fn versions_rules(&self, c: &Collection) -> Result<(Readable, Option<Filter>), ApiError> {
         let slug = &c.schema.slug;
         self.scope(Action::ReadVersions, slug)?;
@@ -1509,15 +1513,10 @@ impl Access {
             true if global => return Err(refused()),
             true => Some(self.principal.identity().ok_or_else(refused)?.user_id),
         };
-        // Judged on the copy the caller may read: the draft only where they may read drafts
-        // at all, else what's published, so a never-published document stays hidden.
-        let copy = match self.draft_readable(c, read.clone()) {
-            Some(_) => DocCopy::Draft,
-            None => DocCopy::Published,
-        };
+        // `versions_of` sets the copy it judges; `history_answers` reads only the rules.
         let versions = Readable {
             filter,
-            copy,
+            copy: DocCopy::Published,
             owner,
             otherwise: None,
         };
@@ -1900,7 +1899,12 @@ pub(crate) async fn document_report(
     if c.schema.drafts() {
         access.write_copy(&c)?;
     }
-    let a = access.settle(&state, &c, id, access.answers(&c)).await?;
+    let mut a = access.answers(&c);
+    // `GET /api/users/{id}` reads your own profile whatever a key's scopes say.
+    if users && access.is_own_account(id) {
+        a["read"] = true.into();
+    }
+    let a = access.settle(&state, &c, id, a).await?;
     Ok(Json(access.with_fields(&c, a)))
 }
 
