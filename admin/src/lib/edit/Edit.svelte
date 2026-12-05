@@ -315,7 +315,7 @@
   }
 
   // The stale dialog's question, while it's open.
-  let staleAsk = $state<{ labels: string[]; answer: (c: StaleChoice) => void; returnTo: HTMLElement | null; publishing: boolean }>();
+  let staleAsk = $state<{ changed: { theirs: string[]; both: string[] }; answer: (c: StaleChoice) => void; returnTo: HTMLElement | null; publishing: boolean }>();
   // What had focus when a box action began, before its buttons were disabled.
   let actionFocus: HTMLElement | null = null;
   /** Runs `act`; a stale answer (409 `stale`) reads the document again and retries silently when
@@ -329,7 +329,7 @@
         form,
         () => readDoc(target, drafts && can(slug, "readDrafts")),
         act,
-        (labels) => new Promise<StaleChoice>((answer) => (staleAsk = { labels, answer, returnTo: actionFocus, publishing })),
+        (changed) => new Promise<StaleChoice>((answer) => (staleAsk = { changed, answer, returnTo: actionFocus, publishing })),
       );
       if (got.outcome === "reloaded") reload(got.doc);
       // Kept: an autosave would only ask again every interval, so it waits for a save by hand.
@@ -392,7 +392,9 @@
   $effect(() => {
     // A role that may create but not update would see the form turn read-only once an autosave
     // made the document, mid-typing; it creates by hand, as without autosave.
-    const [f, ms, may] = [form, interval, editable && (mode !== "create" || can(slug, "update"))];
+    // Only an unconditional yes: "conditional" (an Author's own, a filter) is answered by the
+    // stored document, so Save draft makes it and its screen autosaves from then on.
+    const [f, ms, may] = [form, interval, editable && (mode !== "create" || session.access?.collections[slug]?.update === true)];
     if (!f || !ms || !may) return;
     const a = autosaver(f, ms, autosend);
     saver = a;
@@ -410,14 +412,14 @@
   });
 
   async function autosend() {
-    if (!form?.dirty || held || gone) return;
+    if (!form?.dirty || held || gone || leaving) return;
     auto = { kind: "saving" };
     try {
       const done = await serial(() =>
         withStale(async () => {
           // Queued behind another write, which may have saved it all, been answered "Keep
           // editing", or taken this screen away: then there's nothing for it to do.
-          if (!form?.dirty || held || gone) return false;
+          if (!form?.dirty || held || gone || leaving) return false;
           if (mode === "create") return await created();
           await saved(await saveForm(form, { slug, id, draft: drafts, global, autosave: true }));
           return true;
@@ -605,8 +607,11 @@
     saving = true;
     problem = undefined;
     try {
-      await serial(() => heldRequest("DELETE", `/api/${slug}/${encodeURIComponent(id)}`));
-      leaving = true;
+      // Set before the chain moves on, so an autosave queued behind it finds the screen leaving.
+      await serial(async () => {
+        await heldRequest("DELETE", `/api/${slug}/${encodeURIComponent(id)}`);
+        leaving = true;
+      });
       await goto(listHref(slug), { state: { trashed: { slug, id, title: heading } } });
     } catch (err) {
       problem = errorText(err);
@@ -752,7 +757,8 @@
       </form>
       {#if staleAsk}<StaleDialog
           label={inline}
-          fields={staleAsk.labels}
+          theirs={staleAsk.changed.theirs}
+          both={staleAsk.changed.both}
           publishing={staleAsk.publishing}
           returnTo={staleAsk.returnTo}
           onchoose={choose}

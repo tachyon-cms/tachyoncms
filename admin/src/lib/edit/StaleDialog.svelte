@@ -7,13 +7,17 @@
   // saved and nothing is lost, and the next save asks again.
   let {
     label,
-    fields,
+    theirs,
+    both,
     publishing = false,
     returnTo = null,
     onchoose,
   }: {
     label: string;
-    fields: string[];
+    /** Labels of the fields only they changed, which stay as theirs. */
+    theirs: string[];
+    /** Labels of the fields both changed, which saving makes this editor's. */
+    both: string[];
     /** The write was a publish, which ships their changes too. */
     publishing?: boolean;
     /** Where focus goes after: what had it when the write began, a button the write then
@@ -42,7 +46,8 @@
   });
 
   // "Slug and Summary": a sentence's list.
-  const named = $derived(new Intl.ListFormat("en", { type: "conjunction" }).format(fields));
+  const list = new Intl.ListFormat("en", { type: "conjunction" });
+  const fields = $derived([...both, ...theirs]);
 
   function reload() {
     if (confirm(t("stale.discard"))) onchoose("reload");
@@ -65,9 +70,13 @@
     <ul>
       {#each fields as f, i (i)}<li>{f}</li>{/each}
     </ul>
-    <!-- Save my changes sends only the fields changed here, so theirs stay. -->
-    <p class="note">{t("stale.theirsStay", { fields: named })}</p>
-    {#if publishing}<p class="note">{t("stale.publishIncludes", { fields: named })}</p>{/if}
+    <!-- Save my changes sends only the fields changed here: theirs elsewhere stay, and a field
+         both changed becomes mine. -->
+    {#if both.length}<p class="note">{t("stale.bothReplaced", { fields: list.format(both) })}</p>{/if}
+    {#if theirs.length}
+      <p class="note">{t("stale.theirsStay", { fields: list.format(theirs) })}</p>
+      {#if publishing}<p class="note">{t("stale.publishIncludes", { fields: list.format(theirs) })}</p>{/if}
+    {/if}
   {/if}
   <div class="actions">
     <button type="button" class="primary" onclick={() => onchoose("mine")}>{t("stale.mine")}</button>

@@ -518,10 +518,13 @@ test.describe("stale", { tag: "@cross" }, () => {
   }
   const title = async (api: APIRequestContext, id: string) => ((await (await api.get(`/api/pages/${id}`)).json()) as { title: string }).title;
 
-  test("a second context saves first → dialog; Save mine anyway", async ({ page, admin, newContext }) => {
+  test("a second context saves first → dialog; Save my changes", async ({ page, admin, newContext }) => {
     const doc = await savedElsewhere(page, admin, newContext);
     await expect(dialog(page)).toContainText("This page changed since you opened it, possibly in another tab or by a scheduled publish.");
     await expect(dialog(page).getByRole("listitem")).toHaveText(["Title"]);
+    // Both changed Title: mine replaces theirs, and the dialog says so.
+    await expect(dialog(page)).toContainText("Saving replaces their Title with yours.");
+    await expect(dialog(page)).not.toContainText("stay.");
     // The choice that loses nothing takes focus first.
     await expect(dialog(page).getByRole("button", { name: "Keep editing" })).toBeFocused();
     await expectAccessible(page);
@@ -681,6 +684,47 @@ test.describe("autosave on create", { tag: "@cross" }, () => {
     await page.getByRole("button", { name: "Save draft" }).click();
     await expect(page).toHaveURL(new RegExp(`/collections/${slug}/[0-9a-f-]{36}/$`));
     expect(posts).toHaveLength(1);
+  });
+
+  test("Move to Trash while an autosave comes due sends nothing after the DELETE", async ({ page, admin }) => {
+    const doc = await newArticle(admin);
+    await signIn(page, "editor");
+    await page.goto(doc.href);
+    await expect(statusLine(page)).toHaveText("Status: Draft");
+    const sent: string[] = [];
+    page.on("request", (r) => {
+      if (r.url().includes(`/api/articles/${doc.id}`) && ["PATCH", "DELETE"].includes(r.method())) sent.push(r.method());
+    });
+    let release = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    await page.route(`**/api/articles/${doc.id}`, async (route) => {
+      if (route.request().method() === "DELETE") await held;
+      await route.fallback();
+    });
+    await page.getByLabel("Title").fill(`${doc.title} going`);
+    await page.getByRole("button", { name: "Move to Trash" }).click();
+    await page.waitForTimeout(INTERVAL + 500);
+    release();
+    await expect(page).toHaveURL(/\/collections\/articles\/$/);
+    await page.waitForTimeout(INTERVAL);
+    expect(sent).toEqual(["DELETE"]);
+  });
+
+  test("an Author's new article is saved by hand first, then autosaves", async ({ page }) => {
+    // An Author's update is "conditional" (their own only), which only the stored document answers.
+    await signIn(page, "author");
+    await page.goto("/admin/collections/articles/new/");
+    const writes = articleWrites(page);
+    const name = uniqueTitle("Authored");
+    await page.getByLabel("Title").fill(name);
+    await page.waitForTimeout(INTERVAL + 1000);
+    expect(writes).toEqual([]);
+    await button(page, "Save draft").click();
+    await expect(page).toHaveURL(/\/admin\/collections\/articles\/[0-9a-f-]{36}\/$/);
+    const id = /articles\/([^/]+)\//.exec(page.url())![1];
+    await page.getByLabel("Title").fill(`${name} more`);
+    await expect(autosaved(page)).toBeVisible({ timeout: INTERVAL + 5000 });
+    expect(writes.filter((w) => w.startsWith("PATCH"))).toContain(`PATCH /api/articles/${id}?autosave=true`);
   });
 });
 

@@ -195,6 +195,7 @@
   "stale.changed": "Changed there:",
   "stale.mine": "Save my changes",
   "stale.theirsStay": "Their changes to {fields} stay.",
+  "stale.bothReplaced": "Saving replaces their {fields} with yours.",
   "stale.publishIncludes": "Publishing includes their changes to {fields}.",
   "stale.reload": "Reload the saved version",
   "stale.keep": "Keep editing",

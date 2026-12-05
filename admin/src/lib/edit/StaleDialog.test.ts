@@ -14,7 +14,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-const base = { label: "article", fields: ["Slug", "Summary"], onchoose: () => {} };
+const base = { label: "article", theirs: ["Slug", "Summary"], both: [] as string[], onchoose: () => {} };
 
 test("Save my changes says their changes stay", () => {
   render(StaleDialog, { props: base });
@@ -24,6 +24,20 @@ test("Save my changes says their changes stay", () => {
 });
 
 test("when the action was Publish, it says what publishing includes", () => {
-  render(StaleDialog, { props: { ...base, fields: ["Slug"], publishing: true } });
+  render(StaleDialog, { props: { ...base, theirs: ["Slug"], publishing: true } });
   expect(screen.getByText("Publishing includes their changes to Slug.")).toBeTruthy();
+});
+
+test("a field both changed is said to be replaced, not kept", () => {
+  render(StaleDialog, { props: { ...base, theirs: ["Slug"], both: ["Title"], publishing: true } });
+  expect(screen.getByText("Saving replaces their Title with yours.")).toBeTruthy();
+  expect(screen.getByText("Their changes to Slug stay.")).toBeTruthy();
+  expect(screen.getByText("Publishing includes their changes to Slug.")).toBeTruthy();
+  expect(screen.getAllByRole("listitem").map((li) => li.textContent)).toEqual(["Title", "Slug"]);
+});
+
+test("with only fields both changed, nothing is said to stay", () => {
+  render(StaleDialog, { props: { ...base, theirs: [], both: ["Title"], publishing: true } });
+  expect(screen.queryByText(/stay\.$/)).toBeNull();
+  expect(screen.queryByText(/^Publishing includes/)).toBeNull();
 });

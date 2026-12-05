@@ -35,7 +35,8 @@ test("stale with different values opens the dialog listing labels", async () => 
   const ask = vi.fn(async () => "keep" as const);
   const retry = vi.fn();
   const got = await onStale(form, async () => ({ id: ID, title: "Theirs", body: "x", updatedAt: T1 }), retry, ask);
-  expect(ask).toHaveBeenCalledWith(["Title"], expect.objectContaining({ title: "Theirs" }));
+  // Both changed Title: saving mine replaces theirs, which the dialog must say.
+  expect(ask).toHaveBeenCalledWith({ theirs: [], both: ["Title"] }, expect.objectContaining({ title: "Theirs" }));
   expect(got.outcome).toBe("kept");
   expect(retry).not.toHaveBeenCalled();
   // Kept: the typing stays, on the old time, so nothing overwrites theirs unseen.
@@ -54,4 +55,11 @@ test("reload hands back the stored document", async () => {
   const doc = { id: ID, title: "Theirs", body: "x", updatedAt: T1 };
   const got = await onStale(form, async () => doc, vi.fn(), async () => "reload");
   expect(got).toEqual({ outcome: "reloaded", doc });
+});
+
+test("fields only they changed are told apart from fields both changed", async () => {
+  const form = open();
+  const ask = vi.fn(async () => "keep" as const);
+  await onStale(form, async () => ({ id: ID, title: "Theirs", body: "y", updatedAt: T1 }), vi.fn(), ask);
+  expect(ask).toHaveBeenCalledWith({ theirs: ["Body"], both: ["Title"] }, expect.anything());
 });
