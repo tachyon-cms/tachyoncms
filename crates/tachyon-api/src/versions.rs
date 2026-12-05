@@ -22,7 +22,7 @@ use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Document, FileChange, Prepared};
-use tachyon_db::{files, versions};
+use tachyon_db::{files, jobs, versions};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -38,6 +38,7 @@ use crate::populate::{
     LinkTargets, Sent, check_links, filtered_links, link_ids, link_targets, prepare,
     published_links, vouched_links,
 };
+use crate::schedule::{PUBLISH, UNPUBLISH, dedupe_key};
 use crate::uploads::{file_writes, keep_server_set};
 use crate::{ApiError, AppState};
 
@@ -177,7 +178,10 @@ async fn publish_doc(
     let locked = lock(&mut tx, &d, &guard).await?;
     let body = body?;
     if let Some(p) = judged(&mut tx, access, &d, &body, &locked).await? {
-        tx.rollback().await.map_err(DbError::from)?;
+        // Nothing to write, but what's live is what they meant: a scheduled publish of an
+        // older snapshot would replace it.
+        jobs::cancel(&mut tx, &dedupe_key(PUBLISH, d.id)).await?;
+        tx.commit().await.map_err(DbError::from)?;
         return answer(state, access, &d, &p, DocCopy::Published).await;
     }
     let draft = &locked.0;
@@ -278,7 +282,8 @@ fn validated(
         .map_err(|e| access.hide(c, e, Some(draft)))
 }
 
-/// Writes `prepared` as the published copy of `d`.
+/// Writes `prepared` as the published copy of `d`, and cancels a scheduled publish, which
+/// would put back an older snapshot. A scheduled unpublish stays: it's when this expires.
 async fn published(
     tx: &mut sqlx::PgConnection,
     access: &Access,
@@ -286,9 +291,11 @@ async fn published(
     prepared: &Prepared,
 ) -> Result<Document, ApiError> {
     let c = &d.c;
-    documents::publish_in(tx, c, d.id, Some(prepared), access.user_id())
+    let doc = documents::publish_in(tx, c, d.id, Some(prepared), access.user_id())
         .await
-        .map_err(|e| access.hide(c, unique_error(c, e.into()), None))
+        .map_err(|e| access.hide(c, unique_error(c, e.into()), None))?;
+    jobs::cancel(tx, &dedupe_key(PUBLISH, d.id)).await?;
+    Ok(doc)
 }
 
 /// The paths under `prefix` whose change publishing would ship, each with whether `only`
@@ -651,6 +658,10 @@ async fn unpublish_doc(
     )
     .await?;
     let doc = documents::unpublish_in(&mut tx, c, d.id, access.user_id()).await?;
+    // A scheduled publish would undo this, and a scheduled unpublish has nothing left to do.
+    for kind in [PUBLISH, UNPUBLISH] {
+        jobs::cancel(&mut tx, &dedupe_key(kind, d.id)).await?;
+    }
     tx.commit().await.map_err(DbError::from)?;
     answer(state, access, &d, &doc, copy).await
 }
