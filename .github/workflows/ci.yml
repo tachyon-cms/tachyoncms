@@ -207,3 +207,39 @@ jobs:
           name: playwright-report
           path: packages/test-results
           retention-days: 7
+
+  # The admin app in admin/: lint, types, unit tests, the build, then the binary that embeds it.
+  admin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: admin/.nvmrc
+          cache: npm
+          cache-dependency-path: admin/package-lock.json
+      - run: npm ci
+        working-directory: admin
+      - run: npm run lint
+        working-directory: admin
+      - run: npm run check
+        working-directory: admin
+      - run: npm test
+        working-directory: admin
+      - run: npm run build
+        working-directory: admin
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # rav1d, the AVIF decoder, assembles its x86 kernels with nasm.
+      - run: sudo apt-get update && sudo apt-get install -y nasm
+      - run: cargo build -p tachyon
+      # The gated index test only checks anything when the build above is there.
+      - run: cargo test -p tachyon-api --lib "admin::"
+      - name: The binary knows it embeds the admin
+        run: |
+          ./target/debug/tachyon --version | sed -n 2p | grep -Fx "admin: built"
