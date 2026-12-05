@@ -302,13 +302,7 @@ async fn authors_edit_only_their_own_with_a_read_rule(pool: PgPool) {
     let visible = visible.json["id"].as_str().unwrap();
     let visible_uri = format!("/api/posts/{visible}");
 
-    let hidden = send(
-        &admin,
-        "POST",
-        "/api/posts",
-        Some(r#"{"title": "hidden"}"#),
-    )
-    .await;
+    let hidden = send(&admin, "POST", "/api/posts", Some(r#"{"title": "hidden"}"#)).await;
     assert_eq!(hidden.status, 201, "{}", hidden.json);
     let hidden = hidden.json["id"].as_str().unwrap();
     let hidden_uri = format!("/api/posts/{hidden}");
@@ -350,25 +344,13 @@ async fn authors_edit_only_their_own_with_a_read_rule(pool: PgPool) {
     let read = send(&bob, "GET", &hidden_uri, None).await;
     assert_problem(&read, 404);
 
-    let refused = send(
-        &bob,
-        "PATCH",
-        &hidden_uri,
-        Some(r#"{"title": "changed"}"#),
-    )
-    .await;
+    let refused = send(&bob, "PATCH", &hidden_uri, Some(r#"{"title": "changed"}"#)).await;
     assert_problem(&refused, 404);
     assert!(refused.json.get("detail").is_none());
 
     // A missing document gives the same kind of refusal.
     let missing_uri = format!("/api/posts/{}", uuid::Uuid::new_v4());
-    let missing = send(
-        &bob,
-        "PATCH",
-        &missing_uri,
-        Some(r#"{"title": "changed"}"#),
-    )
-    .await;
+    let missing = send(&bob, "PATCH", &missing_uri, Some(r#"{"title": "changed"}"#)).await;
     assert_problem(&missing, 404);
 
     let without_request_id = |res: &common::Res| {
@@ -376,10 +358,7 @@ async fn authors_edit_only_their_own_with_a_read_rule(pool: PgPool) {
         body.as_object_mut().unwrap().remove("requestId");
         body
     };
-    assert_eq!(
-        without_request_id(&refused),
-        without_request_id(&missing)
-    );
+    assert_eq!(without_request_id(&refused), without_request_id(&missing));
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -425,13 +404,7 @@ async fn other_update_rules_keep_the_generic_refusal(pool: PgPool) {
     assert_eq!(read.status, 200, "{}", read.json);
 
     // The explicit update rule must keep its generic refusal.
-    let refused = send(
-        &author,
-        "PATCH",
-        &uri,
-        Some(r#"{"title": "changed"}"#),
-    )
-    .await;
+    let refused = send(&author, "PATCH", &uri, Some(r#"{"title": "changed"}"#)).await;
     assert_problem(&refused, 403);
     assert_eq!(
         refused.json["detail"],
