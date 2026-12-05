@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import { encodeQuery } from "#lib/api/where.ts";
 import type { Schema } from "#lib/session.svelte.ts";
-import { folderWhere, limited, subfolderWhere, unroll } from "./folders.ts";
+import { folderWhere, limited, newOnes, subfolderWhere, unroll } from "./folders.ts";
 import { forSchema, listQuery, listState, type ListState } from "./query.ts";
 
 const id = "0193a5b2-7c1d-7000-8000-000000000001";
@@ -66,4 +66,11 @@ test("unroll: the populated parents root first, and where to carry on", () => {
   // Deeper than the populate depth, or a parent the caller can't read: an ID.
   expect(unroll({ id: "c", name: "Cakes", folder: "r" })).toEqual({ trail: [{ id: "c", name: "Cakes" }], next: "r" });
   expect(unroll({ id: "c", name: "Cakes" })).toEqual({ trail: [{ id: "c", name: "Cakes" }], next: undefined });
+});
+
+test("newOnes drops folders already listed, so a page read twice appends nothing", () => {
+  const a = { id: "a", name: "A" };
+  const b = { id: "b", name: "B" };
+  expect(newOnes([a], [a, b])).toEqual([b]);
+  expect(newOnes([a, b], [a, b])).toEqual([]);
 });

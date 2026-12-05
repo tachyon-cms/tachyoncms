@@ -8,7 +8,7 @@
   import Cell from "#lib/list/Cell.svelte";
   import { BUILT_INS, columnsFor, fieldOf, sortable } from "#lib/list/columns.ts";
   import Folders from "#lib/list/Folders.svelte";
-  import { FOLDERS, folderWhere, limited, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
+  import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
   import { foldersOn, forSchema, searches, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
   import { adminHref, listHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
@@ -98,6 +98,8 @@
   const shown = $derived(wantFolders && subs?.at === folderKey ? subs.folders : []);
   const moreFolders = $derived(shown.length && subs ? subs.total - shown.length : 0);
   let folderCtl: AbortController | undefined;
+  // "Show more" on its way, so a second click doesn't read the same page again.
+  let loadingMore = $state(false);
   // Where the list went from an address naming a folder that isn't there, or that the
   // caller can't read; the notice stays only while the list stays there.
   let missing = $state<string>();
@@ -157,18 +159,26 @@
       signal: ctl.signal,
     })
       .then((a) => {
-        const fresh: Sub[] = a.docs.map((f) => ({ id: f.id, name: f.name }));
+        loadingMore = false;
+        let fresh: Sub[] = a.docs.map((f) => ({ id: f.id, name: f.name }));
         if (p === 1 || subs?.at !== at) subs = { at, folders: fresh, total: a.totalDocs, page: p };
-        else subs = { ...subs, folders: [...subs.folders, ...fresh], total: a.totalDocs, page: p };
+        else {
+          // Folders made or removed meanwhile shift the pages, so one can come round again.
+          fresh = newOnes(subs.folders, fresh);
+          subs = { ...subs, folders: [...subs.folders, ...fresh], total: a.totalDocs, page: p };
+        }
         // The rows show at once; their counts fill in after.
-        const added = subs.folders.slice(-fresh.length);
+        const added = subs.folders.slice(subs.folders.length - fresh.length);
         return limited(added, 6, async (f) => {
           const where = tab ? { and: [folderWhere(f.id), { _status: { equals: tab } }] } : folderWhere(f.id);
           const [docs, folders] = await Promise.all([total(`/api/${from}`, where, draft), total(`/api/${FOLDERS}`, subfolderWhere(from, f.id))]);
           f.count = docs + folders;
         });
       })
-      .catch(fail);
+      .catch((e: unknown) => {
+        loadingMore = false;
+        fail(e);
+      });
   }
 
   $effect(() => {
@@ -182,7 +192,9 @@
   });
 
   function moreOfThem() {
-    if (subs && folderCtl && !folderCtl.signal.aborted) loadFolders(subs.at, subs.page + 1, folderCtl);
+    if (!subs || !folderCtl || folderCtl.signal.aborted || loadingMore) return;
+    loadingMore = true;
+    loadFolders(subs.at, subs.page + 1, folderCtl);
   }
 
   // The tabs count the whole collection, as WordPress's do, not what the search finds.
@@ -294,7 +306,10 @@
     </div>
 
     <!-- Says how many there are after a search, a tab or a page change, as focus stays put. -->
-    <p class="vh" role="status">{rows ? t("list.items", { count: rows.totalDocs }) : ""}</p>
+    <p class="vh" role="status">
+      {rows ? t("list.items", { count: rows.totalDocs }) : ""}
+      {browsing && searching ? t("list.folders.searchingAll") : ""}
+    </p>
     {#if browsing}
       <Folders
         {slug}
@@ -312,7 +327,8 @@
         onerror={fail}
       />
     {/if}
-    {#if browsing && searching}<p class="note">{t("list.folders.searchingAll")}</p>{/if}
+    <!-- Announced through the status line above; this is the one people see. -->
+    {#if browsing && searching}<p class="note" aria-hidden="true">{t("list.folders.searchingAll")}</p>{/if}
     {#if missing === page.url.pathname + page.url.search}<Banner tone="info" text={t("list.folders.missing")} />{/if}
     {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
     {#if trashed?.slug === slug}
@@ -346,7 +362,7 @@
         {#snippet row(r: Doc | Sub)}
           {#if r === MORE}
             <td colspan={columns.length}>
-              <button type="button" class="link more" onclick={moreOfThem}>{t("list.folders.more", { count: moreFolders })}</button>
+              <button type="button" class="link more" disabled={loadingMore} onclick={moreOfThem}>{t("list.folders.more", { count: moreFolders })}</button>
             </td>
           {:else if shown.includes(r as Sub)}
             {@const f = r as Sub}

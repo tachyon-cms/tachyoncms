@@ -55,6 +55,12 @@ export async function trailTo(id: string, signal: AbortSignal): Promise<{ crumbs
   return { crumbs: out, cut };
 }
 
+/** The folders of `fresh` not already in `had`, by ID. */
+export const newOnes = <T extends { id: string }>(had: T[], fresh: T[]): T[] => {
+  const seen = new Set(had.map((f) => f.id));
+  return fresh.filter((f) => !seen.has(f.id));
+};
+
 /** `fn` over `items`, at most `n` at a time, the results in order. */
 export async function limited<T, R>(items: T[], n: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const out: R[] = [];

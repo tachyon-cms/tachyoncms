@@ -268,13 +268,16 @@ test.describe("the list", { tag: "@cross" }, () => {
     await page.getByRole("searchbox").fill("Loose");
     await page.getByRole("button", { name: "Search", exact: true }).click();
     await expect(titles(page)).toHaveText(["Loose"]);
-    await expect(page.getByText("Searching all folders.")).toBeVisible();
+    await expect(page.locator(".note")).toHaveText("Searching all folders.");
+    // Said once by the status line, too.
+    await expect(page.getByRole("status").filter({ hasText: "Searching all folders." })).toBeAttached();
     await expect(page.locator("tbody .folder")).toHaveCount(0);
     await expectAccessible(page);
     await page.getByRole("searchbox").fill("");
     await page.getByRole("button", { name: "Search", exact: true }).click();
     await expect(titles(page)).toHaveText(["Boxed draft", "Boxed live"]);
-    await expect(page.getByText("Searching all folders.")).toHaveCount(0);
+    await expect(page.locator(".note")).toHaveCount(0);
+    await expect(page.getByRole("status").filter({ hasText: "Searching all folders." })).toHaveCount(0);
   });
 
   test("paging and sorting don't read the folders again; past 100 folders, Show more", async ({ page, admin }) => {
@@ -319,8 +322,13 @@ test.describe("the list", { tag: "@cross" }, () => {
     await loaded(100);
     expect(reads).toHaveLength(201);
 
-    await page.getByRole("button", { name: "Show 1 more folder" }).click();
+    // A double click reads the next page once, and appends it once.
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.getByRole("button", { name: "Show 1 more folder" }).dblclick();
     await loaded(101);
+    expect(reads.filter((u) => u.includes("sort=name"))).toHaveLength(2);
+    expect(errors).toEqual([]);
     await expect(page.locator("tbody .folder").last()).toHaveText("F101");
     await expect(page.getByRole("button", { name: /more folder/ })).toHaveCount(0);
   });
