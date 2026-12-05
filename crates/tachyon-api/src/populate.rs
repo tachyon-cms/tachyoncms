@@ -503,7 +503,17 @@ pub(crate) async fn filtered_links_with(
             let lookup = |slug: &str| state.schemas.lookup(slug);
             parse_filter_with(t.schema.data(), &Value::Object(g.filter), &lookup)
                 .ok()
-                .filter(|f| check_status(f, &t.schema).is_ok())
+                .filter(|f| match check_status(f, &t.schema) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        let field = g.links.first().map_or("", |(at, _)| at.as_str());
+                        tracing::warn!(
+                            "{}.{field}'s filterOptions matches nothing: {e}",
+                            c.schema.slug
+                        );
+                        false
+                    }
+                })
         });
         let matched = match filter {
             Some(f) => {

@@ -1439,7 +1439,14 @@ async fn unfit(
         // (naming a field the change adds to a renamed target) matches nothing.
         let parsed = parse_filter_with(fields, &Value::Object(filter), &reach)
             .ok()
-            .filter(|f| check_status(f, &target).is_ok());
+            .filter(|f| match check_status(f, &target) {
+                Ok(()) => true,
+                Err(e) => {
+                    let field = links.first().map_or("", |(_, r)| r.field.as_str());
+                    tracing::warn!("the filterOptions of `{field}` matches nothing: {e}");
+                    false
+                }
+            });
         let read = HashMap::from([(*id, Readable::published(None))]);
         let ids: Vec<Uuid> = links.iter().map(|(_, r)| r.id).collect();
         let found = |docs: Vec<(Uuid, crate::documents::Document)>| -> HashSet<Uuid> {

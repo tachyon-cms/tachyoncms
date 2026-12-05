@@ -768,6 +768,8 @@ pub fn check_upload_referrers<'a>(
     if referrers.is_empty() {
         return Ok(());
     }
+    // Collections come in no set order; the message shouldn't change with it.
+    referrers.sort_unstable();
     Err(SchemaError::Referenced(format!(
         "{} can't stop holding files while these upload fields point at it: {}; change them first",
         changed.slug,
@@ -804,6 +806,8 @@ pub fn check_status_referrers<'a>(
     if referrers.is_empty() {
         return Ok(());
     }
+    // Collections come in no set order; the message shouldn't change with it.
+    referrers.sort_unstable();
     Err(SchemaError::InvalidChange(format!(
         "{slug} can't turn drafts off while these filters use `_status` on it: {}; change them first",
         referrers.join(", ")
@@ -5871,6 +5875,37 @@ mod tests {
         );
         assert_eq!(check_status_referrers(&off, [&plain]), Ok(()));
         assert_eq!(check_status_referrers(&on, [&categories, &picks]), Ok(()));
+    }
+
+    #[test]
+    fn referrers_are_named_in_order_whatever_order_they_come_in() {
+        let media = schema(json!({"slug": "media", "fields": []}));
+        let cover = |slug: &str| {
+            schema(json!({"slug": slug, "fields": [
+                {"name": "cover", "type": "upload", "relationTo": "media"}
+            ]}))
+        };
+        let (a, b) = (cover("apples"), cover("pears"));
+        assert_eq!(
+            check_upload_referrers(&media, [&b, &a]),
+            Err(SchemaError::Referenced(
+                "media can't stop holding files while these upload fields point at it: apples.cover, pears.cover; change them first".into()
+            ))
+        );
+        let posts = schema(json!({"slug": "posts", "fields": []}));
+        let pick = |slug: &str| {
+            schema(json!({"slug": slug, "fields": [
+                {"name": "post", "type": "relationship", "relationTo": "posts",
+                 "filterOptions": {"_status": {"equals": "published"}}}
+            ]}))
+        };
+        let (a, b) = (pick("apples"), pick("pears"));
+        assert_eq!(
+            check_status_referrers(&posts, [&b, &a]),
+            Err(SchemaError::InvalidChange(
+                "posts can't turn drafts off while these filters use `_status` on it: apples.post, pears.post; change them first".into()
+            ))
+        );
     }
 
     #[test]

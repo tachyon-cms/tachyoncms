@@ -82,7 +82,13 @@ fn plan(state: &AppState, access: &Access, j: &JoinField, req: &mut JoinRequest)
                     .ok()
                     // Refused at save; one stored another way, or whose target has since
                     // dropped drafts, joins nothing.
-                    .filter(|f| check_status(f, &target.schema).is_ok())?
+                    .filter(|f| match check_status(f, &target.schema) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            tracing::warn!("the join `{}` joins nothing: {e}", j.path);
+                            false
+                        }
+                    })?
                     .unguarded(),
             )
         }

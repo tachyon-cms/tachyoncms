@@ -590,7 +590,6 @@ async fn drafts_stay_on_while_a_filter_uses_status(pool: PgPool) {
     for schema in [
         json!({"slug": "categories", "fields": []}),
         posts(true),
-        categories(&status),
         picks(&status),
     ] {
         let res = send(
@@ -600,22 +599,10 @@ async fn drafts_stay_on_while_a_filter_uses_status(pool: PgPool) {
             Some(&schema.to_string()),
         )
         .await;
-        if res.status == 409 || res.status == 400 {
-            // `categories` exists already: replace it.
-            let slug = schema["slug"].as_str().unwrap().to_owned();
-            let body = json!({"schema": schema, "confirm": true}).to_string();
-            let res = send(
-                &app,
-                "PUT",
-                &format!("/api/admin/collections/{slug}"),
-                Some(&body),
-            )
-            .await;
-            assert_eq!(res.status, 200, "{}", res.json);
-        } else {
-            assert_eq!(res.status, 201, "{}", res.json);
-        }
+        assert_eq!(res.status, 201, "{}", res.json);
     }
+    let res = put("categories", categories(&status)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
 
     let refused = |referrers: &str| {
         format!(
