@@ -3,7 +3,8 @@ import { expect, expectAccessible, type Role, signIn, test, uniqueTitle } from "
 
 /** A field's control by its label, "(required)" or not. */
 const field = (page: Page, name: string) => page.getByLabel(new RegExp(`^${name}(\\s\\(required\\))?$`));
-const save = (page: Page) => page.getByRole("button", { name: "Save" });
+// Create on a new document, Save on a stored one.
+const save = (page: Page) => page.getByRole("button", { name: /^(Save|Create)$/ });
 const tab = (page: Page, name: string | RegExp) => page.getByRole("tab", { name });
 const details = (page: Page) => page.getByRole("button", { name: "Details" });
 const summary = (page: Page) => page.locator(".summary");
@@ -85,13 +86,16 @@ test.describe("layout, conditions and errors", { tag: "@cross" }, () => {
     await expect(summary(page).getByRole("link")).toHaveCount(0);
   });
 
-  test("sidebar-positioned fields sit in the right column, save and reload", async ({ page }) => {
+  test("sidebar-positioned fields sit under the publish box, save and reload", async ({ page }) => {
     await signIn(page, "admin");
     await page.goto("/admin/collections/layouts/new/");
     const side = page.locator(".side").getByLabel("Side");
     await expect(side).toBeVisible();
-    // Beside the other fields, not under them.
-    const [box, title] = [await side.boundingBox(), await field(page, "Title").boundingBox()];
+    // Under the publish box, beside the other fields.
+    const publish = page.getByRole("group", { name: "Publish" });
+    const [box, under, title] = [await publish.boundingBox(), await side.boundingBox(), await field(page, "Title").boundingBox()];
+    expect(under!.y).toBeGreaterThan(box!.y + box!.height);
+    expect(under!.x).toBeGreaterThanOrEqual(box!.x);
     expect(box!.x).toBeGreaterThan(title!.x + title!.width);
     await field(page, "Title").fill(uniqueTitle("Side"));
     await field(page, "Needed").fill("yes");

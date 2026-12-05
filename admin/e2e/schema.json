@@ -23,6 +23,7 @@
   {
     "slug": "library",
     "labels": { "singular": "File", "plural": "Library" },
+    "url": "/media/{filename}",
     "folders": true,
     "upload": {
       "mimeTypes": ["image/*", "application/pdf"],
@@ -171,6 +172,7 @@
   {
     "slug": "events",
     "labels": { "singular": "Event", "plural": "Events" },
+    "admin": { "hideAPIURL": true },
     "fields": [{ "name": "title", "type": "text", "required": true }]
   },
   {
