@@ -2,6 +2,8 @@
 //! or the role defaults where a collection has no rule for an action, always narrowed by an
 //! API key's scopes. A join's schema `where` and the relationships inside rule filters are
 //! deliberately left unguarded: Admins write them, so they can't be used to probe.
+//! Likewise a write rule naming a field the caller can't read shows through a document's
+//! `update` answer, as it does through the update's own check before the body is read.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -32,8 +34,8 @@ use uuid::Uuid;
 
 use crate::auth::authorize;
 use crate::auth::principal::Principal;
-use crate::auth::users::{account_answers, manages_users};
-use crate::documents::{collection, may_change, parse_id};
+use crate::auth::users::{account_answers, manages_users, self_or_admin};
+use crate::documents::{any_collection, collection, may_change, parse_id};
 use crate::globals::global;
 use crate::schemas::Schemas;
 use crate::{ApiError, AppState};
@@ -1160,6 +1162,28 @@ impl Access {
         Ok(false)
     }
 
+    /// Whether the caller may read account `id`'s profile, as `GET /api/users/{id}` lets
+    /// them: their own always, anyone's when they manage users and the read rule allows.
+    pub(crate) async fn sees_account(
+        &self,
+        pool: &PgPool,
+        users: &Collection,
+        id: Uuid,
+    ) -> Result<bool, ApiError> {
+        let own = self.principal.require().is_ok_and(|me| me.user_id == id);
+        if own {
+            return match documents::get(pool, users.id, id, DocCopy::Published).await {
+                Ok(_) => Ok(true),
+                Err(DbError::NotFound) => Ok(false),
+                Err(e) => Err(e.into()),
+            };
+        }
+        if self_or_admin(&self.principal, id).is_err() {
+            return Ok(false);
+        }
+        self.sees(pool, users, id).await
+    }
+
     /// The guard an update or delete of document `id` runs under: the read filter and the
     /// action's filter, both checked on the locked row. A document the caller can't read is
     /// a 404; one they can read but not change is a 403 (from the write, when it's a filter).
@@ -1397,14 +1421,13 @@ impl Access {
     }
 
     /// Refuses unless the caller may read the past versions of document `id` of `c`: its
-    /// `readVersions` and read rules, judged on the copy they may read (the draft where they
-    /// may read drafts, else what's published), and the creator for an own-only right, which
-    /// reaches no global. Refused and missing are both a 404 (W1-R14), as is a document in
-    /// the trash; a global, whose existence isn't secret, is refused with a 403 (Ruling
-    /// T5-5), even before it's saved when a rule limits the caller. Answers whether they may
-    /// also read the versions that were drafts, which takes `readDrafts` on the document too
-    /// (Ruling T5-3); where it doesn't, the published copy is judged as well, since only what
-    /// was published is shown.
+    /// `readVersions` and read rules, and the creator for an own-only right, which reaches
+    /// no global: judged on the draft together with every rule a read of the draft takes
+    /// (`readDrafts` and its owner, Ruling T5-3), and where the draft fails them, on the
+    /// published copy, since only what was published is then shown. Refused and missing are
+    /// both a 404 (W1-R14), as is a document in the trash; a global, whose existence isn't
+    /// secret, is refused with a 403 (Ruling T5-5), even before it's saved when a rule
+    /// limits the caller. Answers whether they may also read the versions that were drafts.
     pub(crate) async fn versions_of(
         &self,
         pool: &PgPool,
@@ -1413,7 +1436,6 @@ impl Access {
     ) -> Result<bool, ApiError> {
         let global = c.schema.kind == CollectionKind::Global;
         let (versions, read) = self.versions_rules(c)?;
-        let copy = versions.copy;
         // A rule could refuse even what isn't saved yet, so a global it limits is refused,
         // saved or not; only a global nothing limits can be missing, a 404.
         let limited = versions.filter.is_some();
@@ -1433,32 +1455,31 @@ impl Access {
             let one = HashMap::from([(c.id, versions.clone())]);
             Ok(!get_many_readable(pool, &[id], &one).await?.is_empty())
         };
-        if !found(&versions).await? {
-            return Err(refused().await);
+        // The draft's history takes every rule a read of the draft takes, `readDrafts` and
+        // its owner included: judged by fewer, a draft hidden from the caller would still
+        // tell them whether it passes the rest.
+        if let Some(d) = self.draft_readable(c, read) {
+            let draft = Readable {
+                filter: both(d.filter, versions.filter.clone()),
+                copy: DocCopy::Draft,
+                owner: versions.owner.or(d.owner),
+                otherwise: None,
+            };
+            if found(&draft).await? {
+                return Ok(true);
+            }
         }
-        // Without drafts, every version is of what was published; judged on the published
-        // copy, the caller may not read drafts.
-        if copy == DocCopy::Published {
-            return Ok(!c.schema.drafts());
-        }
-        // The draft was just found, so only a filter or an owner can still hide it. Not
-        // folded into the query above: each takes one readable per collection, and these
-        // two judge the same copy by different rules.
-        let drafts = match self.draft_readable(c, read) {
-            None => false,
-            Some(d) if d.filter.is_none() && d.owner.is_none() => true,
-            Some(d) => found(&d).await?,
-        };
-        // Without this draft's history they're shown what was published, so that copy must
-        // pass the same rules: one taken down, never published or failing them is hidden.
+        // Otherwise they're shown what was published, so that copy must pass the same
+        // rules: one taken down, never published or failing them is hidden. Without
+        // drafts, every version is of what was published.
         let published = Readable {
             copy: DocCopy::Published,
             ..versions
         };
-        if !drafts && !found(&published).await? {
-            return Err(refused().await);
+        if found(&published).await? {
+            return Ok(!c.schema.drafts());
         }
-        Ok(drafts)
+        Err(refused().await)
     }
 
     /// What reading the past versions of a document of `c` runs under, before any document
@@ -1662,10 +1683,16 @@ impl Access {
         a
     }
 
-    /// `a`, the answers for `c`, with its `fields`: none allowing more than `a` does.
+    /// `a`, the answers for `c`, with its `fields`: none allowing more than `a` does. A
+    /// field is read in whichever copy the caller can read, so `readDrafts` opens it too.
     fn with_fields(&self, c: &Collection, mut a: Value) -> Value {
         let caller = self.caller();
-        let gate = ["read", "create", "update"].map(|k| a[k] != false && !a[k].is_null());
+        let yes = |k: &str| a[k] != false && !a[k].is_null();
+        let gate = [
+            yes("read") || yes("readDrafts"),
+            yes("create"),
+            yes("update"),
+        ];
         a["fields"] = field_map(c, &caller, gate);
         if c.schema.slug == USERS && !self.manages_users() {
             // What a rule trusts, editing their own profile won't change.
@@ -1692,7 +1719,8 @@ impl Access {
     }
 
     /// `a`, the answers for `c`, with each `"conditional"` settled for document `id` by
-    /// the checks the routes themselves run, so the two can't disagree.
+    /// the checks the routes themselves run, so the two can't disagree. `read` is settled
+    /// on the published copy, as a read without `draft` sees it; `readDrafts` on the draft.
     async fn settle(
         &self,
         state: &AppState,
@@ -1719,6 +1747,8 @@ impl Access {
                         && passes(self.publish_guard(pool, c, id).await)?
                 }
                 "update" if global => self.may_update_global(pool, c).await?,
+                // The account routes judge accounts, never the collection's write rules.
+                "update" if c.schema.slug == USERS => self_or_admin(&self.principal, id).is_ok(),
                 "update" => passes(may_change(state, self, Action::Update, c, id).await)?,
                 "delete" => passes(may_change(state, self, Action::Delete, c, id).await)?,
                 _ => unreachable!("no other answer is conditional"),
@@ -1732,6 +1762,8 @@ impl Access {
     /// the copy the update writes, as the update's lock judges it. One never saved has
     /// nothing for a filter to match, so only a rule without one lets them save it.
     async fn may_update_global(&self, pool: &PgPool, c: &Collection) -> Result<bool, ApiError> {
+        // Nobody created a global, so no role default limits its update to its creator.
+        debug_assert!(!self.own_only(Action::UpdateGlobal, c));
         let guard = match self.global_guard(c) {
             Ok(None) => return Ok(true),
             Ok(Some(f)) => f,
@@ -1850,10 +1882,23 @@ pub(crate) async fn document_report(
     path: Result<Path<(String, String)>, PathRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
-    let c = collection(&state, &slug)?;
+    let users = slug == USERS;
+    let c = match users {
+        true => any_collection(&state, &slug)?,
+        false => collection(&state, &slug)?,
+    };
     let id = parse_id(&id)?;
-    if !access.sees(&state.pool, &c, id).await? {
+    let seen = match users {
+        true => access.sees_account(&state.pool, &c, id).await?,
+        false => access.sees(&state.pool, &c, id).await?,
+    };
+    if !seen {
         return Err(ApiError::NotFound);
+    }
+    // Writes judge the draft and fix the request as one on drafts; fixed first, so no
+    // answer settled before them has read it the other way.
+    if c.schema.drafts() {
+        access.write_copy(&c)?;
     }
     let a = access.settle(&state, &c, id, access.answers(&c)).await?;
     Ok(Json(access.with_fields(&c, a)))
@@ -1870,6 +1915,10 @@ pub(crate) async fn global_report(
     let a = access.answers(&c);
     if none(&a) {
         return Err(ApiError::NotFound);
+    }
+    // As for a document: the update judges the draft, so drafts are fixed first.
+    if c.schema.drafts() {
+        access.write_copy(&c)?;
     }
     let a = access.settle(&state, &c, c.id, a).await?;
     Ok(Json(access.with_fields(&c, a)))

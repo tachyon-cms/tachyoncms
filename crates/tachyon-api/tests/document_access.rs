@@ -318,6 +318,31 @@ async fn a_global_resolves(pool: PgPool) {
     assert_eq!(a["fields"]["name"]["update"], true, "{a}");
     let res = send(&editor, "PATCH", "/api/globals/site", Some(&patch("y"))).await;
     assert_eq!(res.status, 200, "{}", res.json);
+
+    // A global with drafts: publishing and its history settled on its draft.
+    collection(
+        &admin,
+        json!({"slug": "banner", "kind": "global", "versions": {"drafts": {}, "maxVersions": 5},
+               "access": {"publish": {"live": {"equals": true}},
+                          "readVersions": {"live": {"equals": true}}},
+               "fields": [{"name": "name", "type": "text"}, {"name": "live", "type": "checkbox"}]}),
+    )
+    .await;
+    let editor = app_as(&pool, "ed2@example.com", "editor").await;
+    let e = ok(&editor, "GET", "/api/access", None).await["globals"]["banner"].clone();
+    assert_eq!(e["publish"], "conditional", "{e}");
+    assert_eq!(e["readVersions"], "conditional", "{e}");
+    for live in [false, true] {
+        let body = json!({"name": "n", "live": live});
+        ok(&admin, "PATCH", "/api/globals/banner", Some(body)).await;
+        let a = ok(&editor, "GET", "/api/globals/banner/access", None).await;
+        assert_eq!(a["publish"], live, "{a}");
+        assert_eq!(a["readVersions"], live, "{a}");
+        let versions = send(&editor, "GET", "/api/globals/banner/versions", None).await;
+        assert_eq!(versions.status.is_success(), live, "{}", versions.json);
+        let publish = send(&editor, "POST", "/api/globals/banner/publish", None).await;
+        assert_eq!(publish.status.is_success(), live, "{}", publish.json);
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -497,4 +522,124 @@ async fn answers_never_exceed_api_access(pool: PgPool) {
         }
     }
     assert!(answered >= 20, "{answered}");
+    // A publish rule's answer against a real publish.
+    let (_, embargoed) = &docs[2];
+    let a = answers(&editor, "posts", embargoed).await;
+    assert_eq!(a["publish"], false, "{a}");
+    agrees(&editor, "posts", embargoed, &a).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_draft_only_document_still_shows_its_fields(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    collection(
+        &admin,
+        json!({"slug": "posts", "versions": {"drafts": {}},
+               "access": {"read": {"title": {"not_equals": "secret"}}},
+               "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let author = app_as(&pool, "ann@example.com", "author").await;
+    let own = id(&ok(
+        &author,
+        "POST",
+        "/api/posts",
+        Some(json!({"title": "mine"})),
+    )
+    .await);
+    let a = answers(&author, "posts", &own).await;
+    // Nothing published to read, but the draft is theirs, and so are its fields.
+    assert_eq!(a["read"], false, "{a}");
+    assert_eq!(a["readDrafts"], true, "{a}");
+    assert_eq!(a["fields"]["title"]["read"], true, "{a}");
+    assert_eq!(a["fields"]["title"]["update"], true, "{a}");
+    agrees(&author, "posts", &own, &a).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_draft_says_nothing_through_its_history(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    collection(
+        &admin,
+        json!({"slug": "posts", "versions": {"drafts": {}, "maxVersions": 5},
+               "access": {"readDrafts": {"title": {"equals": "never"}},
+                          "readVersions": {"title": {"not_equals": "hidden"}}},
+               "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let editor = app_as(&pool, "ed@example.com", "editor").await;
+    // Both drafts are hidden from the editor; only one would pass `readVersions`.
+    for draft in ["hidden", "other"] {
+        let d = id(&ok(&admin, "POST", "/api/posts", Some(json!({"title": "ok"}))).await);
+        ok(&admin, "POST", &format!("/api/posts/{d}/publish"), None).await;
+        let body = json!({"title": draft});
+        ok(&admin, "PATCH", &format!("/api/posts/{d}"), Some(body)).await;
+        let versions = send(&editor, "GET", &format!("/api/posts/{d}/versions"), None).await;
+        assert_eq!(versions.status, 200, "{draft}: {}", versions.json);
+        let a = answers(&editor, "posts", &d).await;
+        assert_eq!(a["readVersions"], true, "{draft}: {a}");
+        assert_eq!(a["readDrafts"], false, "{draft}: {a}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn accounts_are_settled_as_the_account_routes_judge_them(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let ann = add_user(&pool, "ann@example.com", "editor")
+        .await
+        .to_string();
+    let bob = add_user(&pool, "bob@example.com", "editor")
+        .await
+        .to_string();
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let ann_app = signed_in(app, "ann@example.com").await;
+    let e = entry(&ann_app, "users").await;
+    assert_eq!(e["update"], "conditional", "{e}");
+
+    let patch = json!({"name": "New name"}).to_string();
+    let mine = answers(&ann_app, "users", &ann).await;
+    assert_eq!(mine["read"], true, "{mine}");
+    assert_eq!(mine["update"], true, "{mine}");
+    assert_eq!(mine["delete"], false, "{mine}");
+    let res = send(
+        &ann_app,
+        "PATCH",
+        &format!("/api/users/{ann}"),
+        Some(&patch),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.json);
+
+    // Someone else's account is the account routes' 403, and here the 404 of nobody.
+    let body = |res: &common::Res| {
+        let mut v = res.json.clone();
+        v.as_object_mut().unwrap().remove("requestId");
+        (res.status, v)
+    };
+    let other = send(&ann_app, "GET", &format!("/api/users/{bob}/access"), None).await;
+    let unknown = uuid::Uuid::new_v4();
+    let nobody = send(
+        &ann_app,
+        "GET",
+        &format!("/api/users/{unknown}/access"),
+        None,
+    )
+    .await;
+    common::assert_problem(&other, 404);
+    assert_eq!(body(&other), body(&nobody));
+    let res = send(
+        &ann_app,
+        "PATCH",
+        &format!("/api/users/{bob}"),
+        Some(&patch),
+    )
+    .await;
+    assert_eq!(res.status, 403, "{}", res.json);
+
+    let theirs = answers(&admin, "users", &bob).await;
+    for k in ["read", "create", "update", "delete"] {
+        assert_eq!(theirs[k], true, "{k}: {theirs}");
+    }
+    let res = send(&admin, "PATCH", &format!("/api/users/{bob}"), Some(&patch)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
 }

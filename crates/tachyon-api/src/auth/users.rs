@@ -381,7 +381,7 @@ pub(crate) fn account_answers(principal: &Principal) -> Value {
 }
 
 /// Admins may act on anyone; everyone else only on themselves.
-fn self_or_admin(principal: &Principal, id: Uuid) -> Result<(), ApiError> {
+pub(crate) fn self_or_admin(principal: &Principal, id: Uuid) -> Result<(), ApiError> {
     let me = principal.require()?;
     if me.user_id == id || manages_users(principal) {
         Ok(())
