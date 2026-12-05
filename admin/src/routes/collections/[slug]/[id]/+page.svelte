@@ -6,7 +6,7 @@
   import { request } from "#lib/api/client.ts";
   import { ApiError } from "#lib/api/errors.ts";
   import { failuresOf } from "#lib/fields/invalid.svelte.ts";
-import { adminOf, FORM, type FormContext } from "#lib/fields/props.ts";
+  import { adminOf, FORM, type FormContext } from "#lib/fields/props.ts";
   import { editorFor } from "#lib/fields/registry.ts";
   import { clientCheck } from "#lib/form/checks.ts";
   import { createForm, type Form } from "#lib/form/form.svelte.ts";

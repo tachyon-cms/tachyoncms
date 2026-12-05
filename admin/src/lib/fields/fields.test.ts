@@ -420,10 +420,16 @@ test("Enter in the combobox never submits the form: it picks the active or only 
   form.remove();
 });
 
-test("a read-only editor never reports what it shows as unreadable", () => {
+test("a read-only editor never reports what it shows as unreadable", async () => {
   // Stored out of range: nothing typed it, and a read-only field isn't saved.
   const { invalid } = renderField("point", {}, [500, 20], { readOnly: true });
   expect(invalid.size).toBe(0);
+  // Tabbing through it doesn't flag the stored value either.
+  const lng = screen.getByLabelText("Longitude");
+  await fireEvent.blur(lng);
+  expect(screen.queryByText(/must be at most/)).toBeNull();
+  await fireEvent.focusOut(lng, { relatedTarget: null });
+  expect(screen.queryByText(/must be at most/)).toBeNull();
 });
 
 test("editors that swap paths keep each other's unread entries", async () => {
@@ -455,12 +461,29 @@ test("the failures list an unread entry at any depth, in field order", () => {
     { name: "n", type: "number" },
     { name: "items", type: "array" },
   ];
-  // An unread entry stands in for its field's own check, which reads the old value.
-  expect(failuresOf(fields, invalid, (f) => (f.name === "n" ? "never asked" : "is required"))).toEqual([
+  // An unread entry at a field's own path stands in for its check, which reads the old value;
+  // one deeper down leaves the check to run, so a row count still shows.
+  const check = (f: { name?: string }) => (f.name === "n" ? "never asked" : f.name === "items" ? "needs 3 rows" : "is required");
+  expect(failuresOf(fields, invalid, check)).toEqual([
     { path: "title", message: "is required" },
     { path: "n", message: "expected a number" },
     { path: "items.0.n", message: "expected a number" },
+    { path: "items", message: "needs 3 rows" },
     { path: "gone", message: "expected a number" },
+  ]);
+});
+
+test("the failures under one field list in row order, whatever order they came in", () => {
+  const owner = {};
+  const invalid = new Map([
+    ["items.10.n", { message: "expected a number", owner }],
+    ["items.1.n", { message: "expected a number", owner }],
+    ["items.0.n", { message: "expected a number", owner }],
+  ]);
+  expect(failuresOf([{ name: "items", type: "array" }], invalid, () => null).map((e) => e.path)).toEqual([
+    "items.0.n",
+    "items.1.n",
+    "items.10.n",
   ]);
 });
 

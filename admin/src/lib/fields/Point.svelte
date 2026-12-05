@@ -72,6 +72,7 @@
       class="pair"
       bind:this={pairEl}
       onfocusout={(e) => {
+        if (readOnly) return;
         if (!pairEl?.contains(e.relatedTarget as Node)) for (const x of axes) wrong[x.key] = why(text[x.key], x) ?? "";
       }}
     >
@@ -88,7 +89,10 @@
             readonly={readOnly}
             bind:value={text[axis.key]}
             oninput={input}
-            onblur={() => (wrong[axis.key] = why(text[axis.key], axis) ?? "")}
+            onblur={() => {
+              if (readOnly) return;
+              wrong[axis.key] = why(text[axis.key], axis) ?? "";
+            }}
           />
         </span>
       {/each}
