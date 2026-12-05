@@ -1,6 +1,7 @@
 import { dataFields } from "#lib/schema/data-fields.ts";
 import { type Field, session } from "#lib/session.svelte.ts";
 import { canonicalJson } from "./canonical.ts";
+import { emptyRichText } from "./checks.ts";
 
 type Obj = Record<string, unknown>;
 
@@ -19,15 +20,21 @@ const read = (doc: unknown, path: string): unknown =>
 
 export const conditionOf = (f: Field): Condition | undefined => (f.admin as { condition?: Condition } | undefined)?.condition;
 
+/** Nothing there, as the save's `required` check sees it: missing, null, an empty list, or
+ * rich text with nothing typed. */
+const isAbsent = (v: unknown): boolean =>
+  v == null || (Array.isArray(v) && !v.length) || (isObj(v) && v.type === "doc" && emptyRichText(v));
+
 /** Whether a field with `condition` shows (D13). `lists` enclose the field, outermost first. The
  * innermost list whose name prefixes the target is the one meant: the target is read from that
- * row. Otherwise it's read from the document's top. A missing or null value is absent. */
+ * row. Otherwise it's read from the document's top. An absent value (`isAbsent`) equals only
+ * `null`, so `equals: null` asks for absent and `notEquals: null` for present. */
 export function visible(condition: Condition, lists: ListAt[], doc: Obj): boolean {
   const target = condition.field;
   const list = lists.findLast((l) => target.startsWith(`${l.name}.`));
   const v = read(doc, list ? join(list.row, target.slice(list.name.length + 1)) : target);
-  const absent = v == null;
-  const same = (x: unknown) => !absent && canonicalJson(v) === canonicalJson(x);
+  const absent = isAbsent(v);
+  const same = (x: unknown) => (x === null ? absent : !absent && canonicalJson(v) === canonicalJson(x));
   if ("equals" in condition) return same(condition.equals);
   if ("notEquals" in condition) return !same(condition.notEquals);
   if ("in" in condition) return (condition.in ?? []).some(same);
@@ -68,6 +75,8 @@ export function expandBlockRef(fields: Field[], placedAt: string): Field[] {
 
 /** The data fields of the block type `blockType` in `f`, placed at `at`. */
 function blockFields(f: Field, blockType: unknown, at: string): Field[] | undefined {
+  // A row that isn't there has no type, which an inline block's missing `blockRef` would match.
+  if (typeof blockType !== "string") return undefined;
   const b = ((f.blocks ?? []) as Obj[]).find((b) => b.slug === blockType || b.blockRef === blockType);
   if (Array.isArray(b?.fields)) return dataFields(b.fields as Field[]);
   const shared = session.schemas.find((e) => e.schema.kind === "block" && e.schema.slug === b?.blockRef)?.schema.fields;

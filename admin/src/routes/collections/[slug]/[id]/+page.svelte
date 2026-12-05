@@ -7,10 +7,11 @@
   import { ApiError } from "#lib/api/errors.ts";
   import { failuresOf } from "#lib/fields/invalid.svelte.ts";
   import Fields from "#lib/fields/Fields.svelte";
-  import { isLayout, prune, splitSidebar, whereConditionsHold } from "#lib/fields/layout.ts";
+  import { anyShown, isLayout, prune, splitSidebar, whereConditionsHold } from "#lib/fields/layout.ts";
   import { adminOf, FORM, type FieldState, type FormContext } from "#lib/fields/props.ts";
   import { editorFor } from "#lib/fields/registry.ts";
   import { clientCheck } from "#lib/form/checks.ts";
+  import { conditionHolds } from "#lib/form/conditions.ts";
   import { createForm, type Form } from "#lib/form/form.svelte.ts";
   import { defaultsToCaller } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
@@ -95,6 +96,8 @@
   const shown = (f: Field, path: string) => !!editorFor(f) && (isLayout(f) || (!!f.name && access?.fields?.[path]?.read === true));
   const fields = $derived(form ? prune(schema?.fields ?? [], shown) : []);
   const columns = $derived(splitSidebar(fields));
+  // The right column only while one of its fields shows.
+  const side = $derived(!!form && anyShown(columns.sidebar, form.values));
   const readOnly = (f: Field, path: string) =>
     access?.fields?.[path]?.[action] !== true || !!adminOf(f).readOnly || !!f.virtual || (mode === "edit" && access?.update !== true);
   const fieldState = (f: Field, path: string): FieldState => ({
@@ -208,15 +211,18 @@
           </button>
           <p role="status">{status}</p>
         </div>
-        <div class="columns" class:split={columns.sidebar.length}>
+        <div class="columns" class:split={side}>
           <div><Fields fields={columns.main} path="" bind:value={form.values} /></div>
-          {#if columns.sidebar.length}
+          {#if side}
             <div class="side">
               {#each columns.sidebar as f, i (i)}
-                <!-- A box per field; the editor's own label, legend or button titles it. -->
-                <section class="box">
-                  <Fields fields={[f]} path="" bind:value={form.values} />
-                </section>
+                <!-- A box per field; the editor's own label, legend or button titles it. Hidden
+                     in place, as Fields hides one, so a hidden field leaves no empty box. -->
+                {#if conditionHolds(f, [], form.values)}
+                  <section class="box">
+                    <Fields fields={[f]} path="" bind:value={form.values} />
+                  </section>
+                {/if}
               {/each}
             </div>
           {/if}

@@ -26,6 +26,11 @@ test("locate names each enclosing list, outermost first", () => {
   ]);
 });
 
+test("locate finds nothing in a block row that isn't there", () => {
+  const fields: Field[] = [{ name: "layout", type: "blocks", blocks: [{ slug: "cta", fields: [{ name: "sub", type: "array", fields: [{ name: "y", type: "text" }] }] }] }];
+  expect(locate(fields, "layout.9.sub.0.y", { layout: [] })).toBeUndefined();
+});
+
 test("expandBlockRef prefixes a shared block's conditions at every depth, as expand_placed does", () => {
   const fields: Field[] = [
     { name: "style", type: "text", admin: { condition: { field: "kind", equals: 1 } } },
@@ -36,14 +41,21 @@ test("expandBlockRef prefixes a shared block's conditions at every depth, as exp
       fields: [{ name: "b", type: "text", admin: { width: "50%", condition: { field: "g.c", exists: true } } }],
     },
     { name: "plain", type: "text" },
+    { type: "tabs", tabs: [{ name: "t", label: "T", fields: [{ name: "x", type: "text", admin: { condition: { field: "t.y", exists: true } } }] }] },
+    { name: "list", type: "blocks", blocks: [{ slug: "q", fields: [{ name: "x", type: "text", admin: { condition: { field: "list.y", exists: true } } }] }, { blockRef: "other" }] },
+    {
+      name: "body",
+      type: "richText",
+      upload: { collections: { media: { fields: [{ name: "x", type: "text", admin: { condition: { field: "body.y", exists: true } } }] } } },
+    },
   ];
   const out = expandBlockRef(fields, "page.layout");
-  expect(out.map((f) => (f.admin as { condition?: { field: string } } | undefined)?.condition?.field)).toEqual([
-    "page.layout.kind",
-    "page.layout.style",
-    undefined,
-    undefined,
-  ]);
+  const cond = (f: Field | undefined) => (f?.admin as { condition?: { field: string } } | undefined)?.condition?.field;
+  expect(out.map(cond)).toEqual(["page.layout.kind", "page.layout.style", undefined, undefined, undefined, undefined, undefined]);
+  expect(cond(out[4].tabs![0].fields[0])).toBe("page.layout.t.y");
+  expect(cond((out[5].blocks as { fields: Field[] }[])[0].fields[0])).toBe("page.layout.list.y");
+  expect((out[5].blocks as unknown[])[1]).toEqual({ blockRef: "other" });
+  expect(cond((out[6].upload as { collections: Record<string, { fields: Field[] }> }).collections.media.fields[0])).toBe("page.layout.body.y");
   expect(out[2].fields![0].admin).toEqual({ width: "50%", condition: { field: "page.layout.g.c", exists: true } });
   // The block's own schema is left as it was.
   expect((fields[0].admin as { condition: { field: string } }).condition.field).toBe("kind");

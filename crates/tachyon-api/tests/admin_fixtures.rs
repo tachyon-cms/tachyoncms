@@ -7,18 +7,40 @@ use common::{admin_app, send};
 use serde_json::Value;
 use sqlx::PgPool;
 
-/// `v` with every `blockRef` given `suffix`, so each fixture names its own shared blocks.
-fn suffix_refs(v: &mut Value, suffix: &str) {
+/// `v` with every slug in `slugs` that it names given `suffix`: in `blockRef`, in
+/// `relationTo`, and as a key of an upload field's `collections`.
+fn suffix_slugs(v: &mut Value, slugs: &[String], suffix: &str) {
+    let rename = |s: &mut String| {
+        if slugs.contains(s) {
+            s.push_str(suffix);
+        }
+    };
     match v {
         Value::Object(o) => {
+            if let Some(Value::Object(nodes)) = o.get_mut("collections") {
+                *nodes = std::mem::take(nodes)
+                    .into_iter()
+                    .map(|(mut k, v)| {
+                        rename(&mut k);
+                        (k, v)
+                    })
+                    .collect();
+            }
             for (k, inner) in o.iter_mut() {
-                match inner {
-                    Value::String(s) if k == "blockRef" => s.push_str(suffix),
-                    _ => suffix_refs(inner, suffix),
+                match (k.as_str(), inner) {
+                    ("blockRef" | "relationTo", Value::String(s)) => rename(s),
+                    ("relationTo", Value::Array(a)) => a
+                        .iter_mut()
+                        .filter_map(|x| match x {
+                            Value::String(s) => Some(s),
+                            _ => None,
+                        })
+                        .for_each(rename),
+                    (_, inner) => suffix_slugs(inner, slugs, suffix),
                 }
             }
         }
-        Value::Array(a) => a.iter_mut().for_each(|x| suffix_refs(x, suffix)),
+        Value::Array(a) => a.iter_mut().for_each(|x| suffix_slugs(x, slugs, suffix)),
         _ => {}
     }
 }
@@ -36,11 +58,16 @@ async fn admin_condition_fixtures_are_accepted_schemas(pool: PgPool) {
     // Collections can't be deleted, so each fixture's slugs get its own suffix.
     for (i, fixture) in fixtures.iter().enumerate() {
         let suffix = format!("_{i}");
-        for s in fixture["schemas"].as_array().unwrap() {
+        let schemas = fixture["schemas"].as_array().unwrap();
+        let slugs: Vec<String> = schemas
+            .iter()
+            .map(|s| s["slug"].as_str().unwrap().to_owned())
+            .collect();
+        for s in schemas {
             let mut s = s.clone();
             let slug = format!("{}{suffix}", s["slug"].as_str().unwrap());
             s["slug"] = slug.into();
-            suffix_refs(&mut s, &suffix);
+            suffix_slugs(&mut s, &slugs, &suffix);
             let res = send(&app, "POST", "/api/admin/collections", Some(&s.to_string())).await;
             assert_eq!(res.status, 201, "{}: {}", fixture["name"], res.json);
         }
