@@ -17,8 +17,9 @@ function* walk(dir) {
 export function compress(buildDir) {
   for (const p of walk(buildDir)) {
     // index.html gets a fresh nonce on every response, so it is never precompressed.
-    if (p === join(buildDir, "index.html") || !TEXT.has(extname(p)) || statSync(p).size <= 1024) continue;
+    if (p === join(buildDir, "index.html") || !TEXT.has(extname(p))) continue;
     const bytes = readFileSync(p);
+    if (bytes.length <= 1024) continue;
     writeFileSync(`${p}.br`, brotliCompressSync(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } }));
     writeFileSync(`${p}.gz`, gzipSync(bytes, { level: 9 }));
   }
