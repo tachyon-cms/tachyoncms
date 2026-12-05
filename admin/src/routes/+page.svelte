@@ -4,7 +4,7 @@
   import { request } from "#lib/api/client.ts";
   import { ago } from "#lib/i18n/ago.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { adminHref, listHref, navItems } from "#lib/nav.ts";
+  import { docHref, listHref, navItems } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, session, type Problem, type Schema } from "#lib/session.svelte.ts";
@@ -49,7 +49,7 @@
     });
     const { singular } = labelOf(s);
     return docs.map((d) => ({
-      href: adminHref("collections", s.slug, d.id),
+      href: docHref(s.slug, d.id),
       title: titleOf(s, d),
       type: singular,
       updatedAt: d.updatedAt,
@@ -94,7 +94,7 @@
               </a>
               {#if can(s.slug, "create")}
                 <span aria-hidden="true">·</span>
-                <a href={adminHref("collections", s.slug, "new")}>
+                <a href={docHref(s.slug, "new")}>
                   {s.upload ? t("dashboard.upload") : t("dashboard.addNew")}
                 </a>
               {/if}

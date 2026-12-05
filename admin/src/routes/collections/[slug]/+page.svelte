@@ -10,7 +10,7 @@
   import Folders from "#lib/list/Folders.svelte";
   import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
   import { foldersOn, forSchema, searches, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
-  import { adminHref, listHref } from "#lib/nav.ts";
+  import { docHref, listHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, fieldAccess, session, type Problem } from "#lib/session.svelte.ts";
@@ -272,7 +272,7 @@
     <div class="head">
       <h1 tabindex="-1" bind:this={heading}>{label.plural}</h1>
       {#if mayCreate}
-        <a class="button" href={adminHref("collections", slug, "new")}>{t("dashboard.addNew")}</a>
+        <a class="button" href={docHref(slug, "new")}>{t("dashboard.addNew")}</a>
       {/if}
     </div>
     {#if schema.admin?.description}<p class="description">{schema.admin.description}</p>{/if}
@@ -348,7 +348,7 @@
         {:else}
           <p>{list.folder ? t("list.folders.empty") : t("list.empty", { label: inline })}</p>
           {#if mayCreate}
-            <a class="button" href={adminHref("collections", slug, "new")}>{t("dashboard.addNew")}</a>
+            <a class="button" href={docHref(slug, "new")}>{t("dashboard.addNew")}</a>
           {/if}
         {/if}
       </div>
@@ -385,11 +385,11 @@
               {#if c === linkColumn}
                 {@const name = titleOf(schema, doc)}
                 <td class="title">
-                  <a class="name" href={adminHref("collections", slug, doc.id)}>
+                  <a class="name" href={docHref(slug, doc.id)}>
                     {#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}
                   </a>
                   <div class="actions">
-                    <a href={adminHref("collections", slug, doc.id)}>{t("list.edit")}</a>
+                    <a href={docHref(slug, doc.id)}>{t("list.edit")}</a>
                     {#if mayTrash}
                       <span aria-hidden="true">|</span>
                       <button type="button" class="link" disabled={busy} onclick={() => trash(doc)}>

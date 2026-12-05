@@ -9,9 +9,15 @@ export const listHref = (slug: string, query: "" | `?${string}` = ""): ResolvedP
   // The pathname form, as the route id form drops the trailing slash every admin path has.
   resolve(`collections/${encodeURIComponent(slug)}/${query}`);
 
+/** A document's edit screen; `"new"` is the create screen. */
+export const docHref = (slug: string, id: string): ResolvedPathname => {
+  if (id === "." || id === "..") throw new Error(`not a document id: ${id}`);
+  return resolve(`collections/${encodeURIComponent(slug)}/${encodeURIComponent(id)}/`);
+};
+
 /** A link under the admin's base to a route a later step adds. `resolve()` types only routes
  * that exist, so this one place casts; the lint rule still checks every other `href`.
- * shortcut: once the edit, create and global routes exist, call resolve() with their ids. */
+ * shortcut: once the global routes exist, call resolve() with their ids. */
 export function adminHref(...segments: string[]): ResolvedPathname {
   // Each segment encoded, so a `/` or `?` in one can't leave it. URLs read `.` and `..` (even
   // percent-encoded) as steps up the path, so those are refused outright.

@@ -1,0 +1,48 @@
+import type { Component } from "svelte";
+import { defaultsToCaller } from "#lib/form/values.ts";
+import type { Field } from "#lib/session.svelte.ts";
+import Checkbox from "./Checkbox.svelte";
+import Code from "./Code.svelte";
+import DateField from "./Date.svelte";
+import Email from "./Email.svelte";
+import Json from "./Json.svelte";
+import NumberField from "./Number.svelte";
+import Point from "./Point.svelte";
+import { adminOf, type FieldProps } from "./props.ts";
+import Radio from "./Radio.svelte";
+import Select from "./Select.svelte";
+import Slug from "./Slug.svelte";
+import Text from "./Text.svelte";
+import Textarea from "./Textarea.svelte";
+import Url from "./Url.svelte";
+import UserDefault from "./UserDefault.svelte";
+import Virtual from "./Virtual.svelte";
+
+export type { FieldProps };
+
+/** The editor for each field `type` (D12). Later steps and plugins add theirs here. */
+export const registry: Record<string, Component<FieldProps>> = {
+  text: Text,
+  textarea: Textarea,
+  number: NumberField,
+  boolean: Checkbox,
+  checkbox: Checkbox,
+  date: DateField as Component<FieldProps>,
+  email: Email,
+  url: Url,
+  select: Select,
+  radio: Radio,
+  code: Code,
+  json: Json,
+  point: Point,
+  slug: Slug,
+};
+
+/** What edits `field`: nothing for `admin.hidden`; a virtual field's value as read; a
+ * `$user.id` field's own; else its kind's, when one is registered. */
+export function editorFor(field: Field): Component<FieldProps> | undefined {
+  if (adminOf(field).hidden) return undefined;
+  if (field.virtual) return Virtual;
+  if (defaultsToCaller(field)) return UserDefault;
+  return registry[field.type];
+}
