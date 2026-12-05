@@ -22,3 +22,8 @@ test("a time that happens twice takes the first", () => {
 test("a value that isn't a date reads as empty", () => {
   expect(fromUtc("nope", "UTC")).toEqual({ date: "", time: "" });
 });
+
+test("a year before 100 stays that year, not 19xx", () => {
+  expect(toUtc("0026-03-08", "12:00", "UTC")).toBe("0026-03-08T12:00:00.000Z");
+  expect(fromUtc(toUtc("0026-03-08", "12:00", "Pacific/Auckland"), "Pacific/Auckland")).toEqual({ date: "0026-03-08", time: "12:00" });
+});

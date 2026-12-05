@@ -27,17 +27,24 @@ function wall(ms: number, timeZone: string): { y: number; mo: number; d: number;
 /** How far `timeZone`'s clock is ahead of UTC at instant `ms`, to the minute. */
 function offset(ms: number, timeZone: string): number {
   const w = wall(ms, timeZone);
-  return Date.UTC(w.y, w.mo - 1, w.d, w.h, w.mi) - Math.floor(ms / MINUTE) * MINUTE;
+  return utc(w.y, w.mo, w.d, w.h, w.mi) - Math.floor(ms / MINUTE) * MINUTE;
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
+
+/** `Date.UTC`, but a year before 100 is that year, not 19xx. */
+function utc(y: number, mo: number, d: number, h: number, mi: number): number {
+  const at = new Date(0);
+  at.setUTCFullYear(y, mo - 1, d);
+  return at.setUTCHours(h, mi);
+}
 
 /** The UTC instant (RFC 3339) of `date` (`YYYY-MM-DD`) at `time` (`HH:MM`) in `timeZone`. A
  * time a clock change skips moves forward by the change; one it repeats is the first. */
 export function toUtc(date: string, time: string, timeZone: string): string {
   const [y, mo, d] = date.split("-").map(Number);
   const [h, mi] = time.split(":").map(Number);
-  const local = Date.UTC(y, mo - 1, d, h, mi);
+  const local = utc(y, mo, d, h, mi);
   // The offsets a day either side cover any clock change near this time.
   const before = offset(local - DAY, timeZone);
   const after = offset(local + DAY, timeZone);
