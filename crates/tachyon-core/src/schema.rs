@@ -2793,7 +2793,7 @@ impl CollectionSchema {
     /// The shared blocks this schema's `blocks` fields name directly, each once, in schema
     /// order. Those name others in turn; `expand_placed` follows them.
     pub fn block_refs(&self) -> Vec<String> {
-        // ponytail: walks a copy so one walker serves reading and rewriting; schemas are
+        // NOTE: walks a copy so one walker serves reading and rewriting; schemas are
         // small and this runs per save and per cache reload.
         let mut fields = self.fields.clone();
         let mut out: Vec<String> = Vec::new();
