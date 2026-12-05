@@ -37,7 +37,11 @@ export type FormContext = {
   links: LinkCache;
   fields: Field[];
   invalid: Map<string, { message: string; owner: object }>;
+  /** What the field at data path `path` gets inside a group, tab, row or collapsible; without
+   * it, everything is writable and error-free. */
+  fieldState?: (f: Field, path: string) => FieldState;
 };
+export type FieldState = { readOnly: boolean; errors: string[]; access: { create: boolean; update: boolean } };
 export const FORM = Symbol("form");
 /** The form's context; outside a form (a filter row), an edit with nothing known. */
 export const formContext = (): FormContext =>

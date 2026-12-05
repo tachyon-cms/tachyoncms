@@ -6,7 +6,9 @@
   import { request } from "#lib/api/client.ts";
   import { ApiError } from "#lib/api/errors.ts";
   import { failuresOf } from "#lib/fields/invalid.svelte.ts";
-  import { adminOf, FORM, type FormContext } from "#lib/fields/props.ts";
+  import Fields from "#lib/fields/Fields.svelte";
+  import { isLayout, prune, splitSidebar } from "#lib/fields/layout.ts";
+  import { adminOf, FORM, type FieldState, type FormContext } from "#lib/fields/props.ts";
   import { editorFor } from "#lib/fields/registry.ts";
   import { clientCheck } from "#lib/form/checks.ts";
   import { createForm, type Form } from "#lib/form/form.svelte.ts";
@@ -14,14 +16,14 @@
   import { t } from "#lib/i18n/t.ts";
   import { docHref, listHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
+  import { dataFields } from "#lib/schema/data-fields.ts";
   import { titleOf } from "#lib/schema/title.ts";
   import { can, errorText, heldRequest, session, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
 
   // The edit and create screens (D15), for now the fields and a plain Save.
-  // shortcut: one column of top-level fields, layout kinds and the kinds later steps edit left
-  // out (what isn't shown isn't sent); step 11 adds layouts and the summary's links, step 12
-  // the publish box, its own create route and the leave guard.
+  // shortcut: the kinds later steps edit are left out (what isn't shown isn't sent); step 11.3
+  // adds the summary's links, step 12 the publish box, its own create route and the leave guard.
 
   type Obj = Record<string, unknown>;
   type Answers = { read?: boolean; create?: boolean; update?: boolean };
@@ -89,10 +91,19 @@
   }
 
   const action = $derived(mode === "create" ? "create" : "update");
-  const shown = (f: Field) => !!f.name && access?.fields?.[f.name]?.read === true && !!editorFor(f);
-  const fields = $derived(form ? (schema?.fields ?? []).filter(shown) : []);
-  const readOnly = (f: Field) =>
-    access?.fields?.[f.name!]?.[action] !== true || !!adminOf(f).readOnly || !!f.virtual || (mode === "edit" && access?.update !== true);
+  // Access answers are by data path, so a field in a row or tab is looked up where its value sits.
+  const shown = (f: Field, path: string) => !!editorFor(f) && (isLayout(f) || (!!f.name && access?.fields?.[path]?.read === true));
+  const fields = $derived(form ? prune(schema?.fields ?? [], shown) : []);
+  const columns = $derived(splitSidebar(fields));
+  const readOnly = (f: Field, path: string) =>
+    access?.fields?.[path]?.[action] !== true || !!adminOf(f).readOnly || !!f.virtual || (mode === "edit" && access?.update !== true);
+  const fieldState = (f: Field, path: string): FieldState => ({
+    readOnly: readOnly(f, path),
+    errors: form?.errors[path] ? [form.errors[path]] : [],
+    access: { create: access?.fields?.[path]?.create === true, update: access?.fields?.[path]?.update === true },
+  });
+  context.fieldState = fieldState;
+  const at = (obj: unknown, path: string) => path.split(".").reduce<unknown>((v, k) => (v as Obj | undefined)?.[k], obj);
   // Neither a `$user.id` field nor a slug made from another field holds anything until the
   // server fills it on create.
   const filledByServer = (f: Field) => mode === "create" && (defaultsToCaller(f) || (f.type === "slug" && !!f.from));
@@ -110,10 +121,10 @@
     // isn't checked: the editor shows its own message, which the summary repeats.
     // A collection with drafts saves to its draft, where `required` waits for publishing:
     // the server's `write_copy` (access.rs) and `mode_for` (documents.rs).
-    failures = failuresOf(fields, context.invalid, (f) => {
-      if (readOnly(f) || filledByServer(f)) return;
-      const why = clientCheck(f, form!.values[f.name!], { draft: drafts });
-      if (why) form!.errors[f.name!] = why;
+    failures = failuresOf(fields, context.invalid, (f, path) => {
+      if (readOnly(f, path) || filledByServer(f)) return;
+      const why = clientCheck(f, at(form!.values, path), { draft: drafts });
+      if (why) form!.errors[path] = why;
       return why;
     });
     // Focusing the summary takes focus from the field, whose leaving shows its own message.
@@ -150,7 +161,12 @@
 
   // A path the summary names by its field's label, else as the server wrote it.
   const nameOf = (path: string) => {
-    const f = schema?.fields.find((x) => x.name === path);
+    let level = dataFields(schema?.fields ?? []);
+    let f: Field | undefined;
+    for (const k of path.split(".")) {
+      f = level.find((x) => x.name === k);
+      level = f?.type === "group" ? (f.fields ?? []) : [];
+    }
     return f ? fieldLabel(f) : path;
   };
 </script>
@@ -190,18 +206,20 @@
           </button>
           <p role="status">{status}</p>
         </div>
-        {#each fields as f (f.name)}
-          {@const Editor = editorFor(f)!}
-          {@const name = f.name!}
-          <Editor
-            field={f}
-            path={name}
-            bind:value={form.values[name]}
-            readOnly={readOnly(f)}
-            errors={form.errors[name] ? [form.errors[name]] : []}
-            access={{ create: access?.fields?.[name]?.create === true, update: access?.fields?.[name]?.update === true }}
-          />
-        {/each}
+        <div class="columns" class:split={columns.sidebar.length}>
+          <div><Fields fields={columns.main} path="" bind:value={form.values} /></div>
+          {#if columns.sidebar.length}
+            <div class="side">
+              {#each columns.sidebar as f, i (i)}
+                <!-- A box per field, titled by its label; rows and tabs carry none. -->
+                <section class="box">
+                  {#if f.label ?? f.name}<h2>{fieldLabel(f)}</h2>{/if}
+                  <Fields fields={[f]} path="" bind:value={form.values} />
+                </section>
+              {/each}
+            </div>
+          {/if}
+        </div>
       </form>
     {/if}
   {/if}
@@ -210,7 +228,32 @@
 <style>
   main {
     padding: 1.5rem 1rem;
+    max-width: 72rem;
+  }
+  .split {
+    display: grid;
+    grid-template-columns: minmax(0, 48rem) minmax(14rem, 18rem);
+    gap: 1.5rem;
+    align-items: start;
+  }
+  .columns:not(.split) {
     max-width: 48rem;
+  }
+  .box {
+    margin: 0 0 1rem;
+    padding: 0.75rem 1rem 0;
+    border: 1px solid var(--c-line);
+    border-radius: 8px;
+    background: var(--c-surface);
+  }
+  .box h2 {
+    margin: 0 0 0.75rem;
+    font-size: 0.875rem;
+  }
+  @media (width < 900px) {
+    .split {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
   .crumb {
     margin: 0 0 0.25rem;

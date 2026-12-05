@@ -1,0 +1,38 @@
+<script lang="ts">
+  import Fields from "./Fields.svelte";
+  import { adminOf, type FieldProps } from "./props.ts";
+  import { editorFor } from "./registry.ts";
+
+  let { field, path, value = $bindable(), readOnly }: FieldProps = $props();
+  const fields = $derived(field.fields ?? []);
+  // One column per child drawn, each its `admin.width` or an equal share; `minmax(0, …)` lets
+  // the widths give way to the gaps rather than overflow.
+  const cols = $derived(
+    fields
+      .filter((f) => editorFor(f))
+      .map((f) => `minmax(0, ${adminOf(f).width ?? "1fr"})`)
+      .join(" "),
+  );
+</script>
+
+<div class="row" style:--cols={cols}>
+  <Fields {fields} {path} {readOnly} bind:value />
+</div>
+
+<style>
+  .row {
+    display: grid;
+    grid-template-columns: var(--cols);
+    gap: 0 1rem;
+    align-items: start;
+  }
+  /* The child's width is its column here, not also a limit inside it. */
+  .row > :global(.field) {
+    max-width: none !important;
+  }
+  @media (width < 600px) {
+    .row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>
