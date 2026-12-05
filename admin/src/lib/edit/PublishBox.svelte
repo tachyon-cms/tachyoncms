@@ -13,12 +13,18 @@
     busy?: Button | null;
     /** What the server said of the times, by side. */
     scheduleErrors?: { publishAt?: string[]; unpublishAt?: string[] };
-    /** Publish, Update, Publish changes or Publish now. */
-    onpublish: () => void;
-    onunpublish: () => void;
-    /** Resolves true once scheduled, which closes the picker. */
+    /** A scheduled document that is published already: whether its draft differs. */
+    live?: "published" | "changed";
+    /** The schedule couldn't be read, so the box can't say what's pending. */
+    unknown?: boolean;
+    /** The diff couldn't be read after a save. */
+    diffUnknown?: boolean;
+    /** Publish, Update, Publish changes or Publish now, with an unpublish time picked alone.
+     * Each callback resolves true when it went through. */
+    onpublish: (unpublishAt: string | null) => unknown;
+    onunpublish: () => unknown;
     onschedule: (publishAt: string | null, unpublishAt: string | null) => unknown;
-    oncancelschedule: () => void;
+    oncancelschedule: () => unknown;
     /** Without a schedule line: a legacy `status` field can't tell scheduled apart (R28). */
     noSchedule?: boolean;
   };
@@ -28,6 +34,7 @@
   // The publish box (D15). Without drafts: Create or Save, Move to Trash, and when it was last
   // saved. With drafts: Save draft, where the document stands, its schedule, and the publish
   // buttons D15's table gives each state. It sits in the form, so Save submits it.
+  import { tick } from "svelte";
   import { browserZone } from "#lib/fields/dates.ts";
   import { ago } from "#lib/i18n/ago.ts";
   import { t } from "#lib/i18n/t.ts";
@@ -80,12 +87,19 @@
   const saved = $derived(updatedAt ? ago(updatedAt, Math.max(now, Date.parse(updatedAt))) : "");
 
   const when = $derived(new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short", timeZone }));
+  // `dateStyle` can't take a zone name, so a second format gives it.
+  const zone = $derived(new Intl.DateTimeFormat("en", { timeZone, timeZoneName: "short" }));
   const fmt = (iso: string) => when.format(Date.parse(iso));
+  const fmtZoned = (iso: string) =>
+    `${fmt(iso)} ${zone.formatToParts(Date.parse(iso)).find((p) => p.type === "timeZoneName")?.value ?? ""}`.trim();
+  let invalid = $state(false);
+  let editBtn = $state<HTMLButtonElement>();
+  let statusEl = $state<HTMLElement>();
   let editing = $state(false);
   let pickPublish = $state<string | null>(null);
   let pickUnpublish = $state<string | null>(null);
   const future = $derived(editing && !!pickPublish && Date.parse(pickPublish) > now);
-  const shown = $derived(drafts ? buttons(drafts.state, { publish: drafts.mayPublish, future }) : []);
+  const shown = $derived(drafts ? buttons(drafts.state, { publish: drafts.mayPublish, future, live: !!drafts.live }) : []);
   const last = $derived(shown.at(-1));
   const primary = $derived(last === "saveDraft" || last === "unpublish" ? undefined : last);
   // D15 gives a schedule line to a draft and to a scheduled document.
@@ -112,11 +126,27 @@
   function close() {
     editing = false;
     pickPublish = pickUnpublish = null;
+    invalid = false;
+  }
+  /** Closes the picker and puts focus back where it was opened from, which stays drawn. */
+  async function closed() {
+    close();
+    await tick();
+    editBtn?.focus();
   }
   async function act(b: Button) {
     if (!drafts) return;
-    if (b !== "schedule") return drafts.onpublish();
-    if ((await drafts.onschedule(pickPublish, pickUnpublish)) === true) close();
+    if (b !== "schedule") {
+      if ((await drafts.onpublish(editing ? pickUnpublish : null)) === true) close();
+      return;
+    }
+    if ((await drafts.onschedule(pickPublish, pickUnpublish)) === true) await closed();
+  }
+  /** Unpublish and Cancel take away the button pressed; the status line says what changed. */
+  async function settled(action: () => unknown) {
+    if ((await action()) !== true) return;
+    await tick();
+    statusEl?.focus();
   }
 </script>
 
@@ -129,18 +159,29 @@
     <LiveRegion text={status} />
     <div class="lines">
       {#if drafts.state !== "new"}
-        <p>{t("publish.status")} <strong>{stateText()[drafts.state]}</strong></p>
+        <p tabindex="-1" bind:this={statusEl}>
+          {t("publish.status")} <strong>{stateText()[drafts.state === "scheduled" && drafts.live ? drafts.live : drafts.state]}</strong>
+        </p>
       {/if}
       {#if drafts.state === "scheduled" && drafts.schedule?.publishAt}
         <p>
-          {t("publish.scheduledFor", { time: fmt(drafts.schedule.publishAt) })}
+          {t("publish.scheduledFor", { time: fmtZoned(drafts.schedule.publishAt) })}
           {#if schedulable}
             <span class="pair">
-              <button type="button" class="small" aria-label={t("publish.editLabel")} aria-expanded={editing} onclick={editing ? close : edit}
-                >{t("publish.edit")}</button
+              <button
+                type="button"
+                class="small"
+                aria-label={t("publish.editLabel")}
+                aria-expanded={editing}
+                bind:this={editBtn}
+                onclick={editing ? closed : edit}>{t("publish.edit")}</button
               >
-              <button type="button" class="small" aria-label={t("publish.cancelLabel")} disabled={saving} onclick={drafts.oncancelschedule}
-                >{t("publish.cancel")}</button
+              <button
+                type="button"
+                class="small"
+                aria-label={t("publish.cancelLabel")}
+                disabled={saving}
+                onclick={() => settled(drafts.oncancelschedule)}>{t("publish.cancel")}</button
               >
             </span>
           {/if}
@@ -148,25 +189,40 @@
       {:else if schedulable}
         <p>
           {t("publish.when")}
-          <strong>{future ? fmt(pickPublish!) : t("publish.immediately")}</strong>
-          <button type="button" class="small" aria-label={t("publish.editLabel")} aria-expanded={editing} onclick={editing ? close : edit}
-            >{t("publish.edit")}</button
+          <strong>{future ? fmtZoned(pickPublish!) : t("publish.immediately")}</strong>
+          <button
+            type="button"
+            class="small"
+            aria-label={t("publish.editLabel")}
+            aria-expanded={editing}
+            bind:this={editBtn}
+            onclick={editing ? closed : edit}>{t("publish.edit")}</button
           >
         </p>
       {/if}
       {#if drafts.schedule?.unpublishAt && !editing}
-        <p>{t("publish.unpublishOn", { time: fmt(drafts.schedule.unpublishAt) })}</p>
+        <p>{t("publish.unpublishOn", { time: fmtZoned(drafts.schedule.unpublishAt) })}</p>
       {/if}
       {#if schedulable && editing}
-        <Schedule bind:publishAt={pickPublish} bind:unpublishAt={pickUnpublish} errors={drafts.scheduleErrors} {timeZone} onclose={close} />
+        <Schedule
+          bind:publishAt={pickPublish}
+          bind:unpublishAt={pickUnpublish}
+          bind:invalid
+          errors={drafts.scheduleErrors}
+          {timeZone}
+          {now}
+          onclose={closed}
+        />
       {/if}
+      {#if drafts.unknown}<p class="note">{t("publish.unknown")}</p>{/if}
+      {#if drafts.diffUnknown}<p class="note">{t("publish.diffUnknown")}</p>{/if}
       {#if drafts.waiting}<p class="note">{t("publish.waiting")}</p>{/if}
       {#if saved}<p class="meta">{t("publish.lastSaved", { time: saved })}</p>{/if}
     </div>
     <div class="foot">
       <span class="quiet">
         {#if shown.includes("unpublish")}
-          <button type="button" class="text" disabled={saving} onclick={drafts.onunpublish}>{t("publish.unpublish")}</button>
+          <button type="button" class="text" disabled={saving} onclick={() => settled(drafts.onunpublish)}>{t("publish.unpublish")}</button>
         {/if}
         {#if mayTrash && mode === "edit"}
           <button class="trash" type="button" disabled={saving} onclick={ontrash}>{t("publish.trash")}</button>
@@ -174,7 +230,7 @@
       </span>
       {#if primary}
         <!-- Update waits for a change, as Save does; the others publish what's stored. -->
-        <button class="primary" type="button" disabled={saving || (primary === "update" && disabled)} onclick={() => act(primary)}>
+        <button class="primary" type="button" disabled={saving || (primary === "update" && disabled) || (editing && invalid)} onclick={() => act(primary)}>
           {saving && drafts.busy === primary ? t("publish.publishing") : names()[primary]}
         </button>
       {/if}
@@ -246,10 +302,12 @@
     padding: 0.75rem 1rem 0;
     border-top: 1px solid var(--c-line);
   }
+  /* Stacked, so the primary keeps the row beside them in the 20rem column. */
   .quiet {
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.25rem 1rem;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.25rem;
   }
   .foot .primary {
     margin-left: auto;

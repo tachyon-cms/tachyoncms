@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createForm } from "#lib/form/form.svelte.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
-import { cancelSchedule, isCreateRedirect, loadDocument, loadPublishing, publish, save, schedule, unpublish } from "./save.ts";
+import { cancelSchedule, diffOf, getSchedule, isCreateRedirect, loadDocument, publish, save, schedule, unpublish } from "./save.ts";
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 const { goto } = await import("$app/navigation");
@@ -191,14 +191,35 @@ test("cancelling a schedule deletes it", async () => {
   expect([sent(0)[0], sent(0)[1].method]).toEqual([`/api/pages/${ID}/schedule`, "DELETE"]);
 });
 
-test("loading asks for the diff only when published, and the schedule", async () => {
-  fetchMock.mockResolvedValueOnce(json(200, { publishAt: null, unpublishAt: null }));
-  expect(await loadPublishing({ slug: "pages", id: ID }, false)).toEqual({ diff: null, schedule: { publishAt: null, unpublishAt: null } });
-  expect(fetchMock).toHaveBeenCalledOnce();
-  fetchMock.mockReset();
+test("the schedule and the diff read their routes", async () => {
   fetchMock.mockResolvedValueOnce(json(200, { publishAt: null, unpublishAt: null }));
   fetchMock.mockResolvedValueOnce(json(200, { from: "published", to: "draft", changes: [{ path: "title" }] }));
-  const got = await loadPublishing({ slug: "pages", id: ID }, true);
-  expect(got.diff?.changes).toHaveLength(1);
+  expect(await getSchedule({ slug: "pages", id: ID })).toEqual({ publishAt: null, unpublishAt: null });
+  expect((await diffOf({ slug: "pages", id: ID })).changes).toHaveLength(1);
   expect(fetchMock.mock.calls.map((c) => c[0])).toEqual([`/api/pages/${ID}/schedule`, `/api/pages/${ID}/diff?from=published&to=draft`]);
+});
+
+test("publishing or unpublishing with unsaved changes is refused, so none are lost", async () => {
+  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit");
+  form.values.title = "typed";
+  await expect(unpublish(form, { slug: "pages", id: ID })).rejects.toThrow();
+  await expect(publish(form, { slug: "pages", id: ID })).rejects.toThrow();
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(form.values.title).toBe("typed");
+});
+
+test("publish on create patches what was typed meanwhile and arrives announcing it", async () => {
+  const form = createForm(drafted, null, "create");
+  form.values.title = "Hello";
+  fetchMock.mockResolvedValueOnce(json(201, { id: ID, title: "Hello", updatedAt: T0 }));
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "Hello again", updatedAt: T1 }));
+  await save(form, {
+    slug: "pages",
+    draft: true,
+    publish: async () => {
+      form.values.title = "Hello again";
+    },
+  });
+  expect([sent(1)[0], sent(1)[1].method]).toEqual([`/api/pages/${ID}`, "PATCH"]);
+  expect(goto).toHaveBeenCalledWith(`/admin/collections/pages/${ID}/`, { replace: true, state: { created: true, published: true } });
 });

@@ -47,14 +47,14 @@ export async function save(
     id,
     draft,
     global,
-    then,
+    publish: publishNew,
   }: {
     slug: string;
     id?: string;
     draft: boolean;
     global?: boolean;
-    /** On create, what to do with the new document before the screen moves to it (Publish). */
-    then?: (id: string) => Promise<unknown>;
+    /** On create, publishes the new document before the screen moves to it. */
+    publish?: (id: string) => Promise<unknown>;
   },
 ): Promise<Obj> {
   if (global) return patch(form, globalPath(slug), draft);
@@ -64,11 +64,16 @@ export async function save(
     const doc = await heldRequest<Obj & { id: string }>("POST", `/api/${slug}`, { json });
     await form.markSaved(doc, sent);
     let unsaved: Unsaved;
+    let published = false;
     try {
       // What was typed while it was on its way goes to the new document, so it isn't lost
-      // and a second Create can't make a second one.
+      // and a second Create can't make a second one; the same for typing during the publish.
       while (form.dirty) await patch(form, docPath(slug, doc.id), draft);
-      await then?.(doc.id);
+      if (publishNew) {
+        await publishNew(doc.id);
+        published = true;
+        while (form.dirty) await patch(form, docPath(slug, doc.id), draft);
+      }
     } catch (err) {
       if (!(err instanceof ApiError)) throw err;
       // This screen goes either way, so the edit screen gets the typing and the refusal to show.
@@ -83,7 +88,7 @@ export async function save(
     moving = docHref(slug, doc.id);
     try {
       // eslint-disable-next-line svelte/no-navigation-without-resolve
-      await goto(moving, { replace: true, state: unsaved ? { created: true, unsaved } : { created: true } });
+      await goto(moving, { replace: true, state: unsaved ? { created: true, unsaved } : published ? { created: true, published } : { created: true } });
     } finally {
       moving = null;
     }
@@ -109,6 +114,9 @@ const pathOf = ({ slug, id, global }: Target) => (global ? globalPath(slug) : do
 /** A write that isn't a save (publish, unpublish), taken as one: its answer is the new
  * baseline and `updatedAt`, so the next save's precondition holds (D15). */
 async function written(form: Form, target: Target, send: () => Promise<Obj>): Promise<Obj> {
+  // The answer becomes the form's values, keeping only what changes after this point: typing
+  // not yet saved would be replaced by the stored draft, so the caller saves it first.
+  if (form.dirty) throw new Error("save the form before publishing or unpublishing");
   const sent = form.beginSave();
   const answer = await send();
   await form.markSaved(answer, sent, () => request<Obj>("GET", pathOf(target), { query: { depth: 1, draft: true } }));
@@ -127,27 +135,26 @@ export const unpublish = (form: Form, target: Target): Promise<Obj> =>
 
 /** Sets the publish and unpublish times. Its answer has no `updatedAt`, so the document is read
  * again for it (D15). */
-export async function schedule(form: Form, target: Target, times: Schedule | Partial<Schedule>): Promise<{ schedule: Schedule; doc: Obj }> {
-  const answer = await heldRequest<Schedule>("PUT", `${pathOf(target)}/schedule`, { json: times });
+export async function schedule(form: Form, target: Target, times: Partial<Schedule>): Promise<{ schedule: Schedule; doc: Obj }> {
+  const answer = await putSchedule(target, times);
   const doc = await written(form, target, () => request<Obj>("GET", pathOf(target), { query: { depth: 1, draft: true } }));
   return { schedule: answer, doc };
 }
+
+/** Sets or cancels either time without reading the document again: a side cancelled, or an
+ * unpublish time, records no version and leaves `updatedAt` as it was. */
+export const putSchedule = (target: Target, times: Partial<Schedule>): Promise<Schedule> =>
+  heldRequest<Schedule>("PUT", `${pathOf(target)}/schedule`, { json: times });
 
 /** Cancels both times. */
 export async function cancelSchedule(target: Target): Promise<void> {
   await heldRequest("DELETE", `${pathOf(target)}/schedule`);
 }
 
-/** What the publish box needs besides the document: what's scheduled, and, for a published
- * one, whether the draft differs from it (a draft save never changes `status`). */
-export async function loadPublishing(target: Target, published: boolean, signal?: AbortSignal): Promise<{ diff: Diff | null; schedule: Schedule | null }> {
-  const path = pathOf(target);
-  const [schedule, diff] = await Promise.all([
-    request<Schedule>("GET", `${path}/schedule`, { signal }),
-    published ? diffOf(target, signal) : null,
-  ]);
-  return { diff, schedule };
-}
+/** What's scheduled for the document. */
+export const getSchedule = (target: Target, signal?: AbortSignal): Promise<Schedule> =>
+  request<Schedule>("GET", `${pathOf(target)}/schedule`, { signal });
 
+/** Whether the draft differs from the published copy (a draft save never changes `status`). */
 export const diffOf = (target: Target, signal?: AbortSignal): Promise<Diff> =>
   request<Diff>("GET", `${pathOf(target)}/diff`, { query: { from: "published", to: "draft" }, signal });

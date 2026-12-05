@@ -62,8 +62,14 @@ test.describe("drafts", { tag: "@cross" }, () => {
     });
     await button(page, "Unpublish").click();
     await expect(statusLine(page)).toHaveText("Status: Draft");
+    await expect(statusLine(page)).toBeFocused();
     expect(asked).toEqual([`Unpublish “${doc.title} again”? It will no longer be on the site.`]);
     expect((await admin.get(`/api/articles/${doc.id}`)).status()).toBe(404);
+
+    // Close puts focus back on the button that opened the picker.
+    await button(page, "Edit publish time").click();
+    await button(page, "Close").click();
+    await expect(button(page, "Edit publish time")).toBeFocused();
 
     // Schedule: picked in the browser's zone, sent as UTC.
     await button(page, "Edit publish time").click();
@@ -75,8 +81,9 @@ test.describe("drafts", { tag: "@cross" }, () => {
     await expectAccessible(page);
     await button(page, "Schedule").click();
     await expect(statusLine(page)).toHaveText("Status: Scheduled");
+    await expect(button(page, "Edit publish time")).toBeFocused();
     // WebKit's Intl joins the date and the time with "at".
-    await expect(box(page).getByText(/^Scheduled for Dec 6, 2030(,| at) 9:00\sAM/)).toBeVisible();
+    await expect(box(page).getByText(/^Scheduled for Dec 6, 2030(,| at) 9:00\sAM GMT\+13 /)).toBeVisible();
     expect(await (await admin.get(`/api/articles/${doc.id}/schedule`)).json()).toEqual({ publishAt: "2030-12-05T20:00:00Z", unpublishAt: null });
     await expect(button(page, "Publish now")).toBeVisible();
 
@@ -92,19 +99,25 @@ test.describe("drafts", { tag: "@cross" }, () => {
 
     await button(page, "Cancel the schedule").click();
     await expect(statusLine(page)).toHaveText("Status: Draft");
+    await expect(statusLine(page)).toBeFocused();
     expect(await (await admin.get(`/api/articles/${doc.id}/schedule`)).json()).toEqual({ publishAt: null, unpublishAt: null });
   });
 
   test("Publish now publishes and drops the pending publish", async ({ page, admin }) => {
     const doc = await newArticle(admin);
-    const res = await admin.put(`/api/articles/${doc.id}/schedule`, { data: { publishAt: "2030-01-01T00:00:00Z" } });
+    const times = { publishAt: "2030-01-01T00:00:00Z", unpublishAt: "2031-01-01T00:00:00Z" };
+    const res = await admin.put(`/api/articles/${doc.id}/schedule`, { data: times });
     expect(res.status(), await res.text()).toBe(200);
     await signIn(page, "editor");
     await page.goto(doc.href);
     await expect(statusLine(page)).toHaveText("Status: Scheduled");
     await button(page, "Publish now").click();
     await expect(statusLine(page)).toHaveText("Status: Published");
-    expect(await (await admin.get(`/api/articles/${doc.id}/schedule`)).json()).toEqual({ publishAt: null, unpublishAt: null });
+    // Gone once the pending publish is dropped, after the publish itself.
+    await expect(button(page, "Cancel the schedule")).toHaveCount(0);
+    // The unpublish time set beside it stays.
+    await expect(box(page).getByText(/^Unpublish on Jan 1, 2031/)).toBeVisible();
+    expect(await (await admin.get(`/api/articles/${doc.id}/schedule`)).json()).toEqual({ publishAt: null, unpublishAt: times.unpublishAt });
     expect((await stored(admin, doc.id)).status).toBe("published");
   });
 
@@ -117,6 +130,7 @@ test.describe("drafts", { tag: "@cross" }, () => {
     await button(page, "Publish").click();
     await expect(page).toHaveURL(/\/admin\/collections\/articles\/[0-9a-f-]{36}\/$/);
     await expect(statusLine(page)).toHaveText("Status: Published");
+    await expect(page.getByRole("status").filter({ hasText: "Published." })).toBeVisible();
     const id = /articles\/([^/]+)\//.exec(page.url())![1];
     expect((await stored(admin, id)).status).toBe("published");
   });
@@ -132,5 +146,91 @@ test.describe("drafts", { tag: "@cross" }, () => {
     await expect(statusLine(page)).toHaveText("Status: Draft");
     expect((await admin.get(`/api/articles/${doc.id}`)).status()).toBe(404);
     await expectAccessible(page);
+  });
+
+  test("Unpublish saves what was typed first", async ({ page, admin }) => {
+    const doc = await newArticle(admin);
+    expect((await admin.post(`/api/articles/${doc.id}/publish`)).status()).toBe(200);
+    await signIn(page, "editor");
+    await page.goto(doc.href);
+    await expect(statusLine(page)).toHaveText("Status: Published");
+    await page.getByLabel("Title").fill(`${doc.title} typed`);
+    page.once("dialog", (d) => void d.accept());
+    await button(page, "Unpublish").click();
+    await expect(statusLine(page)).toHaveText("Status: Draft");
+    await expect(page.getByLabel("Title")).toHaveValue(`${doc.title} typed`);
+    expect((await stored(admin, doc.id)).title).toBe(`${doc.title} typed`);
+    await expect(button(page, "Save draft")).toBeDisabled();
+  });
+
+  test("a schedule that couldn't be read is said, and Publish reads it first", async ({ page, admin }) => {
+    const doc = await newArticle(admin);
+    expect((await admin.put(`/api/articles/${doc.id}/schedule`, { data: { publishAt: "2030-01-01T00:00:00Z" } })).status()).toBe(200);
+    const path = `**/api/articles/${doc.id}/schedule`;
+    await page.route(path, (route) => (route.request().method() === "GET" ? route.abort() : route.fallback()));
+    await signIn(page, "editor");
+    await page.goto(doc.href);
+    await expect(box(page).getByText("Couldn't check the schedule; reload to see it.")).toBeVisible();
+    await expect(statusLine(page)).toHaveText("Status: Draft");
+    // Still unreadable: nothing is published blind.
+    await button(page, "Publish").click();
+    await expect(box(page).getByRole("alert")).toBeVisible();
+    expect((await stored(admin, doc.id)).status).toBe("draft");
+    // Readable again: Publish finds the pending publish and drops it.
+    await page.unroute(path);
+    await button(page, "Publish").click();
+    await expect(statusLine(page)).toHaveText("Status: Published");
+    await expect(box(page).getByText("Couldn't check the schedule; reload to see it.")).toHaveCount(0);
+    await expect(button(page, "Cancel the schedule")).toHaveCount(0);
+    expect(await (await admin.get(`/api/articles/${doc.id}/schedule`)).json()).toEqual({ publishAt: null, unpublishAt: null });
+  });
+
+  test("a pending publish that couldn't be dropped is said, with Cancel", async ({ page, admin }) => {
+    const doc = await newArticle(admin);
+    expect((await admin.put(`/api/articles/${doc.id}/schedule`, { data: { publishAt: "2030-01-01T00:00:00Z" } })).status()).toBe(200);
+    await signIn(page, "editor");
+    await page.goto(doc.href);
+    await page.route(`**/api/articles/${doc.id}/schedule`, (route) => (route.request().method() === "PUT" ? route.abort() : route.fallback()));
+    await button(page, "Publish now").click();
+    await expect(box(page).getByText(/^Published, but the scheduled publish is still set for Jan 1, 2030.*Cancel it, or it will replace this\.$/)).toBeVisible();
+    await expect(statusLine(page)).toHaveText("Status: Published");
+    await expect(button(page, "Cancel the schedule")).toBeVisible();
+    await expect(button(page, "Unpublish")).toBeVisible();
+    await page.unrouteAll();
+    await button(page, "Cancel the schedule").click();
+    await expect(button(page, "Cancel the schedule")).toHaveCount(0);
+    expect(await (await admin.get(`/api/articles/${doc.id}/schedule`)).json()).toEqual({ publishAt: null, unpublishAt: null });
+  });
+
+  test("picked times are checked before anything is sent", async ({ page, admin }) => {
+    const doc = await newArticle(admin);
+    await signIn(page, "editor");
+    await page.goto(doc.href);
+    await button(page, "Edit publish time").click();
+    const publishOn = box(page).getByRole("group", { name: "Publish on", exact: true });
+    const unpublishOn = box(page).getByRole("group", { name: "Unpublish on", exact: true });
+    await publishOn.getByLabel("Date").fill("2001-01-01");
+    await publishOn.getByLabel("Time").fill("09:00");
+    await expect(box(page).getByText("Publish on must be in the future")).toBeVisible();
+    await expect(button(page, "Publish")).toBeDisabled();
+    await publishOn.getByLabel("Date").fill("");
+    await expect(box(page).getByText("Publish on needs a date too")).toBeVisible();
+    await expect(button(page, "Publish")).toBeDisabled();
+    await publishOn.getByLabel("Date").fill("2030-12-06");
+    await unpublishOn.getByLabel("Date").fill("2030-12-05");
+    await unpublishOn.getByLabel("Time").fill("09:00");
+    await expect(box(page).getByText("Unpublish on must be after the publish time")).toBeVisible();
+    await expect(button(page, "Schedule")).toBeDisabled();
+    await expectAccessible(page);
+
+    // An unpublish time alone goes with the publish.
+    await publishOn.getByLabel("Time").fill("");
+    await publishOn.getByLabel("Date").fill("");
+    await expect(button(page, "Publish")).toBeEnabled();
+    await button(page, "Publish").click();
+    await expect(statusLine(page)).toHaveText("Status: Published");
+    // Drawn once the server has it.
+    await expect(box(page).getByText(/^Unpublish on Dec 5, 2030(,| at) 9:00\sAM GMT\+13$/)).toBeVisible();
+    expect(await (await admin.get(`/api/articles/${doc.id}/schedule`)).json()).toEqual({ publishAt: null, unpublishAt: "2030-12-04T20:00:00Z" });
   });
 });

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import PublishBox from "./PublishBox.svelte";
 import type { PublishState } from "./state.ts";
@@ -104,7 +104,7 @@ test("a future time turns Publish into Schedule and sends it as UTC", async () =
   const [date, time] = [screen.getAllByLabelText("Date")[0], screen.getAllByLabelText("Time")[0]];
   await fireEvent.input(date, { target: { value: "2030-12-06" } });
   await fireEvent.input(time, { target: { value: "09:00" } });
-  expect(line()).toMatch(/^Publish: Dec 6, 2030, 9:00\sAM Edit$/);
+  expect(line()).toMatch(/^Publish: Dec 6, 2030, 9:00\sAM GMT\+13 Edit$/);
   await fireEvent.click(screen.getByRole("button", { name: "Schedule" }));
   // 09:00 in Auckland in December (NZDT, +13) is 20:00 the day before in UTC.
   expect(onschedule).toHaveBeenCalledWith("2030-12-05T20:00:00.000Z", null);
@@ -114,7 +114,7 @@ test("scheduled reads its time, and saves since then wait", () => {
   render(PublishBox, {
     props: { ...drafted("scheduled", true, { schedule: { publishAt: at, unpublishAt: null }, waiting: true }), timeZone: "UTC" },
   });
-  expect(screen.getByText(/^Scheduled for Dec 6, 2030, 9:00\s?AM$/)).toBeTruthy();
+  expect(screen.getByText(/^Scheduled for Dec 6, 2030, 9:00\s?AM UTC$/)).toBeTruthy();
   expect(screen.getByText("Changes since scheduling will wait for the next publish.")).toBeTruthy();
 });
 
@@ -127,4 +127,85 @@ test("Unpublish and Cancel call back", async () => {
   render(PublishBox, { props: drafted("scheduled", true, { oncancelschedule, schedule: { publishAt: at, unpublishAt: null } }) });
   await fireEvent.click(screen.getByRole("button", { name: "Cancel the schedule" }));
   expect(oncancelschedule).toHaveBeenCalledOnce();
+});
+
+const statusP = () => [...document.querySelectorAll("p")].find((p) => p.textContent?.trim().startsWith("Status:"));
+const pick = async (group: string, date: string, time: string) => {
+  const g = screen.getByRole("group", { name: group });
+  await fireEvent.input(g.querySelector('input[type="date"]')!, { target: { value: date } });
+  await fireEvent.input(g.querySelector('input[type="time"]')!, { target: { value: time } });
+};
+
+test("after Unpublish or Cancel, focus goes to the status line", async () => {
+  const { unmount } = render(PublishBox, { props: drafted("published", true, { onunpublish: async () => true }) });
+  await fireEvent.click(screen.getByRole("button", { name: "Unpublish" }));
+  await waitFor(() => expect(document.activeElement).toBe(statusP()));
+  unmount();
+  render(PublishBox, { props: drafted("scheduled", true, { schedule: { publishAt: at, unpublishAt: null }, oncancelschedule: async () => true }) });
+  await fireEvent.click(screen.getByRole("button", { name: "Cancel the schedule" }));
+  await waitFor(() => expect(document.activeElement).toBe(statusP()));
+});
+
+test("after Close or a schedule, focus goes back to Edit publish time", async () => {
+  render(PublishBox, { props: { ...drafted("draft", true, { onschedule: async () => true }), timeZone: "UTC" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Edit publish time" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit publish time" })));
+  await fireEvent.click(screen.getByRole("button", { name: "Edit publish time" }));
+  await pick("Publish on", "2030-12-06", "09:00");
+  await fireEvent.click(screen.getByRole("button", { name: "Schedule" }));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit publish time" })));
+});
+
+test("a past time, or a time without a date, blocks publishing until fixed", async () => {
+  render(PublishBox, { props: { ...drafted("draft", true), timeZone: "UTC" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Edit publish time" }));
+  await pick("Publish on", "2001-01-01", "09:00");
+  expect(screen.getByText("Publish on must be in the future")).toBeTruthy();
+  expect((screen.getByRole("button", { name: "Publish" }) as HTMLButtonElement).disabled).toBe(true);
+  await pick("Publish on", "", "09:00");
+  expect(screen.getByText("Publish on needs a date too")).toBeTruthy();
+  expect((screen.getByRole("button", { name: "Publish" }) as HTMLButtonElement).disabled).toBe(true);
+  await pick("Publish on", "", "");
+  expect((screen.getByRole("button", { name: "Publish" }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+test("an unpublish time must come after the publish time", async () => {
+  render(PublishBox, { props: { ...drafted("draft", true), timeZone: "UTC" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Edit publish time" }));
+  await pick("Publish on", "2030-12-06", "09:00");
+  await pick("Unpublish on", "2030-12-06", "09:00");
+  expect(screen.getByText("Unpublish on must be after the publish time")).toBeTruthy();
+  expect((screen.getByRole("button", { name: "Schedule" }) as HTMLButtonElement).disabled).toBe(true);
+  await pick("Unpublish on", "2030-12-07", "09:00");
+  expect(screen.queryByText("Unpublish on must be after the publish time")).toBeNull();
+  expect((screen.getByRole("button", { name: "Schedule" }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+test("an unpublish time alone goes with the publish", async () => {
+  const onpublish = vi.fn();
+  render(PublishBox, { props: { ...drafted("draft", true, { onpublish }), timeZone: "UTC" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Edit publish time" }));
+  await pick("Unpublish on", "2030-12-07", "09:00");
+  await fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+  expect(onpublish).toHaveBeenCalledWith("2030-12-07T09:00:00.000Z");
+});
+
+test("the schedule lines name the zone", () => {
+  render(PublishBox, {
+    props: { ...drafted("scheduled", true, { schedule: { publishAt: at, unpublishAt: "2030-12-07T09:00:00Z" } }), timeZone: "Pacific/Auckland" },
+  });
+  expect(screen.getByText(/^Scheduled for Dec 6, 2030,? (at )?10:00\sPM GMT\+13$/)).toBeTruthy();
+  expect(screen.getByText(/^Unpublish on Dec 7, 2030,? (at )?10:00\sPM GMT\+13$/)).toBeTruthy();
+});
+
+test("a scheduled republish keeps Unpublish and says what's live", () => {
+  render(PublishBox, { props: drafted("scheduled", true, { schedule: { publishAt: at, unpublishAt: null }, live: "changed" }) });
+  expect(shown()).toEqual(["Save draft", "Edit publish time", "Cancel the schedule", "Unpublish", "Publish now"]);
+  expect(statusP()?.textContent?.replace(/\s+/g, " ").trim()).toBe("Status: Published, with unpublished changes");
+});
+
+test("a schedule that couldn't be read says so", () => {
+  render(PublishBox, { props: drafted("draft", true, { unknown: true }) });
+  expect(screen.getByText("Couldn't check the schedule; reload to see it.")).toBeTruthy();
 });

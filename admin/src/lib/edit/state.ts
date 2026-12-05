@@ -26,8 +26,12 @@ export function publishState(doc: Obj | null, diff: Diff | null, schema: Schema,
 }
 
 /** The publish box's buttons for `state`, as D15's table has them. `future`: a publish time
- * ahead is picked, so the publish button schedules instead, as WordPress's does. */
-export function buttons(state: PublishState, { publish, future = false }: { publish: boolean; future?: boolean }): Button[] {
+ * ahead is picked, so the publish button schedules instead, as WordPress's does. `live`: a
+ * scheduled document is published already, so it can still be taken down. */
+export function buttons(
+  state: PublishState,
+  { publish, future = false, live = false }: { publish: boolean; future?: boolean; live?: boolean },
+): Button[] {
   if (!publish) return ["saveDraft"];
   switch (state) {
     case "new":
@@ -38,6 +42,6 @@ export function buttons(state: PublishState, { publish, future = false }: { publ
     case "changed":
       return ["saveDraft", "unpublish", "publishChanges"];
     case "scheduled":
-      return ["saveDraft", future ? "schedule" : "publishNow"];
+      return ["saveDraft", ...(live ? (["unpublish"] as const) : []), future ? "schedule" : "publishNow"];
   }
 }

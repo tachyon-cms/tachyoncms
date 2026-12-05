@@ -7,7 +7,19 @@
 
   // `dateOnly`: one date input, the `YYYY-MM-DD` string as is. Otherwise a date and a time in
   // the browser's zone, named beside them, stored as UTC (D14).
-  let { field, value = $bindable(), readOnly, errors, compact, timeZone = browserZone() }: FieldProps & { timeZone?: string } = $props();
+  let {
+    field,
+    value = $bindable(),
+    readOnly,
+    errors,
+    compact,
+    timeZone = browserZone(),
+    incomplete = $bindable(false),
+  }: FieldProps & {
+    timeZone?: string;
+    /** A time typed without a date, which leaves the value empty. */
+    incomplete?: boolean;
+  } = $props();
   let date = $state("");
   let time = $state("");
   const instant = (d: string, tm: string) => (d ? toUtc(d, tm || "00:00", timeZone) : null);
@@ -24,6 +36,7 @@
 
   function emit() {
     value = instant(date, time);
+    incomplete = !date && !!time;
   }
 </script>
 

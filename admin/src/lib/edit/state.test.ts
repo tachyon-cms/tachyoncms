@@ -44,3 +44,9 @@ const D15_TABLE: [PublishState, { publish: boolean; future?: boolean }, Button[]
 test.each(D15_TABLE)("%s with %o gives %o", (state, access, expected) => {
   expect(buttons(state, access)).toEqual(expected);
 });
+
+test("a scheduled republish of a published document keeps Unpublish", () => {
+  expect(buttons("scheduled", { publish: true, live: true })).toEqual(["saveDraft", "unpublish", "publishNow"]);
+  expect(buttons("scheduled", { publish: true, live: true, future: true })).toEqual(["saveDraft", "unpublish", "schedule"]);
+  expect(buttons("scheduled", { publish: false, live: true })).toEqual(["saveDraft"]);
+});

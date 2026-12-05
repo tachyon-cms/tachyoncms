@@ -11,10 +11,11 @@
     cancelSchedule,
     diffOf,
     type DocAccess,
+    getSchedule,
     isCreateRedirect,
     loadDocument,
-    loadPublishing,
     publish,
+    putSchedule,
     save as saveForm,
     schedule as scheduleDoc,
     type Target,
@@ -81,6 +82,9 @@
   let waiting = $state(false);
   let busy = $state<Button | null>(null);
   let scheduleErrors = $state<{ publishAt?: string[]; unpublishAt?: string[] }>({});
+  // Reads that failed, so the box says so instead of showing a guess.
+  let schedUnknown = $state(false);
+  let diffUnknown = $state(false);
   let formEl = $state<HTMLFormElement>();
   let title = $state<HTMLElement>();
   let summary = $state<HTMLElement>();
@@ -101,7 +105,7 @@
   function load(s: string, i: string, e: SchemaEntry | undefined, m: "create" | "edit", draft: boolean) {
     form = access = loadError = problem = undefined;
     stored = diff = sched = null;
-    waiting = false;
+    waiting = schedUnknown = diffUnknown = false;
     scheduleErrors = {};
     status = "";
     failures = [];
@@ -110,6 +114,7 @@
     // What the create screen handed over, taken off the history entry at once, so leaving
     // before the load ends can't have Back replay it.
     const created = m === "edit" && !!page.state.created;
+    const announce = page.state.published ? t("publish.published") : t("edit.saved");
     const left = created ? page.state.unsaved : undefined;
     // eslint-disable-next-line svelte/no-navigation-without-resolve
     if (created) void goto(page.url.href, { shallow: true, replace: true, state: {} });
@@ -126,7 +131,7 @@
         if (!form.dirty) form = createForm(e, doc, m, a.fields);
       }
       Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields });
-      if (created) void arrived(left);
+      if (created) void arrived(left, announce);
     };
     if (m === "create") {
       // Nothing is stored yet for a document's own answer to judge.
@@ -137,15 +142,19 @@
     loadDocument(s, i, { draft, signal: ctl.signal, global })
       .then(async ({ doc, access: a }) => {
         if (draft) {
+          const where = { slug: s, id: i, global };
           const published = doc.status === "published" && !legacyStatus(e.schema);
-          // Without these the box still saves and publishes; it just can't tell what's
-          // scheduled or whether the draft differs.
-          const extra = await loadPublishing({ slug: s, id: i, global }, published, ctl.signal).catch((err: unknown) => {
+          // A failed read is said in the box, not guessed at; an abort ends the load.
+          const failed = (err: unknown) => {
             if (err instanceof DOMException && err.name === "AbortError") throw err;
-            return null;
-          });
-          diff = extra?.diff ?? null;
-          sched = extra?.schedule ?? null;
+            return undefined;
+          };
+          const [sc, d] = await Promise.all([
+            getSchedule(where, ctl.signal).catch(failed),
+            published ? diffOf(where, ctl.signal).catch(failed) : null,
+          ]);
+          [sched, schedUnknown] = [sc ?? null, sc === undefined];
+          [diff, diffUnknown] = [d ?? null, d === undefined];
         }
         start(doc, a);
       })
@@ -176,14 +185,14 @@
 
   /** Just made on the create screen, which this one replaced. Says so and starts focus here,
    * rather than on the page itself; or shows why what was typed meanwhile wasn't saved. */
-  async function arrived(left: Unsaved) {
+  async function arrived(left: Unsaved, announce: string) {
     if (left) {
       await refused(new ApiError(left.error));
       // The summary took focus when there is one.
       if (!failures.length) title?.focus();
       return;
     }
-    status = t("edit.saved");
+    status = announce;
     await tick();
     title?.focus();
   }
@@ -195,8 +204,10 @@
     await tick();
     if (!(err instanceof ApiError) || !err.errors.length) return;
     if (err.code !== "missing-link") return showErrors(err.errors);
-    await showErrors(err.errors.map((x) => ({ ...x, message: t("publish.missingLinkField") })));
-    failures = failures.map((f) => ({ ...f, label: "", message: t("publish.missingLink", { label: f.label }) }));
+    // The entry for errors past the cap has no path, and stays as the server words it.
+    const linkMessage = t("publish.missingLinkField");
+    await showErrors(err.errors.map((x) => (x.path ? { ...x, message: linkMessage } : x)));
+    failures = failures.map((f) => (f.message === linkMessage ? { ...f, label: "", message: t("publish.missingLink", { label: f.label }) } : f));
   }
 
   /** Shows `errors` on the form (D13): each on its field, what holds it opened, all listed in the
@@ -257,10 +268,7 @@
    * needs fixing first, which the summary then lists. */
   function begin(draft: boolean): boolean {
     if (!form || !schema || saving) return false;
-    status = "";
-    problem = undefined;
-    scheduleErrors = {};
-    fieldErrors.clear();
+    reset();
     // An entry an editor couldn't read, at any depth, left the value as it was, so its field
     // isn't checked: the editor shows its own message, which the summary repeats.
     // A field a condition hides can't be fixed, so it isn't checked (D13).
@@ -268,11 +276,19 @@
       if (readOnly(f, path) || filledByServer(f)) return;
       return clientCheck(f, at(form!.values, path), { draft });
     });
-    // Focusing the summary takes focus from the field, whose leaving shows its own message.
-    failures = [];
     if (!found.length) return true;
     void showErrors(found);
     return false;
+  }
+
+  /** Clears what the last action said: its message, the summary and each field's errors. */
+  function reset() {
+    status = "";
+    problem = undefined;
+    scheduleErrors = {};
+    fieldErrors.clear();
+    // Focusing the summary takes focus from the field, whose leaving shows its own message.
+    failures = [];
   }
 
   /** Runs `act` as the box's `button`, showing what the server says if it refuses. */
@@ -291,9 +307,10 @@
 
   const target = $derived<Target>({ slug, id, global });
   const legacy = $derived(!!schema && legacyStatus(schema));
-  /** Saves the draft if anything is unsaved, as Publish and Schedule do first (D15). */
+  /** Saves the draft while anything is unsaved, typing during the save too, as Publish,
+   * Unpublish and Schedule do first (D15): their answers replace the form's values. */
   async function saveFirst() {
-    if (form!.dirty || context.invalid.size) await saved(await saveForm(form!, { slug, id, draft: drafts, global }));
+    while (form!.dirty) await saved(await saveForm(form!, { slug, id, draft: drafts, global }));
   }
   /** Takes a draft save's answer: a published document's draft may now differ, and a scheduled
    * publish won't ship it. */
@@ -301,7 +318,13 @@
     if (!drafts) return;
     stored = answer;
     if (sched?.publishAt) waiting = true;
-    if (answer.status === "published" && !legacy && can(slug, "readDrafts")) diff = await diffOf(target).catch(() => diff);
+    if (answer.status !== "published" || legacy || !can(slug, "readDrafts")) return;
+    try {
+      diff = await diffOf(target);
+      diffUnknown = false;
+    } catch {
+      diffUnknown = true;
+    }
   }
 
   async function save(e: SubmitEvent) {
@@ -316,33 +339,51 @@
   }
 
   /** Publish, Update, Publish changes and Publish now: save if dirty, then publish what's
-   * stored. A new document is made first and published before the screen moves to it. */
-  async function onpublish() {
-    if (!begin(false)) return;
-    const button = publishButton;
-    await run(button, async () => {
+   * stored, then set an unpublish time picked alone. A new document is made first and
+   * published before the screen moves to it. True once published. */
+  async function onpublish(unpublishAt: string | null): Promise<boolean> {
+    if (!begin(false)) return false;
+    let done = false;
+    await run(publishButton, async () => {
       if (mode === "create") {
-        await saveForm(form!, { slug, draft: drafts, then: (newId) => publish(form!, { slug, id: newId }) });
+        await saveForm(form!, { slug, draft: drafts, publish: (newId) => publish(form!, { slug, id: newId }) });
         return;
       }
+      // Not blind: a pending publish this box can't see would replace this one later.
+      if (schedUnknown) [sched, schedUnknown] = [await getSchedule(target), false];
       await saveFirst();
       stored = await publish(form!, target);
       diff = { changes: [] };
-      waiting = false;
+      [waiting, diffUnknown, done] = [false, false, true];
       status = t("publish.published");
-      // A pending publish would later ship the older snapshot over this one.
-      if (sched?.publishAt) sched = (await scheduleDoc(form!, target, { publishAt: null })).schedule;
+      // shortcut: a publish doesn't cancel a pending scheduled publish on the server yet, which
+      // would later ship the older snapshot over this one; drop when the server cancels it.
+      const pending = sched?.publishAt;
+      const times = { ...(pending ? { publishAt: null } : {}), ...(unpublishAt ? { unpublishAt } : {}) };
+      if (!Object.keys(times).length) return;
+      try {
+        sched = await putSchedule(target, times);
+      } catch (err) {
+        const why = errorText(err);
+        problem = pending ? { ...why, text: t("publish.stillScheduled", { time: zoned(pending) }) } : { ...why, text: t("publish.unpublishNotSet") };
+      }
     });
+    return done;
   }
 
-  async function onunpublish() {
-    if (!form || saving || !confirm(t("publish.confirmUnpublish", { title: heading }))) return;
-    problem = undefined;
+  async function onunpublish(): Promise<boolean> {
+    if (!form || saving || !confirm(t("publish.confirmUnpublish", { title: heading }))) return false;
+    reset();
+    let done = false;
     await run("unpublish", async () => {
+      // Unsaved typing would be replaced by the stored draft the answer carries.
+      await saveFirst();
       stored = await unpublish(form!, target);
       diff = null;
+      done = true;
       status = t("publish.unpublished");
     });
+    return done;
   }
 
   /** Saves if dirty, then sets the times; true once scheduled. The schedule snapshots the
@@ -370,16 +411,25 @@
     return done;
   }
 
-  async function oncancelschedule() {
-    if (saving) return;
-    problem = undefined;
+  /** Cancels the publish time; an unpublish time set beside it stays. */
+  async function oncancelschedule(): Promise<boolean> {
+    if (saving) return false;
+    reset();
+    let done = false;
     await run("schedule", async () => {
-      await cancelSchedule(target);
-      sched = { publishAt: null, unpublishAt: null };
-      waiting = false;
+      if (sched?.unpublishAt) sched = await putSchedule(target, { publishAt: null });
+      else {
+        await cancelSchedule(target);
+        sched = { publishAt: null, unpublishAt: null };
+      }
+      [waiting, done] = [false, true];
       status = t("publish.unscheduled");
     });
+    return done;
   }
+
+  // The time as the box shows it, for a message.
+  const zoned = (iso: string) => new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(Date.parse(iso));
 
   /** Move to Trash (D15): no confirm, as WordPress; the list says so and offers Undo. */
   async function trash() {
@@ -401,6 +451,8 @@
   // On create nothing is stored for a document's own answer to judge, so the collection's says.
   const mayPublish = $derived(mode === "create" ? can(slug, "publish") : access?.publish === true);
   const where = $derived(schema ? publishState(mode === "create" ? null : stored, diff, schema, legacy ? null : sched) : "new");
+  // A scheduled document that's live: what its published copy is, beside the pending publish.
+  const live = $derived(where === "scheduled" && stored?.status === "published" && !legacy ? (diff?.changes.length ? "changed" : "published") : undefined);
   const publishButton = $derived<Button>(
     where === "published" ? "update" : where === "changed" ? "publishChanges" : where === "scheduled" ? "publishNow" : "publish",
   );
@@ -496,6 +548,9 @@
                     schedule: legacy ? null : sched,
                     noSchedule: legacy,
                     waiting,
+                    live,
+                    unknown: schedUnknown,
+                    diffUnknown,
                     busy,
                     scheduleErrors,
                     onpublish,

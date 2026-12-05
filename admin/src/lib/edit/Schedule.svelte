@@ -7,17 +7,38 @@
   let {
     publishAt = $bindable(),
     unpublishAt = $bindable(),
+    invalid = $bindable(false),
     errors = {},
     timeZone,
+    now,
     onclose,
   }: {
     publishAt: string | null;
     unpublishAt: string | null;
+    /** Whether a time can't be used as it stands, so nothing should be sent yet. */
+    invalid?: boolean;
+    /** What the server said of each time. */
     errors?: { publishAt?: string[]; unpublishAt?: string[] };
     timeZone: string;
+    now: number;
     onclose: () => void;
   } = $props();
   const access = { create: true, update: true };
+  let partPublish = $state(false);
+  let partUnpublish = $state(false);
+  // The server's own checks (a future time, unpublish after publish), said before sending.
+  const check = (at: string | null, part: boolean, after?: string | null): string[] =>
+    part
+      ? [t("schedule.needsDate")]
+      : at && Date.parse(at) <= now
+        ? [t("schedule.future")]
+        : at && after && Date.parse(at) <= Date.parse(after)
+          ? [t("schedule.afterPublish")]
+          : [];
+  const mine = $derived({ publishAt: check(publishAt, partPublish), unpublishAt: check(unpublishAt, partUnpublish, publishAt) });
+  $effect(() => {
+    invalid = mine.publishAt.length + mine.unpublishAt.length > 0;
+  });
 </script>
 
 <div class="schedule">
@@ -25,17 +46,19 @@
     field={{ name: "publishAt", type: "date", label: t("schedule.publishAt") }}
     path="publishAt"
     bind:value={publishAt}
+    bind:incomplete={partPublish}
     readOnly={false}
-    errors={errors.publishAt ?? []}
+    errors={[...mine.publishAt, ...(errors.publishAt ?? [])]}
     {access}
     {timeZone}
   />
   <DateField
-    field={{ name: "unpublishAt", type: "date", label: t("schedule.unpublishAt") }}
+    field={{ name: "unpublishAt", type: "date", label: t("schedule.unpublishAt"), admin: { description: t("schedule.optional") } }}
     path="unpublishAt"
     bind:value={unpublishAt}
+    bind:incomplete={partUnpublish}
     readOnly={false}
-    errors={errors.unpublishAt ?? []}
+    errors={[...mine.unpublishAt, ...(errors.unpublishAt ?? [])]}
     {access}
     {timeZone}
   />
