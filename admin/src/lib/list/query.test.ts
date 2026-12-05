@@ -90,8 +90,8 @@ test("a where that isn't a filter is dropped, never thrown", () => {
     expect(state.where, junk).toBeUndefined();
     expect(() => listQuery(posts, state, true)).not.toThrow();
   }
-  // {} is a filter with no conditions: harmless, and kept.
-  expect(at("?where=%7B%7D").where).toEqual({});
+  // {} filters nothing, so it's no filter.
+  expect(at("?where=%7B%7D").where).toBeUndefined();
   const ok = { and: [{ or: [{ a: { equals: 1 } }] }, { b: { exists: true } }] };
   expect(at(`?where=${encodeURIComponent(JSON.stringify(ok))}`).where).toEqual(ok);
 });
@@ -103,9 +103,13 @@ test("what the schema can't take falls back to the defaults", () => {
   expect(forSchema(s, { ...empty, limit: 20 }).limit).toBe(20);
   expect(forSchema(s, { ...empty, sort: "-title" }).sort).toBe("-title");
   for (const sort of ["-nope", "summary.x", "status", "_status"]) expect(forSchema(s, { ...empty, sort }).sort, sort).toBeUndefined();
-  expect(forSchema(s, { ...empty, sort: "title" }, (f) => f !== "title").sort).toBeUndefined();
+  expect(forSchema(s, { ...empty, sort: "title" }, true, (f) => f !== "title").sort).toBeUndefined();
   expect(listQuery(s, { ...empty, sort: "nope" }, true).sort).toBe("-updatedAt");
   expect(forSchema({ ...posts, versions: undefined }, { ...empty, status: "draft" }).status).toBeUndefined();
+  // Someone who can't read drafts has no tabs, so the address can't pick one either.
+  expect(forSchema(posts, { ...empty, status: "draft" }, false).status).toBeUndefined();
+  expect(listQuery(posts, { ...empty, status: "draft" }, false).where).toBeUndefined();
+  expect(forSchema(posts, { ...empty, status: "draft" }, true).status).toBe("draft");
 });
 
 test("the search leaves out fields the caller can't read", () => {

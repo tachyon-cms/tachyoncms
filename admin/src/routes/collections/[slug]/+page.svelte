@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
   import { request } from "#lib/api/client.ts";
@@ -40,13 +41,13 @@
   );
   // Built-ins are on every document; a field shows only when the caller may read it.
   const readable = (name: string) => BUILT_INS.includes(name) || fieldAccess(slug, name.split(".")[0]).read;
-  // What the address asks for, less what this collection can't take (a page size it doesn't
-  // offer, a sort it can't do, a tab where there are no drafts).
-  const list = $derived(schema ? forSchema(schema, listState(page.url), readable) : listState(page.url));
   const label = $derived(schema ? labelOf(schema) : { singular: "", plural: "" });
   // In a sentence: "No articles yet", but "No FAQs yet".
   const inline = $derived(/^.[a-z]/.test(label.plural) ? label.plural.charAt(0).toLowerCase() + label.plural.slice(1) : label.plural);
   const readDrafts = $derived(!!schema?.versions?.drafts && can(slug, "readDrafts"));
+  // What the address asks for, less what this collection can't take (a page size it doesn't
+  // offer, a sort it can't do, a tab where there are no drafts).
+  const list = $derived(schema ? forSchema(schema, listState(page.url), readDrafts, readable) : listState(page.url));
   const columns = $derived(schema ? columnsFor(schema).filter(readable) : []);
   const title = $derived(schema && titleField(schema));
   // The title links to the edit screen; without a title column, the first column does.
@@ -68,6 +69,7 @@
   let changed = $state(0);
   // A trash or an undo on its way, so neither is sent twice.
   let busy = $state(false);
+  let heading = $state<HTMLElement>();
   let searchBox = $state<HTMLInputElement>();
   // Back, Clear and a tab put the box's text back in step with the address.
   $effect(() => {
@@ -91,7 +93,11 @@
     error = undefined;
     request<Answer>("GET", `/api/${slug}`, { query, signal: ctl.signal })
       .then((a) => {
+        const again = answer?.slug === from;
         answer = { ...a, slug: from };
+        // A link that held focus can go with the reload (Next onto the last page, Clear);
+        // focus then lands on the heading rather than the whole page (WCAG 2.4.3).
+        if (again) void tick().then(() => document.activeElement === document.body && heading?.focus({ preventScroll: true }));
         // Past the last page (its last row trashed, say): go to the last one there is.
         const last = Math.ceil(a.totalDocs / query.limit!);
         if (!a.docs.length && last && at > last) void goto(go({ page: last }), { replaceState: true });
@@ -173,7 +179,7 @@
     <h1>{t("errors.notFound")}</h1>
   {:else}
     <div class="head">
-      <h1>{label.plural}</h1>
+      <h1 tabindex="-1" bind:this={heading}>{label.plural}</h1>
       {#if mayCreate}
         <a class="button" href={adminHref("collections", slug, "new")}>{t("dashboard.addNew")}</a>
       {/if}
@@ -224,7 +230,7 @@
       <div class="empty">
         {#if filtered}
           <p>{t("list.noMatch", { label: inline })}</p>
-          <a class="button" href={go({ search: "", where: undefined, status: undefined, page: 1 })}>{t("list.clear")}</a>
+          <a class="button" data-sveltekit-reset="false" href={go({ search: "", where: undefined, status: undefined, page: 1 })}>{t("list.clear")}</a>
         {:else}
           <p>{t("list.empty", { label: inline })}</p>
           {#if mayCreate}

@@ -34,7 +34,8 @@ function parseWhere(s: string | null): Where | undefined {
   if (!s) return undefined;
   try {
     const w: unknown = JSON.parse(s);
-    return isWhere(w) ? w : undefined;
+    // An empty filter filters nothing, so the list isn't "filtered" by it.
+    return isWhere(w) && Object.keys(w).length ? w : undefined;
   } catch {
     return undefined;
   }
@@ -72,14 +73,21 @@ export function listUrl(state: ListState): "" | `?${string}` {
 
 /** `state` with what `schema` can't take put back to the defaults: a page size it doesn't
  * offer (the server would cap it, and the pager would count wrong), a sort by a field that
- * can't sort or that the caller can't read, and a status tab where there are no drafts. */
-export function forSchema(schema: Schema, state: ListState, readable: (field: string) => boolean = () => true): ListState {
+ * can't sort or that the caller can't read, and a status tab where there are no drafts or
+ * the caller can't read them. */
+export function forSchema(
+  schema: Schema,
+  state: ListState,
+  canReadDrafts = true,
+  readable: (field: string) => boolean = () => true,
+): ListState {
   const field = state.sort?.replace(/^-/, "");
   return {
     ...state,
     limit: state.limit && pageSizes(schema).limits.includes(state.limit) ? state.limit : undefined,
     sort: field && sortable(schema, field) && readable(field) ? state.sort : undefined,
-    status: schema.versions?.drafts ? state.status : undefined,
+    // Without drafts, or the right to read them, there are no tabs to choose.
+    status: schema.versions?.drafts && canReadDrafts ? state.status : undefined,
   };
 }
 
@@ -107,7 +115,7 @@ export function listQuery(
   canReadDrafts: boolean,
   readable: (field: string) => boolean = () => true,
 ): Query {
-  state = forSchema(schema, state, readable);
+  state = forSchema(schema, state, canReadDrafts, readable);
   const parts: Where[] = [];
   const fields = searchFields(schema).filter(readable);
   if (state.search && fields.length) parts.push({ or: fields.map((f) => ({ [f]: { like: state.search } })) });

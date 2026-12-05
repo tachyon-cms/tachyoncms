@@ -20,8 +20,6 @@
 
   const pages = $derived(Math.max(1, Math.ceil(total / limit)));
   const numbers = new Intl.NumberFormat("en");
-  // A limit from the address that isn't offered still shows as chosen.
-  const sizes = $derived(limits.includes(limit) ? limits : [...limits, limit].sort((a, b) => a - b));
 
   function jump(e: SubmitEvent) {
     e.preventDefault();
@@ -46,7 +44,7 @@
   <div class="size">
     <label for="pager-limit">{t("list.show")}</label>
     <select id="pager-limit" value={limit} onchange={(e) => goto(href(1, Number(e.currentTarget.value)), { reset: false })}>
-      {#each sizes as n (n)}<option value={n}>{n}</option>{/each}
+      {#each limits as n (n)}<option value={n}>{n}</option>{/each}
     </select>
     <span>{t("list.perPage")}</span>
   </div>

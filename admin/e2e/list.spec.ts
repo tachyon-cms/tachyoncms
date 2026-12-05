@@ -62,8 +62,11 @@ test.describe("the list", { tag: "@cross" }, () => {
     await expect(header(page, "Title")).toHaveAttribute("aria-sort", "descending");
     await expect(titles(page)).toHaveText(["Cherry", "Banana"]);
 
-    await page.getByRole("link", { name: "Next page" }).click();
+    // By keyboard onto the last page: Next goes, and focus lands on the heading, not the page.
+    await page.getByRole("link", { name: "Next page" }).focus();
+    await page.keyboard.press("Enter");
     await expect(page).toHaveURL(/[?&]page=2\b/);
+    await expect(page.getByRole("heading", { name: "Notes", level: 1 })).toBeFocused();
     await expect(titles(page)).toHaveText(["Apple", "100% Date"]);
     await expect(page.getByRole("link", { name: "Next page" })).toHaveCount(0);
     await page.goBack();
