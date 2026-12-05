@@ -14,6 +14,7 @@ tachyon-core = { path = "crates/tachyon-core" }
 tachyon-db = { path = "crates/tachyon-db" }
 tachyon-api = { path = "crates/tachyon-api" }
 tachyon-media = { path = "crates/tachyon-media" }
+tachyon-admin = { path = "crates/tachyon-admin" }
 
 anyhow = "1.0.104"
 argon2 = { version = "0.6.0", features = ["zeroize"] }
@@ -36,6 +37,9 @@ webp = { version = "0.3.1", default-features = false }
 multer = "3.1.0"
 object_store = { version = "0.14.2", features = ["aws", "azure", "gcp"] }
 rand = "0.10.3"
+# deterministic-timestamps: reproducible release builds. No compression: the
+# admin build is precompressed instead.
+rust-embed = { version = "8.12.0", default-features = false, features = ["deterministic-timestamps"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 sha1 = "0.11.0"
 sha2 = "0.11.1"
