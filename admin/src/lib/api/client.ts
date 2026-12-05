@@ -1,0 +1,81 @@
+import { ApiError, networkError, toApiError } from "./errors.ts";
+import { noteFailure, noteRead } from "./watch.ts";
+import { encodeQuery, type Query } from "./where.ts";
+
+type Options = {
+  query?: Query;
+  json?: unknown;
+  form?: FormData;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+};
+
+const withQuery = (path: string, query?: Query) => {
+  const qs = query ? encodeQuery(query) : "";
+  return qs ? `${path}?${qs}` : path;
+};
+
+const parse = (text: string) => (text ? JSON.parse(text) : undefined);
+
+/** Calls the API with the session cookie. Throws `ApiError` on any non-2xx answer or none. */
+export async function request<T>(method: string, path: string, opts: Options = {}): Promise<T> {
+  const headers = new Headers(opts.headers);
+  // The session is the HttpOnly cookie; a token never travels from here.
+  headers.delete("authorization");
+  let body: BodyInit | undefined = opts.form;
+  if (opts.json !== undefined) {
+    headers.set("content-type", "application/json");
+    body = JSON.stringify(opts.json);
+  }
+  let res: Response, text: string;
+  try {
+    res = await fetch(withQuery(path, opts.query), {
+      method,
+      headers,
+      body,
+      signal: opts.signal,
+      credentials: "same-origin",
+      redirect: "error",
+    });
+    text = await res.text();
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError") throw e;
+    throw networkError();
+  }
+  return answer(method, path, res.status, (n) => res.headers.get(n), text);
+}
+
+function answer<T>(method: string, path: string, status: number, header: (name: string) => string | null, text: string): T {
+  if (status < 200 || status > 299) {
+    noteFailure(status, path);
+    throw toApiError(status, header, text);
+  }
+  if (method === "GET") noteRead(path);
+  return parse(text) as T;
+}
+
+/** POSTs `form` with upload progress, which fetch can't report. */
+export function upload<T>(
+  path: string,
+  form: FormData,
+  onProgress: (loaded: number, total: number) => void,
+  signal?: AbortSignal,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", path);
+    xhr.upload.onprogress = (e) => onProgress(e.loaded, e.total);
+    xhr.onload = () => {
+      try {
+        resolve(answer<T>("POST", path, xhr.status, (n) => xhr.getResponseHeader(n), xhr.responseText));
+      } catch (e) {
+        reject(e as ApiError);
+      }
+    };
+    xhr.onerror = () => reject(networkError());
+    xhr.onabort = () => reject(new DOMException("The upload was cancelled.", "AbortError"));
+    signal?.addEventListener("abort", () => xhr.abort(), { once: true });
+    if (signal?.aborted) return xhr.abort();
+    xhr.send(form);
+  });
+}

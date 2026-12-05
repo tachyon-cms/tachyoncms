@@ -1,0 +1,102 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+
+const fetchMock = vi.fn<typeof fetch>();
+let api: typeof import("./client.ts");
+let watch: typeof import("./watch.ts");
+let signedOut: ReturnType<typeof vi.fn<() => void>>;
+let doc: EventTarget & { visibilityState: string };
+
+const answer = (status: number) =>
+  new Response(status === 200 ? "{}" : null, {
+    status,
+    headers: { "content-type": status === 200 ? "application/json" : "application/problem+json" },
+  });
+const meCalls = () => fetchMock.mock.calls.filter(([url]) => url === "/api/auth/me").length;
+const settle = () => new Promise((r) => setTimeout(r, 0));
+
+beforeEach(async () => {
+  vi.resetModules();
+  doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  vi.stubGlobal("document", doc);
+  vi.stubGlobal("fetch", fetchMock);
+  api = await import("./client.ts");
+  watch = await import("./watch.ts");
+  signedOut = vi.fn<() => void>();
+  watch.onMaybeSignedOut(signedOut);
+});
+afterEach(() => {
+  fetchMock.mockReset();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+test("a 401 anywhere checks me", async () => {
+  fetchMock.mockResolvedValueOnce(answer(401)).mockResolvedValueOnce(answer(401));
+  await api.request("POST", "/api/posts", { json: {} }).catch(() => {});
+  await settle();
+  expect(meCalls()).toBe(1);
+  expect(signedOut).toHaveBeenCalledOnce();
+});
+
+test("a 404 on something read before checks me; a 404 on something never read doesn't", async () => {
+  fetchMock.mockResolvedValueOnce(answer(200)); // the first read
+  await api.request("GET", "/api/posts/1");
+  fetchMock.mockResolvedValueOnce(answer(404)); // never read
+  await api.request("GET", "/api/posts/2").catch(() => {});
+  await settle();
+  expect(meCalls()).toBe(0);
+  fetchMock.mockResolvedValueOnce(answer(404)).mockResolvedValueOnce(answer(401));
+  await api.request("GET", "/api/posts/1").catch(() => {});
+  await settle();
+  expect(meCalls()).toBe(1);
+  expect(signedOut).toHaveBeenCalledOnce();
+});
+
+test("a 403 on a key noted by hand checks me", async () => {
+  watch.noteRead("/api/globals/settings");
+  fetchMock.mockResolvedValueOnce(answer(403)).mockResolvedValueOnce(answer(200));
+  await api.request("PATCH", "/api/globals/settings", { json: {} }).catch(() => {});
+  await settle();
+  expect(meCalls()).toBe(1);
+});
+
+test("focus checks me at most once a minute", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  fetchMock.mockImplementation(async () => answer(200));
+  const focus = async () => {
+    doc.dispatchEvent(new Event("visibilitychange"));
+    await settle();
+  };
+  await focus();
+  await focus();
+  expect(meCalls()).toBe(1);
+  vi.setSystemTime(Date.now() + 59_000);
+  await focus();
+  expect(meCalls()).toBe(1);
+  vi.setSystemTime(Date.now() + 2_000);
+  await focus();
+  expect(meCalls()).toBe(2);
+  doc.visibilityState = "hidden";
+  vi.setSystemTime(Date.now() + 61_000);
+  await focus();
+  expect(meCalls()).toBe(2);
+});
+
+test("only me's 401 signs out; a 200 doesn't", async () => {
+  fetchMock.mockResolvedValueOnce(answer(401)).mockResolvedValueOnce(answer(200));
+  await api.request("DELETE", "/api/posts/1").catch(() => {});
+  await settle();
+  expect(meCalls()).toBe(1);
+  expect(signedOut).not.toHaveBeenCalled();
+  fetchMock.mockResolvedValueOnce(answer(401)).mockRejectedValueOnce(new TypeError("offline"));
+  await api.request("GET", "/api/posts").catch(() => {});
+  await settle();
+  expect(signedOut).not.toHaveBeenCalled();
+});
+
+test("a refused sign-in doesn't check me", async () => {
+  fetchMock.mockResolvedValueOnce(answer(401));
+  await api.request("POST", "/api/auth/login", { json: {} }).catch(() => {});
+  await settle();
+  expect(meCalls()).toBe(0);
+});

@@ -1,0 +1,49 @@
+import { t } from "#lib/i18n/t.ts";
+
+/** A failed API call: the server's problem+json answer, or `status: 0` when there was none. */
+export class ApiError extends Error {
+  status: number;
+  title: string;
+  detail: string;
+  code?: string;
+  errors: { path: string; message: string }[];
+  requestId?: string;
+
+  constructor(init: Pick<ApiError, "status" | "title"> & Partial<Pick<ApiError, "detail" | "code" | "errors" | "requestId">>) {
+    super(init.detail || init.title);
+    this.name = "ApiError";
+    this.status = init.status;
+    this.title = init.title;
+    this.detail = init.detail ?? "";
+    this.code = init.code;
+    this.errors = init.errors ?? [];
+    this.requestId = init.requestId;
+  }
+}
+
+const text = (v: unknown) => (typeof v === "string" ? v : undefined);
+
+/** The `ApiError` for a non-2xx answer, from its status, headers and body text. */
+export function toApiError(status: number, header: (name: string) => string | null, body: string): ApiError {
+  let p: Record<string, unknown> = {};
+  if (header("content-type")?.startsWith("application/problem+json")) {
+    try {
+      p = JSON.parse(body) ?? {};
+    } catch {
+      // A broken body still leaves the status to report.
+    }
+  }
+  const seconds = Number(header("retry-after"));
+  const busy = status === 503 && header("retry-after") !== null && Number.isInteger(seconds);
+  return new ApiError({
+    status,
+    title: text(p.title) ?? t("errors.status", { status }),
+    detail: busy ? t("errors.busy", { seconds }) : text(p.detail),
+    code: text(p.code),
+    errors: Array.isArray(p.errors) ? p.errors : [],
+    requestId: text(p.requestId) ?? header("x-request-id") ?? undefined,
+  });
+}
+
+/** The `ApiError` for a request that got no answer at all. */
+export const networkError = () => new ApiError({ status: 0, title: t("errors.network") });
