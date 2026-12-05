@@ -44,7 +44,7 @@
 </script>
 
 {#if readOnly}
-  <p class="box">{t("publish.readOnly", { label })}</p>
+  <p class="box publish">{t("publish.readOnly", { label })}</p>
 {:else}
   <!-- A group, not a labelled section: axe on a region landmark here crashed Firefox. -->
   <div class="box publish" role="group" aria-labelledby="publish-heading">

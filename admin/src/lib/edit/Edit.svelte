@@ -75,14 +75,23 @@
     failures = [];
     fieldErrors.clear();
     if (!e) return;
+    // What the create screen handed over, taken off the history entry at once, so leaving
+    // before the load ends can't have Back replay it.
+    const created = m === "edit" && !!page.state.created;
+    const left = created ? page.state.unsaved : undefined;
+    // eslint-disable-next-line svelte/no-navigation-without-resolve
+    if (created) void goto(page.url.href, { shallow: true, replace: true, state: {} });
     const start = (doc: Obj | null, a: DocAccess) => {
-      const created = m === "edit" && page.state.created;
+      access = a;
       // Typing the create screen couldn't store: put back over what was loaded, on the
       // `updatedAt` it was sent with.
-      const left = created ? page.state.unsaved : undefined;
-      access = a;
       form = createForm(e, left && doc ? { ...doc, updatedAt: left.updatedAt } : doc, m, a.fields);
-      if (left) form.values = structuredClone(left.values);
+      if (left) {
+        form.values = structuredClone(left.values);
+        // Nothing differs from what's stored: the save landed after all (its answer was
+        // lost), so the stored `updatedAt` is the one to go on.
+        if (!form.dirty) form = createForm(e, doc, m, a.fields);
+      }
       Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields });
       if (created) void arrived(left);
     };
@@ -122,14 +131,6 @@
   /** Just made on the create screen, which this one replaced. Says so and starts focus here,
    * rather than on the page itself; or shows why what was typed meanwhile wasn't saved. */
   async function arrived(left: Unsaved) {
-    // Taken off the history entry, so Back to it later doesn't repeat it. Not a leaving.
-    leaving = true;
-    try {
-      // eslint-disable-next-line svelte/no-navigation-without-resolve
-      await goto(page.url.href, { shallow: true, replace: true, state: {} });
-    } finally {
-      leaving = false;
-    }
     if (left) {
       await refused(new ApiError(left.error));
       // The summary took focus when there is one.
@@ -233,9 +234,10 @@
 
   beforeNavigate((nav) => {
     // A tab another account took over can't save anything, so there's nothing to keep.
-    if (leaving || !form?.dirty || session.switched) return;
-    // Create moving to the id it made: what was typed on the way has been sent after it.
-    if (saving && mode === "create" && nav.type === "goto") return;
+    // Text an editor can't read counts as a change too, as it does for Save.
+    if (leaving || !(form?.dirty || context.invalid.size) || session.switched) return;
+    // Create moving to the document it made, which gets what was typed on the way.
+    if (saving && mode === "create" && nav.type === "goto" && nav.to?.route.id === "/collections/[slug]/[id]") return;
     // Closing or reloading the tab: the browser asks, in its own words.
     if (nav.type === "leave") nav.cancel();
     else if (!confirm(t("edit.leave"))) nav.cancel();
@@ -271,9 +273,19 @@
       <form onsubmit={save} novalidate bind:this={formEl}>
         <div class="columns">
           <div><Fields fields={columns.main} path="" bind:value={form.values} /></div>
-          <!-- After the fields, so Tab from the last one reaches Save; sticky, so Save stays in
-               reach on a long form, and a message a field draws can't move it. -->
+          <!-- After the fields, and the publish box after the sidebar fields, so Tab reaches Save
+               last; shown on top. Sticky, so Save stays in reach on a long form, and a message
+               a field draws can't move it. -->
           <div class="side">
+            {#each columns.sidebar as f, i (i)}
+              <!-- A box per field; the editor's own label, legend or button titles it. Hidden
+                   in place, as Fields hides one, so a hidden field leaves no empty box. -->
+              {#if conditionHolds(f, [], form.values)}
+                <section class="box">
+                  <Fields fields={[f]} path="" bind:value={form.values} />
+                </section>
+              {/if}
+            {/each}
             <PublishBox
               {mode}
               label={inline}
@@ -286,15 +298,6 @@
               mayTrash={access?.delete === true}
               ontrash={trash}
             />
-            {#each columns.sidebar as f, i (i)}
-              <!-- A box per field; the editor's own label, legend or button titles it. Hidden
-                   in place, as Fields hides one, so a hidden field leaves no empty box. -->
-              {#if conditionHolds(f, [], form.values)}
-                <section class="box">
-                  <Fields fields={[f]} path="" bind:value={form.values} />
-                </section>
-              {/if}
-            {/each}
           </div>
         </div>
       </form>
@@ -319,6 +322,15 @@
     top: 4rem;
     max-height: calc(100vh - 5rem);
     overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+  .side > :global(.box) {
+    margin: 0;
+  }
+  .side > :global(.publish) {
+    order: -1;
   }
   .box {
     margin: 0 0 1rem;
@@ -335,9 +347,6 @@
        fields follow the main ones. */
     .side {
       display: contents;
-    }
-    .side > :global(:first-child) {
-      order: -1;
     }
   }
   .crumb {

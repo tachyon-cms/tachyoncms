@@ -280,5 +280,136 @@ test.describe("publish box", { tag: "@cross" }, () => {
       docs: { title: string }[];
     };
     expect(found.docs.map((d) => d.title)).toEqual([name]);
+
+    // Saving again goes through, on the updatedAt the create answered with.
+    await page.unroute("**/api/pages/*");
+    const statuses: number[] = [];
+    page.on("response", (r) => {
+      if (r.request().method() === "PATCH") statuses.push(r.status());
+    });
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(saved(page)).toBeVisible();
+    expect(statuses).toEqual([200]);
+    const again = (await (await admin.get("/api/pages", { params: { "where[title][like]": name } })).json()) as {
+      docs: { title: string }[];
+    };
+    expect(again.docs.map((d) => d.title)).toEqual([`${name} dull`]);
+  });
+
+  test("a patch after Create that landed but lost its answer leaves the form on what's stored", async ({ page, admin }) => {
+    const name = uniqueTitle("Landed");
+    await signIn(page, "editor");
+    await page.goto("/admin/collections/pages/new/");
+    let release = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    await page.route("**/api/pages", async (route) => {
+      if (route.request().method() === "POST") await held;
+      await route.continue();
+    });
+    // The server stores it; the browser never hears back.
+    await page.route("**/api/pages/*", async (route) => {
+      if (route.request().method() !== "PATCH") return route.continue();
+      await route.fetch();
+      await route.abort();
+    });
+    await title(page).fill(name);
+    const posted = page.waitForRequest((r) => r.method() === "POST" && new URL(r.url()).pathname === "/api/pages");
+    await page.getByRole("button", { name: "Create" }).click();
+    await posted;
+    await title(page).fill(`${name} landed`);
+    release();
+
+    await expect(page).toHaveURL(/\/admin\/collections\/pages\/[0-9a-f-]{36}\/$/);
+    await expect(page.getByText("Couldn't save: the server didn't answer.", { exact: false })).toBeVisible();
+    await expect(title(page)).toHaveValue(`${name} landed`);
+    await page.unroute("**/api/pages/*");
+    const statuses: number[] = [];
+    page.on("response", (r) => {
+      if (r.request().method() === "PATCH") statuses.push(r.status());
+    });
+    await title(page).fill(`${name} next`);
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(saved(page)).toBeVisible();
+    expect(statuses).toEqual([200]);
+    const found = (await (await admin.get("/api/pages", { params: { "where[title][like]": name } })).json()) as {
+      docs: { title: string }[];
+    };
+    expect(found.docs.map((d) => d.title)).toEqual([`${name} next`]);
+  });
+
+  test("Back to a document after Create doesn't say Saved again", async ({ page }) => {
+    await signIn(page, "editor");
+    await page.goto("/admin/collections/pages/new/");
+    const name = uniqueTitle("Again");
+    await title(page).fill(name);
+    await page.getByRole("button", { name: "Create" }).click();
+    await expect(saved(page)).toBeVisible();
+    await page.locator("main .crumb a").click();
+    await expect(page).toHaveURL(/\/collections\/pages\/$/);
+    await page.goBack();
+    await expect(title(page)).toHaveValue(name);
+    await expect(page.getByRole("heading", { level: 1, name })).not.toBeFocused();
+    await expect(saved(page)).toHaveCount(0);
+  });
+
+  test("leaving before the new document loads doesn't replay the handover on Back", async ({ page }) => {
+    await signIn(page, "editor");
+    await page.goto("/admin/collections/pages/new/");
+    const name = uniqueTitle("Early");
+    let release = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    let first = true;
+    await page.route(
+      (url) => /^\/api\/pages\/[0-9a-f-]{36}$/.test(url.pathname),
+      async (route) => {
+        if (route.request().method() === "GET" && first) {
+          first = false;
+          await held;
+        }
+        await route.continue().catch(() => {});
+      },
+    );
+    await title(page).fill(name);
+    await page.getByRole("button", { name: "Create" }).click();
+    await expect(page).toHaveURL(/\/admin\/collections\/pages\/[0-9a-f-]{36}\/$/);
+    await page.locator("main .crumb a").click();
+    await expect(page).toHaveURL(/\/collections\/pages\/$/);
+    await page.goBack();
+    await expect(title(page)).toHaveValue(name);
+    await expect(page.getByRole("heading", { level: 1, name })).not.toBeFocused();
+    await expect(saved(page)).toHaveCount(0);
+    release();
+  });
+
+  test("text a Json box can't read still asks before leaving", async ({ page, admin }) => {
+    const res = await admin.post("/api/kinds", { data: { text: uniqueTitle("BadJson") } });
+    expect(res.status(), await res.text()).toBe(201);
+    const { id } = (await res.json()) as { id: string };
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/kinds/${id}/`);
+    await page.getByLabel("Json").fill("{");
+    const asked: string[] = [];
+    page.once("dialog", (d) => {
+      asked.push(d.message());
+      void d.dismiss();
+    });
+    await page.locator("main .crumb a").click();
+    await expect.poll(() => asked).toEqual(["Leave without saving? Your changes will be lost."]);
+    await expect(page).toHaveURL(new RegExp(`${id}/$`));
+  });
+
+  test("Tab reaches Save after the sidebar fields, at any width", async ({ page }) => {
+    await signIn(page, "admin");
+    for (const width of [1280, 600]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto("/admin/collections/layouts/new/");
+      await page.locator(".side").getByLabel("Side").focus();
+      // macOS WebKit tabs only to text fields unless Option is held, as with links.
+      await page.keyboard.press(page.context().browser()?.browserType().name() === "webkit" ? "Alt+Tab" : "Tab");
+      await expect(page.getByRole("button", { name: "Create" })).toBeFocused();
+      // Above the sidebar on screen.
+      const [box, side] = [await page.getByRole("group", { name: "Publish" }).boundingBox(), await page.locator(".side").getByLabel("Side").boundingBox()];
+      expect(box!.y).toBeLessThan(side!.y);
+    }
   });
 });
