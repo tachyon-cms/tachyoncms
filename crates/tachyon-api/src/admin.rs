@@ -37,7 +37,6 @@ impl Default for AdminFiles {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct AdminState {
     pub files: AdminFiles,
     /// Where the browser may load media from besides `'self'`: each storage's origins.
@@ -47,13 +46,34 @@ pub(crate) struct AdminState {
 }
 
 impl AdminState {
-    pub fn new(files: AdminFiles, origins: BTreeSet<String>) -> Self {
+    /// Fails when an origin can't go in a header, so no response goes out without a policy.
+    pub fn new(files: AdminFiles, origins: BTreeSet<String>) -> Result<Self, String> {
+        HeaderValue::from_str(&csp(&nonce(), &origins))
+            .map_err(|_| format!("a storage origin can't go in a header: {origins:?}"))?;
         let index = files.0("index.html").map(|f| split(&f.bytes));
-        Self {
+        Ok(Self {
             files,
             origins,
             index,
-        }
+        })
+    }
+}
+
+#[cfg(test)]
+impl AdminState {
+    /// No admin files and no storage origins, for tests that don't serve the admin.
+    pub fn unbuilt() -> Arc<Self> {
+        Arc::new(Self::new(AdminFiles(|_| None), BTreeSet::new()).unwrap())
+    }
+}
+
+/// The split `index.html`: read now when `from_disk` (debug, where the files come from
+/// disk, so a rebuilt admin shows up), else the copy split at startup.
+fn index_parts(state: &AdminState, from_disk: bool) -> Option<Cow<'_, [Vec<u8>]>> {
+    if from_disk {
+        state.files.0("index.html").map(|f| Cow::Owned(split(&f.bytes)))
+    } else {
+        state.index.as_deref().map(Cow::Borrowed)
     }
 }
 
@@ -110,12 +130,15 @@ pub(crate) fn routes(admin: Arc<AdminState>) -> Router<AppState> {
 
 /// D4's headers, on every admin response. A response with its own policy keeps it.
 async fn headers(State(admin): State<Arc<AdminState>>, mut res: Response) -> Response {
-    let h = res.headers_mut();
-    if !h.contains_key(header::CONTENT_SECURITY_POLICY)
-        && let Ok(policy) = HeaderValue::from_str(&csp(&nonce(), &admin.origins))
-    {
-        h.insert(header::CONTENT_SECURITY_POLICY, policy);
+    if !res.headers().contains_key(header::CONTENT_SECURITY_POLICY) {
+        // `AdminState::new` checked the origins, so this fails only closed.
+        let Ok(policy) = HeaderValue::from_str(&csp(&nonce(), &admin.origins)) else {
+            return ApiError::Internal("the admin's policy isn't a header".into()).into_response();
+        };
+        res.headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy);
     }
+    let h = res.headers_mut();
     h.insert(
         "cross-origin-opener-policy",
         HeaderValue::from_static("same-origin-allow-popups"),
@@ -135,15 +158,7 @@ async fn headers(State(admin): State<Arc<AdminState>>, mut res: Response) -> Res
 
 async fn serve(State(state): State<AppState>, uri: Uri, headers: HeaderMap) -> Response {
     let files = state.admin.files.0;
-    // In debug the files are read from disk each time, so a rebuilt admin shows up.
-    let fresh;
-    let index = if cfg!(debug_assertions) {
-        fresh = files("index.html").map(|f| split(&f.bytes));
-        fresh.as_deref()
-    } else {
-        state.admin.index.as_deref()
-    };
-    let Some(index) = index else {
+    let Some(index) = index_parts(&state.admin, cfg!(debug_assertions)) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [
@@ -161,7 +176,7 @@ async fn serve(State(state): State<AppState>, uri: Uri, headers: HeaderMap) -> R
     // The raw path, decoded once here, so `%2e%2e` is caught like `..`.
     let raw = uri.path().strip_prefix("/admin/").unwrap_or_default();
     if raw.is_empty() {
-        return page(index, &state.admin.origins);
+        return page(&index, &state.admin.origins);
     }
     let Some(path) = safe_path(raw) else {
         return ApiError::NotFound.into_response();
@@ -171,7 +186,7 @@ async fn serve(State(state): State<AppState>, uri: Uri, headers: HeaderMap) -> R
     match files(&path).filter(|_| !sibling && path != "index.html") {
         Some(file) => asset(files, &path, file, &headers),
         None if path.starts_with("_app/") => ApiError::NotFound.into_response(),
-        None => page(index, &state.admin.origins),
+        None => page(&index, &state.admin.origins),
     }
 }
 
@@ -322,6 +337,58 @@ fn content_type(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const INDEX: &[u8] = b"<!doctype html><script>boot()</script><script src=\"a.js\"></script>";
+
+    fn fixture(path: &str) -> Option<AdminFile> {
+        (path == "index.html").then(|| AdminFile {
+            bytes: Cow::Borrowed(INDEX),
+            etag: "\"i\"".into(),
+        })
+    }
+
+    #[test]
+    fn release_serves_the_startup_split_and_debug_reads_it_again() {
+        let built = AdminState::new(AdminFiles(fixture), BTreeSet::new()).unwrap();
+        assert_eq!(built.index, Some(split(INDEX)));
+        for from_disk in [false, true] {
+            assert_eq!(
+                index_parts(&built, from_disk).as_deref(),
+                Some(&split(INDEX)[..]),
+                "{from_disk}"
+            );
+        }
+        let unbuilt = AdminState::new(AdminFiles(|_| None), BTreeSet::new()).unwrap();
+        assert_eq!(unbuilt.index, None);
+        for from_disk in [false, true] {
+            assert!(index_parts(&unbuilt, from_disk).is_none(), "{from_disk}");
+        }
+    }
+
+    #[test]
+    fn an_origin_that_cant_be_a_header_stops_startup() {
+        let bad = BTreeSet::from(["https://a\nb".to_owned()]);
+        assert!(AdminState::new(AdminFiles(fixture), bad).is_err());
+    }
+
+    /// The split tags any `<script` byte run, so the real build must hold only whole tags.
+    #[test]
+    fn the_built_index_has_only_whole_script_tags() {
+        if !tachyon_admin::built() {
+            return;
+        }
+        let index = AdminFiles::default().0("index.html").unwrap();
+        let page = std::str::from_utf8(&index.bytes).unwrap();
+        let opens: Vec<_> = page.match_indices("<script").collect();
+        assert_eq!(opens.len(), page.matches("</script>").count());
+        for (at, tag) in opens {
+            let next = page[at + tag.len()..].chars().next();
+            assert!(
+                next.is_some_and(|c| c == '>' || c.is_ascii_whitespace()),
+                "{next:?} after <script"
+            );
+        }
+    }
 
     #[test]
     fn safe_path_decodes_once_and_refuses_escapes() {

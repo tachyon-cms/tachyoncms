@@ -391,12 +391,14 @@ async fn media_origins_are_exactly_the_storages(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn coop_allows_popups_and_is_never_same_origin(pool: PgPool) {
     let app = app(pool).await;
-    for uri in [
-        "/admin/",
-        "/admin/robots.txt",
-        "/admin/_app/immutable/gone.js",
+    for (method, uri) in [
+        ("GET", "/admin/"),
+        ("GET", "/admin/robots.txt"),
+        ("GET", "/admin/_app/immutable/gone.js"),
+        ("GET", "/"),
+        ("POST", "/admin/"),
     ] {
-        let res = get(&app, uri, &[]).await;
+        let res = request(&app, method, uri, &[]).await;
         // Live preview's opener has to survive the hop to the site (D7.5).
         assert_eq!(
             header(&res, "cross-origin-opener-policy"),
@@ -409,14 +411,16 @@ async fn coop_allows_popups_and_is_never_same_origin(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn corp_permissions_and_frame_headers(pool: PgPool) {
     let app = app(pool.clone()).await;
-    for uri in [
-        "/admin/",
-        "/admin/collections",
-        "/admin/robots.txt",
-        "/admin/_app/immutable/a.js",
-        "/admin/_app/immutable/gone.js",
+    for (method, uri) in [
+        ("GET", "/admin/"),
+        ("GET", "/admin/collections"),
+        ("GET", "/admin/robots.txt"),
+        ("GET", "/admin/_app/immutable/a.js"),
+        ("GET", "/admin/_app/immutable/gone.js"),
+        ("GET", "/"),
+        ("POST", "/admin/"),
     ] {
-        let res = get(&app, uri, &[]).await;
+        let res = request(&app, method, uri, &[]).await;
         assert_eq!(
             header(&res, "cross-origin-resource-policy"),
             "same-origin",

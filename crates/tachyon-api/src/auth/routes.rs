@@ -444,7 +444,7 @@ mod tests {
             live_preview: Default::default(),
             fetch: tachyon_media::fetch::SafeFetch::new(std::time::Duration::from_secs(1)).unwrap(),
             allow_id_on_create: false,
-            admin: Default::default(),
+            admin: crate::admin::AdminState::unbuilt(),
         };
         // Every turn taken, as by a flood of other checks.
         let cores = std::thread::available_parallelism().map_or(1, usize::from);

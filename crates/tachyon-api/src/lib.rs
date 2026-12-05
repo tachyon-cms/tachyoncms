@@ -380,7 +380,9 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         media: Arc::new(options.uploads),
         live_preview: Arc::new(options.live_preview),
         allow_id_on_create: options.allow_id_on_create,
-        admin: Arc::new(admin::AdminState::new(options.admin, origins)),
+        admin: Arc::new(
+            admin::AdminState::new(options.admin, origins).map_err(StartError::Config)?,
+        ),
     };
     let storages: Vec<String> = state.media.storages.0.keys().cloned().collect();
     media_jobs::seed_sweep(&state.pool, &storages).await?;
@@ -868,7 +870,7 @@ mod tests {
             fetch: tachyon_media::fetch::SafeFetch::new(limits.uploads).unwrap(),
             live_preview: Default::default(),
             allow_id_on_create: false,
-            admin: Default::default(),
+            admin: crate::admin::AdminState::unbuilt(),
         };
         let fast = serve(|_| vec![response("200 OK", &["Content-Length: 2"], b"hi")]).await;
         let slow = serve(|_| {
@@ -1042,8 +1044,8 @@ mod tests {
             assert_eq!(res.headers()["x-content-type-options"], "nosniff", "{uri}");
             assert_eq!(res.headers()["x-frame-options"], "DENY", "{uri}");
             assert_eq!(res.headers()["referrer-policy"], "no-referrer", "{uri}");
-            // Preview's opener must survive a cross-origin hop; the admin milestone (D17 f)
-            // changes this to expect `same-origin-allow-popups`.
+            // The API sends no COOP, so preview's opener survives a cross-origin hop. Only
+            // /admin sends `same-origin-allow-popups` (tests/admin_serving.rs).
             assert_ne!(
                 res.headers()
                     .get("cross-origin-opener-policy")
