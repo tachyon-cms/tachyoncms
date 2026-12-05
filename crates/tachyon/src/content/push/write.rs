@@ -412,308 +412,323 @@ pub async fn run(
         linked,
         live: HashMap::new(),
         went_live: HashMap::new(),
+        waiting: Vec::new(),
+        risen: Vec::new(),
     };
-    // The files the run made, and those that failed: what a link by id waits for.
-    let (mut made_n, mut failed_n): (HashSet<usize>, HashSet<usize>) = Default::default();
-    failed_n.extend(dropped);
-    failed_n.extend(unlinked);
-    while !jobs.is_empty() {
-        // A file linking a document that couldn't be made, or by a slug that names two,
-        // fails; and so does one linking that file, however far down the chain: until a
-        // pass drops nothing more.
-        let mut before = usize::MAX;
-        while jobs.len() < before {
-            before = jobs.len();
-            jobs.retain(|(n, job)| {
-                let input = &inputs[*n];
-                // Made without its links, which wait for this one: the next push adds them.
-                let left = match job {
-                    Job::Links { id, .. } => format!(
-                        "; {} is on the server without its links, and the next push adds them",
-                        name(input, id)
-                    ),
-                    Job::Doc(_) => String::new(),
-                };
-                // A slug whose rename failed is still held.
-                let held = match (job, key(input).and_then(|k| freeing.get(&k))) {
-                    (Job::Doc(Matched::Create { .. }), Some((to, file, id)))
-                        if lost.contains(to) =>
-                    {
-                        Some(held(input, id, file))
-                    }
-                    _ => None,
-                };
-                let gone: Vec<String> = held
-                    .into_iter()
-                    .chain(input.refs.iter().filter_map(|r| {
-                        let k = (r.collection.clone(), r.slug.clone());
-                        let named = q(&format!("{}/{}", r.collection, r.slug));
-                        match (twice.get(&k), lost.contains(&k)) {
-                            (Some(why), _) => Some(format!("{}: {why}", r.at)),
-                            (None, true) => Some(format!(
-                                "{}: {named} wasn't written: its file failed{left}",
-                                r.at
-                            )),
-                            (None, false) => None,
+    // A run stopped short still says each held document's line.
+    let wrote = async {
+        // The files the run made, and those that failed: what a link by id waits for.
+        let (mut made_n, mut failed_n): (HashSet<usize>, HashSet<usize>) = Default::default();
+        failed_n.extend(dropped);
+        failed_n.extend(unlinked);
+        while !jobs.is_empty() {
+            // A file linking a document that couldn't be made, or by a slug that names two,
+            // fails; and so does one linking that file, however far down the chain: until a
+            // pass drops nothing more.
+            let mut before = usize::MAX;
+            while jobs.len() < before {
+                before = jobs.len();
+                jobs.retain(|(n, job)| {
+                    let input = &inputs[*n];
+                    // Made without its links, which wait for this one: the next push adds them.
+                    let left = match job {
+                        Job::Links { id, .. } => format!(
+                            "; {} is on the server without its links, and the next push adds them",
+                            name(input, id)
+                        ),
+                        Job::Doc(_) => String::new(),
+                    };
+                    // A slug whose rename failed is still held.
+                    let held = match (job, key(input).and_then(|k| freeing.get(&k))) {
+                        (Job::Doc(Matched::Create { .. }), Some((to, file, id)))
+                            if lost.contains(to) =>
+                        {
+                            Some(held(input, id, file))
                         }
-                    }))
-                    .chain(by_id.get(n).into_iter().flatten().filter_map(|(at, d)| {
-                        let named = q(&name(&inputs[*d], ""));
-                        (failed_n.contains(d))
-                            .then(|| format!("{at}: {named} wasn't written: its file failed{left}"))
-                    }))
-                    .collect();
-                if gone.is_empty() {
-                    return true;
-                }
-                w.out.fail(&input.file.to_string_lossy(), &gone);
-                if let Some(k) = key(input) {
-                    lost.insert(k);
-                }
-                failed_n.insert(*n);
-                false
-            });
-        }
-        // Front matter has the renamed document's id already; rich text names it by the
-        // slug the server looks up as it writes. A file never waits on itself.
-        // A create taking a slug a rename frees waits for the rename.
-        let pending: HashSet<usize> = (jobs.iter())
-            .filter(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })))
-            .map(|(n, _)| *n)
-            .collect();
-        let linked = |n: usize| by_id.get(&n).into_iter().flatten().map(|(_, d)| *d);
-        let waits = |n: usize, job: &Job| {
-            let own = key(&inputs[n]);
-            let freed = match (job, own.as_ref().and_then(|k| freeing.get(k))) {
-                (Job::Doc(Matched::Create { .. }), Some((to, ..))) => !done.contains(to),
-                _ => false,
-            };
-            freed
-                || linked(n).any(|d| !made_n.contains(&d) && !failed_n.contains(&d))
-                || inputs[n].refs.iter().any(|r| {
-                    let k = (r.collection.clone(), r.slug.clone());
-                    let renamed = r.rich && renaming.contains(&k) && own != Some(k.clone());
-                    (creating.contains(&k) || renamed) && !done.contains(&k)
-                })
-        };
-        let (mut ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut jobs)
-            .into_iter()
-            .partition(|(n, j)| !waits(*n, j));
-        jobs = waiting;
-        let mut cycle = false;
-        if ready.is_empty() {
-            // Every file left waits on a new document that waits too. Those on a cycle are
-            // made without their links; a file that only links into one waits for it.
-            let creates: HashMap<Key, usize> = jobs
-                .iter()
-                .filter(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })))
-                .filter_map(|(n, _)| Some((key(&inputs[*n])?, *n)))
-                .collect();
-            let waits_on = |n: usize| -> Vec<usize> {
-                let refs = inputs[n].refs.iter();
-                refs.filter_map(|r| creates.get(&(r.collection.clone(), r.slug.clone())))
-                    .copied()
-                    .chain(linked(n).filter(|d| pending.contains(d)))
-                    .collect()
-            };
-            let on_cycle = |start: usize| {
-                let (mut seen, mut stack) = (HashSet::new(), waits_on(start));
-                while let Some(n) = stack.pop() {
-                    if n == start {
+                        _ => None,
+                    };
+                    let gone: Vec<String> = held
+                        .into_iter()
+                        .chain(input.refs.iter().filter_map(|r| {
+                            let k = (r.collection.clone(), r.slug.clone());
+                            let named = q(&format!("{}/{}", r.collection, r.slug));
+                            match (twice.get(&k), lost.contains(&k)) {
+                                (Some(why), _) => Some(format!("{}: {why}", r.at)),
+                                (None, true) => Some(format!(
+                                    "{}: {named} wasn't written: its file failed{left}",
+                                    r.at
+                                )),
+                                (None, false) => None,
+                            }
+                        }))
+                        .chain(by_id.get(n).into_iter().flatten().filter_map(|(at, d)| {
+                            let named = q(&name(&inputs[*d], ""));
+                            (failed_n.contains(d)).then(|| {
+                                format!("{at}: {named} wasn't written: its file failed{left}")
+                            })
+                        }))
+                        .collect();
+                    if gone.is_empty() {
                         return true;
                     }
-                    if seen.insert(n) {
-                        stack.extend(waits_on(n));
+                    w.out.fail(&input.file.to_string_lossy(), &gone);
+                    if let Some(k) = key(input) {
+                        lost.insert(k);
                     }
-                }
-                false
-            };
-            let (news, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut jobs)
-                .into_iter()
-                .partition(|(n, j)| matches!(j, Job::Doc(Matched::Create { .. })) && on_cycle(*n));
-            // Renames linking each other's new slugs: each is written without the rich text
-            // that waits, which is PATCHed once every slug is given.
-            let (news, rest): (Vec<_>, Vec<_>) = match news.is_empty() {
-                true => rest.into_iter().partition(|(n, j)| {
-                    matches!(j, Job::Doc(Matched::Existing { .. }))
-                        && key(&inputs[*n]).is_some_and(|k| renaming.contains(&k))
-                }),
-                false => (news, rest),
-            };
-            if news.is_empty() {
-                for (n, _) in rest {
-                    let why = "it links a document this run didn't write".to_owned();
-                    w.out.fail(&inputs[n].file.to_string_lossy(), &[why]);
-                }
-                break;
+                    failed_n.insert(*n);
+                    false
+                });
             }
-            jobs = rest;
-            ready = news;
-            cycle = true;
-        }
-        // Updates first, renames before the rest (so a slug they free is free for a
-        // create), then creates, then the links a cycle left out.
-        // Uploads before all: they're published before what links them (spec D13, R3).
-        let rank = |(n, j): &(usize, Job)| match j {
-            _ if inputs[*n].own.is_some() => -1,
-            Job::Doc(Matched::Existing { stored, .. }) => {
-                if renames(w.site, &inputs[*n], stored) {
-                    0
-                } else {
-                    1
-                }
-            }
-            Job::Doc(_) => 2,
-            Job::Links { .. } => 3,
-        };
-        ready.sort_by_key(rank);
-        // With `--publish`, a document goes before an update that links it, so that one's
-        // publish doesn't link a draft (spec D13, n5). Renames and the rest are one rank
-        // here: only creates need renames first. A cycle's order is arbitrary.
-        if publish {
-            let ranks: Vec<i8> = (ready.iter())
-                .map(|j| match rank(j) {
-                    0 => 1,
-                    r => r,
-                })
+            // Front matter has the renamed document's id already; rich text names it by the
+            // slug the server looks up as it writes. A file never waits on itself.
+            // A create taking a slug a rename frees waits for the rename.
+            let pending: HashSet<usize> = (jobs.iter())
+                .filter(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })))
+                .map(|(n, _)| *n)
                 .collect();
-            ready = linked_first(site, &inputs, ready, &ranks);
-        }
-        for (n, job) in ready {
-            let input = &mut inputs[n];
-            place(input, w.ids);
-            let k = key(input);
-            match job {
-                Job::Doc(Matched::Existing {
-                    id,
-                    mut stored,
-                    said,
-                    updated_at,
-                    ..
-                }) => {
-                    // `_published` first: the top level is then written over it (spec D11).
-                    let before = stored.clone();
-                    if let Some(now) = w.restore(input, &id.to_string(), &before, false).await? {
-                        stored = now;
+            let linked = |n: usize| by_id.get(&n).into_iter().flatten().map(|(_, d)| *d);
+            let waits = |n: usize, job: &Job| {
+                let own = key(&inputs[n]);
+                let freed = match (job, own.as_ref().and_then(|k| freeing.get(k))) {
+                    (Job::Doc(Matched::Create { .. }), Some((to, ..))) => !done.contains(to),
+                    _ => false,
+                };
+                freed
+                    || linked(n).any(|d| !made_n.contains(&d) && !failed_n.contains(&d))
+                    || inputs[n].refs.iter().any(|r| {
+                        let k = (r.collection.clone(), r.slug.clone());
+                        let renamed = r.rich && renaming.contains(&k) && own != Some(k.clone());
+                        (creating.contains(&k) || renamed) && !done.contains(&k)
+                    })
+            };
+            let (mut ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut jobs)
+                .into_iter()
+                .partition(|(n, j)| !waits(*n, j));
+            jobs = waiting;
+            let mut cycle = false;
+            if ready.is_empty() {
+                // Every file left waits on a new document that waits too. Those on a cycle are
+                // made without their links; a file that only links into one waits for it.
+                let creates: HashMap<Key, usize> = jobs
+                    .iter()
+                    .filter(|(_, j)| matches!(j, Job::Doc(Matched::Create { .. })))
+                    .filter_map(|(n, _)| Some((key(&inputs[*n])?, *n)))
+                    .collect();
+                let waits_on = |n: usize| -> Vec<usize> {
+                    let refs = inputs[n].refs.iter();
+                    refs.filter_map(|r| creates.get(&(r.collection.clone(), r.slug.clone())))
+                        .copied()
+                        .chain(linked(n).filter(|d| pending.contains(d)))
+                        .collect()
+                };
+                let on_cycle = |start: usize| {
+                    let (mut seen, mut stack) = (HashSet::new(), waits_on(start));
+                    while let Some(n) = stack.pop() {
+                        if n == start {
+                            return true;
+                        }
+                        if seen.insert(n) {
+                            stack.extend(waits_on(n));
+                        }
                     }
-                    // Renames linking each other, or a new document that waits on this one:
-                    // rich text naming a slug not given yet, and any link to a document not
-                    // made yet, are written after, in a PATCH of just those fields.
-                    let hold: HashSet<&str> = match cycle {
-                        true => (input.refs.iter())
-                            .filter(|r| {
-                                let to = (r.collection.clone(), r.slug.clone());
-                                ((r.rich && renaming.contains(&to)) || creating.contains(&to))
-                                    && !done.contains(&to)
-                                    && k.as_ref() != Some(&to)
-                            })
-                            .filter_map(|r| r.at.split('.').next())
-                            .collect(),
-                        false => HashSet::new(),
-                    };
-                    let made = w.update(input, id, &stored, said, &hold).await?;
-                    if let Made::Without { fields, said, .. } = &made {
-                        let id = id.to_string();
-                        let (fields, diff) = (fields.clone(), said.clone().map(|d| vec![d]));
-                        jobs.push((
-                            n,
-                            Job::Links {
-                                id,
-                                fields,
-                                said: None,
-                                diff,
-                                draft: Some(before.clone()),
-                            },
-                        ));
+                    false
+                };
+                let (news, rest): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut jobs).into_iter().partition(|(n, j)| {
+                        matches!(j, Job::Doc(Matched::Create { .. })) && on_cycle(*n)
+                    });
+                // Renames linking each other's new slugs: each is written without the rich text
+                // that waits, which is PATCHed once every slug is given.
+                let (news, rest): (Vec<_>, Vec<_>) = match news.is_empty() {
+                    true => rest.into_iter().partition(|(n, j)| {
+                        matches!(j, Job::Doc(Matched::Existing { .. }))
+                            && key(&inputs[*n]).is_some_and(|k| renaming.contains(&k))
+                    }),
+                    false => (news, rest),
+                };
+                if news.is_empty() {
+                    for (n, _) in rest {
+                        let why = "it links a document this run didn't write".to_owned();
+                        w.out.fail(&inputs[n].file.to_string_lossy(), &[why]);
                     }
-                    if let Made::Whole(answer) = &made {
-                        // Not written, it's as D6 read it, or as its file's replacement left
-                        // it.
-                        let at = (answer["updatedAt"].as_str())
-                            .or(w.uploads.updated_at(id))
-                            .unwrap_or(&updated_at);
-                        let was = match answer.is_null() {
-                            true => stored.get("publishedAt").unwrap_or(&Value::Null),
-                            false => &answer["publishedAt"],
-                        };
-                        // A global never saved was made by this PATCH: it still sends
-                        // `onlyFields`, as a matched document does.
-                        let id = answer["id"].as_str().map_or(id.to_string(), str::to_owned);
-                        let written = Some(answer).filter(|a| !a.is_null());
-                        (w.publish(input, &id, at, was, false, Some(&before), written)).await?;
-                    }
-                    if let Some(k) = k.filter(|k| renaming.contains(k)) {
-                        match made {
-                            Made::Failed => lost.insert(k),
-                            _ => done.insert(k),
-                        };
+                    break;
+                }
+                jobs = rest;
+                ready = news;
+                cycle = true;
+            }
+            // Updates first, renames before the rest (so a slug they free is free for a
+            // create), then creates, then the links a cycle left out.
+            // Uploads before all: they're published before what links them (spec D13, R3).
+            let rank = |(n, j): &(usize, Job)| match j {
+                _ if inputs[*n].own.is_some() => -1,
+                Job::Doc(Matched::Existing { stored, .. }) => {
+                    if renames(w.site, &inputs[*n], stored) {
+                        0
+                    } else {
+                        1
                     }
                 }
-                Job::Doc(Matched::Create { send_id, said }) => {
-                    match w.create(input, send_id, said, cycle && !dry_run).await? {
-                        Made::Failed => {
-                            lost.extend(k);
-                            failed_n.insert(n);
+                Job::Doc(_) => 2,
+                Job::Links { .. } => 3,
+            };
+            ready.sort_by_key(rank);
+            // With `--publish`, a document goes before an update that links it, so that one's
+            // publish doesn't link a draft (spec D13, n5). Renames and the rest are one rank
+            // here: only creates need renames first. A cycle's order is arbitrary.
+            if publish {
+                let ranks: Vec<i8> = (ready.iter())
+                    .map(|j| match rank(j) {
+                        0 => 1,
+                        r => r,
+                    })
+                    .collect();
+                ready = linked_first(site, &inputs, ready, &ranks);
+            }
+            for (n, job) in ready {
+                let input = &mut inputs[n];
+                place(input, w.ids);
+                let k = key(input);
+                match job {
+                    Job::Doc(Matched::Existing {
+                        id,
+                        mut stored,
+                        said,
+                        updated_at,
+                        ..
+                    }) => {
+                        // `_published` first: the top level is then written over it (spec D11).
+                        let before = stored.clone();
+                        if let Some(now) = w.restore(input, &id.to_string(), &before, false).await?
+                        {
+                            stored = now;
                         }
-                        Made::Whole(doc) => {
-                            done.extend(k);
-                            made_n.insert(n);
-                            let (id, at) = (doc["id"].as_str(), doc["updatedAt"].as_str());
-                            let (id, at) = (id.unwrap_or_default(), at.unwrap_or_default());
-                            w.restore(input, id, &Map::new(), true).await?;
-                            (w.publish(input, id, at, &doc["publishedAt"], true, None, None))
-                                .await?;
-                        }
-                        Made::Without { id, fields, said } => {
-                            done.extend(k);
-                            made_n.insert(n);
-                            let diff = None;
+                        // Renames linking each other, or a new document that waits on this one:
+                        // rich text naming a slug not given yet, and any link to a document not
+                        // made yet, are written after, in a PATCH of just those fields.
+                        let hold: HashSet<&str> = match cycle {
+                            true => (input.refs.iter())
+                                .filter(|r| {
+                                    let to = (r.collection.clone(), r.slug.clone());
+                                    ((r.rich && renaming.contains(&to)) || creating.contains(&to))
+                                        && !done.contains(&to)
+                                        && k.as_ref() != Some(&to)
+                                })
+                                .filter_map(|r| r.at.split('.').next())
+                                .collect(),
+                            false => HashSet::new(),
+                        };
+                        let made = w.update(input, id, &stored, said, &hold).await?;
+                        if let Made::Without { fields, said, .. } = &made {
+                            let id = id.to_string();
+                            let (fields, diff) = (fields.clone(), said.clone().map(|d| vec![d]));
                             jobs.push((
                                 n,
                                 Job::Links {
                                     id,
                                     fields,
-                                    said,
+                                    said: None,
                                     diff,
-                                    draft: None,
+                                    draft: Some(before.clone()),
                                 },
                             ));
                         }
-                    }
-                }
-                Job::Doc(Matched::Failed(_)) => unreachable!("failed matches never wait"),
-                Job::Links {
-                    id,
-                    fields,
-                    said,
-                    diff,
-                    draft,
-                } => {
-                    let created = diff.is_none();
-                    if let Some(doc) = w.links(input, &id, &fields, said, diff).await? {
-                        let at = doc["updatedAt"].as_str().unwrap_or_default();
-                        if created {
-                            w.restore(input, &id, &Map::new(), true).await?;
+                        if let Made::Whole(answer) = &made {
+                            // Not written, it's as D6 read it, or as its file's replacement left
+                            // it.
+                            let at = (answer["updatedAt"].as_str())
+                                .or(w.uploads.updated_at(id))
+                                .unwrap_or(&updated_at);
+                            let was = match answer.is_null() {
+                                true => stored.get("publishedAt").unwrap_or(&Value::Null),
+                                false => &answer["publishedAt"],
+                            };
+                            // A global never saved was made by this PATCH: it still sends
+                            // `onlyFields`, as a matched document does.
+                            let id = answer["id"].as_str().map_or(id.to_string(), str::to_owned);
+                            let written = Some(answer).filter(|a| !a.is_null());
+                            (w.publish(input, &id, at, was, false, Some(&before), written)).await?;
                         }
-                        // A cycle's create is published after its links PATCH, with
-                        // `onlyFields` like any document written twice.
-                        let (draft, written) = (draft.as_ref(), Some(&doc));
-                        (w.publish(input, &id, at, &doc["publishedAt"], false, draft, written))
-                            .await?;
+                        if let Some(k) = k.filter(|k| renaming.contains(k)) {
+                            match made {
+                                Made::Failed => lost.insert(k),
+                                _ => done.insert(k),
+                            };
+                        }
+                    }
+                    Job::Doc(Matched::Create { send_id, said }) => {
+                        match w.create(input, send_id, said, cycle && !dry_run).await? {
+                            Made::Failed => {
+                                lost.extend(k);
+                                failed_n.insert(n);
+                            }
+                            Made::Whole(doc) => {
+                                done.extend(k);
+                                made_n.insert(n);
+                                let (id, at) = (doc["id"].as_str(), doc["updatedAt"].as_str());
+                                let (id, at) = (id.unwrap_or_default(), at.unwrap_or_default());
+                                w.restore(input, id, &Map::new(), true).await?;
+                                (w.publish(input, id, at, &doc["publishedAt"], true, None, None))
+                                    .await?;
+                            }
+                            Made::Without { id, fields, said } => {
+                                done.extend(k);
+                                made_n.insert(n);
+                                let diff = None;
+                                jobs.push((
+                                    n,
+                                    Job::Links {
+                                        id,
+                                        fields,
+                                        said,
+                                        diff,
+                                        draft: None,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    Job::Doc(Matched::Failed(_)) => unreachable!("failed matches never wait"),
+                    Job::Links {
+                        id,
+                        fields,
+                        said,
+                        diff,
+                        draft,
+                    } => {
+                        let created = diff.is_none();
+                        if let Some(doc) = w.links(input, &id, &fields, said, diff).await? {
+                            let at = doc["updatedAt"].as_str().unwrap_or_default();
+                            if created {
+                                w.restore(input, &id, &Map::new(), true).await?;
+                            }
+                            // A cycle's create is published after its links PATCH, with
+                            // `onlyFields` like any document written twice.
+                            let (draft, written) = (draft.as_ref(), Some(&doc));
+                            (w.publish(input, &id, at, &doc["publishedAt"], false, draft, written))
+                                .await?;
+                        }
                     }
                 }
             }
         }
-    }
 
-    // Every upload a file the run wrote links is published, whether or not that file went
-    // live (R3); one only failed files link isn't the run's (P2).
-    let keys: Vec<ImageKey> = (w.images.iter())
-        .filter(|(_, i)| i.own || i.by.iter().any(|f| !w.out.lost.contains(f)))
-        .map(|(k, _)| k.clone())
-        .collect();
-    for k in keys {
-        w.publish_image(&k).await?;
+        // Every upload a file the run wrote links is published, whether or not that file went
+        // live (R3); one only failed files link isn't the run's (P2).
+        let keys: Vec<ImageKey> = (w.images.iter())
+            .filter(|(_, i)| i.own || i.by.iter().any(|f| !w.out.lost.contains(f)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            w.publish_image(&k).await?;
+        }
+        // Last, so a held document linking an upload by id finds it published.
+        w.settle().await
+    }
+    .await;
+    if let Err(f) = wrote {
+        w.flush();
+        return Err(f);
     }
 
     let publishing: Vec<String> = [
@@ -863,6 +878,11 @@ pub(super) struct Writer<'a> {
     /// A dry run's documents, by collection and slug and by collection and id: whether
     /// each has a published copy once the run has published it.
     went_live: HashMap<Key, bool>,
+    /// The documents whose publish was refused for a link to a draft, in the order they
+    /// were: their lines wait for [`Writer::settle`].
+    waiting: Vec<Member>,
+    /// What the run published, as [`Writer::names`] names each, in the order it went live.
+    risen: Vec<Key>,
 }
 
 impl Writer<'_> {
@@ -1273,18 +1293,18 @@ impl Writer<'_> {
             }
         }
         let skip = skip.or(stale.then_some(Published::Stale));
+        // What it links, by slug and by id: where, collection, and slug or id.
+        let by_slug =
+            (input.refs.iter()).map(|r| (r.at.clone(), r.collection.clone(), r.slug.clone()));
+        let by_id = id_links(self.site, input).map(|(f, c, id)| (f, c, id.to_string()));
+        let links: Vec<(String, String, String)> = by_slug.chain(by_id).collect();
+        let mut body = Value::Null;
         let done = match skip {
             Some(skip) => Some(skip),
             None if self.dry_run => {
                 let only = (only.as_slice(), replace);
                 match self.forecast(input, &c, id, created, draft, only).await? {
-                    Some(Published::Done) => {
-                        let by_slug = (input.refs.iter())
-                            .map(|r| (r.at.clone(), r.collection.clone(), r.slug.clone()));
-                        let by_id =
-                            id_links(self.site, input).map(|(f, c, id)| (f, c, id.to_string()));
-                        Some(self.held_by_links(by_slug.chain(by_id).collect()).await?)
-                    }
+                    Some(Published::Done) => Some(self.held_by_links(links.clone()).await?),
                     other => other,
                 }
             }
@@ -1293,7 +1313,7 @@ impl Writer<'_> {
         let done = match done {
             Some(done) => done,
             None => {
-                let mut body = json!({"updatedAt": updated_at, "skipUnchanged": true});
+                body = json!({"updatedAt": updated_at, "skipUnchanged": true});
                 if !created {
                     let fields = self.remote(input).schema.data();
                     body["onlyFields"] = only_paths(fields, &input.fields, &only).into();
@@ -1301,12 +1321,40 @@ impl Writer<'_> {
                 publish_one(self.client, &c, id, &body, published_at).await?
             }
         };
-        if let Some(own) = own {
+        if let Some(own) = &own {
             let live = done == Published::Done || !published_at.is_null();
-            self.live.insert(own, live);
+            self.live.insert(own.clone(), live);
         }
         let live = matches!(done, Published::Done | Published::Same) || !published_at.is_null();
         self.went(input, &id.to_string(), live);
+        let names = self.names(input, &id.to_string());
+        if let Published::Linked { why, entry } = done {
+            // Its line waits: the draft it links may be on a loop of links with it, and
+            // go live with it once every other publish is done (spec D5).
+            let r = self.remote(input);
+            self.waiting.push(Member {
+                drafts: r.drafts,
+                slug: r.schema.slug.clone(),
+                file: input.file.to_string_lossy().into_owned(),
+                name,
+                c,
+                id,
+                why,
+                entry,
+                body,
+                published_at: published_at.clone(),
+                names,
+                links,
+                own,
+                loops: false,
+                since: self.risen.len(),
+                said: false,
+            });
+            return Ok(());
+        }
+        if done == Published::Done {
+            self.risen.extend(names);
+        }
         let how = if self.dry_run { " (forecast)" } else { "" };
         self.report(input, &name, done, how);
         Ok(())
@@ -1483,6 +1531,8 @@ impl Writer<'_> {
         };
         if done == Published::Done {
             self.live.insert(key.clone(), true);
+            // A held document may link it by id, outside its gate.
+            self.risen.push((c.to_owned(), id.to_string()));
         }
         self.say(r.drafts, c, &file, &name, done, how);
         Ok(())
@@ -1607,16 +1657,22 @@ impl Writer<'_> {
         if !self.dry_run {
             return;
         }
+        for key in self.names(input, id) {
+            self.went_live.insert(key, live);
+        }
+    }
+
+    /// What links name `input`'s document `id` by: its slug and its id, and a dry run's
+    /// create also by the file's id where the server takes it (the create sends it).
+    fn names(&self, input: &Input, id: &str) -> Vec<Key> {
         // Only a create has no id here; a document matched by slug keeps its own.
         let create = id.parse::<Uuid>().is_ok_and(|id| id.is_nil());
         let own = input.id.filter(|_| create && self.site.allow_id_on_create);
-        let names = (input.slug.iter().cloned())
+        (input.slug.iter().cloned())
             .chain([id.to_owned()])
-            .chain(own.map(|i| i.to_string()));
-        for name in names.collect::<Vec<_>>() {
-            self.went_live
-                .insert((input.collection.clone(), name), live);
-        }
+            .chain(own.map(|i| i.to_string()))
+            .map(|name| (input.collection.clone(), name))
+            .collect()
     }
 
     /// A dry run's forecast of the server's rule on links (n5): `Done`, unless one of
@@ -1656,10 +1712,14 @@ impl Writer<'_> {
             return Ok(Published::Done);
         }
         fields.sort_unstable();
-        Ok(Published::Skipped(format!(
-            "not published; {} links to a document that isn't published",
-            self.client.their_words(&fields.join(", "))
-        )))
+        // A dry run sends nothing, so there's no entry to keep.
+        Ok(Published::Linked {
+            why: format!(
+                "not published; {} links to a document that isn't published",
+                self.client.their_words(&fields.join(", "))
+            ),
+            entry: Value::Null,
+        })
     }
 
     /// A `.json` file's `_published` (spec D11): when it differs from the server's published
@@ -1764,6 +1824,7 @@ impl Writer<'_> {
                         .line(&format!("^ publish {name} (_published, forecast)"));
                     self.out.published += 1;
                     self.went(input, &uuid.to_string(), true);
+                    self.risen.extend(self.names(input, &uuid.to_string()));
                 }
                 held => self.report(input, &name, held, ""),
             }
@@ -1830,6 +1891,9 @@ impl Writer<'_> {
             )),
             done => done,
         };
+        if done == Published::Done {
+            self.risen.extend(self.names(input, &uuid.to_string()));
+        }
         self.report(input, &name, done, " (_published)");
         // The answer is populated: the draft is read back as D6 reads it, so a link doesn't
         // read as changed.
@@ -1890,7 +1954,7 @@ impl Writer<'_> {
                 self.out.published += 1;
             }
             Published::Same => {}
-            Published::Skipped(why) => {
+            Published::Skipped(why) | Published::Linked { why, .. } => {
                 self.out.note(&format!("! {name}: {why}"));
                 self.out.unpublished += 1;
             }
@@ -1988,6 +2052,378 @@ impl Writer<'_> {
             }
         }
     }
+}
+
+/// The most documents one batch publish may name; a loop through more isn't sent.
+const MAX_BATCH: usize = 100;
+
+/// A document whose publish was refused for a link to a draft (spec D5): what its line
+/// needs, what a batch or a second single publish sends, and what it links.
+pub(super) struct Member {
+    drafts: bool,
+    /// Its collection's slug, for a lost scope's line.
+    slug: String,
+    file: String,
+    name: String,
+    /// Its collection and id, as [`publish_one`] takes them.
+    c: String,
+    id: Uuid,
+    /// The `!` line it keeps when it doesn't go live.
+    why: String,
+    /// What a batch sends for it: `updatedAt` and `onlyFields` only.
+    entry: Value,
+    /// What its single publish sent.
+    body: Value,
+    published_at: Value,
+    names: Vec<Key>,
+    /// What it links: where, collection, and slug or id.
+    links: Vec<(String, String, String)>,
+    own: Option<ImageKey>,
+    /// Whether it links itself.
+    loops: bool,
+    /// How much of [`Writer::risen`] had gone live when it was refused.
+    since: usize,
+    /// Whether its line is said.
+    said: bool,
+}
+
+/// What a batch publish's answer says.
+enum Sent {
+    Live,
+    /// The entries it names, by their place in the batch.
+    Refused(Vec<usize>),
+    /// Nothing to go on: every member keeps its line.
+    Kept,
+    /// The key can't publish the member at this place any more.
+    Lost(usize),
+    /// The member at this place failed, for this reason; the rest keep their lines.
+    Failed(usize, String),
+    /// Taken, with no word of what went live: each member may be published or not, so
+    /// none says why it isn't.
+    Unread(String),
+}
+
+impl Writer<'_> {
+    /// Says each held document's line, once every other publish is done (spec D5). Those
+    /// on a loop of links go live together, the documents they link first; each of the
+    /// rest gets its single publish again if something it links has gone live since.
+    async fn settle(&mut self) -> Result<(), Fatal> {
+        let mut members = std::mem::take(&mut self.waiting);
+        let at: HashMap<Key, usize> = (members.iter().enumerate())
+            .flat_map(|(i, m)| m.names.iter().map(move |k| (k.clone(), i)))
+            .collect();
+        let links: Vec<Vec<usize>> = (members.iter())
+            .map(|m| {
+                let mut to: Vec<usize> = (m.links.iter())
+                    .filter_map(|(_, c, n)| at.get(&(c.clone(), n.clone())).copied())
+                    .collect();
+                to.sort_unstable();
+                to.dedup();
+                to
+            })
+            .collect();
+        for (i, m) in members.iter_mut().enumerate() {
+            m.loops = links[i].contains(&i);
+        }
+        for part in components(&links) {
+            let done = if part.len() > MAX_BATCH {
+                for &i in &part {
+                    let why = format!(
+                        "not published; on a loop of links through more than {MAX_BATCH} documents"
+                    );
+                    self.tell(&mut members[i], Published::Skipped(why), "");
+                }
+                Ok(())
+            } else if part.len() == 1 && !members[part[0]].loops {
+                self.again(&mut members[part[0]]).await
+            } else {
+                self.together(&mut members, part).await
+            };
+            // Those not said yet are the run's to say as it stops.
+            if let Err(f) = done {
+                self.waiting = members.into_iter().filter(|m| !m.said).collect();
+                return Err(f);
+            }
+        }
+        Ok(())
+    }
+
+    /// Says each held document's line as it was: the run stops before they're settled.
+    fn flush(&mut self) {
+        for mut m in std::mem::take(&mut self.waiting) {
+            self.kept(&mut m);
+        }
+    }
+
+    /// Says what publishing `m` did, and counts it, once.
+    fn tell(&mut self, m: &mut Member, done: Published, how: &str) {
+        m.said = true;
+        self.say(m.drafts, &m.slug, &m.file, &m.name, done, how);
+    }
+
+    /// Says `m`'s line from its single publish: not published, for a link to a draft.
+    fn kept(&mut self, m: &mut Member) {
+        self.tell(m, Published::Skipped(m.why.clone()), "");
+    }
+
+    /// Records that `m` went live, as [`Writer::publish`] records a publish.
+    fn rose(&mut self, m: &Member) {
+        if let Some(own) = &m.own {
+            self.live.insert(own.clone(), true);
+        }
+        if self.dry_run {
+            for k in &m.names {
+                self.went_live.insert(k.clone(), true);
+            }
+        }
+        self.risen.extend(m.names.iter().cloned());
+    }
+
+    /// Whether something `m` links went live after its publish was refused: without
+    /// that, sending it again would be refused again.
+    fn moved(&self, m: &Member) -> bool {
+        let since: HashSet<&Key> = self.risen[m.since..].iter().collect();
+        (m.links.iter()).any(|(_, c, n)| since.contains(&(c.clone(), n.clone())))
+    }
+
+    /// `m`'s single publish again, if something it links went live since; its line
+    /// otherwise.
+    async fn again(&mut self, m: &mut Member) -> Result<(), Fatal> {
+        if self.scope_lost || !self.moved(m) {
+            self.kept(m);
+            return Ok(());
+        }
+        let done = match self.dry_run {
+            true => self.held_by_links(m.links.clone()).await?,
+            false => publish_one(self.client, &m.c, m.id, &m.body, &m.published_at).await?,
+        };
+        let done = match done {
+            Published::Linked { why, .. } => Published::Skipped(why),
+            done => done,
+        };
+        if done == Published::Done {
+            self.rose(m);
+        }
+        let how = if self.dry_run { " (forecast)" } else { "" };
+        self.tell(m, done, how);
+        Ok(())
+    }
+
+    /// Publishes the `members` at `left`, a loop of links (or a document linking itself),
+    /// as one batch. Each round drops the members a refusal names, which keep their
+    /// lines, and sends the rest again; one left is sent as a document on its own would be.
+    async fn together(
+        &mut self,
+        members: &mut [Member],
+        mut left: Vec<usize>,
+    ) -> Result<(), Fatal> {
+        let (mut round, mut deadlocks) = (0, 0);
+        while !left.is_empty() && !self.scope_lost {
+            if round > 0 && left.len() == 1 {
+                let m = &mut members[left[0]];
+                if !self.moved(m) {
+                    break;
+                }
+                if !m.loops {
+                    return self.again(m).await;
+                }
+            }
+            round += 1;
+            let sent = match self.dry_run {
+                true => self.trial(members, &left).await?,
+                false => self.sent(members, &left, &mut deadlocks).await?,
+            };
+            let refused = match sent {
+                Sent::Refused(refused) => refused,
+                Sent::Live => {
+                    let others = left.len() - 1;
+                    let dry = if self.dry_run { ", forecast" } else { "" };
+                    let how = match others {
+                        0 if self.dry_run => " (forecast)".to_owned(),
+                        0 => String::new(),
+                        1 => format!(" (with 1 other{dry})"),
+                        n => format!(" (with {n} others{dry})"),
+                    };
+                    for &i in &left {
+                        self.rose(&members[i]);
+                        self.tell(&mut members[i], Published::Done, &how);
+                    }
+                    return Ok(());
+                }
+                Sent::Kept => break,
+                Sent::Lost(at) => {
+                    self.tell(&mut members[left.remove(at)], Published::ScopeLost, "");
+                    break;
+                }
+                Sent::Failed(at, why) => {
+                    self.tell(&mut members[left.remove(at)], Published::Failed(why), "");
+                    break;
+                }
+                Sent::Unread(why) => {
+                    for i in std::mem::take(&mut left) {
+                        self.tell(&mut members[i], Published::Failed(why.clone()), "");
+                    }
+                    break;
+                }
+            };
+            for (at, &i) in left.iter().enumerate() {
+                if refused.contains(&at) {
+                    self.kept(&mut members[i]);
+                }
+            }
+            left.retain(|&i| !members[i].said);
+        }
+        for i in left {
+            self.kept(&mut members[i]);
+        }
+        Ok(())
+    }
+
+    /// A dry run's forecast of a batch of the `members` at `left`: the members whose links
+    /// aren't all live once the batch is.
+    async fn trial(&mut self, members: &[Member], left: &[usize]) -> Result<Sent, Fatal> {
+        let left: Vec<&Member> = left.iter().map(|&i| &members[i]).collect();
+        for k in left.iter().flat_map(|m| &m.names) {
+            self.went_live.insert(k.clone(), true);
+        }
+        let mut refused = Vec::new();
+        for (at, m) in left.iter().enumerate() {
+            if self.held_by_links(m.links.clone()).await? != Published::Done {
+                refused.push(at);
+            }
+        }
+        if refused.is_empty() {
+            return Ok(Sent::Live);
+        }
+        // Nothing went live: each is as it was, whether it's sent again or not.
+        for m in &left {
+            for k in &m.names {
+                self.went_live.insert(k.clone(), !m.published_at.is_null());
+            }
+        }
+        Ok(Sent::Refused(refused))
+    }
+
+    /// POSTs the `members` at `left` as one batch publish. A deadlock, which names no
+    /// entry, is tried again after 1 s, then 2 s: `deadlocks` counts them for the whole
+    /// loop, at most 3.
+    async fn sent(
+        &mut self,
+        members: &[Member],
+        left: &[usize],
+        deadlocks: &mut u64,
+    ) -> Result<Sent, Fatal> {
+        const PATH: &str = "api/publish-batch";
+        let entries: Vec<&Value> = left.iter().map(|&i| &members[i].entry).collect();
+        let body = json!({ "documents": entries });
+        loop {
+            let e = match self.client.send_json(Method::POST, PATH, &body).await {
+                Ok(v) if v["docs"].is_array() => return Ok(Sent::Live),
+                // Taken, but nothing says what went live.
+                Ok(_) => {
+                    let why =
+                        format!("POST /{PATH} answered without `docs`; it may have gone live");
+                    return Ok(Sent::Unread(why));
+                }
+                Err(e) => e,
+            };
+            match &e {
+                Failure::Status { body, .. } if body["documents"].is_array() => {
+                    let named = body["documents"].as_array().into_iter().flatten();
+                    let mut named: Vec<usize> = (named.filter_map(Value::as_u64))
+                        .filter_map(|i| usize::try_from(i).ok())
+                        .filter(|&i| i < left.len())
+                        .collect();
+                    named.sort_unstable();
+                    named.dedup();
+                    // Naming none of them, it says nothing to go on.
+                    return Ok(match named.is_empty() {
+                        true => Sent::Kept,
+                        false => Sent::Refused(named),
+                    });
+                }
+                Failure::Status { status: 409, .. } => {
+                    *deadlocks += 1;
+                    if *deadlocks == 3 {
+                        return Ok(Sent::Kept);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(*deadlocks)).await;
+                    continue;
+                }
+                // Not about one entry: the key's right gone since, as `/api/access` tells.
+                Failure::Status { status: 403, .. } => {
+                    return Ok(match access(self.client).await? {
+                        Ok(access) => {
+                            let lost = left
+                                .iter()
+                                .position(|&i| !may_publish(&access, &members[i].c));
+                            lost.map_or(Sent::Kept, Sent::Lost)
+                        }
+                        Err(why) => Sent::Failed(0, why),
+                    });
+                }
+                // An older server's 404 or 405 among them.
+                _ => {}
+            }
+            return match failed(self.client, "POST", PATH, e) {
+                Why::Stop(f) => Err(f),
+                Why::File(_) => Ok(Sent::Kept),
+            };
+        }
+    }
+}
+
+/// The strongly connected components of the links between `links.len()` documents, where
+/// `links[i]` are those `i` links: each component after every one it links. Depth first on
+/// stacks of their own, so a long chain can't run out of stack (Kosaraju's).
+fn components(links: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = links.len();
+    // Each document after those it links.
+    let (mut seen, mut order) = (vec![false; n], Vec::with_capacity(n));
+    for i in 0..n {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let mut stack = vec![(i, 0)];
+        while let Some((j, k)) = stack.pop() {
+            match links[j].get(k) {
+                Some(&d) => {
+                    stack.push((j, k + 1));
+                    if !std::mem::replace(&mut seen[d], true) {
+                        stack.push((d, 0));
+                    }
+                }
+                None => order.push(j),
+            }
+        }
+    }
+    let mut back = vec![Vec::new(); n];
+    for (i, to) in links.iter().enumerate() {
+        for &d in to {
+            back[d].push(i);
+        }
+    }
+    // The last one finished is on a component nothing left links: what reaches it back
+    // and isn't taken is that component. These come out linkers first.
+    let (mut taken, mut parts) = (vec![false; n], Vec::new());
+    for &i in order.iter().rev() {
+        if std::mem::replace(&mut taken[i], true) {
+            continue;
+        }
+        let (mut part, mut stack) = (Vec::new(), vec![i]);
+        while let Some(j) = stack.pop() {
+            part.push(j);
+            for &d in &back[j] {
+                if !std::mem::replace(&mut taken[d], true) {
+                    stack.push(d);
+                }
+            }
+        }
+        part.sort_unstable();
+        parts.push(part);
+    }
+    parts.reverse();
+    parts
 }
 
 /// The creates among `jobs` that link by id (`by_id`) and are on a cycle of links between
@@ -2302,6 +2738,27 @@ mod tests {
         assert_eq!(padded("posts/a", 10), "posts/a   ");
         assert_eq!(shown(&padded("a\u{7}b", 10)).chars().count(), 10);
         assert_eq!(padded("a-long-name", 4), "a-long-name");
+    }
+
+    /// Loops of links and what links them come out as components, each after every one it
+    /// links, however long the loop.
+    #[test]
+    fn loops_of_links_come_out_after_what_they_link() {
+        // 0 <-> 1, 2 -> 0, 3 <-> 4 with 3 -> 2, and 5 linking itself.
+        let links = vec![vec![1], vec![0], vec![0], vec![2, 4], vec![3], vec![5]];
+        let parts = components(&links);
+        assert_eq!(parts.len(), 4, "{parts:?}");
+        let at = |i: usize| parts.iter().position(|p| p.contains(&i)).unwrap();
+        assert!(
+            parts.contains(&vec![0, 1]) && parts.contains(&vec![3, 4]),
+            "{parts:?}"
+        );
+        assert!(at(0) < at(2) && at(2) < at(3), "{parts:?}");
+        assert!(parts.contains(&vec![5]), "{parts:?}");
+        // A long ring is one component, without running out of stack.
+        let n = 100_000;
+        let ring: Vec<Vec<usize>> = (0..n).map(|i| vec![(i + 1) % n]).collect();
+        assert_eq!(components(&ring).len(), 1);
     }
 
     /// A chain of updates each linking the next, far longer than a stack of calls would
