@@ -659,7 +659,6 @@ pub(crate) fn read_back(
 /// judged on the stored document before a byte of the body is read, so a refused caller
 /// never has a file spooled or stored; the lock judges again. Upload instructions for a
 /// replacement ask the same, and the document's access answer asks it of both actions.
-
 pub(crate) async fn may_change(
     state: &AppState,
     access: &Access,
