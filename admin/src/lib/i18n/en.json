@@ -107,5 +107,17 @@
   "list.folders.empty": "This folder is empty.",
   "list.folders.searchingAll": "Searching all folders.",
   "list.folders.more_one": "Show {count} more folder",
-  "list.folders.more_other": "Show {count} more folders"
+  "list.folders.more_other": "Show {count} more folders",
+  "check.required": "is required",
+  "check.minLength": "must be at least {min} characters",
+  "check.maxLength": "must be at most {max} characters",
+  "check.min": "must be at least {min}",
+  "check.max": "must be at most {max}",
+  "check.integer": "expected a whole number",
+  "check.minRows_one": "must have at least {count} row",
+  "check.minRows_other": "must have at least {count} rows",
+  "check.maxRows_one": "must have at most {count} row",
+  "check.maxRows_other": "must have at most {count} rows",
+  "check.email": "expected an email address",
+  "check.url": "expected an http or https URL"
 }

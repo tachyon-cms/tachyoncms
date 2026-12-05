@@ -1,0 +1,38 @@
+import { dataFields } from "#lib/schema/data-fields.ts";
+import type { Field } from "#lib/session.svelte.ts";
+import { canonicalJson, hooks } from "./canonical.ts";
+
+type Obj = Record<string, unknown>;
+
+const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Whether a field's value is ever part of a write: not one the server works out (computed,
+ * join, virtual) or sets itself (a read-only built-in such as `filename`). */
+const sendable = (f: Field): boolean =>
+  !!f.name && !f.computed && f.type !== "join" && f.virtual == null && !(f.builtin && (f.admin as { readOnly?: boolean } | undefined)?.readOnly);
+
+/** What a save sends (D13): the fields that changed from `baseline` to `current`, each whole,
+ * except a group (or named tab), which sends only its changed leaves, since the server merges
+ * groups key by key. A value cleared is `null`. Keys that aren't fields (`id`, `updatedAt`, …)
+ * are never sent, nor is a field at a data path `may` refuses. `fields` are the schema's fields
+ * and its `dataOnly` ones. */
+export function buildPatch(fields: Field[], baseline: Obj, current: Obj, may: (path: string) => boolean = () => true): Obj {
+  return diff(dataFields(fields), baseline, current, "", may);
+}
+
+function diff(fields: Field[], before: Obj, after: Obj, prefix: string, may: (path: string) => boolean): Obj {
+  const out: Obj = {};
+  for (const f of fields) {
+    if (!sendable(f)) continue;
+    const name = f.name as string;
+    const path = prefix ? `${prefix}.${name}` : name;
+    if (!may(path)) continue;
+    const was = before[name];
+    const now = f.type === "richText" ? hooks.richTextValue(path, after[name]) : after[name];
+    if (f.type === "group" && isObj(now)) {
+      const inner = diff(f.fields ?? [], isObj(was) ? was : {}, now, path, may);
+      if (Object.keys(inner).length) out[name] = inner;
+    } else if (canonicalJson(was) !== canonicalJson(now)) out[name] = now ?? null;
+  }
+  return out;
+}

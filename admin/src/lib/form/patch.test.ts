@@ -1,0 +1,173 @@
+import { afterEach, expect, test } from "vitest";
+import type { Field } from "#lib/session.svelte.ts";
+import { canonicalJson, hooks } from "./canonical.ts";
+import { buildPatch } from "./patch.ts";
+
+const A = "0193a5b2-7c1d-7000-8000-00000000000a";
+
+afterEach(() => {
+  hooks.richTextValue = (_, v) => v;
+});
+
+test("canonicalJson ignores key order and undefined, not nulls in arrays", () => {
+  expect(canonicalJson({ b: 1, a: { d: [2, { y: 1, x: 2 }], c: undefined } })).toBe('{"a":{"d":[2,{"x":2,"y":1}]},"b":1}');
+  expect(canonicalJson(undefined)).toBe(canonicalJson(null));
+  expect(canonicalJson([1, null])).not.toBe(canonicalJson([1]));
+});
+
+test("opening is never dirty; key order is ignored", () => {
+  const fields: Field[] = [
+    { name: "seo", type: "group", fields: [{ name: "title", type: "text" }, { name: "noindex", type: "boolean" }] },
+    { name: "data", type: "json" },
+    { name: "title", type: "text" },
+  ];
+  const baseline = { title: "Hi", seo: { title: "T", noindex: false }, data: { b: 1, a: 2 } };
+  const current = { data: { a: 2, b: 1 }, seo: { noindex: false, title: "T" }, title: "Hi", extra: undefined };
+  expect(buildPatch(fields, baseline, current)).toStrictEqual({});
+  // Absent, undefined and null are all "no value".
+  expect(buildPatch([{ name: "note", type: "text" }], {}, { note: undefined })).toStrictEqual({});
+  expect(buildPatch([{ name: "note", type: "text" }], {}, { note: null })).toStrictEqual({});
+});
+
+test("only changed top-level fields are sent", () => {
+  const fields: Field[] = [
+    { name: "title", type: "text" },
+    { type: "row", fields: [{ name: "summary", type: "textarea" }] },
+  ];
+  expect(buildPatch(fields, { title: "a", summary: "s" }, { title: "b", summary: "s" })).toStrictEqual({ title: "b" });
+  // A key that isn't a field, such as `id` or `updatedAt`, is never sent.
+  expect(buildPatch(fields, { id: A, updatedAt: "x" }, { id: "y", updatedAt: "z" })).toStrictEqual({});
+});
+
+test("group sends only changed leaves", () => {
+  const fields: Field[] = [
+    {
+      name: "seo",
+      type: "group",
+      fields: [
+        { name: "title", type: "text" },
+        { name: "description", type: "text" },
+        { name: "og", type: "group", fields: [{ name: "image", type: "text" }, { name: "alt", type: "text" }] },
+      ],
+    },
+    { type: "tabs", tabs: [{ name: "meta", label: "Meta", fields: [{ name: "a", type: "text" }, { name: "b", type: "text" }] }] },
+  ];
+  const baseline = { seo: { title: "T", description: "D", og: { image: "i", alt: "a" } }, meta: { a: "1", b: "2" } };
+  const current = { seo: { title: "T2", description: "D", og: { image: "i", alt: "b" } }, meta: { a: "1", b: "3" } };
+  expect(buildPatch(fields, baseline, current)).toStrictEqual({ seo: { title: "T2", og: { alt: "b" } }, meta: { b: "3" } });
+  // A leaf removed is cleared; a whole group cleared is null.
+  expect(buildPatch(fields, baseline, { ...baseline, seo: { ...baseline.seo, description: undefined } })).toStrictEqual({
+    seo: { description: null },
+  });
+  expect(buildPatch(fields, baseline, { ...baseline, seo: null })).toStrictEqual({ seo: null });
+  // A group the document didn't have yet sends what was filled in.
+  expect(buildPatch(fields, {}, { seo: { title: "New", og: {} } })).toStrictEqual({ seo: { title: "New" } });
+});
+
+test("arrays, blocks and json go whole; cleared is null", () => {
+  const fields: Field[] = [
+    { name: "items", type: "array", fields: [{ name: "x", type: "text" }, { name: "y", type: "text" }] },
+    { name: "layout", type: "blocks", blocks: [{ slug: "hero", fields: [{ name: "h", type: "text" }] }] },
+    { name: "data", type: "json" },
+    { name: "body", type: "richText" },
+    { name: "title", type: "text" },
+    { name: "tags", type: "text", hasMany: true },
+  ];
+  const baseline = {
+    items: [{ x: "1", y: "2" }, { x: "3", y: "4" }],
+    layout: [{ id: "b1", blockType: "hero", h: "a" }],
+    data: { a: { b: 1, c: 2 } },
+    body: { type: "doc", content: [{ type: "paragraph" }] },
+    title: "T",
+    tags: ["a", "b"],
+  };
+  const current = {
+    items: [{ x: "1", y: "2" }, { x: "3", y: "5" }],
+    layout: [{ id: "b1", blockType: "hero", h: "b" }],
+    data: { a: { b: 1, c: 3 } },
+    body: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "x" }] }] },
+    title: undefined,
+    tags: [],
+  };
+  expect(buildPatch(fields, baseline, current)).toStrictEqual({
+    items: current.items,
+    layout: current.layout,
+    data: current.data,
+    body: current.body,
+    title: null,
+    tags: [],
+  });
+});
+
+test("new array rows go without id; block rows keep theirs", () => {
+  const fields: Field[] = [
+    { name: "items", type: "array", fields: [{ name: "x", type: "text" }] },
+    { name: "layout", type: "blocks", blocks: [{ slug: "hero", fields: [{ name: "h", type: "text" }] }] },
+  ];
+  const baseline = { items: [{ x: "1" }], layout: [{ id: "b1", blockType: "hero", h: "a" }] };
+  const current = {
+    items: [{ x: "1" }, { x: "2" }],
+    layout: [{ id: "b1", blockType: "hero", h: "a" }, { blockType: "hero", h: "new" }],
+  };
+  const patch = buildPatch(fields, baseline, current);
+  expect(patch).toStrictEqual(current);
+  expect((patch.items as object[]).some((r) => "id" in r)).toBe(false);
+  expect((patch.layout as { id?: string }[]).map((r) => r.id)).toStrictEqual(["b1", undefined]);
+});
+
+test("computed dataOnly fields are never sent", () => {
+  const dataOnly: Field[] = [
+    { name: "url", type: "text", builtin: true, computed: true },
+    { name: "thumbnailURL", type: "text", builtin: true, computed: true },
+    { name: "filename", type: "text", builtin: true, admin: { readOnly: true } },
+    { name: "focalX", type: "number", builtin: true },
+    { name: "folder", type: "relationship", relationTo: "folders", builtin: true },
+  ];
+  const fields: Field[] = [
+    { name: "alt", type: "text" },
+    { name: "posts", type: "join", collection: "posts", on: "image" },
+    { name: "authorName", type: "text", virtual: "author.name" },
+    ...dataOnly,
+  ];
+  const baseline = { alt: "a", url: "/u", thumbnailURL: "/t", filename: "a.jpg", focalX: 50, folder: null, posts: { docs: [] }, authorName: "Ann" };
+  const current = {
+    alt: "b",
+    url: "/v",
+    thumbnailURL: "/w",
+    filename: "b.jpg",
+    focalX: 20,
+    folder: A,
+    posts: { docs: [A], hasNextPage: false },
+    authorName: "Bob",
+  };
+  expect(buildPatch(fields, baseline, current)).toStrictEqual({ alt: "b", focalX: 20, folder: A });
+});
+
+test("a field the caller may not write is never sent", () => {
+  const fields: Field[] = [
+    { name: "title", type: "text" },
+    { name: "secret", type: "text" },
+    { name: "seo", type: "group", fields: [{ name: "a", type: "text" }, { name: "b", type: "text" }] },
+  ];
+  const may = (path: string) => ["title", "seo", "seo.a"].includes(path);
+  expect(buildPatch(fields, {}, { title: "t", secret: "s", seo: { a: "1", b: "2" } }, may)).toStrictEqual({
+    title: "t",
+    seo: { a: "1" },
+  });
+});
+
+test("rich text compares and sends through the hook", () => {
+  const fields: Field[] = [
+    { name: "body", type: "richText" },
+    { name: "seo", type: "group", fields: [{ name: "intro", type: "richText" }] },
+  ];
+  const stored = { type: "doc", content: [{ type: "paragraph" }] };
+  const rewritten = { type: "doc", content: [{ type: "paragraph" }, { type: "paragraph" }] };
+  const seen: string[] = [];
+  // As the rich text step will: the stored value until the user changes it.
+  hooks.richTextValue = (path, v) => (seen.push(path), path === "body" ? stored : v);
+  expect(buildPatch(fields, { body: stored, seo: { intro: stored } }, { body: rewritten, seo: { intro: rewritten } })).toStrictEqual({
+    seo: { intro: rewritten },
+  });
+  expect(seen).toStrictEqual(["body", "seo.intro"]);
+});

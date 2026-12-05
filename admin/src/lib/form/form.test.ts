@@ -1,0 +1,180 @@
+import { beforeEach, expect, test } from "vitest";
+import dataFieldsFixtures from "#lib/schema/fixtures/data-fields.json";
+import { type Field, type Schema, type SchemaEntry, session } from "#lib/session.svelte.ts";
+import defaultsFixtures from "./fixtures/defaults.json";
+import { createForm } from "./form.svelte.ts";
+
+const A = "0193a5b2-7c1d-7000-8000-00000000000a";
+const B = "0193a5b2-7c1d-7000-8000-00000000000b";
+const M = "0193a5b2-7c1d-7000-8000-00000000000c";
+const U = "0193a5b2-7c1d-7000-8000-00000000000d";
+
+const entry = (schema: Schema, dataOnly: Field[] = []): SchemaEntry => ({ id: schema.slug, schemaVersion: 1, schema, builtin: false, dataOnly });
+
+beforeEach(() => {
+  session.schemas = [
+    entry({ slug: "posts", fields: [{ name: "title", type: "text" }] }),
+    entry({ slug: "authors", fields: [{ name: "name", type: "text" }] }),
+    entry({ slug: "cta", kind: "block", fields: [{ name: "target", type: "relationship", relationTo: "posts" }] }),
+  ];
+});
+
+// Every kind of field, laid out every way, as one schema.
+const fields: Field[] = [
+  { name: "title", type: "text", required: true, default: "Untitled" },
+  { name: "summary", type: "textarea" },
+  { name: "views", type: "number", default: 0 },
+  { name: "scores", type: "number", hasMany: true },
+  { name: "tags", type: "text", hasMany: true, default: ["news"] },
+  { name: "contact", type: "email" },
+  { name: "site", type: "url" },
+  { name: "slug", type: "slug" },
+  { name: "when", type: "date" },
+  { name: "kind", type: "select", options: ["a", "b"], default: "a" },
+  { name: "many", type: "select", options: ["a", "b"], multiple: true },
+  { name: "pick", type: "radio", options: ["x", "y"] },
+  { name: "done", type: "boolean", default: false },
+  { name: "data", type: "json", default: { b: 1, a: [1, { d: 2, c: 3 }] } },
+  { name: "snippet", type: "code" },
+  { name: "where", type: "point" },
+  { name: "author", type: "relationship", relationTo: "users", default: "$user.id", access: { create: ["admin"], update: ["admin"] } },
+  { name: "writer", type: "relationship", relationTo: "authors" },
+  { name: "related", type: "relationship", relationTo: ["posts", "authors"], hasMany: true },
+  { name: "image", type: "upload", relationTo: "media" },
+  { type: "row", fields: [{ name: "left", type: "text" }] },
+  { type: "collapsible", label: "More", fields: [{ name: "inside", type: "text" }] },
+  { name: "seo", type: "group", fields: [{ name: "noindex", type: "boolean", default: false }, { name: "title", type: "text" }] },
+  {
+    type: "tabs",
+    tabs: [
+      { name: "meta", label: "Meta", fields: [{ name: "see", type: "relationship", relationTo: "posts", hasMany: true }] },
+      { label: "Plain", fields: [{ name: "plain", type: "text" }] },
+    ],
+  },
+  { name: "items", type: "array", fields: [{ name: "label", type: "text", default: "x" }, { name: "doc", type: "relationship", relationTo: "posts" }] },
+  { name: "layout", type: "blocks", blocks: [{ slug: "hero", fields: [{ name: "heading", type: "text" }] }, { blockRef: "cta" }] },
+  { name: "body", type: "richText", relationTo: ["posts"] },
+  { name: "posts", type: "join", collection: "posts", on: "writer" },
+  { name: "writerName", type: "text", virtual: "writer.name" },
+];
+const dataOnly: Field[] = [
+  { name: "url", type: "text", builtin: true, computed: true },
+  { name: "filename", type: "text", builtin: true, admin: { readOnly: true } },
+  { name: "folder", type: "relationship", relationTo: "folders", builtin: true },
+];
+const posts = entry({ slug: "posts", fields }, dataOnly);
+
+const read = {
+  id: A,
+  createdAt: "2026-12-01T00:00:00.000Z",
+  updatedAt: "2026-12-05T00:00:00.000Z",
+  _status: "draft",
+  title: "Hi",
+  views: 3,
+  scores: [1, 2],
+  tags: ["a"],
+  contact: "a@b.co",
+  site: "https://example.com",
+  slug: "hi",
+  when: "2026-12-05T09:30:00.000Z",
+  kind: "b",
+  many: ["a"],
+  pick: "x",
+  done: true,
+  data: { z: 1, a: { y: [1, 2], x: null } },
+  snippet: "x = 1",
+  where: [-0.1, 51.5],
+  author: { id: U, name: "Ann", email: "ann@example.com" },
+  writer: { id: B, name: "Bob" },
+  related: [
+    { relationTo: "posts", value: { id: A, title: "Hi" } },
+    { relationTo: "authors", value: B },
+  ],
+  image: { id: M, filename: "a.jpg", thumbnailURL: "/t.jpg" },
+  left: "l",
+  seo: { title: "T" },
+  meta: { see: [{ id: A, title: "Hi" }] },
+  plain: "p",
+  items: [{ label: "one", doc: { id: A, title: "Hi" } }],
+  layout: [
+    { id: "b1", blockType: "hero", heading: "H" },
+    { id: "b2", blockType: "cta", target: { id: A, title: "Hi" } },
+  ],
+  body: {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "x", marks: [{ type: "link", attrs: { doc: { relationTo: "posts", value: { id: A, title: "Hi" } } } }] }] },
+      { type: "relationship", attrs: { relationTo: "posts", value: { id: A, title: "Hi" } } },
+    ],
+  },
+  posts: { docs: [{ id: A, title: "Hi" }], hasNextPage: false },
+  writerName: "Bob",
+  url: "/api/posts/file/a.jpg",
+  filename: "a.jpg",
+  folder: { id: M, name: "Photos" },
+};
+
+test("opening is never dirty, for every kind", () => {
+  const form = createForm(posts, structuredClone(read), "edit");
+  expect(form.dirty).toBe(false);
+  expect(form.patch()).toStrictEqual({});
+  expect(form.updatedAt).toBe(read.updatedAt);
+  // Links were turned into ids, and remembered for display.
+  expect(form.values.writer).toBe(B);
+  expect(form.values.folder).toBe(M);
+  expect(form.links.get(`authors:${B}`)).toStrictEqual({ title: "Bob" });
+});
+
+test("a new document is never dirty, for every schema the fixtures hold", () => {
+  for (const f of [...dataFieldsFixtures, ...defaultsFixtures, { fields }])
+    expect(createForm(entry({ slug: "x", fields: f.fields as Field[] }), null, "create").dirty).toBe(false);
+});
+
+test("a change makes it dirty, and undoing it makes it clean", () => {
+  const form = createForm(posts, structuredClone(read), "edit");
+  form.values.title = "Changed";
+  expect(form.dirty).toBe(true);
+  expect(form.patch()).toStrictEqual({ title: "Changed" });
+  form.values.title = "Hi";
+  expect(form.dirty).toBe(false);
+  (form.values.seo as Record<string, unknown>).title = "U";
+  expect(form.patch()).toStrictEqual({ seo: { title: "U" } });
+});
+
+test("a create body holds no $user.id, seeded or literal", () => {
+  const form = createForm(posts, null, "create");
+  expect(form.updatedAt).toBeNull();
+  expect("author" in form.values).toBe(false);
+  expect(form.values.title).toBe("Untitled");
+  form.values.summary = "S";
+  const body = form.patch();
+  expect(body).toStrictEqual({ summary: "S" });
+  expect(JSON.stringify(body)).not.toContain("$user.id");
+});
+
+test("fields the caller may not write are left out", () => {
+  const access = { title: { create: true, update: false }, summary: { create: true, update: true } };
+  const form = createForm(posts, structuredClone(read), "edit", access);
+  form.values.title = "No";
+  form.values.summary = "Yes";
+  expect(form.patch()).toStrictEqual({ summary: "Yes" });
+  const created = createForm(posts, null, "create", access);
+  created.values.title = "Yes";
+  created.values.slug = "no";
+  expect(created.patch()).toStrictEqual({ title: "Yes" });
+});
+
+test("markSaved takes the answer as the new baseline and updatedAt", () => {
+  const form = createForm(posts, structuredClone(read), "edit");
+  form.values.title = "Saved";
+  form.markSaved({ ...structuredClone(read), title: "Saved", updatedAt: "2026-12-05T01:00:00.000Z" });
+  expect(form.dirty).toBe(false);
+  expect(form.updatedAt).toBe("2026-12-05T01:00:00.000Z");
+  expect(form.baseline.title).toBe("Saved");
+  expect(form.values.writer).toBe(B);
+  // Only the id in the answer (the caller can't read what they wrote): what was sent stands.
+  form.values.title = "Again";
+  form.markSaved({ id: A });
+  expect(form.dirty).toBe(false);
+  expect(form.values.title).toBe("Again");
+});
