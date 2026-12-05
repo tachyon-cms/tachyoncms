@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createForm } from "#lib/form/form.svelte.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
-import { loadDocument, save } from "./save.ts";
+import { loadDocument, redirecting, save } from "./save.ts";
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 const { goto } = await import("$app/navigation");
@@ -27,6 +27,8 @@ afterEach(() => {
 });
 
 test("create posts then replaces the URL with the id", async () => {
+  let seenWhileMoving: string | null = null;
+  vi.mocked(goto).mockImplementationOnce(async () => void (seenWhileMoving = redirecting()));
   const form = createForm(entry, null, "create");
   form.values.title = "Hello";
   fetchMock.mockResolvedValueOnce(json(201, { id: ID, title: "Hello", updatedAt: "2026-12-05T10:00:00.000Z" }));
@@ -35,6 +37,9 @@ test("create posts then replaces the URL with the id", async () => {
   const [url, init] = sent(0);
   expect([url, init.method, JSON.parse(String(init.body))]).toEqual(["/api/pages", "POST", { title: "Hello" }]);
   expect(goto).toHaveBeenCalledWith(`/admin/collections/pages/${ID}/`, { replace: true, state: { created: true } });
+  // The leave guard lets through this one address, while the move to it runs, and no other.
+  expect(seenWhileMoving).toBe(`/admin/collections/pages/${ID}/`);
+  expect(redirecting()).toBeNull();
   // Saved, so the leave guard has nothing to ask about on the way.
   expect(form.dirty).toBe(false);
 });
@@ -116,4 +121,23 @@ test("loading reads the document and its own access together", async () => {
   expect(fetchMock.mock.calls.map((c) => c[0]).sort()).toEqual([`/api/pages/${ID}/access`, `/api/pages/${ID}?depth=1&draft=true`]);
   expect(doc.title).toBe("T");
   expect(access.update).toBe(false);
+});
+
+test("a global is read and saved at its own address", async () => {
+  fetchMock.mockImplementation(async (url) =>
+    String(url).endsWith("/access") ? json(200, { update: true, fields: {} }) : json(200, { id: "g", title: "Site" }),
+  );
+  await loadDocument("site", "", { draft: false, global: true });
+  expect(fetchMock.mock.calls.map((c) => c[0]).sort()).toEqual(["/api/globals/site/access", "/api/globals/site?depth=1"]);
+  fetchMock.mockReset();
+
+  const form = createForm(entry, { title: "Site", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit");
+  form.values.title = "Home";
+  fetchMock.mockResolvedValueOnce(json(200, { title: "Home", updatedAt: "2026-12-05T10:05:00.000Z" }));
+  await save(form, { slug: "site", draft: false, global: true });
+  const [url, init] = sent(0);
+  expect([url, init.method, JSON.parse(String(init.body))]).toEqual(["/api/globals/site", "PATCH", { title: "Home" }]);
+  expect(new Headers(init.headers).get("tachyon-if-updated-at")).toBe("2026-12-05T10:00:00.000Z");
+  expect(form.updatedAt).toBe("2026-12-05T10:05:00.000Z");
+  expect(goto).not.toHaveBeenCalled();
 });

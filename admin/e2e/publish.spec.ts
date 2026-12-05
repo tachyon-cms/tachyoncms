@@ -413,3 +413,71 @@ test.describe("publish box", { tag: "@cross" }, () => {
     }
   });
 });
+
+test.describe("permalink, footer and globals", { tag: "@cross" }, () => {
+  test("permalink follows the slug", async ({ page }) => {
+    await signIn(page, "editor");
+    await page.goto("/admin/collections/articles/new/");
+    // The server makes the slug from the title on the first save.
+    await expect(page.getByText("Permalink: (saved after the first save)")).toBeVisible();
+    const name = uniqueTitle("Linked");
+    await title(page).fill(name);
+    await page.getByRole("button", { name: "Create" }).click();
+    await expect(page).toHaveURL(/\/admin\/collections\/articles\/[0-9a-f-]{36}\/$/);
+    const slug = page.getByLabel(/^Slug/);
+    const stored = await slug.inputValue();
+    expect(stored).not.toBe("");
+    await expect(page.getByText(`Permalink: /articles/${stored}`)).toBeVisible();
+    await slug.fill("about/team");
+    await expect(page.getByText("Permalink: /articles/about%2Fteam")).toBeVisible();
+    // A path, not a link: the site's address isn't the admin's.
+    await expect(page.getByRole("link", { name: /\/articles\// })).toHaveCount(0);
+    await title(page).focus();
+    await page.getByRole("button", { name: "Edit permalink" }).click();
+    await expect(slug).toBeFocused();
+    await expectAccessible(page);
+  });
+
+  test("the footer shows the ID and the API URL, unless the collection hides it", async ({ page, admin }) => {
+    const doc = await newPage(admin);
+    await signIn(page, "editor");
+    await page.goto(doc.href);
+    await expect(page.getByText(doc.id, { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Copy ID" })).toBeVisible();
+    const api = page.getByRole("link", { name: "API URL" });
+    await expect(api).toHaveAttribute("href", `/api/pages/${doc.id}?draft=true`);
+    await expect(api).toHaveAttribute("target", "_blank");
+    await expect(api).toHaveAttribute("rel", "noopener noreferrer");
+    await expectAccessible(page);
+
+    const res = await admin.post("/api/events", { data: { title: uniqueTitle("Event") } });
+    const { id } = (await res.json()) as { id: string };
+    await page.goto(`/admin/collections/events/${id}/`);
+    await expect(page.getByText(id, { exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "API URL" })).toHaveCount(0);
+  });
+
+  test("global saves and reloads", async ({ page, admin }) => {
+    const name = uniqueTitle("Site");
+    await signIn(page, "admin");
+    await page.getByRole("navigation").getByRole("link", { name: "Settings", exact: true }).click();
+    await expect(page).toHaveURL(/\/admin\/globals\/settings\/$/);
+    await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Move to Trash" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "API URL" })).toHaveAttribute("href", "/api/globals/settings?draft=true");
+    await expectAccessible(page);
+    await page.getByLabel("Site name").fill(name);
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(saved(page)).toBeVisible();
+    await page.reload();
+    await expect(page.getByLabel("Site name")).toHaveValue(name);
+    expect(((await (await admin.get("/api/globals/settings")).json()) as { siteName: string }).siteName).toBe(name);
+  });
+
+  test("a Viewer sees a global read-only", async ({ page }) => {
+    await signIn(page, "viewer");
+    await page.goto("/admin/globals/settings/");
+    await expect(page.getByText("You can view this settings but not change it.")).toBeVisible();
+    await expect(page.getByLabel("Site name")).toHaveAttribute("aria-readonly", "true");
+  });
+});

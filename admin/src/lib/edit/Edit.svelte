@@ -5,7 +5,8 @@
   import { page } from "$app/state";
   import { ApiError } from "#lib/api/errors.ts";
   import PublishBox from "#lib/edit/PublishBox.svelte";
-  import { type DocAccess, loadDocument, save as saveForm, type Unsaved } from "#lib/edit/save.ts";
+  import Permalink from "#lib/edit/Permalink.svelte";
+  import { type DocAccess, loadDocument, redirecting, save as saveForm, type Unsaved } from "#lib/edit/save.ts";
   import { failuresOf } from "#lib/fields/invalid.svelte.ts";
   import Fields from "#lib/fields/Fields.svelte";
   import { isLayout, prune, splitSidebar, whereConditionsHold } from "#lib/fields/layout.ts";
@@ -19,23 +20,29 @@
   import { t } from "#lib/i18n/t.ts";
   import { listHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
-  import { titleOf } from "#lib/schema/title.ts";
+  import { dataFields } from "#lib/schema/data-fields.ts";
+  import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, heldRequest, session, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
+  import LiveRegion from "#lib/ui/LiveRegion.svelte";
 
   // The edit and create screens (D15): the fields, and the publish box beside them.
   // shortcut: the kinds later steps edit are left out (what isn't shown isn't sent).
 
   type Obj = Record<string, unknown>;
 
-  let { mode }: { mode: "create" | "edit" } = $props();
+  // A global is edited as a stored document is: no create, no trash; its first save makes it.
+  let { mode, global = false }: { mode: "create" | "edit"; global?: boolean } = $props();
   const slug = $derived(page.params.slug ?? "");
   const id = $derived(mode === "edit" ? (page.params.id ?? "") : "");
   // Hidden collections still open by address; globals, blocks and unknown slugs don't.
   const entry = $derived(
     session.schemas.find(
-      (e) => e.schema.slug === slug && (e.schema.kind ?? "collection") === "collection" && can(slug, mode === "create" ? "create" : "read"),
+      (e) =>
+        e.schema.slug === slug &&
+        (e.schema.kind ?? "collection") === (global ? "global" : "collection") &&
+        can(slug, mode === "create" ? "create" : "read"),
     ),
   );
   const schema = $derived(entry?.schema);
@@ -101,7 +108,7 @@
       return;
     }
     const ctl = new AbortController();
-    loadDocument(s, i, { draft, signal: ctl.signal })
+    loadDocument(s, i, { draft, signal: ctl.signal, global })
       .then(({ doc, access: a }) => start(doc, a))
       .catch((err: unknown) => {
         if (!(err instanceof DOMException && err.name === "AbortError")) loadError = errorText(err);
@@ -179,8 +186,28 @@
   // server fills it on create.
   const filledByServer = (f: Field) => mode === "create" && (defaultsToCaller(f) || (f.type === "slug" && !!f.from));
   const heading = $derived(
-    mode === "create" ? t("edit.addNew", { label: inline }) : schema && form ? titleOf(schema, { ...form.baseline, id }) : label.singular,
+    mode === "create"
+      ? t("edit.addNew", { label: inline })
+      : schema && form && !global
+        ? titleOf(schema, { ...form.baseline, id })
+        : label.singular,
   );
+  // The permalink line sits under the title field, or above the fields when that's in a
+  // layout; a global has no address of its own.
+  const url = $derived(!global && typeof schema?.url === "string" ? schema.url : null);
+  const titleAt = $derived(schema ? columns.main.findIndex((f) => f.name === titleField(schema)) + 1 : 0);
+  const slugName = $derived(schema ? dataFields(schema.fields).find((f) => f.type === "slug")?.name : undefined);
+  // What the footer names; a global's id is its collection's.
+  const docId = $derived(global ? (typeof form?.baseline.id === "string" ? form.baseline.id : "") : mode === "edit" ? id : "");
+  const apiUrl = $derived(
+    mode === "create" || schema?.admin?.hideAPIURL ? null : global ? `/api/globals/${encodeURIComponent(slug)}?draft=true` : `/api/${slug}/${encodeURIComponent(id)}?draft=true`,
+  );
+  let copied = $state("");
+  async function copyId() {
+    copied = "";
+    await navigator.clipboard.writeText(docId);
+    copied = t("footer.copied");
+  }
 
   async function save(e: SubmitEvent) {
     e.preventDefault();
@@ -203,7 +230,7 @@
 
     saving = true;
     try {
-      await saveForm(form, { slug, id: mode === "edit" ? id : undefined, draft: drafts });
+      await saveForm(form, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global });
       if (mode === "edit") status = t("edit.saved");
     } catch (err) {
       await refused(err);
@@ -237,7 +264,7 @@
     // Text an editor can't read counts as a change too, as it does for Save.
     if (leaving || !(form?.dirty || context.invalid.size) || session.switched) return;
     // Create moving to the document it made, which gets what was typed on the way.
-    if (saving && mode === "create" && nav.type === "goto" && nav.to?.route.id === "/collections/[slug]/[id]") return;
+    if (nav.to && nav.to.url.pathname === redirecting()) return;
     // Closing or reloading the tab: the browser asks, in its own words.
     if (nav.type === "leave") nav.cancel();
     else if (!confirm(t("edit.leave"))) nav.cancel();
@@ -261,18 +288,33 @@
   {#if !schema}
     <h1>{t("errors.notFound")}</h1>
   {:else}
-    <p class="crumb">
-      <a href={listHref(slug)}>{label.plural}</a>
-      <span aria-hidden="true">›</span>
-      {mode === "create" ? t("edit.addNew", { label: inline }) : t("edit.heading", { label: inline })}
-    </p>
+    {#if !global}
+      <p class="crumb">
+        <a href={listHref(slug)}>{label.plural}</a>
+        <span aria-hidden="true">›</span>
+        {mode === "create" ? t("edit.addNew", { label: inline }) : t("edit.heading", { label: inline })}
+      </p>
+    {/if}
     <h1 tabindex="-1" bind:this={title}>{heading}</h1>
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
     {#if form}
       {#if failures.length}<ErrorSummary items={failures} onreveal={reveal} bind:element={summary} />{/if}
       <form onsubmit={save} novalidate bind:this={formEl}>
         <div class="columns">
-          <div><Fields fields={columns.main} path="" bind:value={form.values} /></div>
+          <div>
+            {#if url}
+              <Fields fields={columns.main.slice(0, titleAt)} path="" bind:value={form.values} />
+              <Permalink
+                fields={schema.fields}
+                {url}
+                values={form.values}
+                onedit={slugName && dataFields(fields).some((f) => f.name === slugName) ? () => reveal(slugName) : undefined}
+              />
+              <Fields fields={columns.main.slice(titleAt)} path="" bind:value={form.values} />
+            {:else}
+              <Fields fields={columns.main} path="" bind:value={form.values} />
+            {/if}
+          </div>
           <!-- After the fields, and the publish box after the sidebar fields, so Tab reaches Save
                last; shown on top. Sticky, so Save stays in reach on a long form, and a message
                a field draws can't move it. -->
@@ -295,9 +337,22 @@
               {status}
               updatedAt={form.updatedAt}
               problem={failures.length ? undefined : problem}
-              mayTrash={access?.delete === true}
+              mayTrash={!global && access?.delete === true}
               ontrash={trash}
             />
+            {#if docId || apiUrl}
+              <p class="footer">
+                {#if docId}
+                  <span>{t("footer.id")} <span class="mono">{docId}</span></span>
+                  <button type="button" aria-label={t("footer.copyLabel")} onclick={copyId}>{t("footer.copy")}</button>
+                  <LiveRegion text={copied} />
+                {/if}
+                {#if apiUrl}
+                  <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- the API, not an admin route -->
+                  <a href={apiUrl} target="_blank" rel="noopener noreferrer">{t("footer.api")}</a>
+                {/if}
+              </p>
+            {/if}
           </div>
         </div>
       </form>
@@ -348,6 +403,24 @@
     .side {
       display: contents;
     }
+  }
+  .footer {
+    margin: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.75rem;
+    align-items: center;
+    font-size: 0.875rem;
+    color: var(--c-muted);
+  }
+  .footer button {
+    min-height: 1.5rem;
+    padding: 0 0.5rem;
+    font-size: 0.875rem;
+  }
+  .mono {
+    font-family: var(--font-mono);
+    overflow-wrap: anywhere;
   }
   .crumb {
     margin: 0 0 0.25rem;

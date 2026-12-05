@@ -171,6 +171,7 @@
   {
     "slug": "events",
     "labels": { "singular": "Event", "plural": "Events" },
+    "admin": { "hideAPIURL": true },
     "fields": [{ "name": "title", "type": "text", "required": true }]
   },
   {

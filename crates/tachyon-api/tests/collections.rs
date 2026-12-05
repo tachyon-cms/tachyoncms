@@ -486,6 +486,15 @@ async fn a_shown_schema_names_nothing_the_caller_cant_read(pool: PgPool) {
         ]
     });
     post(&admin, "/api/admin/collections", posts.clone()).await;
+    post(
+        &admin,
+        "/api/admin/collections",
+        json!({"slug": "memos", "url": "/m/{title}/{secret}", "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "secret", "type": "text", "access": ed}
+        ]}),
+    )
+    .await;
     let authors = json!({"schema": {"slug": "authors", "fields": [
         {"name": "name", "type": "text"},
         {"name": "posts", "type": "join", "collection": "posts", "on": "author",
@@ -519,7 +528,7 @@ async fn a_shown_schema_names_nothing_the_caller_cant_read(pool: PgPool) {
     let p = shown("posts").await;
     assert_eq!(
         p,
-        json!({"slug": "posts", "kind": "collection", "fields": [
+        json!({"slug": "posts", "kind": "collection", "url": "/blog/{slug}", "fields": [
             {"type": "row", "fields": [{"name": "title", "type": "text"}]},
             {"name": "slug", "type": "slug"},
             {"name": "author", "type": "relationship", "relationTo": "authors"},
@@ -537,6 +546,9 @@ async fn a_shown_schema_names_nothing_the_caller_cant_read(pool: PgPool) {
             {"name": "posts", "type": "join", "collection": "posts", "on": "author"}
         ])
     );
+    // A `url` stays while every field it names is readable, as the links it makes reach
+    // the caller anyway; one naming a field they can't read goes.
+    assert_eq!(shown("memos").await.get("url"), None);
     // Only the fields stored, none of those an upload collection adds.
     assert_eq!(shown("media").await["fields"], json!([]));
     // Those who may change schemas still see them as saved.

@@ -1,0 +1,113 @@
+[
+  {
+    "name": "a slug fills its placeholder",
+    "url": "/blog/{slug}",
+    "fields": [{ "name": "title", "type": "text" }, { "name": "slug", "type": "slug", "from": "title" }],
+    "values": { "title": "Hello world", "slug": "hello-world" },
+    "expected": "/blog/hello-world"
+  },
+  {
+    "name": "each value is one segment, percent-encoded",
+    "url": "/blog/{slug}?t={title}",
+    "fields": [{ "name": "title", "type": "text" }, { "name": "slug", "type": "slug" }],
+    "values": { "title": "A b/c?&\"<é", "slug": "about/team" },
+    "expected": "/blog/about%2Fteam?t=A%20b%2Fc%3F%26%22%3C%C3%A9"
+  },
+  {
+    "name": "the unreserved marks stay, the others are encoded",
+    "url": "/{title}",
+    "fields": [{ "name": "title", "type": "text" }],
+    "values": { "title": "a-b_c.d~e!f'g(h)i*j" },
+    "expected": "/a-b_c.d~e%21f%27g%28h%29i%2Aj"
+  },
+  {
+    "name": "a text field inside a row or a collapsible counts as top-level",
+    "url": "/p/{code}",
+    "fields": [
+      { "type": "row", "fields": [{ "name": "code", "type": "text" }] },
+      { "type": "collapsible", "label": "More", "fields": [{ "name": "other", "type": "text" }] }
+    ],
+    "values": { "code": "x1" },
+    "expected": "/p/x1"
+  },
+  {
+    "name": "an empty value gives nothing",
+    "url": "/blog/{slug}",
+    "fields": [{ "name": "slug", "type": "slug" }],
+    "values": { "slug": "" },
+    "expected": null
+  },
+  {
+    "name": "a missing value gives nothing",
+    "url": "/blog/{slug}",
+    "fields": [{ "name": "slug", "type": "slug" }],
+    "values": {},
+    "expected": null
+  },
+  {
+    "name": "a .. value gives nothing",
+    "url": "/blog/{slug}",
+    "fields": [{ "name": "slug", "type": "slug" }],
+    "values": { "slug": ".." },
+    "expected": null
+  },
+  {
+    "name": "a . value gives nothing",
+    "url": "/blog/{slug}/x",
+    "fields": [{ "name": "slug", "type": "slug" }],
+    "values": { "slug": "." },
+    "expected": null
+  },
+  {
+    "name": "a value that only becomes a dot segment beside the template gives nothing",
+    "url": "/blog/%2e{slug}",
+    "fields": [{ "name": "slug", "type": "slug" }],
+    "values": { "slug": "." },
+    "expected": null
+  },
+  {
+    "name": "dots inside a name are just characters",
+    "url": "/blog/{slug}",
+    "fields": [{ "name": "slug", "type": "slug" }],
+    "values": { "slug": "..." },
+    "expected": "/blog/..."
+  },
+  {
+    "name": "a number field can't fill a placeholder",
+    "url": "/n/{n}",
+    "fields": [{ "name": "n", "type": "number" }],
+    "values": { "n": 3 },
+    "expected": null
+  },
+  {
+    "name": "a field inside a group can't fill a placeholder",
+    "url": "/g/{deep}",
+    "fields": [{ "name": "meta", "type": "group", "fields": [{ "name": "deep", "type": "text" }] }],
+    "values": { "meta": { "deep": "x" }, "deep": "y" },
+    "expected": null
+  },
+  {
+    "name": "a virtual field can't fill a placeholder",
+    "url": "/a/{authorName}",
+    "fields": [
+      { "name": "author", "type": "relationship", "relationTo": "users" },
+      { "name": "authorName", "type": "text", "virtual": "author.name" }
+    ],
+    "values": { "authorName": "Ann" },
+    "expected": null
+  },
+  {
+    "name": "a placeholder naming no field gives nothing",
+    "url": "/x/{nothing}",
+    "fields": [{ "name": "title", "type": "text" }],
+    "values": { "title": "t" },
+    "expected": null
+  },
+  {
+    "name": "a template without placeholders is itself",
+    "url": "https://www.example.com/about",
+    "fields": [{ "name": "title", "type": "text" }],
+    "values": {},
+    "expected": "https://www.example.com/about"
+  }
+]

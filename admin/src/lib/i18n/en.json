@@ -150,5 +150,14 @@
   "publish.trash": "Move to Trash",
   "publish.lastSaved": "Last saved {time}",
   "publish.readOnly": "You can view this {label} but not change it.",
+  "permalink.label": "Permalink:",
+  "permalink.pending": "(saved after the first save)",
+  "permalink.edit": "Edit",
+  "permalink.editLabel": "Edit permalink",
+  "footer.id": "ID",
+  "footer.copy": "Copy",
+  "footer.copyLabel": "Copy ID",
+  "footer.copied": "Copied.",
+  "footer.api": "API URL",
   "save.failed": "Couldn't save: the server didn't answer. Nothing was saved; your changes are still here."
 }

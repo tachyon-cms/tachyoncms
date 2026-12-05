@@ -14,14 +14,20 @@ export type DocAccess = { update?: boolean; delete?: boolean; fields?: Record<st
 export type Unsaved = App.PageState["unsaved"];
 
 const docPath = (slug: string, id: string) => `/api/${slug}/${encodeURIComponent(id)}`;
+const globalPath = (slug: string) => `/api/globals/${encodeURIComponent(slug)}`;
+
+let moving: string | null = null;
+/** The address Create is moving to the new document at, while it does; otherwise null. The
+ * leave guard lets this one navigation through. */
+export const redirecting = (): string | null => moving;
 
 /** A document as the edit screen opens it (D13), and what the caller may do with it (S5). */
 export async function loadDocument(
   slug: string,
   id: string,
-  { draft, signal }: { draft: boolean; signal?: AbortSignal },
+  { draft, signal, global }: { draft: boolean; signal?: AbortSignal; global?: boolean },
 ): Promise<{ doc: Obj; access: DocAccess }> {
-  const path = docPath(slug, id);
+  const path = global ? globalPath(slug) : docPath(slug, id);
   const [doc, access] = await Promise.all([
     request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined }, signal }),
     request<DocAccess>("GET", `${path}/access`, { signal }),
@@ -30,9 +36,14 @@ export async function loadDocument(
 }
 
 /** Saves `form` (D15): a new document is posted and the screen moves to its id, an existing
- * one is patched on the `updatedAt` it was loaded or last saved at. Throws what the API
- * throws, leaving the form's values and dirty state as they were. */
-export async function save(form: Form, { slug, id, draft }: { slug: string; id?: string; draft: boolean }): Promise<Obj> {
+ * one or a global is patched on the `updatedAt` it was loaded or last saved at (a global's
+ * first save makes it). Throws what the API throws, leaving the form's values and dirty
+ * state as they were. */
+export async function save(
+  form: Form,
+  { slug, id, draft, global }: { slug: string; id?: string; draft: boolean; global?: boolean },
+): Promise<Obj> {
+  if (global) return patch(form, globalPath(slug), draft);
   if (id === undefined) {
     const sent = form.beginSave();
     const json = form.patch();
@@ -54,8 +65,13 @@ export async function save(form: Form, { slug, id, draft }: { slug: string; id?:
       };
     }
     // The edit screen reads it back, as saved. `docHref` is built with resolve().
-    // eslint-disable-next-line svelte/no-navigation-without-resolve
-    await goto(docHref(slug, doc.id), { replace: true, state: unsaved ? { created: true, unsaved } : { created: true } });
+    moving = docHref(slug, doc.id);
+    try {
+      // eslint-disable-next-line svelte/no-navigation-without-resolve
+      await goto(moving, { replace: true, state: unsaved ? { created: true, unsaved } : { created: true } });
+    } finally {
+      moving = null;
+    }
     return doc;
   }
   return patch(form, docPath(slug, id), draft);

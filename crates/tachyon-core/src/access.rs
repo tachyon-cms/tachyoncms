@@ -993,10 +993,10 @@ pub fn readable_schema(schema: &CollectionSchema, caller: &Caller) -> Collection
 /// Access rules go, which would say what's hidden and from whom; so do a link's targets
 /// they can't read (the link itself when none is left), a join of a collection or through
 /// a field they can't read, and a virtual field reaching anything they can't. A join's
-/// `where` and `defaultSort`, a link's `filterOptions`, `defaultPopulate`, `url` and the
-/// admin's preview pages always go, being filters and templates that may name anything; a
-/// slug's `from`, a condition and the admin's title, columns and search fields go unless
-/// what they name is readable.
+/// `where` and `defaultSort`, a link's `filterOptions`, `defaultPopulate` and the admin's
+/// preview pages always go, being filters and templates that may name anything; a slug's
+/// `from`, the `url` template, a condition and the admin's title, columns and search fields
+/// go unless what they name is readable.
 pub fn shown_schema(
     schema: &CollectionSchema,
     caller: &Caller,
@@ -1013,7 +1013,12 @@ pub fn shown_schema(
     ));
     shown.access = None;
     shown.default_populate = None;
-    shown.url = None;
+    // The links it makes already reach the caller, so a template naming only fields they
+    // read says nothing new; the admin fills its permalink line from it.
+    shown.url = schema
+        .url
+        .clone()
+        .filter(|u| shown.url_names_only_url_fields(u));
     shown.admin = schema.admin.clone().map(|mut a| {
         // Read in `root`, and still in what's shown, which drops virtuals that can't reach.
         let readable =
