@@ -1,0 +1,39 @@
+import { Linter } from "eslint";
+import { expect, test } from "vitest";
+import config from "../../eslint.config.js";
+
+const linter = new Linter({ configType: "flat" });
+// The snippet isn't a file on disk, so the type-aware project service can't find it.
+const noProject = { files: ["**/*.svelte"], languageOptions: { parserOptions: { projectService: false } } };
+
+function rules(code: string, filename = "src/lib/x.ts"): string[] {
+  return linter.verify(code, [...config, noProject], { filename }).map((m) => m.ruleId ?? m.message);
+}
+
+test("{@html} is an error", () =>
+  expect(rules("<div>{@html x}</div>", "src/lib/x.svelte")).toContain("svelte/no-at-html-tags"));
+
+test("el.innerHTML = x is an error", () =>
+  expect(rules("el.innerHTML = x;")).toContain("no-restricted-properties"));
+
+test("outerHTML and insertAdjacentHTML are errors", () => {
+  expect(rules("el.outerHTML = x;")).toContain("no-restricted-properties");
+  expect(rules('el.insertAdjacentHTML("beforeend", x);')).toContain("no-restricted-properties");
+});
+
+test("document.write is an error", () =>
+  expect(rules("document.write(x);")).toContain("no-restricted-properties"));
+
+test("eval and new Function are errors", () => {
+  expect(rules("eval(x);")).toContain("no-eval");
+  expect(rules("new Function(x);")).toContain("no-new-func");
+  expect(rules("setTimeout('x()', 1);")).toContain("no-implied-eval");
+});
+
+test("a run-time <style> is an error", () =>
+  expect(rules('document.createElement("style");')).toContain("no-restricted-syntax"));
+
+test("t(key) with a variable is an error", () =>
+  expect(rules("t(key);")).toContain("no-restricted-syntax"));
+
+test("t() with a literal key passes", () => expect(rules('t("test.hello");')).toEqual([]));
