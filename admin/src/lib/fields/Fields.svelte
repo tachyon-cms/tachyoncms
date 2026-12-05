@@ -29,7 +29,25 @@
     {:else if f.name}
       {@const p = joinPath(path, f.name)}
       {@const s = state(f, p)}
-      <Editor field={f} path={p} bind:value={obj[f.name]} readOnly={readOnly || s.readOnly} errors={s.errors} access={s.access} />
+      {@const name = f.name}
+      <!-- Found by its data path: the error summary's links open and focus it. -->
+      <div class="at" data-path={p}>
+        <Editor
+          field={f}
+          path={p}
+          bind:value={() => obj[name], (v) => ((obj[name] = v), context.edited?.(p))}
+          readOnly={readOnly || s.readOnly}
+          errors={s.errors}
+          access={s.access}
+        />
+      </div>
     {/if}
   {/if}
 {/each}
+
+<style>
+  /* Only a handle: the editor inside lays out as if it weren't there, a row's grid cell too. */
+  .at {
+    display: contents;
+  }
+</style>

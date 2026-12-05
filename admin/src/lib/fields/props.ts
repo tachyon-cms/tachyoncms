@@ -43,6 +43,13 @@ export type FormContext = {
   fieldState?: (f: Field, path: string) => FieldState;
   /** The values conditions read; without it, every field shows. */
   doc?: () => Record<string, unknown>;
+  /** The data paths with errors now, so a tab can say it holds one. */
+  errorPaths?: () => string[];
+  /** The collapsibles, tabs and rows the form asks to open (`Container`s from `errors.ts`).
+   * Each holder opens when it's added, so asking again opens it again. */
+  open?: Set<unknown>;
+  /** Told of each edit, by data path, so the field's errors can clear. */
+  edited?: (path: string) => void;
 };
 export type FieldState = { readOnly: boolean; errors: string[]; access: { create: boolean; update: boolean } };
 export const FORM = Symbol("form");

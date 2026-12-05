@@ -30,7 +30,8 @@
     align-items: start;
   }
   /* The child's width is its column here, not also a limit inside it, whatever frames it. */
-  .row > :global(*) {
+  .row > :global(*),
+  .row > :global(.at) > :global(*) {
     max-width: none !important;
   }
   @media (width < 600px) {

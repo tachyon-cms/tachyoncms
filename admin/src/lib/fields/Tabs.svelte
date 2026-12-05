@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { place } from "#lib/form/errors.ts";
+  import { t } from "#lib/i18n/t.ts";
   import Fields from "./Fields.svelte";
   import { joinPath } from "./layout.ts";
-  import { adminOf, type FieldProps } from "./props.ts";
+  import { adminOf, type FieldProps, formContext, listsHere } from "./props.ts";
 
   let { field, path, value = $bindable(), readOnly }: FieldProps = $props();
   const id = $props.id();
@@ -13,9 +15,22 @@
   const current = $derived(Math.min(selected, tabs.length - 1));
   const buttons: HTMLButtonElement[] = $state([]);
 
+  const context = formContext();
+  const lists = listsHere();
+  // The form asks for a tab, to show an error or focus a field inside: the first asked for.
+  $effect.pre(() => {
+    const i = tabs.findIndex((tab) => context.open?.has(tab));
+    if (i >= 0) selected = i;
+  });
+  // Whether an error now sits in the tab, so its name can say so.
+  const hasErrors = (tab: (typeof tabs)[number]) => {
+    const where = { doc: context.doc?.() ?? {}, lists, prefix: tab.name ? joinPath(path, tab.name) : path };
+    return (context.errorPaths?.() ?? []).some((p) => place(tab.fields, p, where));
+  };
+
   // A named tab nests its fields like a group, so it needs an object to land in, as a group does.
   $effect.pre(() => {
-    for (const t of tabs) if (t.name && !isObj(obj[t.name])) obj[t.name] = {};
+    for (const tab of tabs) if (tab.name && !isObj(obj[tab.name])) obj[tab.name] = {};
   });
 
   // The ARIA tabs pattern, selecting as focus moves.
@@ -32,28 +47,30 @@
 
 <div class="tabs" style:max-width={adminOf(field).width}>
   <div role="tablist">
-    {#each tabs as t, i (i)}
+    {#each tabs as tab, i (i)}
       <button
         bind:this={buttons[i]}
         type="button"
         role="tab"
         id="{id}-tab-{i}"
         aria-selected={i === current}
+        aria-label={hasErrors(tab) ? `${tab.label} ${t("fields.hasErrors")}` : undefined}
         aria-controls="{id}-panel-{i}"
         tabindex={i === current ? 0 : -1}
         onclick={() => (selected = i)}
-        {onkeydown}>{t.label}</button
+        {onkeydown}
+        >{tab.label}{#if hasErrors(tab)}<span class="dot" aria-hidden="true"></span>{/if}</button
       >
     {/each}
   </div>
-  {#each tabs as t, i (i)}
+  {#each tabs as tab, i (i)}
     <!-- Every panel stays drawn, the others hidden: an editor holding something it couldn't
          read must stay to say so. -->
     <div role="tabpanel" id="{id}-panel-{i}" aria-labelledby="{id}-tab-{i}" tabindex="0" class="panel" hidden={i !== current}>
-      {#if !t.name}
-        <Fields fields={t.fields} {path} {readOnly} bind:value />
-      {:else if isObj(obj[t.name])}
-        <Fields fields={t.fields} path={joinPath(path, t.name)} {readOnly} bind:value={obj[t.name]} />
+      {#if !tab.name}
+        <Fields fields={tab.fields} {path} {readOnly} bind:value />
+      {:else if isObj(obj[tab.name])}
+        <Fields fields={tab.fields} path={joinPath(path, tab.name)} {readOnly} bind:value={obj[tab.name]} />
       {/if}
     </div>
   {/each}
@@ -86,6 +103,15 @@
     background: var(--c-surface);
     color: var(--c-text);
     font-weight: 600;
+  }
+  .dot {
+    display: inline-block;
+    width: 0.5rem;
+    height: 0.5rem;
+    margin-left: 0.375rem;
+    border-radius: 50%;
+    background: var(--c-danger);
+    vertical-align: middle;
   }
   .panel {
     padding: 1rem 0 0;

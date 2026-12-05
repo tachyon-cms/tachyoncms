@@ -18,6 +18,8 @@ type Options = {
   fieldState?: FormContext["fieldState"];
   /** The value is the whole document, which conditions read. */
   doc?: boolean;
+  /** The rest of the form's context. */
+  context?: Partial<FormContext>;
 };
 
 /** Renders the editor `editorFor` picks for a field named `f` of `type`, bound to a value the
@@ -45,7 +47,7 @@ export function renderField(type: string, extra: Record<string, unknown> = {}, v
     ...(opts.timeZone ? { timeZone: opts.timeZone } : {}),
   };
   const invalid: FormContext["invalid"] = opts.invalid ?? new SvelteMap();
-  const context = new SvelteMap([[FORM, { mode: opts.mode ?? "edit", links: opts.links ?? new SvelteMap(), fields: opts.fields ?? [], invalid, fieldState: opts.fieldState, doc: opts.doc ? () => current as Record<string, unknown> : undefined }]]);
+  const context = new SvelteMap([[FORM, { mode: opts.mode ?? "edit", links: opts.links ?? new SvelteMap(), fields: opts.fields ?? [], invalid, fieldState: opts.fieldState, doc: opts.doc ? () => current as Record<string, unknown> : undefined, ...opts.context }]]);
   const editor = editorFor(field);
   if (!editor) throw new Error(`no editor for ${type}`);
   const result = render(editor, { props, context });
@@ -58,5 +60,7 @@ export function renderField(type: string, extra: Record<string, unknown> = {}, v
     setPath: (p: string) => (path = p),
     /** The field's schema changed, as when the schemas are read again. */
     setField: (f: Field) => (field = f),
+    /** The field as the editor got it. */
+    field: () => field,
   };
 }

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, screen } from "@testing-library/svelte";
 import { tick } from "svelte";
+import { SvelteSet } from "svelte/reactivity";
 import { afterEach, expect, test } from "vitest";
 import { renderField } from "./test-utils.svelte.ts";
 
@@ -76,4 +77,29 @@ test("children are asked by data path: a named tab nests, an unnamed one doesn't
   expect(asked).not.toContain("title");
   expect(screen.getByLabelText("Title").getAttribute("aria-invalid")).toBe("true");
   expect(screen.getByText("Title is too long")).toBeTruthy();
+});
+
+test("a tab with an error is named (has errors)", async () => {
+  let paths = $state(["seo.title"]);
+  renderField("tabs", { name: undefined, label: undefined, tabs }, {}, { path: "", context: { errorPaths: () => paths } });
+  expect(tab("SEO (has errors)")).toBeTruthy();
+  expect(tab("Content").getAttribute("aria-selected")).toBe("true");
+  paths = [];
+  await tick();
+  expect(tab("SEO")).toBeTruthy();
+});
+
+test("a tab the form asks to open is selected", async () => {
+  const open = new SvelteSet<unknown>();
+  const r = renderField("tabs", { name: undefined, label: undefined, tabs }, {}, { path: "", context: { open } });
+  open.add(r.field().tabs![2]);
+  await tick();
+  expect(tab("More").getAttribute("aria-selected")).toBe("true");
+  // Asked again after moving away, it's selected again.
+  await fireEvent.click(tab("Content"));
+  open.clear();
+  open.add(r.field().tabs![2]);
+  await tick();
+  expect(tab("More").getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByRole("tabpanel", { name: "More" })).toBeTruthy();
 });

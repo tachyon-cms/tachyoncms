@@ -1,12 +1,17 @@
 <script lang="ts">
   import { fieldLabel } from "#lib/schema/labels.ts";
   import Fields from "./Fields.svelte";
-  import { adminOf, type FieldProps } from "./props.ts";
+  import { adminOf, type FieldProps, formContext } from "./props.ts";
 
   let { field, path, value = $bindable(), readOnly }: FieldProps = $props();
   const id = $props.id();
   // svelte-ignore state_referenced_locally
   let open = $state(!field.initiallyCollapsed);
+  const context = formContext();
+  // The form asks it to open, to show an error or focus a field inside.
+  $effect.pre(() => {
+    if (context.open?.has(field)) open = true;
+  });
 </script>
 
 <div class="collapsible" style:max-width={adminOf(field).width}>

@@ -27,3 +27,11 @@ test("a group's children are asked by their data path", () => {
   expect(asked).toEqual(["seo.title"]);
   expect(screen.getByText("Title is required")).toBeTruthy();
 });
+
+test("editing a field tells the form, which clears its errors; each field is found by its data path", async () => {
+  const edited: string[] = [];
+  const { container } = renderField("group", { fields: [{ name: "title", type: "text" }] }, {}, { path: "seo", context: { edited: (p) => edited.push(p) } });
+  expect(container.querySelector('[data-path="seo.title"] input')).toBe(screen.getByLabelText("Title"));
+  await fireEvent.input(screen.getByLabelText("Title"), { target: { value: "x" } });
+  expect(edited).toEqual(["seo.title"]);
+});

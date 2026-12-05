@@ -14,8 +14,8 @@ export type Condition = { field: string; equals?: unknown; notEquals?: unknown; 
 export type ListAt = { name: string; row: string };
 
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
-const join = (a: string, b: string) => (a ? `${a}.${b}` : b);
-const read = (doc: unknown, path: string): unknown =>
+export const join = (a: string, b: string) => (a ? `${a}.${b}` : b);
+export const read = (doc: unknown, path: string): unknown =>
   path.split(".").reduce<unknown>((v, k) => (isObj(v) || Array.isArray(v) ? (v as Obj)[k] : undefined), doc);
 
 export const conditionOf = (f: Field): Condition | undefined => (f.admin as { condition?: Condition } | undefined)?.condition;
@@ -74,7 +74,7 @@ export function expandBlockRef(fields: Field[], placedAt: string): Field[] {
 }
 
 /** The data fields of the block type `blockType` in `f`, placed at `at`. */
-function blockFields(f: Field, blockType: unknown, at: string): Field[] | undefined {
+export function blockFields(f: Field, blockType: unknown, at: string): Field[] | undefined {
   // A row that isn't there has no type, which an inline block's missing `blockRef` would match.
   if (typeof blockType !== "string") return undefined;
   const b = ((f.blocks ?? []) as Obj[]).find((b) => b.slug === blockType || b.blockRef === blockType);
