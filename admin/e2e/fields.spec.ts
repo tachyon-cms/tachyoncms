@@ -138,6 +138,10 @@ test.describe("field editors", { tag: "@cross" }, () => {
       "Point: Latitude is required",
       /^Json: not valid JSON: /,
     ]);
+    // Each item links to its field.
+    await expect(summary.getByRole("link")).toHaveCount(5);
+    await summary.getByRole("link", { name: "Number: expected a number" }).click();
+    await expect(field(page, "Number")).toBeFocused();
     await expect(page.getByText("Text is required")).toBeVisible();
     await expect(page.getByText("Json not valid JSON:")).toBeVisible();
     await expect(field(page, "Text")).toHaveAttribute("aria-invalid", "true");

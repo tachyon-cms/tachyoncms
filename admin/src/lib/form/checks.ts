@@ -15,7 +15,7 @@ const isList = (f: Field): boolean =>
   f.type === "blocks";
 
 /** Rich text holding nothing typed: no nodes, or only paragraphs of whitespace and line breaks. */
-function emptyRichText(v: unknown): boolean {
+export function emptyRichText(v: unknown): boolean {
   const content = (v as Obj | null)?.content;
   if (!Array.isArray(content)) return true;
   return content.every((n: Obj) => {
