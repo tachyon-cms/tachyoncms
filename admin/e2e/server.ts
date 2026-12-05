@@ -35,7 +35,7 @@ export async function startServer(
 ): Promise<Server> {
   const port = opts.port ?? (await freePort());
   const url = `http://127.0.0.1:${port}`;
-  const name = `tachyon_e2e_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const name = `tachyon_e2e_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 6)}`;
   psql(`CREATE DATABASE ${name}`);
   const db = Object.assign(new URL(POSTGRES), { pathname: `/${name}` }).href;
   const dir = mkdtempSync(join(tmpdir(), "tachyon-e2e-"));
