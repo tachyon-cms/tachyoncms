@@ -42,7 +42,7 @@ pub struct CollectionSchema {
     /// Who may read, create, update and delete its documents; see `access`.
     #[serde(default)]
     pub access: Option<crate::access::CollectionAccess>,
-    /// What editors call one row of a shared block, and several. Shared blocks only.
+    /// What editors call one document or row, and several.
     #[serde(default)]
     pub labels: Option<Labels>,
     /// Where a document lives on the site, such as `/blog/{slug}`: what an internal link in
@@ -98,9 +98,10 @@ impl PartialEq for CollectionSchema {
     }
 }
 
-/// `admin` on a collection or global: where the admin shows a document on the site. Each
-/// `url` is a path such as `/blog/{slug}`, joined to `[live_preview] site_url` from the
-/// server's config, so one schema serves every environment.
+/// `admin` on a collection or global: how the admin lists and shows its documents, and
+/// where it shows one on the site. Each `url` is a path such as `/blog/{slug}`, joined to
+/// `[live_preview] site_url` from the server's config, so one schema serves every
+/// environment. None of it changes what the API does.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectionAdmin {
@@ -110,7 +111,47 @@ pub struct CollectionAdmin {
     /// The page shown beside the editor as it changes, at each breakpoint's size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_preview: Option<LivePreview>,
+    /// The top-level field whose value names a document in lists and titles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_as_title: Option<String>,
+    /// The list's columns: top-level field names, `id`, `createdAt`, `updatedAt` or `status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_columns: Option<Vec<String>>,
+    /// The top-level text fields the list's search box looks in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_searchable_fields: Option<Vec<String>>,
+    /// The sidebar heading it's listed under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// A line shown under its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Left out of the sidebar, though still reachable by URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+    /// No link to a document's API URL on its edit screen.
+    #[serde(
+        default,
+        rename = "hideAPIURL",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hide_api_url: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pagination: Option<Pagination>,
 }
+
+/// How many documents a list page shows, and the choices offered; each 1-100.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pagination {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Vec<u32>>,
+}
+
+/// What `admin.defaultColumns` may name besides the fields: what every document has.
+const DOCUMENT_COLUMNS: &[&str] = &["id", "createdAt", "updatedAt", "status"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,6 +179,35 @@ pub struct Breakpoint {
     pub label: String,
     pub width: u32,
     pub height: u32,
+}
+
+/// Each limit is 1-100, and the default one of the choices when both are given.
+fn check_pagination(p: &Pagination) -> Result<(), SchemaError> {
+    let at = |path: String| {
+        Err(SchemaError::At {
+            path,
+            message: "must be from 1 to 100".into(),
+        })
+    };
+    for (i, limit) in p.limits.iter().flatten().enumerate() {
+        if !(1..=100).contains(limit) {
+            return at(format!("admin.pagination.limits.{i}"));
+        }
+    }
+    if let Some(d) = p.default_limit {
+        if !(1..=100).contains(&d) {
+            return at("admin.pagination.defaultLimit".into());
+        }
+        if let Some(limits) = &p.limits
+            && !limits.contains(&d)
+        {
+            return Err(SchemaError::At {
+                path: "admin.pagination.defaultLimit".into(),
+                message: format!("{d} must be one of limits"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Why a live preview URL can't take `{token}`.
@@ -2216,11 +2286,6 @@ impl CollectionSchema {
             check_layout(&self.fields, data, "fields", "", &[])?;
             return check_fields(data, Level::BlockRow, data, "", true, &[]);
         }
-        if self.labels.is_some() {
-            return Err(SchemaError::InvalidOption(
-                "labels: only shared blocks take labels".into(),
-            ));
-        }
         check_layout(&self.fields, data, "fields", "", &[])?;
         // The system folders list the collections filed in them, which may be none yet.
         let listed;
@@ -2413,7 +2478,97 @@ impl CollectionSchema {
                 check_breakpoints(b).map_err(|m| bad("admin.livePreview.breakpoints", m))?;
             }
         }
+        self.check_admin_names(admin)?;
+        if let Some(p) = &admin.pagination {
+            check_pagination(p)?;
+        }
         Ok(())
+    }
+
+    /// The fields `useAsTitle`, `defaultColumns` and `listSearchableFields` name exist at
+    /// the top level, of a kind each can show.
+    fn check_admin_names(&self, admin: &CollectionAdmin) -> Result<(), SchemaError> {
+        let at = |path: String, message: String| Err(SchemaError::At { path, message });
+        let top = |name: &str| self.data().iter().find(|f| f.name == name);
+        if let Some(name) = &admin.use_as_title {
+            let titled = top(name).is_some_and(|f| {
+                f.virtual_path.is_some()
+                    || matches!(
+                        f.kind,
+                        FieldKind::Text { .. }
+                            | FieldKind::Textarea { .. }
+                            | FieldKind::Email
+                            | FieldKind::Slug { .. }
+                            | FieldKind::Number { .. }
+                            | FieldKind::Date { .. }
+                            | FieldKind::Select { .. }
+                    )
+            });
+            if !titled {
+                return at(
+                    "admin.useAsTitle".into(),
+                    format!(
+                        "`{name}` must be a top-level text, textarea, email, slug, number, date, select or virtual field"
+                    ),
+                );
+            }
+        }
+        for (i, name) in admin.default_columns.iter().flatten().enumerate() {
+            if !DOCUMENT_COLUMNS.contains(&name.as_str()) && top(name).is_none() {
+                return at(
+                    format!("admin.defaultColumns.{i}"),
+                    format!(
+                        "`{name}` must be a top-level field, id, createdAt, updatedAt or status"
+                    ),
+                );
+            }
+        }
+        for (i, name) in admin.list_searchable_fields.iter().flatten().enumerate() {
+            // Searched with `like`, which only a stored text value takes.
+            let searchable = top(name).is_some_and(|f| {
+                f.virtual_path.is_none()
+                    && !f.computed
+                    && matches!(
+                        f.kind,
+                        FieldKind::Text {
+                            has_many: false,
+                            ..
+                        } | FieldKind::Textarea { .. }
+                            | FieldKind::Email
+                            | FieldKind::Url
+                            | FieldKind::Code { .. }
+                            | FieldKind::Slug { .. }
+                    )
+            });
+            if !searchable {
+                return at(
+                    format!("admin.listSearchableFields.{i}"),
+                    format!(
+                        "`{name}` must be a stored top-level text, textarea, email, url, code or slug field"
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Points `useAsTitle`, `defaultColumns` and `listSearchableFields` at top-level
+    /// fields' new names, so a rename doesn't leave them naming a field that's gone.
+    pub fn rename_admin_names(&mut self, renames: &crate::diff::Renames) {
+        let Some(admin) = &mut self.admin else { return };
+        // Nested paths have a `.`, which no name these keys hold has.
+        let rename = |name: &mut String| {
+            if let Some(to) = renames.get(name.as_str()) {
+                name.clone_from(to);
+            }
+        };
+        admin.use_as_title.iter_mut().for_each(rename);
+        admin
+            .default_columns
+            .iter_mut()
+            .flatten()
+            .chain(admin.list_searchable_fields.iter_mut().flatten())
+            .for_each(rename);
     }
 
     /// `template`, a preview URL path, filled for document `id` from `doc`: `{id}`,
@@ -2599,8 +2754,24 @@ impl CollectionSchema {
         // Left out when unset, but `null` is a known value too.
         let mut admin = serde_json::to_value(&self.admin).expect("admin always serializes");
         if let Value::Object(a) = &mut admin {
-            for key in ["preview", "livePreview"] {
+            for key in [
+                "preview",
+                "livePreview",
+                "useAsTitle",
+                "defaultColumns",
+                "listSearchableFields",
+                "group",
+                "description",
+                "hidden",
+                "hideAPIURL",
+                "pagination",
+            ] {
                 a.entry(key).or_insert(Value::Null);
+            }
+            if let Some(Value::Object(p)) = a.get_mut("pagination") {
+                for key in ["defaultLimit", "limits"] {
+                    p.entry(key).or_insert(Value::Null);
+                }
             }
             if let Some(Value::Object(p)) = a.get_mut("preview") {
                 p.entry("shareUrl").or_insert(Value::Null);
@@ -3924,10 +4095,6 @@ mod tests {
             (
                 json!({"slug": "b", "kind": "block", "fields": [{"name": "t", "type": "text", "unique": true}]}),
                 "field `t`: unique, filterable and slug fields must be at the top level",
-            ),
-            (
-                json!({"slug": "posts", "labels": {"singular": "Post", "plural": "Posts"}, "fields": []}),
-                "labels: only shared blocks take labels",
             ),
             (
                 json!({"slug": "blocks", "kind": "block", "fields": []}),
@@ -6246,5 +6413,151 @@ mod tests {
         let other = schema(json!({"slug": "posts", "fields": [
             {"name": "collections", "type": "select", "options": [], "multiple": true}]}));
         assert!(other.check().is_err());
+    }
+
+    fn path_of(e: SchemaError) -> String {
+        match e {
+            SchemaError::At { path, .. } => path,
+            other => panic!("expected a path, got {other}"),
+        }
+    }
+
+    fn posts_with(admin: Value) -> CollectionSchema {
+        schema(json!({"slug": "posts", "admin": admin, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "count", "type": "number"},
+            {"name": "seo", "type": "group", "fields": [{"name": "title", "type": "text"}]},
+            {"name": "author", "type": "relationship", "relationTo": "users"},
+            {"name": "authorName", "type": "text", "virtual": "author.email"},
+        ]}))
+    }
+
+    #[test]
+    fn collections_and_globals_take_labels() {
+        let labels = json!({"singular": "Post", "plural": "Posts"});
+        for kind in ["collection", "global"] {
+            let s = schema(json!({"slug": "posts", "kind": kind, "labels": labels, "fields": []}));
+            assert_eq!(s.check(), Ok(()));
+            assert_eq!(s.to_compact_json()["labels"], labels);
+        }
+    }
+
+    #[test]
+    fn admin_options_round_trip_through_compact_json() {
+        let admin = json!({
+            "useAsTitle": "title", "defaultColumns": ["title", "count", "status", "updatedAt"],
+            "listSearchableFields": ["title"], "group": "Blog", "description": "Articles",
+            "hidden": true, "hideAPIURL": true,
+            "pagination": {"defaultLimit": 20, "limits": [10, 20, 50]},
+        });
+        let s = posts_with(admin.clone());
+        assert_eq!(s.check(), Ok(()));
+        let out = s.to_compact_json();
+        assert_eq!(out["admin"], admin);
+        assert_eq!(schema(out), s);
+        // Stored schemas from before keep loading.
+        assert_eq!(posts_with(json!({})).check(), Ok(()));
+    }
+
+    #[test]
+    fn admin_names_must_name_top_level_fields() {
+        for (admin, path) in [
+            (json!({"useAsTitle": "missing"}), "admin.useAsTitle"),
+            (json!({"useAsTitle": "seo"}), "admin.useAsTitle"),
+            (json!({"useAsTitle": "author"}), "admin.useAsTitle"),
+            (
+                json!({"defaultColumns": ["title", "seo.title"]}),
+                "admin.defaultColumns.1",
+            ),
+            (
+                json!({"listSearchableFields": ["count"]}),
+                "admin.listSearchableFields.0",
+            ),
+            (
+                json!({"listSearchableFields": ["authorName"]}),
+                "admin.listSearchableFields.0",
+            ),
+        ] {
+            let e = posts_with(admin.clone()).check().unwrap_err();
+            assert_eq!(path_of(e), path, "{admin}");
+        }
+        for admin in [
+            json!({"useAsTitle": "title"}),
+            json!({"useAsTitle": "count"}),
+            json!({"useAsTitle": "authorName"}),
+            json!({"defaultColumns": ["status"]}),
+            json!({"defaultColumns": ["id", "createdAt", "updatedAt", "seo", "author"]}),
+            json!({"listSearchableFields": ["title"]}),
+        ] {
+            assert_eq!(posts_with(admin.clone()).check(), Ok(()), "{admin}");
+        }
+    }
+
+    #[test]
+    fn pagination_limits_are_checked() {
+        let with = |p: Value| posts_with(json!({"pagination": p})).check();
+        for (p, path) in [
+            (json!({"limits": [0]}), "admin.pagination.limits.0"),
+            (json!({"limits": [10, 101]}), "admin.pagination.limits.1"),
+            (json!({"defaultLimit": 0}), "admin.pagination.defaultLimit"),
+            (
+                json!({"defaultLimit": 25, "limits": [10, 20]}),
+                "admin.pagination.defaultLimit",
+            ),
+        ] {
+            assert_eq!(path_of(with(p.clone()).unwrap_err()), path, "{p}");
+        }
+        assert_eq!(with(json!({"defaultLimit": 100})), Ok(()));
+        assert_eq!(
+            with(json!({"defaultLimit": 20, "limits": [1, 20, 100]})),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_changed_admin_option_isnt_no_change() {
+        let a = posts_with(json!({"description": "Articles"}));
+        let b = posts_with(json!({"description": "Stories"}));
+        assert_ne!(a, b);
+        assert_eq!(a, posts_with(json!({"description": "Articles"})));
+    }
+
+    #[test]
+    fn renames_follow_into_admin_names() {
+        let mut s = posts_with(json!({
+            "useAsTitle": "title", "defaultColumns": ["title", "count"],
+            "listSearchableFields": ["title"],
+        }));
+        let renames: crate::diff::Renames = [
+            ("title".to_owned(), "headline".to_owned()),
+            ("seo.title".to_owned(), "metaTitle".to_owned()),
+        ]
+        .into();
+        s.rename_admin_names(&renames);
+        let admin = s.admin.unwrap();
+        assert_eq!(admin.use_as_title.as_deref(), Some("headline"));
+        assert_eq!(admin.default_columns.unwrap(), ["headline", "count"]);
+        assert_eq!(admin.list_searchable_fields.unwrap(), ["headline"]);
+    }
+
+    #[test]
+    fn admin_option_keys_may_be_null() {
+        let input = json!({"slug": "posts", "fields": [], "admin": {
+            "useAsTitle": null, "defaultColumns": null, "listSearchableFields": null,
+            "group": null, "description": null, "hidden": null, "hideAPIURL": null,
+            "pagination": null,
+        }});
+        let s = schema(input.clone());
+        assert_eq!(s.reject_unknown_options(&input), Ok(()));
+        let input = json!({"slug": "posts", "fields": [], "admin": {
+            "pagination": {"defaultLimit": null, "limits": null}}});
+        assert_eq!(schema(input.clone()).reject_unknown_options(&input), Ok(()));
+        let input = json!({"slug": "posts", "fields": [], "admin": {
+            "pagination": {"default": 10}}});
+        assert!(
+            schema(input.clone())
+                .reject_unknown_options(&input)
+                .is_err()
+        );
     }
 }
