@@ -34,7 +34,8 @@ export default defineConfig({
   // e2e/ is Playwright's, against a real server.
   test: {
     exclude: [...configDefaults.exclude, "e2e/**"],
-    // Styles stay out of the DOM in tests, except where a test reads what they compute.
-    css: { include: [/Row\.svelte/] },
+    // Styles stay out of the DOM in tests, except where a test reads what they compute: the
+    // style module Svelte makes of `Row.svelte`, whose id ends in this query.
+    css: { include: [/\/lib\/fields\/Row\.svelte\?svelte&type=style&lang\.css$/] },
   },
 });

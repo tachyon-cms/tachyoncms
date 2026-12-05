@@ -1,3 +1,4 @@
+import { conditionHolds } from "#lib/form/conditions.ts";
 import type { Field } from "#lib/session.svelte.ts";
 import { adminOf } from "./props.ts";
 
@@ -35,3 +36,9 @@ export function prune(fields: Field[], keep: (f: Field, path: string) => boolean
     return inner.length ? [{ ...f, fields: inner }] : [];
   });
 }
+
+/** The top-level `fields` whose conditions hold in `doc`, and in them only what shows: what a
+ * save checks, since a hidden field can't be fixed. Lists aren't walked: their rows check
+ * their own. */
+export const whereConditionsHold = (fields: Field[], doc: Record<string, unknown>): Field[] =>
+  prune(fields, (f) => conditionHolds(f, [], doc));

@@ -1,4 +1,5 @@
 import { getContext } from "svelte";
+import type { ListAt } from "#lib/form/conditions.ts";
 import type { LinkCache } from "#lib/form/values.ts";
 import type { Field } from "#lib/session.svelte.ts";
 
@@ -40,9 +41,14 @@ export type FormContext = {
   /** What the field at data path `path` gets inside a group, tab, row or collapsible; without
    * it, everything is writable and error-free. */
   fieldState?: (f: Field, path: string) => FieldState;
+  /** The values conditions read; without it, every field shows. */
+  doc?: () => Record<string, unknown>;
 };
 export type FieldState = { readOnly: boolean; errors: string[]; access: { create: boolean; update: boolean } };
 export const FORM = Symbol("form");
+/** The lists around an editor, outermost first, for conditions (D13): a list's rows set it. */
+export const LISTS = Symbol("lists");
+export const listsHere = (): ListAt[] => getContext<ListAt[]>(LISTS) ?? [];
 /** The form's context; outside a form (a filter row), an edit with nothing known. */
 export const formContext = (): FormContext =>
   getContext<FormContext>(FORM) ?? { mode: "edit", links: new Map(), fields: [], invalid: new Map() };

@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { conditionHolds } from "#lib/form/conditions.ts";
   import type { Field } from "#lib/session.svelte.ts";
   import { isLayout, joinPath } from "./layout.ts";
-  import { adminOf, formContext } from "./props.ts";
+  import { adminOf, formContext, listsHere } from "./props.ts";
   import { editorFor } from "./registry.ts";
 
   // A list of fields inside one data object: the document, a group's or a named tab's. A
@@ -14,16 +15,21 @@
   }: { fields: Field[]; value: unknown; path: string; readOnly?: boolean } = $props();
   const obj = $derived(value as Record<string, unknown>);
   const context = formContext();
+  const lists = listsHere();
   const state = (f: Field, p: string) => context.fieldState?.(f, p) ?? { readOnly: false, errors: [], access: { create: true, update: true } };
 </script>
 
 {#each fields as f, i (i)}
   {@const Editor = editorFor(f)}
-  {#if Editor && isLayout(f)}
-    <Editor field={f} {path} bind:value readOnly={readOnly || !!adminOf(f).readOnly} errors={[]} access={{ create: true, update: true }} />
-  {:else if Editor && f.name}
-    {@const p = joinPath(path, f.name)}
-    {@const s = state(f, p)}
-    <Editor field={f} path={p} bind:value={obj[f.name]} readOnly={readOnly || s.readOnly} errors={s.errors} access={s.access} />
+  <!-- Hidden in place, not filtered out: the loop is keyed by index, so a shorter list would
+       hand one field's editor to the next. A hidden value stays, and is sent only if changed. -->
+  {#if Editor && conditionHolds(f, lists, context.doc?.())}
+    {#if isLayout(f)}
+      <Editor field={f} {path} bind:value readOnly={readOnly || !!adminOf(f).readOnly} errors={[]} access={{ create: true, update: true }} />
+    {:else if f.name}
+      {@const p = joinPath(path, f.name)}
+      {@const s = state(f, p)}
+      <Editor field={f} path={p} bind:value={obj[f.name]} readOnly={readOnly || s.readOnly} errors={s.errors} access={s.access} />
+    {/if}
   {/if}
 {/each}

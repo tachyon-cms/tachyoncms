@@ -21,6 +21,7 @@
   // The ARIA tabs pattern, selecting as focus moves.
   function onkeydown(e: KeyboardEvent) {
     const n = tabs.length;
+    selected = current;
     const to = { ArrowRight: current + 1, ArrowLeft: current - 1 + n, Home: 0, End: n - 1 }[e.key];
     if (to == null) return;
     e.preventDefault();

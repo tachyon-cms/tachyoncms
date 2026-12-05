@@ -7,7 +7,7 @@
   import { ApiError } from "#lib/api/errors.ts";
   import { failuresOf } from "#lib/fields/invalid.svelte.ts";
   import Fields from "#lib/fields/Fields.svelte";
-  import { isLayout, prune, splitSidebar } from "#lib/fields/layout.ts";
+  import { isLayout, prune, splitSidebar, whereConditionsHold } from "#lib/fields/layout.ts";
   import { adminOf, FORM, type FieldState, type FormContext } from "#lib/fields/props.ts";
   import { editorFor } from "#lib/fields/registry.ts";
   import { clientCheck } from "#lib/form/checks.ts";
@@ -103,6 +103,7 @@
     access: { create: access?.fields?.[path]?.create === true, update: access?.fields?.[path]?.update === true },
   });
   context.fieldState = fieldState;
+  context.doc = () => form?.values ?? {};
   const at = (obj: unknown, path: string) => path.split(".").reduce<unknown>((v, k) => (v as Obj | undefined)?.[k], obj);
   // Neither a `$user.id` field nor a slug made from another field holds anything until the
   // server fills it on create.
@@ -121,7 +122,8 @@
     // isn't checked: the editor shows its own message, which the summary repeats.
     // A collection with drafts saves to its draft, where `required` waits for publishing:
     // the server's `write_copy` (access.rs) and `mode_for` (documents.rs).
-    failures = failuresOf(fields, context.invalid, (f, path) => {
+    // A field a condition hides can't be fixed, so it isn't checked (D13).
+    failures = failuresOf(whereConditionsHold(fields, form.values), context.invalid, (f, path) => {
       if (readOnly(f, path) || filledByServer(f)) return;
       const why = clientCheck(f, at(form!.values, path), { draft: drafts });
       if (why) form!.errors[path] = why;
