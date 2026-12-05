@@ -1,0 +1,196 @@
+name: Soak
+
+# Manual only: no schedule trigger and no leak mode or leak flag.
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: Total run length, including warm-up (must be below 150)
+        type: number
+        default: 120
+      warmup_minutes:
+        description: Discarded warm-up before measurement
+        type: number
+        default: 5
+      early_window_minutes:
+        description: Early comparison window
+        type: number
+        default: 10
+      late_window_minutes:
+        description: Late comparison window
+        type: number
+        default: 10
+      interval_seconds:
+        description: Sampling interval
+        type: number
+        default: 5
+      concurrency:
+        description: HTTP worker threads
+        type: number
+        default: 8
+      authors:
+        description: Seeded authors
+        type: number
+        default: 40
+      categories:
+        description: Seeded categories
+        type: number
+        default: 25
+      tags:
+        description: Seeded tags
+        type: number
+        default: 120
+      posts:
+        description: Seeded posts
+        type: number
+        default: 3000
+      scheduled_posts:
+        description: Dedicated posts for scheduled jobs
+        type: number
+        default: 20
+      postgres_version:
+        description: PostgreSQL service image tag
+        type: choice
+        options: ["16", "17", "18", "19"]
+        default: "18"
+      retention_days:
+        description: Artifact retention
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    services:
+      postgres:
+        image: postgres:${{ inputs.postgres_version }}
+        env:
+          POSTGRES_USER: tachyon
+          POSTGRES_PASSWORD: tachyon
+          POSTGRES_DB: tachyon
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tachyon"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CARGO_TERM_COLOR: always
+      SQLX_OFFLINE: "true"
+      DATABASE_URL: postgres://tachyon:tachyon@localhost:5432/tachyon
+      TACHYON_LISTEN: 127.0.0.1:3000
+      TACHYON_DATABASE_POOL: "40"
+      TACHYON_JOBS__WORKERS: "2"
+      TACHYON_AUTH__BREACH_CHECK: "false"
+      TACHYON_SOAK_EMAIL: soak@example.com
+      TACHYON_SOAK_PASSWORD: a long soak passphrase
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # rav1d, the AVIF decoder, assembles its x86 kernels with nasm. psql is
+      # used by the monitor and connection self-test.
+      - run: sudo apt-get update && sudo apt-get install -y nasm postgresql-client
+      - name: Build the server
+        run: cargo build -p tachyon --release
+      - name: Harness unit and connection self-tests
+        run: python3 -m unittest discover -s bench/soak -p 'test_*.py' -v
+      - name: Validate duration
+        env:
+          DURATION_MINUTES: ${{ inputs.duration_minutes }}
+        run: |
+          if ! awk -v d="$DURATION_MINUTES" 'BEGIN { exit !(d > 0 && d < 150) }'; then
+            echo "duration_minutes must be above 0 and below 150" >&2
+            exit 1
+          fi
+      - name: Start Tachyon and wait for readiness
+        run: |
+          export TACHYON_DATABASE_URL="$DATABASE_URL"
+          mkdir -p "$RUNNER_TEMP/soak" "$RUNNER_TEMP/tachyon-soak-uploads"
+          export TACHYON_UPLOADS__TEMP_DIR="$RUNNER_TEMP/tachyon-soak-uploads"
+          ./target/release/tachyon serve \
+            >"$RUNNER_TEMP/soak/tachyon.stdout.log" \
+            2>"$RUNNER_TEMP/soak/tachyon.stderr.log" &
+          echo $! >"$RUNNER_TEMP/soak/tachyon.pid"
+          for _ in $(seq 1 120); do
+            if curl -fsS http://127.0.0.1:3000/api/setup >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "server did not become ready" >&2
+          cat "$RUNNER_TEMP/soak/tachyon.stderr.log" >&2
+          exit 1
+      - name: Seed outside the measured period
+        shell: bash
+        env:
+          SOAK_AUTHORS: ${{ inputs.authors }}
+          SOAK_CATEGORIES: ${{ inputs.categories }}
+          SOAK_TAGS: ${{ inputs.tags }}
+          SOAK_POSTS: ${{ inputs.posts }}
+          SOAK_SCHEDULED_POSTS: ${{ inputs.scheduled_posts }}
+        run: |
+          python3 bench/soak/seed.py \
+            --base-url http://127.0.0.1:3000 \
+            --manifest "$RUNNER_TEMP/soak/seed.json" \
+            --authors "$SOAK_AUTHORS" \
+            --categories "$SOAK_CATEGORIES" \
+            --tags "$SOAK_TAGS" \
+            --posts "$SOAK_POSTS" \
+            --scheduled-posts "$SOAK_SCHEDULED_POSTS" \
+            2>&1 | tee "$RUNNER_TEMP/soak/seed.log"
+      - name: Run soak
+        env:
+          SOAK_DURATION_MINUTES: ${{ inputs.duration_minutes }}
+          SOAK_WARMUP_MINUTES: ${{ inputs.warmup_minutes }}
+          SOAK_EARLY_WINDOW_MINUTES: ${{ inputs.early_window_minutes }}
+          SOAK_LATE_WINDOW_MINUTES: ${{ inputs.late_window_minutes }}
+          SOAK_INTERVAL_SECONDS: ${{ inputs.interval_seconds }}
+          SOAK_CONCURRENCY: ${{ inputs.concurrency }}
+        run: |
+          python3 bench/soak/soak.py \
+            --base-url http://127.0.0.1:3000 \
+            --pid "$(cat "$RUNNER_TEMP/soak/tachyon.pid")" \
+            --database-url "$DATABASE_URL" \
+            --manifest "$RUNNER_TEMP/soak/seed.json" \
+            --out "$RUNNER_TEMP/soak" \
+            --duration-minutes "$SOAK_DURATION_MINUTES" \
+            --warmup-minutes "$SOAK_WARMUP_MINUTES" \
+            --early-window-minutes "$SOAK_EARLY_WINDOW_MINUTES" \
+            --late-window-minutes "$SOAK_LATE_WINDOW_MINUTES" \
+            --interval-seconds "$SOAK_INTERVAL_SECONDS" \
+            --concurrency "$SOAK_CONCURRENCY"
+      - name: Stop Tachyon
+        if: always()
+        run: |
+          if [ ! -f "$RUNNER_TEMP/soak/tachyon.pid" ]; then
+            exit 0
+          fi
+          pid=$(cat "$RUNNER_TEMP/soak/tachyon.pid")
+          kill -TERM "$pid" 2>/dev/null || true
+          for _ in $(seq 1 35); do
+            kill -0 "$pid" 2>/dev/null || exit 0
+            sleep 1
+          done
+          kill -KILL "$pid" 2>/dev/null || true
+      - name: Upload soak artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soak-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/soak
+          retention-days: ${{ inputs.retention_days }}
