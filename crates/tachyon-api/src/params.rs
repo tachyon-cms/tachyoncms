@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value};
-use tachyon_core::query::{Cursor, Filter, Sort, parse_filter_with, parse_query, parse_sort};
+use tachyon_core::query::{
+    Cursor, Filter, Sort, parse_filter_with, parse_query, parse_sort, uses_status,
+};
 use tachyon_core::schema::NEAR_IN_JOIN;
 use tachyon_core::select::{Select, parse_select};
 use tachyon_core::{CollectionKind, Field};
@@ -550,8 +552,11 @@ fn list_params_of(
             parse_filter_with(&visible, w, &|slug: &str| access.lookup(slug))
                 .map_err(|e| bad(e.to_string()))
         })
-        .transpose()?
-        .map(|f| access.guard(f));
+        .transpose()?;
+    if filter.as_ref().is_some_and(uses_status) && !c.schema.drafts() {
+        return Err(bad(format!("`_status`: `{}` has no drafts", c.schema.slug)));
+    }
+    let filter = filter.map(|f| access.guard(f));
     let (sort, oldest_first) = match single(&params, "sort")? {
         Some("deletedAt") if trash => (None, true),
         Some("-deletedAt") if trash => (None, false),

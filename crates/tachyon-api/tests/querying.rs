@@ -500,3 +500,200 @@ async fn bad_cross_paths_are_400s(pool: PgPool) {
         assert_eq!(res.json["detail"], detail);
     }
 }
+
+/// `posts` with drafts: `ant` a draft, `bee` published, `cat` scheduled. `tags` without.
+async fn states(pool: PgPool) -> Router {
+    let app = common::admin_app(pool.clone()).await;
+    for schema in [
+        json!({"slug": "posts", "versions": {"drafts": true},
+               "fields": [{"name": "title", "type": "text"}]}),
+        json!({"slug": "tags", "fields": [{"name": "title", "type": "text"}]}),
+    ] {
+        let res = send(
+            &app,
+            "POST",
+            "/api/admin/collections",
+            Some(&schema.to_string()),
+        )
+        .await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    for title in ["ant", "bee", "cat"] {
+        let body = json!({ "title": title }).to_string();
+        let res = send(&app, "POST", "/api/posts", Some(&body)).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+        let id = res.json["id"].as_str().unwrap().to_owned();
+        if title != "ant" {
+            let res = send(&app, "POST", &format!("/api/posts/{id}/publish"), None).await;
+            assert_eq!(res.status, 200, "{}", res.json);
+        }
+        // Nothing in the API leaves a document scheduled yet; the column allows it.
+        if title == "cat" {
+            sqlx::query("UPDATE documents SET status = 'scheduled' WHERE id = $1::uuid")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    app
+}
+
+async fn listed(app: &Router, query: &str) -> serde_json::Value {
+    let res = send(
+        app,
+        "GET",
+        &format!("/api/posts?draft=true&sort=title&{query}"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200, "{query}: {}", res.json);
+    res.json
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn status_filters_each_state(pool: PgPool) {
+    let app = states(pool).await;
+    for (state, title) in [("draft", "ant"), ("published", "bee"), ("scheduled", "cat")] {
+        let json = listed(&app, &format!("where[_status][equals]={state}")).await;
+        assert_eq!(titles(&json), [title], "{state}");
+        assert_eq!(json["docs"][0]["status"], state);
+    }
+    let json = listed(&app, "where[_status][not_equals]=published").await;
+    assert_eq!(titles(&json), ["ant", "cat"]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn status_in_and_combined_with_and_or(pool: PgPool) {
+    let app = states(pool).await;
+    let json = listed(&app, "where[_status][in]=draft,published").await;
+    assert_eq!(titles(&json), ["ant", "bee"]);
+    let json = listed(
+        &app,
+        "where[_status][in]=draft,published&where[title][like]=a",
+    )
+    .await;
+    assert_eq!(titles(&json), ["ant"]);
+    let json = listed(
+        &app,
+        "where[and][0][_status][not_equals]=draft&where[and][1][title][like]=e",
+    )
+    .await;
+    assert_eq!(titles(&json), ["bee"]);
+    let json = listed(
+        &app,
+        "where[or][0][_status][equals]=scheduled&where[or][1][title][equals]=ant",
+    )
+    .await;
+    assert_eq!(titles(&json), ["ant", "cat"]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn status_counts_with_count_true(pool: PgPool) {
+    let app = states(pool).await;
+    for (query, total) in [
+        ("where[_status][equals]=draft", 1),
+        ("where[_status][in]=published,scheduled", 2),
+        ("where[_status][not_equals]=scheduled", 2),
+    ] {
+        let json = listed(&app, &format!("{query}&limit=1&count=true")).await;
+        assert_eq!(json["totalDocs"], total, "{query}: {json}");
+        assert_eq!(json["docs"].as_array().unwrap().len(), 1, "{query}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_non_drafts_collection_refuses_status(pool: PgPool) {
+    let app = states(pool).await;
+    for uri in [
+        "/api/tags?where[_status][equals]=published",
+        "/api/tags?where[or][0][title][equals]=a&where[or][1][_status][in]=draft",
+    ] {
+        let res = send(&app, "GET", uri, None).await;
+        assert_problem(&res, 400);
+        assert_eq!(
+            res.json["detail"], "`_status`: `tags` has no drafts",
+            "{uri}"
+        );
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_bad_status_value_or_operator_is_400(pool: PgPool) {
+    let app = states(pool).await;
+    for (query, detail) in [
+        (
+            "where[_status][equals]=live",
+            "where[_status][equals]: `_status` is draft, published or scheduled",
+        ),
+        (
+            "where[_status][in]=draft,live",
+            "where[_status][in]: `_status` is draft, published or scheduled",
+        ),
+        (
+            "where[_status][like]=dra",
+            "where[_status][like]: `_status` takes equals, not_equals or in",
+        ),
+        (
+            "where[_status][exists]=true",
+            "where[_status][exists]: `_status` takes equals, not_equals or in",
+        ),
+        ("sort=_status", "sort: `_status` can't be sorted"),
+    ] {
+        let res = send(&app, "GET", &format!("/api/posts?draft=true&{query}"), None).await;
+        assert_problem(&res, 400);
+        assert_eq!(res.json["detail"], detail, "{query}");
+    }
+}
+
+/// A schema stored before `status` was reserved: its field holds the key in reads and
+/// filters, and `_status` still reaches the document's state.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_legacy_status_field_still_filters_as_itself(pool: PgPool) {
+    let collection = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO collections (id, tenant_id, slug, kind, schema)
+         VALUES ($1, $2, 'posts', 'collection', $3)",
+    )
+    .bind(collection)
+    .bind(tachyon_db::DEFAULT_TENANT)
+    .bind(
+        json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "status", "type": "text"}
+        ]}),
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Each field value names the other document's state.
+    for (title, state, field) in [("d", "draft", "published"), ("p", "published", "draft")] {
+        let data = json!({ "title": title, "status": field });
+        sqlx::query(
+            "INSERT INTO documents (id, tenant_id, collection_id, status, published, draft,
+                                    published_at)
+             VALUES ($1, $2, $3, $4, CASE WHEN $4 = 'published' THEN $5 END, $5,
+                     CASE WHEN $4 = 'published' THEN now() END)",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(tachyon_db::DEFAULT_TENANT)
+        .bind(collection)
+        .bind(state)
+        .bind(&data)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let app = common::admin_app(pool).await;
+    let json = listed(&app, "where[status][equals]=published").await;
+    assert_eq!(titles(&json), ["d"]);
+    assert_eq!(json["docs"][0]["status"], "published", "the field's value");
+    let json = listed(&app, "where[_status][equals]=published").await;
+    assert_eq!(titles(&json), ["p"]);
+    let json = listed(
+        &app,
+        "where[status][like]=raf&where[_status][equals]=published",
+    )
+    .await;
+    assert_eq!(titles(&json), ["p"]);
+}
