@@ -3,15 +3,19 @@ import { defaultsToCaller } from "#lib/form/values.ts";
 import type { Field } from "#lib/session.svelte.ts";
 import Checkbox from "./Checkbox.svelte";
 import Code from "./Code.svelte";
+import Collapsible from "./Collapsible.svelte";
 import DateField from "./Date.svelte";
 import Email from "./Email.svelte";
+import Group from "./Group.svelte";
 import Json from "./Json.svelte";
 import NumberField from "./Number.svelte";
 import Point from "./Point.svelte";
 import { adminOf, type FieldProps } from "./props.ts";
 import Radio from "./Radio.svelte";
+import Row from "./Row.svelte";
 import Select from "./Select.svelte";
 import Slug from "./Slug.svelte";
+import Tabs from "./Tabs.svelte";
 import Text from "./Text.svelte";
 import Textarea from "./Textarea.svelte";
 import Url from "./Url.svelte";
@@ -36,6 +40,10 @@ export const registry: Record<string, Component<FieldProps>> = {
   json: Json,
   point: Point,
   slug: Slug,
+  group: Group,
+  row: Row,
+  collapsible: Collapsible,
+  tabs: Tabs,
 };
 
 /** What edits `field`: nothing for `admin.hidden`; a virtual field's value as read; a

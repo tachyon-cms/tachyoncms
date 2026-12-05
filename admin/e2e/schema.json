@@ -129,6 +129,41 @@
     ]
   },
   {
+    "slug": "layouts",
+    "labels": { "singular": "Layout", "plural": "Layouts" },
+    "admin": { "useAsTitle": "title", "group": "Tests" },
+    "fields": [
+      { "name": "title", "type": "text", "required": true },
+      { "name": "kind", "type": "select", "options": ["plain", "fancy"] },
+      { "name": "fancy", "type": "text", "admin": { "condition": { "field": "kind", "equals": "fancy" } } },
+      { "name": "needed", "type": "text", "required": true, "admin": { "condition": { "field": "kind", "notEquals": "fancy" } } },
+      {
+        "type": "row",
+        "fields": [
+          { "name": "first", "type": "text", "admin": { "width": "40%" } },
+          { "name": "locked", "type": "text", "access": { "update": false } }
+        ]
+      },
+      {
+        "type": "tabs",
+        "tabs": [
+          { "label": "Main", "fields": [{ "name": "body", "type": "textarea" }] },
+          {
+            "name": "meta",
+            "label": "Meta",
+            "fields": [
+              { "name": "code", "type": "text", "maxLength": 3 },
+              { "name": "frozen", "type": "text", "access": { "update": false } }
+            ]
+          }
+        ]
+      },
+      { "type": "collapsible", "label": "Details", "initiallyCollapsed": true, "fields": [{ "name": "email", "type": "email" }] },
+      { "name": "seo", "type": "group", "fields": [{ "name": "description", "type": "text" }] },
+      { "name": "side", "type": "text", "admin": { "position": "sidebar" } }
+    ]
+  },
+  {
     "slug": "pages",
     "labels": { "singular": "Page", "plural": "Pages" },
     "fields": [{ "name": "title", "type": "text", "required": true }]

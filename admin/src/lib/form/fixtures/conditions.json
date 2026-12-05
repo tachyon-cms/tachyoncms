@@ -1,0 +1,2859 @@
+[
+  {
+    "name": "top level: seo.enabled true shows the field",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "seo",
+            "type": "group",
+            "fields": [
+              {
+                "name": "enabled",
+                "type": "checkbox"
+              }
+            ]
+          },
+          {
+            "type": "row",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text",
+                "admin": {
+                  "condition": {
+                    "field": "seo.enabled",
+                    "equals": true
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "seo": {
+        "enabled": true
+      }
+    },
+    "field": "title",
+    "expected": true
+  },
+  {
+    "name": "top level: seo.enabled false hides the field",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "seo",
+            "type": "group",
+            "fields": [
+              {
+                "name": "enabled",
+                "type": "checkbox"
+              }
+            ]
+          },
+          {
+            "type": "row",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text",
+                "admin": {
+                  "condition": {
+                    "field": "seo.enabled",
+                    "equals": true
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "seo": {
+        "enabled": false
+      }
+    },
+    "field": "title",
+    "expected": false
+  },
+  {
+    "name": "array row: its own row's kind shows it",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "kind",
+                "type": "text"
+              },
+              {
+                "name": "label",
+                "type": "text",
+                "admin": {
+                  "condition": {
+                    "field": "items.kind",
+                    "equals": "link"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "items": [
+        {
+          "kind": "text"
+        },
+        {
+          "kind": "link"
+        }
+      ]
+    },
+    "field": "items.1.label",
+    "expected": true
+  },
+  {
+    "name": "array row: another row's kind doesn't",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "kind",
+                "type": "text"
+              },
+              {
+                "name": "label",
+                "type": "text",
+                "admin": {
+                  "condition": {
+                    "field": "items.kind",
+                    "equals": "link"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "items": [
+        {
+          "kind": "text"
+        },
+        {
+          "kind": "link"
+        }
+      ]
+    },
+    "field": "items.0.label",
+    "expected": false
+  },
+  {
+    "name": "nested arrays: the inner row's x, in",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "text"
+          },
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "kind",
+                "type": "text"
+              },
+              {
+                "name": "subs",
+                "type": "array",
+                "fields": [
+                  {
+                    "name": "x",
+                    "type": "number"
+                  },
+                  {
+                    "name": "y",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "items.subs.x",
+                        "in": [
+                          1,
+                          2
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "name": "z",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "items.kind",
+                        "notEquals": "plain"
+                      }
+                    }
+                  },
+                  {
+                    "name": "w",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "kind",
+                        "equals": "top"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "kind": "top",
+      "items": [
+        {
+          "kind": "fancy",
+          "subs": [
+            {
+              "x": 3
+            },
+            {
+              "x": 2
+            }
+          ]
+        },
+        {
+          "kind": "plain",
+          "subs": [
+            {
+              "x": 1
+            }
+          ]
+        }
+      ]
+    },
+    "field": "items.0.subs.1.y",
+    "expected": true
+  },
+  {
+    "name": "nested arrays: the inner row's x, not in",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "text"
+          },
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "kind",
+                "type": "text"
+              },
+              {
+                "name": "subs",
+                "type": "array",
+                "fields": [
+                  {
+                    "name": "x",
+                    "type": "number"
+                  },
+                  {
+                    "name": "y",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "items.subs.x",
+                        "in": [
+                          1,
+                          2
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "name": "z",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "items.kind",
+                        "notEquals": "plain"
+                      }
+                    }
+                  },
+                  {
+                    "name": "w",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "kind",
+                        "equals": "top"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "kind": "top",
+      "items": [
+        {
+          "kind": "fancy",
+          "subs": [
+            {
+              "x": 3
+            },
+            {
+              "x": 2
+            }
+          ]
+        },
+        {
+          "kind": "plain",
+          "subs": [
+            {
+              "x": 1
+            }
+          ]
+        }
+      ]
+    },
+    "field": "items.0.subs.0.y",
+    "expected": false
+  },
+  {
+    "name": "nested arrays: the outer row's kind",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "text"
+          },
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "kind",
+                "type": "text"
+              },
+              {
+                "name": "subs",
+                "type": "array",
+                "fields": [
+                  {
+                    "name": "x",
+                    "type": "number"
+                  },
+                  {
+                    "name": "y",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "items.subs.x",
+                        "in": [
+                          1,
+                          2
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "name": "z",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "items.kind",
+                        "notEquals": "plain"
+                      }
+                    }
+                  },
+                  {
+                    "name": "w",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "kind",
+                        "equals": "top"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "kind": "top",
+      "items": [
+        {
+          "kind": "fancy",
+          "subs": [
+            {
+              "x": 3
+            },
+            {
+              "x": 2
+            }
+          ]
+        },
+        {
+          "kind": "plain",
+          "subs": [
+            {
+              "x": 1
+            }
+          ]
+        }
+      ]
+    },
+    "field": "items.0.subs.0.z",
+    "expected": true
+  },
+  {
+    "name": "nested arrays: the outer row's kind, other row",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "text"
+          },
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "kind",
+                "type": "text"
+              },
+              {
+                "name": "subs",
+                "type": "array",
+                "fields": [
+                  {
+                    "name": "x",
+                    "type": "number"
+                  },
+                  {
+                    "name": "y",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "items.subs.x",
+                        "in": [
+                          1,
+                          2
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "name": "z",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "items.kind",
+                        "notEquals": "plain"
+                      }
+                    }
+                  },
+                  {
+                    "name": "w",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "kind",
+                        "equals": "top"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "kind": "top",
+      "items": [
+        {
+          "kind": "fancy",
+          "subs": [
+            {
+              "x": 3
+            },
+            {
+              "x": 2
+            }
+          ]
+        },
+        {
+          "kind": "plain",
+          "subs": [
+            {
+              "x": 1
+            }
+          ]
+        }
+      ]
+    },
+    "field": "items.1.subs.0.z",
+    "expected": false
+  },
+  {
+    "name": "nested arrays: a top-level field from deep inside",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "text"
+          },
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "kind",
+                "type": "text"
+              },
+              {
+                "name": "subs",
+                "type": "array",
+                "fields": [
+                  {
+                    "name": "x",
+                    "type": "number"
+                  },
+                  {
+                    "name": "y",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "items.subs.x",
+                        "in": [
+                          1,
+                          2
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "name": "z",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "items.kind",
+                        "notEquals": "plain"
+                      }
+                    }
+                  },
+                  {
+                    "name": "w",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "kind",
+                        "equals": "top"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "kind": "top",
+      "items": [
+        {
+          "kind": "fancy",
+          "subs": [
+            {
+              "x": 3
+            },
+            {
+              "x": 2
+            }
+          ]
+        },
+        {
+          "kind": "plain",
+          "subs": [
+            {
+              "x": 1
+            }
+          ]
+        }
+      ]
+    },
+    "field": "items.1.subs.0.w",
+    "expected": true
+  },
+  {
+    "name": "blocks row: its own row's style",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "slug": "cta",
+                "fields": [
+                  {
+                    "name": "style",
+                    "type": "text"
+                  },
+                  {
+                    "name": "url",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "layout.style",
+                        "equals": "link"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "layout": [
+        {
+          "blockType": "cta",
+          "style": "button"
+        },
+        {
+          "blockType": "cta",
+          "style": "link"
+        }
+      ]
+    },
+    "field": "layout.1.url",
+    "expected": true
+  },
+  {
+    "name": "blocks row: another row's style",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "slug": "cta",
+                "fields": [
+                  {
+                    "name": "style",
+                    "type": "text"
+                  },
+                  {
+                    "name": "url",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "layout.style",
+                        "equals": "link"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "layout": [
+        {
+          "blockType": "cta",
+          "style": "button"
+        },
+        {
+          "blockType": "cta",
+          "style": "link"
+        }
+      ]
+    },
+    "field": "layout.0.url",
+    "expected": false
+  },
+  {
+    "name": "shared block placed at page.layout: its own row",
+    "schemas": [
+      {
+        "slug": "cta",
+        "kind": "block",
+        "fields": [
+          {
+            "name": "style",
+            "type": "text"
+          },
+          {
+            "name": "url",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "style",
+                "equals": "link"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "page",
+            "type": "group",
+            "fields": [
+              {
+                "name": "layout",
+                "type": "blocks",
+                "blocks": [
+                  {
+                    "blockRef": "cta"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "page": {
+        "layout": [
+          {
+            "blockType": "cta",
+            "style": "link"
+          },
+          {
+            "blockType": "cta",
+            "style": "button"
+          }
+        ]
+      }
+    },
+    "field": "page.layout.0.url",
+    "expected": true
+  },
+  {
+    "name": "shared block placed at page.layout: another row",
+    "schemas": [
+      {
+        "slug": "cta",
+        "kind": "block",
+        "fields": [
+          {
+            "name": "style",
+            "type": "text"
+          },
+          {
+            "name": "url",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "style",
+                "equals": "link"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "page",
+            "type": "group",
+            "fields": [
+              {
+                "name": "layout",
+                "type": "blocks",
+                "blocks": [
+                  {
+                    "blockRef": "cta"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "page": {
+        "layout": [
+          {
+            "blockType": "cta",
+            "style": "link"
+          },
+          {
+            "blockType": "cta",
+            "style": "button"
+          }
+        ]
+      }
+    },
+    "field": "page.layout.1.url",
+    "expected": false
+  },
+  {
+    "name": "rich text block node: its own node's fields",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "blocks": [
+              {
+                "slug": "quote",
+                "fields": [
+                  {
+                    "name": "style",
+                    "type": "text"
+                  },
+                  {
+                    "type": "collapsible",
+                    "label": "More",
+                    "fields": [
+                      {
+                        "name": "cite",
+                        "type": "text",
+                        "admin": {
+                          "condition": {
+                            "field": "body.style",
+                            "equals": "x"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "paragraph"
+          },
+          {
+            "type": "block",
+            "attrs": {
+              "blockType": "quote",
+              "fields": {
+                "style": "x"
+              }
+            }
+          },
+          {
+            "type": "block",
+            "attrs": {
+              "blockType": "quote",
+              "fields": {
+                "style": "y"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "field": "body.content.1.attrs.fields.cite",
+    "expected": true
+  },
+  {
+    "name": "rich text block node: another node's fields",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "blocks": [
+              {
+                "slug": "quote",
+                "fields": [
+                  {
+                    "name": "style",
+                    "type": "text"
+                  },
+                  {
+                    "type": "collapsible",
+                    "label": "More",
+                    "fields": [
+                      {
+                        "name": "cite",
+                        "type": "text",
+                        "admin": {
+                          "condition": {
+                            "field": "body.style",
+                            "equals": "x"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "paragraph"
+          },
+          {
+            "type": "block",
+            "attrs": {
+              "blockType": "quote",
+              "fields": {
+                "style": "x"
+              }
+            }
+          },
+          {
+            "type": "block",
+            "attrs": {
+              "blockType": "quote",
+              "fields": {
+                "style": "y"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "field": "body.content.2.attrs.fields.cite",
+    "expected": false
+  },
+  {
+    "name": "missing value: exists false passes",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": "x"
+              }
+            }
+          },
+          {
+            "name": "c",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "d",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": "x"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {},
+    "field": "a",
+    "expected": true
+  },
+  {
+    "name": "missing value: equals fails",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": "x"
+              }
+            }
+          },
+          {
+            "name": "c",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "d",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": "x"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {},
+    "field": "b",
+    "expected": false
+  },
+  {
+    "name": "missing value: exists true fails",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": "x"
+              }
+            }
+          },
+          {
+            "name": "c",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "d",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": "x"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {},
+    "field": "c",
+    "expected": false
+  },
+  {
+    "name": "missing value: notEquals passes",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": "x"
+              }
+            }
+          },
+          {
+            "name": "c",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "d",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": "x"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {},
+    "field": "d",
+    "expected": true
+  },
+  {
+    "name": "null reads as absent",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": "x"
+              }
+            }
+          },
+          {
+            "name": "c",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "d",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": "x"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "subtitle": null
+    },
+    "field": "c",
+    "expected": false
+  },
+  {
+    "name": "exists true: an empty list is absent",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "x",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "body",
+            "type": "richText"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "r",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "s",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": false
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "items": [],
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "paragraph"
+          }
+        ]
+      }
+    },
+    "field": "a",
+    "expected": false
+  },
+  {
+    "name": "exists false: an empty list is absent",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "x",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "body",
+            "type": "richText"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "r",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "s",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": false
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "items": [],
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "paragraph"
+          }
+        ]
+      }
+    },
+    "field": "b",
+    "expected": true
+  },
+  {
+    "name": "exists true: a cleared rich text is absent",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "x",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "body",
+            "type": "richText"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "r",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "s",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": false
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "items": [],
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "paragraph"
+          }
+        ]
+      }
+    },
+    "field": "r",
+    "expected": false
+  },
+  {
+    "name": "exists false: a cleared rich text is absent",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "x",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "body",
+            "type": "richText"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "r",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "s",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": false
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "items": [],
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "paragraph"
+          }
+        ]
+      }
+    },
+    "field": "s",
+    "expected": true
+  },
+  {
+    "name": "exists true: a list with rows is present",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "x",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "body",
+            "type": "richText"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "r",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "s",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": false
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "items": [
+        {
+          "x": "1"
+        }
+      ],
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Hi"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "field": "a",
+    "expected": true
+  },
+  {
+    "name": "exists false: a list with rows is present",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "x",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "body",
+            "type": "richText"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "r",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "s",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": false
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "items": [
+        {
+          "x": "1"
+        }
+      ],
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Hi"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "field": "b",
+    "expected": false
+  },
+  {
+    "name": "exists true: rich text with words is present",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "x",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "body",
+            "type": "richText"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "r",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "s",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": false
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "items": [
+        {
+          "x": "1"
+        }
+      ],
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Hi"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "field": "r",
+    "expected": true
+  },
+  {
+    "name": "exists false: rich text with words is present",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "x",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "body",
+            "type": "richText"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "r",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "s",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "body",
+                "exists": false
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "items": [
+        {
+          "x": "1"
+        }
+      ],
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Hi"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "field": "s",
+    "expected": false
+  },
+  {
+    "name": "exists true: a present value shows",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "i",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "in": [
+                  "x",
+                  "y"
+                ]
+              }
+            }
+          },
+          {
+            "name": "e",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": null
+              }
+            }
+          },
+          {
+            "name": "n",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": null
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "subtitle": "x"
+    },
+    "field": "a",
+    "expected": true
+  },
+  {
+    "name": "exists false: a present value hides",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "i",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "in": [
+                  "x",
+                  "y"
+                ]
+              }
+            }
+          },
+          {
+            "name": "e",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": null
+              }
+            }
+          },
+          {
+            "name": "n",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": null
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "subtitle": "x"
+    },
+    "field": "b",
+    "expected": false
+  },
+  {
+    "name": "in: a missing value fails",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "i",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "in": [
+                  "x",
+                  "y"
+                ]
+              }
+            }
+          },
+          {
+            "name": "e",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": null
+              }
+            }
+          },
+          {
+            "name": "n",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": null
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {},
+    "field": "i",
+    "expected": false
+  },
+  {
+    "name": "in: a listed value passes",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "i",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "in": [
+                  "x",
+                  "y"
+                ]
+              }
+            }
+          },
+          {
+            "name": "e",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": null
+              }
+            }
+          },
+          {
+            "name": "n",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": null
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "subtitle": "y"
+    },
+    "field": "i",
+    "expected": true
+  },
+  {
+    "name": "equals null: matches absent",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "i",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "in": [
+                  "x",
+                  "y"
+                ]
+              }
+            }
+          },
+          {
+            "name": "e",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": null
+              }
+            }
+          },
+          {
+            "name": "n",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": null
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {},
+    "field": "e",
+    "expected": true
+  },
+  {
+    "name": "equals null: a present value fails",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "i",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "in": [
+                  "x",
+                  "y"
+                ]
+              }
+            }
+          },
+          {
+            "name": "e",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": null
+              }
+            }
+          },
+          {
+            "name": "n",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": null
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "subtitle": "x"
+    },
+    "field": "e",
+    "expected": false
+  },
+  {
+    "name": "notEquals null: absent fails",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "i",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "in": [
+                  "x",
+                  "y"
+                ]
+              }
+            }
+          },
+          {
+            "name": "e",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": null
+              }
+            }
+          },
+          {
+            "name": "n",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": null
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {},
+    "field": "n",
+    "expected": false
+  },
+  {
+    "name": "notEquals null: a present value passes",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "subtitle",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": true
+              }
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "exists": false
+              }
+            }
+          },
+          {
+            "name": "i",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "in": [
+                  "x",
+                  "y"
+                ]
+              }
+            }
+          },
+          {
+            "name": "e",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "equals": null
+              }
+            }
+          },
+          {
+            "name": "n",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "subtitle",
+                "notEquals": null
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "subtitle": "x"
+    },
+    "field": "n",
+    "expected": true
+  },
+  {
+    "name": "rich text upload node: its own node's fields",
+    "schemas": [
+      {
+        "slug": "media",
+        "upload": true,
+        "fields": []
+      },
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "media"
+            ],
+            "upload": {
+              "collections": {
+                "media": {
+                  "fields": [
+                    {
+                      "name": "caption",
+                      "type": "text"
+                    },
+                    {
+                      "name": "credit",
+                      "type": "text",
+                      "admin": {
+                        "condition": {
+                          "field": "body.caption",
+                          "exists": true
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "upload",
+            "attrs": {
+              "relationTo": "media",
+              "value": "x",
+              "fields": {}
+            }
+          },
+          {
+            "type": "upload",
+            "attrs": {
+              "relationTo": "media",
+              "value": "y",
+              "fields": {
+                "caption": "Hi"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "field": "body.content.1.attrs.fields.credit",
+    "expected": true
+  },
+  {
+    "name": "rich text upload node: another node's fields",
+    "schemas": [
+      {
+        "slug": "media",
+        "upload": true,
+        "fields": []
+      },
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "media"
+            ],
+            "upload": {
+              "collections": {
+                "media": {
+                  "fields": [
+                    {
+                      "name": "caption",
+                      "type": "text"
+                    },
+                    {
+                      "name": "credit",
+                      "type": "text",
+                      "admin": {
+                        "condition": {
+                          "field": "body.caption",
+                          "exists": true
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "upload",
+            "attrs": {
+              "relationTo": "media",
+              "value": "x",
+              "fields": {}
+            }
+          },
+          {
+            "type": "upload",
+            "attrs": {
+              "relationTo": "media",
+              "value": "y",
+              "fields": {
+                "caption": "Hi"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "field": "body.content.0.attrs.fields.credit",
+    "expected": false
+  },
+  {
+    "name": "rich text: a block node nested in another node",
+    "schemas": [
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "blocks": [
+              {
+                "slug": "quote",
+                "fields": [
+                  {
+                    "name": "style",
+                    "type": "text"
+                  },
+                  {
+                    "name": "cite",
+                    "type": "text",
+                    "admin": {
+                      "condition": {
+                        "field": "body.style",
+                        "equals": "x"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "body": {
+        "type": "doc",
+        "content": [
+          {
+            "type": "blockquote",
+            "content": [
+              {
+                "type": "paragraph"
+              },
+              {
+                "type": "block",
+                "attrs": {
+                  "blockType": "quote",
+                  "fields": {
+                    "style": "x"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "field": "body.content.0.content.1.attrs.fields.cite",
+    "expected": true
+  },
+  {
+    "name": "shared block in a shared block: its own row",
+    "schemas": [
+      {
+        "slug": "cta",
+        "kind": "block",
+        "fields": [
+          {
+            "name": "style",
+            "type": "text"
+          },
+          {
+            "name": "url",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "style",
+                "equals": "link"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "slug": "section",
+        "kind": "block",
+        "fields": [
+          {
+            "name": "items",
+            "type": "blocks",
+            "blocks": [
+              {
+                "blockRef": "cta"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "blockRef": "section"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "layout": [
+        {
+          "blockType": "section",
+          "items": [
+            {
+              "blockType": "cta",
+              "style": "button"
+            },
+            {
+              "blockType": "cta",
+              "style": "link"
+            }
+          ]
+        }
+      ]
+    },
+    "field": "layout.0.items.1.url",
+    "expected": true
+  },
+  {
+    "name": "shared block in a shared block: another row",
+    "schemas": [
+      {
+        "slug": "cta",
+        "kind": "block",
+        "fields": [
+          {
+            "name": "style",
+            "type": "text"
+          },
+          {
+            "name": "url",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "style",
+                "equals": "link"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "slug": "section",
+        "kind": "block",
+        "fields": [
+          {
+            "name": "items",
+            "type": "blocks",
+            "blocks": [
+              {
+                "blockRef": "cta"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "blockRef": "section"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "doc": {
+      "layout": [
+        {
+          "blockType": "section",
+          "items": [
+            {
+              "blockType": "cta",
+              "style": "button"
+            },
+            {
+              "blockType": "cta",
+              "style": "link"
+            }
+          ]
+        }
+      ]
+    },
+    "field": "layout.0.items.0.url",
+    "expected": false
+  }
+]

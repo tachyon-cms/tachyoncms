@@ -1,4 +1,6 @@
 import type { Field } from "#lib/session.svelte.ts";
+import { dataFields } from "#lib/schema/data-fields.ts";
+import { joinPath } from "./layout.ts";
 import { formContext, type FormContext } from "./props.ts";
 
 /** Tells the form, while `problem` gives a message, that the entry at `path` can't be saved.
@@ -17,17 +19,33 @@ export function reportInvalid(path: () => string, problem: () => string) {
   });
 }
 
-/** What stops a save, in field order: each field's unread entries, at any depth and in row
- * order, then what `check` says of its value unless the field's own entry wasn't read (its
- * value is the old one); then the unread entries under no field given. */
-export function failuresOf(fields: Field[], invalid: FormContext["invalid"], check: (f: Field) => string | null | undefined) {
-  const unread = [...invalid].map(([path, e]) => ({ path, message: e.message, top: path.split(".")[0] }));
+/** What stops a save, in field order: each data field's unread entries, at any depth and in row
+ * order, then what `check` says of its value (given its data path) unless the field's own entry
+ * wasn't read (its value is the old one); then the unread entries under no field given. Rows,
+ * collapsibles and tabs in `fields` dissolve; groups and named tabs are walked to their leaves. */
+export function failuresOf(
+  fields: Field[],
+  invalid: FormContext["invalid"],
+  check: (f: Field, path: string) => string | null | undefined,
+) {
+  const unread = [...invalid].map(([path, e]) => ({ path, message: e.message, taken: false }));
   const found: { path: string; message: string }[] = [];
-  for (const f of fields) {
-    const mine = unread.filter((e) => e.top === f.name).sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
-    const why = mine.some((e) => e.path === f.name) ? undefined : check(f);
-    found.push(...mine.map(({ path, message }) => ({ path, message })), ...(why ? [{ path: f.name!, message: why }] : []));
-  }
-  const rest = unread.filter((e) => !fields.some((f) => f.name === e.top));
-  return [...found, ...rest.map(({ path, message }) => ({ path, message }))];
+  const visit = (level: Field[], prefix: string) => {
+    for (const f of level) {
+      if (!f.name) continue;
+      const path = joinPath(prefix, f.name);
+      if (f.type === "group") {
+        visit(f.fields ?? [], path);
+        continue;
+      }
+      const mine = unread
+        .filter((e) => !e.taken && (e.path === path || e.path.startsWith(`${path}.`)))
+        .sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
+      for (const e of mine) e.taken = true;
+      const why = mine.some((e) => e.path === path) ? undefined : check(f, path);
+      found.push(...mine.map(({ path, message }) => ({ path, message })), ...(why ? [{ path, message: why }] : []));
+    }
+  };
+  visit(dataFields(fields), "");
+  return [...found, ...unread.filter((e) => !e.taken).map(({ path, message }) => ({ path, message }))];
 }
