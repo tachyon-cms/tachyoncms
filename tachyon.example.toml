@@ -36,6 +36,7 @@ lockout_duration = "15m"    # ...lock the account for that address for this long
 argon2_memory_kib = 19456   # password hashing memory (OWASP baseline)
 breach_check = true         # refuse passwords known from data breaches
 allowed_origins = []        # other sites allowed to send cookie-signed changes
+# for the admin's dev server: allowed_origins = ["http://localhost:5173"]
 
 [jobs]
 workers = 2                 # run schedules and big schema changes; 0 to 16, and database_pool

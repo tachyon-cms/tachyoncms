@@ -1,0 +1,75 @@
+/* The admin's colours and type (spec D21): the website's brand, made light for
+ * the content area. Each pairing's contrast is noted beside it. */
+:root {
+  --c-side-bg: #111315;
+  --c-side-text: #f4f5f6; /* 17.1:1 on --c-side-bg */
+  --c-side-muted: #94979e; /* 6.4:1 */
+  --c-side-active: #3da9ff; /* 7.4:1 */
+  --c-bg: #f6f7f8;
+  --c-surface: #ffffff;
+  --c-text: #1b1d1f; /* 16.9:1 */
+  --c-muted: #5b5f66; /* 6.4:1 on white, 6.0:1 on bg */
+  --c-border: #80848a; /* 3.8:1 on white, 3.5:1 on bg */
+  --c-line: #d5d8dc; /* decorative only */
+  --c-accent: #0864b1; /* 6.1:1 */
+  --c-danger: #b42318; /* 6.6:1 */
+  --c-warn: #8a5a00; /* 5.9:1 */
+  --c-ok: #1a7f37; /* 5.1:1 */
+  --c-focus: var(--c-accent);
+
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, monospace;
+}
+
+/* Self-hosted latin woff2 only: every browser the admin supports reads woff2. */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("@fontsource/inter/files/inter-latin-400-normal.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("@fontsource/inter/files/inter-latin-600-normal.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("@fontsource/geist-mono/files/geist-mono-latin-400-normal.woff2") format("woff2");
+}
+
+body {
+  margin: 0;
+  background: var(--c-bg);
+  color: var(--c-text);
+  font: 400 15px/1.5 var(--font-sans);
+}
+
+code,
+pre,
+kbd,
+samp {
+  font-family: var(--font-mono);
+}
+
+:focus-visible {
+  outline: 2px solid var(--c-focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
