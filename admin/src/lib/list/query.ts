@@ -1,0 +1,156 @@
+import type { Query, Where } from "#lib/api/where.ts";
+import { titleField } from "#lib/schema/title.ts";
+import type { Schema } from "#lib/session.svelte.ts";
+import { columnsFor, fieldOf, sortable } from "./columns.ts";
+import { folderWhere } from "./folders.ts";
+
+export const STATUSES = ["published", "draft", "scheduled"] as const;
+export type Status = (typeof STATUSES)[number];
+
+/** A list as its address holds it (D6), so it can be bookmarked and Back returns to it. */
+export type ListState = {
+  search: string;
+  where: Where | undefined;
+  sort: string | undefined;
+  page: number;
+  limit: number | undefined;
+  status: Status | undefined;
+  folder: string | undefined;
+};
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const whole = (s: string | null) => (s && /^[1-9]\d{0,5}$/.test(s) ? Number(s) : undefined);
+
+const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** Whether `w` has the API's filter shape: `and`/`or` hold lists of filters, every other key
+ * an object of operators. Deeper than 8 groups is refused, as no real filter goes there. */
+function isWhere(w: unknown, depth = 0): w is Where {
+  if (!plain(w) || depth > 8) return false;
+  return Object.entries(w).every(([k, v]) =>
+    k === "and" || k === "or" ? Array.isArray(v) && v.every((x) => isWhere(x, depth + 1)) : plain(v),
+  );
+}
+
+function parseWhere(s: string | null): Where | undefined {
+  if (!s) return undefined;
+  try {
+    const w: unknown = JSON.parse(s);
+    // An empty filter filters nothing, so the list isn't "filtered" by it.
+    return isWhere(w) && Object.keys(w).length ? w : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The list's state from its address; anything malformed is left at its default. */
+export function listState(url: { searchParams: { get(name: string): string | null } }): ListState {
+  const q = url.searchParams;
+  const status = q.get("status");
+  return {
+    search: q.get("search") ?? "",
+    where: parseWhere(q.get("where")),
+    sort: q.get("sort") || undefined,
+    page: whole(q.get("page")) ?? 1,
+    limit: whole(q.get("limit")),
+    status: STATUSES.find((s) => s === status),
+    // Anything but an ID would be refused by the server, so it's the top level instead.
+    folder: UUID.test(q.get("folder") ?? "") ? q.get("folder")! : undefined,
+  };
+}
+
+/** The query string for `state` (empty, or starting with `?`), leaving out the defaults. */
+export function listUrl(state: ListState): "" | `?${string}` {
+  const q = new URLSearchParams();
+  if (state.search) q.set("search", state.search);
+  // The filter as JSON: it keeps its shape exactly, and the server checks it anyway.
+  if (state.where) q.set("where", JSON.stringify(state.where));
+  if (state.sort) q.set("sort", state.sort);
+  if (state.page > 1) q.set("page", String(state.page));
+  if (state.limit) q.set("limit", String(state.limit));
+  if (state.status) q.set("status", state.status);
+  if (state.folder) q.set("folder", state.folder);
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}
+
+/** Whether the list browses folders: the collection files into them and the caller may
+ * read its `folder` field (D11). */
+export const foldersOn = (schema: Schema, readable: (field: string) => boolean = () => true): boolean =>
+  !!schema.folders && readable("folder");
+
+/** Whether the list searches or filters: then it looks through every folder, not the one
+ * being viewed (D11). */
+export const searches = (schema: Schema, state: ListState, readable: (field: string) => boolean = () => true): boolean =>
+  !!state.where || (!!state.search && searchFields(schema).some(readable));
+
+/** `state` with what `schema` can't take put back to the defaults: a page size it doesn't
+ * offer (the server would cap it, and the pager would count wrong), a sort by a field that
+ * can't sort or that the caller can't read, a status tab where there are no drafts or
+ * the caller can't read them, and a folder where there are no folders to browse. */
+export function forSchema(
+  schema: Schema,
+  state: ListState,
+  canReadDrafts = true,
+  readable: (field: string) => boolean = () => true,
+): ListState {
+  const field = state.sort?.replace(/^-/, "");
+  return {
+    ...state,
+    limit: state.limit && pageSizes(schema).limits.includes(state.limit) ? state.limit : undefined,
+    sort: field && sortable(schema, field) && readable(field) ? state.sort : undefined,
+    // Without drafts, or the right to read them, there are no tabs to choose.
+    status: schema.versions?.drafts && canReadDrafts ? state.status : undefined,
+    folder: foldersOn(schema, readable) ? state.folder : undefined,
+  };
+}
+
+/** The page sizes offered and the first one (D11, R9). */
+export function pageSizes(schema: Schema): { limits: number[]; defaultLimit: number } {
+  const p = schema.admin?.pagination;
+  const limits = p?.limits?.length ? p.limits : [10, 20, 50, 100];
+  return { limits, defaultLimit: p?.defaultLimit ?? (limits.includes(10) ? 10 : limits[0]) };
+}
+
+/** The fields the search box looks in: `admin.listSearchableFields`, else the title field
+ * when it's text; none hides the box. */
+export function searchFields(schema: Schema): string[] {
+  if (schema.admin?.listSearchableFields?.length) return schema.admin.listSearchableFields;
+  const title = titleField(schema);
+  return title && fieldOf(schema, title)?.type === "text" ? [title] : [];
+}
+
+/** `GET /api/{slug}`'s query for the list (D11): one page of the columns, counted, with
+ * the search, the filters, the status tab and, unless searching, the folder ANDed. `readable` keeps out of `select` what
+ * the caller can't read, which the server would refuse as unknown; the search skips them too. */
+export function listQuery(
+  schema: Schema,
+  state: ListState,
+  canReadDrafts: boolean,
+  readable: (field: string) => boolean = () => true,
+): Query {
+  state = forSchema(schema, state, canReadDrafts, readable);
+  const parts: Where[] = [];
+  const fields = searchFields(schema).filter(readable);
+  if (state.search && fields.length) parts.push({ or: fields.map((f) => ({ [f]: { like: state.search } })) });
+  if (state.where) {
+    const w = state.where as { and?: Where[] };
+    parts.push(...(Object.keys(w).length === 1 && w.and ? w.and : [state.where]));
+  }
+  if (state.status) parts.push({ _status: { equals: state.status } });
+  if (foldersOn(schema, readable) && !searches(schema, state, readable)) parts.push(folderWhere(state.folder ?? null));
+  const title = titleField(schema);
+  // A title read through a relationship (`author.name`) is selected by its first step.
+  const selected = [...(title ? [title.split(".")[0]] : []), ...columnsFor(schema).map((c) => c.split(".")[0])];
+  return {
+    depth: 1,
+    page: state.page,
+    limit: state.limit ?? pageSizes(schema).defaultLimit,
+    count: true,
+    sort: state.sort ?? "-updatedAt",
+    draft: (!!schema.versions?.drafts && canReadDrafts) || undefined,
+    where: parts.length > 1 ? { and: parts } : parts[0],
+    select: Object.fromEntries(selected.filter(readable).map((c) => [c, true])),
+  };
+}

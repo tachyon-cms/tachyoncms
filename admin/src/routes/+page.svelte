@@ -4,7 +4,7 @@
   import { request } from "#lib/api/client.ts";
   import { ago } from "#lib/i18n/ago.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { adminHref, navItems } from "#lib/nav.ts";
+  import { adminHref, listHref, navItems } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, session, type Problem, type Schema } from "#lib/session.svelte.ts";
@@ -16,7 +16,7 @@
   // Only the first 8 sidebar collections the user can read, so a large install doesn't send
   // dozens of requests; the sidebar reaches the rest (D10).
   const shown = navItems(session.schemas, session.access)
-    .map((item) => session.schemas.find((e) => adminHref("collections", e.schema.slug) === item.href)?.schema)
+    .map((item) => session.schemas.find((e) => listHref(e.schema.slug) === item.href)?.schema)
     .filter((s): s is Schema => !!s && can(s.slug, "read"))
     .slice(0, 8);
 
@@ -87,7 +87,7 @@
             {@const label = labelOf(s)}
             {@const count = counts[s.slug]}
             <li>
-              <a href={adminHref("collections", s.slug)}>
+              <a href={listHref(s.slug)}>
                 {count === undefined
                   ? label.plural
                   : t("dashboard.count", { count: number.format(count), label: count === 1 ? label.singular : label.plural })}

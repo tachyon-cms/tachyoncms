@@ -3,7 +3,7 @@ import type { Field, Schema } from "#lib/session.svelte.ts";
 
 /** The fields stored at the document's top level: rows, collapsibles and unnamed tabs only
  * lay fields out, so theirs count too. */
-const topLevel = (fields: Field[]): Field[] =>
+export const topLevel = (fields: Field[]): Field[] =>
   fields.flatMap((f) =>
     f.type === "row" || f.type === "collapsible"
       ? topLevel(f.fields ?? [])

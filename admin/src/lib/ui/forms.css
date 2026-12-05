@@ -7,7 +7,10 @@ label {
 
 input[type="email"],
 input[type="password"],
-input[type="text"] {
+input[type="search"],
+input[type="number"],
+input[type="text"],
+select {
   box-sizing: border-box;
   width: 100%;
   min-height: 2.5rem;
@@ -59,4 +62,14 @@ button:disabled {
 
 a {
   color: var(--c-accent);
+}
+
+/* Text for screen readers only, such as the title a row's Trash button acts on. */
+.vh {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
