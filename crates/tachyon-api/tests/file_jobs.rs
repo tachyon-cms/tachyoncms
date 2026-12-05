@@ -1932,6 +1932,12 @@ async fn removing_upload_from_a_big_collection_runs_as_a_job(pool: PgPool) {
     let w = worker(&pool, &d).await;
     until("the collection is made", async || !busy(&pool).await).await;
     w.close().await;
+    // The worker made it; this server learns of it through NOTIFY, which can land after
+    // the job is done.
+    until("the server knows the collection", async || {
+        send(&app, "GET", "/api/media", None).await.status == 200
+    })
+    .await;
     let res = upload(&app, "POST", "/api/media", Some(&png(4, 3)), "a.png", None).await;
     assert_eq!(res.status, 201, "{}", res.json);
     let file = files::get(&pool, held(&pool, &res.json["id"]).await)

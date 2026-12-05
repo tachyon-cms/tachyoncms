@@ -96,7 +96,8 @@ jobs:
               echo "$name@$version is already on npm"
               continue
             fi
-            npm publish "$tgz" --ignore-scripts --provenance --access public
+            # "./": a bare `tarballs/x.tgz` is read as GitHub shorthand and fetched over git.
+            npm publish "./$tgz" --ignore-scripts --provenance --access public
           done
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
