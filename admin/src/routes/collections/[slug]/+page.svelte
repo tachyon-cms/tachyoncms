@@ -6,17 +6,21 @@
   import { t } from "#lib/i18n/t.ts";
   import Cell from "#lib/list/Cell.svelte";
   import { BUILT_INS, columnsFor, fieldOf, sortable } from "#lib/list/columns.ts";
-  import { forSchema, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
+  import Folders from "#lib/list/Folders.svelte";
+  import { FOLDERS, folderWhere, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
+  import { foldersOn, forSchema, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
   import { adminHref, listHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, fieldAccess, session, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
+  import Icon from "#lib/ui/icons/Icon.svelte";
   import Pager from "#lib/ui/Pager.svelte";
   import Table, { type Column } from "#lib/ui/Table.svelte";
 
   type Doc = { id: string } & Record<string, unknown>;
   type Answer = { docs: Doc[]; totalDocs: number };
+  type Sub = Crumb & { count: number };
 
   const builtIn: Record<string, string> = {
     id: t("list.column.id"),
@@ -39,8 +43,10 @@
     session.schemas.find((e) => e.schema.slug === slug && (e.schema.kind ?? "collection") === "collection" && can(slug, "read"))
       ?.schema,
   );
-  // Built-ins are on every document; a field shows only when the caller may read it.
-  const readable = (name: string) => BUILT_INS.includes(name) || fieldAccess(slug, name.split(".")[0]).read;
+  // Built-ins are on every document; a field shows only when the caller may read it, and
+  // `folder` only to someone who can read folders too, as they browse by it.
+  const readable = (name: string) =>
+    BUILT_INS.includes(name) || (fieldAccess(slug, name.split(".")[0]).read && (name !== "folder" || can(FOLDERS, "read")));
   const label = $derived(schema ? labelOf(schema) : { singular: "", plural: "" });
   // In a sentence: "No articles yet", but "No FAQs yet".
   const inline = $derived(/^.[a-z]/.test(label.plural) ? label.plural.charAt(0).toLowerCase() + label.plural.slice(1) : label.plural);
@@ -57,12 +63,23 @@
   const filtered = $derived(!!(list.search || list.where || list.status));
   const mayCreate = $derived(can(slug, "create"));
   const mayTrash = $derived(can(slug, "delete"));
+  const browsing = $derived(!!schema && foldersOn(schema, readable));
+  // A folder is a document of `folders`, and filing into it changes this collection's.
+  const mayFolder = $derived(can(FOLDERS, "create") && can(slug, "update"));
 
   // Each answer is tagged with its collection, so another collection's rows never show
   // while this one's load.
   let answer = $state<Answer & { slug: string }>();
   const rows = $derived(answer?.slug === slug ? answer : undefined);
   let counts = $state<Record<string, number>>({});
+  // The folders in the one being viewed, tagged as the rows are.
+  let subs = $state<{ at: string; folders: Sub[] }>();
+  const here = $derived(`${slug}/${list.folder ?? ""}`);
+  // First rows on the first page, and not among a search's or a filter's results.
+  const shown = $derived(browsing && list.page === 1 && !filtered && subs?.at === here ? subs.folders : []);
+  // Where the list went from an address naming a folder that isn't there, or that the
+  // caller can't read; the notice stays only while the list stays there.
+  let missing = $state<string>();
   let error = $state<Problem>();
   let trashed = $state<{ slug: string; id: string; title: string; restored?: boolean }>();
   // Bumped after a trash or an undo, so the rows and counts are read again.
@@ -102,6 +119,34 @@
         const last = Math.ceil(a.totalDocs / query.limit!);
         if (!a.docs.length && last && at > last) void goto(go({ page: last }), { replaceState: true });
       })
+      .catch(fail);
+    return () => ctl.abort();
+  });
+
+  $effect(() => {
+    void changed;
+    if (!browsing) return;
+    const ctl = new AbortController();
+    const [at, from, parent, draft] = [here, slug, list.folder ?? null, readDrafts || undefined];
+    const total = (path: string, where: ReturnType<typeof folderWhere>, d?: boolean) =>
+      request<{ totalDocs: number }>("GET", path, { query: { limit: 1, count: true, draft: d, where, select: { id: true } }, signal: ctl.signal }).then(
+        (a) => a.totalDocs,
+      );
+    // shortcut: two counts per folder and the first 100 folders only; page them, or count
+    // in one call, once folders that full turn up.
+    request<{ docs: Crumb[] }>("GET", `/api/${FOLDERS}`, {
+      query: { where: subfolderWhere(from, parent), sort: "name", limit: 100, select: { name: true } },
+      signal: ctl.signal,
+    })
+      .then((a) =>
+        Promise.all(
+          a.docs.map(async (f) => {
+            const [docs, folders] = await Promise.all([total(`/api/${from}`, folderWhere(f.id), draft), total(`/api/${FOLDERS}`, subfolderWhere(from, f.id))]);
+            return { id: f.id, name: f.name, count: docs + folders };
+          }),
+        ),
+      )
+      .then((folders) => (subs = { at, folders }))
       .catch(fail);
     return () => ctl.abort();
   });
@@ -216,6 +261,22 @@
 
     <!-- Says how many there are after a search, a tab or a page change, as focus stays put. -->
     <p class="vh" role="status">{rows ? t("list.items", { count: rows.totalDocs }) : ""}</p>
+    {#if browsing}
+      <Folders
+        {slug}
+        label={inline}
+        folder={list.folder}
+        href={(f) => go({ folder: f, page: 1 })}
+        mayCreate={mayFolder}
+        oncreated={() => changed++}
+        onmissing={() => {
+          missing = go({ folder: undefined, page: 1 });
+          void goto(go({ folder: undefined, page: 1 }), { replaceState: true });
+        }}
+        onerror={fail}
+      />
+    {/if}
+    {#if missing === page.url.pathname + page.url.search}<Banner tone="info" text={t("list.folders.missing")} />{/if}
     {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
     {#if trashed?.slug === slug}
       <Banner
@@ -226,42 +287,52 @@
       </Banner>
     {/if}
 
-    {#if rows && rows.totalDocs === 0}
+    {#if rows && rows.totalDocs === 0 && !shown.length}
       <div class="empty">
         {#if filtered}
           <p>{t("list.noMatch", { label: inline })}</p>
           <a class="button" data-sveltekit-reset="false" href={go({ search: "", where: undefined, status: undefined, page: 1 })}>{t("list.clear")}</a>
         {:else}
-          <p>{t("list.empty", { label: inline })}</p>
+          <p>{list.folder ? t("list.folders.empty") : t("list.empty", { label: inline })}</p>
           {#if mayCreate}
             <a class="button" href={adminHref("collections", slug, "new")}>{t("dashboard.addNew")}</a>
           {/if}
         {/if}
       </div>
     {:else if rows}
-      <Table label={label.plural} columns={columns.map(header)} rows={rows.docs} key={(d) => d.id}>
-        {#snippet row(doc: Doc)}
-          {#each columns as c (c)}
-            {#if c === linkColumn}
-              {@const name = titleOf(schema, doc)}
-              <td class="title">
-                <a class="name" href={adminHref("collections", slug, doc.id)}>
-                  {#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}
-                </a>
-                <div class="actions">
-                  <a href={adminHref("collections", slug, doc.id)}>{t("list.edit")}</a>
-                  {#if mayTrash}
-                    <span aria-hidden="true">|</span>
-                    <button type="button" class="link" disabled={busy} onclick={() => trash(doc)}>
-                      {t("list.trash")}<span class="vh"> {name}</span>
-                    </button>
-                  {/if}
-                </div>
-              </td>
-            {:else}
-              <td class="cell"><Cell {schema} column={c} {doc} /></td>
-            {/if}
-          {/each}
+      <Table label={label.plural} columns={columns.map(header)} rows={[...shown, ...rows.docs]} key={(d) => d.id}>
+        {#snippet row(r: Doc | Sub)}
+          {#if shown.includes(r as Sub)}
+            {@const f = r as Sub}
+            <td class="title">
+              <a class="folder" data-sveltekit-reset="false" href={go({ folder: f.id, page: 1 })}><Icon name="folder" />{f.name}</a>
+              {#if columns.length < 2}<div class="count">{t("list.items", { count: f.count })}</div>{/if}
+            </td>
+            {#if columns.length > 1}<td class="cell count" colspan={columns.length - 1}>{t("list.items", { count: f.count })}</td>{/if}
+          {:else}
+            {@const doc = r as Doc}
+            {#each columns as c (c)}
+              {#if c === linkColumn}
+                {@const name = titleOf(schema, doc)}
+                <td class="title">
+                  <a class="name" href={adminHref("collections", slug, doc.id)}>
+                    {#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}
+                  </a>
+                  <div class="actions">
+                    <a href={adminHref("collections", slug, doc.id)}>{t("list.edit")}</a>
+                    {#if mayTrash}
+                      <span aria-hidden="true">|</span>
+                      <button type="button" class="link" disabled={busy} onclick={() => trash(doc)}>
+                        {t("list.trash")}<span class="vh"> {name}</span>
+                      </button>
+                    {/if}
+                  </div>
+                </td>
+              {:else}
+                <td class="cell"><Cell {schema} column={c} {doc} /></td>
+              {/if}
+            {/each}
+          {/if}
         {/snippet}
       </Table>
       <Pager
@@ -353,8 +424,14 @@
     min-width: 12rem;
     overflow-wrap: anywhere;
   }
-  .name {
+  .name,
+  .folder {
     font-weight: 600;
+  }
+  .folder {
+    display: inline-flex;
+    gap: 0.5rem;
+    align-items: center;
   }
   /* Text cells keep to one line. */
   .cell {

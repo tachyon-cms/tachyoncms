@@ -97,5 +97,12 @@
   "list.no": "No",
   "list.rows_one": "{count} row",
   "list.rows_other": "{count} rows",
-  "list.object": "{…}"
+  "list.object": "{…}",
+  "list.folders.trail": "Breadcrumb",
+  "list.folders.all": "All {label}",
+  "list.folders.new": "New folder",
+  "list.folders.name": "Folder name",
+  "list.folders.create": "Create folder",
+  "list.folders.missing": "That folder isn’t there, or you can’t see it.",
+  "list.folders.empty": "This folder is empty."
 }

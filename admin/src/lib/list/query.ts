@@ -2,6 +2,7 @@ import type { Query, Where } from "#lib/api/where.ts";
 import { titleField } from "#lib/schema/title.ts";
 import type { Schema } from "#lib/session.svelte.ts";
 import { columnsFor, fieldOf, sortable } from "./columns.ts";
+import { folderWhere } from "./folders.ts";
 
 export const STATUSES = ["published", "draft", "scheduled"] as const;
 export type Status = (typeof STATUSES)[number];
@@ -16,6 +17,8 @@ export type ListState = {
   status: Status | undefined;
   folder: string | undefined;
 };
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const whole = (s: string | null) => (s && /^[1-9]\d{0,5}$/.test(s) ? Number(s) : undefined);
 
@@ -52,7 +55,8 @@ export function listState(url: { searchParams: { get(name: string): string | nul
     page: whole(q.get("page")) ?? 1,
     limit: whole(q.get("limit")),
     status: STATUSES.find((s) => s === status),
-    folder: q.get("folder") || undefined,
+    // Anything but an ID would be refused by the server, so it's the top level instead.
+    folder: UUID.test(q.get("folder") ?? "") ? q.get("folder")! : undefined,
   };
 }
 
@@ -71,10 +75,15 @@ export function listUrl(state: ListState): "" | `?${string}` {
   return s ? `?${s}` : "";
 }
 
+/** Whether the list browses folders: the collection files into them and the caller may
+ * read its `folder` field (D11). */
+export const foldersOn = (schema: Schema, readable: (field: string) => boolean = () => true): boolean =>
+  !!schema.folders && readable("folder");
+
 /** `state` with what `schema` can't take put back to the defaults: a page size it doesn't
  * offer (the server would cap it, and the pager would count wrong), a sort by a field that
- * can't sort or that the caller can't read, and a status tab where there are no drafts or
- * the caller can't read them. */
+ * can't sort or that the caller can't read, a status tab where there are no drafts or
+ * the caller can't read them, and a folder where there are no folders to browse. */
 export function forSchema(
   schema: Schema,
   state: ListState,
@@ -88,6 +97,7 @@ export function forSchema(
     sort: field && sortable(schema, field) && readable(field) ? state.sort : undefined,
     // Without drafts, or the right to read them, there are no tabs to choose.
     status: schema.versions?.drafts && canReadDrafts ? state.status : undefined,
+    folder: foldersOn(schema, readable) ? state.folder : undefined,
   };
 }
 
@@ -107,7 +117,7 @@ export function searchFields(schema: Schema): string[] {
 }
 
 /** `GET /api/{slug}`'s query for the list (D11): one page of the columns, counted, with
- * the search, the filters and the status tab ANDed. `readable` keeps out of `select` what
+ * the search, the filters, the status tab and the folder ANDed. `readable` keeps out of `select` what
  * the caller can't read, which the server would refuse as unknown; the search skips them too. */
 export function listQuery(
   schema: Schema,
@@ -124,6 +134,7 @@ export function listQuery(
     parts.push(...(Object.keys(w).length === 1 && w.and ? w.and : [state.where]));
   }
   if (state.status) parts.push({ _status: { equals: state.status } });
+  if (foldersOn(schema, readable)) parts.push(folderWhere(state.folder ?? null));
   const title = titleField(schema);
   // A title read through a relationship (`author.name`) is selected by its first step.
   const selected = [...(title ? [title.split(".")[0]] : []), ...columnsFor(schema).map((c) => c.split(".")[0])];

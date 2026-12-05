@@ -154,6 +154,90 @@ test.describe("the list", { tag: "@cross" }, () => {
     await expect(titles(editor)).toHaveText(["Read me", "Keep me"]);
   });
 
+  test("breadcrumb All articles › Recipes › Cakes and subfolder rows", async ({ page, admin, newContext }) => {
+    // A collection of its own, so its top level holds only this test's folders.
+    const list = await notes(admin, [{ title: "At the top" }], {
+      folders: true,
+      labels: { singular: "Article", plural: "Articles" },
+    });
+    const slug = list.split("/")[3];
+    const folder = async (name: string, parent: string | null) => {
+      const res = await admin.post("/api/folders", { data: { name, folder: parent, collections: [slug] } });
+      expect(res.status(), await res.text()).toBe(201);
+      return ((await res.json()) as { id: string }).id;
+    };
+    const file = async (title: string, into: string) => {
+      const res = await admin.post(`/api/${slug}`, { data: { title, folder: into } });
+      expect(res.status(), await res.text()).toBe(201);
+    };
+    const recipes = await folder("Recipes", null);
+    const cakes = await folder("Cakes", recipes);
+    await file("Bread", recipes);
+    await file("Sponge", cakes);
+    await file("Scones", cakes);
+
+    const trail = page.getByRole("navigation", { name: "Breadcrumb" });
+    const folderRow = (name: string) => page.getByRole("row").filter({ has: page.getByRole("link", { name, exact: true }) });
+    await signIn(page, "editor");
+    await page.goto(list);
+    await expect(trail).toHaveText("All articles");
+    await expect(page.locator("tbody .folder")).toHaveText(["Recipes"]);
+    // Bread and the Cakes folder.
+    await expect(folderRow("Recipes")).toContainText("2 items");
+    await expect(titles(page)).toHaveText(["At the top"]);
+
+    await page.getByRole("link", { name: "Recipes", exact: true }).click();
+    await expect(page).toHaveURL(new RegExp(`[?&]folder=${recipes}`));
+    await expect(trail).toHaveText(/^All articles\s*›\s*Recipes$/);
+    await expect(folderRow("Cakes")).toContainText("2 items");
+    await expect(titles(page)).toHaveText(["Bread"]);
+
+    await page.getByRole("link", { name: "Cakes", exact: true }).click();
+    await expect(trail).toHaveText(/^All articles\s*›\s*Recipes\s*›\s*Cakes$/);
+    await expect(trail.getByText("Cakes")).toHaveAttribute("aria-current", "page");
+    await expect(page.locator("tbody .folder")).toHaveCount(0);
+    await expect(titles(page)).toHaveText(["Scones", "Sponge"]);
+    await expectAccessible(page);
+
+    // Back returns up a level; the trail goes straight to any level above.
+    await page.goBack();
+    await expect(titles(page)).toHaveText(["Bread"]);
+    await page.goForward();
+    await expect(titles(page)).toHaveText(["Scones", "Sponge"]);
+    await trail.getByRole("link", { name: "Recipes" }).click();
+    await expect(titles(page)).toHaveText(["Bread"]);
+    await trail.getByRole("link", { name: "All articles" }).click();
+    await expect(titles(page)).toHaveText(["At the top"]);
+
+    // A new folder lands where you are.
+    await page.getByRole("button", { name: "New folder" }).click();
+    await page.getByRole("textbox", { name: "Folder name" }).fill("Pies");
+    await page.getByRole("button", { name: "Create folder" }).click();
+    await expect(page.locator("tbody .folder")).toHaveText(["Pies", "Recipes"]);
+    await expect(folderRow("Pies")).toContainText("0 items");
+    await expect(page.getByRole("button", { name: "New folder" })).toBeFocused();
+    await expectAccessible(page);
+
+    // An address naming junk, or a folder that isn't there, shows the top level.
+    await page.goto(`${list}?folder=nope`);
+    await expect(titles(page)).toHaveText(["At the top"]);
+    await page.goto(`${list}?folder=0193a5b2-7c1d-7000-8000-00000000dead`);
+    await expect(page.getByText("That folder isn’t there, or you can’t see it.")).toBeVisible();
+    await expect(page).not.toHaveURL(/folder=/);
+    await expect(titles(page)).toHaveText(["At the top"]);
+    // The notice goes with the next move.
+    await page.getByRole("link", { name: "Recipes", exact: true }).click();
+    await expect(page.getByText("That folder isn’t there, or you can’t see it.")).toHaveCount(0);
+
+    // A Viewer browses folders but can't make one.
+    const viewer = await (await newContext()).newPage();
+    await signIn(viewer, "viewer");
+    await viewer.goto(`${list}?folder=${cakes}`);
+    await expect(viewer.getByRole("navigation", { name: "Breadcrumb" })).toHaveText(/Cakes$/);
+    await expect(titles(viewer)).toHaveText(["Scones", "Sponge"]);
+    await expect(viewer.getByRole("button", { name: "New folder" })).toHaveCount(0);
+  });
+
   test("markup-like and unbroken titles render as text", async ({ page, admin }) => {
     // Each browser's run makes its own pair on the shared server, hence first().
     const markup = "<img src=x onerror=alert(1)>";
