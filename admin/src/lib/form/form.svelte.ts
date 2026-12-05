@@ -1,5 +1,7 @@
 import { SvelteMap } from "svelte/reactivity";
+import { dataFields } from "#lib/schema/data-fields.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
+import { canonicalJson } from "./canonical.ts";
 import { buildPatch } from "./patch.ts";
 import { applyDefaults, type LinkCache, toWritable } from "./values.ts";
 
@@ -20,8 +22,12 @@ export type Form = {
   readonly links: LinkCache;
   /** What a save sends now (D13). */
   patch(): Obj;
-  /** Takes a write's answer as the new baseline and `updatedAt`. */
-  markSaved(answer: Obj): void;
+  /** The values as a save sends them, taken when it starts; hand them back to `markSaved`. */
+  beginSave(): Obj;
+  /** Takes a write's answer as the new baseline and `updatedAt`, keeping whatever was changed
+   * since `sent` was taken. An answer of only the id (the caller can't read what they wrote)
+   * is followed by `refetch`, which reads the document again. */
+  markSaved(answer: Obj, sent: Obj, refetch?: () => Promise<Obj>): Promise<void>;
 };
 
 /** The form for one document (D13). Edit: `loaded` is the `depth=1` read. Create: the defaults,
@@ -40,7 +46,19 @@ export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create
   let updatedAt = $state(mode === "edit" && typeof loaded?.updatedAt === "string" ? loaded.updatedAt : null);
   const errors = $state<Record<string, string>>({});
   const patch = () => buildPatch(fields, baseline, $state.snapshot(values) as Obj, may);
+  // shortcut: every change rebuilds the whole patch; revisit if long rich text lags (19.x).
   const dirty = $derived(Object.keys(patch()).length > 0);
+  const names = dataFields(fields).flatMap((f) => (f.name ? [f.name] : []));
+
+  /** `saved` as the new baseline. A field changed since `sent` was taken keeps its change, so
+   * what was typed during the save stays, and stays dirty. */
+  function settle(saved: Obj, sent: Obj) {
+    const kept = names.filter((n) => canonicalJson(values[n]) !== canonicalJson(sent[n]));
+    const next: Obj = structuredClone(saved);
+    for (const n of kept) next[n] = $state.snapshot(values[n]);
+    baseline = saved;
+    values = next;
+  }
 
   return {
     get values() {
@@ -61,16 +79,24 @@ export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create
     },
     links,
     patch,
-    markSaved(answer) {
-      // Only the id: the caller can't read what they wrote, so what they sent stands.
-      if (typeof answer.updatedAt !== "string") {
-        baseline = $state.snapshot(values) as Obj;
+    beginSave: () => $state.snapshot(values) as Obj,
+    async markSaved(answer, sent, refetch) {
+      let doc = answer;
+      if (typeof doc.updatedAt !== "string") {
+        try {
+          doc = refetch ? await refetch() : {};
+        } catch {
+          doc = {};
+        }
+      }
+      if (typeof doc.updatedAt !== "string") {
+        // Nothing tells us the stored updatedAt, so a precondition could only fail: none is sent.
+        settle(sent, sent);
+        updatedAt = null;
         return;
       }
-      // shortcut: a change typed while the save was in flight is replaced; autosave (D15) must keep it.
-      baseline = writable(answer);
-      values = structuredClone(baseline);
-      updatedAt = answer.updatedAt;
+      settle(writable(doc), sent);
+      updatedAt = doc.updatedAt;
     },
   };
 }

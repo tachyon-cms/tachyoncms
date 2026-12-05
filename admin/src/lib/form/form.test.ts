@@ -164,17 +164,56 @@ test("fields the caller may not write are left out", () => {
   expect(created.patch()).toStrictEqual({ title: "Yes" });
 });
 
-test("markSaved takes the answer as the new baseline and updatedAt", () => {
+const later = "2026-12-05T01:00:00.000Z";
+
+test("markSaved takes the answer as the new baseline and updatedAt", async () => {
   const form = createForm(posts, structuredClone(read), "edit");
   form.values.title = "Saved";
-  form.markSaved({ ...structuredClone(read), title: "Saved", updatedAt: "2026-12-05T01:00:00.000Z" });
+  const sent = form.beginSave();
+  await form.markSaved({ ...structuredClone(read), title: "Saved", updatedAt: later }, sent);
   expect(form.dirty).toBe(false);
-  expect(form.updatedAt).toBe("2026-12-05T01:00:00.000Z");
+  expect(form.updatedAt).toBe(later);
   expect(form.baseline.title).toBe("Saved");
   expect(form.values.writer).toBe(B);
-  // Only the id in the answer (the caller can't read what they wrote): what was sent stands.
-  form.values.title = "Again";
-  form.markSaved({ id: A });
-  expect(form.dirty).toBe(false);
-  expect(form.values.title).toBe("Again");
+});
+
+test("what's typed while a save is in flight survives it and is sent next", async () => {
+  const form = createForm(posts, structuredClone(read), "edit");
+  form.values.title = "Saved";
+  const sent = form.beginSave();
+  form.values.summary = "Typed meanwhile";
+  await form.markSaved({ ...structuredClone(read), title: "Saved", updatedAt: later }, sent);
+  expect(form.values.summary).toBe("Typed meanwhile");
+  expect(form.values.title).toBe("Saved");
+  expect(form.dirty).toBe(true);
+  expect(form.patch()).toStrictEqual({ summary: "Typed meanwhile" });
+});
+
+test("an answer of only the id is followed by a read for its updatedAt", async () => {
+  const form = createForm(posts, structuredClone(read), "edit");
+  form.values.title = "Saved";
+  const sent = form.beginSave();
+  form.values.summary = "Typed meanwhile";
+  await form.markSaved({ id: A }, sent, async () => ({ ...structuredClone(read), title: "Saved", updatedAt: later }));
+  expect(form.updatedAt).toBe(later);
+  expect(form.baseline.title).toBe("Saved");
+  expect(form.patch()).toStrictEqual({ summary: "Typed meanwhile" });
+});
+
+test("when that read fails, no precondition is sent and nothing typed is lost", async () => {
+  for (const refetch of [
+    async () => {
+      throw new Error("404");
+    },
+    async () => ({ id: A }),
+    undefined,
+  ]) {
+    const form = createForm(posts, structuredClone(read), "edit");
+    form.values.title = "Saved";
+    const sent = form.beginSave();
+    form.values.summary = "Typed meanwhile";
+    await form.markSaved({ id: A }, sent, refetch);
+    expect(form.updatedAt).toBeNull();
+    expect(form.patch()).toStrictEqual({ summary: "Typed meanwhile" });
+  }
 });

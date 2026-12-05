@@ -13,9 +13,9 @@ const sendable = (f: Field): boolean =>
 
 /** What a save sends (D13): the fields that changed from `baseline` to `current`, each whole,
  * except a group (or named tab), which sends only its changed leaves, since the server merges
- * groups key by key. A value cleared is `null`. Keys that aren't fields (`id`, `updatedAt`, …)
- * are never sent, nor is a field at a data path `may` refuses. `fields` are the schema's fields
- * and its `dataOnly` ones. */
+ * groups key by key, and is never sent as a whole null. A value cleared is `null`. Keys that
+ * aren't fields (`id`, `updatedAt`, …) are never sent, nor is a field at a data path `may`
+ * refuses. `fields` are the schema's fields and its `dataOnly` ones. */
 export function buildPatch(fields: Field[], baseline: Obj, current: Obj, may: (path: string) => boolean = () => true): Obj {
   return diff(dataFields(fields), baseline, current, "", may);
 }
@@ -29,8 +29,10 @@ function diff(fields: Field[], before: Obj, after: Obj, prefix: string, may: (pa
     if (!may(path)) continue;
     const was = before[name];
     const now = f.type === "richText" ? hooks.richTextValue(path, after[name]) : after[name];
-    if (f.type === "group" && isObj(now)) {
-      const inner = diff(f.fields ?? [], isObj(was) ? was : {}, now, path, may);
+    if (f.type === "group") {
+      // A group cleared sends its leaves as null, never the group: the schema here holds only
+      // the leaves the caller can read, and a null group would wipe the others too.
+      const inner = diff(f.fields ?? [], isObj(was) ? was : {}, isObj(now) ? now : {}, path, may);
       if (Object.keys(inner).length) out[name] = inner;
     } else if (canonicalJson(was) !== canonicalJson(now)) out[name] = now ?? null;
   }

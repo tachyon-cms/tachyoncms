@@ -55,11 +55,20 @@ test("group sends only changed leaves", () => {
   const baseline = { seo: { title: "T", description: "D", og: { image: "i", alt: "a" } }, meta: { a: "1", b: "2" } };
   const current = { seo: { title: "T2", description: "D", og: { image: "i", alt: "b" } }, meta: { a: "1", b: "3" } };
   expect(buildPatch(fields, baseline, current)).toStrictEqual({ seo: { title: "T2", og: { alt: "b" } }, meta: { b: "3" } });
-  // A leaf removed is cleared; a whole group cleared is null.
+  // A leaf removed is cleared.
   expect(buildPatch(fields, baseline, { ...baseline, seo: { ...baseline.seo, description: undefined } })).toStrictEqual({
     seo: { description: null },
   });
-  expect(buildPatch(fields, baseline, { ...baseline, seo: null })).toStrictEqual({ seo: null });
+  // A whole group cleared clears its leaves, never the group, which would wipe leaves the
+  // caller can't read.
+  expect(buildPatch(fields, baseline, { ...baseline, seo: null })).toStrictEqual({
+    seo: { title: null, description: null, og: { image: null, alt: null } },
+  });
+  // Only the leaves the caller may write.
+  const may = (p: string) => p !== "seo.description";
+  expect(buildPatch(fields, baseline, { ...baseline, seo: null }, may)).toStrictEqual({
+    seo: { title: null, og: { image: null, alt: null } },
+  });
   // A group the document didn't have yet sends what was filled in.
   expect(buildPatch(fields, {}, { seo: { title: "New", og: {} } })).toStrictEqual({ seo: { title: "New" } });
 });

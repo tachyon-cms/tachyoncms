@@ -3,6 +3,10 @@ import type { Field } from "#lib/session.svelte.ts";
 
 type Obj = Record<string, unknown>;
 
+/** Only whitespace, as the server's `trim` sees it: Unicode White_Space, which (unlike JS `trim`)
+ * leaves out U+FEFF. */
+const blankText = (s: string): boolean => /^\p{White_Space}*$/u.test(s);
+
 /** Fields whose value is a list, where an empty one means nothing was chosen (the server's `is_list`). */
 const isList = (f: Field): boolean =>
   (["text", "number", "relationship", "upload"].includes(f.type) && !!f.hasMany) ||
@@ -17,7 +21,7 @@ function emptyRichText(v: unknown): boolean {
   return content.every((n: Obj) => {
     if (n?.type !== "paragraph") return false;
     if (!Array.isArray(n.content)) return true;
-    return n.content.every((i: Obj) => i?.type === "hardBreak" || (i?.type === "text" && (typeof i.text !== "string" || !i.text.trim())));
+    return n.content.every((i: Obj) => i?.type === "hardBreak" || (i?.type === "text" && (typeof i.text !== "string" || blankText(i.text))));
   });
 }
 
@@ -102,7 +106,7 @@ function scalar(f: Field, v: unknown): string | null {
 export function clientCheck(field: Field, value: unknown, { draft }: { draft: boolean }): string | null {
   const blank =
     value == null ||
-    (typeof value === "string" && !value.trim()) ||
+    (typeof value === "string" && blankText(value)) ||
     (Array.isArray(value) && !value.length && isList(field)) ||
     (field.type === "richText" && emptyRichText(value));
   if (field.required && !draft && blank) return t("check.required");

@@ -12,6 +12,11 @@ test("required is skipped on a draft save", () => {
     expect(clientCheck(title, v, draft)).toBeNull();
   }
   expect(clientCheck(title, "x", full)).toBeNull();
+  // U+FEFF isn't whitespace to the server, though JS trim() strips it.
+  const bom = String.fromCodePoint(0xfeff);
+  expect(clientCheck(title, bom, full)).toBeNull();
+  const body: Field = { name: "body", type: "richText", required: true };
+  expect(clientCheck(body, { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: bom }] }] }, full)).toBeNull();
   // Everything else is still checked on a draft, as the server does.
   expect(clientCheck({ ...title, maxLength: 1 }, "ab", draft)).toBe("must be at most 1 characters");
 });
