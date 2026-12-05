@@ -149,9 +149,7 @@ async fn headers(State(admin): State<Arc<AdminState>>, mut res: Response) -> Res
     );
     h.insert(
         "permissions-policy",
-        HeaderValue::from_static(
-            "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()",
-        ),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
     );
     res
 }

@@ -428,7 +428,7 @@ async fn corp_permissions_and_frame_headers(pool: PgPool) {
         );
         assert_eq!(
             header(&res, "permissions-policy"),
-            "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()",
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
             "{uri}"
         );
         assert_eq!(header(&res, "x-frame-options"), "DENY", "{uri}");
