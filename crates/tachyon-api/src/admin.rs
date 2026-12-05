@@ -69,6 +69,9 @@ async fn serve(State(state): State<AppState>, uri: Uri, headers: HeaderMap) -> R
     };
     // The raw path, decoded once here, so `%2e%2e` is caught like `..`.
     let raw = uri.path().strip_prefix("/admin/").unwrap_or_default();
+    if raw.is_empty() {
+        return page(index);
+    }
     let Some(path) = safe_path(raw) else {
         return ApiError::NotFound.into_response();
     };
@@ -104,6 +107,7 @@ fn asset(
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
+    // br wins over gzip whatever their q-values, by design: both are precompressed.
     let (file, encoding) = ["br", "gzip"]
         .into_iter()
         .filter(|coding| accepts(accept, coding))
@@ -178,8 +182,9 @@ fn accepts(header: &str, coding: &str) -> bool {
     q(coding).or_else(|| q("*")).is_some_and(|q| q > 0.0)
 }
 
-/// `raw` percent-decoded, or `None` when it holds a `..` segment, a backslash or a NUL, or
-/// isn't UTF-8: such a path is never looked up.
+/// `raw` percent-decoded, or `None` when it holds a `..` or empty segment (a trailing `/`
+/// aside, which the app's own routes use), a backslash or a NUL, or isn't UTF-8: such a path
+/// is never looked up.
 fn safe_path(raw: &str) -> Option<String> {
     let raw = raw.as_bytes();
     let mut bytes = Vec::with_capacity(raw.len());
@@ -200,7 +205,8 @@ fn safe_path(raw: &str) -> Option<String> {
         }
     }
     let path = String::from_utf8(bytes).ok()?;
-    let bad = path.contains(['\\', '\0']) || path.split('/').any(|s| s == "..");
+    let mut segments = path.strip_suffix('/').unwrap_or(&path).split('/');
+    let bad = path.contains(['\\', '\0']) || segments.any(|s| s.is_empty() || s == "..");
     (!bad).then_some(path)
 }
 
@@ -230,7 +236,21 @@ mod tests {
         assert_eq!(safe_path("%252e%252e").as_deref(), Some("%2e%2e"));
         assert_eq!(safe_path("a%2").as_deref(), Some("a%2"));
         assert_eq!(safe_path("a..b/.x").as_deref(), Some("a..b/.x"));
-        for bad in ["..", "a/../b", "%2e%2E/x", "a%5cb", "a\\b", "a%00", "%ff"] {
+        assert_eq!(safe_path("a/b/").as_deref(), Some("a/b/"));
+        for bad in [
+            "..",
+            "",
+            "/etc/passwd",
+            "a//b",
+            "a//",
+            "%2fetc",
+            "a/../b",
+            "%2e%2E/x",
+            "a%5cb",
+            "a\\b",
+            "a%00",
+            "%ff",
+        ] {
             assert_eq!(safe_path(bad), None, "{bad}");
         }
     }

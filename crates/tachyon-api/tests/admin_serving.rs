@@ -31,7 +31,10 @@ fn fixture(path: &str) -> Option<AdminFile> {
 /// `fixture`, but a refused path reaching it panics, which answers 500, not 404.
 fn guarded(path: &str) -> Option<AdminFile> {
     assert!(
-        !path.split('/').any(|s| s == "..") && !path.contains(['\\', '\0']),
+        !path.split('/').any(|s| s == "..")
+            && !path.starts_with('/')
+            && !path.contains("//")
+            && !path.contains(['\\', '\0']),
         "looked up {path:?}"
     );
     fixture(path)
@@ -107,7 +110,11 @@ async fn root_and_bare_admin_redirect_307(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_deep_link_gets_index_html_200(pool: PgPool) {
     let app = app(pool).await;
-    for uri in ["/admin/", "/admin/collections/posts/0193"] {
+    for uri in [
+        "/admin/",
+        "/admin/collections/posts/0193",
+        "/admin/collections/posts/",
+    ] {
         let res = get(&app, uri, &[("accept-encoding", "br, gzip")]).await;
         assert_eq!(res.status, 200, "{uri}");
         assert_eq!(header(&res, "content-type"), "text/html; charset=utf-8");
@@ -138,6 +145,10 @@ async fn dot_dot_backslash_and_nul_are_404_raw_and_encoded(pool: PgPool) {
         "/admin/a\\b",
         "/admin/a%00",
         "/admin/%ff",
+        "/admin//etc/passwd",
+        "/admin/%2fetc/passwd",
+        "/admin//_app/immutable/gone.js",
+        "/admin/a//b",
     ] {
         assert_problem_404(&get(&app, uri, &[]).await);
     }
@@ -263,7 +274,9 @@ async fn a_garbage_session_cookie_still_gets_the_file(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_post_to_the_admin_is_405(pool: PgPool) {
     let app = app(pool).await;
-    let res = request(&app, "POST", "/admin/", &[]).await;
-    assert_eq!(res.status, 405);
-    assert_eq!(header(&res, "content-type"), "application/problem+json");
+    for uri in ["/", "/admin/"] {
+        let res = request(&app, "POST", uri, &[]).await;
+        assert_eq!(res.status, 405, "{uri}");
+        assert_eq!(header(&res, "content-type"), "application/problem+json");
+    }
 }
