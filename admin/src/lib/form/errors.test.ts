@@ -112,3 +112,37 @@ test("a path into the value of a field that isn't drawn takes that field's label
   const m = mapErrors([{ path: "secret.1", message: "is too long" }], [], { doc: {}, schema });
   expect(m.summary).toEqual([{ label: "Secret tags", message: "is too long" }]);
 });
+
+test("an array row's own field named blockType is the field's, not the list's", () => {
+  const fields: Field[] = [{ name: "items", type: "array", fields: [{ name: "blockType", type: "text", label: "Type" }] }];
+  const m = mapErrors([{ path: "items.0.blockType", message: "is required" }], fields, { doc: { items: [{}] }, schema: fields });
+  expect(m.summary).toEqual([{ label: "Type", message: "is required", target: "items.0.blockType" }]);
+  expect([...m.open]).toEqual(["items.0"]);
+});
+
+test("rich text structure lands on the rich text field; a node's fields, on theirs", () => {
+  const fields: Field[] = [
+    { name: "kind", type: "text" },
+    {
+      name: "body",
+      type: "richText",
+      blocks: [
+        {
+          slug: "quote",
+          fields: [
+            { name: "cite", type: "text", label: "Cite" },
+            { name: "extra", type: "text", label: "Extra", admin: { condition: { field: "body.cite", exists: true } } },
+          ],
+        },
+      ],
+    },
+  ];
+  const quote = { type: "block", attrs: { blockType: "quote", fields: {} } };
+  const doc = { body: { type: "doc", content: [{ type: "paragraph" }, { type: "paragraph" }, { type: "paragraph" }, { ...quote, content: [{}, {}] }] } };
+  const at = (path: string) => mapErrors([{ path, message: "is wrong" }], fields, { doc, schema: fields }).summary[0];
+  for (const path of ["body.content.3", "body.content.3.attrs", "body.content.3.attrs.fields", "body.content.3.content.1"])
+    expect(at(path), path).toEqual({ label: "Body", message: "is wrong", target: "body" });
+  expect(at("body.content.3.attrs.fields.cite")).toEqual({ label: "Cite", message: "is wrong", target: "body.content.3.attrs.fields.cite" });
+  // `extra` shows only once `cite` has a value.
+  expect(at("body.content.3.attrs.fields.extra")).toEqual({ label: "Extra", message: "is wrong" });
+});

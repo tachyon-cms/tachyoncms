@@ -42,8 +42,9 @@ export function place(fields: Field[], path: string, where: Where): Placed | und
     const rest = path.slice(p.length + 1).split(".");
     if (f.type === "group") return place(f.fields ?? [], path, { doc, lists, prefix: p, name: n });
     if (f.type === "array" || f.type === "blocks") {
-      // The row itself, or its own keys, are the list's to show; a field in it, its own.
-      if (rest.length === 1 || (rest.length === 2 && (rest[1] === "id" || rest[1] === "blockType"))) return own;
+      // The row itself, or a block row's own keys (the server's `BLOCK_ROW_KEYS`), are the
+      // list's to show; a field in it, its own. An array row reserves no key.
+      if (rest.length === 1 || (f.type === "blocks" && rest.length === 2 && (rest[1] === "id" || rest[1] === "blockType"))) return own;
       const row = join(p, rest[0]);
       const inner = f.type === "array" ? f.fields : blockFields(f, (read(doc, row) as Obj | undefined)?.blockType, n);
       const r = inner && place(inner, path, { doc, prefix: row, name: n, lists: [...lists, { name: n, row }] });
