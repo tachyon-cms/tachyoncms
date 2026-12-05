@@ -1,7 +1,8 @@
-import { blockWrites, request } from "#lib/api/client.ts";
+import { blockWrites, onFailure, request } from "#lib/api/client.ts";
 import { ApiError, networkError } from "#lib/api/errors.ts";
 import { checkMe, onMe, wasRead } from "#lib/api/watch.ts";
 import { t } from "#lib/i18n/t.ts";
+import { navItems } from "#lib/nav.ts";
 
 export type User = { id: string; email: string; role: string; name?: string } & Record<string, unknown>;
 type Answer = boolean | "conditional";
@@ -13,7 +14,25 @@ export type Access = {
   schemas: boolean;
   users: boolean;
 };
-export type SchemaEntry = { slug: string; kind?: string } & Record<string, unknown>;
+export type Field = {
+  name?: string;
+  type: string;
+  label?: string;
+  fields?: Field[];
+  tabs?: { name?: string; label?: string; fields: Field[] }[];
+} & Record<string, unknown>;
+/** A collection, global or shared block as `GET /api/admin/collections` gives its schema. */
+export type Schema = {
+  slug: string;
+  kind?: "collection" | "global" | "block";
+  labels?: { singular?: string; plural?: string };
+  admin?: { useAsTitle?: string; group?: string; hidden?: boolean } & Record<string, unknown>;
+  fields: Field[];
+  upload?: unknown;
+  versions?: { drafts?: unknown } & Record<string, unknown>;
+} & Record<string, unknown>;
+/** One entry of that list: the schema, and what the server works out beside it (S2). */
+export type SchemaEntry = { id: string; schemaVersion: number; schema: Schema; builtin: boolean; dataOnly: Field[] };
 export type Action = "create" | "update" | "delete" | "publish" | "readDrafts" | "read" | "readVersions";
 
 /** Who is signed in, what they may do, and the schemas: the admin's only global state. */
@@ -28,6 +47,19 @@ export const session = $state({
   switched: false,
   /** That account's name, once known. */
   otherUser: "",
+  /** The schemas changed on the server since they were loaded; only a reload fetches them. */
+  modelChanged: false,
+  /** The admin was rebuilt since this page loaded, so code it hasn't fetched yet is gone. */
+  appUpdated: false,
+});
+
+// The schemas are read once per page load (D8), so these answers mean they're out of date.
+onFailure((e, path) => {
+  const unknownField = e.status === 422 && e.errors.some((x) => x.message.startsWith("unknown field"));
+  const m = /^\/api\/(globals\/)?([^/?]+)\/?(?:\?|$)/.exec(path);
+  const href = m && `/admin/${m[1] ? "globals" : "collections"}/${m[2]}/`;
+  const gone = e.status === 404 && navItems(session.schemas, session.access).some((i) => i.href === href);
+  if (unknownField || gone) session.modelChanged = true;
 });
 
 let unwatch: (() => void) | undefined;

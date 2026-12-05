@@ -59,3 +59,21 @@ fn admin_list_and_exists_fixture_becomes_the_filter_it_means() {
         ])
     );
 }
+
+#[test]
+fn admin_status_fixture_filters_on_the_document_state() {
+    // `_status` is the built-in state, not a field, so it parses with no field named that.
+    let encoded = "where[_status][in]=draft,scheduled&count=true&limit=1";
+    assert!(fixtures().iter().any(|f| f["encoded"] == encoded));
+    let params = parse_query(encoded).unwrap();
+    let filter = parse_filter_with(&[], &params["where"], &|_| None).unwrap();
+    let text = |s: &str| Scalar::Text(s.to_owned());
+    assert_eq!(
+        filter,
+        Filter::Cond(Cond {
+            target: Target::Status,
+            op: Op::In,
+            value: Operand::Many(vec![text("draft"), text("scheduled")]),
+        })
+    );
+}

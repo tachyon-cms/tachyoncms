@@ -1,0 +1,80 @@
+import type { Page } from "@playwright/test";
+import { PASSWORD, USERS, accountMenu, expect, expectAccessible, signIn, test } from "./fixtures.ts";
+
+const sidebar = (page: Page) => page.getByRole("navigation", { name: "Main" });
+const glance = (page: Page) => page.getByRole("region", { name: "At a glance" });
+
+test.describe("the shell", { tag: "@cross" }, () => {
+  test("Viewer sees no Add new; Editor does; current item has aria-current=page", async ({ page, newContext }) => {
+    await signIn(page, "viewer");
+    await expect(accountMenu(page)).toHaveText(`${USERS.viewer.name} (Viewer)`);
+    await expect(sidebar(page).getByRole("link", { name: "Dashboard" })).toHaveAttribute("aria-current", "page");
+    await expect(sidebar(page).getByRole("link", { name: "Articles" })).not.toHaveAttribute("aria-current");
+    await expect(glance(page).getByRole("link", { name: /^\d+ Articles$/ })).toBeVisible();
+    await expect(glance(page).getByRole("link", { name: /^(Add new|Upload)$/ })).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Recently edited" })).toBeVisible();
+    await expectAccessible(page);
+
+    const editor = await (await newContext()).newPage();
+    await signIn(editor, "editor");
+    await expect(glance(editor).getByRole("link", { name: "Add new" }).first()).toBeVisible();
+    await expect(glance(editor).getByRole("link", { name: "Upload" })).toHaveAttribute("href", "/admin/collections/library/new/");
+  });
+
+  test("under 960 px the sidebar opens from Menu", async ({ page }) => {
+    await page.setViewportSize({ width: 800, height: 900 });
+    await signIn(page, "editor");
+    await expect(sidebar(page)).toBeHidden();
+    await page.getByRole("button", { name: "Menu" }).click();
+    await expect(sidebar(page)).toBeVisible();
+    await expect(sidebar(page).getByRole("link", { name: "Products" })).toBeVisible();
+    await expectAccessible(page);
+    await page.keyboard.press("Escape");
+    await expect(sidebar(page)).toBeHidden();
+  });
+
+  test("dashboard counts cap at 8 collections", async ({ page }) => {
+    const asked = new Set<string>();
+    page.on("request", (r) => {
+      const url = new URL(r.url());
+      if (/^\/api\/[^/]+$/.test(url.pathname) && url.searchParams.has("limit")) asked.add(url.pathname);
+    });
+    await signIn(page, "editor");
+    // Six ungrouped, then Media, then Shop's first by name; Shop's Products only in the sidebar.
+    await expect(glance(page).getByRole("listitem")).toHaveCount(8);
+    await expect(sidebar(page).getByRole("link", { name: "Products" })).toBeVisible();
+    await expect(sidebar(page).getByRole("link", { name: "Redirects" })).toHaveCount(0);
+    await expect.poll(() => asked.size).toBe(8);
+    expect(asked).not.toContain("/api/products");
+    expect(asked).toContain("/api/orders");
+  });
+
+  test("a 404 for a sidebar collection shows the content-model banner", async ({ page }) => {
+    const gone = (url: URL) => url.pathname === "/api/events";
+    await page.route(gone, (r) =>
+      r.fulfill({ status: 404, contentType: "application/problem+json", body: JSON.stringify({ title: "Not found", status: 404 }) }),
+    );
+    await signIn(page, "editor");
+    const banner = page.getByRole("alert").filter({ hasText: "The content model changed since this page loaded. Reload to see it." });
+    await expect(banner).toBeVisible();
+    await expectAccessible(page);
+    await page.unroute(gone);
+    await banner.getByRole("button", { name: "Reload" }).click();
+    await expect(glance(page).getByRole("link", { name: /^\d+ Events$/ })).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  });
+
+  test("a missing chunk offers a reload", async ({ page }) => {
+    await page.goto("/admin/sign-in/");
+    await page.getByLabel("Email").fill(USERS.editor.email);
+    await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+    // The dashboard's code is gone from the server, as after an upgrade.
+    await page.route("**/_app/immutable/nodes/**", (r) => r.fulfill({ status: 404 }));
+    await page.getByRole("button", { name: "Sign in" }).click();
+    const banner = page.getByRole("alert").filter({ hasText: "The admin was updated since this page loaded. Reload to continue." });
+    await expect(banner).toBeVisible();
+    await page.unrouteAll();
+    await banner.getByRole("button", { name: "Reload" }).click();
+    await expect(page.getByRole("heading", { name: "Dashboard", level: 1 })).toBeVisible();
+  });
+});

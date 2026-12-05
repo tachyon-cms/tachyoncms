@@ -66,7 +66,14 @@ export default defineConfig(
     files: ["src/lib/i18n/*.test.ts"],
     rules: { "no-restricted-syntax": ["error", ...markup] },
   },
-  { rules: { "svelte/no-restricted-html-elements": ["error", "iframe", "object", "embed"] }, files: ["**/*.svelte"] },
+  {
+    rules: {
+      "svelte/no-restricted-html-elements": ["error", "iframe", "object", "embed"],
+      // The admin's links are built with the /admin/ base in them, for routes later steps add.
+      "svelte/no-navigation-without-resolve": ["error", { ignoreLinks: true }],
+    },
+    files: ["**/*.svelte"],
+  },
   {
     files: ["**/*.svelte", "**/*.svelte.ts"],
     languageOptions: { parserOptions: { projectService: true, parser: ts.parser } },
