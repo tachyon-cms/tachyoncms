@@ -4,7 +4,8 @@
 //! A scheduled publish ships the draft as it was when it was scheduled, held as a `draft`
 //! version, so edits made since wait for the next publish. A job acts as whoever scheduled
 //! it is when it runs: their role then, and their key's scopes then. One they can no longer
-//! publish with fails, and nothing is published.
+//! publish with fails, and nothing is published. Publishing by hand cancels a scheduled
+//! publish, and unpublishing by hand cancels both.
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -34,11 +35,11 @@ use crate::populate::{link_targets, prepare, published_links};
 use crate::versions::{Doc, DocPath, GlobalPath, in_collection, of_global};
 use crate::{ApiError, AppState};
 
-const PUBLISH: &str = "publish";
-const UNPUBLISH: &str = "unpublish";
+pub(crate) const PUBLISH: &str = "publish";
+pub(crate) const UNPUBLISH: &str = "unpublish";
 
 /// What a job is for, so a new one replaces it: `publish:<document id>`.
-fn dedupe_key(kind: &str, id: Uuid) -> String {
+pub(crate) fn dedupe_key(kind: &str, id: Uuid) -> String {
     format!("{kind}:{id}")
 }
 
@@ -92,6 +93,33 @@ fn sides(body: &Value) -> Result<(Side, Side), ApiError> {
     match errors.is_empty() {
         true => Ok((publish, unpublish)),
         false => Err(ApiError::Validation(errors)),
+    }
+}
+
+/// Refuses an unpublish due no later than the publish, the sides sent judged with those
+/// stored: it would run first, on a draft, and fail, leaving the publish for ever.
+async fn in_order(
+    tx: &mut PgConnection,
+    id: Uuid,
+    (publish, unpublish): (Side, Side),
+) -> Result<(), ApiError> {
+    let (mut publish_at, mut unpublish_at) = (None, None);
+    for job in jobs::pending(&mut *tx, id).await? {
+        match job.kind.as_str() {
+            PUBLISH => publish_at = Some(job.run_at),
+            UNPUBLISH => unpublish_at = Some(job.run_at),
+            _ => {}
+        }
+    }
+    match (
+        publish.unwrap_or(publish_at),
+        unpublish.unwrap_or(unpublish_at),
+    ) {
+        (Some(p), Some(u)) if u <= p => Err(ApiError::Validation(vec![FieldError {
+            path: "unpublishAt".into(),
+            message: "must be after publishAt".into(),
+        }])),
+        _ => Ok(()),
     }
 }
 
@@ -191,6 +219,7 @@ async fn put_schedule(
         guard.owner,
     )
     .await?;
+    in_order(&mut tx, d.id, (publish, unpublish)).await?;
     if let Some(at) = publish {
         let job = match at {
             None => None,
