@@ -1439,3 +1439,91 @@ async fn failed_copy(cut_reads: bool) {
         "no partial copy"
     );
 }
+
+fn s3(endpoint: Option<&str>, region: Option<&str>) -> StorageConfig {
+    StorageConfig {
+        adapter: Adapter::S3 {
+            bucket: "b".into(),
+            endpoint: endpoint.map(Into::into),
+            region: region.map(Into::into),
+        },
+        ..StorageConfig::local("unused")
+    }
+}
+
+/// The origin a browser would send a request for `url` to.
+fn origin_of(url: &url::Url) -> String {
+    url.origin().ascii_serialization()
+}
+
+#[tokio::test]
+async fn s3_presigned_links_come_from_a_listed_origin() {
+    let vars = [("access_key_id", "id"), ("secret_access_key", "secret")];
+    for endpoint in [None, Some("http://127.0.0.1:9000")] {
+        let c = signing(s3(endpoint, Some("eu-west-2")));
+        let s = open("s", &c, &vars).unwrap();
+        let get = s.presign_get("k", Duration::from_secs(60)).await.unwrap();
+        assert!(
+            s.browser_origins().contains(&origin_of(&get)),
+            "{get} is not from {:?}",
+            s.browser_origins()
+        );
+    }
+}
+
+#[tokio::test]
+async fn azure_presigned_links_come_from_a_listed_origin() {
+    let vars = [("access_key", AZURE_KEY)];
+    for endpoint in [None, Some("https://acct.blob.core.chinacloudapi.cn")] {
+        let s = open("az", &signing(azure(endpoint)), &vars).unwrap();
+        let get = s.presign_get("k", Duration::from_secs(60)).await.unwrap();
+        assert!(
+            s.browser_origins().contains(&origin_of(&get)),
+            "{get} is not from {:?}",
+            s.browser_origins()
+        );
+    }
+}
+
+#[tokio::test]
+async fn gcs_presigned_links_come_from_a_listed_origin() {
+    // sign_with_identity isn't run offline: it changes the signer, not the host.
+    let dir = temp_root();
+    let file = service_account(&dir);
+    let vars = [("service_account_path", file.to_str().unwrap())];
+    for endpoint in [None, Some("http://127.0.0.1:4443")] {
+        let s = open("g", &signing(gcs(endpoint)), &vars).unwrap();
+        let get = s.presign_get("k", Duration::from_secs(60)).await.unwrap();
+        assert!(
+            s.browser_origins().contains(&origin_of(&get)),
+            "{get} is not from {:?}",
+            s.browser_origins()
+        );
+    }
+}
+
+#[test]
+fn public_url_origin_is_listed_without_its_path() {
+    let mut c = StorageConfig::local(temp_root().to_path_buf());
+    c.public_url = Some("https://files.example.com:8443/media/".parse().unwrap());
+    let s = open("p", &c, &[]).unwrap();
+    assert!(
+        s.browser_origins()
+            .contains(&"https://files.example.com:8443".to_owned())
+    );
+}
+
+#[test]
+fn a_local_storage_lists_only_its_public_url() {
+    let s = open("l", &StorageConfig::local(temp_root().to_path_buf()), &[]).unwrap();
+    assert!(s.browser_origins().is_empty());
+}
+
+#[test]
+fn s3_without_a_region_lists_us_east_1() {
+    let vars = [("access_key_id", "id"), ("secret_access_key", "secret")];
+    let s = open("s", &s3(None, None), &vars).unwrap();
+    let origins = s.browser_origins();
+    assert!(origins.contains(&"https://b.s3.us-east-1.amazonaws.com".to_owned()));
+    assert!(origins.contains(&"https://s3.us-east-1.amazonaws.com".to_owned()));
+}
