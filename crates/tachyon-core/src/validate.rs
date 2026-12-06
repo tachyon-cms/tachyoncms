@@ -1531,10 +1531,10 @@ fn text_error(v: &Value, min: Option<usize>, max: Option<usize>) -> Option<Strin
 }
 
 /// A plausible email address: one `@`, a dotted domain, at most 254 bytes overall
-/// and 64 bytes in the local part, no consecutive dots, and no spaces or characters
-/// that can disguise it or break out of where it's shown: control characters, format
-/// characters such as bidirectional overrides and a zero-width space, fillers that
-/// show as nothing, `<`, `>` and `"`.
+/// and 64 bytes in the local part, no consecutive, leading or trailing dots in
+/// either part, and no spaces or characters that can disguise it or break out
+/// of where it's shown: control characters, format characters such as bidirectional
+/// overrides and a zero-width space, fillers that show as nothing, `<`, `>` and `"`.
 pub fn is_email(s: &str) -> bool {
     let Some((local, domain)) = s.rsplit_once('@') else {
         return false;
@@ -1589,6 +1589,8 @@ pub fn is_email(s: &str) -> bool {
         && local.len() <= 64
         && !local.contains('@')
         && !local.contains("..")
+        && !local.starts_with('.')
+        && !local.ends_with('.')
         && !s.chars().any(unsafe_char)
         && domain.contains('.')
         && !domain.contains("..")
@@ -2357,11 +2359,17 @@ mod tests {
             json!({"email": "jo@example.com", "site": "https://example.com/a"}),
         );
         ok(&f, json!({"email": "jo.x+tag@example.com"}));
-        ok(&f, json!({"email": format!("{}@example.com", "a".repeat(64))}));
+        ok(
+            &f,
+            json!({"email": format!("{}@example.com", "a".repeat(64))}),
+        );
         let too_long = format!("{}@example.com", "a".repeat(65));
         for bad in [
             "jo@example..com",
             "jo..x@example.com",
+            ".jo@example.com",
+            "jo.@example.com",
+            "jo@example.com.",
             too_long.as_str(),
             "jo\u{7}@example.com",
             "jo",
