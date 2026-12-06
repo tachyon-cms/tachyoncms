@@ -1,14 +1,10 @@
-import { afterEach, expect, test } from "vitest";
+import { expect, test } from "vitest";
 import type { Field } from "#lib/session.svelte.ts";
 import permalink from "#lib/edit/fixtures/permalink.json";
-import { canonicalJson, hooks } from "./canonical.ts";
+import { canonicalJson } from "./canonical.ts";
 import { buildPatch } from "./patch.ts";
 
 const A = "0193a5b2-7c1d-7000-8000-00000000000a";
-
-afterEach(() => {
-  hooks.richTextValue = (_, v) => v;
-});
 
 test("canonicalJson ignores key order and undefined, not nulls in arrays", () => {
   expect(canonicalJson({ b: 1, a: { d: [2, { y: 1, x: 2 }], c: undefined } })).toBe('{"a":{"d":[2,{"x":2,"y":1}]},"b":1}');
@@ -164,22 +160,6 @@ test("a field the caller may not write is never sent", () => {
     title: "t",
     seo: { a: "1" },
   });
-});
-
-test("rich text compares and sends through the hook", () => {
-  const fields: Field[] = [
-    { name: "body", type: "richText" },
-    { name: "seo", type: "group", fields: [{ name: "intro", type: "richText" }] },
-  ];
-  const stored = { type: "doc", content: [{ type: "paragraph" }] };
-  const rewritten = { type: "doc", content: [{ type: "paragraph" }, { type: "paragraph" }] };
-  const seen: string[] = [];
-  // As the rich text step will: the stored value until the user changes it.
-  hooks.richTextValue = (path, v) => (seen.push(path), path === "body" ? stored : v);
-  expect(buildPatch(fields, { body: stored, seo: { intro: stored } }, { body: rewritten, seo: { intro: rewritten } })).toStrictEqual({
-    seo: { intro: rewritten },
-  });
-  expect(seen).toStrictEqual(["body", "seo.intro"]);
 });
 
 test("a field in a row the caller may not write is left out of each row, at any depth", () => {

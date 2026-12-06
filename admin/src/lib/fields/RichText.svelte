@@ -1,11 +1,12 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { untrack } from "svelte";
   import { canonicalJson } from "#lib/form/canonical.ts";
   import { t } from "#lib/i18n/t.ts";
   import { fieldLabel } from "#lib/schema/labels.ts";
   import type { Editor } from "#lib/richtext/editor.ts";
-  import { canonical, disallowed, normalise, plainText, type StoredDoc } from "#lib/richtext/normalise.ts";
+  import { canonical, disallowed, normalise, plainText, refusedHrefs, type StoredDoc } from "#lib/richtext/normalise.ts";
   import Field from "./Field.svelte";
+  import { reportInvalid } from "./invalid.svelte.ts";
   import { formContext, type FieldProps } from "./props.ts";
 
   // The dirty rule (D17): `value` stays the stored JSON, byte for byte, until the user changes
@@ -14,7 +15,6 @@
   let { field, path, value = $bindable(), readOnly, errors, compact }: FieldProps = $props();
   const form = formContext();
 
-  let host = $state<HTMLDivElement>();
   let editor = $state.raw<Editor>();
   let phase = $state<"loading" | "ready" | "broken" | "failed">("loading");
   let notice = $state("");
@@ -47,14 +47,18 @@
   const features = $derived(Array.isArray(field.features) ? (field.features as string[]) : undefined);
   const list = new Intl.ListFormat("en", { type: "conjunction" });
 
+  // What a normalise throw said of the last edit; while set, the form refuses to save.
+  let unsaveable = $state("");
+  reportInvalid(() => path, () => (unsaveable ? t("richtext.unsaveableShort", { detail: unsaveable }) : ""));
+
   function aria(a: Record<string, string | undefined>, id: string): Record<string, string> {
-    const described = [a["aria-describedby"], notice && `${id}-notice`].filter(Boolean).join(" ");
-    // Named by aria-label, not aria-labelledby: Firefox crashes when axe reads a contenteditable
-    // labelled by a <label>.
+    const described = [a["aria-describedby"], notice && `${id}-notice`, unsaveable && `${id}-unsaveable`].filter(Boolean).join(" ");
+    // aria-label, not aria-labelledby: with a label to follow, axe crashes Firefox's page once a
+    // field has been typed in (seen with the <label> and with a span inside it).
     const out: Record<string, string> = { "aria-label": fieldLabel(field) };
     if (field.required) out["aria-required"] = "true";
     if (described) out["aria-describedby"] = described;
-    if (a["aria-invalid"]) out["aria-invalid"] = a["aria-invalid"];
+    if (a["aria-invalid"] || unsaveable) out["aria-invalid"] = "true";
     if (readOnly) out["aria-readonly"] = "true";
     return out;
   }
@@ -70,44 +74,68 @@
 
   let load: ((e: Editor, value: unknown) => void) | undefined;
 
-  onMount(() => {
+  /** Makes the editor in `host`, as editable as the field is now; a field that turns read-only
+   * or back gets a new one, since links render differently in each. */
+  function mount(host: HTMLElement) {
     let gone = false;
-    (async () => {
-      const kit = await import("#lib/richtext/editor.ts");
-      if (gone || !host) return;
-      load = kit.load;
-      const stored = untrack(() => value);
-      holds = key(stored);
-      const e = await kit.createEditor(host, {
-        value: stored,
-        features: untrack(() => features),
-        editable: !untrack(() => readOnly),
-        attributes: untrack(() => attrs),
-        onUserChange: (json) => {
-          const next = canonical(normalise(json, field, form.links));
-          holds = canonicalJson(next);
-          value = next;
-          form.edited?.(path);
-        },
-        onContentError: () => (phase = "broken"),
-      });
-      if (gone || phase === "broken") return e.destroy();
-      editor = e;
-      phase = "ready";
-      // Filled after the live region is on the page, so it's announced.
-      const names = disallowed(stored, untrack(() => features));
-      if (names.length) notice = t("richtext.disallowed", { features: list.format(names.map((n) => label[n]())) });
-    })().catch(() => !gone && phase !== "broken" && (phase = "failed"));
+    let mine: Editor | undefined;
+    untrack(() => {
+      (async () => {
+        const kit = await import("#lib/richtext/editor.ts");
+        if (gone) return;
+        load = kit.load;
+        const stored = value;
+        holds = key(stored);
+        const e = await kit.createEditor(host, {
+          value: stored,
+          features,
+          editable: !readOnly,
+          attributes: attrs,
+          onUserChange: (json) => {
+            let next: StoredDoc;
+            try {
+              next = canonical(normalise(json, field, form.links));
+            } catch (err) {
+              // The value stays the last good one, and the form can't be saved or left quietly.
+              unsaveable = err instanceof Error ? err.message : String(err);
+              return;
+            }
+            unsaveable = "";
+            holds = canonicalJson(next);
+            value = next;
+            form.edited?.(path);
+          },
+          onContentError: () => (phase = "broken"),
+        });
+        mine = e;
+        if (gone || phase === "broken") return e.destroy();
+        editor = e;
+        phase = "ready";
+        // Filled after the live region is on the page, so it's announced.
+        const names = disallowed(stored, features);
+        const hrefs = refusedHrefs(stored);
+        notice = [
+          names.length ? t("richtext.disallowed", { features: list.format(names.map((n) => label[n]())) }) : "",
+          hrefs.length ? t("richtext.badLinks", { links: list.format(hrefs) }) : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+      })().catch(() => !gone && phase !== "broken" && (phase = "failed"));
+    });
     return () => {
       gone = true;
-      editor?.destroy();
+      mine?.destroy();
+      if (editor === mine) editor = undefined;
     };
-  });
+  }
 
-  $effect(() => {
-    const ro = readOnly;
-    untrack(() => editor)?.setEditable(!ro, false);
-  });
+  /** The field's label focuses the editor, as a label does its control. */
+  function labelFocus(id: string) {
+    const el = document.querySelector(`label[for="${id}"]`);
+    const focus = () => editor?.commands.focus();
+    el?.addEventListener("click", focus);
+    return () => el?.removeEventListener("click", focus);
+  }
 
   $effect(() => {
     const e = editor;
@@ -130,15 +158,18 @@
 
 <Field {field} {errors} {readOnly} {compact}>
   {#snippet children(a)}
-    <div class="rich">
+    <div class="rich" {@attach () => labelFocus(a.id)}>
       {#if phase === "broken"}
         <p class="notice" id="{a.id}-broken">{t("richtext.cantEdit")}</p>
         <div class="fallback" role="region" aria-label={fieldLabel(field)} aria-describedby="{a.id}-broken">{plainText(value)}</div>
       {:else}
-        <p class="notice" class:empty={!notice} id="{a.id}-notice" role="status">{notice}</p>
+        <p class={["notice", !notice && "vh"]} id="{a.id}-notice" role="status">{notice}</p>
         {#if phase === "loading"}<p class="hint">{t("richtext.loading")}</p>{/if}
         {#if phase === "failed"}<p class="field-error">{t("richtext.loadFailed")}</p>{/if}
-        <div class="editor" class:ro={readOnly} bind:this={host} {@attach () => void (attrs = aria(a, a.id))}></div>
+        {#key readOnly}
+          <div class="editor" class:ro={readOnly} {@attach mount} {@attach () => void (attrs = aria(a, a.id))}></div>
+        {/key}
+        {#if unsaveable}<p class="field-error" id="{a.id}-unsaveable">{t("richtext.unsaveable", { detail: unsaveable })}</p>{/if}
       {/if}
     </div>
   {/snippet}
@@ -157,8 +188,10 @@
     border-radius: 4px;
     background: var(--c-surface);
   }
-  .notice.empty {
-    display: none;
+  /* Empty, it stays in the accessibility tree, so what's put in it later is announced. */
+  .notice:global(.vh) {
+    border: 0;
+    padding: 0;
   }
   .editor :global(.ProseMirror) {
     box-sizing: border-box;

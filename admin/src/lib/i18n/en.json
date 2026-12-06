@@ -417,5 +417,8 @@
   "richtext.feature.codeBlock": "Code blocks",
   "richtext.feature.relationship": "Relationships",
   "richtext.feature.block": "Blocks",
-  "richtext.feature.upload": "Uploads"
+  "richtext.feature.upload": "Uploads",
+  "richtext.badLinks": "This text has links the server won't keep: {links}. Remove them before saving.",
+  "richtext.unsaveable": "This text can't be saved: {detail}",
+  "richtext.unsaveableShort": "can't be saved: {detail}"
 }

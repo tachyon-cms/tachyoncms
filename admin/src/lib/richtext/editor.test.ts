@@ -6,15 +6,19 @@ import { autosaver } from "#lib/edit/autosave.ts";
 import { renderField } from "#lib/fields/test-utils.svelte.ts";
 import { buildPatch } from "#lib/form/patch.ts";
 import type { Field } from "#lib/session.svelte.ts";
-import { createEditor } from "./editor.ts";
+import { createEditor, load } from "./editor.ts";
 import field from "./field.json";
-import { isAllowedUri } from "./link.ts";
+import { isAllowedUri, linkMark } from "./link.ts";
 import { canonical, normalise } from "./normalise.ts";
 
 type Fixture = { name: string; stored: JSONContent; canonical: JSONContent };
 const fixtures = Object.values(import.meta.glob<Fixture>("./fixtures/*.json", { eager: true, import: "default" }));
 const named = fixtures.map((f) => [f.name, f] as const);
 const body = field as Field;
+
+// jsdom lays nothing out; ProseMirror measures ranges when focus scrolls the caret into view.
+Range.prototype.getClientRects ??= () => [] as unknown as DOMRectList;
+Range.prototype.getBoundingClientRect ??= () => new DOMRect();
 
 const editors: Editor[] = [];
 afterEach(() => {
@@ -126,6 +130,14 @@ test.each([
   null,
 ])("%j href refused", (href) => {
   expect(isAllowedUri(href)).toBe(false);
+});
+
+test.each(["https://a.example/\u2028", "https://a.example/\u0085", "https://a.example/\u3000"])("%j href with a Unicode space refused", (href) => {
+  expect(isAllowedUri(href)).toBe(false);
+});
+
+test("a byte-order mark isn't whitespace to the server, so the href passes as it does there", () => {
+  expect(isAllowedUri("https://a.example/\ufeff")).toBe(true);
 });
 
 test.each(["http://example.com", "HTTPS://example.com/a?b#c", "mailto:a@example.com", "tel:+15555550100", "/about", "#top"])(
@@ -264,4 +276,79 @@ test("a new value from outside loads without becoming the user's change", async 
   r.set(next);
   await vi.waitFor(() => expect(box.textContent).toBe("new"));
   expect(r.emitted()).toEqual(next);
+});
+
+const one = (marks: JSONContent["marks"]): JSONContent => ({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "ab", marks }] }] });
+
+test.each([
+  ["code", [{ type: "code" }]],
+  ["a link", [{ type: "link", attrs: { href: "/x" } }]],
+  ["a link to a document", [{ type: "link", attrs: { doc: { relationTo: "posts", value: "p1" } } }]],
+])("ArrowRight at the end of %s changes nothing", async (_, marks) => {
+  const { editor, changes, dom } = await open(one(marks));
+  const before = JSON.stringify(editor.getJSON());
+  await fireEvent.focus(dom);
+  editor.commands.setTextSelection(3);
+  await fireEvent.keyDown(dom, { key: "ArrowRight" });
+  await fireEvent.keyDown(dom, { key: "End" });
+  await fireEvent.keyDown(dom, { key: "ArrowRight" });
+  expect(changes).toEqual([]);
+  expect(JSON.stringify(editor.getJSON())).toBe(before);
+});
+
+test("a load from outside after focus isn't the user's change", async () => {
+  const { editor, changes, dom } = await open(one([]));
+  await fireEvent.focus(dom);
+  load(editor, one([{ type: "bold" }]));
+  expect(editor.getJSON().content?.[0].content?.[0].marks).toEqual([{ type: "bold" }]);
+  expect(changes).toEqual([]);
+});
+
+test("a pasted address that isn't allowed never becomes a link", async () => {
+  // jsdom has no ClipboardEvent; ProseMirror's pasteText only needs the constructor.
+  globalThis.ClipboardEvent ??= class extends Event {} as unknown as typeof ClipboardEvent;
+  const bad = "https://evil.com\\@good.com";
+  expect(linkMark(true).options.shouldAutoLink(bad)).toBe(false);
+  expect(linkMark(true).options.shouldAutoLink("https://good.com")).toBe(true);
+  const { editor, dom } = await open(one([]));
+  await fireEvent.focus(dom);
+  editor.commands.setTextSelection({ from: 1, to: 3 });
+  editor.view.pasteText(bad);
+  expect(JSON.stringify(editor.getJSON())).not.toMatch(/"link"/);
+});
+
+test("a read-only field's links have no href to follow", async () => {
+  const value = one([{ type: "link", attrs: { href: "/about" } }]);
+  renderField("richText", {}, value, { readOnly: true });
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  const a = box.querySelector("a")!;
+  expect(a.textContent).toBe("ab");
+  expect(a.hasAttribute("href")).toBe(false);
+});
+
+test("an editable field's links keep their href", async () => {
+  renderField("richText", {}, one([{ type: "link", attrs: { href: "/about" } }]));
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  expect(box.querySelector("a")!.getAttribute("href")).toBe("/about");
+});
+
+test("stored links the server won't keep are named in the notice", async () => {
+  renderField("richText", {}, one([{ type: "link", attrs: { href: "javascript:alert(1)" } }]));
+  await screen.findByText("This text has links the server won't keep: javascript:alert(1). Remove them before saving.");
+});
+
+test("the notice region stays in the accessibility tree while empty", async () => {
+  renderField("richText", {}, one([]));
+  await screen.findByRole("textbox", { name: "Thing" });
+  const status = screen.getByRole("status");
+  expect(status.textContent).toBe("");
+  expect(status.classList.contains("vh")).toBe(true);
+});
+
+test("clicking the field's label focuses the editor", async () => {
+  renderField("richText", {}, one([]));
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  const label = screen.getByText("Thing", { selector: "label" });
+  await fireEvent.click(label);
+  await vi.waitFor(() => expect(document.activeElement).toBe(box));
 });

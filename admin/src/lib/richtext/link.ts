@@ -1,24 +1,29 @@
 import Link from "@tiptap/extension-link";
+import { isAllowedUri } from "./href.ts";
 
-/** Whether the server takes `href` (`safe_href` in `richtext/mod.rs`): `http://`, `https://`,
- * `mailto:`, `tel:` and `#` in any case, or a path starting with one `/`. Anything holding a
- * control character, whitespace or a backslash is refused outright, since browsers strip or
- * rewrite those (`java\tscript:`, `/\host`). */
-export function isAllowedUri(href: unknown): boolean {
-  if (typeof href !== "string" || /[\p{Cc}\s\\]/u.test(href)) return false;
-  return /^(https?:\/\/|mailto:|tel:|#)/i.test(href) || (href.startsWith("/") && !href.startsWith("//"));
-}
+export { isAllowedUri };
 
 /** The stored `link` mark (D17): `href` or `doc` (a link to a document), and `newTab`. Never
  * followed in the editor; typed web addresses become links only when `autolink` is on. */
 export const linkMark = (autolink: boolean) =>
   Link.extend({
+    // TipTap's mark exit types a space at the end of a textblock on ArrowRight: a change nobody made.
+    exitable: false,
     addAttributes() {
       return {
         href: (this.parent?.() as Record<string, unknown> | undefined)?.href,
         doc: { default: null, rendered: false },
         newTab: { default: null, rendered: false },
       };
+    },
+    // Read-only, the editor's links are focusable and clickable, so they get nothing to follow.
+    renderHTML(props) {
+      const out = this.parent!(props);
+      if (this.editor?.options.editable || !Array.isArray(out)) return out;
+      const [tag, attrs, ...rest] = out as [string, Record<string, unknown>, ...unknown[]];
+      const kept = { ...attrs };
+      delete kept.href;
+      return [tag, kept, ...rest] as typeof out;
     },
   }).configure({
     openOnClick: false,
@@ -28,5 +33,5 @@ export const linkMark = (autolink: boolean) =>
     HTMLAttributes: { target: null, rel: "noopener noreferrer nofollow" },
     isAllowedUri,
     // Only a typed web address: never a bare domain or an email turned into a link by itself.
-    shouldAutoLink: (url) => /^https?:\/\//i.test(url),
+    shouldAutoLink: (url) => /^https?:\/\//i.test(url) && isAllowedUri(url),
   });

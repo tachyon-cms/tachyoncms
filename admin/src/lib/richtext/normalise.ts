@@ -2,6 +2,7 @@ import type { JSONContent } from "@tiptap/core";
 import { canonicalJson } from "#lib/form/canonical.ts";
 import { type LinkCache, richTextToWritable } from "#lib/form/values.ts";
 import type { Field } from "#lib/session.svelte.ts";
+import { isAllowedUri } from "./href.ts";
 
 /** Rich text as the server stores it (`crates/tachyon-core/src/richtext`). */
 export type StoredDoc = JSONContent;
@@ -188,6 +189,18 @@ export function disallowed(doc: unknown, features: string[] | undefined): string
   const visit = (n: JSONContent) => {
     for (const t of [n.type, ...(n.marks ?? []).map((m) => m.type)])
       if (t && FEATURES.includes(t) && !features.includes(t)) out.add(t);
+    (n.content ?? []).forEach(visit);
+  };
+  if (typeof doc === "object" && doc !== null) visit(doc as JSONContent);
+  return [...out];
+}
+
+/** The `href`s in `doc` the server refuses, each once: what the editor shows as an empty link
+ * and a save would be refused for. */
+export function refusedHrefs(doc: unknown): string[] {
+  const out = new Set<string>();
+  const visit = (n: JSONContent) => {
+    for (const m of n.marks ?? []) if (m.type === "link" && m.attrs?.href != null && !isAllowedUri(m.attrs.href)) out.add(String(m.attrs.href));
     (n.content ?? []).forEach(visit);
   };
   if (typeof doc === "object" && doc !== null) visit(doc as JSONContent);

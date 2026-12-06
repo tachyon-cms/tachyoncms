@@ -1,6 +1,6 @@
 import { dataFields } from "#lib/schema/data-fields.ts";
 import type { Field } from "#lib/session.svelte.ts";
-import { canonicalJson, hooks } from "./canonical.ts";
+import { canonicalJson } from "./canonical.ts";
 import { blockFields } from "./values.ts";
 
 type Obj = Record<string, unknown>;
@@ -29,7 +29,7 @@ function diff(fields: Field[], before: Obj, after: Obj, prefix: string, may: (pa
     const path = prefix ? `${prefix}.${name}` : name;
     if (!may(path)) continue;
     const was = before[name];
-    const now = f.type === "richText" ? hooks.richTextValue(path, after[name]) : after[name];
+    const now = after[name];
     if (f.type === "group") {
       // A group cleared sends its leaves as null, never the group: the schema here holds only
       // the leaves the caller can read, and a null group would wipe the others too.

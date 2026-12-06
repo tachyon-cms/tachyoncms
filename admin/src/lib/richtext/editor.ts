@@ -113,8 +113,9 @@ export async function createEditor(el: HTMLElement, o: EditorOptions): Promise<E
     extensions: [
       StarterKit.configure({ link: false, listItem: false }).extend({
         // The server takes inline code with other marks; TipTap's own code mark excludes them all.
+        // Not exitable: on ArrowRight at the end of a textblock it would type a space.
         addExtensions() {
-          return (this.parent?.() ?? []).map((e) => (e.name === "code" ? e.extend({ excludes: "" }) : e));
+          return (this.parent?.() ?? []).map((e) => (e.name === "code" ? e.extend({ excludes: "", exitable: false }) : e));
         },
       }),
       ListItem.extend({ content: "block+" }),
