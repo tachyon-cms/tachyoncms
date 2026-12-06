@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createForm } from "#lib/form/form.svelte.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
 import { sendFile } from "#lib/media/upload.ts";
-import { cancelSchedule, createDraft, diffOf, getSchedule, isCreateRedirect, loadDocument, publish, putSchedule, replaceFile, save, unpublish } from "./save.ts";
+import { cancelSchedule, createDraft, diffOf, editImage, getSchedule, isCreateRedirect, loadDocument, publish, putSchedule, replaceFile, save, unpublish } from "./save.ts";
 
 vi.mock("#lib/media/upload.ts", async (actual) => ({ ...(await actual<typeof import("#lib/media/upload.ts")>()), sendFile: vi.fn() }));
 
@@ -324,4 +324,19 @@ test("a replace sends none of what the server sets, and reads the draft back whe
   expect(vi.mocked(sendFile).mock.calls[0][2]).toEqual({ alt: "B" });
   expect(sent(0)[0]).toBe(`/api/pics/${ID}?depth=1&draft=true`);
   vi.mocked(sendFile).mockReset();
+});
+
+test("an image edit is a JSON PATCH with uploadEdits and the unsaved changes, waiting for sizes", async () => {
+  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit");
+  form.values.title = "New";
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "New", width: 200, updatedAt: "2026-12-05T10:03:00.000Z" }));
+  const edits = { crop: { x: 0, y: 0, width: 200, height: 150, unit: "px" }, focalPoint: { x: 40, y: 60 } };
+  await editImage(form, { slug: "pages", id: ID }, edits);
+  const [url, init] = sent(0);
+  expect(init.method).toBe("PATCH");
+  expect(url).toBe(`/api/pages/${ID}?wait=true`);
+  expect(new Headers(init.headers).get("tachyon-if-updated-at")).toBe("2026-12-05T10:00:00.000Z");
+  expect(JSON.parse(String(init.body))).toEqual({ title: "New", uploadEdits: edits });
+  expect(form.updatedAt).toBe("2026-12-05T10:03:00.000Z");
+  expect(form.dirty).toBe(false);
 });
