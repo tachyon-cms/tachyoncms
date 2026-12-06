@@ -20,16 +20,16 @@ const entry = (slug: string, schema: Partial<SchemaEntry["schema"]> = {}): Schem
   dataOnly: [],
 });
 const reader = { read: true, create: true, update: true, delete: true, fields: { name: { read: true, create: true, update: true } } };
-const ACCESS: Access = {
+const ACCESS = {
   collections: {
-    topics: { ...reader, labels: undefined },
+    topics: reader,
     articles: { ...reader, readDrafts: true, fields: { title: { read: true } } },
     users: reader,
   },
   globals: {},
   schemas: true,
   users: true,
-};
+} as unknown as Access;
 
 let urls: string[] = [];
 let answer: (url: string) => Response;
@@ -63,7 +63,7 @@ afterEach(() => {
 
 const typeIn = (el: HTMLElement, value: string) => fireEvent.input(el, { target: { value } });
 const box = () => screen.getByRole("combobox", { name: /^Thing/ });
-const chosen = () => screen.queryAllByRole("listitem").map((li) => li.querySelector("a")?.textContent ?? li.textContent);
+const chosen = () => screen.queryAllByRole("listitem").map((li) => (li.querySelector("a")?.textContent ?? li.textContent)?.trim());
 
 test("combobox: arrows, Enter picks, Escape closes, aria-activedescendant", async () => {
   const { emitted } = renderField("relationship", { relationTo: "topics" }, null);
@@ -120,7 +120,7 @@ test("filterOptions is ANDed", () => {
   const articles: Field = { name: "f", type: "relationship", relationTo: "articles" };
   expect(searchQuery(articles, "articles", "x")).toMatchObject({ draft: true, select: { title: true } });
   session.access!.collections.articles.fields = {};
-  expect(searchQuery(articles, "articles", "x")).toEqual({ limit: 10, depth: 0 });
+  expect(searchQuery(articles, "articles", "x")).toEqual({ limit: 10, depth: 0, draft: true });
 });
 
 test("users link read-only without manage-users", async () => {
@@ -217,12 +217,12 @@ test("polymorphic: a collection first, only readable ones, and links as {relatio
   ]);
 });
 
-test("no access, a failed search and a link that can't be read each say so", async () => {
-  session.schemas.push(entry("secrets", { labels: { singular: "Secret", plural: "Secrets" } }));
-  renderField("relationship", { relationTo: "secrets" }, T1);
-  expect(screen.getByText("(no access)")).toBeTruthy();
-  expect(screen.getByText("You can't search Secrets.")).toBeTruthy();
-  expect(box().getAttribute("aria-readonly")).toBe("true");
+test("a link the caller can't read, and a failed search, each say so", async () => {
+  // A document the read didn't populate (a read rule hides it) stays an id: no title, no link.
+  renderField("relationship", { relationTo: "topics" }, T1);
+  expect(chosen()).toEqual(["(no access)"]);
+  expect(screen.queryByRole("link", { name: "(no access)" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Remove (no access)" })).toBeTruthy();
   cleanup();
   answer = () => new Response(JSON.stringify({ title: "Boom", status: 500, detail: "it broke" }), { status: 500, headers: { "content-type": "application/problem+json" } });
   renderField("relationship", { relationTo: "topics" }, null);

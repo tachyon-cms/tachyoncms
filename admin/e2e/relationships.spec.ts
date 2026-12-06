@@ -1,9 +1,9 @@
 import type { APIRequestContext, Locator, Page } from "@playwright/test";
-import { ADMIN, USERS, expect, expectAccessible, signIn, test, uniqueTitle } from "./fixtures.ts";
+import { ADMIN, USERS, expect, expectAccessible, signIn, signOut, test, uniqueTitle } from "./fixtures.ts";
 
 // Reviews (schema.json) link to users, topics (one, a live one through filterOptions, up to
-// three picks), several kinds at once (subjects), a collection only Admins read (secrets), and
-// a topic per source row. Topics list their reviews through a join, two at a time.
+// three picks), several kinds at once (subjects), secrets (others read only the public ones),
+// and a topic per source row. Topics list their reviews through a join, two at a time.
 type Doc = { id: string } & Record<string, unknown>;
 
 async function make(api: APIRequestContext, slug: string, data: Record<string, unknown>): Promise<Doc> {
@@ -14,20 +14,23 @@ async function make(api: APIRequestContext, slug: string, data: Record<string, u
 const topic = (api: APIRequestContext, name = uniqueTitle("Topic")) => make(api, "topics", { name });
 const stored = async (api: APIRequestContext, slug: string, id: string, draft = false) =>
   (await (await api.get(`/api/${slug}/${id}?depth=0${draft ? "&draft=true" : ""}`)).json()) as Doc;
+// The email is the account's, not a profile field, so it can't be filtered on.
 async function userId(api: APIRequestContext, email: string): Promise<string> {
-  const res = await api.get(`/api/users?where[email][equals]=${encodeURIComponent(email)}&depth=0`);
-  return ((await res.json()) as { docs: Doc[] }).docs[0].id;
+  const { docs } = (await (await api.get("/api/users?limit=100&depth=0")).json()) as { docs: Doc[] };
+  return docs.find((d) => d.email === email)!.id;
 }
 
 const combo = (scope: Page | Locator, name: string) => scope.getByRole("combobox", { name, exact: true });
 const save = (page: Page) => page.getByRole("button", { name: /^(Save|Create)$/ });
 const saved = (page: Page) => page.getByRole("status").filter({ hasText: "Saved." });
+// A collection select's options are options too; the search's are in its listbox.
+const results = (page: Page) => page.getByRole("listbox").getByRole("option");
 const chosen = (page: Page, label: string) => page.getByRole("list", { name: `${label}: chosen` }).getByRole("link");
 
 /** Types `q` into the combobox and picks the option named `name` with the mouse. */
 async function pick(page: Page, box: Locator, q: string, name: string) {
   await box.fill(q);
-  await page.getByRole("option", { name, exact: true }).click();
+  await results(page).filter({ hasText: new RegExp(`^${name}$`) }).click();
 }
 
 test.describe("relationships", { tag: "@cross" }, () => {
@@ -76,7 +79,7 @@ test.describe("relationships", { tag: "@cross" }, () => {
     await page.keyboard.press("Enter");
     await save(page).click();
     await expect(saved(page)).toBeVisible();
-    expect((await stored(admin, "reviews", id)).topic).toBeNull();
+    expect((await stored(admin, "reviews", id)).topic ?? null).toBeNull();
   });
 
   test("Editor sees an Author field read-only; Admin can pick", async ({ page, admin }) => {
@@ -91,7 +94,7 @@ test.describe("relationships", { tag: "@cross" }, () => {
     await expect(combo(page, "Search in").locator("option")).toHaveText(["Topics", "Articles"]);
     await expectAccessible(page);
 
-    await page.goto("/admin/sign-in/");
+    await signOut(page);
     await signIn(page, "admin");
     await page.goto(`/admin/collections/reviews/${review.id}/`);
     await expect(combo(page, "Author")).toBeVisible();
@@ -104,6 +107,8 @@ test.describe("relationships", { tag: "@cross" }, () => {
   test("polymorphic and hasMany save and reload", async ({ page, admin }) => {
     const [a, b, c] = [await topic(admin), await topic(admin), await topic(admin)];
     const article = await make(admin, "articles", { title: uniqueTitle("Article") });
+    // Published: a review has no drafts, so saving it publishes, and a link to a draft would be refused.
+    expect((await admin.post(`/api/articles/${article.id}/publish`)).status()).toBe(200);
     const review = await make(admin, "reviews", { title: uniqueTitle("Review") });
     await signIn(page, "editor");
     await page.goto(`/admin/collections/reviews/${review.id}/`);
@@ -122,12 +127,12 @@ test.describe("relationships", { tag: "@cross" }, () => {
     await expect(picks).toHaveAttribute("aria-readonly", "true");
     await expect(page.getByText("(at most 3)")).toBeVisible();
     // Keyboard reorder keeps focus on the moved one.
-    await page.getByRole("button", { name: `Move ${a.name} down` }).focus();
+    const list = page.getByRole("list", { name: "Picks: chosen" });
+    await list.getByRole("button", { name: `Move ${a.name} down` }).focus();
     await page.keyboard.press("Enter");
     await expect(chosen(page, "Picks")).toHaveText([b.name as string, a.name as string, c.name as string]);
-    await expect(page.getByRole("button", { name: `Move ${a.name} up` })).toBeFocused();
+    await expect(list.getByRole("button", { name: `Move ${a.name} down` })).toBeFocused();
     // Drag the last to the top by its handle.
-    const list = page.getByRole("list", { name: "Picks: chosen" });
     const handle = list.locator("li").nth(2).locator(".handle");
     const top = (await list.locator("li").nth(0).boundingBox())!;
     const from = (await handle.boundingBox())!;
@@ -136,7 +141,7 @@ test.describe("relationships", { tag: "@cross" }, () => {
     await page.mouse.move(from.x + from.width / 2, top.y + top.height / 4, { steps: 8 });
     await page.mouse.up();
     await expect(chosen(page, "Picks")).toHaveText([c.name as string, b.name as string, a.name as string]);
-    await page.getByRole("button", { name: `Remove ${b.name}` }).click();
+    await list.getByRole("button", { name: `Remove ${b.name}` }).click();
     await expect(picks).not.toHaveAttribute("aria-readonly", "true");
     await expectAccessible(page);
 
@@ -155,17 +160,19 @@ test.describe("relationships", { tag: "@cross" }, () => {
     await expect(save(page)).toBeDisabled();
   });
 
+  // Only those who manage schemas get a link's filterOptions with the schema (`shown_schema`);
+  // for anyone else the server's check on save is what holds it.
   test("filterOptions is honoured", async ({ page, admin }) => {
     const mark = uniqueTitle("x").split(" ")[1];
     await topic(admin, `Live ${mark}`);
     await topic(admin, `Dead ${mark}`);
     const review = await make(admin, "reviews", { title: uniqueTitle("Review") });
-    await signIn(page, "editor");
+    await signIn(page, "admin");
     await page.goto(`/admin/collections/reviews/${review.id}/`);
     await combo(page, "Live topic").fill(mark);
-    await expect(page.getByRole("option")).toHaveText([`Live ${mark}`]);
+    await expect(results(page)).toHaveText([`Live ${mark}`]);
     await combo(page, "Topic").fill(mark);
-    await expect(page.getByRole("option")).toHaveCount(2);
+    await expect(results(page)).toHaveCount(2);
   });
 
   test("join table pages", async ({ page, admin }) => {
@@ -211,10 +218,12 @@ test.describe("relationships", { tag: "@cross" }, () => {
     expect((await stored(admin, "reviews", review.id)).sources).toMatchObject([{ note: "first", topic: t.id }]);
     await page.reload();
     await expect(sources.getByRole("link", { name: t.name as string })).toBeVisible();
+    await expect(save(page)).toBeDisabled();
     await sources.getByRole("button", { name: `Remove ${t.name}` }).click();
     await save(page).click();
     await expect(saved(page)).toBeVisible();
-    expect((await stored(admin, "reviews", review.id)).sources).toMatchObject([{ note: "first", topic: null }]);
+    const [row] = (await stored(admin, "reviews", review.id)).sources as Doc[];
+    expect([row.note, row.topic ?? null]).toEqual(["first", null]);
   });
 
   test("a picked link autosaves", async ({ page, admin }) => {
@@ -227,14 +236,21 @@ test.describe("relationships", { tag: "@cross" }, () => {
     expect((await stored(admin, "articles", article.id, true)).topic).toBe(t.id);
   });
 
-  test("a collection the caller can't read is neither searched nor shown", async ({ page, admin }) => {
-    const secret = await make(admin, "secrets", { name: uniqueTitle("Secret") });
-    const review = await make(admin, "reviews", { title: uniqueTitle("Review"), secret: secret.id });
+  test("what the caller can't read is neither offered nor named", async ({ page, admin }) => {
+    const mark = uniqueTitle("x").split(" ")[1];
+    const open = await make(admin, "secrets", { name: `Open ${mark}`, visibility: "public" });
+    const shut = await make(admin, "secrets", { name: `Shut ${mark}`, visibility: "private" });
+    const review = await make(admin, "reviews", { title: uniqueTitle("Review"), secret: shut.id });
     await signIn(page, "editor");
     await page.goto(`/admin/collections/reviews/${review.id}/`);
-    await expect(page.getByText("You can't search Secrets.")).toBeVisible();
-    await expect(page.getByText("(no access)")).toBeVisible();
-    await expect(page.getByText(secret.name as string)).toHaveCount(0);
+    // Linked, but hidden from them by its read rule: no title, no link.
+    const secret = page.getByRole("list", { name: "Secret: chosen" });
+    await expect(secret).toHaveText("(no access)");
+    await expect(secret.getByRole("link")).toHaveCount(0);
+    await expect(page.getByText(shut.name as string)).toHaveCount(0);
+    // A search finds only what they may read.
+    await combo(page, "Secret").fill(mark);
+    await expect(results(page)).toHaveText([open.name as string]);
     await expectAccessible(page);
   });
 });

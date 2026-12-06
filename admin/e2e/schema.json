@@ -252,14 +252,17 @@
   {
     "slug": "secrets",
     "labels": { "singular": "Secret", "plural": "Secrets" },
-    "access": { "read": { "role": "admin" } },
-    "admin": { "useAsTitle": "name" },
-    "fields": [{ "name": "name", "type": "text", "required": true }]
+    "access": { "read": { "visibility": "public" } },
+    "admin": { "useAsTitle": "name", "group": "Tests" },
+    "fields": [
+      { "name": "name", "type": "text", "required": true },
+      { "name": "visibility", "type": "select", "options": ["public", "private"] }
+    ]
   },
   {
     "slug": "reviews",
     "labels": { "singular": "Review", "plural": "Reviews" },
-    "admin": { "useAsTitle": "title" },
+    "admin": { "useAsTitle": "title", "group": "Tests" },
     "fields": [
       { "name": "title", "type": "text", "required": true },
       { "name": "author", "type": "relationship", "relationTo": "users" },

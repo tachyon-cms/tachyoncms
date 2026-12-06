@@ -372,6 +372,7 @@
   }
 
   const target = $derived<Target>({ slug, id, global });
+  context.read = (query) => readDoc(target, drafts && can(slug, "readDrafts"), query);
 
   // Autosave (D15), where the collection asks for it.
   const interval = $derived.by(() => {

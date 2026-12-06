@@ -240,5 +240,17 @@
   "footer.copied": "Copied.",
   "footer.copyFailed": "Couldn't copy. Select the ID and copy it.",
   "footer.api": "API URL",
-  "save.failed": "Couldn't save: the server didn't answer. Nothing was saved; your changes are still here."
+  "save.failed": "Couldn't save: the server didn't answer. Nothing was saved; your changes are still here.",
+  "combobox.results_one": "{count} result",
+  "combobox.results_other": "{count} results",
+  "combobox.searching": "Searching…",
+  "combobox.failed": "Couldn't search: {detail}",
+  "relationship.chosen": "{label}: chosen",
+  "relationship.searchIn": "Search in",
+  "relationship.addNew": "Add new {label}",
+  "relationship.noAccess": "(no access)",
+  "join.title": "Title",
+  "join.page": "Page {page}",
+  "join.empty": "No {label} link here yet.",
+  "join.failed": "Couldn't load page {page}: {detail}"
 }

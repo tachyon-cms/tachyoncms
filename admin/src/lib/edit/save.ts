@@ -1,6 +1,7 @@
 import { goto } from "$app/navigation";
 import { request } from "#lib/api/client.ts";
 import { ApiError } from "#lib/api/errors.ts";
+import type { Query } from "#lib/api/where.ts";
 import type { Form } from "#lib/form/form.svelte.ts";
 import { docHref } from "#lib/nav.ts";
 import { heldRequest } from "#lib/session.svelte.ts";
@@ -154,9 +155,10 @@ export const getSchedule = (target: Target, signal?: AbortSignal): Promise<Sched
 export const diffOf = (target: Target, signal?: AbortSignal): Promise<Diff> =>
   request<Diff>("GET", `${pathOf(target)}/diff`, { query: { from: "published", to: "draft" }, signal });
 
-/** The document as stored now, as the edit screen reads it: after a stale answer (D15). */
-export const readDoc = (target: Target, draft: boolean): Promise<Obj> =>
-  request<Obj>("GET", pathOf(target), { query: { depth: 1, draft: draft || undefined } });
+/** The document as stored now, as the edit screen reads it: after a stale answer (D15), or in
+ * the shape `query` asks for (a join's next page). */
+export const readDoc = (target: Target, draft: boolean, query: Query = { depth: 1 }): Promise<Obj> =>
+  request<Obj>("GET", pathOf(target), { query: { ...query, draft: draft || undefined } });
 
 /** A new document's first autosave (D15): posted as a draft, and what S5 says the caller may
  * do with it now that it's stored. The screen stays; the caller moves the address. */
