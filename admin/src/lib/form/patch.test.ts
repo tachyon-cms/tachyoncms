@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "vitest";
 import type { Field } from "#lib/session.svelte.ts";
+import permalink from "#lib/edit/fixtures/permalink.json";
 import { canonicalJson, hooks } from "./canonical.ts";
 import { buildPatch } from "./patch.ts";
 
@@ -202,4 +203,22 @@ test("a field in a row the caller may not write is left out of each row, at any 
   expect(buildPatch(fields, {}, now, may)).toStrictEqual({
     items: [{ label: "l", seo: { a: "1" }, layout: [{ id: "k", blockType: "cta", text: "t" }] }],
   });
+});
+
+test("an upload's server-set built-ins are never sent, as the schema list marks them", () => {
+  const upload = permalink.find((f) => "dataOnly" in f && Array.isArray(f.dataOnly)) as unknown as { fields: Field[]; dataOnly: Field[] };
+  const changed = (f: Field): unknown =>
+    f.type === "group"
+      ? Object.fromEntries((f.fields ?? []).map((g) => [g.name, changed(g)]))
+      : f.type === "number"
+        ? 7
+        : f.type === "boolean" || f.type === "checkbox"
+          ? true
+          : "changed";
+  const now = Object.fromEntries(upload.dataOnly.map((f) => [f.name, changed(f)]));
+  const sent = Object.keys(buildPatch([...upload.fields, ...upload.dataOnly], {}, now));
+  for (const k of ["filename", "mimeType", "filesize", "width", "height", "sizes", "blurhash", "sha256", "storedSha256", "hashSkipped", "url", "thumbnailURL"])
+    expect(sent).not.toContain(k);
+  // What the caller may set still goes.
+  expect(sent).toContain("focalX");
 });

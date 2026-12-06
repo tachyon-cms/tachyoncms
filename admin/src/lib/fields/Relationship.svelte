@@ -9,6 +9,8 @@
   import { can, errorText } from "#lib/session.svelte.ts";
   import Combobox, { type Option } from "#lib/ui/Combobox.svelte";
   import Icon from "#lib/ui/icons/Icon.svelte";
+  import LibraryDialog from "#lib/media/LibraryDialog.svelte";
+  import { uploadOf } from "#lib/media/upload.ts";
   import Field from "./Field.svelte";
   import { formContext, type FieldProps } from "./props.ts";
   import { type Link, linksOf, linkTitle, schemaOf, searchable, searchableTitle, searchQuery, targetsOf, valueOf } from "./relationship.ts";
@@ -16,6 +18,7 @@
   // A link to other documents (D14a): the chosen ones, each opening its edit screen, and a
   // combobox that searches the target by its title. Several targets: a collection first.
   // `hasMany`: an ordered list, moved by buttons or by its handle, up to `maxRows`.
+  // An upload field is one to an upload collection, with thumbnails and the library.
   let { field, value = $bindable(), readOnly, errors, compact }: FieldProps = $props();
   const form = formContext();
   const label = $derived(fieldLabel(field));
@@ -46,6 +49,16 @@
         : undefined,
   );
   const title = (l: Link) => linkTitle(form.links, l);
+  const isUpload = $derived(field.type === "upload");
+  // `displayPreview`: the field's own, else its collection's.
+  const thumb = (l: Link) => {
+    const show = (field.displayPreview as boolean | undefined) ?? uploadOf(schemaOf(l.relationTo) ?? { slug: "", fields: [] })?.displayPreview;
+    return isUpload && show ? form.links.get(`${l.relationTo}:${l.id}`)?.thumbnail : undefined;
+  };
+  // Thumbnails of what the search found, kept for the one picked; never drawn, so not reactive.
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const thumbs = new Map<string, string>();
+  let library = $state(false);
 
   // Each link's key, beside the list as Rows keeps them, so focus and drag follow a link that moves.
   const keys: number[] = [];
@@ -99,7 +112,8 @@
   function pick(o: Option) {
     if (full) return;
     const link = { relationTo: target, id: o.value };
-    form.links.set(`${target}:${o.value}`, { title: o.label });
+    const thumbnail = thumbs.get(o.value);
+    form.links.set(`${target}:${o.value}`, thumbnail ? { title: o.label, thumbnail } : { title: o.label });
     if (many) write([...chosen, link], [...keyed, next++]);
     else write([link], [next++]);
   }
@@ -112,10 +126,14 @@
     } catch (e) {
       throw new Error(errorText(e).text, { cause: e });
     }
+    for (const d of found.docs) if (typeof d.thumbnailURL === "string") thumbs.set(d.id, d.thumbnailURL);
+    return found.docs.filter((d) => !chosen.some((l) => l.relationTo === slug && l.id === d.id)).map((d) => ({ value: d.id, label: docTitle(slug, d) }));
+  }
+
+  /** How a document of `slug` is named, wherever it was found: a profile by its name, else by its title. */
+  function docTitle(slug: string, d: { id: string } & Record<string, unknown>): string {
     const schema = schemaOf(slug);
-    const named = (d: { id: string } & Record<string, unknown>) =>
-      slug === "users" ? (typeof d.name === "string" && d.name.trim() ? d.name : t("fields.aUser")) : schema ? titleOf(schema, d) : d.id;
-    return found.docs.filter((d) => !chosen.some((l) => l.relationTo === slug && l.id === d.id)).map((d) => ({ value: d.id, label: named(d) }));
+    return slug === "users" ? (typeof d.name === "string" && d.name.trim() ? d.name : t("fields.aUser")) : schema ? titleOf(schema, d) : d.id;
   }
 
   // Dragging by the handle: `to` is where the link would land, as the buttons count.
@@ -144,6 +162,8 @@
 </script>
 
 {#snippet named(l: Link)}
+  {@const src = thumb(l)}
+  {#if src}<img class="thumb" {src} alt="" />{/if}
   {#if form.links.has(`${l.relationTo}:${l.id}`)}
     <a href={docHref(l.relationTo, l.id)}>{title(l)}</a>
   {:else}
@@ -221,7 +241,24 @@
               onpick={pick}
             />
           {/key}
+          {#if isUpload && !full}
+            <button type="button" class="library" onclick={() => (library = true)}>{t("media.library")}</button>
+          {/if}
         </div>
+        {#if library}
+          <LibraryDialog
+            schema={schemaOf(target) ?? { slug: target, fields: [] }}
+            {field}
+            chosen={chosen.filter((l) => l.relationTo === target).map((l) => l.id)}
+            {many}
+            onpick={(d) => {
+              thumbs.set(d.id, typeof d.thumbnailURL === "string" ? d.thumbnailURL : "");
+              pick({ value: d.id, label: docTitle(target, d) });
+              if (full) library = false;
+            }}
+            onclose={() => (library = false)}
+          />
+        {/if}
         {#if !full && target !== "users" && can(target, "create")}
           <a class="add" href={docHref(target, "new")} target="_blank" rel="noopener noreferrer"
             ><Icon name="plus" />{t("relationship.addNew", { label: names(target).singular })}<span class="vh">{t("fields.newTab")}</span></a
@@ -288,6 +325,19 @@
   .handle :global(svg) {
     stroke-width: 3;
   }
+  .thumb {
+    flex: none;
+    width: 2rem;
+    height: 2rem;
+    margin-right: 0.375rem;
+    border-radius: 4px;
+    border: 1px solid var(--c-line);
+    object-fit: cover;
+    vertical-align: middle;
+  }
+  .library {
+    flex: none;
+  }
   .name {
     flex: 1;
     min-width: 0;
@@ -342,10 +392,6 @@
     flex: none;
     width: auto;
     max-width: 40%;
-  }
-  /* Offered while the field is in use, so a form of links doesn't repeat it under each one. */
-  .rel:not(:focus-within) .add {
-    display: none;
   }
   .add {
     display: inline-flex;

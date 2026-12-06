@@ -1,0 +1,181 @@
+<script lang="ts">
+  import { t } from "#lib/i18n/t.ts";
+  import { docHref } from "#lib/nav.ts";
+  import type { Schema } from "#lib/session.svelte.ts";
+  import Icon from "#lib/ui/icons/Icon.svelte";
+  import { processing, uploadOf } from "./upload.ts";
+
+  type Doc = { id: string } & Record<string, unknown>;
+  type Folder = { id: string; name: string; count?: number };
+
+  // The library's grid (D18): folders as tiles first, then each file as its thumbnail, or
+  // its type where there's none, named by its filename.
+  let {
+    schema,
+    label,
+    docs,
+    folders,
+    folderHref,
+    more = 0,
+    loadingMore = false,
+    onmore,
+    mayTrash = false,
+    busy = false,
+    ontrash,
+  }: {
+    schema: Schema;
+    label: string;
+    docs: Doc[];
+    folders: Folder[];
+    folderHref: (id: string) => string;
+    /** Folders not shown yet. */
+    more?: number;
+    loadingMore?: boolean;
+    onmore?: () => void;
+    mayTrash?: boolean;
+    busy?: boolean;
+    ontrash?: (doc: Doc) => void;
+  } = $props();
+
+  const upload = $derived(uploadOf(schema) ?? {});
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  // What a file without a thumbnail shows: its extension, else its type's second half.
+  const kind = (d: Doc) => (/\.([a-z0-9]{1,5})$/i.exec(str(d.filename))?.[1] ?? str(d.mimeType).split("/")[1] ?? "").toUpperCase() || "FILE";
+</script>
+
+<ul class="grid" aria-label={label}>
+  {#each folders as f (f.id)}
+    <li class="tile folder">
+      <!-- Same address with a folder: SvelteKit keeps the page, so `resolve` adds nothing. -->
+      <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
+      <a href={folderHref(f.id)} data-sveltekit-reset="false">
+        <span class="preview"><Icon name="folder" /></span>
+        <span class="name">{f.name}</span>
+      </a>
+      <span class="meta">{f.count === undefined ? "…" : t("list.items", { count: f.count })}</span>
+    </li>
+  {/each}
+  {#if more > 0}
+    <li class="tile more">
+      <button type="button" class="link" disabled={loadingMore} onclick={onmore}>{t("list.folders.more", { count: more })}</button>
+    </li>
+  {/if}
+  {#each docs as d (d.id)}
+    {@const name = str(d.filename) || d.id}
+    {@const thumb = str(d.thumbnailURL)}
+    <li class="tile">
+      <a href={docHref(schema.slug, d.id)}>
+        <span class="preview">
+          {#if thumb}
+            <img src={thumb} alt={str(d.alt)} loading="lazy" />
+          {:else}
+            <span class="type">{kind(d)}</span>
+          {/if}
+        </span>
+        <span class="name">{name}</span>
+        {#if processing(d, upload)}<span class="meta">{t("media.processing")}</span>{/if}
+      </a>
+      {#if mayTrash}
+        <button type="button" class="link trash" disabled={busy} onclick={() => ontrash?.(d)}>
+          {t("list.trash")}<span class="vh"> {name}</span>
+        </button>
+      {/if}
+    </li>
+  {/each}
+</ul>
+
+<style>
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+    gap: 1rem;
+    margin: 0 0 1rem;
+    padding: 0;
+    list-style: none;
+  }
+  .tile {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    border: 1px solid var(--c-line);
+    border-radius: 8px;
+    background: var(--c-surface);
+    overflow: hidden;
+  }
+  .tile:has(a:hover) {
+    border-color: var(--c-border);
+  }
+  .tile a {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    color: var(--c-text);
+    text-decoration: none;
+  }
+  .tile a:focus-visible {
+    outline-offset: -2px;
+  }
+  .preview {
+    display: grid;
+    place-items: center;
+    aspect-ratio: 1;
+    background: var(--c-bg);
+    border-bottom: 1px solid var(--c-line);
+    color: var(--c-muted);
+  }
+  .preview img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .folder .preview :global(svg) {
+    width: 3rem;
+    height: 3rem;
+    stroke-width: 1.5;
+  }
+  /* A file with no picture shows its type, set large, as the picture. */
+  .type {
+    font-size: 1.75rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--c-muted);
+  }
+  .name {
+    padding: 0.5rem 0.75rem 0;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .meta {
+    padding: 0.125rem 0.75rem 0;
+    color: var(--c-muted);
+    font-size: 0.875rem;
+  }
+  .tile > a {
+    padding-bottom: 0.5rem;
+  }
+  .tile > a + .meta {
+    margin-top: -0.375rem;
+    padding-bottom: 0.5rem;
+  }
+  .link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 1.5rem;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--c-accent);
+    text-decoration: underline;
+  }
+  .trash {
+    align-self: flex-start;
+    margin: 0 0.75rem 0.5rem;
+    color: var(--c-danger);
+    font-size: 0.875rem;
+  }
+  .more {
+    display: grid;
+    place-items: center;
+    padding: 1rem;
+  }
+</style>

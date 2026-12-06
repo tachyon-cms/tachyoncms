@@ -40,6 +40,8 @@ test.describe("relationships", { tag: "@cross" }, () => {
     await signIn(page, "admin");
     await page.goto("/admin/collections/reviews/new/");
     await page.getByLabel(/^Title/).fill(title);
+    // "Add new" is always there, not only once the field has focus, so nothing below it moves.
+    await expect(page.locator('[data-path="topic"]').getByRole("link", { name: /^Add new Topic/ })).toBeVisible();
 
     // Mouse.
     await pick(page, combo(page, "Topic"), a.name as string, a.name as string);
@@ -95,6 +97,8 @@ test.describe("relationships", { tag: "@cross" }, () => {
     await expectAccessible(page);
 
     await signOut(page);
+    // The app's own move to sign-in first, or the next page load races it and is aborted.
+    await expect(page).toHaveURL(/\/admin\/sign-in\/$/);
     await signIn(page, "admin");
     await page.goto(`/admin/collections/reviews/${review.id}/`);
     await expect(combo(page, "Author")).toBeVisible();

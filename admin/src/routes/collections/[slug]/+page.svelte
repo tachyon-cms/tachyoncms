@@ -10,6 +10,9 @@
   import Folders from "#lib/list/Folders.svelte";
   import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
   import { foldersOn, forSchema, searches, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
+  import Library from "#lib/media/Library.svelte";
+  import { processing, uploadOf } from "#lib/media/upload.ts";
+  import Uploads from "#lib/media/Uploads.svelte";
   import { docHref, listHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
@@ -31,6 +34,7 @@
     id: t("list.column.id"),
     createdAt: t("list.column.createdAt"),
     updatedAt: t("list.column.updatedAt"),
+    filename: t("list.column.filename"),
     status: t("list.column.status"),
   };
   const tabNames: Record<string, string> = {
@@ -71,6 +75,50 @@
   const browsing = $derived(!!schema && foldersOn(schema, readable));
   // A folder is a document of `folders`, and filing into it changes this collection's.
   const mayFolder = $derived(can(FOLDERS, "create") && can(slug, "update"));
+
+  // An upload collection opens as the media library (D18): a grid by default, or the list.
+  const upload = $derived(schema && uploadOf(schema));
+  const viewKey = $derived(`tachyon.media.view.${slug}`);
+  let view = $state<"grid" | "list">("grid");
+  // Remembered per collection, as a convenience only: storage can be off or full.
+  $effect(() => {
+    try {
+      view = localStorage.getItem(viewKey) === "list" ? "list" : "grid";
+    } catch {
+      view = "grid";
+    }
+  });
+  function show(v: "grid" | "list") {
+    view = v;
+    try {
+      localStorage.setItem(viewKey, v);
+    } catch {
+      // Not remembered, then.
+    }
+  }
+  let uploader = $state<Uploads>();
+  // New files go into the folder being viewed, when the caller may file them.
+  const uploadFolder = $derived(browsing && list.folder && fieldAccess(slug, "folder").create ? list.folder : undefined);
+  // Inside a folder they can't file into, files land at the top: the zone says so.
+  const uploadNote = $derived(
+    browsing && list.folder && !uploadFolder ? t("media.notHere", { label: t("list.folders.all", { label: inline }) }) : undefined,
+  );
+  // Re-reads while a file's sizes are still being made, a few times, so its thumbnail
+  // arrives without a reload; the size job usually beats the `?wait=true` answer anyway.
+  let polls = $state(0);
+  // Another page, search or folder starts the count again.
+  $effect(() => {
+    void `${slug}${page.url.search}`;
+    polls = 0;
+  });
+  $effect(() => {
+    if (!upload || !rows?.docs.some((d) => processing(d, upload)) || polls >= 15) return;
+    const timer = setTimeout(() => {
+      polls++;
+      changed++;
+    }, 2000);
+    return () => clearTimeout(timer);
+  });
 
   // A search or a filter looks in every folder, so no folder rows show with one.
   const searching = $derived(!!schema && searches(schema, list, readable));
@@ -281,11 +329,32 @@
   {:else}
     <div class="head">
       <h1 tabindex="-1" bind:this={heading}>{label.plural}</h1>
-      {#if mayCreate}
+      {#if mayCreate && upload}
+        <button type="button" onclick={() => uploader?.open()}>{t("media.upload")}</button>
+      {:else if mayCreate}
         <a class="button" href={docHref(slug, "new")}>{t("dashboard.addNew")}</a>
+      {/if}
+      {#if upload}
+        <div class="views" role="group" aria-label={t("media.view")}>
+          <button type="button" aria-pressed={view === "grid"} onclick={() => show("grid")}>{t("media.grid")}</button>
+          <button type="button" aria-pressed={view === "list"} onclick={() => show("list")}>{t("media.list")}</button>
+        </div>
       {/if}
     </div>
     {#if schema.admin?.description}<p class="description">{schema.admin.description}</p>{/if}
+
+    {#if upload && mayCreate}
+      <Uploads
+        bind:this={uploader}
+        {schema}
+        folder={uploadFolder}
+        note={uploadNote}
+        onuploaded={() => {
+          polls = 0;
+          changed++;
+        }}
+      />
+    {/if}
 
     <div class="bar">
       {#if readDrafts}
@@ -357,11 +426,32 @@
           <a class="button" data-sveltekit-reset="false" href={go({ search: "", where: undefined, status: undefined, page: 1 })}>{t("list.clear")}</a>
         {:else}
           <p>{list.folder ? t("list.folders.empty") : t("list.empty", { label: inline })}</p>
-          {#if mayCreate}
+          {#if mayCreate && !upload}
             <a class="button" href={docHref(slug, "new")}>{t("dashboard.addNew")}</a>
           {/if}
         {/if}
       </div>
+    {:else if rows && subsReady && upload && view === "grid"}
+      <Library
+        {schema}
+        label={label.plural}
+        docs={rows.docs}
+        folders={shown}
+        folderHref={(f) => go({ folder: f, page: 1 })}
+        more={moreFolders}
+        {loadingMore}
+        onmore={moreOfThem}
+        {mayTrash}
+        {busy}
+        ontrash={trash}
+      />
+      <Pager
+        total={rows.totalDocs}
+        page={list.page}
+        limit={list.limit ?? sizes.defaultLimit}
+        limits={sizes.limits}
+        href={(p, l) => go({ page: p, limit: l === sizes.defaultLimit ? undefined : l })}
+      />
     {:else if rows && subsReady}
       <Table
         label={label.plural}
@@ -398,6 +488,8 @@
                   <a class="name" href={docHref(slug, doc.id)}>
                     {#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}
                   </a>
+                  <!-- Beside the link, so it isn't part of the file's name. -->
+                  {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
                   <div class="actions">
                     <a href={docHref(slug, doc.id)}>{t("list.edit")}</a>
                     {#if mayTrash}
@@ -440,6 +532,25 @@
     margin: 0;
     font-size: 1.5rem;
     overflow-wrap: anywhere;
+  }
+  .views {
+    display: inline-flex;
+    margin-left: auto;
+  }
+  .views button {
+    border-radius: 0;
+  }
+  .views button:first-child {
+    border-radius: 4px 0 0 4px;
+  }
+  .views button:last-child {
+    margin-left: -1px;
+    border-radius: 0 4px 4px 0;
+  }
+  .views button[aria-pressed="true"] {
+    background: var(--c-text);
+    border-color: var(--c-text);
+    color: var(--c-surface);
   }
   .button {
     display: inline-flex;
@@ -507,6 +618,11 @@
   .title {
     min-width: 12rem;
     overflow-wrap: anywhere;
+  }
+  .processing {
+    margin-left: 0.5rem;
+    color: var(--c-muted);
+    font-size: 0.875rem;
   }
   .name,
   .folder {

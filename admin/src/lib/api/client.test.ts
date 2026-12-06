@@ -97,6 +97,10 @@ class FakeXhr {
   onabort?: () => void;
   sent = false;
   opened: string[] = [];
+  sentHeaders: Record<string, string> = {};
+  setRequestHeader(name: string, value: string) {
+    this.sentHeaders[name.toLowerCase()] = value;
+  }
   constructor() {
     FakeXhr.last = this;
   }
@@ -156,4 +160,17 @@ test("an upload aborted before it starts rejects without sending", async () => {
     name: "AbortError",
   });
   expect(FakeXhr.last).toBeUndefined();
+});
+
+test("upload can PATCH with headers, as replacing a file does", async () => {
+  vi.stubGlobal("XMLHttpRequest", FakeXhr);
+  const done = api.upload("/api/media/m1?wait=true", new FormData(), () => {}, undefined, {
+    method: "PATCH",
+    headers: { "tachyon-if-updated-at": "2026-12-05T10:00:00.000Z" },
+  });
+  const xhr = FakeXhr.last!;
+  expect(xhr.opened).toEqual(["PATCH", "/api/media/m1?wait=true"]);
+  expect(xhr.sentHeaders).toEqual({ "tachyon-if-updated-at": "2026-12-05T10:00:00.000Z" });
+  xhr.answer(200, '{"id":"m1"}', { "content-type": "application/json" });
+  expect(await done).toEqual({ id: "m1" });
 });
