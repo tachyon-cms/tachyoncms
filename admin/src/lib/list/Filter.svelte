@@ -11,7 +11,7 @@
   import { titleOf } from "#lib/schema/title.ts";
   import type { Field } from "#lib/session.svelte.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
-  import { describe, editorField, fromEditor, MAX_FILTERS, operatorLabel, operatorsFor, problem, toEditor, type Operator, type Row } from "./filters.ts";
+  import { describe, editorField, fromEditor, MAX_FILTERS, MAX_PICKS, operatorLabel, operatorsFor, overPicks, problem, toEditor, type Operator, type Row } from "./filters.ts";
 
   // The Filter button, the applied filters as chips, and the builder it opens (D11): one row
   // per condition, all of them ANDed, each value in the field's own editor.
@@ -149,6 +149,8 @@
       const f = fieldOf(d.field);
       d.error = f ? (invalid.get(path(d))?.message ?? problem(d, f) ?? undefined) : undefined;
     }
+    const over = overPicks(drafts);
+    if (over >= 0) drafts[over].error ??= t("filters.tooMany", { count: MAX_PICKS });
     const wrong = drafts.find((d) => d.error);
     if (wrong) {
       await tick();
@@ -211,12 +213,15 @@
   </div>
 
   {#if open}
-    <!-- Escape closes the builder from any control in it, as a disclosure's panel does. -->
+    <!-- Escape closes the builder from any control in it, as a disclosure's panel does. The
+         rows are checked here, not by the browser: WebKit can call a refilled time input
+         invalid and then silently refuse the submit. -->
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <form
       id="{id}-builder"
       class="builder"
       aria-label={t("filters.heading")}
+      novalidate
       bind:this={builder}
       onsubmit={submit}
       onkeydown={(e) => {

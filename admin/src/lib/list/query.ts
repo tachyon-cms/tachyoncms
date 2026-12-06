@@ -2,7 +2,7 @@ import type { Query, Where } from "#lib/api/where.ts";
 import { titleField } from "#lib/schema/title.ts";
 import type { Schema } from "#lib/session.svelte.ts";
 import { columnsFor, fieldOf, sortable } from "./columns.ts";
-import { filterableFields, fromWhere, toWhere } from "./filters.ts";
+import { filterableFields, forServer, fromWhere, toWhere } from "./filters.ts";
 import { folderWhere } from "./folders.ts";
 
 export const STATUSES = ["published", "draft", "scheduled"] as const;
@@ -139,10 +139,9 @@ export function listQuery(
   const parts: Where[] = [];
   const fields = searchFields(schema).filter(readable);
   if (state.search && fields.length) parts.push({ or: fields.map((f) => ({ [f]: { like: state.search } })) });
-  if (state.where) {
-    const w = state.where as { and?: Where[] };
-    parts.push(...(Object.keys(w).length === 1 && w.and ? w.and : [state.where]));
-  }
+  const filters = filterableFields(schema, readable);
+  const sent = toWhere(forServer(fromWhere(state.where, filters).rows, filters)) as { and?: Where[] } | undefined;
+  if (sent?.and) parts.push(...sent.and);
   if (state.status) parts.push({ _status: { equals: state.status } });
   if (foldersOn(schema, readable) && !searches(schema, state, readable)) parts.push(folderWhere(state.folder ?? null));
   const title = titleField(schema);

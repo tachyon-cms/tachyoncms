@@ -15,6 +15,9 @@ export type Row = { field: string; op: Operator; value?: unknown };
 
 /** As many as a list takes; the server allows 50 conditions with the search's. */
 export const MAX_FILTERS = 20;
+/** Picks across every "is one of": 100 ids keep the API's address under the 8 KB many
+ * proxies allow. */
+export const MAX_PICKS = 100;
 
 const TEXT = ["text", "textarea", "email", "url", "code", "slug"];
 const KINDS = [...TEXT, "number", "date", "boolean", "checkbox", "select", "radio", "relationship", "upload"];
@@ -85,9 +88,33 @@ export function fromWhere(where: Where | undefined, fields: Field[]): { rows: Ro
   const rows: Row[] = [];
   for (const part of parts.slice(0, MAX_FILTERS)) {
     const row = rowOf(part, fields);
-    if (row) rows.push(row);
+    if (row && overPicks([...rows, row]) < 0) rows.push(row);
   }
   return { rows, dropped: parts.length - rows.length };
+}
+
+/** The first row whose picks take every "is one of" together past `MAX_PICKS`, or -1. */
+export function overPicks(rows: Row[]): number {
+  let total = 0;
+  return rows.findIndex((r) => r.op === "in" && Array.isArray(r.value) && (total += r.value.length) > MAX_PICKS);
+}
+
+/** `rows` as the server is asked them. "After" a day picked without a time (local midnight)
+ * means from the next day, as it does on a date alone; the address keeps the day picked. */
+export function forServer(rows: Row[], fields: Field[]): Row[] {
+  return rows.map((r) => {
+    const f = fields.find((x) => x.name === r.field);
+    if (r.op !== "gt" || f?.type !== "date" || f.dateOnly || typeof r.value !== "string") return r;
+    const d = new Date(r.value);
+    if (d.getHours() || d.getMinutes() || d.getSeconds() || d.getMilliseconds()) return r;
+    return { ...r, value: new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).toISOString() };
+  });
+}
+
+/** The field a refused filter names: the server's message starts with the parameter, such as
+ * `where[and][1][views][gt]: unknown field`. */
+export function refusedField(detail: string): string | undefined {
+  return /^where(?:\[(?:and|or)\]\[\d+\])*\[([^\]]+)\]\[[a-z_]+\]:/.exec(detail)?.[1];
 }
 
 function rowOf(part: unknown, fields: Field[]): Row | null {

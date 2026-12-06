@@ -10,7 +10,7 @@
   import { t } from "#lib/i18n/t.ts";
   import Cell from "#lib/list/Cell.svelte";
   import Filter from "#lib/list/Filter.svelte";
-  import { describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
+  import { describe, filterableFields, fromWhere, refusedField, toWhere, type Row } from "#lib/list/filters.ts";
   import { BUILT_INS, columnsFor, fieldOf, sortable } from "#lib/list/columns.ts";
   import Folders from "#lib/list/Folders.svelte";
   import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
@@ -214,7 +214,7 @@
     if (!schema) return;
     const ctl = new AbortController();
     const query = listQuery(schema, list, readDrafts, readable);
-    const [at, from, filters] = [list.page, slug, !!list.where];
+    const [at, from, filters] = [list.page, slug, applied];
     error = undefined;
     request<Answer>("GET", `/api/${slug}`, { query, signal: ctl.signal })
       .then((a) => {
@@ -228,9 +228,13 @@
         if (!a.docs.length && last && at > last) void goto(go({ page: last }), { replaceState: true });
       })
       .catch((e: unknown) => {
-        // The server refused the filters (a field changed since the schema was read, say):
-        // the list goes on without them, and says so.
-        if (filters && e instanceof ApiError && e.status === 400) dropFilters({ where: undefined, page: 1 });
+        // The server refused a filter (a field changed since the schema was read, say): the
+        // list goes on without it, or without them all when the refusal doesn't name one.
+        if (filters.length && e instanceof ApiError && e.status === 400 && e.detail.startsWith("where")) {
+          const field = refusedField(e.detail);
+          const left = field && filters.some((r) => r.field === field) ? filters.filter((r) => r.field !== field) : [];
+          dropFilters({ where: toWhere(left), page: 1 });
+        }
         else fail(e);
       });
     return () => ctl.abort();

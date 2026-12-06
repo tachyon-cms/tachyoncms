@@ -119,6 +119,7 @@
   "filters.max": "That’s as many filters as a list takes ({count}).",
   "filters.needValue": "is needed.",
   "filters.comma": "can’t hold a comma.",
+  "filters.tooMany": "takes {count} picks at most across all filters.",
   "filters.op.equals": "is",
   "filters.op.not_equals": "is not",
   "filters.op.like": "contains",
