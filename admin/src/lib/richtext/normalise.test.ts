@@ -60,6 +60,24 @@ describe("normalise", () => {
     expect(out.content?.[0].content?.[0].marks?.[0].attrs).toEqual({ doc: { relationTo: "posts", value: "p1" } });
   });
 
+  test("a link with neither href nor doc gets no href key", () => {
+    const out = normalise({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "x", marks: [{ type: "link", attrs: { href: null, doc: null } }] }] }],
+    });
+    expect(out.content?.[0].content?.[0].marks?.[0].attrs).not.toHaveProperty("href");
+  });
+
+  test.each([
+    ["an unknown node type", { type: "doc", content: [{ type: "image", attrs: { src: "/a.png" } }] }, /node type "image"/],
+    ["an unknown mark type", { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "x", marks: [{ type: "highlight" }] }] }] }, /mark type "highlight"/],
+    ["an extra node key", { type: "doc", content: [{ type: "paragraph", extra: 1 }] }, /key "extra" on "paragraph"/],
+    ["text on a paragraph", { type: "doc", content: [{ type: "paragraph", text: "x" }] }, /key "text" on "paragraph"/],
+    ["content in a leaf", { type: "doc", content: [{ type: "horizontalRule", content: [] }] }, /key "content" on "horizontalRule"/],
+  ])("throws on %s", (_, doc, message) => {
+    expect(() => normalise(doc as JSONContent)).toThrow(message);
+  });
+
   test("leaves its input as it was", () => {
     const input: JSONContent = { type: "doc", content: [{ type: "orderedList", attrs: { start: 1, type: "a" }, content: [] }] };
     const copy = structuredClone(input);
@@ -92,6 +110,12 @@ describe("canonical", () => {
       ],
     };
     expect(canonical(doc)).toEqual(doc);
+  });
+
+  test("orders marks as the server's reader does", () => {
+    const names = ["superscript", "subscript", "code", "link", "strike", "underline", "italic", "bold"];
+    const doc = { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "x", marks: names.map((type) => ({ type })) }] }] };
+    expect(canonical(doc).content?.[0].content?.[0].marks?.map((m) => m.type)).toEqual([...names].reverse());
   });
 
   test("merges adjacent text only when its marks match", () => {

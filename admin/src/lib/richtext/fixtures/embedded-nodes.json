@@ -235,5 +235,72 @@
         ]
       }
     ]
+  },
+  "edited": {
+    "output": {
+      "type": "doc",
+      "content": [
+        {
+          "type": "block",
+          "attrs": {
+            "blockType": "cta",
+            "id": null,
+            "fields": {
+              "label": "New"
+            }
+          }
+        },
+        {
+          "type": "paragraph",
+          "content": [
+            {
+              "type": "text",
+              "text": "x",
+              "marks": [
+                {
+                  "type": "link",
+                  "attrs": {
+                    "href": "/x",
+                    "doc": null,
+                    "newTab": null
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "type": "doc",
+      "content": [
+        {
+          "type": "block",
+          "attrs": {
+            "blockType": "cta",
+            "fields": {
+              "label": "New"
+            }
+          }
+        },
+        {
+          "type": "paragraph",
+          "content": [
+            {
+              "type": "text",
+              "text": "x",
+              "marks": [
+                {
+                  "type": "link",
+                  "attrs": {
+                    "href": "/x"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
   }
 }

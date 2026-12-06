@@ -26,14 +26,15 @@ fn admin_richtext_fixtures_validate() {
             continue;
         }
         let fixture = read(&path);
-        for (key, value) in [
+        let mut values = vec![
             ("stored", &fixture["stored"]),
             ("canonical", &fixture["canonical"]),
-            ("edited.expected", &fixture["edited"]["expected"]),
-        ] {
-            if value.is_null() && key == "edited.expected" {
-                continue;
-            }
+        ];
+        // `edited` is optional; once there, its `expected` must be too, or a typo goes unchecked.
+        if let Some(edited) = fixture.get("edited") {
+            values.push(("edited.expected", &edited["expected"]));
+        }
+        for (key, value) in values {
             assert_eq!(
                 validate(value, &field.kind, "body"),
                 Ok(()),

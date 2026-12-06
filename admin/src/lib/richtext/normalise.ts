@@ -34,11 +34,55 @@ function kept(attrs: Attrs | undefined, drop: (k: string, v: unknown) => boolean
 
 /** The server's link: `href` or `doc`, never both, and `newTab`. */
 function link(attrs: Attrs = {}): Attrs {
-  const target = attrs.doc != null ? { doc: attrs.doc } : { href: attrs.href };
+  const target = attrs.doc != null ? { doc: attrs.doc } : attrs.href != null ? { href: attrs.href } : {};
   return attrs.newTab != null ? { ...target, newTab: attrs.newTab } : target;
 }
 
+/** Every node type the server takes (`node_spec`), and whether it holds `content`. */
+const NODES: Record<string, boolean> = {
+  doc: true,
+  paragraph: true,
+  text: false,
+  heading: true,
+  bulletList: true,
+  orderedList: true,
+  listItem: true,
+  taskList: true,
+  taskItem: true,
+  blockquote: true,
+  horizontalRule: false,
+  hardBreak: false,
+  codeBlock: true,
+  table: true,
+  tableRow: true,
+  tableCell: true,
+  tableHeader: true,
+  relationship: false,
+  block: false,
+  upload: false,
+};
+
+/** The server's marks, in the order its reader nests them (`normal.rs` `ORDER`, R37), so text
+ * saved here and text saved from Markdown come out the same. */
+const MARKS = ["bold", "italic", "underline", "strike", "link", "code", "subscript", "superscript"];
+
+/** Whether `key` may sit on a node of type `type`. `marks` may: TipTap leaves them on a hard
+ * break, and `strip` drops them there. */
+const ownKey = (type: string, key: string) =>
+  key === "type" || key === "attrs" || key === "marks" || (key === "content" ? NODES[type] : key === "text" && type === "text");
+
+// The editor's schema can't make any of these, so one here is a bug: fail before it's sent.
+function check(node: JSONContent) {
+  const type = node.type ?? "";
+  if (!Object.hasOwn(NODES, type)) throw new Error(`rich text: unknown node type "${type}"`);
+  const extra = Object.keys(node).find((k) => !ownKey(type, k));
+  if (extra) throw new Error(`rich text: unknown key "${extra}" on "${type}"`);
+  const mark = node.marks?.find((m) => !MARKS.includes(m.type));
+  if (mark) throw new Error(`rich text: unknown mark type "${mark.type}"`);
+}
+
 function strip(node: JSONContent): JSONContent {
+  check(node);
   const { attrs, marks, content, ...out } = node;
   const allowed = ATTRS[node.type ?? ""] ?? [];
   const a = kept(attrs, (k, v) => v == null || !allowed.includes(k));
@@ -62,12 +106,12 @@ export function normalise(json: JSONContent, field: Field = { type: "richText" }
   return richTextToWritable(field, strip(forEditor(json)), cache) as StoredDoc;
 }
 
-const byType = (a: JSONContent, b: JSONContent) => (a.type! < b.type! ? -1 : a.type! > b.type! ? 1 : 0);
+const byType = (a: JSONContent, b: JSONContent) => MARKS.indexOf(a.type!) - MARKS.indexOf(b.type!);
 const sameMarks = (a: JSONContent, b: JSONContent) => canonicalJson(a.marks ?? []) === canonicalJson(b.marks ?? []);
 
 /** `doc` with the differences that don't change what it renders taken out, so the stored value
- * and the editor's output compare equal (D17): defaults and nulls dropped, marks in name order,
- * adjacent text with the same marks merged, and an empty doc given its paragraph. */
+ * and the editor's output compare equal (D17): defaults and nulls dropped, marks in the server's
+ * reader order, adjacent text with the same marks merged, and an empty doc given its paragraph. */
 export function canonical(doc: StoredDoc): StoredDoc {
   const visit = (node: JSONContent): JSONContent => {
     const { attrs, marks, content, ...out } = node;

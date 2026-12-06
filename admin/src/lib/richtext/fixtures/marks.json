@@ -83,6 +83,33 @@
           },
           {
             "type": "text",
+            "text": "mix",
+            "marks": [
+              {
+                "type": "superscript"
+              },
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "/m"
+                }
+              },
+              {
+                "type": "strike"
+              },
+              {
+                "type": "underline"
+              },
+              {
+                "type": "italic"
+              },
+              {
+                "type": "bold"
+              }
+            ]
+          },
+          {
+            "type": "text",
             "text": "a"
           },
           {
@@ -176,6 +203,35 @@
           },
           {
             "type": "text",
+            "text": "mix",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "/m",
+                  "doc": null,
+                  "newTab": false
+                }
+              },
+              {
+                "type": "bold"
+              },
+              {
+                "type": "italic"
+              },
+              {
+                "type": "strike"
+              },
+              {
+                "type": "underline"
+              },
+              {
+                "type": "superscript"
+              }
+            ]
+          },
+          {
+            "type": "text",
             "text": "ab"
           }
         ]
@@ -260,6 +316,33 @@
               },
               {
                 "type": "italic"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": "mix",
+            "marks": [
+              {
+                "type": "bold"
+              },
+              {
+                "type": "italic"
+              },
+              {
+                "type": "underline"
+              },
+              {
+                "type": "strike"
+              },
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "/m"
+                }
+              },
+              {
+                "type": "superscript"
               }
             ]
           },
