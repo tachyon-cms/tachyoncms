@@ -31,7 +31,11 @@ test("listState ↔ listUrl round trip", () => {
 });
 
 test("search sends where[or][i][f][like] per field and nests under and with filters", () => {
-  const s = { ...posts, admin: { listSearchableFields: ["title", "summary"] } };
+  const s = {
+    ...posts,
+    fields: [...posts.fields, { name: "a", type: "number" }, { name: "b", type: "number" }],
+    admin: { listSearchableFields: ["title", "summary"] },
+  };
   expect(encodeQuery({ where: listQuery(s, { ...empty, search: "a_b" }, true).where })).toBe(
     "where[or][0][title][like]=a_b&where[or][1][summary][like]=a_b",
   );
@@ -117,4 +121,29 @@ test("the search leaves out fields the caller can't read", () => {
   expect(encodeQuery({ where: listQuery(s, { ...empty, search: "x" }, true, (f) => f !== "summary").where })).toBe(
     "where[or][0][title][like]=x",
   );
+});
+
+test("filters compose with the search and the status, and look in every folder", () => {
+  const s: Schema = {
+    ...posts,
+    folders: true,
+    fields: [...posts.fields, { name: "views", type: "number" }],
+  };
+  const folder = "0193a5b2-7c1d-7000-8000-000000000001";
+  const where = { and: [{ views: { gt: 3 } }] };
+  expect(encodeQuery({ where: listQuery(s, { ...empty, search: "x", status: "draft", folder, where }, true).where })).toBe(
+    "where[and][0][or][0][title][like]=x&where[and][1][views][gt]=3&where[and][2][_status][equals]=draft",
+  );
+  // Without one, the folder being viewed scopes the list.
+  expect(listQuery(s, { ...empty, folder }, true).where).toEqual({ folder: { equals: folder } });
+  // The folder stays in the address, so clearing the filters goes back into it.
+  expect(forSchema(s, { ...empty, folder, where }).folder).toBe(folder);
+});
+
+test("a filter the caller can't use is dropped before it's sent", () => {
+  const s: Schema = { ...posts, fields: [...posts.fields, { name: "views", type: "number" }, { name: "secret", type: "text" }] };
+  const where = { and: [{ views: { gt: 3 } }, { secret: { equals: "x" } }, { gone: { equals: 1 } }] };
+  expect(forSchema(s, { ...empty, where }, true, (f) => f !== "secret").where).toEqual({ and: [{ views: { gt: 3 } }] });
+  expect(forSchema(s, { ...empty, where: { and: [{ gone: { equals: 1 } }] } }).where).toBeUndefined();
+  expect(listQuery(s, { ...empty, where }, true, (f) => f !== "secret").where).toEqual({ views: { gt: 3 } });
 });
