@@ -33,6 +33,13 @@ async function openMenu(page: Page, api: APIRequestContext, data: Record<string,
   await expect(page.getByLabel(/^Title/)).toBeVisible();
   return doc;
 }
+/** What was typed is stored. Menus autosave, so any pause past the interval after the last
+ * change (an accessibility scan on a slow runner) saves it all and leaves Save draft disabled,
+ * with nothing to do: wait for the form to come clean rather than race the autosave to a click. */
+async function settled(page: Page) {
+  await expect(saveDraft(page)).toBeDisabled({ timeout: INTERVAL + 5000 });
+  await expect(box(page).getByText(/\(autosaved\)$/)).toBeVisible();
+}
 const stored = async (api: APIRequestContext, id: string) => (await (await api.get(`/api/menus/${id}?draft=true`)).json()) as Menu;
 
 /** Drags the row at `from` by its handle onto the middle of the row at `to`, then a little past
@@ -86,8 +93,7 @@ test.describe("arrays and blocks", { tag: "@cross" }, () => {
     await labels(page).nth(2).fill("Delta");
     await expectAccessible(page);
 
-    await saveDraft(page).click();
-    await expect(saved(page)).toBeVisible();
+    await settled(page);
     expect((await stored(admin, doc.id)).links.map((l) => l.label)).toEqual(["Gamma", "Alpha", "Delta"]);
     await page.reload();
     await expectLabels(page, ["Gamma", "Alpha", "Delta"]);
@@ -125,8 +131,7 @@ test.describe("arrays and blocks", { tag: "@cross" }, () => {
     await expect(sections(page).getByRole("button", { name: /^Hero: Welcome/ })).toBeVisible();
     await expectAccessible(page);
 
-    await saveDraft(page).click();
-    await expect(saved(page)).toBeVisible();
+    await settled(page);
     const menu = await stored(admin, doc.id);
     expect(menu.sections).toMatchObject([{ blockType: "callout", tone: "warning", text: "Mind the gap" }, { blockType: "hero", heading: "Welcome" }]);
     expect(menu.links[0]).toMatchObject({ label: "Beta", kind: "external", href: "https://example.com/" });
