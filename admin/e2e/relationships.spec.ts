@@ -1,0 +1,240 @@
+import type { APIRequestContext, Locator, Page } from "@playwright/test";
+import { ADMIN, USERS, expect, expectAccessible, signIn, test, uniqueTitle } from "./fixtures.ts";
+
+// Reviews (schema.json) link to users, topics (one, a live one through filterOptions, up to
+// three picks), several kinds at once (subjects), a collection only Admins read (secrets), and
+// a topic per source row. Topics list their reviews through a join, two at a time.
+type Doc = { id: string } & Record<string, unknown>;
+
+async function make(api: APIRequestContext, slug: string, data: Record<string, unknown>): Promise<Doc> {
+  const res = await api.post(`/api/${slug}`, { data });
+  expect(res.status(), await res.text()).toBe(201);
+  return (await res.json()) as Doc;
+}
+const topic = (api: APIRequestContext, name = uniqueTitle("Topic")) => make(api, "topics", { name });
+const stored = async (api: APIRequestContext, slug: string, id: string, draft = false) =>
+  (await (await api.get(`/api/${slug}/${id}?depth=0${draft ? "&draft=true" : ""}`)).json()) as Doc;
+async function userId(api: APIRequestContext, email: string): Promise<string> {
+  const res = await api.get(`/api/users?where[email][equals]=${encodeURIComponent(email)}&depth=0`);
+  return ((await res.json()) as { docs: Doc[] }).docs[0].id;
+}
+
+const combo = (scope: Page | Locator, name: string) => scope.getByRole("combobox", { name, exact: true });
+const save = (page: Page) => page.getByRole("button", { name: /^(Save|Create)$/ });
+const saved = (page: Page) => page.getByRole("status").filter({ hasText: "Saved." });
+const chosen = (page: Page, label: string) => page.getByRole("list", { name: `${label}: chosen` }).getByRole("link");
+
+/** Types `q` into the combobox and picks the option named `name` with the mouse. */
+async function pick(page: Page, box: Locator, q: string, name: string) {
+  await box.fill(q);
+  await page.getByRole("option", { name, exact: true }).click();
+}
+
+test.describe("relationships", { tag: "@cross" }, () => {
+  test("pick, search and clear by mouse and keyboard; save and reload", async ({ page, admin }) => {
+    const a = await topic(admin);
+    const title = uniqueTitle("Review");
+    await signIn(page, "admin");
+    await page.goto("/admin/collections/reviews/new/");
+    await page.getByLabel(/^Title/).fill(title);
+
+    // Mouse.
+    await pick(page, combo(page, "Topic"), a.name as string, a.name as string);
+    await expect(page.getByRole("link", { name: a.name as string })).toHaveAttribute("href", `/admin/collections/topics/${a.id}/`);
+
+    // Keyboard: arrows move through the results, Enter picks, Escape closes.
+    const author = combo(page, "Author");
+    await author.fill(ADMIN.name);
+    await expect(page.getByRole("status").filter({ hasText: /^1 result$/ })).toBeVisible();
+    await author.press("ArrowDown");
+    const active = await author.getAttribute("aria-activedescendant");
+    await expect(page.locator(`[id="${active}"]`)).toHaveText(ADMIN.name);
+    await expectAccessible(page);
+    await author.press("Enter");
+    await expect(author).toHaveAttribute("aria-expanded", "false");
+    await expect(page.getByRole("link", { name: ADMIN.name })).toBeVisible();
+    await author.fill("zz-nobody-zz");
+    await expect(page.getByText("No matches")).toBeVisible();
+    await author.press("Escape");
+    await expect(author).toHaveAttribute("aria-expanded", "false");
+
+    await save(page).click();
+    await expect(page).toHaveURL(/\/reviews\/[0-9a-f-]{36}\/$/);
+    const id = /reviews\/([^/]+)\//.exec(page.url())![1];
+    const adminId = await userId(admin, ADMIN.email);
+    expect(await stored(admin, "reviews", id)).toMatchObject({ topic: a.id, author: adminId });
+
+    await page.reload();
+    await expect(page.getByRole("link", { name: a.name as string })).toBeVisible();
+    await expect(page.getByRole("link", { name: ADMIN.name })).toBeVisible();
+    // Opening is never dirty.
+    await expect(save(page)).toBeDisabled();
+    await expectAccessible(page);
+
+    // Clear by keyboard.
+    await page.getByRole("button", { name: `Remove ${a.name}` }).focus();
+    await page.keyboard.press("Enter");
+    await save(page).click();
+    await expect(saved(page)).toBeVisible();
+    expect((await stored(admin, "reviews", id)).topic).toBeNull();
+  });
+
+  test("Editor sees an Author field read-only; Admin can pick", async ({ page, admin }) => {
+    const review = await make(admin, "reviews", { title: uniqueTitle("Review"), author: await userId(admin, ADMIN.email) });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/reviews/${review.id}/`);
+    const author = page.getByLabel("Author", { exact: true });
+    await expect(author).toHaveAttribute("aria-readonly", "true");
+    await expect(author).toHaveValue(/^(Ada Admin|A user)$/);
+    await expect(combo(page, "Author")).toHaveCount(0);
+    // A polymorphic field offers only what this Editor may search: no users.
+    await expect(combo(page, "Search in").locator("option")).toHaveText(["Topics", "Articles"]);
+    await expectAccessible(page);
+
+    await page.goto("/admin/sign-in/");
+    await signIn(page, "admin");
+    await page.goto(`/admin/collections/reviews/${review.id}/`);
+    await expect(combo(page, "Author")).toBeVisible();
+    await pick(page, combo(page, "Author"), USERS.editor.name, USERS.editor.name);
+    await save(page).click();
+    await expect(saved(page)).toBeVisible();
+    expect((await stored(admin, "reviews", review.id)).author).toBe(await userId(admin, USERS.editor.email));
+  });
+
+  test("polymorphic and hasMany save and reload", async ({ page, admin }) => {
+    const [a, b, c] = [await topic(admin), await topic(admin), await topic(admin)];
+    const article = await make(admin, "articles", { title: uniqueTitle("Article") });
+    const review = await make(admin, "reviews", { title: uniqueTitle("Review") });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/reviews/${review.id}/`);
+
+    // Several kinds: the collection first, then the search.
+    const subjects = combo(page, "Subjects");
+    await combo(page, "Search in").selectOption({ label: "Topics" });
+    await pick(page, subjects, a.name as string, a.name as string);
+    await combo(page, "Search in").selectOption({ label: "Articles" });
+    await pick(page, subjects, article.title as string, article.title as string);
+    await expect(chosen(page, "Subjects")).toHaveText([a.name as string, article.title as string]);
+
+    // Many, in order, at most three.
+    const picks = combo(page, "Picks");
+    for (const t of [a, b, c]) await pick(page, picks, t.name as string, t.name as string);
+    await expect(picks).toHaveAttribute("aria-readonly", "true");
+    await expect(page.getByText("(at most 3)")).toBeVisible();
+    // Keyboard reorder keeps focus on the moved one.
+    await page.getByRole("button", { name: `Move ${a.name} down` }).focus();
+    await page.keyboard.press("Enter");
+    await expect(chosen(page, "Picks")).toHaveText([b.name as string, a.name as string, c.name as string]);
+    await expect(page.getByRole("button", { name: `Move ${a.name} up` })).toBeFocused();
+    // Drag the last to the top by its handle.
+    const list = page.getByRole("list", { name: "Picks: chosen" });
+    const handle = list.locator("li").nth(2).locator(".handle");
+    const top = (await list.locator("li").nth(0).boundingBox())!;
+    const from = (await handle.boundingBox())!;
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(from.x + from.width / 2, top.y + top.height / 4, { steps: 8 });
+    await page.mouse.up();
+    await expect(chosen(page, "Picks")).toHaveText([c.name as string, b.name as string, a.name as string]);
+    await page.getByRole("button", { name: `Remove ${b.name}` }).click();
+    await expect(picks).not.toHaveAttribute("aria-readonly", "true");
+    await expectAccessible(page);
+
+    await save(page).click();
+    await expect(saved(page)).toBeVisible();
+    expect(await stored(admin, "reviews", review.id)).toMatchObject({
+      picks: [c.id, a.id],
+      subjects: [
+        { relationTo: "topics", value: a.id },
+        { relationTo: "articles", value: article.id },
+      ],
+    });
+    await page.reload();
+    await expect(chosen(page, "Picks")).toHaveText([c.name as string, a.name as string]);
+    await expect(chosen(page, "Subjects")).toHaveText([a.name as string, article.title as string]);
+    await expect(save(page)).toBeDisabled();
+  });
+
+  test("filterOptions is honoured", async ({ page, admin }) => {
+    const mark = uniqueTitle("x").split(" ")[1];
+    await topic(admin, `Live ${mark}`);
+    await topic(admin, `Dead ${mark}`);
+    const review = await make(admin, "reviews", { title: uniqueTitle("Review") });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/reviews/${review.id}/`);
+    await combo(page, "Live topic").fill(mark);
+    await expect(page.getByRole("option")).toHaveText([`Live ${mark}`]);
+    await combo(page, "Topic").fill(mark);
+    await expect(page.getByRole("option")).toHaveCount(2);
+  });
+
+  test("join table pages", async ({ page, admin }) => {
+    const t = await topic(admin);
+    const titles = [];
+    for (let i = 0; i < 3; i++) {
+      const title = uniqueTitle(`Review ${i}`);
+      titles.push(title);
+      await make(admin, "reviews", { title, topic: t.id });
+    }
+    await signIn(page, "editor");
+    // Hidden on create: nothing links to a new document yet.
+    await page.goto("/admin/collections/topics/new/");
+    await expect(page.getByLabel(/^Name/)).toBeVisible();
+    await expect(page.getByRole("table", { name: "Reviews" })).toHaveCount(0);
+
+    await page.goto(`/admin/collections/topics/${t.id}/`);
+    const table = page.getByRole("table", { name: "Reviews" });
+    await expect(table.getByRole("link")).toHaveCount(2);
+    await expectAccessible(page);
+    await page.getByRole("button", { name: "Next page" }).click();
+    await expect(page.getByText("Page 2")).toBeVisible();
+    await expect(table.getByRole("link")).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "Next page" })).toBeDisabled();
+    // Each title opens its document.
+    const seen = await table.getByRole("link").textContent();
+    expect(titles).toContain(seen);
+    await table.getByRole("link").click();
+    await expect(page.getByRole("heading", { level: 1, name: seen! })).toBeVisible();
+  });
+
+  test("a relationship inside a row", async ({ page, admin }) => {
+    const t = await topic(admin);
+    const review = await make(admin, "reviews", { title: uniqueTitle("Review") });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/reviews/${review.id}/`);
+    const sources = page.getByRole("group", { name: "Sources" });
+    await sources.getByRole("button", { name: "Add row" }).click();
+    await sources.getByLabel("Note").fill("first");
+    await pick(page, combo(sources, "Topic"), t.name as string, t.name as string);
+    await save(page).click();
+    await expect(saved(page)).toBeVisible();
+    expect((await stored(admin, "reviews", review.id)).sources).toMatchObject([{ note: "first", topic: t.id }]);
+    await page.reload();
+    await expect(sources.getByRole("link", { name: t.name as string })).toBeVisible();
+    await sources.getByRole("button", { name: `Remove ${t.name}` }).click();
+    await save(page).click();
+    await expect(saved(page)).toBeVisible();
+    expect((await stored(admin, "reviews", review.id)).sources).toMatchObject([{ note: "first", topic: null }]);
+  });
+
+  test("a picked link autosaves", async ({ page, admin }) => {
+    const t = await topic(admin);
+    const article = await make(admin, "articles", { title: uniqueTitle("Article") });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/articles/${article.id}/`);
+    await pick(page, combo(page, "Topic"), t.name as string, t.name as string);
+    await expect(page.getByText(/\(autosaved\)$/)).toBeVisible({ timeout: 10_000 });
+    expect((await stored(admin, "articles", article.id, true)).topic).toBe(t.id);
+  });
+
+  test("a collection the caller can't read is neither searched nor shown", async ({ page, admin }) => {
+    const secret = await make(admin, "secrets", { name: uniqueTitle("Secret") });
+    const review = await make(admin, "reviews", { title: uniqueTitle("Review"), secret: secret.id });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/reviews/${review.id}/`);
+    await expect(page.getByText("You can't search Secrets.")).toBeVisible();
+    await expect(page.getByText("(no access)")).toBeVisible();
+    await expect(page.getByText(secret.name as string)).toHaveCount(0);
+    await expectAccessible(page);
+  });
+});
