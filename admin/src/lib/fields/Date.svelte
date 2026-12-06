@@ -7,7 +7,24 @@
 
   // `dateOnly`: one date input, the `YYYY-MM-DD` string as is. Otherwise a date and a time in
   // the browser's zone, named beside them, stored as UTC (D14).
-  let { field, value = $bindable(), readOnly, errors, compact, timeZone = browserZone() }: FieldProps & { timeZone?: string } = $props();
+  let {
+    field,
+    value = $bindable(),
+    readOnly,
+    errors,
+    compact,
+    timeZone = browserZone(),
+    incomplete = $bindable(false),
+    filled = $bindable(false),
+    optional = false,
+  }: FieldProps & {
+    timeZone?: string;
+    /** A time typed without a date, which leaves the value empty. */
+    incomplete?: boolean;
+    /** Both the date and the time typed, so the instant is the one meant. */
+    filled?: boolean;
+    optional?: boolean;
+  } = $props();
   let date = $state("");
   let time = $state("");
   const instant = (d: string, tm: string) => (d ? toUtc(d, tm || "00:00", timeZone) : null);
@@ -19,11 +36,14 @@
     untrack(() => {
       const mine = instant(date, time);
       if ((mine && Date.parse(mine)) !== (v && Date.parse(v))) ({ date, time } = v ? fromUtc(v, timeZone) : { date: "", time: "" });
+      filled = !!(date && time);
     });
   });
 
   function emit() {
     value = instant(date, time);
+    incomplete = !date && !!time;
+    filled = !!date && !!time;
   }
 </script>
 
@@ -42,7 +62,7 @@
     {/snippet}
   </Field>
 {:else}
-  <Field {field} {errors} {readOnly} {compact} layout="fieldset">
+  <Field {field} {errors} {readOnly} {compact} {optional} layout="fieldset">
     {#snippet children(a)}
       <div class="pair">
         <span>

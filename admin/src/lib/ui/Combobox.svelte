@@ -14,8 +14,10 @@
     multiple = false,
     label,
     readOnly = false,
+    delay = 0,
     ...rest
   }: {
+    /** What matches `q`; a thrown error's message is shown in place of the options. */
     search: (q: string) => Promise<Option[]>;
     onpick: (option: Option) => void;
     /** After a pick the box empties, ready for the next; otherwise it shows the one picked. */
@@ -23,6 +25,8 @@
     /** The box's name when no `<label>` points at it. */
     label?: string;
     readOnly?: boolean;
+    /** How long typing must pause, in ms, before it searches: each search is a request. */
+    delay?: number;
     id?: string;
     placeholder?: string;
     "aria-describedby"?: string;
@@ -38,21 +42,50 @@
   let asked = 0;
   // What a single pick left in the box: Enter on it is for the form.
   let shown = "";
+  let busy = $state(false);
+  let failed = $state("");
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
   async function find(text: string) {
+    clearTimeout(timer);
     const n = ++asked;
-    const found = await search(text);
+    busy = true;
+    failed = "";
+    let found: Option[];
+    try {
+      found = await search(text);
+    } catch (e) {
+      if (n !== asked) return;
+      [busy, open, options] = [false, false, []];
+      failed = t("combobox.failed", { detail: e instanceof Error ? e.message : String(e) });
+      return;
+    }
     if (n !== asked) return;
+    busy = false;
     options = found;
     active = -1;
     open = true;
   }
 
+  function typed() {
+    if (readOnly) return;
+    clearTimeout(timer);
+    if (delay) timer = setTimeout(() => void find(q), delay);
+    else void find(q);
+  }
+
   function close() {
+    clearTimeout(timer);
     asked++;
-    open = false;
+    open = busy = false;
+    failed = "";
     active = -1;
   }
+
+  // One live region says it all: searching, how many came back, none, or why it failed.
+  const status = $derived(
+    failed || (busy ? t("combobox.searching") : open ? (options.length ? t("combobox.results", { count: options.length }) : t("combobox.none")) : ""),
+  );
 
   function pick(o: Option) {
     onpick(o);
@@ -95,7 +128,7 @@
     aria-activedescendant={open && active >= 0 ? `${uid}-${active}` : undefined}
     readonly={readOnly}
     bind:value={q}
-    oninput={() => !readOnly && void find(q)}
+    oninput={typed}
     onkeydown={keydown}
     onblur={close}
   />
@@ -114,8 +147,9 @@
       </li>
     {/each}
   </ul>
-  <!-- Always there, so a screen reader is watching it when "No matches" is set. -->
-  <p class="none" role="status">{open && !options.length ? t("combobox.none") : ""}</p>
+  <!-- Always there, so a screen reader is watching it when it's set. The count is for the ear;
+       the list shows it to the eye. -->
+  <p class="none" class:vh={open && options.length > 0} class:failed role="status">{status}</p>
 </div>
 
 <style>
@@ -159,6 +193,9 @@
   .none {
     padding: 0.5rem 0.625rem;
     color: var(--c-muted);
+  }
+  .failed {
+    color: var(--c-danger);
   }
   .none:empty {
     padding: 0;

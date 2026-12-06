@@ -23,6 +23,7 @@
   {
     "slug": "library",
     "labels": { "singular": "File", "plural": "Library" },
+    "url": "/media/{filename}",
     "folders": true,
     "upload": {
       "mimeTypes": ["image/*", "application/pdf"],
@@ -44,6 +45,8 @@
       { "name": "title", "type": "text", "required": true },
       { "name": "slug", "type": "slug", "from": "title" },
       { "name": "topic", "type": "relationship", "relationTo": "topics" },
+      { "name": "related", "type": "relationship", "relationTo": "articles" },
+      { "name": "liveTopic", "type": "relationship", "relationTo": "topics", "filterOptions": { "name": { "like": "live" } } },
       { "name": "body", "type": "richText", "relationTo": ["articles"] }
     ]
   },
@@ -129,6 +132,82 @@
     ]
   },
   {
+    "slug": "layouts",
+    "labels": { "singular": "Layout", "plural": "Layouts" },
+    "admin": { "useAsTitle": "title", "group": "Tests" },
+    "fields": [
+      { "name": "title", "type": "text", "required": true },
+      { "name": "kind", "type": "select", "options": ["plain", "fancy"] },
+      { "name": "fancy", "type": "text", "admin": { "condition": { "field": "kind", "equals": "fancy" } } },
+      { "name": "needed", "type": "text", "required": true, "admin": { "condition": { "field": "kind", "notEquals": "fancy" } } },
+      {
+        "type": "row",
+        "fields": [
+          { "name": "first", "type": "text", "admin": { "width": "40%" } },
+          { "name": "locked", "type": "text", "access": { "update": false } }
+        ]
+      },
+      {
+        "type": "tabs",
+        "tabs": [
+          { "label": "Main", "fields": [{ "name": "body", "type": "textarea" }] },
+          {
+            "name": "meta",
+            "label": "Meta",
+            "fields": [
+              { "name": "code", "type": "text", "maxLength": 3 },
+              { "name": "frozen", "type": "text", "access": { "update": false } }
+            ]
+          }
+        ]
+      },
+      { "type": "collapsible", "label": "Details", "initiallyCollapsed": true, "fields": [{ "name": "email", "type": "email" }] },
+      { "name": "seo", "type": "group", "fields": [{ "name": "description", "type": "text" }] },
+      { "name": "side", "type": "text", "admin": { "position": "sidebar" } }
+    ]
+  },
+  {
+    "slug": "menus",
+    "labels": { "singular": "Menu", "plural": "Menus" },
+    "admin": { "useAsTitle": "title", "group": "Tests" },
+    "versions": { "drafts": { "autosave": { "interval": 2000 } } },
+    "fields": [
+      { "name": "title", "type": "text", "required": true },
+      {
+        "name": "links",
+        "type": "array",
+        "minRows": 1,
+        "maxRows": 3,
+        "fields": [
+          {
+            "type": "row",
+            "fields": [
+              { "name": "label", "type": "text", "maxLength": 20 },
+              { "name": "kind", "type": "select", "options": ["page", "external"], "default": "page" }
+            ]
+          },
+          { "name": "href", "type": "url", "admin": { "condition": { "field": "links.kind", "equals": "external" } } },
+          { "name": "flag", "type": "text", "default": "x", "access": { "create": false } }
+        ]
+      },
+      {
+        "name": "sections",
+        "type": "blocks",
+        "blocks": [
+          { "blockRef": "callout" },
+          {
+            "slug": "hero",
+            "labels": { "singular": "Hero", "plural": "Heroes" },
+            "fields": [
+              { "name": "heading", "type": "text" },
+              { "name": "subheading", "type": "textarea" }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
     "slug": "pages",
     "labels": { "singular": "Page", "plural": "Pages" },
     "fields": [{ "name": "title", "type": "text", "required": true }]
@@ -136,6 +215,7 @@
   {
     "slug": "events",
     "labels": { "singular": "Event", "plural": "Events" },
+    "admin": { "hideAPIURL": true },
     "fields": [{ "name": "title", "type": "text", "required": true }]
   },
   {
@@ -168,6 +248,55 @@
     "fields": [
       { "name": "siteName", "type": "text" },
       { "name": "tagline", "type": "text" }
+    ]
+    },
+  {
+    "slug": "secrets",
+    "labels": { "singular": "Secret", "plural": "Secrets" },
+    "access": { "read": { "visibility": "public" } },
+    "admin": { "useAsTitle": "name", "group": "Tests" },
+    "fields": [
+      { "name": "name", "type": "text", "required": true },
+      { "name": "visibility", "type": "select", "options": ["public", "private"] }
+    ]
+  },
+  {
+    "slug": "scores",
+    "labels": { "singular": "Score", "plural": "Scores" },
+    "admin": { "useAsTitle": "points", "group": "Tests" },
+    "fields": [{ "name": "points", "type": "number", "required": true }]
+  },
+  {
+    "slug": "reviews",
+    "labels": { "singular": "Review", "plural": "Reviews" },
+    "admin": { "useAsTitle": "title", "group": "Tests" },
+    "fields": [
+      { "name": "title", "type": "text", "required": true },
+      { "name": "author", "type": "relationship", "relationTo": "users" },
+      { "name": "topic", "type": "relationship", "relationTo": "topics" },
+      { "name": "liveTopic", "type": "relationship", "relationTo": "topics", "filterOptions": { "name": { "like": "live" } } },
+      { "name": "picks", "type": "relationship", "relationTo": "topics", "hasMany": true, "maxRows": 3 },
+      { "name": "subjects", "type": "relationship", "relationTo": ["topics", "articles", "users"], "hasMany": true },
+      { "name": "secret", "type": "relationship", "relationTo": "secrets" },
+      { "name": "score", "type": "relationship", "relationTo": "scores" },
+      {
+        "name": "sources",
+        "type": "array",
+        "fields": [
+          { "name": "note", "type": "text" },
+          { "name": "topic", "type": "relationship", "relationTo": "topics" }
+        ]
+      }
+    ]
+  },
+  {
+    "slug": "topics",
+    "labels": { "singular": "Topic", "plural": "Topics" },
+    "access": { "read": { "signedIn": true } },
+    "admin": { "useAsTitle": "name" },
+    "fields": [
+      { "name": "name", "type": "text", "required": true },
+      { "name": "reviews", "type": "join", "collection": "reviews", "on": "topic", "defaultLimit": 2 }
     ]
   }
 ]

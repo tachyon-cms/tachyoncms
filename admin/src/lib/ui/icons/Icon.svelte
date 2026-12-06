@@ -9,6 +9,12 @@
     menu: "M4 6h16M4 12h16M4 18h16",
     chevron: "M6 9l6 6 6-6",
     folder: "M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z",
+    up: "M12 19V5M6 11l6-6 6 6",
+    down: "M12 5v14M6 13l6 6 6-6",
+    copy: "M9 9h11v11H9zM15 9V4H4v11h5",
+    close: "M6 6l12 12M18 6L6 18",
+    plus: "M12 5v14M5 12h14",
+    grip: "M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01",
   };
   export type IconName = keyof typeof paths;
 </script>

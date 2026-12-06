@@ -1,3 +1,4 @@
+import { t } from "#lib/i18n/t.ts";
 import { dataFields } from "#lib/schema/data-fields.ts";
 import { titleOf } from "#lib/schema/title.ts";
 import { type Field, session } from "#lib/session.svelte.ts";
@@ -73,7 +74,9 @@ function nodeDefaults(field: Field, node: unknown): unknown {
 /** Remembers how a populated document reads, as the list's cells title it. */
 function remember(collection: string, doc: Doc, cache: LinkCache) {
   const target = session.schemas.find((e) => e.schema.slug === collection)?.schema;
-  const title = typeof doc.filename === "string" ? doc.filename : target ? titleOf(target, doc) : doc.id;
+  // A profile is named by its `name`, else "A user" (D14a), never by part of its id.
+  const named = typeof doc.name === "string" && doc.name.trim() ? doc.name : t("fields.aUser");
+  const title = typeof doc.filename === "string" ? doc.filename : collection === "users" ? named : target ? titleOf(target, doc) : doc.id;
   cache.set(`${collection}:${doc.id}`, typeof doc.thumbnailURL === "string" ? { title, thumbnail: doc.thumbnailURL } : { title });
 }
 

@@ -289,3 +289,41 @@ test("when that read fails, no precondition is sent and nothing typed is lost", 
     expect(form.patch()).toStrictEqual({ summary: "Typed meanwhile" });
   }
 });
+
+test("differs names the fields stored values changed from the baseline; rebase takes only the time", () => {
+  const e = entry({ slug: "posts", fields: [{ name: "title", type: "text" }, { name: "body", type: "textarea" }] });
+  const form = createForm(e, { id: A, title: "Hi", body: "x", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit");
+  form.values.title = "mine";
+  expect(form.differs({ id: A, title: "Hi", body: "x", updatedAt: "2026-12-05T10:05:00.000Z" })).toEqual([]);
+  expect(form.differs({ id: A, title: "theirs", body: "y", updatedAt: "2026-12-05T10:05:00.000Z" })).toEqual(["title", "body"]);
+  form.rebase("2026-12-05T10:05:00.000Z");
+  expect([form.updatedAt, form.values.title, form.dirty]).toEqual(["2026-12-05T10:05:00.000Z", "mine", true]);
+});
+
+test("differs compares links by id, however populated the refetch is, and never sends a join", () => {
+  const e = entry({
+    slug: "posts",
+    fields: [
+      { name: "author", type: "relationship", relationTo: "authors" },
+      { name: "about", type: "relationship", relationTo: ["posts", "authors"], hasMany: true },
+      { name: "items", type: "array", fields: [{ name: "link", type: "relationship", relationTo: "posts" }] },
+      { name: "replies", type: "join", collection: "posts", on: "about" },
+    ],
+  });
+  const read = (title: string) => ({
+    id: A,
+    author: { id: B, name: title },
+    about: [{ relationTo: "posts", value: { id: M, title } }],
+    items: [{ link: { id: M, title } }],
+    replies: { docs: [{ id: M, title }], hasNextPage: false },
+    updatedAt: "2026-12-05T10:00:00.000Z",
+  });
+  const form = createForm(e, read("first"), "edit");
+  expect(form.values).toMatchObject({ author: B, about: [{ relationTo: "posts", value: M }], items: [{ link: M }] });
+  // Their titles changed, not the links: nothing differs.
+  expect(form.differs(read("renamed"))).toEqual([]);
+  expect(form.differs({ ...read("x"), author: U, items: [{ link: B }] })).toEqual(["author", "items"]);
+  // A join's page read again isn't an edit.
+  form.values.replies = { docs: [], hasNextPage: false };
+  expect(form.patch()).toEqual({});
+});

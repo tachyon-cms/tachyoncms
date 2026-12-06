@@ -7,7 +7,8 @@ test.use({ timezoneId: "Pacific/Auckland" });
 /** A field's control by its label, "(required)" or not. */
 const field = (page: Page, name: string) => page.getByLabel(new RegExp(`^${name}(\\s\\(required\\))?$`));
 const group = (page: Page, name: string) => page.getByRole("group", { name });
-const save = (page: Page) => page.getByRole("button", { name: "Save" });
+// Create on a new document, Save on a stored one.
+const save = (page: Page) => page.getByRole("button", { name: /^(Save|Create)$/ });
 
 test.describe("field editors", { tag: "@cross" }, () => {
   test("each scalar kind saves and reloads", async ({ page, admin }) => {
@@ -116,7 +117,9 @@ test.describe("field editors", { tag: "@cross" }, () => {
     await field(page, "Text").fill(uniqueTitle("Owned"));
     await save(page).click();
     await expect(page).toHaveURL(/\/kinds\/[0-9a-f-]{36}\/$/);
-    await expect(field(page, "Owner")).toHaveValue(ADMIN.name);
+    // Stored, it's a users link like any other; an Admin's access lets them change it.
+    await expect(page.getByRole("list", { name: "Owner: chosen" }).getByRole("link")).toHaveText(ADMIN.name);
+    await expect(page.getByRole("combobox", { name: "Owner" })).toBeVisible();
   });
 
   test("a refused save names the field and keeps what was typed", async ({ page }) => {
@@ -138,6 +141,10 @@ test.describe("field editors", { tag: "@cross" }, () => {
       "Point: Latitude is required",
       /^Json: not valid JSON: /,
     ]);
+    // Each item links to its field.
+    await expect(summary.getByRole("link")).toHaveCount(5);
+    await summary.getByRole("link", { name: "Number: expected a number" }).click();
+    await expect(field(page, "Number")).toBeFocused();
     await expect(page.getByText("Text is required")).toBeVisible();
     await expect(page.getByText("Json not valid JSON:")).toBeVisible();
     await expect(field(page, "Text")).toHaveAttribute("aria-invalid", "true");

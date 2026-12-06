@@ -1,6 +1,7 @@
 import { dataFields } from "#lib/schema/data-fields.ts";
 import type { Field } from "#lib/session.svelte.ts";
 import { canonicalJson, hooks } from "./canonical.ts";
+import { blockFields } from "./values.ts";
 
 type Obj = Record<string, unknown>;
 
@@ -34,7 +35,44 @@ function diff(fields: Field[], before: Obj, after: Obj, prefix: string, may: (pa
       // the leaves the caller can read, and a null group would wipe the others too.
       const inner = diff(f.fields ?? [], isObj(was) ? was : {}, isObj(now) ? now : {}, path, may);
       if (Object.keys(inner).length) out[name] = inner;
-    } else if (canonicalJson(was) !== canonicalJson(now)) out[name] = now ?? null;
+    } else if (canonicalJson(was) !== canonicalJson(now)) out[name] = (f.type === "array" || f.type === "blocks" ? rowsMay(f, now, path, may) : now) ?? null;
   }
   return out;
+}
+
+/** A list as sent: each row without the keys `may` refuses, named without row indices
+ * (`items.flag`) as access answers name them, through groups and lists inside. A row is sent
+ * whole, so without this a default a caller can't write would refuse the whole save. */
+function rowsMay(f: Field, rows: unknown, path: string, may: (path: string) => boolean): unknown {
+  if (!Array.isArray(rows)) return rows;
+  return rows.map((row) => {
+    if (!isObj(row)) return row;
+    const fields = f.type === "array" ? f.fields : blockFields(f, row.blockType);
+    return fields ? keysMay(dataFields(fields), row, path, may) : row;
+  });
+}
+
+function keysMay(fields: Field[], obj: Obj, prefix: string, may: (path: string) => boolean): Obj {
+  const out: Obj = { ...obj };
+  for (const f of fields) {
+    if (!f.name || !Object.hasOwn(out, f.name)) continue;
+    const path = `${prefix}.${f.name}`;
+    const v = out[f.name];
+    if (!may(path)) delete out[f.name];
+    else if (f.type === "group" && isObj(v)) out[f.name] = keysMay(f.fields ?? [], v, path, may);
+    else if (f.type === "array" || f.type === "blocks") out[f.name] = rowsMay(f, v, path, may);
+  }
+  return out;
+}
+
+/** The paths of what a patch from `buildPatch` changes: a group's (or named tab's) leaves each
+ * by its dotted path, since the server merges those key by key; any other field whole. */
+export function leafPaths(fields: Field[], patch: Obj, prefix = ""): string[] {
+  return dataFields(fields).flatMap((f) => {
+    const name = f.name;
+    if (!name || !Object.hasOwn(patch, name)) return [];
+    const path = prefix ? `${prefix}.${name}` : name;
+    const v = patch[name];
+    return f.type === "group" && isObj(v) ? leafPaths(f.fields ?? [], v, path) : [path];
+  });
 }
