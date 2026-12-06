@@ -85,11 +85,19 @@ function check(node: JSONContent) {
   if (mark) throw new Error(`rich text: unknown mark type "${mark.type}"`);
 }
 
-function strip(node: JSONContent): JSONContent {
+/** The name the editor gives the server's `block` node: in ProseMirror a node named `block`
+ * would hide the `block` group every container's content is written in. */
+export const EDITOR_BLOCK = "embeddedBlock";
+
+/** A code block language the server takes (`richtext/mod.rs`); pasted HTML can bring others. */
+const LANGUAGE = /^[A-Za-z0-9_+-]{0,32}$/;
+
+function strip(input: JSONContent): JSONContent {
+  const node = input.type === EDITOR_BLOCK ? { ...input, type: "block" } : input;
   check(node);
   const { attrs, marks, content, ...out } = node;
   const allowed = ATTRS[node.type ?? ""] ?? [];
-  const a = kept(attrs, (k, v) => v == null || !allowed.includes(k));
+  const a = kept(attrs, (k, v) => v == null || !allowed.includes(k) || (k === "language" && !(typeof v === "string" && LANGUAGE.test(v))));
   if (a) out.attrs = a;
   // Only text carries marks on the server; TipTap can leave them on a hard break.
   if (node.type === "text" && marks?.length)
@@ -134,4 +142,54 @@ export function canonical(doc: StoredDoc): StoredDoc {
     return out;
   };
   return visit(forEditor(doc));
+}
+
+const INLINE = new Set(["paragraph", "heading", "codeBlock"]);
+
+/** What `doc` says, as plain text: a line per block, a hard break as a new line. */
+export function plainText(doc: unknown): string {
+  if (typeof doc !== "object" || doc === null) return "";
+  const node = doc as JSONContent;
+  if (node.type === "text") return node.text ?? "";
+  if (node.type === "hardBreak") return "\n";
+  const parts = (Array.isArray(node.content) ? node.content : []).map(plainText);
+  return INLINE.has(node.type ?? "") ? parts.join("") : parts.filter(Boolean).join("\n");
+}
+
+/** Every node and mark type a field's `features` can turn off; each is its feature's name. */
+export const FEATURES = [
+  "bold",
+  "italic",
+  "underline",
+  "strike",
+  "subscript",
+  "superscript",
+  "code",
+  "link",
+  "heading",
+  "bulletList",
+  "orderedList",
+  "taskList",
+  "blockquote",
+  "horizontalRule",
+  "hardBreak",
+  "table",
+  "codeBlock",
+  "relationship",
+  "block",
+  "upload",
+];
+
+/** The features `doc` uses that `features` leaves out, each once, in the order met. A field
+ * without `features` allows them all. */
+export function disallowed(doc: unknown, features: string[] | undefined): string[] {
+  const out = new Set<string>();
+  if (!features) return [];
+  const visit = (n: JSONContent) => {
+    for (const t of [n.type, ...(n.marks ?? []).map((m) => m.type)])
+      if (t && FEATURES.includes(t) && !features.includes(t)) out.add(t);
+    (n.content ?? []).forEach(visit);
+  };
+  if (typeof doc === "object" && doc !== null) visit(doc as JSONContent);
+  return [...out];
 }

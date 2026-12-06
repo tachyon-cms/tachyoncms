@@ -3,7 +3,7 @@ import { describe, expect, test } from "vitest";
 import type { LinkCache } from "#lib/form/values.ts";
 import type { Field } from "#lib/session.svelte.ts";
 import field from "./field.json";
-import { canonical, forEditor, normalise } from "./normalise.ts";
+import { canonical, disallowed, forEditor, normalise, plainText } from "./normalise.ts";
 
 type Fixture = {
   name: string;
@@ -76,6 +76,19 @@ describe("normalise", () => {
     ["content in a leaf", { type: "doc", content: [{ type: "horizontalRule", content: [] }] }, /key "content" on "horizontalRule"/],
   ])("throws on %s", (_, doc, message) => {
     expect(() => normalise(doc as JSONContent)).toThrow(message);
+  });
+
+  test.each([
+    ['js" onload="x', undefined],
+    ["a".repeat(33), undefined],
+    ["c b", undefined],
+    [7, undefined],
+    ["c++", "c++"],
+    ["Objective_C-2", "Objective_C-2"],
+    ["", ""],
+  ])("a code block language %j is sent as %j", (language, sent) => {
+    const out = normalise({ type: "doc", content: [{ type: "codeBlock", attrs: { language }, content: [{ type: "text", text: "x" }] }] });
+    expect(out.content?.[0].attrs?.language).toBe(sent);
   });
 
   test("leaves its input as it was", () => {
@@ -154,5 +167,41 @@ describe("forEditor", () => {
   test("a doc with content is the same object", () => {
     const doc = { type: "doc", content: [{ type: "paragraph" }] };
     expect(forEditor(doc)).toBe(doc);
+  });
+});
+
+describe("plainText", () => {
+  test("reads text by block, line breaks kept", () => {
+    const doc = {
+      type: "doc",
+      content: [
+        { type: "heading", attrs: { level: 2 }, content: [{ type: "text", text: "Title" }] },
+        { type: "paragraph", content: [{ type: "text", text: "a", marks: [{ type: "bold" }] }, { type: "hardBreak" }, { type: "text", text: "b" }] },
+        { type: "bulletList", content: [{ type: "listItem", content: [{ type: "paragraph", content: [{ type: "text", text: "one" }] }] }] },
+        { type: "paragraph" },
+      ],
+    };
+    expect(plainText(doc)).toBe("Title\na\nb\none");
+  });
+
+  test("anything that isn't a document reads as nothing", () => {
+    expect(plainText(null)).toBe("");
+    expect(plainText("x")).toBe("");
+  });
+});
+
+describe("disallowed", () => {
+  const doc = {
+    type: "doc",
+    content: [
+      { type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", content: [{ type: "paragraph", content: [{ type: "text", text: "x", marks: [{ type: "code" }] }] }] }] }] },
+      { type: "taskList", content: [{ type: "taskItem", content: [{ type: "paragraph", content: [{ type: "text", text: "y", marks: [{ type: "bold" }] }] }] }] },
+    ],
+  };
+  test("names each feature used that the field doesn't allow, once, in order", () => {
+    expect(disallowed(doc, ["bold"])).toEqual(["table", "code", "taskList"]);
+  });
+  test("every feature is allowed when the field names none", () => {
+    expect(disallowed(doc, undefined)).toEqual([]);
   });
 });

@@ -1,0 +1,267 @@
+// @vitest-environment jsdom
+import type { Editor, JSONContent } from "@tiptap/core";
+import { cleanup, fireEvent, screen } from "@testing-library/svelte";
+import { afterEach, expect, test, vi } from "vitest";
+import { autosaver } from "#lib/edit/autosave.ts";
+import { renderField } from "#lib/fields/test-utils.svelte.ts";
+import { buildPatch } from "#lib/form/patch.ts";
+import type { Field } from "#lib/session.svelte.ts";
+import { createEditor } from "./editor.ts";
+import field from "./field.json";
+import { isAllowedUri } from "./link.ts";
+import { canonical, normalise } from "./normalise.ts";
+
+type Fixture = { name: string; stored: JSONContent; canonical: JSONContent };
+const fixtures = Object.values(import.meta.glob<Fixture>("./fixtures/*.json", { eager: true, import: "default" }));
+const named = fixtures.map((f) => [f.name, f] as const);
+const body = field as Field;
+
+const editors: Editor[] = [];
+afterEach(() => {
+  cleanup();
+  editors.splice(0).forEach((e) => e.destroy());
+  vi.useRealTimers();
+});
+
+async function open(value: unknown, features?: string[]) {
+  const el = document.createElement("div");
+  document.body.append(el);
+  const changes: JSONContent[] = [];
+  const errors: unknown[] = [];
+  const editor = await createEditor(el, {
+    value,
+    features,
+    onUserChange: (json) => changes.push(json),
+    onContentError: (e) => errors.push(e),
+  });
+  editors.push(editor);
+  return { editor, changes, errors, dom: editor.view.dom };
+}
+
+const tableLast: JSONContent = {
+  type: "doc",
+  content: [
+    {
+      type: "table",
+      content: [{ type: "tableRow", content: [{ type: "tableCell", content: [{ type: "paragraph", content: [{ type: "text", text: "a" }] }] }] }],
+    },
+  ],
+};
+
+test.each(named)("%s opens with no content error and isn't dirty", async (_, f) => {
+  const { editor, changes, errors } = await open(f.stored);
+  expect(errors).toEqual([]);
+  expect(editor.isEditable).toBe(true);
+  expect(changes).toEqual([]);
+  // What the editor holds reads back as the stored value, so a first edit changes only what's typed.
+  expect(canonical(normalise(editor.getJSON(), body))).toEqual(f.canonical);
+});
+
+test("code with bold and with superscript opens editable, marks kept", async () => {
+  const doc: JSONContent = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "a", marks: [{ type: "bold" }, { type: "code" }] },
+          { type: "text", text: "b", marks: [{ type: "code" }, { type: "superscript" }] },
+        ],
+      },
+    ],
+  };
+  const { editor, errors } = await open(doc);
+  expect(errors).toEqual([]);
+  expect(canonical(normalise(editor.getJSON()))).toEqual(canonical(doc));
+});
+
+test("a trailing-node transaction before focus isn't dirty", async () => {
+  const { editor, changes } = await open(tableLast);
+  editor.view.dispatch(editor.state.tr.setMeta("poke", true));
+  // The trailing node added its paragraph after the table, yet nobody typed.
+  expect(editor.getJSON().content?.at(-1)?.type).toBe("paragraph");
+  expect(changes).toEqual([]);
+});
+
+test("focus alone isn't a change, even when a plugin rewrites the document", async () => {
+  const { editor, changes, dom } = await open(tableLast);
+  await fireEvent.focus(dom);
+  editor.view.dispatch(editor.state.tr.setMeta("poke", true));
+  expect(editor.getJSON().content?.at(-1)?.type).toBe("paragraph");
+  expect(changes).toEqual([]);
+});
+
+test("a change before any focus or input isn't the user's", async () => {
+  const { editor, changes } = await open({ type: "doc", content: [{ type: "paragraph" }] });
+  editor.commands.insertContent("x");
+  expect(changes).toEqual([]);
+});
+
+test("first typed character makes it dirty", async () => {
+  const { editor, changes, dom } = await open({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "a" }] }] });
+  await fireEvent(dom, new Event("beforeinput", { bubbles: true }));
+  editor.commands.insertContentAt(2, "b");
+  expect(changes).toHaveLength(1);
+  expect(canonical(normalise(changes[0]))).toEqual({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "ab" }] }] });
+});
+
+test.each([
+  "javascript:alert(1)",
+  "JAVASCRIPT:alert(1)",
+  "java\tscript:alert(1)",
+  "java\nscript:alert(1)",
+  " javascript:alert(1)",
+  "\u0001javascript:alert(1)",
+  "&#106;avascript:alert(1)",
+  "javascript&colon;alert(1)",
+  "data:text/html,<script>alert(1)</script>",
+  "vbscript:msgbox(1)",
+  "//evil.example",
+  "/\\evil.example",
+  " https://example.com",
+  "https://exa mple.com",
+  "ftp://example.com",
+  "example.com",
+  "",
+  null,
+])("%j href refused", (href) => {
+  expect(isAllowedUri(href)).toBe(false);
+});
+
+test.each(["http://example.com", "HTTPS://example.com/a?b#c", "mailto:a@example.com", "tel:+15555550100", "/about", "#top"])(
+  "%s href allowed",
+  (href) => {
+    expect(isAllowedUri(href)).toBe(true);
+  },
+);
+
+test("javascript: href refused by the editor", async () => {
+  const { editor, dom } = await open({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "a" }] }] });
+  await fireEvent.focus(dom);
+  editor.commands.setTextSelection({ from: 1, to: 2 });
+  expect(editor.commands.setLink({ href: "javascript:alert(1)" })).toBe(false);
+  // Parsed as a paste would be: an `<a>` with a refused href isn't a link, so it's dropped.
+  editor.commands.setContent('<p><a href="javascript:alert(1)">x</a> <a href="JaVaScRiPt:alert(1)">y</a></p>', { errorOnInvalidContent: false });
+  expect(JSON.stringify(editor.getJSON())).not.toMatch(/javascript/i);
+  expect(dom.querySelector("a")).toBeNull();
+});
+
+test("a link keeps only href, doc and newTab", async () => {
+  const doc = { relationTo: "posts", value: "p1" };
+  const value: JSONContent = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: "x", marks: [{ type: "link", attrs: { doc, newTab: true } }] }] }],
+  };
+  const { editor } = await open(value);
+  expect(editor.getJSON().content?.[0].content?.[0].marks).toEqual([{ type: "link", attrs: { href: null, doc, newTab: true } }]);
+});
+
+test("a code block language the server refuses is dropped before it's sent", async () => {
+  const { editor, changes, dom } = await open({ type: "doc", content: [{ type: "paragraph" }] });
+  await fireEvent.focus(dom);
+  editor.commands.setContent({
+    type: "doc",
+    content: [
+      { type: "codeBlock", attrs: { language: 'js" onload="x' }, content: [{ type: "text", text: "1" }] },
+      { type: "codeBlock", attrs: { language: "c++" }, content: [{ type: "text", text: "2" }] },
+    ],
+  });
+  const sent = normalise(changes.at(-1)!);
+  expect(sent.content?.filter((n) => n.type === "codeBlock").map((n) => n.attrs?.language)).toEqual([undefined, "c++"]);
+});
+
+test("content error opens read-only", async () => {
+  const bad = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "heading", attrs: { level: 2 }, content: [{ type: "text", text: "Inside" }] }] }],
+  };
+  const { editor, errors } = await open(bad);
+  expect(errors).toHaveLength(1);
+  editor.destroy();
+
+  const r = renderField("richText", {}, bad);
+  const region = await screen.findByRole("region", { name: "Thing" });
+  expect(region.textContent).toContain("Inside");
+  expect(screen.getByText("This text can't be edited here without losing part of it. Edit it through the API or ask an Admin.")).toBeTruthy();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  // Never sent: the form still holds the stored value as it was.
+  expect(r.emitted()).toEqual(bad);
+});
+
+test("disallowed feature shows the notice", async () => {
+  const value: JSONContent = {
+    type: "doc",
+    content: [
+      { type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", content: [{ type: "paragraph" }] }] }] },
+      { type: "paragraph", content: [{ type: "text", text: "b", marks: [{ type: "bold" }] }] },
+    ],
+  };
+  renderField("richText", { features: ["bold"] }, value);
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  const notice = await screen.findByText(
+    "This text uses formatting this field no longer allows: Tables. Remove it before saving, or ask an Admin to turn it back on.",
+  );
+  expect(notice.closest("[role=status]")).toBeTruthy();
+  expect(box.getAttribute("aria-describedby")?.split(" ")).toContain(notice.id);
+});
+
+test("the editor is a labelled multi-line textbox tied to its description and errors", async () => {
+  renderField("richText", { admin: { description: "What it says" } }, null, { errors: ["is required"] });
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  expect(box.getAttribute("aria-multiline")).toBe("true");
+  expect(box.getAttribute("aria-invalid")).toBe("true");
+  const described = (box.getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent);
+  expect(described).toContain("What it says");
+  expect(described.join(" ")).toContain("is required");
+});
+
+test("read-only fields can't be typed in", async () => {
+  renderField("richText", {}, { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "a" }] }] }, { readOnly: true });
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  expect(box.getAttribute("contenteditable")).toBe("false");
+  expect(box.getAttribute("aria-readonly")).toBe("true");
+});
+
+test("typing in the field sets the value to the editor's canonical output", async () => {
+  const r = renderField("richText", {}, { type: "doc" });
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  await fireEvent.focus(box);
+  const editor = (box as HTMLElement & { editor?: Editor }).editor!;
+  editor.commands.insertContent("hi");
+  expect(r.emitted()).toEqual({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "hi" }] }] });
+});
+
+test.each(named)("%s: three autosave intervals write nothing", async (_, f) => {
+  const r = renderField("richText", body, structuredClone(f.stored));
+  const before = JSON.stringify(r.emitted());
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  vi.useFakeTimers();
+  const send = vi.fn(async () => {});
+  const form = { get dirty() { return Object.keys(buildPatch([{ ...body, name: "f" }], { f: f.stored }, { f: r.emitted() })).length > 0; } };
+  const a = autosaver(form, 2000, send);
+  // Opened, looked at and left: focus, a stray transaction, blur.
+  await fireEvent.focus(box);
+  const editor = (box as HTMLElement & { editor?: Editor }).editor!;
+  editor.view.dispatch(editor.state.tr.setMeta("poke", true));
+  await fireEvent.blur(box);
+  a.poke();
+  await vi.advanceTimersByTimeAsync(6000);
+  await a.flush();
+  expect(send).not.toHaveBeenCalled();
+  expect(JSON.stringify(r.emitted())).toBe(before);
+});
+
+test("the editor adds no <style> element (CSP)", async () => {
+  await open({ type: "doc" });
+  expect(document.querySelector("style[data-tiptap-style]")).toBeNull();
+});
+
+test("a new value from outside loads without becoming the user's change", async () => {
+  const r = renderField("richText", {}, { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "old" }] }] });
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  await fireEvent.focus(box);
+  const next = { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "new" }] }] };
+  r.set(next);
+  await vi.waitFor(() => expect(box.textContent).toBe("new"));
+  expect(r.emitted()).toEqual(next);
+});
