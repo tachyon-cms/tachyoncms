@@ -180,3 +180,26 @@ test("rich text compares and sends through the hook", () => {
   });
   expect(seen).toStrictEqual(["body", "seo.intro"]);
 });
+
+test("a field in a row the caller may not write is left out of each row, at any depth", () => {
+  const fields: Field[] = [
+    {
+      name: "items",
+      type: "array",
+      fields: [
+        { name: "label", type: "text" },
+        { name: "flag", type: "text", default: "x", access: { create: false } },
+        { name: "seo", type: "group", fields: [{ name: "a", type: "text" }, { name: "b", type: "text" }] },
+        { name: "layout", type: "blocks", blocks: [{ slug: "cta", fields: [{ name: "text", type: "text" }, { name: "flag", type: "text" }] }] },
+      ],
+    },
+  ];
+  const refused = ["items.flag", "items.seo.b", "items.layout.flag"];
+  const may = (p: string) => !refused.includes(p);
+  const now = {
+    items: [{ label: "l", flag: "x", seo: { a: "1", b: "2" }, layout: [{ id: "k", blockType: "cta", text: "t", flag: "y" }] }],
+  };
+  expect(buildPatch(fields, {}, now, may)).toStrictEqual({
+    items: [{ label: "l", seo: { a: "1" }, layout: [{ id: "k", blockType: "cta", text: "t" }] }],
+  });
+});

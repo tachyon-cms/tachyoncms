@@ -59,7 +59,7 @@ test.describe("arrays and blocks", { tag: "@cross" }, () => {
     await expectLabels(page, ["Beta", "Alpha"]);
     // At the bottom its Move down is disabled, so focus is on its Move up.
     await expect(links(page).getByRole("button", { name: "Move Row 2 up" })).toBeFocused();
-    await expect(links(page).getByRole("status")).toHaveText("Row 2 moved to position 2 of 2");
+    await expect(links(page).getByRole("status")).toHaveText("Row 1 moved to position 2 of 2");
 
     // Add, by keyboard: the new row takes its defaults and its first field takes focus.
     await links(page).getByRole("button", { name: "Add row" }).focus();
@@ -150,6 +150,7 @@ test.describe("arrays and blocks", { tag: "@cross" }, () => {
 
     // Closed again, the link opens it and focuses the field.
     await row.click();
+    await expect(row).toHaveAttribute("aria-expanded", "false");
     await link.click();
     await expect(row).toHaveAttribute("aria-expanded", "true");
     await expect(labels(page).nth(1)).toBeFocused();
@@ -202,6 +203,53 @@ test.describe("arrays and blocks", { tag: "@cross" }, () => {
     await dialog.getByRole("button", { name: "Save my changes" }).click();
     await expect(dialog).toHaveCount(0);
     await expect.poll(async () => (await stored(admin, doc.id)).links.map((l) => l.label)).toEqual(["Mine", "Beta", "Gamma"]);
+  });
+});
+
+test.describe("arrays and blocks, more", { tag: "@cross" }, () => {
+  test("a new row's default the caller can't create isn't sent", async ({ page }) => {
+    // links.flag has a default but no create access for an Editor.
+    await signIn(page, "editor");
+    await page.goto("/admin/collections/menus/new/");
+    const title = uniqueTitle("Menu");
+    await page.getByLabel(/^Title/).fill(title);
+    await links(page).getByRole("button", { name: "Add row" }).click();
+    await labels(page).nth(0).fill("Home");
+    const sent = page.waitForRequest((r) => r.method() === "POST" && new URL(r.url()).pathname === "/api/menus");
+    await saveDraft(page).click();
+    expect((await sent).postDataJSON().links).toEqual([{ label: "Home", kind: "page" }]);
+    await expect(page).toHaveURL(/\/menus\/[0-9a-f-]{36}\/$/);
+    await expect(summary(page)).toHaveCount(0);
+  });
+
+  test("Tab out of the Add block menu closes it", async ({ page, admin }) => {
+    await openMenu(page, admin);
+    const add = sections(page).getByRole("button", { name: "Add block" });
+    await add.click();
+    await expect(add).toHaveAttribute("aria-expanded", "true");
+    await expect(sections(page).getByRole("button", { name: "Callout" })).toBeFocused();
+    // Out of the menu. macOS WebKit skips buttons on a plain Tab, so there focus leaves at once,
+    // to nothing in the page.
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    await expect(add).toHaveAttribute("aria-expanded", "false");
+    await expect(sections(page).getByRole("button", { name: "Hero" })).toBeHidden();
+  });
+
+  test("Reload the saved version starts the rows afresh", async ({ page, admin }) => {
+    const doc = await openMenu(page, admin);
+    const row = links(page).getByRole("button", { name: /^Row 1/ });
+    await row.click();
+    await expect(row).toHaveAttribute("aria-expanded", "false");
+    expect((await admin.patch(`/api/menus/${doc.id}`, { data: { links: [{ label: "Theirs" }, { label: "Two" }] } })).status()).toBe(200);
+    await page.getByLabel(/^Title/).fill(`${doc.title} mine`);
+    await saveDraft(page).click();
+    const dialog = page.getByRole("dialog", { name: "Changed since you opened it" });
+    page.once("dialog", (d) => void d.accept());
+    await dialog.getByRole("button", { name: "Reload the saved version" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expectLabels(page, ["Theirs", "Two"]);
+    await expect(row).toHaveAttribute("aria-expanded", "true");
   });
 });
 

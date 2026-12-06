@@ -41,7 +41,7 @@ test("move, duplicate, remove keep identity", async () => {
   expect(inputs()[0]).toBe(b);
   // At the top its Move up is disabled, so focus goes to Move down on the same row.
   expect(document.activeElement).toBe(button("Move Row 1 down"));
-  expect(screen.getByRole("status").textContent).toBe("Row 1 moved to position 1 of 3");
+  expect(screen.getByRole("status").textContent).toBe("Row 2 moved to position 1 of 3");
 
   await fireEvent.click(button("Duplicate Row 1"));
   expect(r.emitted()).toEqual([{ label: "b" }, { label: "b" }, { label: "a" }, { label: "c" }]);
@@ -150,4 +150,64 @@ test("blocks: the menu adds a type, headers name it, a shared block's condition 
   await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
   expect(add.getAttribute("aria-expanded")).toBe("false");
   expect(document.activeElement).toBe(add);
+});
+
+test("a move announces the row by the name it had", async () => {
+  renderField("array", { fields }, rows());
+  await fireEvent.click(button("Move Row 1 down"));
+  expect(screen.getByRole("status").textContent).toBe("Row 1 moved to position 2 of 3");
+});
+
+test("a row the form asked to open stays the one opened after a move", async () => {
+  const open = new SvelteSet<unknown>(["f.1"]);
+  renderField("array", { fields }, rows(), { context: { open } });
+  await fireEvent.click(button("Row 1"));
+  expect(button("Row 1").getAttribute("aria-expanded")).toBe("false");
+  // The closed row moves into the place the form asked to open; it stays closed.
+  await fireEvent.click(button("Move Row 1 down"));
+  await tick();
+  expect(button("Row 2").getAttribute("aria-expanded")).toBe("false");
+});
+
+test("a row added from outside doesn't take a removed row's closed state", async () => {
+  const r = renderField("array", { fields }, rows());
+  await fireEvent.click(button("Row 3"));
+  r.set([{ label: "a" }, { label: "b" }]);
+  await tick();
+  r.set(rows());
+  await tick();
+  expect(button("Row 3").getAttribute("aria-expanded")).toBe("true");
+});
+
+test("at minRows, Remove says why it's disabled", () => {
+  renderField("array", { fields, minRows: 3 }, rows());
+  const note = screen.getByText("(at least 3)");
+  expect(button("Remove Row 1").getAttribute("aria-describedby")).toBe(note.id);
+});
+
+test("nested lists: conditions and shared blocks read their own row at every depth", async () => {
+  const links = {
+    name: "links",
+    type: "array",
+    fields: [
+      { name: "kind", type: "select", options: ["plain", "linked"] },
+      { name: "href", type: "url", admin: { condition: { field: "items.layout.links.kind", equals: "linked" } } },
+    ],
+  };
+  const items = {
+    name: "items",
+    type: "array",
+    fields: [{ name: "layout", type: "blocks", blocks: [{ slug: "sec", fields: [links] }, { blockRef: "callout" }] }],
+  };
+  const doc = {
+    items: [{ layout: [{ blockType: "callout", tone: "info" }, { blockType: "sec", links: [{ kind: "plain" }, { kind: "linked" }] }] }],
+  };
+  renderField("group", { fields: [items] }, doc, { doc: true, path: "" });
+  // Only the second link of the second block shows its Href.
+  expect(screen.getAllByLabelText("Href")).toHaveLength(1);
+  expect(screen.getByLabelText("Href").closest("[data-path]")?.getAttribute("data-path")).toBe("items.0.layout.1.links.1.href");
+  // The shared block inside the array: its condition, prefixed where it's placed, reads its row.
+  expect(screen.queryByLabelText("Code")).toBeNull();
+  await fireEvent.change(screen.getByLabelText("Tone"), { target: { value: "warning" } });
+  expect(screen.getByLabelText("Code")).toBeTruthy();
 });

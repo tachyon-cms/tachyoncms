@@ -580,3 +580,36 @@ test("the failures check each row's fields, leaving out what a condition hides i
     { path: "layout.0.text", message: "layout.0.text is required" },
   ]);
 });
+
+test("the failures reach a list inside a block inside an array, with its own row's conditions", () => {
+  const fields = [
+    {
+      name: "items",
+      type: "array",
+      fields: [
+        {
+          name: "layout",
+          type: "blocks",
+          blocks: [
+            {
+              slug: "sec",
+              fields: [
+                {
+                  name: "links",
+                  type: "array",
+                  fields: [
+                    { name: "kind", type: "select" },
+                    { name: "href", type: "url", required: true, admin: { condition: { field: "items.layout.links.kind", equals: "linked" } } },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  ];
+  const doc = { items: [{ layout: [{ blockType: "sec", links: [{ kind: "plain" }, { kind: "linked" }] }] }] };
+  const check = (f: { type: string; required?: unknown }, path: string) => (f.required ? `${path} is required` : null);
+  expect(failuresOf(fields, new Map(), check, doc)).toEqual([{ path: "items.0.layout.0.links.1.href", message: "items.0.layout.0.links.1.href is required" }]);
+});

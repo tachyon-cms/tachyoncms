@@ -39,6 +39,15 @@
     await tick();
     if (menu) list?.querySelector("button")?.focus();
   }
+  /** Focus left the menu, by Tab or otherwise: close it. Read once focus has landed, since
+   * WebKit gives no `relatedTarget` when focus goes to the page itself. A press inside the
+   * menu blurs too in WebKit, which doesn't focus a clicked button, so that one is let be. */
+  let pressing = false;
+  function leave() {
+    setTimeout(() => {
+      if (menu && !pressing && !holder?.contains(document.activeElement)) close(false);
+    });
+  }
   function close(refocus: boolean) {
     menu = false;
     if (refocus) toggle?.focus();
@@ -46,7 +55,10 @@
 </script>
 
 <!-- Safari doesn't focus a clicked button, so a click elsewhere is watched for, not focus. -->
-<svelte:window onpointerdown={(e) => menu && !holder?.contains(e.target as Node) && close(false)} />
+<svelte:window
+  onpointerdown={(e) => menu && !holder?.contains(e.target as Node) && close(false)}
+  onpointerup={() => setTimeout(() => (pressing = false))}
+/>
 
 <Rows
   {field}
@@ -65,7 +77,8 @@
       class="menu"
       onkeydown={(e) => e.key === "Escape" && menu && (e.preventDefault(), close(true))}
       bind:this={holder}
-      onfocusout={(e) => e.relatedTarget && !e.currentTarget.contains(e.relatedTarget as Node) && close(false)}
+      onpointerdown={() => (pressing = true)}
+      onfocusout={leave}
     >
       <button
         type="button"

@@ -185,7 +185,8 @@
               { "name": "kind", "type": "select", "options": ["page", "external"], "default": "page" }
             ]
           },
-          { "name": "href", "type": "url", "admin": { "condition": { "field": "links.kind", "equals": "external" } } }
+          { "name": "href", "type": "url", "admin": { "condition": { "field": "links.kind", "equals": "external" } } },
+          { "name": "flag", "type": "text", "default": "x", "access": { "create": false } }
         ]
       },
       {

@@ -687,33 +687,39 @@
       <form onsubmit={save} novalidate bind:this={formEl}>
         <div class="columns">
           <div>
-            {#if url}
-              <Fields fields={columns.main.slice(0, titleAt)} path="" bind:value={form.values} />
-              <Permalink
-                fields={[...schema.fields, ...(entry?.dataOnly ?? [])]}
-                {url}
-                values={form.values}
-                {mode}
-                onedit={slugEditable ? () => reveal(slugName!) : undefined}
-              />
-              <Fields fields={columns.main.slice(titleAt)} path="" bind:value={form.values} />
-            {:else}
-              <Fields fields={columns.main} path="" bind:value={form.values} />
-            {/if}
+            <!-- A reload makes a new form: its editors start afresh, rather than keep what the
+                 old rows had at the same places. A save keeps the form, and the editors. -->
+            {#key form}
+              {#if url}
+                <Fields fields={columns.main.slice(0, titleAt)} path="" bind:value={form.values} />
+                <Permalink
+                  fields={[...schema.fields, ...(entry?.dataOnly ?? [])]}
+                  {url}
+                  values={form.values}
+                  {mode}
+                  onedit={slugEditable ? () => reveal(slugName!) : undefined}
+                />
+                <Fields fields={columns.main.slice(titleAt)} path="" bind:value={form.values} />
+              {:else}
+                <Fields fields={columns.main} path="" bind:value={form.values} />
+              {/if}
+            {/key}
           </div>
           <!-- After the fields, and the publish box after the sidebar fields, so Tab reaches Save
                last; shown on top. Sticky, so Save stays in reach on a long form, and a message
                a field draws can't move it. -->
           <div class="side">
-            {#each columns.sidebar as f, i (i)}
-              <!-- A box per field; the editor's own label, legend or button titles it. Hidden
-                   in place, as Fields hides one, so a hidden field leaves no empty box. -->
-              {#if conditionHolds(f, [], form.values)}
-                <section class="box">
-                  <Fields fields={[f]} path="" bind:value={form.values} />
-                </section>
-              {/if}
-            {/each}
+            {#key form}
+              {#each columns.sidebar as f, i (i)}
+                <!-- A box per field; the editor's own label, legend or button titles it. Hidden
+                     in place, as Fields hides one, so a hidden field leaves no empty box. -->
+                {#if conditionHolds(f, [], form.values)}
+                  <section class="box">
+                    <Fields fields={[f]} path="" bind:value={form.values} />
+                  </section>
+                {/if}
+              {/each}
+            {/key}
             <PublishBox
               {mode}
               label={global ? label.singular : inline}

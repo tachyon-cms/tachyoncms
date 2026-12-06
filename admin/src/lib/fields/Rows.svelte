@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { type Snippet, tick } from "svelte";
+  import { type Snippet, tick, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { nameAt } from "#lib/form/conditions.ts";
   import { t } from "#lib/i18n/t.ts";
@@ -56,15 +56,22 @@
   // made here moves the keys with the rows; a change from outside keeps them by position.
   const keys: number[] = [];
   let next = 0;
-  const keyed = $derived(rows.map((_, i) => (keys[i] ??= next++)));
+  const keyed = $derived.by(() => {
+    // Rows gone from outside take their keys with them, so a row added later gets a new one,
+    // not a removed row's closed state.
+    keys.length = Math.min(keys.length, rows.length);
+    return rows.map((_, i) => (keys[i] ??= next++));
+  });
   const closed = new SvelteSet<number>();
   let said = $state("");
   let root = $state<HTMLElement>();
 
   // The form asks a row to open, to show an error or focus a field inside.
+  // Only when it asks: a move changes which row sits at a place asked for before.
   $effect.pre(() => {
-    keyed.forEach((k, i) => {
-      if (context.open?.has(`${path}.${i}`)) closed.delete(k);
+    const asked = [...(context.open ?? [])];
+    untrack(() => keyed).forEach((k, i) => {
+      if (asked.includes(`${path}.${i}`)) closed.delete(k);
     });
   });
 
@@ -103,7 +110,7 @@
     order.splice(to, 0, ...order.splice(from, 1));
     const key = order[to];
     write(list, order);
-    void say(t("rows.moved", { row: nameOf(list[to], to), position: to + 1, count: list.length }));
+    void say(t("rows.moved", { row: nameOf(list[to], from), position: to + 1, count: list.length }));
     // At the top or bottom its button is disabled, so focus goes to the other one.
     if (act) void focus(key, act, act === "up" ? "down" : "up");
   }
@@ -222,7 +229,10 @@
                   <button type="button" data-act="duplicate" aria-label={t("rows.duplicate", { row: label })} disabled={full} onclick={() => duplicate(i)}
                     ><Icon name="copy" /></button
                   >
-                  <button type="button" data-act="remove" aria-label={t("rows.remove", { row: label })} disabled={atMin} onclick={() => remove(i)}
+                  <button type="button" data-act="remove" aria-label={t("rows.remove", { row: label })}
+                    aria-describedby={atMin ? `${id}-min` : undefined}
+                    disabled={atMin}
+                    onclick={() => remove(i)}
                     ><Icon name="close" /></button
                   >
                 </div>
@@ -244,6 +254,7 @@
       <div class="add">
         {@render add(insert, full, `${id}-full`)}
         {#if full}<span id="{id}-full" class="hint">{t("rows.atMost", { count: max ?? 0 })}</span>{/if}
+        {#if atMin && rows.length}<span id="{id}-min" class="hint">{t("rows.atLeast", { count: min ?? 0 })}</span>{/if}
       </div>
     {/if}
     <p class="vh" role="status">{said}</p>
