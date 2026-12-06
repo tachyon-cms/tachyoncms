@@ -44,6 +44,9 @@
   const searchable = $derived(searchFields(schema).filter(readable));
   const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
   const str = (v: unknown) => (typeof v === "string" ? v : "");
+  // "A cat, cat.png": what the picture shows, then which file, then whether it's chosen.
+  const nameOf = (d: Doc, taken: boolean) =>
+    `${str(d.alt) ? `${str(d.alt)}, ` : ""}${str(d.filename) || d.id}${taken ? `, ${t("media.chosenSuffix")}` : ""}`;
 
   let el: HTMLDialogElement;
   let q = $state("");
@@ -130,8 +133,11 @@
   async function more() {
     if (loading) return;
     loading = true;
+    // Another folder or search opened meanwhile: this page belongs to the old one.
+    const asked = JSON.stringify(query(1));
     try {
       const a = await request<{ docs: Doc[]; totalDocs: number }>("GET", `/api/${encodeURIComponent(slug)}`, { query: query(page + 1) });
+      if (JSON.stringify(query(1)) !== asked) return;
       const seen = new Set(docs.map((d) => d.id));
       [docs, total, page] = [[...docs, ...a.docs.filter((d) => !seen.has(d.id))], a.totalDocs, page + 1];
     } catch (e) {
@@ -181,7 +187,15 @@
     {/if}
   </div>
   {#if uploading}
-    <Uploads {schema} folder={into} onuploaded={() => changed++} />
+    <!-- One file at a time for a single field; each upload is chosen as it lands. -->
+    <Uploads
+      schema={many ? schema : { ...schema, upload: { ...(schema.upload ?? {}), bulkUpload: false } }}
+      folder={into}
+      onuploaded={(d) => {
+        changed++;
+        if (d) void choose(d);
+      }}
+    />
   {/if}
   {#if searchable.length}
     <form role="search" class="search" onsubmit={search}>
@@ -229,7 +243,7 @@
         {@const thumb = str(d.thumbnailURL)}
         <li>
           <!-- Named by aria-label, not aria-labelledby its own text: that crashed Firefox under axe. -->
-          <button type="button" class="tile" aria-label={`${str(d.filename) || d.id}${taken ? ` ${t("media.chosen")}` : ""}`} aria-disabled={taken ? "true" : undefined} onclick={() => choose(d)}>
+          <button type="button" class="tile" aria-label={nameOf(d, taken)} aria-disabled={taken ? "true" : undefined} onclick={() => choose(d)}>
             <span class="preview">
               {#if thumb}
                 <img src={thumb} alt={str(d.alt)} loading="lazy" />

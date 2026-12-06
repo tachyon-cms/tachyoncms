@@ -155,7 +155,7 @@
       {#if sending}{@render progress(sending.loaded, sending.total, t("media.progress", { name: file.name }))}{/if}
     {/if}
     {#if !sending && !upload.hideFileInputOnCreate}
-      <DropZone bind:this={zone} upload={{ ...upload, bulkUpload: false }} onfiles={pick} />
+      <DropZone bind:this={zone} upload={{ ...upload, bulkUpload: false }} onfiles={pick} describedby={errors.length ? `${id}-errors` : undefined} />
     {/if}
   {:else}
     <div class="preview">
@@ -235,7 +235,7 @@
     {/if}
   {/if}
   {#if problem}<p class="field-error" role="alert">{problem}</p>{/if}
-  {#each errors as e, i (i)}<p class="field-error">{e}</p>{/each}
+  {#if errors.length}<div id="{id}-errors">{#each errors as e, i (i)}<p class="field-error">{e}</p>{/each}</div>{/if}
   <p class="said" role="status">{said}</p>
 </div>
 
@@ -257,8 +257,8 @@
   .preview {
     display: grid;
     place-items: center;
-    aspect-ratio: 4 / 3;
-    max-height: 18rem;
+    height: min(18rem, 56vw);
+    /* Edge to edge: out past the panel's own side padding. */
     margin: 0 -1rem;
     border-block: 1px solid var(--c-line);
     /* A checkerboard, so a transparent image's edges show. */
@@ -266,8 +266,8 @@
     overflow: hidden;
   }
   .preview img {
-    max-width: 100%;
-    max-height: 100%;
+    width: 100%;
+    height: 100%;
     object-fit: contain;
   }
   .type {

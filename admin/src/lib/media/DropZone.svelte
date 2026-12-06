@@ -10,7 +10,16 @@
     onfiles,
     extra,
     note,
-  }: { upload: UploadOptions; onfiles: (files: File[]) => void; extra?: Snippet; /** A line under the hint. */ note?: string } = $props();
+    describedby,
+  }: {
+    upload: UploadOptions;
+    onfiles: (files: File[]) => void;
+    extra?: Snippet;
+    /** A line under the hint. */
+    note?: string;
+    /** The id of a message outside the zone about the file, such as the form's error for it. */
+    describedby?: string;
+  } = $props();
 
   const bulk = $derived(upload.bulkUpload === true);
   const types = $derived(upload.mimeTypes ?? []);
@@ -84,6 +93,8 @@
         class="vh"
         type="file"
         multiple={bulk}
+        aria-describedby={describedby}
+        aria-invalid={describedby ? "true" : undefined}
         accept={types.length ? types.join(",") : undefined}
         onchange={(e) => {
           take(e.currentTarget.files);

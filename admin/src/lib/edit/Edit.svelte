@@ -84,6 +84,10 @@
   let sending = $state<{ loaded: number; total: number } | null>(null);
   const needsFile = $derived(!!upload && mode === "create" && upload.filesRequiredOnCreate !== false && !upload.hideFileInputOnCreate);
   const isFile = (path: string) => !!upload && (path === "file" || path.startsWith("file."));
+  // `hideFileInputOnCreate` leaves no panel to show the file's errors in, so they're plain text in
+  // the summary. The option only works with `filesRequiredOnCreate: false`; otherwise the server
+  // refuses every create made here, and says so.
+  const filePanel = $derived(!!upload && !global && !(mode === "create" && upload.hideFileInputOnCreate));
 
   let form = $state.raw<Form>();
   let access = $state.raw<DocAccess>();
@@ -248,7 +252,7 @@
     for (const [p, messages] of mapped.byPath) if (!context.invalid.has(p)) fieldErrors.set(p, messages);
     if (own.length) fieldErrors.set("file", own.map((e) => e.message));
     openAll(mapped.open);
-    failures = [...own.map((e) => ({ label: t("media.file"), message: e.message, target: "file" })), ...mapped.summary];
+    failures = [...own.map((e) => ({ label: t("media.file"), message: e.message, ...(filePanel && { target: "file" }) })), ...mapped.summary];
     await tick();
     summary?.focus();
   }
@@ -485,10 +489,16 @@
     actionFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     saving = true;
     try {
-      const answer = await serial(() => withStale(() => replaceFile(form!, { slug, id }, f, opts)));
+      const answer = await serial(() => withStale(() => replaceFile(form!, { slug, id, draft: drafts && can(slug, "readDrafts") }, f, opts)));
       if (answer === undefined) return false;
       await saved(answer);
       return true;
+    } catch (err) {
+      // The panel says it wasn't replaced; what the server said of other fields goes on them, and
+      // a refusal of the whole write (no right to it, another account here) where a save's goes.
+      if (err instanceof ApiError && (err.status === 403 || session.switched)) await refused(err);
+      else if (err instanceof ApiError && err.errors.some((e) => !isFile(e.path))) await showErrors(err.errors.filter((e) => !isFile(e.path)));
+      throw err;
     } finally {
       saving = false;
       actionFocus = null;
@@ -681,7 +691,8 @@
     if (nav.shallow) return;
     // A tab another account took over can't save anything, so there's nothing to keep.
     // Text an editor can't read counts as a change too, as it does for Save.
-    if (leaving || !(form?.dirty || context.invalid.size) || session.switched) return;
+    // So does a file picked on create, which only the first save sends.
+    if (leaving || !(form?.dirty || context.invalid.size || (mode === "create" && file)) || session.switched) return;
     // Create moving to the document it made, which gets what was typed on the way.
     if (isCreateRedirect(nav.to?.url)) return;
     // Closing or reloading the tab: the browser asks, in its own words.
@@ -757,7 +768,7 @@
                last; shown on top. Sticky, so Save stays in reach on a long form, and a message
                a field draws can't move it. -->
           <div class="side">
-            {#if upload && !global && !(mode === "create" && upload.hideFileInputOnCreate)}
+            {#if filePanel}
               <FilePanel
                 {schema}
                 doc={form.baseline}

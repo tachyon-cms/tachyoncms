@@ -124,14 +124,14 @@ async function patch(form: Form, path: string, draft: boolean, autosave = false)
  * filename, type, size and sizes, which the answer brings; none is ever sent. */
 export async function replaceFile(
   form: Form,
-  { slug, id }: { slug: string; id: string },
+  { slug, id, draft = false }: { slug: string; id: string; draft?: boolean },
   file: File,
   opts: { onProgress: (loaded: number, total: number) => void; signal?: AbortSignal; onHold?: () => void },
 ): Promise<Obj> {
   const sent = form.beginSave();
   const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
   const answer = await sendFile(slug, file, form.patch(), { ...opts, id, headers });
-  await form.markSaved(answer, sent, () => request<Obj>("GET", docPath(slug, id), { query: { depth: 1 } }));
+  await form.markSaved(answer, sent, () => request<Obj>("GET", docPath(slug, id), { query: { depth: 1, draft: draft || undefined } }));
   return answer;
 }
 

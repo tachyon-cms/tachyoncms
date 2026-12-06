@@ -25,7 +25,8 @@
     folder?: string;
     /** A line in the drop zone, such as where files go when it isn't the folder viewed. */
     note?: string;
-    onuploaded: () => void;
+    /** After each upload, the new document when it was stored. */
+    onuploaded: (doc?: { id: string } & Record<string, unknown>) => void;
   } = $props();
 
   const upload = $derived(uploadOf(schema) ?? {});
@@ -106,8 +107,9 @@
       item.state = "sending";
       item.ctl = new AbortController();
       status = t("media.sending", { name: item.name });
+      let made: ({ id: string } & Record<string, unknown>) | undefined;
       try {
-        await sendFile(schema.slug, p.file, data(p.values), {
+        made = (await sendFile(schema.slug, p.file, data(p.values), {
           // Once the body is all sent the server may store it at any moment, so Cancel goes.
           onProgress: (loaded, total) => {
             // Sent again after a sign-in: the status line goes back to saying so.
@@ -119,14 +121,14 @@
             Object.assign(item, { loaded: 0, state: "held" });
             status = t("media.held");
           },
-        });
+        })) as { id: string } & Record<string, unknown>;
         item.state = "done";
       } catch (e) {
         item.state = e instanceof DOMException && e.name === "AbortError" ? "cancelled" : "refused";
         item.reason = refusal(e);
       }
       // Even a cancelled one: a server that already had it may have kept it.
-      onuploaded();
+      onuploaded(made);
     }
     running = false;
     summarise();
@@ -166,7 +168,7 @@
       const doc = await sendUrl(schema.slug, url.trim(), data(urlValues));
       urlOpen = false;
       status = t("media.added", { name: String(doc.filename ?? url) });
-      onuploaded();
+      onuploaded(doc as { id: string } & Record<string, unknown>);
     } catch (err) {
       const known = err instanceof ApiError ? err.errors.filter((x) => x.path === "file.url" || asked.some((a) => a.path === x.path)) : [];
       for (const x of known) urlErrors[x.path === "file.url" ? "url" : x.path] = [x.message];

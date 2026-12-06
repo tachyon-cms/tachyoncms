@@ -328,6 +328,7 @@
   "media.uploadNew": "Upload new",
   "media.finish": "Done",
   "media.chosen": "Chosen",
+  "media.chosenSuffix": "chosen",
   "media.picked": "{name} chosen.",
   "media.files": "Files",
   "media.noFiles": "Nothing here yet.",

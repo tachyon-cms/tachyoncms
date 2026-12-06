@@ -126,11 +126,14 @@
     } catch (e) {
       throw new Error(errorText(e).text, { cause: e });
     }
-    const schema = schemaOf(slug);
     for (const d of found.docs) if (typeof d.thumbnailURL === "string") thumbs.set(d.id, d.thumbnailURL);
-    const named = (d: { id: string } & Record<string, unknown>) =>
-      slug === "users" ? (typeof d.name === "string" && d.name.trim() ? d.name : t("fields.aUser")) : schema ? titleOf(schema, d) : d.id;
-    return found.docs.filter((d) => !chosen.some((l) => l.relationTo === slug && l.id === d.id)).map((d) => ({ value: d.id, label: named(d) }));
+    return found.docs.filter((d) => !chosen.some((l) => l.relationTo === slug && l.id === d.id)).map((d) => ({ value: d.id, label: docTitle(slug, d) }));
+  }
+
+  /** How a document of `slug` is named, wherever it was found: a profile by its name, else by its title. */
+  function docTitle(slug: string, d: { id: string } & Record<string, unknown>): string {
+    const schema = schemaOf(slug);
+    return slug === "users" ? (typeof d.name === "string" && d.name.trim() ? d.name : t("fields.aUser")) : schema ? titleOf(schema, d) : d.id;
   }
 
   // Dragging by the handle: `to` is where the link would land, as the buttons count.
@@ -250,7 +253,7 @@
             {many}
             onpick={(d) => {
               thumbs.set(d.id, typeof d.thumbnailURL === "string" ? d.thumbnailURL : "");
-              pick({ value: d.id, label: typeof d.filename === "string" ? d.filename : d.id });
+              pick({ value: d.id, label: docTitle(target, d) });
               if (full) library = false;
             }}
             onclose={() => (library = false)}
@@ -389,11 +392,6 @@
     flex: none;
     width: auto;
     max-width: 40%;
-  }
-  /* Offered while the field is in use, so a form of links doesn't repeat it under each one.
-     Its space stays, so the fields below don't jump between a press and a click. */
-  .rel:not(:focus-within) .add {
-    visibility: hidden;
   }
   .add {
     display: inline-flex;
