@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "vitest";
 import { ApiError, networkError } from "#lib/api/errors.ts";
 import { type Access, session, type Schema } from "#lib/session.svelte.ts";
 import { searchFields } from "#lib/list/query.ts";
-import { askedFields, checkFile, fileSize, processing, refusal } from "./upload.ts";
+import { askedFields, checkFile, fileSize, nested, processing, refusal } from "./upload.ts";
 
 const file = (name: string, type: string, size: number) => ({ name, type, size });
 
@@ -50,15 +50,38 @@ afterEach(() => {
   session.access = null;
 });
 
-test("asks only for required fields without a default that the caller can set", () => {
+test("asks only for required fields without a default that the caller can set, inside named groups too", () => {
+  session.access!.collections.pics.fields = {
+    ...session.access!.collections.pics.fields,
+    meta: { create: true },
+    "meta.source": { create: true },
+    "meta.note": { create: true },
+    "meta.hidden": { create: false },
+    tags: { create: true },
+  };
   const s = schema([
     { name: "alt", type: "text", required: true },
     { name: "caption", type: "text" },
     { name: "credit", type: "text", required: true, default: "Staff" },
     { name: "secret", type: "text", required: true },
     { type: "row", fields: [{ name: "owner", type: "relationship", relationTo: "users", required: true, default: "$user.id" }] },
+    {
+      name: "meta",
+      type: "group",
+      fields: [
+        { name: "source", type: "text", required: true },
+        { name: "note", type: "text" },
+        { name: "hidden", type: "text", required: true },
+      ],
+    },
+    // A list's rows are added on the edit screen, not asked for here.
+    { name: "tags", type: "array", required: true, fields: [{ name: "tag", type: "text", required: true }] },
   ]);
-  expect(askedFields(s).map((f) => f.name)).toEqual(["alt"]);
+  expect(askedFields(s).map((a) => a.path)).toEqual(["alt", "meta.source"]);
+});
+
+test("asked values nest by their paths", () => {
+  expect(nested({ alt: "A cat", "meta.source": "Me", "meta.year": 2026 })).toEqual({ alt: "A cat", meta: { source: "Me", year: 2026 } });
 });
 
 test("search looks in the filename and the list's searchable fields", () => {

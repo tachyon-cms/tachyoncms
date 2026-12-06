@@ -62,3 +62,15 @@ test("each kind renders as D11 says", () => {
   expect(text("any")?.replace(/\s+/g, " ")).toBe("Tech, 0193a5b2-dead");
   expect(text("status")).toBe("Scheduled");
 });
+
+test("a file's cell shows its thumbnail, and says while its sizes are being made", () => {
+  const files: Schema = { slug: "media", fields: [], upload: { imageSizes: [{ name: "thumbnail" }], adminThumbnail: "thumbnail" } };
+  const id = "0193a5b2-7c1d-7000-8000-000000000002";
+  const busy = render(Cell, { schema: files, column: "filename", doc: { id, filename: "cat.png", mimeType: "image/png", sizes: { thumbnail: null }, thumbnailURL: "/x.png" } });
+  expect(busy.container.textContent).toContain("cat.png");
+  expect(busy.container.textContent).toContain("Processing sizes…");
+  expect(busy.container.querySelector("img")?.getAttribute("src")).toBe("/x.png");
+  busy.unmount();
+  const done = render(Cell, { schema: files, column: "filename", doc: { id, filename: "cat.png", mimeType: "image/png", sizes: { thumbnail: { url: "/t.png" } }, thumbnailURL: "/t.png" } });
+  expect(done.container.textContent).not.toContain("Processing sizes…");
+});

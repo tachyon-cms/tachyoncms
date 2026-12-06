@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import type { APIRequestContext, Page } from "@playwright/test";
-import { expect, expectAccessible, shiftTab, signIn, test } from "./fixtures.ts";
+import { PASSWORD, apiAs, expect, expectAccessible, newUser, shiftTab, signIn, test } from "./fixtures.ts";
 
 const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
@@ -223,6 +223,8 @@ test.describe("the media library", () => {
     await chooser(page).setInputFiles([png("cat.png"), png("dog.png")]);
     const form = page.getByRole("region", { name: "Details for 2 files" });
     await expect(form).toBeVisible();
+    // Focus goes to the form, so a keyboard or screen reader user lands on it.
+    await expect(form.getByRole("heading", { name: "Details for 2 files" })).toBeFocused();
     // Only what's required and has no default is asked.
     await expect(form.getByLabel(/Caption/)).toHaveCount(0);
     await expectAccessible(page);
@@ -234,6 +236,8 @@ test.describe("the media library", () => {
     await form.getByRole("button", { name: "Upload 2 files" }).click();
     await expect(page.getByText("2 uploaded.")).toBeVisible();
     await expect(form).toBeHidden();
+    // Back where the files were chosen.
+    await expect(chooser(page)).toBeFocused();
     // The alt text is the thumbnail's.
     await expect(tile(page, /cat\.png/).getByRole("img", { name: "A cat asleep" })).toBeVisible();
     const alts = (await docs(admin, slug)).map((d) => d.alt).sort();
@@ -299,7 +303,7 @@ test.describe("the media library", () => {
     expect(filed?.folder).toBe(folder);
   });
 
-  test("a Viewer can browse but not upload; an Author can upload", async ({ page, admin }) => {
+  test("a Viewer can browse but not upload (an Author uploads in the folder test)", async ({ page, admin }) => {
     const slug = await pics(admin);
     const res = await admin.post(`/api/${slug}`, { multipart: { file: png("seen.png") } });
     expect(res.status(), await res.text()).toBe(201);
@@ -310,5 +314,55 @@ test.describe("the media library", () => {
     await expect(page.getByRole("button", { name: "Upload", exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Add from URL" })).toHaveCount(0);
     await expectAccessible(page);
+  });
+  test("once the file is sent, it can't be cancelled; the list matches the server", async ({ page, admin, browserName }) => {
+    // WebKit's route.fetch() mangles a multipart body, so the held answer can't be faked there.
+    test.skip(browserName === "webkit", "route.fetch() can't pass a multipart body on WebKit");
+    const slug = await pics(admin);
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    // The server stores the file at once; its answer then waits, as one waiting for a slow size job does.
+    let release: () => void = () => {};
+    const released = new Promise<void>((r) => (release = r));
+    await page.route(`**/api/${slug}?wait=true`, async (route) => {
+      const res = await route.fetch();
+      await released;
+      await route.fulfill({ response: res });
+    });
+    await chooser(page).setInputFiles([png("stored.png")]);
+    const item = uploads(page).getByRole("listitem").filter({ hasText: "stored.png" });
+    await expect(item.getByText("Making sizes…")).toBeVisible();
+    await expect(item.getByRole("button", { name: /^Cancel/ })).toHaveCount(0);
+    await expect.poll(async () => (await docs(admin, slug)).map((d) => d.filename)).toEqual(["stored.png"]);
+    release();
+    await expect(item.getByText("stored.png uploaded")).toBeVisible();
+    await expect(grid(page).getByRole("link")).toHaveText([/stored\.png/]);
+  });
+
+  test("an upload whose session ended asks for the password, then goes once", { tag: "@cross" }, async ({ page, admin }) => {
+    const slug = await pics(admin);
+    const user = await newUser(admin, "editor");
+    await signIn(page, user);
+    await page.goto(`/admin/collections/${slug}/`);
+    await expect(page.getByText("No pictures yet")).toBeVisible();
+    // Signed out everywhere else, as an Admin's "sign out everywhere" would.
+    const other = await apiAs(user.email);
+    const { docs: sessions } = (await (await other.get("/api/auth/sessions")).json()) as { docs: { id: string; current: boolean }[] };
+    for (const s of sessions.filter((s) => !s.current)) expect((await other.delete(`/api/auth/sessions/${s.id}`)).ok()).toBe(true);
+    await other.dispose();
+
+    const posts: string[] = [];
+    page.on("request", (r) => r.method() === "POST" && r.url().includes(`/api/${slug}`) && posts.push(r.url()));
+    await chooser(page).setInputFiles([png("after-sign-in.png")]);
+    const dialog = page.getByRole("dialog", { name: "Your session has expired" });
+    await expect(dialog).toBeVisible();
+    await expect(uploads(page).getByText("Waiting for you to sign in again")).toBeVisible();
+    await dialog.getByLabel("Password", { exact: true }).fill(PASSWORD);
+    await dialog.getByRole("button", { name: "Sign in" }).click();
+    await expect(uploads(page).getByText("after-sign-in.png uploaded")).toBeVisible();
+    await expect(tile(page, /after-sign-in\.png/)).toBeVisible();
+    // The refused one, then the one replay.
+    expect(posts).toHaveLength(2);
+    expect((await docs(admin, slug)).map((d) => d.filename)).toEqual(["after-sign-in.png"]);
   });
 });
