@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createForm } from "#lib/form/form.svelte.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
-import { cancelSchedule, createDraft, diffOf, getSchedule, isCreateRedirect, loadDocument, publish, putSchedule, save, unpublish } from "./save.ts";
+import { sendFile } from "#lib/media/upload.ts";
+import { cancelSchedule, createDraft, diffOf, getSchedule, isCreateRedirect, loadDocument, publish, putSchedule, replaceFile, save, unpublish } from "./save.ts";
+
+vi.mock("#lib/media/upload.ts", async (actual) => ({ ...(await actual<typeof import("#lib/media/upload.ts")>()), sendFile: vi.fn() }));
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 const { goto } = await import("$app/navigation");
@@ -267,4 +270,58 @@ test("a new document's first autosave posts it and reads its access", async () =
   expect(got.access).toEqual({ update: true, delete: true });
   expect([form.dirty, form.updatedAt]).toEqual([false, T0]);
   expect(goto).not.toHaveBeenCalled();
+});
+
+test("a replaced file goes as a multipart PATCH with the form's changes, on the time it holds", async () => {
+  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit");
+  form.values.title = "New";
+  const file = new File(["x"], "dog.png", { type: "image/png" });
+  vi.mocked(sendFile).mockResolvedValueOnce({ id: ID, title: "New", filename: "dog.png", updatedAt: "2026-12-05T10:02:00.000Z" });
+  const onProgress = vi.fn();
+  await replaceFile(form, { slug: "pages", id: ID }, file, { onProgress });
+  expect(sendFile).toHaveBeenCalledWith("pages", file, { title: "New" }, expect.objectContaining({ id: ID, headers: { "tachyon-if-updated-at": "2026-12-05T10:00:00.000Z" }, onProgress }));
+  expect(form.updatedAt).toBe("2026-12-05T10:02:00.000Z");
+  expect(form.dirty).toBe(false);
+  vi.mocked(sendFile).mockReset();
+});
+
+test("create with a file posts it as multipart, with the fields beside it", async () => {
+  const form = createForm(entry, null, "create");
+  form.values.title = "Pic";
+  const file = new File(["x"], "cat.png", { type: "image/png" });
+  vi.mocked(sendFile).mockResolvedValueOnce({ id: ID, title: "Pic", updatedAt: "2026-12-05T10:00:00.000Z" });
+  await save(form, { slug: "pages", draft: false, file });
+  expect(sendFile).toHaveBeenCalledWith("pages", file, { title: "Pic" }, expect.anything());
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(goto).toHaveBeenCalledWith(`/admin/collections/pages/${ID}/`, { replace: true, state: { created: true } });
+  vi.mocked(sendFile).mockReset();
+});
+
+test("a replace sends none of what the server sets, and reads the draft back when the answer is short", async () => {
+  // As the server lists them (`edit/fixtures/permalink.json`): what it sets from the file is read-only.
+  const ro = { builtin: true, admin: { readOnly: true } };
+  const files: SchemaEntry = {
+    id: "pics",
+    schemaVersion: 1,
+    schema: { slug: "pics", fields: [{ name: "alt", type: "text" }], upload: {} },
+    builtin: false,
+    dataOnly: [
+      { name: "filename", type: "text", ...ro },
+      { name: "mimeType", type: "text", ...ro },
+      { name: "filesize", type: "number", ...ro },
+      { name: "width", type: "number", ...ro },
+      { name: "height", type: "number", ...ro },
+      { name: "url", type: "text", computed: true, ...ro },
+      { name: "sizes", type: "group", ...ro, fields: [] },
+    ],
+  };
+  const form = createForm(files, { id: ID, alt: "A", filename: "a.png", mimeType: "image/png", filesize: 5, width: 1, height: 1, url: "/a", sizes: {}, updatedAt: "2026-12-05T10:00:00.000Z" }, "edit");
+  Object.assign(form.values, { alt: "B", filename: "z.png", mimeType: "image/gif", filesize: 9, width: 2, height: 2, url: "/z", sizes: { x: {} } });
+  // An answer without updatedAt (the caller can't read what they wrote): the draft is read back.
+  vi.mocked(sendFile).mockResolvedValueOnce({ id: ID });
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, alt: "B", updatedAt: "2026-12-05T10:03:00.000Z" }));
+  await replaceFile(form, { slug: "pics", id: ID, draft: true }, new File(["x"], "b.png", { type: "image/png" }), { onProgress: () => {} });
+  expect(vi.mocked(sendFile).mock.calls[0][2]).toEqual({ alt: "B" });
+  expect(sent(0)[0]).toBe(`/api/pics/${ID}?depth=1&draft=true`);
+  vi.mocked(sendFile).mockReset();
 });

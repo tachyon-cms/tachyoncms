@@ -49,6 +49,7 @@ export const registry: Record<string, Component<FieldProps>> = {
   array: ArrayField,
   blocks: Blocks,
   relationship: Relationship,
+  upload: Relationship,
   join: Join,
 };
 
