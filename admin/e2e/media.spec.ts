@@ -1,0 +1,318 @@
+import { createServer, type Server } from "node:http";
+import type { APIRequestContext, Page } from "@playwright/test";
+import { expect, expectAccessible, signIn, test } from "./fixtures.ts";
+
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+  "base64",
+);
+const png = (name: string) => ({ name, mimeType: "image/png", buffer: PNG });
+const pdf = (name: string) => ({ name, mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\n%%EOF\n") });
+
+/** An upload collection of its own, out of the sidebar, so no other test sees it. Images and
+ * PDFs, a thumbnail size, and whatever `upload` and `extra` add. Returns its slug. */
+async function pics(admin: APIRequestContext, upload: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) {
+  const slug = `pics_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
+  const res = await admin.post("/api/admin/collections", {
+    data: {
+      slug,
+      labels: { singular: "Picture", plural: "Pictures" },
+      admin: { hidden: true },
+      upload: {
+        mimeTypes: ["image/*", "application/pdf"],
+        imageSizes: [{ name: "thumbnail", width: 300, height: 300 }],
+        adminThumbnail: "thumbnail",
+        ...upload,
+      },
+      fields: [{ name: "alt", type: "text" }],
+      ...extra,
+    },
+  });
+  expect(res.status(), await res.text()).toBe(201);
+  return slug;
+}
+
+/** `admin.post`, sent again while the server answers that the fields just changed: other
+ * workers adding collections change the folders' schema under this test. */
+async function post(admin: APIRequestContext, url: string, data: Record<string, unknown>) {
+  for (let i = 0; ; i++) {
+    const res = await admin.post(url, { data });
+    if (res.status() !== 409 || i === 100 || !(await res.text()).includes("fields just changed")) return res;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+const docs = async (admin: APIRequestContext, slug: string) =>
+  ((await (await admin.get(`/api/${slug}?limit=100&depth=0`)).json()) as { docs: Record<string, unknown>[] }).docs;
+
+const grid = (page: Page) => page.getByRole("list", { name: "Pictures" });
+const tile = (page: Page, name: string | RegExp) => grid(page).getByRole("link", { name });
+const uploads = (page: Page) => page.getByRole("list", { name: "Uploads" });
+const chooser = (page: Page) => page.getByLabel(/^Choose (files|a file)$/);
+
+/** A server on 127.0.0.1 that hands out the PNG, for "Add from URL". Never the internet. */
+async function fixtureServer(): Promise<{ server: Server; url: string; port: number }> {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "image/png", "content-length": PNG.length });
+    res.end(PNG);
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const { port } = server.address() as { port: number };
+  return { server, url: `http://127.0.0.1:${port}`, port };
+}
+
+test.describe("the media library", () => {
+  test("single, bulk and from-URL uploads show thumbnails at once", { tag: "@cross" }, async ({ page, admin }) => {
+    const fixture = await fixtureServer();
+    try {
+      const slug = await pics(admin, {
+        bulkUpload: true,
+        // The fixture is on a private address, which the safe fetch refuses unless told.
+        skipSafeFetch: [{ protocol: "http", hostname: "127.0.0.1", port: String(fixture.port) }],
+      });
+      await signIn(page, "editor");
+      await page.goto(`/admin/collections/${slug}/`);
+      await expect(page.getByRole("heading", { name: "Pictures", level: 1 })).toBeVisible();
+      await expect(page.getByText("No pictures yet")).toBeVisible();
+      await expectAccessible(page);
+
+      await chooser(page).setInputFiles([png("one.png")]);
+      await expect(uploads(page).getByText("one.png uploaded")).toBeVisible();
+      await expect(tile(page, /one\.png/).locator("img")).toHaveAttribute("src", /one/);
+      await expect(page.getByRole("status").filter({ hasText: "1 uploaded." })).toBeAttached();
+
+      await chooser(page).setInputFiles([png("two.png"), png("three.png"), pdf("menu.pdf")]);
+      await expect(page.getByText("3 uploaded.")).toBeVisible();
+      for (const name of ["two.png", "three.png"]) await expect(tile(page, new RegExp(name)).locator("img")).toBeVisible();
+      // A file that isn't an image shows its type instead.
+      await expect(tile(page, /menu\.pdf/).getByText("PDF", { exact: true })).toBeVisible();
+      await expectAccessible(page);
+
+      await page.getByRole("button", { name: "Add from URL" }).click();
+      const dialog = page.getByRole("dialog", { name: "Add from URL" });
+      await expect(dialog).toBeVisible();
+      await expectAccessible(page);
+      await dialog.getByLabel("URL").fill(`${fixture.url}/remote.png`);
+      await dialog.getByRole("button", { name: "Add" }).click();
+      await expect(dialog).toBeHidden();
+      await expect(tile(page, /remote\.png/).locator("img")).toBeVisible();
+      expect((await docs(admin, slug)).map((d) => d.filename).sort()).toEqual(["menu.pdf", "one.png", "remote.png", "three.png", "two.png"]);
+    } finally {
+      fixture.server.close();
+    }
+  });
+
+  test("a URL the server won't fetch is refused with its reason, in the dialog", async ({ page, admin }) => {
+    const fixture = await fixtureServer();
+    try {
+      const slug = await pics(admin);
+      await signIn(page, "editor");
+      await page.goto(`/admin/collections/${slug}/`);
+      await page.getByRole("button", { name: "Add from URL" }).click();
+      const dialog = page.getByRole("dialog", { name: "Add from URL" });
+      await dialog.getByLabel("URL").fill(`${fixture.url}/inside.png`);
+      await dialog.getByRole("button", { name: "Add" }).click();
+      await expect(dialog.getByText("this URL points at a private address")).toBeVisible();
+      await expect(dialog.getByLabel("URL")).toHaveAttribute("aria-invalid", "true");
+      await expectAccessible(page);
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await expect(dialog).toBeHidden();
+      expect(await docs(admin, slug)).toEqual([]);
+    } finally {
+      fixture.server.close();
+    }
+  });
+
+  test("no Add from URL where the collection takes none", async ({ page, admin }) => {
+    const slug = await pics(admin, { pasteURL: false });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    await expect(chooser(page)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add from URL" })).toHaveCount(0);
+  });
+
+  test("the drop zone works by keyboard", async ({ page, admin }) => {
+    const slug = await pics(admin);
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    await page.getByRole("button", { name: "Add from URL" }).focus();
+    // The next stop is the real file input behind the zone; Enter opens the picker.
+    await page.keyboard.press("Tab");
+    await expect(chooser(page)).toBeFocused();
+    const picked = page.waitForEvent("filechooser");
+    await page.keyboard.press("Enter");
+    const fc = await picked;
+    expect(fc.isMultiple()).toBe(false);
+    await fc.setFiles([png("keyed.png")]);
+    await expect(tile(page, /keyed\.png/)).toBeVisible();
+    // The Upload button by the heading opens the same picker.
+    const again = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: "Upload", exact: true }).click();
+    await (await again).setFiles([]);
+  });
+
+  test("too big, wrong type and one at a time are refused per file, before sending", async ({ page, admin }) => {
+    const slug = await pics(admin, { bulkUpload: true, filesizeLimit: 100, mimeTypes: ["image/*"] });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    await expect(page.getByText("Images, up to 100 bytes each.")).toBeVisible();
+    const sent: string[] = [];
+    page.on("request", (r) => r.method() === "POST" && r.url().includes(`/api/${slug}`) && sent.push(r.url()));
+    await chooser(page).setInputFiles([
+      png("fine.png"),
+      { name: "huge.png", mimeType: "image/png", buffer: Buffer.alloc(500, 1) },
+      pdf("menu.pdf"),
+    ]);
+    await expect(page.getByText("1 uploaded, 2 refused.")).toBeVisible();
+    await expect(uploads(page).getByText("huge.png is 500 bytes; files here can be up to 100 bytes.")).toBeVisible();
+    await expect(uploads(page).getByText("menu.pdf is application/pdf; this collection takes image/*.")).toBeVisible();
+    expect(sent).toHaveLength(1);
+    await expectAccessible(page);
+  });
+
+  test("what the server refuses shows its reason on that file", async ({ page, admin }) => {
+    const slug = await pics(admin, { bulkUpload: true, filesizeLimit: 100 });
+    // The page is told of no limit, so only the server's own check stands.
+    await page.route("**/api/admin/collections", async (route) => {
+      const res = await route.fetch();
+      const body = (await res.json()) as { docs: { schema: { slug: string; upload?: Record<string, unknown> } }[] };
+      for (const d of body.docs) if (d.schema.slug === slug) d.schema.upload!.filesizeLimit = null;
+      await route.fulfill({ response: res, json: body });
+    });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    await chooser(page).setInputFiles([
+      { name: "huge.png", mimeType: "image/png", buffer: Buffer.alloc(500, 1) },
+      // Named as an image, but its bytes are text: the server reads the bytes.
+      { name: "fake.png", mimeType: "image/png", buffer: Buffer.from("just some words") },
+    ]);
+    await expect(page.getByText("0 uploaded, 2 refused.")).toBeVisible();
+    await expect(uploads(page).getByText("the file is over this collection's limit of 100 bytes")).toBeVisible();
+    await expect(uploads(page).getByText(/this file is text\/plain; this collection takes image\/\*, application\/pdf/)).toBeVisible();
+    expect(await docs(admin, slug)).toEqual([]);
+  });
+
+  test("cancel aborts", async ({ page, admin }) => {
+    const slug = await pics(admin);
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    // Held at the network, so the upload is still in flight when Cancel is pressed.
+    let held: (() => void) | undefined;
+    await page.route(`**/api/${slug}?wait=true`, (route) => {
+      held = () => void route.abort().catch(() => {});
+    });
+    await chooser(page).setInputFiles([png("slow.png")]);
+    const item = uploads(page).getByRole("listitem").filter({ hasText: "slow.png" });
+    await expect(item.getByRole("progressbar", { name: "Uploading slow.png" })).toBeVisible();
+    await expectAccessible(page);
+    await item.getByRole("button", { name: "Cancel upload of slow.png" }).click();
+    await expect(item.getByText("slow.png cancelled")).toBeVisible();
+    await expect(page.getByText("0 uploaded, 1 cancelled.")).toBeVisible();
+    held?.();
+    expect(await docs(admin, slug)).toEqual([]);
+  });
+
+  test("required alt asked before upload", async ({ page, admin }) => {
+    const slug = await pics(
+      admin,
+      { bulkUpload: true },
+      { fields: [{ name: "alt", type: "text", required: true }, { name: "caption", type: "text" }] },
+    );
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    await chooser(page).setInputFiles([png("cat.png"), png("dog.png")]);
+    const form = page.getByRole("region", { name: "Details for 2 files" });
+    await expect(form).toBeVisible();
+    // Only what's required and has no default is asked.
+    await expect(form.getByLabel(/Caption/)).toHaveCount(0);
+    await expectAccessible(page);
+    await form.getByRole("group", { name: "cat.png" }).getByLabel(/Alt/).fill("A cat asleep");
+    await form.getByRole("button", { name: "Upload 2 files" }).click();
+    await expect(form.getByRole("group", { name: "dog.png" }).getByText("Alt is required")).toBeVisible();
+    await expect(form.getByRole("group", { name: "dog.png" }).getByLabel(/Alt/)).toBeFocused();
+    await form.getByRole("group", { name: "dog.png" }).getByLabel(/Alt/).fill("A dog running");
+    await form.getByRole("button", { name: "Upload 2 files" }).click();
+    await expect(page.getByText("2 uploaded.")).toBeVisible();
+    await expect(form).toBeHidden();
+    // The alt text is the thumbnail's.
+    await expect(tile(page, /cat\.png/).getByRole("img", { name: "A cat asleep" })).toBeVisible();
+    const alts = (await docs(admin, slug)).map((d) => d.alt).sort();
+    expect(alts).toEqual(["A cat asleep", "A dog running"]);
+  });
+
+  test("processing sizes show, then the thumbnail arrives", async ({ page, admin }) => {
+    const slug = await pics(admin);
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    // The first reads answer as if the size job hadn't run yet.
+    let early = 2;
+    await page.route(new RegExp(`/api/${slug}(\\?|$)`), async (route) => {
+      const res = await route.fetch();
+      if (route.request().method() !== "GET" || early <= 0) return route.fulfill({ response: res });
+      early--;
+      const body = (await res.json()) as { docs: Record<string, unknown>[] };
+      for (const d of body.docs) {
+        d.sizes = { thumbnail: { url: null, width: null, height: null, filename: null } };
+        d.thumbnailURL = null;
+      }
+      await route.fulfill({ response: res, json: body });
+    });
+    await page.route(`**/api/${slug}?wait=true`, async (route) => {
+      const res = await route.fetch();
+      const d = (await res.json()) as Record<string, unknown>;
+      await route.fulfill({ response: res, json: { ...d, sizes: { thumbnail: { url: null } }, thumbnailURL: null } });
+    });
+    await chooser(page).setInputFiles([png("fresh.png")]);
+    await expect(tile(page, /fresh\.png/).getByText("Processing sizes…")).toBeVisible();
+    await expectAccessible(page);
+    await expect(tile(page, /fresh\.png/).locator("img")).toHaveAttribute("src", /thumbnail|fresh/, { timeout: 15_000 });
+    await expect(tile(page, /fresh\.png/).getByText("Processing sizes…")).toHaveCount(0);
+  });
+
+  test("grid or list, remembered; search by filename; uploads go into the folder viewed", async ({ page, admin }) => {
+    const slug = await pics(admin, {}, { folders: true });
+    for (const name of ["apple.png", "pear.png"]) {
+      const res = await admin.post(`/api/${slug}`, { multipart: { file: png(name) } });
+      expect(res.status(), await res.text()).toBe(201);
+    }
+    const box = await post(admin, "/api/folders", { name: "Fruit box", collections: [slug] });
+    expect(box.status(), await box.text()).toBe(201);
+    const { id: folder } = (await box.json()) as { id: string };
+
+    await signIn(page, "author");
+    await page.goto(`/admin/collections/${slug}/`);
+    await expect(page.getByRole("button", { name: "Grid" })).toHaveAttribute("aria-pressed", "true");
+    await expect(tile(page, "Fruit box")).toBeVisible();
+    await page.getByRole("button", { name: "List" }).click();
+    await expect(page.getByRole("table", { name: "Pictures" }).getByRole("link", { name: /apple\.png/ }).first()).toBeVisible();
+    await expectAccessible(page);
+    await page.reload();
+    await expect(page.getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
+    await page.getByRole("button", { name: "Grid" }).click();
+
+    await page.getByLabel("Search pictures").fill("pear");
+    await page.getByRole("button", { name: "Search" }).click();
+    await expect(tile(page, /pear\.png/)).toBeVisible();
+    await expect(tile(page, /apple\.png/)).toHaveCount(0);
+
+    await page.goto(`/admin/collections/${slug}/?folder=${folder}`);
+    await expect(page.getByText("This folder is empty.")).toBeVisible();
+    await chooser(page).setInputFiles([png("filed.png")]);
+    await expect(tile(page, /filed\.png/)).toBeVisible();
+    const filed = (await docs(admin, slug)).find((d) => d.filename === "filed.png");
+    expect(filed?.folder).toBe(folder);
+  });
+
+  test("a Viewer can browse but not upload; an Author can upload", async ({ page, admin }) => {
+    const slug = await pics(admin);
+    const res = await admin.post(`/api/${slug}`, { multipart: { file: png("seen.png") } });
+    expect(res.status(), await res.text()).toBe(201);
+    await signIn(page, "viewer");
+    await page.goto(`/admin/collections/${slug}/`);
+    await expect(tile(page, /seen\.png/)).toBeVisible();
+    await expect(chooser(page)).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Upload", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Add from URL" })).toHaveCount(0);
+    await expectAccessible(page);
+  });
+});
