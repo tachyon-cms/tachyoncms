@@ -49,11 +49,25 @@ test("a crop goes in whole pixels inside the image, the focal point within it", 
     crop: { x: 2, y: 0, width: 1, height: 2, unit: "px" },
     focalPoint: { x: 50, y: 50 },
   });
+  // The start stops at the last pixel, so the crop keeps one.
+  expect(imageEdits({ crop: { x: 100, y: 0, width: 5, height: 100 }, focal: { x: 50, y: 50 } }, { ...on, width: 3, height: 2 })?.crop).toEqual({
+    x: 2,
+    y: 0,
+    width: 1,
+    height: 2,
+    unit: "px",
+  });
   // A focal point outside the crop is pulled to its nearest edge.
   expect(imageEdits({ crop: { x: 50, y: 50, width: 50, height: 50 }, focal: { x: 10, y: 80 } }, on)).toEqual({
     crop: { x: 200, y: 150, width: 200, height: 150, unit: "px" },
     focalPoint: { x: 0, y: 60 },
   });
+});
+
+test("a crop that rounds to the whole image is no crop", () => {
+  const crop = { x: 0.3, y: 0, width: 99.7, height: 100 };
+  expect(imageEdits({ crop, focal: { x: 50, y: 50 } }, { ...on, width: 100, height: 100 })).toBeNull();
+  expect(imageEdits({ crop, focal: { x: 20, y: 50 } }, { ...on, width: 100, height: 100 })).toEqual({ focalPoint: { x: 20, y: 50 } });
 });
 
 test("an option that's off is never sent", () => {

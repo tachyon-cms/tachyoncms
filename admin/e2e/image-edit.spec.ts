@@ -51,6 +51,22 @@ test.describe("the image dialog", () => {
     expect((await one(admin, slug, doc.id)).alt).toBe("Cropped");
   });
 
+  test("a focal point alone keeps the file and stores where it is", async ({ page, admin }) => {
+    const slug = await pics(admin);
+    const doc = await stored(admin, slug, "focal.png", {}, PICTURE);
+    const before = (await one(admin, slug, doc.id)) as unknown as Sized & { filename: string; filesize: number };
+    await open(page, slug, doc.id);
+    const sent = page.waitForRequest((r) => r.method() === "PATCH" && r.url().includes(`/api/${slug}/${doc.id}`));
+    await page.keyboard.press("Shift+ArrowLeft");
+    await page.keyboard.press("ArrowDown");
+    await dialog(page).getByRole("button", { name: "Save" }).click();
+    expect((await sent).postDataJSON()).toEqual({ uploadEdits: { focalPoint: { x: 40, y: 51 } } });
+    await expect(panel(page).getByText("Image saved.")).toBeVisible();
+    const after = (await one(admin, slug, doc.id)) as unknown as Sized & { filename: string; filesize: number };
+    expect([after.focalX, after.focalY]).toEqual([40, 51]);
+    expect([after.width, after.height, after.filename, after.filesize]).toEqual([before.width, before.height, before.filename, before.filesize]);
+  });
+
   test("a click sets the focal point and a dragged handle crops", async ({ page, admin }) => {
     const slug = await pics(admin);
     const doc = await stored(admin, slug, "drag.png", {}, PICTURE);

@@ -188,6 +188,7 @@
             role="slider"
             tabindex="0"
             aria-label={t("media.focalPoint")}
+            aria-roledescription={t("media.focalRole")}
             aria-valuemin="0"
             aria-valuemax="100"
             aria-valuenow={Math.round(focal.x)}

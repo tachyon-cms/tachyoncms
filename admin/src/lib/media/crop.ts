@@ -60,8 +60,11 @@ export function imageEdits(
   { crop, focal }: { crop: Rect; focal: Point },
   o: { crop: boolean; focal: boolean; width: number; height: number; from: Point },
 ): { crop?: Rect & { unit: "px" }; focalPoint?: Point } | null {
-  if (!o.crop || same(crop, FULL)) return o.focal && (focal.x !== o.from.x || focal.y !== o.from.y) ? { focalPoint: focal } : null;
-  const out: ReturnType<typeof imageEdits> = { crop: { ...cropPixels(crop, o.width, o.height), unit: "px" } };
+  const px = cropPixels(crop, o.width, o.height);
+  // A crop that rounds to every pixel would only make the same image again.
+  const whole = same(px, { x: 0, y: 0, width: o.width, height: o.height });
+  if (!o.crop || same(crop, FULL) || whole) return o.focal && (focal.x !== o.from.x || focal.y !== o.from.y) ? { focalPoint: focal } : null;
+  const out: ReturnType<typeof imageEdits> = { crop: { ...px, unit: "px" } };
   if (o.focal) {
     const within = (v: number, start: number, size: number) => hundredths(clamp(((v - start) / size) * 100, 0, 100));
     out.focalPoint = { x: within(focal.x, crop.x, crop.width), y: within(focal.y, crop.y, crop.height) };
