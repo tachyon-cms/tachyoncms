@@ -2352,7 +2352,14 @@ mod tests {
             &f,
             json!({"email": "jo@example.com", "site": "https://example.com/a"}),
         );
+        ok(&f, json!({"email": "jo.x+tag@example.com"}));
+        ok(&f, json!({"email": format!("{}@example.com", "a".repeat(64))}));
+        let too_long = format!("{}@example.com", "a".repeat(65));
         for bad in [
+            "jo@example..com",
+            "jo..x@example.com",
+            too_long.as_str(),
+            "jo\u{7}@example.com",
             "jo",
             "jo@",
             "@example.com",
