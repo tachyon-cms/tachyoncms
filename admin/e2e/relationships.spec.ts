@@ -104,6 +104,19 @@ test.describe("relationships", { tag: "@cross" }, () => {
     expect((await stored(admin, "reviews", review.id)).author).toBe(await userId(admin, USERS.editor.email));
   });
 
+  test("read-only links still open their documents", async ({ page, admin }) => {
+    const t = await topic(admin);
+    const review = await make(admin, "reviews", { title: uniqueTitle("Review"), topic: t.id });
+    await signIn(page, "viewer");
+    await page.goto(`/admin/collections/reviews/${review.id}/`);
+    const chosenTopic = page.getByRole("group", { name: "Topic", exact: true });
+    await expect(chosenTopic.getByRole("link", { name: t.name as string })).toHaveAttribute("href", `/admin/collections/topics/${t.id}/`);
+    await expect(chosenTopic.getByRole("button")).toHaveCount(0);
+    await expect(combo(page, "Topic")).toHaveCount(0);
+    await expect(page.getByRole("group", { name: "Picks" }).getByText("None")).toBeVisible();
+    await expectAccessible(page);
+  });
+
   test("polymorphic and hasMany save and reload", async ({ page, admin }) => {
     const [a, b, c] = [await topic(admin), await topic(admin), await topic(admin)];
     const article = await make(admin, "articles", { title: uniqueTitle("Article") });
@@ -173,6 +186,22 @@ test.describe("relationships", { tag: "@cross" }, () => {
     await expect(results(page)).toHaveText([`Live ${mark}`]);
     await combo(page, "Topic").fill(mark);
     await expect(results(page)).toHaveCount(2);
+  });
+
+  test("a link the field can't take is named neutrally, not as a draft", async ({ page, admin }) => {
+    const mark = uniqueTitle("x").split(" ")[1];
+    const dead = await topic(admin, `Dead ${mark}`);
+    const review = await make(admin, "reviews", { title: uniqueTitle("Review") });
+    // An Editor's schema leaves filterOptions out, so only the save can refuse it.
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/reviews/${review.id}/`);
+    await pick(page, combo(page, "Live topic"), mark, dead.name as string);
+    await save(page).click();
+    const message = "Live topic links to a document it can't take: one in the Trash, not published, or outside what the field allows";
+    await expect(page.locator(".summary").getByRole("link", { name: message })).toBeVisible();
+    await expect(page.locator(".field-error").filter({ hasText: message })).toBeVisible();
+    await expect(page.getByText(/draft that isn't published/)).toHaveCount(0);
+    expect((await stored(admin, "reviews", review.id)).liveTopic ?? null).toBeNull();
   });
 
   test("join table pages", async ({ page, admin }) => {

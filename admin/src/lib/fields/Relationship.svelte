@@ -11,7 +11,7 @@
   import Icon from "#lib/ui/icons/Icon.svelte";
   import Field from "./Field.svelte";
   import { formContext, type FieldProps } from "./props.ts";
-  import { type Link, linksOf, linkTitle, schemaOf, searchable, searchQuery, targetsOf, valueOf } from "./relationship.ts";
+  import { type Link, linksOf, linkTitle, schemaOf, searchable, searchableTitle, searchQuery, targetsOf, valueOf } from "./relationship.ts";
 
   // A link to other documents (D14a): the chosen ones, each opening its edit screen, and a
   // combobox that searches the target by its title. Several targets: a collection first.
@@ -31,12 +31,20 @@
   const names = (slug: string) => labelOf(schemaOf(slug) ?? { slug });
   // A `$user.id` field is the server's to fill on create (F-C3).
   const creating = $derived(form.mode === "create" && defaultsToCaller(field));
-  // Nothing to search (only users, and they can't list them): shown as text, as any
-  // read-only field.
+  // Nothing to search: read-only, or only users and they can't list them.
   const display = $derived(readOnly || creating || !offered.length);
+  // Profiles have no edit screen of their own to link to yet, so users are text, as any
+  // read-only field; so is a `$user.id` field before the server fills it.
+  const asText = $derived(creating || (display && targets.every((s) => s === "users")));
   const max = $derived(field.maxRows as number | undefined);
   const full = $derived(many && max != null && chosen.length >= max);
-  const note = $derived(full ? t("rows.atMost", { count: max ?? 0 }) : undefined);
+  const note = $derived(
+    full
+      ? t("rows.atMost", { count: max ?? 0 })
+      : target && !searchableTitle(target)
+        ? t("relationship.newest", { label: names(target).plural })
+        : undefined,
+  );
   const title = (l: Link) => linkTitle(form.links, l);
 
   // Each link's key, beside the list as Rows keeps them, so focus and drag follow a link that moves.
@@ -135,11 +143,32 @@
   const line = (i: number) => (!drag || drag.to === drag.from || i !== drag.to ? null : drag.to < drag.from ? "before" : "after");
 </script>
 
-{#if display}
-  <Field {field} {errors} readOnly {compact} {note}>
+{#snippet named(l: Link)}
+  {#if form.links.has(`${l.relationTo}:${l.id}`)}
+    <a href={docHref(l.relationTo, l.id)}>{title(l)}</a>
+  {:else}
+    <span class="muted">{title(l)}</span>
+  {/if}
+  {#if poly}<span class="kind">{names(l.relationTo).singular}</span>{/if}
+{/snippet}
+
+{#if asText}
+  <Field {field} {errors} readOnly {compact}>
     {#snippet children(a)}
       <input {...a} type="text" readonly value={creating ? t("fields.userDefault") : chosen.map(title).join(", ")} />
     {/snippet}
+  </Field>
+{:else if display}
+  <Field {field} {errors} readOnly {compact} layout="fieldset">
+    {#if chosen.length}
+      <ol aria-label={t("relationship.chosen", { label })}>
+        {#each chosen as l, i (i)}
+          <li><span class="name">{@render named(l)}</span></li>
+        {/each}
+      </ol>
+    {:else}
+      <p class="none">{t("fields.select.none")}</p>
+    {/if}
   </Field>
 {:else}
   <Field {field} {errors} {readOnly} {compact} {note}>
@@ -155,14 +184,7 @@
                     ><Icon name="grip" /></span
                   >
                 {/if}
-                <span class="name">
-                  {#if form.links.has(`${l.relationTo}:${l.id}`)}
-                    <a href={docHref(l.relationTo, l.id)}>{name}</a>
-                  {:else}
-                    <span class="muted">{name}</span>
-                  {/if}
-                  {#if poly}<span class="kind">{names(l.relationTo).singular}</span>{/if}
-                </span>
+                <span class="name">{@render named(l)}</span>
                 <span class="acts">
                   {#if many}
                     <button type="button" data-act="up" aria-label={t("rows.moveUp", { row: name })} disabled={i === 0} onclick={() => move(i, i - 1, "up")}
@@ -273,6 +295,10 @@
   }
   .name a {
     font-weight: 600;
+  }
+  .none {
+    margin: 0;
+    color: var(--c-muted);
   }
   .muted,
   .kind {

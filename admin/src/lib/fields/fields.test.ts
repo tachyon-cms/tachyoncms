@@ -613,3 +613,36 @@ test("the failures reach a list inside a block inside an array, with its own row
   const check = (f: { type: string; required?: unknown }, path: string) => (f.required ? `${path} is required` : null);
   expect(failuresOf(fields, new Map(), check, doc)).toEqual([{ path: "items.0.layout.0.links.1.href", message: "items.0.layout.0.links.1.href is required" }]);
 });
+
+test("the combobox shows only the latest search's answer, whichever comes back first", async () => {
+  const pending: Record<string, { ok: (o: { value: string; label: string }[]) => void; fail: (e: Error) => void }> = {};
+  render(Combobox, {
+    props: {
+      label: "Find",
+      search: (q: string) => new Promise((ok, fail) => (pending[q] = { ok, fail })),
+      onpick: () => {},
+    },
+  });
+  const settled = () => new Promise((r) => setTimeout(r, 0));
+  const box = screen.getByRole("combobox", { name: "Find" });
+  const status = screen.getByRole("status");
+  await typeIn(box, "a");
+  await typeIn(box, "ab");
+  pending.ab.ok([{ value: "ab", label: "Abbey" }]);
+  await vi.waitFor(() => expect(screen.getByRole("option", { name: "Abbey" })).toBeTruthy());
+  // The first search answers last: it's ignored.
+  pending.a.ok([{ value: "a", label: "Apple" }]);
+  // Long enough for the late answer to land and render, had it counted.
+  await settled();
+  expect(screen.queryByRole("option", { name: "Apple" })).toBeNull();
+  expect(status.textContent).toBe("1 result");
+  // An older failure doesn't replace a newer success either.
+  await typeIn(box, "abb");
+  await typeIn(box, "abbe");
+  pending.abbe.ok([{ value: "abbe", label: "Abbey Road" }]);
+  await vi.waitFor(() => expect(screen.getByRole("option", { name: "Abbey Road" })).toBeTruthy());
+  pending.abb.fail(new Error("offline"));
+  await settled();
+  expect(status.textContent).toBe("1 result");
+  expect(screen.getByRole("option", { name: "Abbey Road" })).toBeTruthy();
+});

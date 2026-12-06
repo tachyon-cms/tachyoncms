@@ -252,5 +252,8 @@
   "join.title": "Title",
   "join.page": "Page {page}",
   "join.empty": "No {label} link here yet.",
-  "join.failed": "Couldn't load page {page}: {detail}"
+  "join.failed": "Couldn't load page {page}: {detail}",
+  "relationship.newest": "Titles of {label} can't be searched; showing the newest 10.",
+  "save.missingLink": "{label} links to a document it can't take: one in the Trash, not published, or outside what the field allows",
+  "save.missingLinkField": "links to a document it can't take: one in the Trash, not published, or outside what the field allows"
 }

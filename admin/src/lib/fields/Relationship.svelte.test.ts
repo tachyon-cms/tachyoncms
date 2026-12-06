@@ -120,7 +120,7 @@ test("filterOptions is ANDed", () => {
   const articles: Field = { name: "f", type: "relationship", relationTo: "articles" };
   expect(searchQuery(articles, "articles", "x")).toMatchObject({ draft: true, select: { title: true } });
   session.access!.collections.articles.fields = {};
-  expect(searchQuery(articles, "articles", "x")).toEqual({ limit: 10, depth: 0, draft: true });
+  expect(searchQuery(articles, "articles", "x")).toEqual({ limit: 10, depth: 0, draft: true, sort: "-createdAt" });
 });
 
 test("users link read-only without manage-users", async () => {
@@ -228,4 +228,58 @@ test("a link the caller can't read, and a failed search, each say so", async () 
   renderField("relationship", { relationTo: "topics" }, null);
   await typeIn(box(), "ap");
   await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe("Couldn't search: it broke"));
+});
+
+test("the title is found inside rows and collapsibles, and a virtual title is searched as its source", () => {
+  const field = (to: string): Field => ({ name: "f", type: "relationship", relationTo: to });
+  const read = (...names: string[]) => ({ read: true, fields: Object.fromEntries(names.map((n) => [n, { read: true }])) });
+  Object.assign(session.access!.collections, { rowed: read("name"), people: read("author", "authorName") });
+  session.schemas.push(
+    entry("rowed", { fields: [{ type: "row", fields: [{ type: "collapsible", fields: [{ name: "name", type: "text" }] }] }] }),
+    entry("people", {
+      admin: { useAsTitle: "authorName" },
+      fields: [
+        { name: "author", type: "relationship", relationTo: "users" },
+        { name: "authorName", type: "text", virtual: "author.name" },
+      ],
+    }),
+  );
+  expect(searchQuery(field("rowed"), "rowed", "ap").where).toEqual({ name: { like: "ap" } });
+  // The server fills a virtual field in any list, whatever the depth, and filters it as its source.
+  expect(searchQuery(field("people"), "people", "ap")).toMatchObject({ where: { authorName: { like: "ap" } }, select: { authorName: true } });
+});
+
+test("drafts are searched only by those who may read them", () => {
+  const articles: Field = { name: "f", type: "relationship", relationTo: "articles" };
+  expect(searchQuery(articles, "articles", "x").draft).toBe(true);
+  session.access!.collections.articles.readDrafts = false;
+  expect(searchQuery(articles, "articles", "x")).not.toHaveProperty("draft");
+});
+
+test("a title that can't be searched says so, shows the newest, and still finds an id", async () => {
+  Object.assign(session.access!.collections, { scores: { read: true, fields: { points: { read: true } } } });
+  session.schemas.push(entry("scores", { labels: { singular: "Score", plural: "Scores" }, admin: { useAsTitle: "points" }, fields: [{ name: "points", type: "number" }] }));
+  const field: Field = { name: "f", type: "relationship", relationTo: "scores" };
+  expect(searchQuery(field, "scores", "12")).toEqual({ limit: 10, depth: 0, sort: "-createdAt", select: { points: true } });
+  expect(searchQuery(field, "scores", T1).where).toEqual({ id: { equals: T1 } });
+  // With a searchable title, an id finds its document too.
+  expect(searchQuery({ ...field, relationTo: "topics" }, "topics", T1).where).toEqual({ or: [{ name: { like: T1 } }, { id: { equals: T1 } }] });
+  renderField("relationship", field, null);
+  const hint = screen.getByText("Titles of Scores can't be searched; showing the newest 10.");
+  expect(box().getAttribute("aria-describedby")).toContain(hint.id);
+});
+
+test("read-only links stay links, without buttons or a search", () => {
+  const links = new SvelteMap([
+    [`topics:${T1}`, { title: "Apples" }],
+    [`topics:${T2}`, { title: "Apricots" }],
+  ]);
+  renderField("relationship", { relationTo: "topics", hasMany: true }, [T1, T2], { links, readOnly: true });
+  expect(screen.getByRole("group", { name: "Thing" })).toBeTruthy();
+  expect(screen.getAllByRole("link").map((a) => a.textContent)).toEqual(["Apples", "Apricots"]);
+  expect(screen.queryAllByRole("button")).toEqual([]);
+  expect(screen.queryByRole("combobox")).toBeNull();
+  cleanup();
+  renderField("relationship", { relationTo: "topics" }, null, { readOnly: true });
+  expect(screen.getByText("None")).toBeTruthy();
 });

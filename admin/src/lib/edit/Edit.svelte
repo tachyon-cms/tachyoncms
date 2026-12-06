@@ -214,16 +214,20 @@
   }
 
   /** A save the server refused or never answered: what it said, and each field it named. A
-   * publish refused for links to unpublished drafts names each such field (D15). */
-  async function refused(err: unknown) {
+   * link the server can't match (`missing-link`) names each such field (D15): as a draft not
+   * yet published only when `publishing` a collection with drafts, since the same answer
+   * comes for a link in the Trash, gone, or outside the field's `filterOptions`. */
+  async function refused(err: unknown, publishing = false) {
     problem = err instanceof ApiError && err.status === 0 ? { text: t("save.failed") } : errorText(err);
     await tick();
     if (!(err instanceof ApiError) || !err.errors.length) return;
     if (err.code !== "missing-link") return showErrors(err.errors);
     // The entry for errors past the cap has no path, and stays as the server words it.
-    const linkMessage = t("publish.missingLinkField");
+    const drafty = publishing && drafts;
+    const linkMessage = drafty ? t("publish.missingLinkField") : t("save.missingLinkField");
+    const named = (label: string) => (drafty ? t("publish.missingLink", { label }) : t("save.missingLink", { label }));
     await showErrors(err.errors.map((x) => (x.path ? { ...x, message: linkMessage } : x)));
-    failures = failures.map((f) => (f.message === linkMessage ? { ...f, label: "", message: t("publish.missingLink", { label: f.label }) } : f));
+    failures = failures.map((f) => (f.message === linkMessage ? { ...f, label: "", message: named(f.label) } : f));
   }
 
   /** Shows `errors` on the form (D13): each on its field, what holds it opened, all listed in the
@@ -363,7 +367,7 @@
     try {
       return await serial(() => withStale(act, button !== "saveDraft" && button !== "unpublish" && button !== "schedule"));
     } catch (err) {
-      await refused(err);
+      await refused(err, button !== "saveDraft" && button !== "unpublish");
     } finally {
       saving = false;
       busy = null;
