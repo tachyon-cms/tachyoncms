@@ -1,4 +1,5 @@
 import { getContext } from "svelte";
+import type { Query } from "#lib/api/where.ts";
 import type { ListAt } from "#lib/form/conditions.ts";
 import type { LinkCache } from "#lib/form/values.ts";
 import type { Field } from "#lib/session.svelte.ts";
@@ -50,6 +51,8 @@ export type FormContext = {
   open?: Set<unknown>;
   /** Told of each edit, by data path, so the field's errors can clear. */
   edited?: (path: string) => void;
+  /** Reads the document again with `query`, as a join's next page needs. */
+  read?: (query: Query) => Promise<Record<string, unknown>>;
 };
 export type FieldState = { readOnly: boolean; errors: string[]; access: { create: boolean; update: boolean } };
 export const FORM = Symbol("form");

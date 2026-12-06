@@ -214,16 +214,18 @@
   }
 
   /** A save the server refused or never answered: what it said, and each field it named. A
-   * publish refused for links to unpublished drafts names each such field (D15). */
+   * link the server can't match (`missing-link`) names each such field (D15), in words that
+   * fit every reason the server gives that answer: a draft, the Trash, gone, or outside the
+   * field's `filterOptions`. */
   async function refused(err: unknown) {
     problem = err instanceof ApiError && err.status === 0 ? { text: t("save.failed") } : errorText(err);
     await tick();
     if (!(err instanceof ApiError) || !err.errors.length) return;
     if (err.code !== "missing-link") return showErrors(err.errors);
     // The entry for errors past the cap has no path, and stays as the server words it.
-    const linkMessage = t("publish.missingLinkField");
+    const linkMessage = t("save.missingLinkField");
     await showErrors(err.errors.map((x) => (x.path ? { ...x, message: linkMessage } : x)));
-    failures = failures.map((f) => (f.message === linkMessage ? { ...f, label: "", message: t("publish.missingLink", { label: f.label }) } : f));
+    failures = failures.map((f) => (f.message === linkMessage ? { ...f, label: "", message: t("save.missingLink", { label: f.label }) } : f));
   }
 
   /** Shows `errors` on the form (D13): each on its field, what holds it opened, all listed in the
@@ -372,6 +374,7 @@
   }
 
   const target = $derived<Target>({ slug, id, global });
+  context.read = (query) => readDoc(target, drafts && can(slug, "readDrafts"), query);
 
   // Autosave (D15), where the collection asks for it.
   const interval = $derived.by(() => {

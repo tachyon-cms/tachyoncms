@@ -1,5 +1,4 @@
 import type { Component } from "svelte";
-import { defaultsToCaller } from "#lib/form/values.ts";
 import type { Field } from "#lib/session.svelte.ts";
 import ArrayField from "./Array.svelte";
 import Blocks from "./Blocks.svelte";
@@ -9,11 +8,13 @@ import Collapsible from "./Collapsible.svelte";
 import DateField from "./Date.svelte";
 import Email from "./Email.svelte";
 import Group from "./Group.svelte";
+import Join from "./Join.svelte";
 import Json from "./Json.svelte";
 import NumberField from "./Number.svelte";
 import Point from "./Point.svelte";
 import { adminOf, type FieldProps } from "./props.ts";
 import Radio from "./Radio.svelte";
+import Relationship from "./Relationship.svelte";
 import Row from "./Row.svelte";
 import Select from "./Select.svelte";
 import Slug from "./Slug.svelte";
@@ -21,7 +22,6 @@ import Tabs from "./Tabs.svelte";
 import Text from "./Text.svelte";
 import Textarea from "./Textarea.svelte";
 import Url from "./Url.svelte";
-import UserDefault from "./UserDefault.svelte";
 import Virtual from "./Virtual.svelte";
 
 export type { FieldProps };
@@ -48,13 +48,14 @@ export const registry: Record<string, Component<FieldProps>> = {
   tabs: Tabs,
   array: ArrayField,
   blocks: Blocks,
+  relationship: Relationship,
+  join: Join,
 };
 
-/** What edits `field`: nothing for `admin.hidden`; a virtual field's value as read; a
- * `$user.id` field's own; else its kind's, when one is registered. */
+/** What edits `field`: nothing for `admin.hidden`; a virtual field's value as read; else its
+ * kind's, when one is registered. */
 export function editorFor(field: Field): Component<FieldProps> | undefined {
   if (adminOf(field).hidden) return undefined;
   if (field.virtual) return Virtual;
-  if (defaultsToCaller(field)) return UserDefault;
   return registry[field.type];
 }

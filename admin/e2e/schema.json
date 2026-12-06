@@ -46,6 +46,7 @@
       { "name": "slug", "type": "slug", "from": "title" },
       { "name": "topic", "type": "relationship", "relationTo": "topics" },
       { "name": "related", "type": "relationship", "relationTo": "articles" },
+      { "name": "liveTopic", "type": "relationship", "relationTo": "topics", "filterOptions": { "name": { "like": "live" } } },
       { "name": "body", "type": "richText", "relationTo": ["articles"] }
     ]
   },
@@ -247,6 +248,55 @@
     "fields": [
       { "name": "siteName", "type": "text" },
       { "name": "tagline", "type": "text" }
+    ]
+    },
+  {
+    "slug": "secrets",
+    "labels": { "singular": "Secret", "plural": "Secrets" },
+    "access": { "read": { "visibility": "public" } },
+    "admin": { "useAsTitle": "name", "group": "Tests" },
+    "fields": [
+      { "name": "name", "type": "text", "required": true },
+      { "name": "visibility", "type": "select", "options": ["public", "private"] }
+    ]
+  },
+  {
+    "slug": "scores",
+    "labels": { "singular": "Score", "plural": "Scores" },
+    "admin": { "useAsTitle": "points", "group": "Tests" },
+    "fields": [{ "name": "points", "type": "number", "required": true }]
+  },
+  {
+    "slug": "reviews",
+    "labels": { "singular": "Review", "plural": "Reviews" },
+    "admin": { "useAsTitle": "title", "group": "Tests" },
+    "fields": [
+      { "name": "title", "type": "text", "required": true },
+      { "name": "author", "type": "relationship", "relationTo": "users" },
+      { "name": "topic", "type": "relationship", "relationTo": "topics" },
+      { "name": "liveTopic", "type": "relationship", "relationTo": "topics", "filterOptions": { "name": { "like": "live" } } },
+      { "name": "picks", "type": "relationship", "relationTo": "topics", "hasMany": true, "maxRows": 3 },
+      { "name": "subjects", "type": "relationship", "relationTo": ["topics", "articles", "users"], "hasMany": true },
+      { "name": "secret", "type": "relationship", "relationTo": "secrets" },
+      { "name": "score", "type": "relationship", "relationTo": "scores" },
+      {
+        "name": "sources",
+        "type": "array",
+        "fields": [
+          { "name": "note", "type": "text" },
+          { "name": "topic", "type": "relationship", "relationTo": "topics" }
+        ]
+      }
+    ]
+  },
+  {
+    "slug": "topics",
+    "labels": { "singular": "Topic", "plural": "Topics" },
+    "access": { "read": { "signedIn": true } },
+    "admin": { "useAsTitle": "name" },
+    "fields": [
+      { "name": "name", "type": "text", "required": true },
+      { "name": "reviews", "type": "join", "collection": "reviews", "on": "topic", "defaultLimit": 2 }
     ]
   }
 ]
