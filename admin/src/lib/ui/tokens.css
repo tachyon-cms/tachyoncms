@@ -12,6 +12,7 @@
   --c-border: #80848a; /* 3.8:1 on white, 3.5:1 on bg */
   --c-line: #d5d8dc; /* decorative only */
   --c-accent: #0864b1; /* 6.1:1 */
+  --c-accent-soft: #eaf3fb; /* a highlight: --c-text 15.1:1, --c-muted 5.7:1 on it */
   --c-danger: #b42318; /* 6.6:1 */
   --c-warn: #8a5a00; /* 5.9:1 */
   --c-ok: #1a7f37; /* 5.1:1 */

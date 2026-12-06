@@ -8,28 +8,31 @@
   import { editorFor } from "#lib/fields/registry.ts";
   import { clientCheck } from "#lib/form/checks.ts";
   import { t } from "#lib/i18n/t.ts";
-  import type { Field } from "#lib/session.svelte.ts";
+  import type { Asked } from "./upload.ts";
 
   // The small form each file gets before it uploads, for the required fields with no
-  // default (an alt text, say), as the reference's bulk upload asks for them.
+  // default (an alt text, say), as the reference's bulk upload asks for them. Values are kept
+  // by data path. Its heading takes focus as it opens, so it's read out and Tab goes on into it.
   let {
     fields,
     items = $bindable(),
     onupload,
     oncancel,
-  }: { fields: Field[]; items: Pending[]; onupload: () => void; oncancel: () => void } = $props();
+  }: { fields: Asked[]; items: Pending[]; onupload: () => void; oncancel: () => void } = $props();
   const id = $props.id();
   let section = $state<HTMLElement>();
+  let heading = $state<HTMLElement>();
+  $effect(() => heading?.focus());
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
     let ok = true;
     for (const item of items) {
       item.errors = {};
-      for (const f of fields) {
-        const message = clientCheck(f, item.values[f.name!], { draft: false });
+      for (const { path, field } of fields) {
+        const message = clientCheck(field, item.values[path], { draft: false });
         if (message) {
-          item.errors[f.name!] = [message];
+          item.errors[path] = [message];
           ok = false;
         }
       }
@@ -42,19 +45,19 @@
 
 <!-- A region by role, not a <section>: axe on a labelled <section> here crashes Firefox under Playwright. -->
 <div class="details" role="region" bind:this={section} aria-labelledby="{id}-title">
-  <h2 id="{id}-title">{t("media.details", { count: items.length })}</h2>
+  <h2 id="{id}-title" tabindex="-1" bind:this={heading}>{t("media.details", { count: items.length })}</h2>
   <form novalidate onsubmit={submit}>
     {#each items as item (item.key)}
       <fieldset>
         <legend>{item.file.name}</legend>
-        {#each fields as f (f.name)}
-          {@const Editor = editorFor(f)!}
+        {#each fields as { path, field } (path)}
+          {@const Editor = editorFor(field)!}
           <Editor
-            field={f}
-            path={f.name!}
-            bind:value={item.values[f.name!]}
+            {field}
+            {path}
+            bind:value={item.values[path]}
             readOnly={false}
-            errors={item.errors[f.name!] ?? []}
+            errors={item.errors[path] ?? []}
             access={{ create: true, update: true }}
           />
         {/each}

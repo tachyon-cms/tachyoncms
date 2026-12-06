@@ -99,9 +99,18 @@
   let uploader = $state<Uploads>();
   // New files go into the folder being viewed, when the caller may file them.
   const uploadFolder = $derived(browsing && list.folder && fieldAccess(slug, "folder").create ? list.folder : undefined);
+  // Inside a folder they can't file into, files land at the top: the zone says so.
+  const uploadNote = $derived(
+    browsing && list.folder && !uploadFolder ? t("media.notHere", { label: t("list.folders.all", { label: inline }) }) : undefined,
+  );
   // Re-reads while a file's sizes are still being made, a few times, so its thumbnail
   // arrives without a reload; the size job usually beats the `?wait=true` answer anyway.
   let polls = $state(0);
+  // Another page, search or folder starts the count again.
+  $effect(() => {
+    void `${slug}${page.url.search}`;
+    polls = 0;
+  });
   $effect(() => {
     if (!upload || !rows?.docs.some((d) => processing(d, upload)) || polls >= 15) return;
     const timer = setTimeout(() => {
@@ -339,6 +348,7 @@
         bind:this={uploader}
         {schema}
         folder={uploadFolder}
+        note={uploadNote}
         onuploaded={() => {
           polls = 0;
           changed++;

@@ -5,7 +5,12 @@
 
   // Where files are dropped or chosen (D18). The real file input is the keyboard's way in:
   // it takes focus and opens the picker on Enter or Space, so no path is drag-only.
-  let { upload, onfiles, extra }: { upload: UploadOptions; onfiles: (files: File[]) => void; extra?: Snippet } = $props();
+  let {
+    upload,
+    onfiles,
+    extra,
+    note,
+  }: { upload: UploadOptions; onfiles: (files: File[]) => void; extra?: Snippet; /** A line under the hint. */ note?: string } = $props();
 
   const bulk = $derived(upload.bulkUpload === true);
   const types = $derived(upload.mimeTypes ?? []);
@@ -33,6 +38,11 @@
   /** Opens the file picker, as the Upload button by the heading does. */
   export function open() {
     input?.click();
+  }
+
+  /** Puts focus back on the file input, where files are chosen. */
+  export function focus() {
+    input?.focus();
   }
 
   function take(list: FileList | File[] | null | undefined) {
@@ -85,6 +95,7 @@
     {@render extra?.()}
   </p>
   <p class="hint">{hint}</p>
+  {#if note}<p class="hint">{note}</p>{/if}
   {#if problem}<p class="field-error" role="alert">{problem}</p>{/if}
 </div>
 
@@ -100,7 +111,7 @@
   }
   .over {
     border-color: var(--c-accent);
-    background: #eaf3fb;
+    background: var(--c-accent-soft);
   }
   p {
     margin: 0;

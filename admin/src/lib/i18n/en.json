@@ -299,5 +299,8 @@
   "media.add": "Add",
   "media.adding": "Adding…",
   "media.added": "{name} added.",
-  "media.processing": "Processing sizes…"
+  "media.processing": "Processing sizes…",
+  "media.sizing": "Making sizes…",
+  "media.held": "Waiting for you to sign in again",
+  "media.notHere": "Files you upload here go to {label}, not this folder."
 }

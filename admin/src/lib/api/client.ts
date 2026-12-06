@@ -98,7 +98,8 @@ export function upload<T>(
     if (refused) return reject(refused);
     const xhr = new XMLHttpRequest();
     xhr.open("POST", path);
-    xhr.upload.onprogress = (e) => onProgress(e.loaded, e.total);
+    // `load` too: a small body can be sent whole without a progress event.
+    xhr.upload.onprogress = xhr.upload.onload = (e) => onProgress(e.loaded, e.total);
     xhr.onload = () => {
       try {
         resolve(answer<T>("POST", path, xhr.status, (n) => xhr.getResponseHeader(n), xhr.responseText));

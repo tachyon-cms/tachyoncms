@@ -7,9 +7,9 @@
   import Dialog from "#lib/ui/Dialog.svelte";
   import DropZone from "./DropZone.svelte";
   import RequiredFields, { type Pending } from "./RequiredFields.svelte";
-  import { askedFields, checkFile, refusal, sendFile, sendUrl, uploadOf } from "./upload.ts";
+  import { askedFields, checkFile, nested, refusal, sendFile, sendUrl, uploadOf } from "./upload.ts";
 
-  type State = "queued" | "sending" | "done" | "refused" | "cancelled";
+  type State = "queued" | "sending" | "sizing" | "held" | "done" | "refused" | "cancelled";
   type Item = { key: number; name: string; state: State; loaded: number; total: number; reason: string; ctl?: AbortController };
 
   // Uploading into the library (D18): the drop zone, the details asked before sending, each
@@ -17,11 +17,14 @@
   let {
     schema,
     folder,
+    note,
     onuploaded,
   }: {
     schema: Schema;
     /** The folder being viewed, which new files go into; unset at the top or without folders. */
     folder?: string;
+    /** A line in the drop zone, such as where files go when it isn't the folder viewed. */
+    note?: string;
     onuploaded: () => void;
   } = $props();
 
@@ -30,23 +33,28 @@
   const fromUrl = $derived(upload.pasteURL !== false);
   let zone = $state<DropZone>();
   let items = $state<Item[]>([]);
-  // The files picked last: the summary counts these.
+  // Everything picked since the queue was last idle: the summary counts these.
   let batch = $state<number[]>([]);
   let pending = $state<Pending[]>([]);
   let status = $state("");
   let next = 0;
+  // One queue for every pick, sent one at a time, so each gets the bandwidth and the
+  // server's decode permits aren't hogged.
+  const queue: Pending[] = [];
+  let running = false;
 
   /** Opens the file picker. */
   export function open() {
     zone?.open();
   }
 
-  const data = (values: Record<string, unknown>) => ({ ...values, ...(folder ? { folder } : {}) });
+  const data = (values: Record<string, unknown>) => ({ ...nested(values), ...(folder ? { folder } : {}) });
   const settled = (s: State) => s === "done" || s === "refused" || s === "cancelled";
+  const idle = () => !running && !pending.length;
 
   function summarise() {
     const lot = items.filter((i) => batch.includes(i.key));
-    if (pending.length || !lot.length || !lot.every((i) => settled(i.state))) return;
+    if (!idle() || !lot.length || !lot.every((i) => settled(i.state))) return;
     const n = (s: State) => lot.filter((i) => i.state === s).length;
     const parts = [t("media.uploaded", { count: n("done") })];
     if (n("refused")) parts.push(t("media.refused", { count: n("refused") }));
@@ -55,48 +63,70 @@
   }
 
   function pick(files: File[]) {
-    status = "";
-    // The last lot's results give way to this one's; anything still going stays.
-    items = items.filter((i) => !settled(i.state));
+    if (idle()) {
+      // A new lot: the last one's results give way to it.
+      status = "";
+      items = items.filter((i) => !settled(i.state));
+      batch = [];
+    }
     const fresh = files.map((file) => ({ file, reason: checkFile(file, upload) }));
     const refused: Item[] = fresh
       .filter((f) => f.reason)
       .map((f) => ({ key: next++, name: f.file.name, state: "refused", loaded: 0, total: 0, reason: f.reason! }));
     items = [...refused, ...items];
-    batch = pending.length ? [...batch, ...refused.map((i) => i.key)] : refused.map((i) => i.key);
+    batch = [...batch, ...refused.map((i) => i.key)];
     const ok = fresh.filter((f) => !f.reason).map((f) => ({ key: next++, file: f.file, values: {}, errors: {} }));
     // More picked while some wait for details join them; one at a time replaces it.
     if (asked.length && ok.length) pending = upload.bulkUpload ? [...pending, ...ok] : ok;
-    else void send(ok);
+    else enqueue(ok);
     summarise();
   }
 
-  async function send(lot: Pending[]) {
+  /** Leaves the details form, giving focus back to where files are chosen. */
+  function leave(lot: Pending[]) {
     pending = [];
+    enqueue(lot);
+    summarise();
+    zone?.focus();
+  }
+
+  function enqueue(lot: Pending[]) {
     const queued: Item[] = lot.map((p) => ({ key: p.key, name: p.file.name, state: "queued", loaded: 0, total: p.file.size, reason: "" }));
     items = [...queued, ...items];
     batch = [...batch, ...queued.map((i) => i.key)];
-    // One at a time, so each gets the bandwidth and the server's decode permits aren't hogged.
-    for (const p of lot) {
-      const item = items.find((i) => i.key === p.key)!;
-      if (item.state !== "queued") continue;
+    queue.push(...lot);
+    if (!running) void pump();
+  }
+
+  async function pump() {
+    running = true;
+    for (let p = queue.shift(); p; p = queue.shift()) {
+      const item = items.find((i) => i.key === p.key);
+      if (!item || item.state !== "queued") continue;
       item.state = "sending";
       item.ctl = new AbortController();
       status = t("media.sending", { name: item.name });
       try {
-        await sendFile(schema.slug, p.file, data(p.values), (loaded, total) => Object.assign(item, { loaded, total }), item.ctl.signal);
+        await sendFile(schema.slug, p.file, data(p.values), {
+          // Once the body is all sent the server may store it at any moment, so Cancel goes.
+          onProgress: (loaded, total) => Object.assign(item, { loaded, total, state: total && loaded >= total ? "sizing" : "sending" }),
+          signal: item.ctl.signal,
+          onHold: () => Object.assign(item, { loaded: 0, state: "held" }),
+        });
         item.state = "done";
-        onuploaded();
       } catch (e) {
         item.state = e instanceof DOMException && e.name === "AbortError" ? "cancelled" : "refused";
         item.reason = refusal(e);
       }
+      // Even a cancelled one: a server that already had it may have kept it.
+      onuploaded();
     }
+    running = false;
     summarise();
   }
 
   function cancel(item: Item) {
-    if (item.state === "sending") item.ctl?.abort();
+    if (item.state === "sending" || item.state === "held") item.ctl?.abort();
     else if (item.state === "queued") item.state = "cancelled";
   }
 
@@ -119,9 +149,9 @@
     urlErrors = {};
     urlProblem = "";
     if (!url.trim()) urlErrors.url = [t("check.required")];
-    for (const f of asked) {
-      const m = clientCheck(f, urlValues[f.name!], { draft: false });
-      if (m) urlErrors[f.name!] = [m];
+    for (const { path, field } of asked) {
+      const m = clientCheck(field, urlValues[path], { draft: false });
+      if (m) urlErrors[path] = [m];
     }
     if (Object.keys(urlErrors).length) return;
     adding = true;
@@ -131,7 +161,7 @@
       status = t("media.added", { name: String(doc.filename ?? url) });
       onuploaded();
     } catch (err) {
-      const known = err instanceof ApiError ? err.errors.filter((x) => x.path === "file.url" || asked.some((f) => f.name === x.path)) : [];
+      const known = err instanceof ApiError ? err.errors.filter((x) => x.path === "file.url" || asked.some((a) => a.path === x.path)) : [];
       for (const x of known) urlErrors[x.path === "file.url" ? "url" : x.path] = [x.message];
       if (!known.length) urlProblem = refusal(err);
     } finally {
@@ -141,17 +171,14 @@
 </script>
 
 <div class="uploads">
-  <DropZone bind:this={zone} {upload} onfiles={pick}>
+  <DropZone bind:this={zone} {upload} {note} onfiles={pick}>
     {#snippet extra()}
       {#if fromUrl}<button type="button" onclick={openUrl}>{t("media.fromUrl")}</button>{/if}
     {/snippet}
   </DropZone>
 
   {#if pending.length}
-    <RequiredFields fields={asked} bind:items={pending} onupload={() => send(pending)} oncancel={() => {
-        pending = [];
-        summarise();
-      }} />
+    <RequiredFields fields={asked} bind:items={pending} onupload={() => leave(pending)} oncancel={() => leave([])} />
   {/if}
 
   <!-- One polite line: which file is going, then how the lot went. -->
@@ -162,14 +189,20 @@
       {#each items as item (item.key)}
         <li class={item.state}>
           <span class="name">{item.name}</span>
-          {#if item.state === "sending" || item.state === "queued"}
-            <progress
-              max={item.total || undefined}
-              value={item.state === "sending" && item.total ? item.loaded : undefined}
-              aria-label={t("media.progress", { name: item.name })}
-            ></progress>
+          {#if item.state === "sizing"}
+            <span class="note">{t("media.sizing")}</span>
+          {:else if item.state === "sending" || item.state === "queued" || item.state === "held"}
+            {#if item.state === "held"}
+              <span class="note">{t("media.held")}</span>
+            {:else}
+              <progress
+                max={item.total || undefined}
+                value={item.state === "sending" && item.total ? item.loaded : undefined}
+                aria-label={t("media.progress", { name: item.name })}
+              ></progress>
+            {/if}
             <button type="button" class="link" onclick={() => cancel(item)}>
-              {t("media.cancel")}<span class="vh"> {t("media.cancelOf", { name: item.name })}</span>
+              {t("media.cancel")} <span class="vh">{t("media.cancelOf", { name: item.name })}</span>
             </button>
           {:else if item.state === "done"}
             <span class="done">{t("media.done", { name: item.name })}</span>
@@ -202,14 +235,14 @@
           <p id="{urlId}-url-hint" class="hint">{t("media.urlHint")}</p>
         {/if}
       </div>
-      {#each asked as f (f.name)}
-        {@const Editor = editorFor(f)!}
+      {#each asked as { path, field } (path)}
+        {@const Editor = editorFor(field)!}
         <Editor
-          field={f}
-          path={f.name!}
-          bind:value={urlValues[f.name!]}
+          {field}
+          {path}
+          bind:value={urlValues[path]}
           readOnly={false}
-          errors={urlErrors[f.name!] ?? []}
+          errors={urlErrors[path] ?? []}
           access={{ create: true, update: true }}
         />
       {/each}

@@ -1,4 +1,5 @@
 import { createServer, type Server } from "node:http";
+import { deflateSync } from "node:zlib";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { PASSWORD, apiAs, expect, expectAccessible, newUser, shiftTab, signIn, test } from "./fixtures.ts";
 
@@ -6,6 +7,32 @@ const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
   "base64",
 );
+/** A `w` × `h` PNG of one colour: small to send, slow to make sizes from. */
+function bigPng(w: number, h: number): Buffer {
+  const crc = (buf: Buffer) => {
+    let c = ~0;
+    for (const b of buf) {
+      c ^= b;
+      for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1;
+    }
+    return ~c >>> 0;
+  };
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(crc(body), body.length + 4);
+    return out;
+  };
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(w, 0);
+  head.writeUInt32BE(h, 4);
+  head.set([8, 2], 8);
+  const rows = Buffer.alloc((w * 3 + 1) * h, 0x80);
+  for (let y = 0; y < h; y++) rows[y * (w * 3 + 1)] = 0;
+  return Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "binary"), chunk("IHDR", head), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
+}
 const png = (name: string) => ({ name, mimeType: "image/png", buffer: PNG });
 const pdf = (name: string) => ({ name, mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\n%%EOF\n") });
 
@@ -315,28 +342,24 @@ test.describe("the media library", () => {
     await expect(page.getByRole("button", { name: "Add from URL" })).toHaveCount(0);
     await expectAccessible(page);
   });
-  test("once the file is sent, it can't be cancelled; the list matches the server", async ({ page, admin, browserName }) => {
-    // WebKit's route.fetch() mangles a multipart body, so the held answer can't be faked there.
-    test.skip(browserName === "webkit", "route.fetch() can't pass a multipart body on WebKit");
-    const slug = await pics(admin);
+  test("once the file is sent, it can't be cancelled; the list matches the server", async ({ page, admin }) => {
+    // Several sizes of a large image: the answer waits for them a while after the file is stored.
+    const slug = await pics(admin, {
+      imageSizes: [
+        { name: "thumbnail", width: 300, height: 300 },
+        { name: "card", width: 1200, height: 800 },
+      ],
+    });
+    test.setTimeout(60_000);
     await signIn(page, "editor");
     await page.goto(`/admin/collections/${slug}/`);
-    // The server stores the file at once; its answer then waits, as one waiting for a slow size job does.
-    let release: () => void = () => {};
-    const released = new Promise<void>((r) => (release = r));
-    await page.route(`**/api/${slug}?wait=true`, async (route) => {
-      const res = await route.fetch();
-      await released;
-      await route.fulfill({ response: res });
-    });
-    await chooser(page).setInputFiles([png("stored.png")]);
+    await chooser(page).setInputFiles([{ name: "stored.png", mimeType: "image/png", buffer: bigPng(3000, 3000) }]);
     const item = uploads(page).getByRole("listitem").filter({ hasText: "stored.png" });
-    await expect(item.getByText("Making sizes…")).toBeVisible();
+    await expect(item.getByText("Making sizes…")).toBeVisible({ timeout: 15_000 });
     await expect(item.getByRole("button", { name: /^Cancel/ })).toHaveCount(0);
-    await expect.poll(async () => (await docs(admin, slug)).map((d) => d.filename)).toEqual(["stored.png"]);
-    release();
-    await expect(item.getByText("stored.png uploaded")).toBeVisible();
+    await expect(item.getByText("stored.png uploaded")).toBeVisible({ timeout: 30_000 });
     await expect(grid(page).getByRole("link")).toHaveText([/stored\.png/]);
+    expect((await docs(admin, slug)).map((d) => d.filename)).toEqual(["stored.png"]);
   });
 
   test("an upload whose session ended asks for the password, then goes once", { tag: "@cross" }, async ({ page, admin }) => {

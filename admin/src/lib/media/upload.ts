@@ -1,9 +1,8 @@
-import { request, upload } from "#lib/api/client.ts";
+import { upload } from "#lib/api/client.ts";
 import { ApiError } from "#lib/api/errors.ts";
 import { editorFor } from "#lib/fields/registry.ts";
 import { t } from "#lib/i18n/t.ts";
-import { topLevel } from "#lib/schema/title.ts";
-import { errorText, fieldAccess, type Field, type Schema } from "#lib/session.svelte.ts";
+import { errorText, fieldAccess, held, heldRequest, type Field, type Schema } from "#lib/session.svelte.ts";
 
 /** The parts of a collection's `upload` option the library reads (`tachyon-core/src/uploads.rs`). */
 export type UploadOptions = {
@@ -59,12 +58,40 @@ export function checkFile(file: File_, u: UploadOptions): string | null {
   return null;
 }
 
+/** A field each file is asked for, at its data path (`meta.source` inside a group). */
+export type Asked = { path: string; field: Field };
+
+// Lists get their rows on the edit screen; a file isn't held back for them.
+const LISTS = new Set(["array", "blocks"]);
+
 /** The fields each file is asked for before it uploads: required ones with no default that
- * the caller may set, and an editor to set them with. */
-export const askedFields = (schema: Schema): Field[] =>
-  topLevel(schema.fields).filter(
-    (f) => f.name && f.required && f.default === undefined && fieldAccess(schema.slug, f.name).create && editorFor(f),
-  );
+ * the caller may set, and an editor to set them with, inside named groups and tabs too. */
+export function askedFields(schema: Schema): Asked[] {
+  const walk = (fields: Field[], prefix: string): Asked[] =>
+    fields.flatMap((f) => {
+      const at = (name: string) => (prefix ? `${prefix}.${name}` : name);
+      if (f.type === "row" || f.type === "collapsible") return walk(f.fields ?? [], prefix);
+      if (f.type === "tabs") return (f.tabs ?? []).flatMap((tab) => walk(tab.fields, tab.name ? at(tab.name) : prefix));
+      if (!f.name) return [];
+      if (f.type === "group") return walk(f.fields ?? [], at(f.name));
+      const path = at(f.name);
+      const asked = f.required && f.default === undefined && !LISTS.has(f.type) && fieldAccess(schema.slug, path).create && editorFor(f);
+      return asked ? [{ path, field: f }] : [];
+    });
+  return walk(schema.fields, "");
+}
+
+/** Values kept by data path, as the document holds them: `meta.source` inside `meta`. */
+export function nested(values: Record<string, unknown>): Doc {
+  const out: Doc = {};
+  for (const [path, v] of Object.entries(values)) {
+    const keys = path.split(".");
+    let at = out;
+    for (const k of keys.slice(0, -1)) at = (at[k] ??= {}) as Doc;
+    at[keys.at(-1)!] = v;
+  }
+  return out;
+}
 
 // The types the server makes sizes from (`tachyon-media/src/image/sizes.rs`); others never get them.
 const SIZED = ["image/jpeg", "image/png", "image/tiff", "image/bmp", "image/vnd.microsoft.icon", "image/x-icon", "image/webp", "image/avif", "image/gif"];
@@ -89,14 +116,25 @@ export function refusal(e: unknown): string {
   return errorText(e).text;
 }
 
-/** Sends `file` with `data` as its other fields; the answer waits for its sizes (R19). */
-export const sendFile = (slug: string, file: File, data: Doc, onProgress: (loaded: number, total: number) => void, signal?: AbortSignal) => {
-  const form = new FormData();
-  form.append("_data", JSON.stringify(data));
-  form.append("file", file);
-  return upload<Doc>(`/api/${slug}?wait=true`, form, onProgress, signal);
-};
+/** Sends `file` with `data` as its other fields; the answer waits for its sizes (R19). Held
+ * over a re-sign-in if the session died, and then sent again whole. */
+export const sendFile = (
+  slug: string,
+  file: File,
+  data: Doc,
+  opts: { onProgress: (loaded: number, total: number) => void; signal?: AbortSignal; onHold?: () => void },
+) =>
+  held(
+    () => {
+      const form = new FormData();
+      form.append("_data", JSON.stringify(data));
+      form.append("file", file);
+      return upload<Doc>(`/api/${slug}?wait=true`, form, opts.onProgress, opts.signal);
+    },
+    `/api/${slug}`,
+    opts,
+  );
 
 /** Has the server fetch `url` as a new file, with `data` as its other fields. */
 export const sendUrl = (slug: string, url: string, data: Doc) =>
-  request<Doc>("POST", `/api/${slug}`, { query: { wait: true }, json: { ...data, file: { url } } });
+  heldRequest<Doc>("POST", `/api/${slug}`, { query: { wait: true }, json: { ...data, file: { url } } });
