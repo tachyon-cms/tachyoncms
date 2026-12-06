@@ -438,3 +438,232 @@ test.describe("the media library", () => {
     expect((await docs(admin, slug)).map((d) => d.filename)).toEqual(["after-sign-in.png"]);
   });
 });
+
+/** A picture uploaded through the API: its id and what the server answered. */
+async function stored(admin: APIRequestContext, slug: string, name: string, data: Record<string, unknown> = {}) {
+  const res = await admin.post(`/api/${slug}?wait=true`, { multipart: { file: png(name), _data: JSON.stringify(data) } });
+  expect(res.status(), await res.text()).toBe(201);
+  return (await res.json()) as { id: string; filename: string; updatedAt: string };
+}
+const one = async (admin: APIRequestContext, slug: string, id: string) =>
+  (await (await admin.get(`/api/${slug}/${id}?depth=0`)).json()) as Record<string, unknown> & { filename: string; updatedAt: string };
+const panel = (page: Page) => page.getByRole("group", { name: "File", exact: true });
+
+test.describe("the file edit screen", () => {
+  test("replace file keeps the document and bumps updatedAt", { tag: "@cross" }, async ({ page, admin }) => {
+    const slug = await pics(admin);
+    const doc = await stored(admin, slug, "cat.png", { alt: "A cat" });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/${doc.id}/`);
+    await expect(panel(page).getByText("cat.png", { exact: true })).toBeVisible();
+    await expect(panel(page).getByText("image/png")).toBeVisible();
+    await expect(panel(page).getByText("1 × 1 px").first()).toBeVisible();
+    await expect(panel(page).getByRole("img", { name: "A cat" })).toBeVisible();
+    await expectAccessible(page);
+
+    await panel(page).getByLabel("Replace file").setInputFiles([png("dog.png")]);
+    await expect(panel(page).getByText("File replaced.")).toBeVisible();
+    await expect(panel(page).getByText("dog.png", { exact: true })).toBeVisible();
+    const after = await one(admin, slug, doc.id);
+    expect(after.filename).toBe("dog.png");
+    expect(after.alt).toBe("A cat");
+    expect(Date.parse(after.updatedAt)).toBeGreaterThan(Date.parse(doc.updatedAt));
+    // Saving again goes on the new time: no stale question.
+    await page.getByLabel("Alt").fill("A dog");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Saved.")).toBeVisible();
+    expect((await one(admin, slug, doc.id)).alt).toBe("A dog");
+    expect((await docs(admin, slug)).length).toBe(1);
+  });
+
+  test("a replacement refused for its type or size keeps the old file", async ({ page, admin }) => {
+    const slug = await pics(admin, { mimeTypes: ["image/*"], filesizeLimit: 200 });
+    const doc = await stored(admin, slug, "keep.png");
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/${doc.id}/`);
+    const input = panel(page).getByLabel("Replace file");
+    await input.setInputFiles([pdf("menu.pdf")]);
+    await expect(panel(page).getByRole("alert")).toHaveText("menu.pdf is application/pdf; this collection takes image/*.");
+    await input.setInputFiles([{ name: "big.png", mimeType: "image/png", buffer: Buffer.alloc(500) }]);
+    await expect(panel(page).getByRole("alert")).toContainText("big.png is 500 bytes");
+    await expect(panel(page).getByText("keep.png", { exact: true })).toBeVisible();
+    expect((await one(admin, slug, doc.id)).filename).toBe("keep.png");
+    await expectAccessible(page);
+  });
+
+  test("a replacement on a stale document asks first", async ({ page, admin }) => {
+    const slug = await pics(admin);
+    const doc = await stored(admin, slug, "first.png", { alt: "Old" });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/${doc.id}/`);
+    await expect(panel(page).getByText("first.png", { exact: true })).toBeVisible();
+    const res = await admin.patch(`/api/${slug}/${doc.id}`, { data: { alt: "Changed there" } });
+    expect(res.status(), await res.text()).toBe(200);
+    await panel(page).getByLabel("Replace file").setInputFiles([png("second.png")]);
+    const dialog = page.getByRole("dialog", { name: "Changed since you opened it" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("Alt");
+    await dialog.getByRole("button", { name: "Save my changes" }).click();
+    await expect(panel(page).getByText("File replaced.")).toBeVisible();
+    const after = await one(admin, slug, doc.id);
+    expect([after.filename, after.alt]).toEqual(["second.png", "Changed there"]);
+  });
+
+  test("the dashboard's Upload opens the file create screen", async ({ page }) => {
+    await signIn(page, "editor");
+    await page.goto("/admin/");
+    await page.getByRole("link", { name: "Upload" }).first().click();
+    await expect(page).toHaveURL(/\/admin\/collections\/library\/new\/$/);
+    await expect(page.getByRole("heading", { name: "Add new file", level: 1 })).toBeVisible();
+    await expect(panel(page).getByText("Choose a file")).toBeVisible();
+    await expectAccessible(page);
+  });
+
+  test("the file create screen asks for the file and the required alt", async ({ page, admin }) => {
+    const slug = await pics(admin, {}, { fields: [{ name: "alt", type: "text", required: true }] });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/new/`);
+    await page.getByRole("button", { name: "Create" }).click();
+    const summary = page.locator(".summary");
+    await expect(summary.getByRole("link", { name: /^File:/ })).toBeVisible();
+    await expect(summary.getByRole("link", { name: /^Alt:/ })).toBeVisible();
+    await summary.getByRole("link", { name: /^File:/ }).click();
+    await expect(panel(page).getByLabel("Choose a file")).toBeFocused();
+    await panel(page).getByLabel("Choose a file").setInputFiles([png("made.png")]);
+    await expect(panel(page).getByText("made.png", { exact: true })).toBeVisible();
+    await page.getByLabel("Alt").fill("Made here");
+    await page.getByRole("button", { name: "Create" }).click();
+    await expect(page).toHaveURL(new RegExp(`/admin/collections/${slug}/[0-9a-f-]{36}/$`));
+    await expect(panel(page).getByRole("img", { name: "Made here" })).toBeVisible();
+    const [made] = await docs(admin, slug);
+    expect([made.filename, made.alt]).toEqual(["made.png", "Made here"]);
+  });
+
+  test("hideFileInputOnCreate leaves no file input; hideRemoveFile no Replace file", async ({ page, admin }) => {
+    const slug = await pics(admin, { hideFileInputOnCreate: true, hideRemoveFile: true });
+    const doc = await stored(admin, slug, "fixed.png");
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/new/`);
+    await expect(page.getByRole("heading", { name: "Add new picture", level: 1 })).toBeVisible();
+    await expect(chooser(page)).toHaveCount(0);
+    await page.goto(`/admin/collections/${slug}/${doc.id}/`);
+    await expect(panel(page).getByText("fixed.png", { exact: true })).toBeVisible();
+    await expect(panel(page).getByLabel("Replace file")).toHaveCount(0);
+  });
+});
+
+test.describe("the upload field", () => {
+  /** A collection with an upload field, a hasMany one, and one inside an array's rows. */
+  async function posts(admin: APIRequestContext, to: string) {
+    const slug = `uposts_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
+    const res = await admin.post("/api/admin/collections", {
+      data: {
+        slug,
+        labels: { singular: "Story", plural: "Stories" },
+        admin: { hidden: true, useAsTitle: "title" },
+        fields: [
+          { name: "title", type: "text" },
+          { name: "hero", type: "upload", relationTo: to, displayPreview: true },
+          { name: "extras", type: "upload", relationTo: to, hasMany: true },
+          { name: "gallery", type: "array", fields: [{ name: "image", type: "upload", relationTo: to }] },
+        ],
+      },
+    });
+    expect(res.status(), await res.text()).toBe(201);
+    return slug;
+  }
+
+  test("upload field picks from the library dialog, by keyboard", { tag: "@cross" }, async ({ page, admin }) => {
+    const lib = await pics(admin, {}, { folders: true });
+    const cat = await stored(admin, lib, "cat.png", { alt: "A cat" });
+    await stored(admin, lib, "dog.png", { alt: "A dog" });
+    const box = await post(admin, "/api/folders", { name: "Pets box", collections: [lib] });
+    expect(box.status(), await box.text()).toBe(201);
+    const { id: folder } = (await box.json()) as { id: string };
+    await stored(admin, lib, "fish.png", { alt: "A fish", folder });
+    const slug = await posts(admin, lib);
+    const made = await admin.post(`/api/${slug}`, { data: { title: "Pets" } });
+    const { id } = (await made.json()) as { id: string };
+
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/${id}/`);
+    const hero = page.locator('[data-path="hero"]');
+    const open = hero.getByRole("button", { name: "Choose from library" });
+    await open.focus();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Choose from pictures" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "cat.png" })).toBeVisible();
+    await expect(dialog.getByRole("img", { name: "A cat" })).toBeVisible();
+    await expectAccessible(page);
+    // A folder opens in place; the file filed there shows, and the trail leads back.
+    await dialog.getByRole("button", { name: /Pets box/ }).click();
+    await expect(dialog.getByRole("button", { name: "fish.png" })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "cat.png" })).toHaveCount(0);
+    await dialog.getByRole("button", { name: "All pictures" }).click();
+    await expect(dialog.getByRole("button", { name: "cat.png" })).toBeVisible();
+    // Tab only, to the file, and Enter chooses it.
+    for (let i = 0; i < 20; i++) {
+      if ((await page.evaluate(() => document.activeElement?.textContent?.trim())) === "cat.png") break;
+      await page.keyboard.press("Tab");
+    }
+    await page.keyboard.press("Enter");
+    await expect(dialog).toBeHidden();
+    await expect(open).toBeFocused();
+    await expect(hero.getByRole("link", { name: "cat.png" })).toBeVisible();
+    await expect(hero.locator("li img")).toBeVisible();
+
+    // Escape closes it without choosing.
+    await page.locator('[data-path="extras"]').getByRole("button", { name: "Choose from library" }).click();
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Saved.")).toBeVisible();
+    const saved = (await (await admin.get(`/api/${slug}/${id}?depth=0`)).json()) as Record<string, unknown>;
+    expect(saved.hero).toBe(cat.id);
+  });
+
+  test("an upload field inside an array row, and Upload new in the dialog", async ({ page, admin }) => {
+    const lib = await pics(admin);
+    const dog = await stored(admin, lib, "dog.png");
+    const slug = await posts(admin, lib);
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/new/`);
+    await page.getByLabel("Title").fill("Row story");
+    await page.locator('[data-path="gallery"]').getByRole("button", { name: "Add row" }).click();
+    const row = page.locator('[data-path="gallery.0.image"]');
+    await row.getByRole("button", { name: "Choose from library" }).click();
+    const dialog = page.getByRole("dialog", { name: "Choose from pictures" });
+    await dialog.getByRole("button", { name: "Upload new" }).click();
+    await dialog.locator('input[type="file"]').setInputFiles([png("fresh.png")]);
+    await expect(dialog.getByText("fresh.png uploaded")).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "fresh.png" })).toBeVisible();
+    await dialog.getByRole("button", { name: "dog.png" }).click();
+    await expect(dialog).toBeHidden();
+    await expect(row.getByRole("link", { name: "dog.png" })).toBeVisible();
+    await page.getByRole("button", { name: "Create" }).click();
+    await expect(page).toHaveURL(new RegExp(`/admin/collections/${slug}/[0-9a-f-]{36}/$`));
+    const [saved] = (await (await admin.get(`/api/${slug}?depth=0`)).json()).docs as { gallery: { image: string }[] }[];
+    expect(saved.gallery[0].image).toBe(dog.id);
+  });
+
+  test("folders as tiles; New folder", async ({ page, admin }) => {
+    const slug = await pics(admin, {}, { folders: true });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    await page.getByRole("button", { name: "New folder" }).click();
+    await page.getByRole("button", { name: "Create folder" }).click();
+    await expect(page.getByLabel("Folder name")).toHaveAttribute("aria-invalid", "true");
+    await expect(page.getByText("Enter a name for the folder.")).toBeVisible();
+    await expect(page.getByLabel("Folder name")).toBeFocused();
+    await page.getByLabel("Folder name").fill("Holiday");
+    await page.getByRole("button", { name: "Create folder" }).click();
+    await expect(tile(page, "Holiday")).toBeVisible();
+    await expectAccessible(page);
+    await tile(page, "Holiday").click();
+    await expect(page.getByRole("navigation", { name: "Breadcrumb" }).getByText("Holiday")).toBeVisible();
+    await expect(page.getByText("This folder is empty.")).toBeVisible();
+  });
+});
