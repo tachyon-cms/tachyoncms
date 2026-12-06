@@ -39,14 +39,34 @@ export const searchable = (slug: string): boolean => (slug === "users" ? session
 const LIKE = ["text", "textarea", "email", "url", "select", "radio", "code", "slug"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** `slug`'s title field when `like` can search it: a top-level field (rows, collapsibles and
- * unnamed tabs only lay fields out) of a text kind the caller reads. A virtual one counts: the
- * server fills it in any list, at any depth, and filters it as its source. A title read
- * through a link by path (`author.name`) doesn't. */
+/** The field `name` names at `slug`'s top level (rows, collapsibles and unnamed tabs only lay
+ * fields out), followed through a virtual field to the field it reads, as the server filters
+ * it (`query.rs`, a virtual field resolves to its source). `undefined` when it can't be. */
+function sourceOf(slug: string, name: string, hops = 0): Field | undefined {
+  const f = topLevel(schemaOf(slug)?.fields ?? []).find((x) => x.name === name);
+  if (typeof f?.virtual !== "string") return f;
+  // Bounded, as the server bounds a path through links (3 hops).
+  if (hops > 3) return undefined;
+  // A path through links: each step but the last is a relationship, followed to its target.
+  const steps = f.virtual.split(".");
+  let at = slug;
+  for (const step of steps.slice(0, -1)) {
+    const link = topLevel(schemaOf(at)?.fields ?? []).find((x) => x.name === step);
+    const to = link && (link.type === "relationship" || link.type === "upload") ? targetsOf(link)[0] : undefined;
+    if (!to) return undefined;
+    at = to;
+  }
+  return sourceOf(at, steps.at(-1)!, hops + 1);
+}
+
+/** `slug`'s title field when `like` can search it: one the caller reads, at the top level,
+ * of a text kind, neither `hasMany` nor `multiple`; a virtual one by the field it reads (the
+ * server fills it in any list, at any depth). Not one inside a named group or array, nor a
+ * dotted path (`author.name`). */
 export function searchableTitle(slug: string): string | null {
   const target = schemaOf(slug);
   const title = target ? titleField(target) : null;
-  const kind = target && title ? topLevel(target.fields).find((x) => x.name === title) : undefined;
+  const kind = title ? sourceOf(slug, title) : undefined;
   return title && kind && fieldAccess(slug, title).read && LIKE.includes(kind.type) && !kind.hasMany && !kind.multiple ? title : null;
 }
 

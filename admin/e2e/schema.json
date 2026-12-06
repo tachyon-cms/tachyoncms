@@ -46,6 +46,7 @@
       { "name": "slug", "type": "slug", "from": "title" },
       { "name": "topic", "type": "relationship", "relationTo": "topics" },
       { "name": "related", "type": "relationship", "relationTo": "articles" },
+      { "name": "liveTopic", "type": "relationship", "relationTo": "topics", "filterOptions": { "name": { "like": "live" } } },
       { "name": "body", "type": "richText", "relationTo": ["articles"] }
     ]
   },
@@ -260,6 +261,12 @@
     ]
   },
   {
+    "slug": "scores",
+    "labels": { "singular": "Score", "plural": "Scores" },
+    "admin": { "useAsTitle": "points", "group": "Tests" },
+    "fields": [{ "name": "points", "type": "number", "required": true }]
+  },
+  {
     "slug": "reviews",
     "labels": { "singular": "Review", "plural": "Reviews" },
     "admin": { "useAsTitle": "title", "group": "Tests" },
@@ -271,6 +278,7 @@
       { "name": "picks", "type": "relationship", "relationTo": "topics", "hasMany": true, "maxRows": 3 },
       { "name": "subjects", "type": "relationship", "relationTo": ["topics", "articles", "users"], "hasMany": true },
       { "name": "secret", "type": "relationship", "relationTo": "secrets" },
+      { "name": "score", "type": "relationship", "relationTo": "scores" },
       {
         "name": "sources",
         "type": "array",

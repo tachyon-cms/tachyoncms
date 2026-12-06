@@ -199,8 +199,6 @@
   "publish.unpublished": "Unpublished.",
   "publish.scheduled": "Scheduled.",
   "publish.unscheduled": "Schedule cancelled.",
-  "publish.missingLink": "{label} links to a draft that isn't published yet",
-  "publish.missingLinkField": "links to a draft that isn't published yet",
   "schedule.publishAt": "Publish on",
   "schedule.unpublishAt": "Unpublish on",
   "schedule.close": "Close",

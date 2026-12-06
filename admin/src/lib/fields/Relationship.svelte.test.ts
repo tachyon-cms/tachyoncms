@@ -3,7 +3,7 @@ import { cleanup, fireEvent, screen, within } from "@testing-library/svelte";
 import { SvelteMap } from "svelte/reactivity";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { type Access, type Field, type SchemaEntry, session } from "#lib/session.svelte.ts";
-import { searchQuery } from "./relationship.ts";
+import { searchableTitle, searchQuery } from "./relationship.ts";
 import { renderField } from "./test-utils.svelte.ts";
 
 const T1 = "0193a5b2-7c1d-7000-8000-000000000001";
@@ -282,4 +282,28 @@ test("read-only links stay links, without buttons or a search", () => {
   cleanup();
   renderField("relationship", { relationTo: "topics" }, null, { readOnly: true });
   expect(screen.getByText("None")).toBeTruthy();
+});
+
+test("a virtual title is searched only when its source is text", () => {
+  const read = (...names: string[]) => ({ read: true, fields: Object.fromEntries(names.map((n) => [n, { read: true }])) });
+  Object.assign(session.access!.collections, { tallies: read("count"), entries: read("tally", "tallyCount"), labelled: read("topic", "topicName") });
+  session.schemas.push(
+    entry("tallies", { fields: [{ name: "count", type: "number" }], admin: { useAsTitle: "count" } }),
+    entry("entries", {
+      admin: { useAsTitle: "tallyCount" },
+      fields: [
+        { name: "tally", type: "relationship", relationTo: "tallies" },
+        { name: "tallyCount", type: "text", virtual: "tally.count" },
+      ],
+    }),
+    entry("labelled", {
+      admin: { useAsTitle: "topicName" },
+      fields: [
+        { type: "row", fields: [{ name: "topic", type: "relationship", relationTo: "topics" }] },
+        { name: "topicName", type: "text", virtual: "topic.name" },
+      ],
+    }),
+  );
+  expect(searchableTitle("entries")).toBeNull();
+  expect(searchableTitle("labelled")).toBe("topicName");
 });

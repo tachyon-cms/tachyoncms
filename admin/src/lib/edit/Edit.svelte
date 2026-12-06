@@ -214,20 +214,18 @@
   }
 
   /** A save the server refused or never answered: what it said, and each field it named. A
-   * link the server can't match (`missing-link`) names each such field (D15): as a draft not
-   * yet published only when `publishing` a collection with drafts, since the same answer
-   * comes for a link in the Trash, gone, or outside the field's `filterOptions`. */
-  async function refused(err: unknown, publishing = false) {
+   * link the server can't match (`missing-link`) names each such field (D15), in words that
+   * fit every reason the server gives that answer: a draft, the Trash, gone, or outside the
+   * field's `filterOptions`. */
+  async function refused(err: unknown) {
     problem = err instanceof ApiError && err.status === 0 ? { text: t("save.failed") } : errorText(err);
     await tick();
     if (!(err instanceof ApiError) || !err.errors.length) return;
     if (err.code !== "missing-link") return showErrors(err.errors);
     // The entry for errors past the cap has no path, and stays as the server words it.
-    const drafty = publishing && drafts;
-    const linkMessage = drafty ? t("publish.missingLinkField") : t("save.missingLinkField");
-    const named = (label: string) => (drafty ? t("publish.missingLink", { label }) : t("save.missingLink", { label }));
+    const linkMessage = t("save.missingLinkField");
     await showErrors(err.errors.map((x) => (x.path ? { ...x, message: linkMessage } : x)));
-    failures = failures.map((f) => (f.message === linkMessage ? { ...f, label: "", message: named(f.label) } : f));
+    failures = failures.map((f) => (f.message === linkMessage ? { ...f, label: "", message: t("save.missingLink", { label: f.label }) } : f));
   }
 
   /** Shows `errors` on the form (D13): each on its field, what holds it opened, all listed in the
@@ -367,7 +365,7 @@
     try {
       return await serial(() => withStale(act, button !== "saveDraft" && button !== "unpublish" && button !== "schedule"));
     } catch (err) {
-      await refused(err, button !== "saveDraft" && button !== "unpublish");
+      await refused(err);
     } finally {
       saving = false;
       busy = null;

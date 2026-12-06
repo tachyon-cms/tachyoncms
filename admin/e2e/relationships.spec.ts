@@ -204,6 +204,41 @@ test.describe("relationships", { tag: "@cross" }, () => {
     expect((await stored(admin, "reviews", review.id)).liveTopic ?? null).toBeNull();
   });
 
+  // The server won't trash a document something links to, so the refused link here is one
+  // outside the field's filterOptions; it gets the same answer as one in the Trash.
+  test("Publish names a refused link neutrally too, even when the save before it is refused", async ({ page, admin }) => {
+    const mark = uniqueTitle("x").split(" ")[1];
+    const dead = await topic(admin, `Dead ${mark}`);
+    const doc = await make(admin, "articles", { title: uniqueTitle("Article") });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/articles/${doc.id}/`);
+    // Dirty, so Publish saves the draft first, and that save is what's refused.
+    await pick(page, combo(page, "Live topic"), mark, dead.name as string);
+    await page.getByRole("group", { name: "Publish", exact: true }).getByRole("button", { name: "Publish", exact: true }).click();
+    const message = "Live topic links to a document it can't take: one in the Trash, not published, or outside what the field allows";
+    await expect(page.locator(".summary").getByRole("link", { name: message })).toBeVisible();
+    await expect(page.getByText(/draft that isn't published/)).toHaveCount(0);
+  });
+
+  test("a title that can't be searched says so, lists the newest first, and finds an id", async ({ page, admin }) => {
+    const made = [];
+    for (const points of [101, 102, 103]) made.push(await make(admin, "scores", { points }));
+    const review = await make(admin, "reviews", { title: uniqueTitle("Review") });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/reviews/${review.id}/`);
+    const box = combo(page, "Score");
+    await expect(page.getByText("Titles of Scores can't be searched; showing the newest 10.")).toBeVisible();
+    await box.press("ArrowDown");
+    // Other tests make scores too, but none after these three, in this test's own order.
+    await expect(results(page).first()).toHaveText("103");
+    await expect(results(page).nth(1)).toHaveText("102");
+    await box.press("Escape");
+    await box.fill(made[0].id);
+    await expect(results(page)).toHaveText(["101"]);
+    await results(page).click();
+    await expect(page.getByRole("link", { name: "101" })).toBeVisible();
+  });
+
   test("join table pages", async ({ page, admin }) => {
     const t = await topic(admin);
     const titles = [];
