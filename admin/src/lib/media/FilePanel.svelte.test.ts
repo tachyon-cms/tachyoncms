@@ -6,6 +6,8 @@ import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import FilePanel from "./FilePanel.svelte";
 
 const ID = "0193a5b2-7c1d-7000-8000-00000000000a";
+// As the server lists them (`built_in_fields_json`): only what it works out on read is marked,
+// computed and read-only; what it sets from the file is a plain built-in.
 const text = (name: string, computed = false): Field => ({ name, type: "text", builtin: true, ...(computed && { computed: true, admin: { readOnly: true } }) });
 const num = (name: string): Field => ({ name, type: "number", builtin: true });
 const entry = (upload: Record<string, unknown> = {}): SchemaEntry => ({
@@ -69,6 +71,18 @@ test("panel never sends computed fields", async () => {
   expect(form.updatedAt).toBe(answer.updatedAt);
   expect(form.patch()).toEqual({});
   expect(form.dirty).toBe(false);
+  // Even values that differ from what was read are never sent: the server sets them.
+  Object.assign(form.values, {
+    filename: "x.png",
+    mimeType: "image/gif",
+    filesize: 1,
+    width: 1,
+    height: 1,
+    url: "/elsewhere",
+    thumbnailURL: "/elsewhere-t",
+    sizes: { thumbnail: { url: "/x", width: 1, height: 1, filename: "x-t.png" } },
+  });
+  expect(form.patch()).toEqual({});
   // The panel shows the new file and gives no control over what the server works out.
   render(FilePanel, { schema: schemaOf(), doc: form.baseline, mode: "edit", readOnly: false, onreplace: vi.fn() });
   expect(screen.getByText("dog.png")).toBeTruthy();
@@ -157,4 +171,12 @@ test("create: a chosen file shows, checked first; hideFileInputOnCreate hides th
   cleanup();
   render(FilePanel, { schema: schemaOf({ hideFileInputOnCreate: true }), doc: {}, mode: "create", readOnly: false });
   expect(document.querySelector('input[type="file"]')).toBeNull();
+});
+
+test("create: the file input is described by the panel's errors", () => {
+  render(FilePanel, { schema: schemaOf(), doc: {}, mode: "create", readOnly: false, errors: ["Choose a file to upload"] });
+  const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const ids = (input.getAttribute("aria-describedby") ?? "").split(" ");
+  expect(ids.map((id) => document.getElementById(id)?.textContent).join(" ")).toContain("Choose a file to upload");
+  expect(input.getAttribute("aria-invalid")).toBe("true");
 });

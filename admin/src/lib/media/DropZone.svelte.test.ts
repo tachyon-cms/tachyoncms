@@ -39,3 +39,8 @@ test("with bulkUpload, several files go at once, by picker or by drop", async ()
   // Cleared, so choosing the same file again still counts.
   expect(input.value).toBe("");
 });
+
+test("describedby ties the file input to a message outside the zone", () => {
+  render(DropZone, { upload: {}, onfiles: vi.fn(), describedby: "file-err" });
+  expect(screen.getByLabelText("Choose a file").getAttribute("aria-describedby")).toBe("file-err");
+});

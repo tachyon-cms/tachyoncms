@@ -450,6 +450,80 @@ const one = async (admin: APIRequestContext, slug: string, id: string) =>
 const panel = (page: Page) => page.getByRole("group", { name: "File", exact: true });
 
 test.describe("the file edit screen", () => {
+  test("replacing a published file changes the draft; the live one stays until Publish", async ({ page, admin }) => {
+    const doc = await stored(admin, "photos", "live.png", { alt: "Live" });
+    const pub = await admin.post(`/api/photos/${doc.id}/publish`, { data: {} });
+    expect(pub.status(), await pub.text()).toBe(200);
+    const read = async (draft: boolean) =>
+      ((await (await admin.get(`/api/photos/${doc.id}?depth=0${draft ? "&draft=true" : ""}`)).json()) as { filename: string }).filename;
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/photos/${doc.id}/`);
+    await expect(panel(page).getByText("live.png", { exact: true })).toBeVisible();
+    await panel(page).getByLabel("Replace file").setInputFiles([png("next.png")]);
+    await expect(panel(page).getByText("File replaced.")).toBeVisible();
+    await expect(panel(page).getByText("next.png", { exact: true })).toBeVisible();
+    expect([await read(false), await read(true)]).toEqual(["live.png", "next.png"]);
+    await page.getByRole("button", { name: "Publish changes" }).click();
+    await expect(page.getByText("Published.")).toBeVisible();
+    expect(await read(false)).toBe("next.png");
+  });
+
+  test("a Replace the server refuses for a field shows it on that field", async ({ page, admin }) => {
+    const slug = await pics(admin, {}, { fields: [{ name: "alt", type: "text" }, { name: "code", type: "text", unique: true }] });
+    await stored(admin, slug, "taken.png", { code: "A1" });
+    const doc = await stored(admin, slug, "mine.png", { code: "B2" });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/${doc.id}/`);
+    await page.getByLabel("Code").fill("A1");
+    await panel(page).getByLabel("Replace file").setInputFiles([png("other.png")]);
+    await expect(panel(page).getByRole("alert")).toContainText("Not replaced");
+    const summary = page.locator(".summary");
+    await expect(summary.getByRole("link", { name: /^Code:/ })).toBeVisible();
+    await expect(page.locator('[data-path="code"] .field-error')).toBeVisible();
+    expect((await one(admin, slug, doc.id)).filename).toBe("mine.png");
+  });
+
+  test("a file picked on create counts as a change when leaving", async ({ page, admin }) => {
+    const slug = await pics(admin);
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/new/`);
+    await panel(page).getByLabel("Choose a file").setInputFiles([png("unsaved.png")]);
+    let asked = "";
+    page.once("dialog", (d) => {
+      asked = d.message();
+      void d.dismiss();
+    });
+    await page.getByRole("link", { name: "Pictures" }).first().click();
+    await expect.poll(() => asked).toContain("Leave without saving");
+    await expect(page).toHaveURL(new RegExp(`/collections/${slug}/new/$`));
+  });
+
+  test("the preview fills the panel's width at phone size, and stays short", async ({ page, admin }) => {
+    const slug = await pics(admin);
+    const doc = await stored(admin, slug, "wide.png");
+    await page.setViewportSize({ width: 375, height: 800 });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/${doc.id}/`);
+    const box = await panel(page).boundingBox();
+    const preview = await panel(page).locator(".preview").boundingBox();
+    expect(box && preview).toBeTruthy();
+    // Edge to edge inside the panel's border.
+    expect(Math.abs(preview!.x - box!.x - 1)).toBeLessThanOrEqual(1);
+    expect(Math.abs(preview!.width - (box!.width - 2))).toBeLessThanOrEqual(1);
+    // 56vw, plus its top and bottom border.
+    expect(preview!.height).toBeLessThanOrEqual(0.56 * 375 + 2);
+  });
+
+  test("hideFileInputOnCreate with a file still required: the server's word, as plain text", async ({ page, admin }) => {
+    const slug = await pics(admin, { hideFileInputOnCreate: true });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/new/`);
+    await page.getByRole("button", { name: "Create" }).click();
+    const summary = page.locator(".summary");
+    await expect(summary.getByText(/^File:/)).toBeVisible();
+    await expect(summary.getByRole("link", { name: /^File:/ })).toHaveCount(0);
+  });
+
   test("replace file keeps the document and bumps updatedAt", { tag: "@cross" }, async ({ page, admin }) => {
     const slug = await pics(admin);
     const doc = await stored(admin, slug, "cat.png", { alt: "A cat" });
@@ -598,6 +672,7 @@ test.describe("the upload field", () => {
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("button", { name: "cat.png" })).toBeVisible();
     await expect(dialog.getByRole("img", { name: "A cat" })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "A cat, cat.png", exact: true })).toBeVisible();
     await expectAccessible(page);
     // A folder opens in place; the file filed there shows, and the trail leads back.
     await dialog.getByRole("button", { name: /Pets box/ }).click();
@@ -641,8 +716,10 @@ test.describe("the upload field", () => {
     const dialog = page.getByRole("dialog", { name: "Choose from pictures" });
     await dialog.getByRole("button", { name: "Upload new" }).click();
     await dialog.locator('input[type="file"]').setInputFiles([png("fresh.png")]);
-    await expect(dialog.getByText("fresh.png uploaded")).toBeVisible();
-    await expect(dialog.getByRole("button", { name: "fresh.png" })).toBeVisible();
+    // Chosen as soon as it's uploaded; a single field closes the dialog.
+    await expect(dialog).toBeHidden();
+    await expect(row.getByRole("link", { name: "fresh.png" })).toBeVisible();
+    await row.getByRole("button", { name: "Choose from library" }).click();
     await dialog.getByRole("button", { name: "dog.png" }).click();
     await expect(dialog).toBeHidden();
     await expect(row.getByRole("link", { name: "dog.png" })).toBeVisible();

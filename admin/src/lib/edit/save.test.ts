@@ -296,3 +296,32 @@ test("create with a file posts it as multipart, with the fields beside it", asyn
   expect(goto).toHaveBeenCalledWith(`/admin/collections/pages/${ID}/`, { replace: true, state: { created: true } });
   vi.mocked(sendFile).mockReset();
 });
+
+test("a replace sends none of what the server sets, and reads the draft back when the answer is short", async () => {
+  // As the server lists them: only `url` is marked, computed and read-only.
+  const ro = { builtin: true };
+  const files: SchemaEntry = {
+    id: "pics",
+    schemaVersion: 1,
+    schema: { slug: "pics", fields: [{ name: "alt", type: "text" }], upload: {} },
+    builtin: false,
+    dataOnly: [
+      { name: "filename", type: "text", ...ro },
+      { name: "mimeType", type: "text", ...ro },
+      { name: "filesize", type: "number", ...ro },
+      { name: "width", type: "number", ...ro },
+      { name: "height", type: "number", ...ro },
+      { name: "url", type: "text", computed: true, admin: { readOnly: true }, ...ro },
+      { name: "sizes", type: "group", ...ro, fields: [] },
+    ],
+  };
+  const form = createForm(files, { id: ID, alt: "A", filename: "a.png", mimeType: "image/png", filesize: 5, width: 1, height: 1, url: "/a", sizes: {}, updatedAt: "2026-12-05T10:00:00.000Z" }, "edit");
+  Object.assign(form.values, { alt: "B", filename: "z.png", mimeType: "image/gif", filesize: 9, width: 2, height: 2, url: "/z", sizes: { x: {} } });
+  // An answer without updatedAt (the caller can't read what they wrote): the draft is read back.
+  vi.mocked(sendFile).mockResolvedValueOnce({ id: ID });
+  fetchMock.mockResolvedValueOnce(json(200, { id: ID, alt: "B", updatedAt: "2026-12-05T10:03:00.000Z" }));
+  await replaceFile(form, { slug: "pics", id: ID, draft: true }, new File(["x"], "b.png", { type: "image/png" }), { onProgress: () => {} });
+  expect(vi.mocked(sendFile).mock.calls[0][2]).toEqual({ alt: "B" });
+  expect(sent(0)[0]).toBe(`/api/pics/${ID}?depth=1&draft=true`);
+  vi.mocked(sendFile).mockReset();
+});
