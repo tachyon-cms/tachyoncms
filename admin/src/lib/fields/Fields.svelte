@@ -23,7 +23,7 @@
   {@const Editor = editorFor(f)}
   <!-- Hidden in place, not filtered out: the loop is keyed by index, so a shorter list would
        hand one field's editor to the next. A hidden value stays, and is sent only if changed. -->
-  {#if Editor && conditionHolds(f, lists, context.doc?.())}
+  {#if Editor && conditionHolds(f, lists(), context.doc?.())}
     {#if isLayout(f)}
       <Editor field={f} {path} bind:value readOnly={readOnly || !!adminOf(f).readOnly} errors={[]} access={{ create: true, update: true }} />
     {:else if f.name}
