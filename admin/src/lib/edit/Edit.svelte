@@ -22,6 +22,7 @@
     putSchedule,
     readDoc,
     replaceFile,
+    editImage,
     save as saveForm,
     type Target,
     unpublish,
@@ -504,6 +505,27 @@
       actionFocus = null;
     }
   }
+  /** Edit image: sent as Replace file is, through the same queue and stale question, with any
+   * unsaved changes. False when it wasn't sent; a refusal of the edit itself is the dialog's. */
+  async function onedit(edits: Obj, opts: { onHold: () => void }) {
+    if (!begin(drafts)) return false;
+    actionFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    saving = true;
+    try {
+      const answer = await serial(() => withStale(() => editImage(form!, { slug, id, draft: drafts && can(slug, "readDrafts") }, edits, opts)));
+      if (answer === undefined) return false;
+      await saved(answer);
+      return true;
+    } catch (err) {
+      const others = err instanceof ApiError ? err.errors.filter((e) => !e.path.startsWith("uploadEdits")) : [];
+      if (err instanceof ApiError && (err.status === 403 || session.switched)) await refused(err);
+      else if (others.length) await showErrors(others);
+      throw err;
+    } finally {
+      saving = false;
+      actionFocus = null;
+    }
+  }
   // A file picked clears what was said about the file.
   $effect(() => {
     if (file) untrack(() => fieldErrors.delete("file"));
@@ -778,6 +800,7 @@
                 {sending}
                 errors={fieldErrors.get("file") ?? []}
                 onreplace={mode === "edit" ? onreplace : undefined}
+                onedit={mode === "edit" ? onedit : undefined}
               />
             {/if}
             {#key form}
