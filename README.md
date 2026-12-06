@@ -93,8 +93,10 @@ cd tachyoncms
 cp .env.example .env
 docker compose up -d
 set -a; source .env; set +a
-cargo run -p tachyon -- serve
+SQLX_OFFLINE=true cargo run -p tachyon -- serve
 ```
+
+`SQLX_OFFLINE=true` builds against the query data checked into the repo. Without it, sqlx checks every query against the database you just started, which stays empty until the server's first run migrates it, so the build fails.
 
 The server listens on `127.0.0.1:3000`. Until someone runs setup it logs `setup needed`, and nothing can be changed.
 
