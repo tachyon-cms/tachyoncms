@@ -1,2 +1,16 @@
-# Default reviewers for everything in the repo.
-* @jamesconwaydev
+# Default owners for everything in the repository.
+* @jamesconwaydev @foothillsdigital
+
+# The code that signs people in and decides what they may read and change,
+# the guard on fetching a URL, and the release pipeline. Later lines win, so
+# each path lists both owners: the one who didn't write the change reviews it.
+/crates/tachyon-api/src/auth/ @jamesconwaydev @foothillsdigital
+/crates/tachyon-api/src/access.rs @jamesconwaydev @foothillsdigital
+/crates/tachyon-core/src/access.rs @jamesconwaydev @foothillsdigital
+/crates/tachyon-core/src/auth.rs @jamesconwaydev @foothillsdigital
+/crates/tachyon-db/src/auth.rs @jamesconwaydev @foothillsdigital
+/crates/tachyon-core/src/net.rs @jamesconwaydev @foothillsdigital
+/crates/tachyon-media/src/fetch.rs @jamesconwaydev @foothillsdigital
+/.github/workflows/release.yml @jamesconwaydev @foothillsdigital
+/.github/workflows/packages-publish.yml @jamesconwaydev @foothillsdigital
+/release.Containerfile @jamesconwaydev @foothillsdigital
