@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import type { APIRequestContext, Page } from "@playwright/test";
-import { expect, expectAccessible, signIn, test } from "./fixtures.ts";
+import { expect, expectAccessible, shiftTab, signIn, test } from "./fixtures.ts";
 
 const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
@@ -48,7 +48,7 @@ const docs = async (admin: APIRequestContext, slug: string) =>
 const grid = (page: Page) => page.getByRole("list", { name: "Pictures" });
 const tile = (page: Page, name: string | RegExp) => grid(page).getByRole("link", { name });
 const uploads = (page: Page) => page.getByRole("list", { name: "Uploads" });
-const chooser = (page: Page) => page.getByLabel(/^Choose (files|a file)$/);
+const chooser = (page: Page) => page.locator('input[type="file"]');
 
 /** A server on 127.0.0.1 that hands out the PNG, for "Add from URL". Never the internet. */
 async function fixtureServer(): Promise<{ server: Server; url: string; port: number }> {
@@ -136,8 +136,8 @@ test.describe("the media library", () => {
     await signIn(page, "editor");
     await page.goto(`/admin/collections/${slug}/`);
     await page.getByRole("button", { name: "Add from URL" }).focus();
-    // The next stop is the real file input behind the zone; Enter opens the picker.
-    await page.keyboard.press("Tab");
+    // The stop before it is the real file input behind the zone; Enter opens the picker.
+    await shiftTab(page);
     await expect(chooser(page)).toBeFocused();
     const picked = page.waitForEvent("filechooser");
     await page.keyboard.press("Enter");
@@ -244,28 +244,24 @@ test.describe("the media library", () => {
     const slug = await pics(admin);
     await signIn(page, "editor");
     await page.goto(`/admin/collections/${slug}/`);
-    // The first reads answer as if the size job hadn't run yet.
+    await expect(page.getByText("No pictures yet")).toBeVisible();
+    // The first two reads that hold the file answer as if its size job hadn't run yet.
     let early = 2;
     await page.route(new RegExp(`/api/${slug}(\\?|$)`), async (route) => {
+      // Passed on untouched: WebKit's route.fetch() mangles a multipart body.
+      if (route.request().method() !== "GET") return route.continue();
       const res = await route.fetch();
-      if (route.request().method() !== "GET" || early <= 0) return route.fulfill({ response: res });
-      early--;
       const body = (await res.json()) as { docs: Record<string, unknown>[] };
-      for (const d of body.docs) {
-        d.sizes = { thumbnail: { url: null, width: null, height: null, filename: null } };
-        d.thumbnailURL = null;
-      }
+      const fresh = body.docs.filter((d) => d.filename === "fresh.png");
+      if (fresh.length && early-- > 0) for (const d of fresh) Object.assign(d, { sizes: { thumbnail: null }, thumbnailURL: null });
       await route.fulfill({ response: res, json: body });
-    });
-    await page.route(`**/api/${slug}?wait=true`, async (route) => {
-      const res = await route.fetch();
-      const d = (await res.json()) as Record<string, unknown>;
-      await route.fulfill({ response: res, json: { ...d, sizes: { thumbnail: { url: null } }, thumbnailURL: null } });
     });
     await chooser(page).setInputFiles([png("fresh.png")]);
     await expect(tile(page, /fresh\.png/).getByText("Processing sizes…")).toBeVisible();
     await expectAccessible(page);
-    await expect(tile(page, /fresh\.png/).locator("img")).toHaveAttribute("src", /thumbnail|fresh/, { timeout: 15_000 });
+    // The 1-pixel image is smaller than the size, so the job writes it skipped and the
+    // original stands in as the thumbnail.
+    await expect(tile(page, /fresh\.png/).locator("img")).toHaveAttribute("src", /fresh/, { timeout: 15_000 });
     await expect(tile(page, /fresh\.png/).getByText("Processing sizes…")).toHaveCount(0);
   });
 
@@ -284,7 +280,7 @@ test.describe("the media library", () => {
     await expect(page.getByRole("button", { name: "Grid" })).toHaveAttribute("aria-pressed", "true");
     await expect(tile(page, "Fruit box")).toBeVisible();
     await page.getByRole("button", { name: "List" }).click();
-    await expect(page.getByRole("table", { name: "Pictures" }).getByRole("link", { name: /apple\.png/ }).first()).toBeVisible();
+    await expect(page.getByRole("region", { name: "Pictures" }).getByRole("link", { name: "apple.png", exact: true })).toBeVisible();
     await expectAccessible(page);
     await page.reload();
     await expect(page.getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");

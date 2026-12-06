@@ -114,8 +114,10 @@ export function pageSizes(schema: Schema): { limits: number[]; defaultLimit: num
 }
 
 /** The fields the search box looks in: `admin.listSearchableFields`, else the title field
- * when it's text; none hides the box. */
+ * when it's text; none hides the box. An upload collection's filename comes first. */
 export function searchFields(schema: Schema): string[] {
+  // A library is searched by filename first (D18).
+  if (schema.upload) return [...new Set(["filename", ...(schema.admin?.listSearchableFields ?? [])])];
   if (schema.admin?.listSearchableFields?.length) return schema.admin.listSearchableFields;
   const title = titleField(schema);
   return title && fieldOf(schema, title)?.type === "text" ? [title] : [];
@@ -151,6 +153,8 @@ export function listQuery(
     sort: state.sort ?? "-updatedAt",
     draft: (!!schema.versions?.drafts && canReadDrafts) || undefined,
     where: parts.length > 1 ? { and: parts } : parts[0],
-    select: Object.fromEntries(selected.filter(readable).map((c) => [c, true])),
+    // A thumbnail is worked out from the filename, the type and the sizes, so a library
+    // reads whole documents.
+    select: schema.upload ? undefined : Object.fromEntries(selected.filter(readable).map((c) => [c, true])),
   };
 }

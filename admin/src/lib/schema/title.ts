@@ -26,5 +26,7 @@ export function titleOf(schema: Schema, doc: { id: string } & Record<string, unk
   const field = titleField(schema);
   const value = field ? doc[field] : undefined;
   if ((typeof value === "string" && value.trim()) || typeof value === "number") return String(value);
+  // A file with no title of its own goes by its filename (D18).
+  if (schema.upload && typeof doc.filename === "string" && doc.filename) return doc.filename;
   return t("doc.untitled", { id: doc.id.slice(0, 8) });
 }

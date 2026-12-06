@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "vitest";
-import { ApiError } from "#lib/api/errors.ts";
-import { session, type Schema } from "#lib/session.svelte.ts";
-import { askedFields, checkFile, fileSize, processing, refusal, searchFieldsOf } from "./upload.ts";
+import { ApiError, networkError } from "#lib/api/errors.ts";
+import { type Access, session, type Schema } from "#lib/session.svelte.ts";
+import { searchFields } from "#lib/list/query.ts";
+import { askedFields, checkFile, fileSize, processing, refusal } from "./upload.ts";
 
 const file = (name: string, type: string, size: number) => ({ name, type, size });
 
@@ -43,7 +44,7 @@ beforeEach(() => {
     globals: {},
     schemas: false,
     users: false,
-  };
+  } as unknown as Access;
 });
 afterEach(() => {
   session.access = null;
@@ -61,21 +62,24 @@ test("asks only for required fields without a default that the caller can set", 
 });
 
 test("search looks in the filename and the list's searchable fields", () => {
-  expect(searchFieldsOf(schema([{ name: "alt", type: "text" }]))).toEqual(["filename"]);
-  expect(searchFieldsOf(schema([], { admin: { listSearchableFields: ["alt", "filename"] } }))).toEqual(["filename", "alt"]);
+  expect(searchFields(schema([{ name: "alt", type: "text" }]))).toEqual(["filename"]);
+  expect(searchFields(schema([], { admin: { listSearchableFields: ["alt", "filename"] } }))).toEqual(["filename", "alt"]);
 });
 
 test("an image is processing until its thumbnail size is made", () => {
   const u = { imageSizes: [{ name: "thumbnail" }], adminThumbnail: "thumbnail" };
-  expect(processing({ mimeType: "image/png", sizes: { thumbnail: { url: null } } }, u)).toBe(true);
-  expect(processing({ mimeType: "image/png" }, u)).toBe(true);
+  expect(processing({ mimeType: "image/png", sizes: { thumbnail: null } }, u)).toBe(true);
   expect(processing({ mimeType: "image/png", sizes: { thumbnail: { url: "/t.png" } } }, u)).toBe(false);
+  // Skipped (the image is smaller than the size): written, with nothing in it.
+  expect(processing({ mimeType: "image/png", sizes: { thumbnail: { url: null, filename: null } } }, u)).toBe(false);
+  // Sizes the caller can't read say nothing either way.
+  expect(processing({ mimeType: "image/png" }, u)).toBe(false);
   // Sizes are never made from these, so they never wait.
-  expect(processing({ mimeType: "image/svg+xml" }, u)).toBe(false);
-  expect(processing({ mimeType: "application/pdf" }, u)).toBe(false);
-  expect(processing({ mimeType: "image/png" }, {})).toBe(false);
+  expect(processing({ mimeType: "image/svg+xml", sizes: { thumbnail: null } }, u)).toBe(false);
+  expect(processing({ mimeType: "application/pdf", sizes: { thumbnail: null } }, u)).toBe(false);
+  expect(processing({ mimeType: "image/png", sizes: {} }, {})).toBe(false);
   // Without an admin thumbnail, the first size stands for them all.
-  expect(processing({ mimeType: "image/jpeg", sizes: {} }, { imageSizes: [{ name: "card" }] })).toBe(true);
+  expect(processing({ mimeType: "image/jpeg", sizes: { card: null } }, { imageSizes: [{ name: "card" }] })).toBe(true);
 });
 
 test("a refusal gives the server's reason", () => {
@@ -85,6 +89,6 @@ test("a refusal gives the server's reason", () => {
   expect(
     refusal(new ApiError({ status: 422, title: "Validation failed", errors: [{ path: "file.url", message: "this URL points at a private address" }] })),
   ).toBe("this URL points at a private address");
-  expect(refusal(new ApiError({ status: 0, title: "x" }))).toBe("The server didn't answer. Check your connection, then try again.");
+  expect(refusal(networkError())).toBe("The server didn't answer. Check your connection, then try again.");
   expect(refusal(new DOMException("x", "AbortError"))).toBe("Cancelled.");
 });

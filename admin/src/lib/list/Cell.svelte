@@ -47,6 +47,9 @@
 
 {#if value == null || value === ""}
   <!-- nothing stored -->
+{:else if column === "filename" && typeof doc.thumbnailURL === "string"}
+  <!-- The filename beside it names the file, so the picture adds nothing to read out. -->
+  <img src={doc.thumbnailURL} alt="" width="32" height="32" /><span>{String(value)}</span>
 {:else if kind === "relationship" || kind === "upload"}
   {#each many(value).map((v) => linked(v, field?.relationTo)) as link, i (i)}
     {#if i}<span>, </span>{/if}

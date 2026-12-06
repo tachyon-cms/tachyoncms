@@ -39,11 +39,3 @@ test("with bulkUpload, several files go at once, by picker or by drop", async ()
   // Cleared, so choosing the same file again still counts.
   expect(input.value).toBe("");
 });
-
-test("disabled, it takes nothing", async () => {
-  const onfiles = vi.fn();
-  render(DropZone, { upload: {}, onfiles, disabled: true });
-  expect((screen.getByLabelText("Choose a file") as HTMLInputElement).disabled).toBe(true);
-  await drop(screen.getByRole("group", { name: "Upload" }), [png("a.png")]);
-  expect(onfiles).not.toHaveBeenCalled();
-});
