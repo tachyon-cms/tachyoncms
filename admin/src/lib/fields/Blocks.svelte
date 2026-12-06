@@ -58,6 +58,7 @@
 <svelte:window
   onpointerdown={(e) => menu && !holder?.contains(e.target as Node) && close(false)}
   onpointerup={() => setTimeout(() => (pressing = false))}
+  onpointercancel={() => (pressing = false)}
 />
 
 <Rows

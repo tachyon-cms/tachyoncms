@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, screen, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { SvelteSet } from "svelte/reactivity";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { session } from "#lib/session.svelte.ts";
 import { renderField } from "./test-utils.svelte.ts";
 
@@ -181,7 +181,7 @@ test("a row added from outside doesn't take a removed row's closed state", async
 
 test("at minRows, Remove says why it's disabled", () => {
   renderField("array", { fields, minRows: 3 }, rows());
-  const note = screen.getByText("(at least 3)");
+  const note = screen.getByText("(minimum 3 rows)");
   expect(button("Remove Row 1").getAttribute("aria-describedby")).toBe(note.id);
 });
 
@@ -210,4 +210,28 @@ test("nested lists: conditions and shared blocks read their own row at every dep
   expect(screen.queryByLabelText("Code")).toBeNull();
   await fireEvent.change(screen.getByLabelText("Tone"), { target: { value: "warning" } });
   expect(screen.getByLabelText("Code")).toBeTruthy();
+});
+
+test("a cancelled press in the Add block menu doesn't stop Tab from closing it", async () => {
+  vi.useFakeTimers();
+  try {
+    renderField("blocks", { blocks: [{ slug: "cta", fields: [] }, { slug: "hero", fields: [] }] }, []);
+    const add = button("Add block");
+    await fireEvent.click(add);
+    const option = button("Cta");
+    // A touch scroll inside the menu: the press starts, then the browser cancels it.
+    await fireEvent.pointerDown(option);
+    await fireEvent.pointerCancel(window);
+    vi.runAllTimers();
+    // Focus leaves the menu for something outside it.
+    const outside = document.body.appendChild(document.createElement("button"));
+    outside.focus();
+    await fireEvent.focusOut(option, { relatedTarget: outside });
+    vi.runAllTimers();
+    await tick();
+    expect(add.getAttribute("aria-expanded")).toBe("false");
+    outside.remove();
+  } finally {
+    vi.useRealTimers();
+  }
 });
