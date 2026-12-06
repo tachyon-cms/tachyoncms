@@ -2,6 +2,7 @@ import type { Query, Where } from "#lib/api/where.ts";
 import { titleField } from "#lib/schema/title.ts";
 import type { Schema } from "#lib/session.svelte.ts";
 import { columnsFor, fieldOf, sortable } from "./columns.ts";
+import { filterableFields, fromWhere, toWhere } from "./filters.ts";
 import { folderWhere } from "./folders.ts";
 
 export const STATUSES = ["published", "draft", "scheduled"] as const;
@@ -88,7 +89,8 @@ export const searches = (schema: Schema, state: ListState, readable: (field: str
 /** `state` with what `schema` can't take put back to the defaults: a page size it doesn't
  * offer (the server would cap it, and the pager would count wrong), a sort by a field that
  * can't sort or that the caller can't read, a status tab where there are no drafts or
- * the caller can't read them, and a folder where there are no folders to browse. */
+ * the caller can't read them, a folder where there are no folders to browse, and each
+ * filter the builder couldn't have made here (a field gone or unreadable, a bad value). */
 export function forSchema(
   schema: Schema,
   state: ListState,
@@ -103,6 +105,7 @@ export function forSchema(
     // Without drafts, or the right to read them, there are no tabs to choose.
     status: schema.versions?.drafts && canReadDrafts ? state.status : undefined,
     folder: foldersOn(schema, readable) ? state.folder : undefined,
+    where: toWhere(fromWhere(state.where, filterableFields(schema, readable)).rows),
   };
 }
 

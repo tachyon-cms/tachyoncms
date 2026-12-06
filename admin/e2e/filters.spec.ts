@@ -1,5 +1,5 @@
 import type { APIRequestContext, Locator, Page } from "@playwright/test";
-import { expect, expectAccessible, signIn, test, uniqueTitle } from "./fixtures.ts";
+import { expect, expectAccessible, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
 
 type Doc = { id: string } & Record<string, unknown>;
 
@@ -109,16 +109,16 @@ test.describe("list filters", { tag: "@cross" }, () => {
     await page.keyboard.press("Enter");
     await expect(row(page, 1).getByLabel("Field")).toBeFocused();
     await row(page, 1).getByLabel("Field").selectOption({ label: "Views" });
-    await page.keyboard.press("Tab");
+    await tab(page);
     await expect(row(page, 1).getByLabel("Condition")).toBeFocused();
     await row(page, 1).getByLabel("Condition").selectOption({ label: "is more than" });
-    await page.keyboard.press("Tab");
+    await tab(page);
     await expect(row(page, 1).getByLabel("Value")).toBeFocused();
     await page.keyboard.type("10");
     await page.keyboard.press("Enter");
     await expect(titles(page)).toHaveText(["High"]);
     await expect(toggle(page)).toBeFocused();
-    await page.keyboard.press("Tab");
+    await tab(page);
     await expect(chip(page, "Views is more than 10")).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(titles(page)).toHaveText(["High", "Low"]);

@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { encodeQuery } from "#lib/api/where.ts";
+import { encodeQuery, type Where } from "#lib/api/where.ts";
 import type { Schema } from "#lib/session.svelte.ts";
 import { forSchema, listQuery, listState, listUrl, pageSizes, searchFields, type ListState } from "./query.ts";
 
@@ -142,7 +142,7 @@ test("filters compose with the search and the status, and look in every folder",
 
 test("a filter the caller can't use is dropped before it's sent", () => {
   const s: Schema = { ...posts, fields: [...posts.fields, { name: "views", type: "number" }, { name: "secret", type: "text" }] };
-  const where = { and: [{ views: { gt: 3 } }, { secret: { equals: "x" } }, { gone: { equals: 1 } }] };
+  const where: Where = { and: [{ views: { gt: 3 } }, { secret: { equals: "x" } }, { gone: { equals: 1 } }] };
   expect(forSchema(s, { ...empty, where }, true, (f) => f !== "secret").where).toEqual({ and: [{ views: { gt: 3 } }] });
   expect(forSchema(s, { ...empty, where: { and: [{ gone: { equals: 1 } }] } }).where).toBeUndefined();
   expect(listQuery(s, { ...empty, where }, true, (f) => f !== "secret").where).toEqual({ views: { gt: 3 } });

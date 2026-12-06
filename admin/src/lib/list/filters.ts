@@ -1,0 +1,223 @@
+import type { Where } from "#lib/api/where.ts";
+import type { LinkCache } from "#lib/form/values.ts";
+import { optionsOf } from "#lib/fields/props.ts";
+import { linkTitle, targetsOf } from "#lib/fields/relationship.ts";
+import { t } from "#lib/i18n/t.ts";
+import { fieldLabel } from "#lib/schema/labels.ts";
+import { topLevel } from "#lib/schema/title.ts";
+import type { Field, Schema } from "#lib/session.svelte.ts";
+
+/** What a filter row asks (D11): the API's operators, with `exists` split in two so each
+ * reads as its own choice. */
+export type Operator = "equals" | "not_equals" | "like" | "contains" | "in" | "lt" | "gt" | "set" | "unset";
+/** One condition: a field, what it's checked for, and the value in the API's shape. */
+export type Row = { field: string; op: Operator; value?: unknown };
+
+/** As many as a list takes; the server allows 50 conditions with the search's. */
+export const MAX_FILTERS = 20;
+
+const TEXT = ["text", "textarea", "email", "url", "code", "slug"];
+const KINDS = [...TEXT, "number", "date", "boolean", "checkbox", "select", "radio", "relationship", "upload"];
+const LINK = ["relationship", "upload"];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BUILT_IN = ["createdAt", "updatedAt"];
+
+const isLink = (f: Field) => LINK.includes(f.type);
+const isList = (f: Field) => !!(f.hasMany || f.multiple);
+const isBuiltIn = (f: Field) => f.builtin === true && BUILT_IN.includes(f.name ?? "");
+
+/** The fields a list can be filtered by (D11): top-level ones the caller reads, of a kind the
+ * server compares, that the admin shows and the server stores; then Created and Updated. */
+export function filterableFields(schema: Schema, readable: (name: string) => boolean): Field[] {
+  const own = topLevel(schema.fields).filter(
+    (f) => !!f.name && KINDS.includes(f.type) && !f.computed && !(f.admin as { hidden?: boolean } | undefined)?.hidden && readable(f.name),
+  );
+  const named: Record<string, string> = { createdAt: t("list.column.createdAt"), updatedAt: t("list.column.updatedAt") };
+  const builtIns = BUILT_IN.map((name) => ({ name, type: "date", label: named[name], builtin: true }));
+  return [...own, ...builtIns];
+}
+
+/** What the server takes on `field` (`Op::allowed`), as the builder offers it. */
+export function operatorsFor(field: Field): Operator[] {
+  if (isBuiltIn(field)) return ["lt", "gt"];
+  if (isList(field)) return ["contains", "set", "unset"];
+  if (field.type === "number") return ["equals", "not_equals", "lt", "gt", "set", "unset"];
+  // A date and time is never exactly a moment someone types.
+  if (field.type === "date") return field.dateOnly ? ["equals", "lt", "gt", "set", "unset"] : ["lt", "gt", "set", "unset"];
+  if (field.type === "boolean" || field.type === "checkbox") return ["equals", "set", "unset"];
+  if (TEXT.includes(field.type)) return ["equals", "not_equals", "like", "set", "unset"];
+  return ["equals", "not_equals", "in", "set", "unset"];
+}
+
+/** The operator in words: "is", "is before" on a date, "is less than" on a number. */
+export function operatorLabel(field: Field, op: Operator): string {
+  const date = field.type === "date";
+  const words: Record<Operator, string> = {
+    equals: t("filters.op.equals"),
+    not_equals: t("filters.op.not_equals"),
+    like: t("filters.op.like"),
+    contains: t("filters.op.contains"),
+    in: t("filters.op.in"),
+    lt: date ? t("filters.op.lt.date") : t("filters.op.lt.number"),
+    gt: date ? t("filters.op.gt.date") : t("filters.op.gt.number"),
+    set: t("filters.op.set"),
+    unset: t("filters.op.unset"),
+  };
+  return words[op];
+}
+
+/** The rows ANDed, in the API's shape; nothing when there are none. */
+export function toWhere(rows: Row[]): Where | undefined {
+  if (!rows.length) return undefined;
+  return {
+    and: rows.map((r) => ({
+      [r.field]: r.op === "set" || r.op === "unset" ? { exists: r.op === "set" } : { [r.op]: r.value },
+    })),
+  };
+}
+
+/** The rows a filter from the address holds, and how many of its conditions couldn't be
+ * used here: a field gone or unreadable, an operator it can't take, a bad value, a group. */
+export function fromWhere(where: Where | undefined, fields: Field[]): { rows: Row[]; dropped: number } {
+  if (!where) return { rows: [], dropped: 0 };
+  const w = where as Record<string, unknown>;
+  const parts: unknown[] = Object.keys(w).length === 1 && Array.isArray(w.and) ? w.and : [where];
+  const rows: Row[] = [];
+  for (const part of parts.slice(0, MAX_FILTERS)) {
+    const row = rowOf(part, fields);
+    if (row) rows.push(row);
+  }
+  return { rows, dropped: parts.length - rows.length };
+}
+
+function rowOf(part: unknown, fields: Field[]): Row | null {
+  if (!part || typeof part !== "object") return null;
+  const entries = Object.entries(part);
+  if (entries.length !== 1) return null;
+  const [[name, cond]] = entries;
+  const field = fields.find((f) => f.name === name);
+  if (!field || !cond || typeof cond !== "object" || Array.isArray(cond)) return null;
+  const ops = Object.entries(cond);
+  if (ops.length !== 1) return null;
+  const [[op, value]] = ops;
+  const row: Row =
+    op === "exists" && (value === true || value === false)
+      ? { field: name, op: value ? "set" : "unset" }
+      : { field: name, op: op as Operator, value };
+  return operatorsFor(field).includes(row.op) && problem(row, field) === null ? row : null;
+}
+
+/** Whether `v` is a value `field` holds, one at a time. */
+function fits(field: Field, v: unknown): boolean {
+  if (isLink(field)) return typeof v === "string" && UUID.test(v);
+  switch (field.type) {
+    case "number":
+      return typeof v === "number" && Number.isFinite(v);
+    case "boolean":
+    case "checkbox":
+      return typeof v === "boolean";
+    case "date":
+      return typeof v === "string" && (field.dateOnly ? /^\d{4}-\d{2}-\d{2}$/.test(v) : /^\d{4}-\d{2}-\d{2}T/.test(v)) && !Number.isNaN(Date.parse(v));
+    case "select":
+    case "radio":
+      return optionsOf(field).some((o) => o.value === v);
+    default:
+      return typeof v === "string" && v.trim() !== "";
+  }
+}
+
+/** Why `row` can't be applied, or `null` when it can. */
+export function problem(row: Row, field: Field): string | null {
+  if (row.op === "set" || row.op === "unset") return null;
+  if (row.op === "in") {
+    const v = row.value;
+    if (!Array.isArray(v) || !v.length || v.length > 100 || !v.every((x) => fits(field, x))) return t("filters.needValue");
+    // The server reads a list as comma-separated text.
+    return v.some((x) => String(x).includes(",")) ? t("filters.comma") : null;
+  }
+  return fits(field, row.value) ? null : t("filters.needValue");
+}
+
+/** The field the value editor edits: the field itself, as one value (or several for "is one
+ * of"), labelled "Value", optional and editable whatever the field says. A yes-or-no is a
+ * choice of Yes and No, as a lone checkbox can't say "No". */
+export function editorField(field: Field, op: Operator): Field {
+  const many = op === "in";
+  const base: Field = {
+    ...field,
+    label: t("filters.value"),
+    required: false,
+    admin: {},
+    access: undefined,
+    virtual: undefined,
+    filterOptions: undefined,
+    minRows: undefined,
+    maxRows: undefined,
+  };
+  if (field.type === "boolean" || field.type === "checkbox")
+    return { ...base, type: "select", options: [{ value: "true", label: t("list.yes") }, { value: "false", label: t("list.no") }] };
+  if (isLink(field)) return { ...base, hasMany: many };
+  if (field.type === "select") return { ...base, multiple: many };
+  // "Is one of" a radio's options is a choice of several of them.
+  if (field.type === "radio") return many ? { ...base, type: "select", multiple: true } : base;
+  return { ...base, hasMany: false };
+}
+
+/** A link's collection, from the titles read for it, else the field's first. */
+const targetOf = (field: Field, id: string, links: LinkCache) => targetsOf(field).find((s) => links.has(`${s}:${id}`)) ?? targetsOf(field)[0];
+
+/** `value` as the value editor holds it. */
+export function toEditor(field: Field, op: Operator, value: unknown, links: LinkCache): unknown {
+  if (field.type === "boolean" || field.type === "checkbox") return typeof value === "boolean" ? String(value) : null;
+  if (!isLink(field)) return value ?? null;
+  const ids = (Array.isArray(value) ? value : value == null ? [] : [value]).filter((v): v is string => typeof v === "string");
+  const poly = Array.isArray(field.relationTo);
+  const one = (id: string) => (poly ? { relationTo: targetOf(field, id, links), value: id } : id);
+  return op === "in" ? ids.map(one) : ids.length ? one(ids[0]) : null;
+}
+
+/** What the value editor holds, as the row's value: a polymorphic link by its id alone, as
+ * the server filters it. */
+export function fromEditor(field: Field, op: Operator, value: unknown): unknown {
+  if (field.type === "boolean" || field.type === "checkbox") return value === "true" ? true : value === "false" ? false : undefined;
+  if (!isLink(field)) return value ?? undefined;
+  const id = (v: unknown) => (v && typeof v === "object" ? (v as { value?: unknown }).value : v);
+  const ids = (Array.isArray(value) ? value : value == null ? [] : [value]).map(id).filter((v): v is string => typeof v === "string");
+  return op === "in" ? ids : ids[0];
+}
+
+const dates = new Intl.DateTimeFormat("en", { dateStyle: "medium" });
+const times = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" });
+const numbers = new Intl.NumberFormat("en");
+
+/** One value as a chip says it. */
+function say(field: Field, v: unknown, links: LinkCache): string {
+  if (isLink(field)) return linkTitle(links, { relationTo: targetOf(field, String(v), links), id: String(v) });
+  switch (field.type) {
+    case "number":
+      return numbers.format(v as number);
+    case "boolean":
+    case "checkbox":
+      return v ? t("list.yes") : t("list.no");
+    case "date": {
+      // A day alone is the same day everywhere; a moment is in the browser's zone, and at
+      // midnight there reads as the day.
+      if (field.dateOnly) return new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" }).format(new Date(`${String(v)}T00:00:00Z`));
+      const d = new Date(String(v));
+      return d.getHours() || d.getMinutes() ? times.format(d) : dates.format(d);
+    }
+    case "select":
+    case "radio":
+      return optionsOf(field).find((o) => o.value === v)?.label ?? String(v);
+    default:
+      return `“${String(v)}”`;
+  }
+}
+
+/** A row in words, as its chip says it: "Category is News". */
+export function describe(row: Row, field: Field, links: LinkCache): string {
+  const head = `${fieldLabel(field)} ${operatorLabel(field, row.op)}`;
+  if (row.op === "set" || row.op === "unset") return head;
+  const values = Array.isArray(row.value) ? row.value : [row.value];
+  return `${head} ${values.map((v) => say(field, v, links)).join(", ")}`;
+}
