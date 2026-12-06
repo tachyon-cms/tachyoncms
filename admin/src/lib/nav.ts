@@ -15,17 +15,12 @@ export const docHref = (slug: string, id: string): ResolvedPathname => {
   return resolve(`collections/${encodeURIComponent(slug)}/${encodeURIComponent(id)}/`);
 };
 
-/** A link under the admin's base to a route a later step adds. `resolve()` types only routes
- * that exist, so this one place casts; the lint rule still checks every other `href`.
- * shortcut: once the global routes exist, call resolve() with their ids. */
-export function adminHref(...segments: string[]): ResolvedPathname {
-  // Each segment encoded, so a `/` or `?` in one can't leave it. URLs read `.` and `..` (even
-  // percent-encoded) as steps up the path, so those are refused outright.
-  if (segments.some((s) => s === "" || s === "." || s === "..")) {
-    throw new Error(`not a path segment: ${segments.join("/")}`);
-  }
-  return `${resolve("/")}${segments.map((s) => `${encodeURIComponent(s)}/`).join("")}` as ResolvedPathname;
-}
+/** A global's edit screen. */
+export const globalHref = (slug: string): ResolvedPathname => {
+  // URLs read `.` and `..` (even percent-encoded) as steps up the path.
+  if (slug === "." || slug === "..") throw new Error(`not a global: ${slug}`);
+  return resolve(`globals/${encodeURIComponent(slug)}/`);
+};
 
 /** One sidebar link. A plain list, so later steps and plugins can add to it (D10). */
 export type NavItem = { href: ResolvedPathname; label: string; icon: string; group: string | null };
@@ -45,7 +40,7 @@ export function navItems(schemas: SchemaEntry[], access: Access | null): NavItem
     if (builtin || s.kind === "block" || s.admin?.hidden || !listed) continue;
     const { singular, plural } = labelOf(s);
     const item: NavItem = {
-      href: global ? adminHref("globals", s.slug) : listHref(s.slug),
+      href: global ? globalHref(s.slug) : listHref(s.slug),
       label: global ? singular : plural,
       icon: global ? "settings" : s.upload ? "media" : "collection",
       group: s.admin?.group || null,

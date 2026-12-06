@@ -487,6 +487,38 @@ test("the failures under one field list in row order, whatever order they came i
   ]);
 });
 
+test("the failures match fields inside rows, collapsibles and tabs by their data paths", () => {
+  const owner = {};
+  const invalid = new Map([
+    ["seo.n", { message: "expected a number", owner }],
+    ["n", { message: "expected a number", owner }],
+    ["g.m", { message: "expected a number", owner }],
+  ]);
+  const fields = [
+    { type: "row", fields: [{ name: "title", type: "text" }] },
+    { type: "collapsible", label: "More", fields: [{ name: "n", type: "number" }] },
+    {
+      type: "tabs",
+      tabs: [
+        { label: "Plain", fields: [{ name: "body", type: "text" }] },
+        { name: "seo", label: "SEO", fields: [{ name: "n", type: "number" }, { name: "title", type: "text" }] },
+      ],
+    },
+    { name: "g", type: "group", fields: [{ name: "m", type: "number" }] },
+  ];
+  const asked: string[] = [];
+  const check = (_f: unknown, path: string) => (asked.push(path), path.endsWith("title") ? "is required" : null);
+  expect(failuresOf(fields, invalid, check)).toEqual([
+    { path: "title", message: "is required" },
+    { path: "n", message: "expected a number" },
+    { path: "seo.n", message: "expected a number" },
+    { path: "seo.title", message: "is required" },
+    { path: "g.m", message: "expected a number" },
+  ]);
+  // Each leaf is asked by its data path, except those whose own entry wasn't read.
+  expect(asked).toEqual(["title", "body", "seo.title"]);
+});
+
 test("a half-filled point names the empty axis once the pair is left", async () => {
   renderField("point", {}, null);
   const [lng, lat] = [screen.getByLabelText("Longitude"), screen.getByLabelText("Latitude")];
@@ -522,4 +554,95 @@ test("Enter after a pick in a single-pick combobox submits the form", async () =
   await fireEvent.keyDown(box, { key: "Escape" });
   expect(await fireEvent.keyDown(box, { key: "Enter" })).toBe(false);
   form.remove();
+});
+
+test("the failures check each row's fields, leaving out what a condition hides in that row", () => {
+  const fields = [
+    { name: "title", type: "text" },
+    {
+      name: "items",
+      type: "array",
+      minRows: 3,
+      fields: [
+        { name: "kind", type: "select", options: ["plain", "linked"] },
+        { type: "row", fields: [{ name: "href", type: "url", required: true, admin: { condition: { field: "items.kind", equals: "linked" } } }] },
+      ],
+    },
+    { name: "layout", type: "blocks", blocks: [{ slug: "cta", fields: [{ name: "text", type: "text", required: true }] }] },
+  ];
+  const doc = { items: [{ kind: "linked" }, { kind: "plain" }], layout: [{ blockType: "cta" }] };
+  const check = (f: { name?: string; required?: boolean; minRows?: unknown }, path: string) =>
+    f.required ? `${path} is required` : f.minRows ? "needs 3 rows" : null;
+  // Row 2's link is hidden there, so it can't block the save; row 1's shows.
+  expect(failuresOf(fields, new Map(), check, doc)).toEqual([
+    { path: "items.0.href", message: "items.0.href is required" },
+    { path: "items", message: "needs 3 rows" },
+    { path: "layout.0.text", message: "layout.0.text is required" },
+  ]);
+});
+
+test("the failures reach a list inside a block inside an array, with its own row's conditions", () => {
+  const fields = [
+    {
+      name: "items",
+      type: "array",
+      fields: [
+        {
+          name: "layout",
+          type: "blocks",
+          blocks: [
+            {
+              slug: "sec",
+              fields: [
+                {
+                  name: "links",
+                  type: "array",
+                  fields: [
+                    { name: "kind", type: "select" },
+                    { name: "href", type: "url", required: true, admin: { condition: { field: "items.layout.links.kind", equals: "linked" } } },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  ];
+  const doc = { items: [{ layout: [{ blockType: "sec", links: [{ kind: "plain" }, { kind: "linked" }] }] }] };
+  const check = (f: { type: string; required?: unknown }, path: string) => (f.required ? `${path} is required` : null);
+  expect(failuresOf(fields, new Map(), check, doc)).toEqual([{ path: "items.0.layout.0.links.1.href", message: "items.0.layout.0.links.1.href is required" }]);
+});
+
+test("the combobox shows only the latest search's answer, whichever comes back first", async () => {
+  const pending: Record<string, { ok: (o: { value: string; label: string }[]) => void; fail: (e: Error) => void }> = {};
+  render(Combobox, {
+    props: {
+      label: "Find",
+      search: (q: string) => new Promise((ok, fail) => (pending[q] = { ok, fail })),
+      onpick: () => {},
+    },
+  });
+  const settled = () => new Promise((r) => setTimeout(r, 0));
+  const box = screen.getByRole("combobox", { name: "Find" });
+  const status = screen.getByRole("status");
+  await typeIn(box, "a");
+  await typeIn(box, "ab");
+  pending.ab.ok([{ value: "ab", label: "Abbey" }]);
+  await vi.waitFor(() => expect(screen.getByRole("option", { name: "Abbey" })).toBeTruthy());
+  // The first search answers last: it's ignored.
+  pending.a.ok([{ value: "a", label: "Apple" }]);
+  // Long enough for the late answer to land and render, had it counted.
+  await settled();
+  expect(screen.queryByRole("option", { name: "Apple" })).toBeNull();
+  expect(status.textContent).toBe("1 result");
+  // An older failure doesn't replace a newer success either.
+  await typeIn(box, "abb");
+  await typeIn(box, "abbe");
+  pending.abbe.ok([{ value: "abbe", label: "Abbey Road" }]);
+  await vi.waitFor(() => expect(screen.getByRole("option", { name: "Abbey Road" })).toBeTruthy());
+  pending.abb.fail(new Error("offline"));
+  await settled();
+  expect(status.textContent).toBe("1 result");
+  expect(screen.getByRole("option", { name: "Abbey Road" })).toBeTruthy();
 });
