@@ -95,6 +95,8 @@ test.describe("relationships", { tag: "@cross" }, () => {
     await expectAccessible(page);
 
     await signOut(page);
+    // The app's own move to sign-in first, or the next page load races it and is aborted.
+    await expect(page).toHaveURL(/\/admin\/sign-in\/$/);
     await signIn(page, "admin");
     await page.goto(`/admin/collections/reviews/${review.id}/`);
     await expect(combo(page, "Author")).toBeVisible();

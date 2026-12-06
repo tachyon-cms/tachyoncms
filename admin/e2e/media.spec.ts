@@ -1,7 +1,7 @@
 import { createServer, type Server } from "node:http";
 import { deflateSync } from "node:zlib";
 import type { APIRequestContext, Page } from "@playwright/test";
-import { PASSWORD, apiAs, expect, expectAccessible, newUser, shiftTab, signIn, test } from "./fixtures.ts";
+import { PASSWORD, apiAs, expect, expectAccessible, newUser, shiftTab, signIn, tab, test } from "./fixtures.ts";
 
 const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
@@ -589,6 +589,9 @@ test.describe("the upload field", () => {
     await page.goto(`/admin/collections/${slug}/${id}/`);
     const hero = page.locator('[data-path="hero"]');
     const open = hero.getByRole("button", { name: "Choose from library" });
+    await expect(hero.getByRole("link", { name: "cat.png" })).toHaveCount(0);
+    await expect(open).toBeVisible();
+    await expectAccessible(page);
     await open.focus();
     await page.keyboard.press("Enter");
     const dialog = page.getByRole("dialog", { name: "Choose from pictures" });
@@ -605,7 +608,7 @@ test.describe("the upload field", () => {
     // Tab only, to the file, and Enter chooses it.
     for (let i = 0; i < 20; i++) {
       if ((await page.evaluate(() => document.activeElement?.textContent?.trim())) === "cat.png") break;
-      await page.keyboard.press("Tab");
+      await tab(page);
     }
     await page.keyboard.press("Enter");
     await expect(dialog).toBeHidden();

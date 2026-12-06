@@ -228,7 +228,8 @@
         {@const taken = chosen.includes(d.id)}
         {@const thumb = str(d.thumbnailURL)}
         <li>
-          <button type="button" class="tile" aria-labelledby="{id}-{d.id}" aria-disabled={taken ? "true" : undefined} onclick={() => choose(d)}>
+          <!-- Named by aria-label, not aria-labelledby its own text: that crashed Firefox under axe. -->
+          <button type="button" class="tile" aria-label={`${str(d.filename) || d.id}${taken ? ` ${t("media.chosen")}` : ""}`} aria-disabled={taken ? "true" : undefined} onclick={() => choose(d)}>
             <span class="preview">
               {#if thumb}
                 <img src={thumb} alt={str(d.alt)} loading="lazy" />
@@ -236,7 +237,7 @@
                 <span class="type">{(/\.([a-z0-9]{1,5})$/i.exec(str(d.filename))?.[1] ?? "file").toUpperCase()}</span>
               {/if}
             </span>
-            <span class="name" id="{id}-{d.id}">{str(d.filename) || d.id}{#if taken}<span class="mark"> {t("media.chosen")}</span>{/if}</span>
+            <span class="name">{str(d.filename) || d.id}{#if taken}<span class="mark"> {t("media.chosen")}</span>{/if}</span>
           </button>
         </li>
       {/each}
