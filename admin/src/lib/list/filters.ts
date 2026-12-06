@@ -106,15 +106,23 @@ export function forServer(rows: Row[], fields: Field[]): Row[] {
     const f = fields.find((x) => x.name === r.field);
     if (r.op !== "gt" || f?.type !== "date" || f.dateOnly || typeof r.value !== "string") return r;
     const d = new Date(r.value);
-    if (d.getHours() || d.getMinutes() || d.getSeconds() || d.getMilliseconds()) return r;
+    // The day's first instant, which is 01:00 where DST skips midnight.
+    if (d.getTime() !== new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()) return r;
     return { ...r, value: new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).toISOString() };
   });
 }
 
-/** The field a refused filter names: the server's message starts with the parameter, such as
- * `where[and][1][views][gt]: unknown field`. */
-export function refusedField(detail: string): string | undefined {
-  return /^where(?:\[(?:and|or)\]\[\d+\])*\[([^\]]+)\]\[[a-z_]+\]:/.exec(detail)?.[1];
+/** The filters left after the server refused the list's `where` with `detail`, whose message
+ * starts with the parameter (`where[and][1][views][gt]: …`): those on the field it names go.
+ * `null` when the filters aren't to blame (the search's `or` group, the status tab, the
+ * folder, another parameter); every one goes when it's about them but names no field. */
+export function afterRefusal(detail: string, rows: Row[]): Row[] | null {
+  if (!detail.startsWith("where")) return null;
+  const m = /^where((?:\[(?:and|or)\]\[\d+\])*)\[([^\]]+)\]\[[a-z_]+\]:/.exec(detail);
+  if (!m) return [];
+  // Only the search sends an `or` group.
+  if (m[1].includes("[or]") || !rows.some((r) => r.field === m[2])) return null;
+  return rows.filter((r) => r.field !== m[2]);
 }
 
 function rowOf(part: unknown, fields: Field[]): Row | null {
@@ -158,7 +166,7 @@ export function problem(row: Row, field: Field): string | null {
   if (row.op === "set" || row.op === "unset") return null;
   if (row.op === "in") {
     const v = row.value;
-    if (!Array.isArray(v) || !v.length || v.length > 100 || !v.every((x) => fits(field, x))) return t("filters.needValue");
+    if (!Array.isArray(v) || !v.length || !v.every((x) => fits(field, x))) return t("filters.needValue");
     // The server reads a list as comma-separated text.
     return v.some((x) => String(x).includes(",")) ? t("filters.comma") : null;
   }

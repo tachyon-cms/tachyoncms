@@ -227,6 +227,8 @@ test.describe("list filters", { tag: "@cross" }, () => {
     );
     await signIn(page, "editor");
     await page.goto(list);
+    // The page has read the schema with rank in it before the server drops rank.
+    await expect(titles(page)).toHaveCount(2);
     // The schema the page read still has rank; the server's no longer does.
     const res = await admin.put(`/api/admin/collections/${slug}`, {
       data: { confirm: true, schema: { slug, labels: { singular: "Note", plural: "Notes" }, admin: { hidden: true, ...columns }, fields: [

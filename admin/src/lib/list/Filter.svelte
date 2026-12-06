@@ -141,7 +141,7 @@
     (at ? rowEl(at)?.querySelector<HTMLElement>(".remove") : builder?.querySelector<HTMLElement>(".add"))?.focus();
   }
 
-  const rowEl = (d: Draft) => builder?.querySelector<HTMLElement>(`[data-key="${d.key}"]`);
+  const rowEl = (d: Draft) => builder?.querySelector<HTMLElement>(`[data-row="${d.key}"]`);
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
@@ -234,7 +234,7 @@
     >
       {#each drafts as d, i (d.key)}
         {@const f = fieldOf(d.field)}
-        <fieldset class="row" data-key={d.key}>
+        <fieldset class="row" data-row={d.key}>
           <legend class="vh">{t("filters.row", { n: i + 1 })}</legend>
           <!-- How the rows join, for the eye; each row's legend says it to a screen reader. -->
           <span class="joint" aria-hidden="true">{i === 0 ? t("filters.where") : t("filters.andJoint")}</span>

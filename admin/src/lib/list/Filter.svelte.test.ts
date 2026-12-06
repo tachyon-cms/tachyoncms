@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { SvelteMap } from "svelte/reactivity";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { LinkCache } from "#lib/form/values.ts";
@@ -174,4 +174,5 @@ test("is one of takes 100 picks across every filter, and says so", async () => {
   expect(onapply).not.toHaveBeenCalled();
   expect(within(second).getByText("Value takes 100 picks at most across all filters.")).toBeTruthy();
   expect(within(screen.getByRole("group", { name: "Filter 1" })).queryByText(/100 picks/)).toBeNull();
+  await waitFor(() => expect(document.activeElement).toBe(within(second).getByRole("combobox", { name: "Value" })));
 });

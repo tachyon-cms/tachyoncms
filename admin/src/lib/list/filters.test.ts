@@ -3,7 +3,7 @@ import { expect, test } from "vitest";
 import { encodeQuery, type Where } from "#lib/api/where.ts";
 import type { LinkCache } from "#lib/form/values.ts";
 import type { Schema } from "#lib/session.svelte.ts";
-import { describe as describeRow, editorField, filterableFields, forServer, fromEditor, fromWhere, operatorsFor, problem, refusedField, toEditor, toWhere, type Row } from "./filters.ts";
+import { describe as describeRow, editorField, filterableFields, forServer, fromEditor, fromWhere, operatorsFor, problem, afterRefusal, toEditor, toWhere, type Row } from "./filters.ts";
 
 const T1 = "0193a5b2-7c1d-7000-8000-000000000001";
 const T2 = "0193a5b2-7c1d-7000-8000-000000000002";
@@ -253,10 +253,42 @@ test("no more than 100 picks across every is one of, so the address stays short"
   expect(fromWhere(where, fields)).toEqual({ rows: [{ field: "topic", op: "in", value: ids(60, 0) }, { field: "cover", op: "in", value: ids(40, 200) }], dropped: 1 });
 });
 
-test("the field a refusal names, from the parameter it starts with", () => {
-  expect(refusedField("where[and][1][views][gt]: unknown field `views`")).toBe("views");
-  expect(refusedField("where[views][gt]: unknown field `views`")).toBe("views");
-  expect(refusedField("where[and][0][or][1][title][like]: unknown field `title`")).toBe("title");
-  expect(refusedField("too many query parameters (max 100)")).toBeUndefined();
-  expect(refusedField("")).toBeUndefined();
+test("a refusal drops the filters on the field it names, and only those", () => {
+  const rows: Row[] = [
+    { field: "views", op: "gt", value: 3 },
+    { field: "title", op: "like", value: "x" },
+    { field: "views", op: "lt", value: 9 },
+  ];
+  const title: Row[] = [rows[1]];
+  expect(afterRefusal("where[and][1][views][gt]: unknown field `views`", rows)).toEqual(title);
+  expect(afterRefusal("where[views][gt]: unknown field `views`", rows)).toEqual(title);
+  // Not the filters' doing: the search's or group, the status tab, the folder, or another part.
+  expect(afterRefusal("where[and][0][or][1][title][like]: unknown field `title`", rows)).toBeNull();
+  expect(afterRefusal("where[or][0][title][like]: unknown field `title`", rows)).toBeNull();
+  expect(afterRefusal("where[and][3][_status][equals]: `posts` has no drafts", rows)).toBeNull();
+  expect(afterRefusal("where[and][3][folder][equals]: unknown field `folder`", rows)).toBeNull();
+  expect(afterRefusal("select[views]: unknown field", rows)).toBeNull();
+  expect(afterRefusal("", rows)).toBeNull();
+  // About the filter, but no field to tell by: all of them go.
+  expect(afterRefusal("where: too many conditions (max 50)", rows)).toEqual([]);
+});
+
+test("after a day that starts later than midnight (a DST jump) still means the next day", () => {
+  const zone = process.env.TZ;
+  // Havana skips 00:00-01:00 on 2026-03-08, so that day starts at 01:00.
+  process.env.TZ = "America/Havana";
+  try {
+    const first = new Date(2026, 2, 8);
+    expect(first.getHours()).toBe(1);
+    expect(forServer([{ field: "launch", op: "gt", value: first.toISOString() }], fields)).toEqual([
+      { field: "launch", op: "gt", value: new Date(2026, 2, 9).toISOString() },
+    ]);
+  } finally {
+    process.env.TZ = zone;
+  }
+});
+
+test("is one of takes any number of picks itself; the cap is across rows", () => {
+  const ids = Array.from({ length: 101 }, (_, i) => `0193a5b2-7c1d-7000-8000-${String(i).padStart(12, "0")}`);
+  expect(problem({ field: "topic", op: "in", value: ids }, f("topic"))).toBeNull();
 });
