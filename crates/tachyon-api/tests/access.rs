@@ -271,7 +271,7 @@ async fn authors_publish_only_their_own_documents(pool: PgPool) {
     let schema = json!({
         "slug": "posts",
         "versions": {"drafts": true},
-        "access": {"publish": true},
+        "access": {"publish": {"title": {"not_equals": "blocked"}}},
         "fields": [{"name": "title", "type": "text"}]
     });
     let res = send(
@@ -353,4 +353,32 @@ async fn authors_publish_only_their_own_documents(pool: PgPool) {
         &send(&bob, "GET", &format!("/api/posts/{hidden}"), None).await,
         404,
     );
+    // The owner can still be refused by the publish rule.
+    let edited = send(
+        &alice,
+        "PATCH",
+        &format!("/api/posts/{visible}"),
+        Some(r#"{"title": "blocked"}"#),
+    )
+    .await;
+    assert_eq!(edited.status, 200, "{}", edited.json);
+
+    let batch = json!({
+        "documents": [{"collection": "posts", "id": visible}]
+    })
+    .to_string();
+
+    for (uri, body) in [
+        (format!("/api/posts/{visible}/publish"), None),
+        (format!("/api/posts/{visible}/unpublish"), None),
+        ("/api/publish-batch".to_owned(), Some(batch.as_str())),
+    ] {
+        let res = send(&alice, "POST", &uri, body).await;
+        assert_problem(&res, 403);
+        assert_eq!(res.json["detail"], "You don't have permission to do this.");
+    }
+
+    let live = send(&bob, "GET", &format!("/api/posts/{visible}"), None).await;
+    assert_eq!(live.status, 200, "{}", live.json);
+    assert_eq!(live.json["title"], "visible");
 }
