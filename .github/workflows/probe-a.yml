@@ -1,4 +1,4 @@
-name: probeA
+name: probeC
 
 # Asks the other maintainer to review every pull request, so most changes
 # get a second pair of eyes. GOVERNANCE.md says who that is.
@@ -6,8 +6,8 @@ name: probeA
 # pull_request_target, so it can ask on pull requests from forks too. It
 # never checks out or runs anything from the pull request.
 on:
-  push:
-    branches: [tmp/ss-probe]
+  pull_request:
+    types: [opened, ready_for_review]
 
 permissions: {}
 
