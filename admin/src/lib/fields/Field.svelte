@@ -25,6 +25,7 @@
     compact = false,
     layout = "label",
     role,
+    optional = false,
     note,
     children,
     after,
@@ -36,6 +37,8 @@
     layout?: "label" | "fieldset" | "inline";
     /** A fieldset of radios is a `radiogroup`, which can say it's read-only. */
     role?: "radiogroup";
+    /** Says "(optional)" beside the label, where a form mostly needs filling. */
+    optional?: boolean;
     /** A line under the control, such as a counter or a hint. */
     note?: string;
     children: Snippet<[Attrs]>;
@@ -62,7 +65,9 @@
 </script>
 
 {#snippet name()}
-  {label}{#if field.required}&nbsp;<span class="required">{t("fields.required")}</span>{/if}
+  {label}{#if field.required}&nbsp;<span class="required">{t("fields.required")}</span>{:else if optional}&nbsp;<span class="required"
+      >{t("fields.optional")}</span
+    >{/if}
 {/snippet}
 
 {#snippet under()}

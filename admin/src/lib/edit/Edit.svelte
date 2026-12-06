@@ -4,10 +4,30 @@
   import { beforeNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
   import { ApiError } from "#lib/api/errors.ts";
-  import PublishBox from "#lib/edit/PublishBox.svelte";
+  import { type Autosaver, autosaver } from "#lib/edit/autosave.ts";
+  import PublishBox, { type AutoState } from "#lib/edit/PublishBox.svelte";
+  import { onStale, type StaleChoice } from "#lib/edit/stale.ts";
+  import StaleDialog from "#lib/edit/StaleDialog.svelte";
   import DocFooter from "#lib/edit/DocFooter.svelte";
   import Permalink from "#lib/edit/Permalink.svelte";
-  import { type DocAccess, loadDocument, isCreateRedirect, save as saveForm, type Unsaved } from "#lib/edit/save.ts";
+  import {
+    cancelSchedule,
+    createDraft,
+    diffOf,
+    type DocAccess,
+    getSchedule,
+    isCreateRedirect,
+    loadDocument,
+    publish,
+    putSchedule,
+    readDoc,
+    save as saveForm,
+    type Target,
+    unpublish,
+    type Unsaved,
+  } from "#lib/edit/save.ts";
+  import { type Button, type Diff, legacyStatus, publishState, type Schedule, zonedTime } from "#lib/edit/state.ts";
+  import { browserZone } from "#lib/fields/dates.ts";
   import { failuresOf } from "#lib/fields/invalid.svelte.ts";
   import Fields from "#lib/fields/Fields.svelte";
   import { isLayout, prune, splitSidebar, whereConditionsHold } from "#lib/fields/layout.ts";
@@ -16,10 +36,11 @@
   import { clientCheck } from "#lib/form/checks.ts";
   import { conditionHolds } from "#lib/form/conditions.ts";
   import { mapErrors, place, type SummaryItem } from "#lib/form/errors.ts";
+  import { canonicalJson } from "#lib/form/canonical.ts";
   import { createForm, type Form } from "#lib/form/form.svelte.ts";
   import { defaultsToCaller } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { listHref } from "#lib/nav.ts";
+  import { docHref, listHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { dataFields } from "#lib/schema/data-fields.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
@@ -33,16 +54,19 @@
   type Obj = Record<string, unknown>;
 
   // A global is edited as a stored document is: no create, no trash; its first save makes it.
-  let { mode, global = false }: { mode: "create" | "edit"; global?: boolean } = $props();
+  let { mode: opened, global = false }: { mode: "create" | "edit"; global?: boolean } = $props();
+  // A new document an autosave made: the screen stays and edits it from then on (D15).
+  let createdId = $state("");
+  const mode = $derived(createdId ? "edit" : opened);
   const slug = $derived(page.params.slug ?? "");
-  const id = $derived(mode === "edit" ? (page.params.id ?? "") : "");
+  const id = $derived(opened === "edit" ? (page.params.id ?? "") : createdId);
   // Hidden collections still open by address; globals, blocks and unknown slugs don't.
   const entry = $derived(
     session.schemas.find(
       (e) =>
         e.schema.slug === slug &&
         (e.schema.kind ?? "collection") === (global ? "global" : "collection") &&
-        can(slug, mode === "create" ? "create" : "read"),
+        can(slug, opened === "create" ? "create" : "read"),
     ),
   );
   const schema = $derived(entry?.schema);
@@ -59,6 +83,17 @@
   // Set on the way out after a trash, which the leave guard has no reason to stop.
   let leaving = false;
   let status = $state("");
+  // The publish box's view of the document (D15): the latest read or write answer, whether the
+  // draft differs from the published copy, what's scheduled, and whether a save came since.
+  let stored = $state.raw<Obj | null>(null);
+  let diff = $state.raw<Diff | null>(null);
+  let sched = $state.raw<Schedule | null>(null);
+  let waiting = $state(false);
+  let busy = $state<Button | null>(null);
+  let scheduleErrors = $state<{ publishAt?: string[]; unpublishAt?: string[] }>({});
+  // Reads that failed, so the box says so instead of showing a guess.
+  let schedUnknown = $state(false);
+  let diffUnknown = $state(false);
   let formEl = $state<HTMLFormElement>();
   let title = $state<HTMLElement>();
   let summary = $state<HTMLElement>();
@@ -70,14 +105,20 @@
   setContext(FORM, context);
 
   $effect(() => {
-    const [s, i, e, m, draft] = [slug, id, entry, mode, drafts && can(slug, "readDrafts")];
+    const [s, i, e, m, draft] = [slug, opened === "edit" ? (page.params.id ?? "") : "", entry, opened, drafts && can(slug, "readDrafts")];
     // Only those: what loading reads and writes (the form's own state) mustn't run it again.
     // `session.access` is read untracked too: it changes only on a reload (ruling 7.2).
     return untrack(() => load(s, i, e, m, draft));
   });
 
   function load(s: string, i: string, e: SchemaEntry | undefined, m: "create" | "edit", draft: boolean) {
-    form = access = loadError = problem = undefined;
+    form = access = loadError = problem = staleAsk = undefined;
+    createdId = "";
+    auto = null;
+    held = false;
+    stored = diff = sched = null;
+    waiting = schedUnknown = diffUnknown = false;
+    scheduleErrors = {};
     status = "";
     failures = [];
     fieldErrors.clear();
@@ -85,11 +126,13 @@
     // What the create screen handed over, taken off the history entry at once, so leaving
     // before the load ends can't have Back replay it.
     const created = m === "edit" && !!page.state.created;
+    const published = !!page.state.published;
     const left = created ? page.state.unsaved : undefined;
     // eslint-disable-next-line svelte/no-navigation-without-resolve
     if (created) void goto(page.url.href, { shallow: true, replace: true, state: {} });
     const start = (doc: Obj | null, a: DocAccess) => {
       access = a;
+      stored = doc;
       // Typing the create screen couldn't store: put back over what was loaded, on the
       // `updatedAt` it was sent with.
       form = createForm(e, left && doc ? { ...doc, updatedAt: left.updatedAt } : doc, m, a.fields);
@@ -100,7 +143,7 @@
         if (!form.dirty) form = createForm(e, doc, m, a.fields);
       }
       Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields });
-      if (created) void arrived(left);
+      if (created) void arrived(left, published);
     };
     if (m === "create") {
       // Nothing is stored yet for a document's own answer to judge.
@@ -109,7 +152,24 @@
     }
     const ctl = new AbortController();
     loadDocument(s, i, { draft, signal: ctl.signal, global })
-      .then(({ doc, access: a }) => start(doc, a))
+      .then(async ({ doc, access: a }) => {
+        if (draft) {
+          const where = { slug: s, id: i, global };
+          const published = doc.status === "published" && !legacyStatus(e.schema);
+          // A failed read is said in the box, not guessed at; an abort ends the load.
+          const failed = (err: unknown) => {
+            if (err instanceof DOMException && err.name === "AbortError") throw err;
+            return undefined;
+          };
+          const [sc, d] = await Promise.all([
+            getSchedule(where, ctl.signal).catch(failed),
+            published ? diffOf(where, ctl.signal).catch(failed) : null,
+          ]);
+          [sched, schedUnknown] = [sc ?? null, sc === undefined];
+          [diff, diffUnknown] = [d ?? null, d === undefined];
+        }
+        start(doc, a);
+      })
       .catch((err: unknown) => {
         if (!(err instanceof DOMException && err.name === "AbortError")) loadError = errorText(err);
       });
@@ -137,23 +197,31 @@
 
   /** Just made on the create screen, which this one replaced. Says so and starts focus here,
    * rather than on the page itself; or shows why what was typed meanwhile wasn't saved. */
-  async function arrived(left: Unsaved) {
+  async function arrived(left: Unsaved, published: boolean) {
     if (left) {
       await refused(new ApiError(left.error));
+      // The publish went through; only what was typed after it wasn't stored.
+      if (published) status = t("publish.published");
       // The summary took focus when there is one.
       if (!failures.length) title?.focus();
       return;
     }
-    status = t("edit.saved");
+    status = published ? t("publish.published") : t("edit.saved");
     await tick();
     title?.focus();
   }
 
-  /** A save the server refused or never answered: what it said, and each field it named. */
+  /** A save the server refused or never answered: what it said, and each field it named. A
+   * publish refused for links to unpublished drafts names each such field (D15). */
   async function refused(err: unknown) {
     problem = err instanceof ApiError && err.status === 0 ? { text: t("save.failed") } : errorText(err);
     await tick();
-    if (err instanceof ApiError && err.errors.length) await showErrors(err.errors);
+    if (!(err instanceof ApiError) || !err.errors.length) return;
+    if (err.code !== "missing-link") return showErrors(err.errors);
+    // The entry for errors past the cap has no path, and stays as the server words it.
+    const linkMessage = t("publish.missingLinkField");
+    await showErrors(err.errors.map((x) => (x.path ? { ...x, message: linkMessage } : x)));
+    failures = failures.map((f) => (f.message === linkMessage ? { ...f, label: "", message: t("publish.missingLink", { label: f.label }) } : f));
   }
 
   /** Shows `errors` on the form (D13): each on its field, what holds it opened, all listed in the
@@ -208,35 +276,324 @@
     mode === "create" || schema?.admin?.hideAPIURL ? null : global ? `/api/globals/${encodeURIComponent(slug)}?draft=true` : `/api/${encodeURIComponent(slug)}/${encodeURIComponent(id)}?draft=true`,
   );
 
-  async function save(e: SubmitEvent) {
-    e.preventDefault();
-    if (!form || !schema || saving) return;
-    status = "";
-    problem = undefined;
-    fieldErrors.clear();
+  /** Starts an action on the form: clears what the last one said, then checks the values as
+   * the server will. A draft save checks as a draft, where `required` waits for publishing:
+   * the server's `write_copy` (access.rs) and `mode_for` (documents.rs). False when a field
+   * needs fixing first, which the summary then lists. */
+  function begin(draft: boolean): boolean {
+    if (!form || !schema || saving) return false;
+    reset();
     // An entry an editor couldn't read, at any depth, left the value as it was, so its field
     // isn't checked: the editor shows its own message, which the summary repeats.
-    // A collection with drafts saves to its draft, where `required` waits for publishing:
-    // the server's `write_copy` (access.rs) and `mode_for` (documents.rs).
     // A field a condition hides can't be fixed, so it isn't checked (D13).
     const found = failuresOf(whereConditionsHold(fields, form.values), context.invalid, (f, path) => {
       if (readOnly(f, path) || filledByServer(f)) return;
-      return clientCheck(f, at(form!.values, path), { draft: drafts });
+      return clientCheck(f, at(form!.values, path), { draft });
     });
+    if (!found.length) return true;
+    void showErrors(found);
+    return false;
+  }
+
+  /** Clears what the last action said: its message, the summary and each field's errors. */
+  function reset() {
+    status = "";
+    problem = undefined;
+    scheduleErrors = {};
+    fieldErrors.clear();
     // Focusing the summary takes focus from the field, whose leaving shows its own message.
     failures = [];
-    if (found.length) return void showErrors(found);
+  }
 
-    saving = true;
+  // One write at a time, autosaves too: each waits for the one before it to land, so every
+  // write goes on the `updatedAt` the last answer gave.
+  let chain: Promise<unknown> = Promise.resolve();
+  function serial<T>(fn: () => Promise<T>): Promise<T> {
+    const next = chain.then(fn);
+    chain = next.catch(() => {});
+    return next;
+  }
+
+  // The stale dialog's question, while it's open.
+  let staleAsk = $state<{ changed: { theirs: string[]; both: string[] }; answer: (c: StaleChoice) => void; returnTo: HTMLElement | null; publishing: boolean }>();
+  // What had focus when a box action began, before its buttons were disabled.
+  let actionFocus: HTMLElement | null = null;
+  /** Runs `act`; a stale answer (409 `stale`) reads the document again and retries silently when
+   * only the time moved, else asks whose version stays (D15). Undefined when kept or reloaded. */
+  async function withStale<T>(act: () => Promise<T>, publishing = false): Promise<T | undefined> {
     try {
-      await saveForm(form, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global });
-      if (mode === "edit") status = t("edit.saved");
+      return await act();
+    } catch (err) {
+      if (!(err instanceof ApiError && err.code === "stale") || !form || !entry) throw err;
+      const got = await onStale(
+        form,
+        () => readDoc(target, drafts && can(slug, "readDrafts")),
+        act,
+        (changed) => new Promise<StaleChoice>((answer) => (staleAsk = { changed, answer, returnTo: actionFocus, publishing })),
+      );
+      if (got.outcome === "reloaded") reload(got.doc);
+      // Kept: an autosave would only ask again every interval, so it waits for a save by hand.
+      held = got.outcome === "kept";
+      return got.outcome === "retried" || got.outcome === "mine" ? got.value : undefined;
+    }
+  }
+  function choose(c: StaleChoice) {
+    const ask = staleAsk;
+    staleAsk = undefined;
+    ask?.answer(c);
+  }
+  /** Shows the stored document in place of what was typed: the choice to take theirs. */
+  function reload(doc: Obj) {
+    if (!entry) return;
+    form = createForm(entry, doc, "edit", access?.fields);
+    context.links = form.links;
+    stored = doc;
+    if (doc.status !== "published" || legacy || !can(slug, "readDrafts")) diff = null;
+    else void diffOf(target).then((d) => (diff = d), () => (diffUnknown = true));
+  }
+
+  /** Runs `act` as the box's `button`, after any write before it, showing what the server says
+   * if it refuses. */
+  async function run<T>(button: Button, act: () => Promise<T>): Promise<T | undefined> {
+    actionFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    saving = true;
+    busy = button;
+    try {
+      return await serial(() => withStale(act, button !== "saveDraft" && button !== "unpublish" && button !== "schedule"));
     } catch (err) {
       await refused(err);
     } finally {
       saving = false;
+      busy = null;
+      actionFocus = null;
     }
   }
+
+  const target = $derived<Target>({ slug, id, global });
+
+  // Autosave (D15), where the collection asks for it.
+  const interval = $derived.by(() => {
+    // `true`, or `{autosave: {interval}}` (the server checks the interval).
+    const d = schema?.versions?.drafts as { autosave?: { interval?: number } } | boolean | undefined;
+    return typeof d === "object" ? (d.autosave?.interval ?? 0) : 0;
+  });
+  let auto = $state<AutoState>(null);
+  // This screen was taken away (a create handed over to the new document's screen): what's
+  // still queued here must not write.
+  let gone = false;
+  $effect(() => () => {
+    gone = true;
+  });
+  // Create or Publish by hand on a new document, which makes it; the autosave doesn't as well.
+  let creating = false;
+  // Autosave held after "Keep editing" in the stale dialog, until a save by hand.
+  let held = $state(false);
+  let saver: Autosaver | undefined;
+  $effect(() => {
+    // A role that may create but not update would see the form turn read-only once an autosave
+    // made the document, mid-typing; it creates by hand, as without autosave.
+    // Only an unconditional yes: "conditional" (an Author's own, a filter) is answered by the
+    // stored document, so Save draft makes it and its screen autosaves from then on.
+    const [f, ms, may] = [form, interval, editable && (mode !== "create" || session.access?.collections[slug]?.update === true)];
+    if (!f || !ms || !may) return;
+    const a = autosaver(f, ms, autosend);
+    saver = a;
+    return () => {
+      a.stop();
+      if (saver === a) saver = undefined;
+    };
+  });
+  // Only a change the editor made makes the form dirty, and only that waits to be saved: opening
+  // a document or taking a save's answer doesn't (D17).
+  // shortcut: builds the whole patch on every keystroke, as `dirty` does; upgrade both together
+  // to per-field change tracking if long rich text or big block lists lag (step 19).
+  $effect(() => {
+    if (form && canonicalJson(form.patch()) !== "{}") untrack(() => saver?.poke());
+  });
+
+  async function autosend() {
+    if (!form?.dirty || held || gone || leaving) return;
+    auto = { kind: "saving" };
+    try {
+      const done = await serial(() =>
+        withStale(async () => {
+          // Queued behind another write, which may have saved it all, been answered "Keep
+          // editing", or taken this screen away: then there's nothing for it to do.
+          if (!form?.dirty || held || gone || leaving) return false;
+          if (mode === "create") return await created();
+          await saved(await saveForm(form, { slug, id, draft: drafts, global, autosave: true }));
+          return true;
+        }),
+      );
+      auto = done ? { kind: "saved", at: new Date().toISOString() } : null;
+    } catch (err) {
+      const detail = err instanceof ApiError && err.status === 0 ? t("autosave.offline") : errorText(err).text;
+      auto = { kind: "failed", detail };
+      // The autosaver waits for the next change; Try again is the editor's call.
+      throw err;
+    }
+  }
+
+  /** A new document's first autosave: stored as a draft, and the address takes its id without
+   * leaving the screen, so whoever is typing goes on typing. */
+  async function created(): Promise<boolean> {
+    // Create by hand is under way: it makes the document, and this screen hands over to it.
+    if (creating) return false;
+    const { doc, access: a } = await createDraft(form!, slug);
+    // Without the document's own answer, the collection's: the server judges each write anyway.
+    access = a ?? { ...access, update: can(slug, "update"), delete: false, publish: can(slug, "publish") };
+    stored = doc;
+    createdId = doc.id;
+    context.mode = "edit";
+    // `docHref` is built with resolve().
+    await goto(docHref(slug, doc.id), { shallow: true, replace: true, state: {} });
+    return true;
+  }
+  const legacy = $derived(!!schema && legacyStatus(schema));
+  /** Saves the draft while anything is unsaved, typing during the save too, as Publish,
+   * Unpublish and Schedule do first (D15): their answers replace the form's values. */
+  async function saveFirst() {
+    while (form!.dirty) await saved(await saveForm(form!, { slug, id, draft: drafts, global }));
+  }
+  /** Takes a draft save's answer: a published document's draft may now differ, and a scheduled
+   * publish won't ship it. */
+  async function saved(answer: Obj) {
+    // A save by hand landed (Save, or the save before Publish, Unpublish or Schedule):
+    // autosave held after "Keep editing" can go on.
+    held = false;
+    if (!drafts) return;
+    stored = answer;
+    if (sched?.publishAt) waiting = true;
+    if (answer.status !== "published" || legacy || !can(slug, "readDrafts")) return;
+    try {
+      diff = await diffOf(target);
+      diffUnknown = false;
+    } catch {
+      diffUnknown = true;
+    }
+  }
+
+  async function save(e: SubmitEvent) {
+    e.preventDefault();
+    if (!begin(drafts)) return;
+    await run("saveDraft", async () => {
+      if (mode === "create") creating = true;
+      const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global }).finally(() => {
+        if (!gone) creating = false;
+      });
+      if (mode !== "edit") return;
+      status = t("edit.saved");
+      await saved(answer);
+    });
+  }
+
+  /** Publish, Update, Publish changes and Publish now: save if dirty, then publish what's
+   * stored, then set an unpublish time picked alone. A new document is made first and
+   * published before the screen moves to it. True once published. */
+  async function onpublish(unpublishAt: string | null): Promise<boolean> {
+    if (!begin(false)) return false;
+    let done = false;
+    await run(publishButton, async () => {
+      if (mode === "create") {
+        creating = true;
+        await saveForm(form!, { slug, draft: drafts, publish: (newId) => publish(form!, { slug, id: newId }) }).finally(() => {
+          if (!gone) creating = false;
+        });
+        return;
+      }
+      // Not blind: a pending publish this box can't see would replace this one later.
+      await knowSchedule();
+      await saveFirst();
+      stored = await publish(form!, target);
+      diff = { changes: [] };
+      [waiting, diffUnknown, done] = [false, false, true];
+      status = t("publish.published");
+      // The server cancels a pending publish on a manual one (#460); an unpublish time stays.
+      if (sched) sched = { ...sched, publishAt: null };
+      if (!unpublishAt) return;
+      try {
+        sched = await putSchedule(target, { unpublishAt });
+      } catch (err) {
+        problem = { ...errorText(err), text: t("publish.unpublishNotSet") };
+      }
+    });
+    return done;
+  }
+
+  async function onunpublish(): Promise<boolean> {
+    const pending = sched?.publishAt;
+    const ask = pending ? t("publish.confirmUnpublishScheduled", { title: heading, time: zoned(pending) }) : t("publish.confirmUnpublish", { title: heading });
+    if (!form || saving || !confirm(ask)) return false;
+    reset();
+    let done = false;
+    await run("unpublish", async () => {
+      // Unsaved typing would be replaced by the stored draft the answer carries.
+      await saveFirst();
+      stored = await unpublish(form!, target);
+      diff = null;
+      done = true;
+      status = t("publish.unpublished");
+      // An unpublish may cancel what's scheduled (#460), so what the box shows is read again.
+      try {
+        sched = await getSchedule(target);
+      } catch {
+        [sched, schedUnknown] = [null, true];
+      }
+    });
+    return done;
+  }
+
+  /** Saves if dirty, then sets the times; true once scheduled. The schedule snapshots the
+   * draft, which must pass full validation, as a publish's must. */
+  async function onschedule(publishAt: string | null, unpublishAt: string | null): Promise<boolean> {
+    if (!begin(false)) return false;
+    let done = false;
+    await run("schedule", async () => {
+      try {
+        // Not blind: a time this box can't see would be replaced or cancelled unseen.
+        await knowSchedule();
+        await saveFirst();
+        sched = await putSchedule(target, { publishAt, unpublishAt });
+        [waiting, done] = [false, true];
+        status = t("publish.scheduled");
+      } catch (err) {
+        // A time the server refused shows by its input; anything else as a save's would.
+        const times = err instanceof ApiError ? err.errors.filter((x) => x.path === "publishAt" || x.path === "unpublishAt") : [];
+        if (!times.length) throw err;
+        problem = errorText(err);
+        scheduleErrors = {
+          publishAt: times.filter((x) => x.path === "publishAt").map((x) => x.message),
+          unpublishAt: times.filter((x) => x.path === "unpublishAt").map((x) => x.message),
+        };
+      }
+    });
+    return done;
+  }
+
+  /** Cancels the publish time; an unpublish time set beside it stays. */
+  async function oncancelschedule(): Promise<boolean> {
+    if (saving) return false;
+    reset();
+    let done = false;
+    await run("schedule", async () => {
+      if (sched?.unpublishAt) sched = await putSchedule(target, { publishAt: null });
+      else {
+        await cancelSchedule(target);
+        sched = { publishAt: null, unpublishAt: null };
+      }
+      [waiting, done] = [false, true];
+      status = t("publish.unscheduled");
+    });
+    return done;
+  }
+
+  /** Reads the schedule when the load couldn't; throws, so nothing acts on a guess, if it still can't. */
+  async function knowSchedule() {
+    if (schedUnknown) [sched, schedUnknown] = [await getSchedule(target), false];
+  }
+
+  // The time as the box shows it, for a message.
+  const zoned = (iso: string) => zonedTime(iso, browserZone());
 
   /** Move to Trash (D15): no confirm, as WordPress; the list says so and offers Undo. */
   async function trash() {
@@ -244,8 +601,11 @@
     saving = true;
     problem = undefined;
     try {
-      await heldRequest("DELETE", `/api/${slug}/${encodeURIComponent(id)}`);
-      leaving = true;
+      // Set before the chain moves on, so an autosave queued behind it finds the screen leaving.
+      await serial(async () => {
+        await heldRequest("DELETE", `/api/${slug}/${encodeURIComponent(id)}`);
+        leaving = true;
+      });
       await goto(listHref(slug), { state: { trashed: { slug, id, title: heading } } });
     } catch (err) {
       problem = errorText(err);
@@ -255,18 +615,42 @@
   }
 
   const editable = $derived(!!form && (mode === "create" || access?.update === true));
+  // On create nothing is stored for a document's own answer to judge, so the collection's says.
+  const mayPublish = $derived(mode === "create" ? can(slug, "publish") : access?.publish === true);
+  const where = $derived(schema ? publishState(mode === "create" ? null : stored, diff, schema, legacy ? null : sched) : "new");
+  // A scheduled document that's live: what its published copy is, beside the pending publish.
+  const live = $derived(where === "scheduled" && stored?.status === "published" && !legacy ? (diff?.changes.length ? "changed" : "published") : undefined);
+  const publishButton = $derived<Button>(
+    where === "published" ? "update" : where === "changed" ? "publishChanges" : where === "scheduled" ? "publishNow" : "publish",
+  );
   // An entry an editor couldn't read counts as a change: saving is how it gets named.
   const blocked = $derived(saving || (mode === "edit" && !form?.dirty && !context.invalid.size));
 
   beforeNavigate((nav) => {
+    // The address taking a new document's id isn't leaving it.
+    if (nav.shallow) return;
     // A tab another account took over can't save anything, so there's nothing to keep.
     // Text an editor can't read counts as a change too, as it does for Save.
     if (leaving || !(form?.dirty || context.invalid.size) || session.switched) return;
     // Create moving to the document it made, which gets what was typed on the way.
     if (isCreateRedirect(nav.to?.url)) return;
     // Closing or reloading the tab: the browser asks, in its own words.
-    if (nav.type === "leave") nav.cancel();
-    else if (!confirm(t("edit.leave"))) nav.cancel();
+    if (nav.type === "leave") return nav.cancel();
+    const to = nav.to?.url;
+    if (saver && to && !context.invalid.size) {
+      // What's waiting to autosave goes first (D13 Leaving); the question only if it can't.
+      nav.cancel();
+      const delta = nav.type === "popstate" ? nav.delta : 0;
+      void saver.flush().then(() => {
+        if (form?.dirty && !confirm(t("edit.leave"))) return;
+        leaving = true;
+        if (delta) history.go(delta);
+        // eslint-disable-next-line svelte/no-navigation-without-resolve -- where the editor was going, as given
+        else void goto(to).finally(() => (leaving = false));
+      });
+      return;
+    }
+    if (!confirm(t("edit.leave"))) nav.cancel();
   });
 
   function onkeydown(e: KeyboardEvent) {
@@ -340,11 +724,39 @@
               problem={failures.length ? undefined : problem}
               mayTrash={!global && access?.delete === true}
               ontrash={trash}
+              drafts={drafts
+                ? {
+                    state: where,
+                    mayPublish,
+                    schedule: legacy ? null : sched,
+                    noSchedule: legacy,
+                    waiting,
+                    live,
+                    unknown: !legacy && schedUnknown,
+                    auto: interval ? (held ? { kind: "held" } : auto) : undefined,
+                    onretry: () => void saver?.flush(),
+                    diffUnknown,
+                    busy,
+                    scheduleErrors,
+                    onpublish,
+                    onunpublish,
+                    onschedule,
+                    oncancelschedule,
+                  }
+                : undefined}
             />
             {#if docId || apiUrl}<DocFooter id={docId} {apiUrl} />{/if}
           </div>
         </div>
       </form>
+      {#if staleAsk}<StaleDialog
+          label={inline}
+          theirs={staleAsk.changed.theirs}
+          both={staleAsk.changed.both}
+          publishing={staleAsk.publishing}
+          returnTo={staleAsk.returnTo}
+          onchoose={choose}
+        />{/if}
     {/if}
   {/if}
 </main>
