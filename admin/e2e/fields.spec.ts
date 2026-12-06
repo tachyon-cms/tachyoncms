@@ -117,7 +117,9 @@ test.describe("field editors", { tag: "@cross" }, () => {
     await field(page, "Text").fill(uniqueTitle("Owned"));
     await save(page).click();
     await expect(page).toHaveURL(/\/kinds\/[0-9a-f-]{36}\/$/);
-    await expect(field(page, "Owner")).toHaveValue(ADMIN.name);
+    // Stored, it's a users link like any other; an Admin's access lets them change it.
+    await expect(page.getByRole("list", { name: "Owner: chosen" }).getByRole("link")).toHaveText(ADMIN.name);
+    await expect(page.getByRole("combobox", { name: "Owner" })).toBeVisible();
   });
 
   test("a refused save names the field and keeps what was typed", async ({ page }) => {

@@ -142,7 +142,9 @@ test.describe("drafts", { tag: "@cross" }, () => {
     await page.goto(doc.href);
     await button(page, "Publish").click();
     await expect(page.getByRole("heading", { name: /to fix/ })).toBeVisible();
-    await expect(page.getByText("Related links to a draft that isn't published yet")).toBeVisible();
+    // Listed in the summary, and said on the field itself.
+    await expect(page.locator(".summary").getByRole("link", { name: "Related links to a document it can't take: one in the Trash, not published, or outside what the field allows" })).toBeVisible();
+    await expect(page.locator(".field-error").filter({ hasText: "Related links to a document it can't take: one in the Trash, not published, or outside what the field allows" })).toBeVisible();
     await expect(statusLine(page)).toHaveText("Status: Draft");
     expect((await admin.get(`/api/articles/${doc.id}`)).status()).toBe(404);
     await expectAccessible(page);
