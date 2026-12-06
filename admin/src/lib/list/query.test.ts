@@ -147,3 +147,10 @@ test("a filter the caller can't use is dropped before it's sent", () => {
   expect(forSchema(s, { ...empty, where: { and: [{ gone: { equals: 1 } }] } }).where).toBeUndefined();
   expect(listQuery(s, { ...empty, where }, true, (f) => f !== "secret").where).toEqual({ views: { gt: 3 } });
 });
+
+test("Updated is after a day sends the next day's midnight; the address keeps the day", () => {
+  const day = new Date(2026, 11, 5).toISOString();
+  const where: Where = { and: [{ updatedAt: { gt: day } }] };
+  expect(listQuery(posts, { ...empty, where }, true).where).toEqual({ updatedAt: { gt: new Date(2026, 11, 6).toISOString() } });
+  expect(forSchema(posts, { ...empty, where }).where).toEqual(where);
+});

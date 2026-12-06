@@ -12,7 +12,7 @@ async function make(api: APIRequestContext, slug: string, data: Record<string, u
 /** A collection of its own, hidden from the sidebar, with a topic link, a number, a field
  * only an Admin reads, and these documents in it, oldest first. Returns its list's address
  * and the topics made for it. */
-async function notes(admin: APIRequestContext, docs: { title: string; topic?: 0 | 1 | 2; views?: number }[], admin_: Record<string, unknown> = {}) {
+async function notes(admin: APIRequestContext, docs: { title: string; topic?: 0 | 1 | 2; views?: number; rank?: number }[], admin_: Record<string, unknown> = {}) {
   const slug = `filt_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
   const res = await admin.post("/api/admin/collections", {
     data: {
@@ -24,13 +24,14 @@ async function notes(admin: APIRequestContext, docs: { title: string; topic?: 0 
         { name: "topic", type: "relationship", relationTo: "topics" },
         { name: "views", type: "number" },
         { name: "internal", type: "text", access: { read: { role: "admin" } } },
+        { name: "rank", type: "number" },
       ],
     },
   });
   expect(res.status(), await res.text()).toBe(201);
   const topics = await Promise.all([0, 1, 2].map(() => make(admin, "topics", { name: uniqueTitle("Topic") })));
-  for (const d of docs) await make(admin, slug, { title: d.title, views: d.views, topic: d.topic === undefined ? undefined : topics[d.topic].id });
-  return { list: `/admin/collections/${slug}/`, topics: topics.map((t) => ({ id: t.id, name: t.name as string })) };
+  for (const d of docs) await make(admin, slug, { title: d.title, views: d.views, rank: d.rank, topic: d.topic === undefined ? undefined : topics[d.topic].id });
+  return { list: `/admin/collections/${slug}/`, slug, topics: topics.map((t) => ({ id: t.id, name: t.name as string })) };
 }
 
 const titles = (page: Page) => page.locator("tbody .name");
@@ -188,6 +189,66 @@ test.describe("list filters", { tag: "@cross" }, () => {
     await expectAccessible(page);
     await empty.getByRole("link", { name: "Clear filters" }).click();
     await expect(titles(page)).toHaveText(["Only"]);
+  });
+
+  test("Updated is after today leaves today out; after yesterday keeps it", async ({ page, admin }) => {
+    const { list } = await notes(admin, [{ title: "Today" }]);
+    await signIn(page, "editor");
+    await page.goto(list);
+    // The browser's own day, as the date input means it.
+    const day = (offset: number) =>
+      page.evaluate((o) => {
+        const d = new Date();
+        d.setDate(d.getDate() + o);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      }, offset);
+    for (const [offset, shown] of [[0, []], [-1, ["Today"]]] as const) {
+      // Reopened, the row keeps Updated; WebKit had a time input it judged invalid then.
+      await toggle(page).click();
+      await row(page, 1).getByLabel("Field").selectOption({ label: "Updated" });
+      await row(page, 1).getByLabel("Condition").selectOption({ label: "is after" });
+      await row(page, 1).getByLabel("Date").fill(await day(offset));
+      await apply(page).click();
+      if (shown.length) await expect(titles(page)).toHaveText([...shown]);
+      else await expect(page.locator(".empty").getByText("No notes match.")).toBeVisible();
+    }
+  });
+
+  test("a filter the server refuses is dropped with the note, the others kept", async ({ page, admin }) => {
+    // Rank isn't a column, so the list still reads once it's gone.
+    const columns = { defaultColumns: ["title", "views"] };
+    const { list, slug } = await notes(
+      admin,
+      [
+        { title: "Low", rank: 1 },
+        { title: "High", rank: 50, topic: 0 },
+      ],
+      columns,
+    );
+    await signIn(page, "editor");
+    await page.goto(list);
+    // The schema the page read still has rank; the server's no longer does.
+    const res = await admin.put(`/api/admin/collections/${slug}`, {
+      data: { confirm: true, schema: { slug, labels: { singular: "Note", plural: "Notes" }, admin: { hidden: true, ...columns }, fields: [
+        { name: "title", type: "text", required: true },
+        { name: "topic", type: "relationship", relationTo: "topics" },
+        { name: "views", type: "number" },
+        { name: "internal", type: "text", access: { read: { role: "admin" } } },
+      ] } },
+    });
+    expect(res.status(), await res.text()).toBe(200);
+    await toggle(page).click();
+    await row(page, 1).getByLabel("Field").selectOption({ label: "Topic" });
+    await row(page, 1).getByLabel("Condition").selectOption({ label: "is set" });
+    await page.getByRole("button", { name: "Add filter" }).click();
+    await row(page, 2).getByLabel("Field").selectOption({ label: "Rank" });
+    await row(page, 2).getByLabel("Condition").selectOption({ label: "is more than" });
+    await row(page, 2).getByLabel("Value").fill("10");
+    await apply(page).click();
+    await expect(page.getByText("Some filters in the address couldn’t be used, so they were left out.")).toBeVisible();
+    await expect(chip(page, "Topic is set")).toBeVisible();
+    await expect(page.getByRole("button", { name: /^Remove filter/ })).toHaveCount(1);
+    await expect(titles(page)).toHaveText(["High"]);
   });
 
   test("is one of with several picks; is not set", async ({ page, admin }) => {

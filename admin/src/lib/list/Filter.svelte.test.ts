@@ -67,6 +67,16 @@ test("chips remove one filter", async () => {
   expect(onapply).toHaveBeenCalledWith([{ field: "views", op: "gt", value: 3 }]);
   await fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
   expect(onapply).toHaveBeenLastCalledWith([]);
+  // Two on one field: only the one clicked goes.
+  cleanup();
+  const again = show([
+    { field: "views", op: "gt", value: 3 },
+    { field: "views", op: "lt", value: 10 },
+  ]);
+  await fireEvent.click(screen.getByRole("button", { name: "Remove filter: Views is less than 10" }));
+  expect(again).toHaveBeenCalledWith([{ field: "views", op: "gt", value: 3 }]);
+  await fireEvent.click(screen.getByRole("button", { name: "Remove filter: Views is more than 3" }));
+  expect(again).toHaveBeenLastCalledWith([{ field: "views", op: "lt", value: 10 }]);
 });
 
 test("chips name a link from the address once its title is read", async () => {
@@ -150,4 +160,18 @@ test("each kind's value editor", async () => {
     { field: "kind", op: "in", value: ["news", "howto"] },
     { field: "title", op: "unset" },
   ]);
+});
+
+test("is one of takes 100 picks across every filter, and says so", async () => {
+  const ids = (n: number, from: number) => Array.from({ length: n }, (_, i) => `0193a5b2-7c1d-7000-8000-${String(from + i).padStart(12, "0")}`);
+  const onapply = show([
+    { field: "topic", op: "in", value: ids(60, 0) },
+    { field: "topic", op: "in", value: ids(60, 100) },
+  ]);
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  const second = screen.getByRole("group", { name: "Filter 2" });
+  await fireEvent.submit(second.closest("form")!);
+  expect(onapply).not.toHaveBeenCalled();
+  expect(within(second).getByText("Value takes 100 picks at most across all filters.")).toBeTruthy();
+  expect(within(screen.getByRole("group", { name: "Filter 1" })).queryByText(/100 picks/)).toBeNull();
 });

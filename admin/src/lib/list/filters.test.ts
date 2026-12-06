@@ -1,9 +1,9 @@
 import { SvelteMap } from "svelte/reactivity";
 import { expect, test } from "vitest";
-import { encodeQuery } from "#lib/api/where.ts";
+import { encodeQuery, type Where } from "#lib/api/where.ts";
 import type { LinkCache } from "#lib/form/values.ts";
 import type { Schema } from "#lib/session.svelte.ts";
-import { describe as describeRow, editorField, filterableFields, fromEditor, fromWhere, operatorsFor, problem, toEditor, toWhere, type Row } from "./filters.ts";
+import { describe as describeRow, editorField, filterableFields, forServer, fromEditor, fromWhere, operatorsFor, problem, refusedField, toEditor, toWhere, type Row } from "./filters.ts";
 
 const T1 = "0193a5b2-7c1d-7000-8000-000000000001";
 const T2 = "0193a5b2-7c1d-7000-8000-000000000002";
@@ -217,4 +217,46 @@ test("chips say what each filter does", () => {
   expect(say({ field: "launch", op: "lt", value: new Date(2026, 10, 1, 9, 30).toISOString() })).toBe("Launch is before Nov 1, 2026, 9:30 AM");
   // A link it couldn't read is named as such, never by its id.
   expect(say({ field: "cover", op: "equals", value: T2 })).toBe("Cover is (no access)");
+});
+
+test("after a day means from the next day, on a date and time as on a date alone", () => {
+  const midnight = new Date(2026, 11, 5).toISOString();
+  const next = new Date(2026, 11, 6).toISOString();
+  const rows: Row[] = [
+    { field: "launch", op: "gt", value: midnight },
+    { field: "updatedAt", op: "gt", value: midnight },
+    // Before the 5th is before its midnight already; a time of day is meant as typed.
+    { field: "launch", op: "lt", value: midnight },
+    { field: "launch", op: "gt", value: new Date(2026, 11, 5, 9, 30).toISOString() },
+    // A day alone: the server leaves the 5th out of gt "2026-12-05" itself.
+    { field: "day", op: "gt", value: "2026-12-05" },
+  ];
+  expect(forServer(rows, fields)).toEqual([
+    { field: "launch", op: "gt", value: next },
+    { field: "updatedAt", op: "gt", value: next },
+    rows[2],
+    rows[3],
+    rows[4],
+  ]);
+});
+
+test("no more than 20 filters are read from the address", () => {
+  const where = { and: Array.from({ length: 25 }, (_, i) => ({ views: { gt: i } })) };
+  const read = fromWhere(where, fields);
+  expect(read.rows).toHaveLength(20);
+  expect(read.dropped).toBe(5);
+});
+
+test("no more than 100 picks across every is one of, so the address stays short", () => {
+  const ids = (n: number, from: number) => Array.from({ length: n }, (_, i) => `0193a5b2-7c1d-7000-8000-${String(from + i).padStart(12, "0")}`);
+  const where: Where = { and: [{ topic: { in: ids(60, 0) } }, { cover: { in: ids(60, 100) } }, { cover: { in: ids(40, 200) } }] };
+  expect(fromWhere(where, fields)).toEqual({ rows: [{ field: "topic", op: "in", value: ids(60, 0) }, { field: "cover", op: "in", value: ids(40, 200) }], dropped: 1 });
+});
+
+test("the field a refusal names, from the parameter it starts with", () => {
+  expect(refusedField("where[and][1][views][gt]: unknown field `views`")).toBe("views");
+  expect(refusedField("where[views][gt]: unknown field `views`")).toBe("views");
+  expect(refusedField("where[and][0][or][1][title][like]: unknown field `title`")).toBe("title");
+  expect(refusedField("too many query parameters (max 100)")).toBeUndefined();
+  expect(refusedField("")).toBeUndefined();
 });
