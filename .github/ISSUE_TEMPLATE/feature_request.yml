@@ -1,5 +1,6 @@
 name: Feature request
 description: Suggest something TachyonCMS should do.
+type: Feature
 labels: ["enhancement", "needs-triage"]
 body:
   - type: markdown
@@ -17,7 +18,7 @@ body:
   - type: textarea
     id: proposal
     attributes:
-      label: What would help?
+      label: What should it do?
       description: How you picture it working. Rough is fine.
     validations:
       required: true
@@ -26,6 +27,11 @@ body:
     attributes:
       label: What do you do today instead?
       description: Workarounds, or how another CMS handles it.
+  - type: textarea
+    id: done-when
+    attributes:
+      label: How would you know it works?
+      description: What you'd do to check it, once it's built.
   - type: checkboxes
     id: contribute
     attributes:

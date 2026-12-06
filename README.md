@@ -1,11 +1,17 @@
-# TachyonCMS
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/header-dark.svg">
+    <img alt="TachyonCMS: a headless CMS written in Rust" src=".github/assets/header-light.svg" width="100%">
+  </picture>
+</p>
 
-<p>
+<p align="center">
   <a href="https://github.com/tachyon-cms/tachyoncms/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/tachyon-cms/tachyoncms/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-13233a"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/tachyon-cms/tachyoncms"><img alt="OpenSSF Scorecard" src="https://api.scorecard.dev/projects/github.com/tachyon-cms/tachyoncms/badge"></a>
   <a href="https://www.bestpractices.dev/projects/16021"><img alt="OpenSSF Best Practices" src="https://www.bestpractices.dev/projects/16021/badge"></a>
   <a href="https://github.com/tachyon-cms/tachyoncms/discussions"><img alt="Discussions" src="https://img.shields.io/github/discussions/tachyon-cms/tachyoncms?color=e85d0c"></a>
+  <a href="https://www.youtube.com/@TachyonCMS"><img alt="YouTube" src="https://img.shields.io/badge/youtube-watch-e85d0c?logo=youtube&logoColor=white"></a>
 </p>
 
 A headless CMS written in Rust. One binary, one Postgres database, and an API generated from the content types you define.
@@ -829,9 +835,11 @@ crates/tachyon        the binary
 
 ## Contributing
 
-Bug reports, ideas and pull requests are all welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, tests and how we review. If you've found a security issue, please don't open a public issue. [SECURITY.md](SECURITY.md) explains how to report it privately.
+Bug reports, ideas and pull requests are all welcome, and so is telling us what confused you. Questions go to [Discussions](https://github.com/tachyon-cms/tachyoncms/discussions). Releases and progress go out on X at [@gotachyoncms](https://x.com/gotachyoncms), on the [blog](https://tachyoncms.com/blog), and as walkthroughs on [YouTube](https://www.youtube.com/@TachyonCMS). If you want to send code, read [CONTRIBUTING.md](CONTRIBUTING.md) first. Every commit needs a DCO sign-off (`git commit -s`). There's no CLA, and there never will be. See [GOVERNANCE.md](GOVERNANCE.md) and [MAINTAINERS.md](MAINTAINERS.md).
 
-Everyone taking part agrees to our [Code of Conduct](CODE_OF_CONDUCT.md).
+Found a security issue? Please don't open a public issue. [SECURITY.md](SECURITY.md) explains how to report it privately.
+
+Everyone taking part agrees to our [Code of Conduct](CODE_OF_CONDUCT.md). Using TachyonCMS for something real? [Add yourself to ADOPTERS.md](ADOPTERS.md).
 
 ## License
 
