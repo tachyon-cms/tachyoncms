@@ -21,6 +21,18 @@
     "fields": [{ "name": "name", "type": "text", "required": true }]
   },
   {
+    "slug": "photos",
+    "labels": { "singular": "Photo", "plural": "Photos" },
+    "admin": { "hidden": true, "group": "Tests" },
+    "versions": { "drafts": true },
+    "upload": {
+      "mimeTypes": ["image/*"],
+      "imageSizes": [{ "name": "thumbnail", "width": 300, "height": 300 }],
+      "adminThumbnail": "thumbnail"
+    },
+    "fields": [{ "name": "alt", "type": "text" }]
+  },
+  {
     "slug": "library",
     "labels": { "singular": "File", "plural": "Library" },
     "url": "/media/{filename}",

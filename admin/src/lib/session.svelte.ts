@@ -209,31 +209,57 @@ function settle(o: Outcome) {
 
 const dropped = () => new ApiError({ status: 401, title: t("session.dropped") });
 
-/** `request`, held over a re-sign-in when the session died under it. Sent again once only
- * if the same user signs back in; a write never runs under another account. */
-export async function heldRequest<T>(...args: Parameters<typeof request>): Promise<T> {
+const aborted = () => new DOMException("The request was cancelled.", "AbortError");
+
+/** `send`, held over a re-sign-in when the session died under it, and sent again once only
+ * if the same user signs back in; a write never runs under another account. `path` is
+ * what it calls, for the hints a refusal gives; `onHold` hears that it's waiting; an
+ * abort while it waits rejects at once and nothing is sent again. */
+export async function held<T>(
+  send: () => Promise<T>,
+  path: string,
+  { signal, onHold }: { signal?: AbortSignal; onHold?: () => void } = {},
+): Promise<T> {
   try {
-    return await request<T>(...args);
+    return await send();
   } catch (e) {
     if (!(e instanceof ApiError) || !session.me || switched) throw e;
     // The same hints the watcher takes (D7); only `me`'s answer decides.
-    const hint = e.status === 401 || ((e.status === 403 || e.status === 404) && wasRead(args[1]));
+    const hint = e.status === 401 || ((e.status === 403 || e.status === 404) && wasRead(path));
     if (!hint) throw e;
     const id = await checkMe();
     if (id === undefined || id === session.me.id) throw e;
     if (id !== null) throw dropped(); // the listener has switched the tab away
     for (;;) {
+      if (signal?.aborted) throw aborted();
       session.expired = true;
-      const outcome = await new Promise<Outcome>((resolve) => waiting.push(resolve));
+      onHold?.();
+      const outcome = await new Promise<Outcome | "aborted">((resolve) => {
+        const heard = (o: Outcome) => {
+          signal?.removeEventListener("abort", stop);
+          resolve(o);
+        };
+        const stop = () => {
+          waiting = waiting.filter((w) => w !== heard);
+          resolve("aborted");
+        };
+        signal?.addEventListener("abort", stop, { once: true });
+        waiting.push(heard);
+      });
+      if (outcome === "aborted") throw aborted();
       if (outcome !== "same") throw dropped();
       // Once more right before sending: another tab may have signed in since the dialog.
       const now = await checkMe();
-      if (now === session.me?.id) return request<T>(...args);
+      if (now === session.me?.id) return send();
       if (now === undefined) throw networkError();
       if (now !== null) throw dropped();
     }
   }
 }
+
+/** `request`, held over a re-sign-in (`held`). */
+export const heldRequest = <T>(...args: Parameters<typeof request>): Promise<T> =>
+  held(() => request<T>(...args), args[1], { signal: args[2]?.signal });
 
 /** The re-sign-in dialog's submit: signs in as the same email, then asks `me` who it is. */
 export async function reSignIn(password: string): Promise<"same" | "other" | "cookie"> {

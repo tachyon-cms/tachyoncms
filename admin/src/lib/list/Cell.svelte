@@ -2,6 +2,7 @@
   import { t } from "#lib/i18n/t.ts";
   import { titleOf } from "#lib/schema/title.ts";
   import { session, type Schema } from "#lib/session.svelte.ts";
+  import { uploadOf } from "#lib/media/upload.ts";
   import { fieldOf, plainText } from "./columns.ts";
 
   type Doc = { id: string } & Record<string, unknown>;
@@ -16,6 +17,7 @@
   };
 
   const field = $derived(fieldOf(schema, column));
+  const upload = $derived(uploadOf(schema));
   // A dotted column (`author.name`) reads through the populated link.
   const value = $derived(column.split(".").reduce<unknown>((v, k) => (v as Record<string, unknown> | null)?.[k], doc));
 
@@ -47,6 +49,9 @@
 
 {#if value == null || value === ""}
   <!-- nothing stored -->
+{:else if column === "filename" && upload}
+  <!-- The filename beside it names the file, so the picture adds nothing to read out. -->
+  {#if typeof doc.thumbnailURL === "string"}<img src={doc.thumbnailURL} alt="" width="32" height="32" />{/if}<span>{String(value)}</span>
 {:else if kind === "relationship" || kind === "upload"}
   {#each many(value).map((v) => linked(v, field?.relationTo)) as link, i (i)}
     {#if i}<span>, </span>{/if}
