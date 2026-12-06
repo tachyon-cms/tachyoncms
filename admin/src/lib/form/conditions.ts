@@ -18,6 +18,13 @@ export const join = (a: string, b: string) => (a ? `${a}.${b}` : b);
 export const read = (doc: unknown, path: string): unknown =>
   path.split(".").reduce<unknown>((v, k) => (isObj(v) || Array.isArray(v) ? (v as Obj)[k] : undefined), doc);
 
+/** A data path as conditions name it, without row indices: the innermost of `lists` holding it
+ * gives the name its row stands for (`items.0.title` in row `items.0` is `items.title`). */
+export function nameAt(path: string, lists: ListAt[]): string {
+  const list = lists.findLast((l) => path === l.row || path.startsWith(`${l.row}.`));
+  return list ? list.name + path.slice(list.row.length) : path;
+}
+
 export const conditionOf = (f: Field): Condition | undefined => (f.admin as { condition?: Condition } | undefined)?.condition;
 
 /** Nothing there: missing, null, an empty list, or rich text with nothing typed, as the save's

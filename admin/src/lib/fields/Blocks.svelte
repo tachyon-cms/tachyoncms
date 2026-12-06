@@ -1,0 +1,136 @@
+<script lang="ts">
+  import { tick } from "svelte";
+  import { nameAt } from "#lib/form/conditions.ts";
+  import { t } from "#lib/i18n/t.ts";
+  import { blockLabel, copyRow, newRow, resolveBlocks } from "#lib/schema/blocks.ts";
+  import { dataFields } from "#lib/schema/data-fields.ts";
+  import { session } from "#lib/session.svelte.ts";
+  import Icon from "#lib/ui/icons/Icon.svelte";
+  import { type FieldProps, listsHere } from "./props.ts";
+  import Rows from "./Rows.svelte";
+
+  type Obj = Record<string, unknown>;
+
+  // A blocks field (D14b): rows each of a block type, headed by the type and its first text,
+  // added from a menu of the types.
+  let { field, path, value = $bindable(), readOnly, errors }: FieldProps = $props();
+  const id = $props.id();
+  const lists = listsHere();
+  // The form hands blocks already resolved; resolving again changes nothing.
+  const blocks = $derived(resolveBlocks(field, session.schemas, nameAt(path, lists())));
+  const blockOf = (row: unknown) => blocks.find((b) => b.slug === (row as Obj | null)?.blockType);
+
+  function titleOf(row: unknown): string {
+    const b = blockOf(row);
+    if (!b) return t("rows.unknownType", { type: String((row as Obj | null)?.blockType ?? "") });
+    // A textarea is text too: a block of only long text is named by it.
+    const text = dataFields(b.fields).find((f) => (f.type === "text" || f.type === "textarea") && f.name);
+    const v = text ? (row as Obj)[text.name!] : undefined;
+    return typeof v === "string" && v.trim() ? t("rows.blockTitle", { label: blockLabel(b), text: v.trim() }) : blockLabel(b);
+  }
+  const nameOf = (row: unknown, i: number) => t("rows.blockName", { title: titleOf(row), n: i + 1 });
+
+  let menu = $state(false);
+  let toggle = $state<HTMLButtonElement>();
+  let list = $state<HTMLElement>();
+  let holder = $state<HTMLElement>();
+  async function openMenu() {
+    menu = !menu;
+    await tick();
+    if (menu) list?.querySelector("button")?.focus();
+  }
+  function close(refocus: boolean) {
+    menu = false;
+    if (refocus) toggle?.focus();
+  }
+</script>
+
+<!-- Safari doesn't focus a clicked button, so a click elsewhere is watched for, not focus. -->
+<svelte:window onpointerdown={(e) => menu && !holder?.contains(e.target as Node) && close(false)} />
+
+<Rows
+  {field}
+  {path}
+  bind:value
+  {readOnly}
+  {errors}
+  fieldsOf={(row) => blockOf(row)?.fields}
+  {titleOf}
+  {nameOf}
+  copy={(row) => copyRow(row, blockOf(row)?.fields ?? [], true)}
+>
+  {#snippet add(insert, full, note)}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="menu"
+      onkeydown={(e) => e.key === "Escape" && menu && (e.preventDefault(), close(true))}
+      bind:this={holder}
+      onfocusout={(e) => e.relatedTarget && !e.currentTarget.contains(e.relatedTarget as Node) && close(false)}
+    >
+      <button
+        type="button"
+        bind:this={toggle}
+        disabled={full || !blocks.length}
+        aria-expanded={menu}
+        aria-controls="{id}-menu"
+        aria-describedby={full ? note : undefined}
+        onclick={openMenu}
+      >
+        {t("rows.addBlock")}<Icon name="chevron" />
+      </button>
+      <ul id="{id}-menu" bind:this={list} hidden={!menu}>
+        {#each blocks as b (b.slug)}
+          <li>
+            <button
+              type="button"
+              onclick={() => {
+                close(false);
+                insert(newRow(b.fields, b.slug));
+              }}>{blockLabel(b)}</button
+            >
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/snippet}
+</Rows>
+
+<style>
+  .menu {
+    position: relative;
+  }
+  .menu > button {
+    display: inline-flex;
+    gap: 0.375rem;
+    align-items: center;
+  }
+  ul {
+    position: absolute;
+    z-index: 5;
+    top: calc(100% + 0.25rem);
+    left: 0;
+    min-width: 12rem;
+    margin: 0;
+    padding: 0.25rem;
+    border: 1px solid var(--c-border);
+    border-radius: 6px;
+    background: var(--c-surface);
+    box-shadow: 0 6px 20px rgb(17 19 21 / 0.14);
+    list-style: none;
+  }
+  ul button {
+    display: block;
+    width: 100%;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    text-align: left;
+  }
+  ul button:hover,
+  ul button:focus-visible {
+    background: var(--c-bg);
+  }
+  ul[hidden] {
+    display: none;
+  }
+</style>

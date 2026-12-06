@@ -53,9 +53,10 @@ export type FormContext = {
 };
 export type FieldState = { readOnly: boolean; errors: string[]; access: { create: boolean; update: boolean } };
 export const FORM = Symbol("form");
-/** The lists around an editor, outermost first, for conditions (D13): a list's rows set it. */
+/** The lists around an editor, outermost first, for conditions (D13): a list's rows set it, as
+ * a function, since a row that moves changes its path. */
 export const LISTS = Symbol("lists");
-export const listsHere = (): ListAt[] => getContext<ListAt[]>(LISTS) ?? [];
+export const listsHere = (): (() => ListAt[]) => getContext<() => ListAt[]>(LISTS) ?? (() => []);
 /** The form's context; outside a form (a filter row), an edit with nothing known. */
 export const formContext = (): FormContext =>
   getContext<FormContext>(FORM) ?? { mode: "edit", links: new Map(), fields: [], invalid: new Map() };

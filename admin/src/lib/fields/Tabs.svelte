@@ -4,6 +4,7 @@
   import Fields from "./Fields.svelte";
   import { joinPath } from "./layout.ts";
   import { adminOf, type FieldProps, formContext, listsHere } from "./props.ts";
+  import { nameAt } from "#lib/form/conditions.ts";
 
   let { field, path, value = $bindable(), readOnly }: FieldProps = $props();
   const id = $props.id();
@@ -24,7 +25,8 @@
   });
   // Whether an error now sits in the tab, so its name can say so.
   const hasErrors = (tab: (typeof tabs)[number]) => {
-    const where = { doc: context.doc?.() ?? {}, lists, prefix: tab.name ? joinPath(path, tab.name) : path };
+    const prefix = tab.name ? joinPath(path, tab.name) : path;
+    const where = { doc: context.doc?.() ?? {}, lists: lists(), prefix, name: nameAt(prefix, lists()) };
     return (context.errorPaths?.() ?? []).some((p) => place(tab.fields, p, where));
   };
 

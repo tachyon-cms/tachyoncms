@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
-import type { Field } from "#lib/session.svelte.ts";
-import { prune, splitSidebar } from "./layout.ts";
+import { session, type Field } from "#lib/session.svelte.ts";
+import { prune, splitSidebar, whereConditionsHold } from "./layout.ts";
 
 test("sidebar position only at the top level", () => {
   const side: Field = { name: "status", type: "text", admin: { position: "sidebar" } };
@@ -51,4 +51,26 @@ test("prune marks children read-only under a read-only row or collapsible", () =
   );
   expect(out[0].fields).toEqual([{ ...leaf, admin: { readOnly: true } }]);
   expect(out[1].fields).toEqual([{ name: "b", type: "text", admin: { readOnly: true } }]);
+});
+
+test("prune walks into rows by paths without indices, and resolves shared blocks", () => {
+  session.schemas = [
+    { id: "b", schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug: "cta", kind: "block", fields: [{ name: "text", type: "text" }, { name: "secret", type: "text" }] } },
+  ];
+  const fields: Field[] = [
+    { name: "items", type: "array", fields: [{ name: "a", type: "text" }, { name: "b", type: "text" }] },
+    { name: "layout", type: "blocks", blocks: [{ blockRef: "cta" }] },
+  ];
+  const asked: string[] = [];
+  const out = prune(fields, (f, path) => (asked.push(path), !["items.b", "layout.secret"].includes(path)));
+  expect(asked).toEqual(["items", "items.a", "items.b", "layout", "layout.text", "layout.secret"]);
+  expect(out[0].fields).toEqual([{ name: "a", type: "text" }]);
+  expect(out[1].blocks).toEqual([{ slug: "cta", labels: undefined, fields: [{ name: "text", type: "text" }] }]);
+  session.schemas = [];
+});
+
+test("whereConditionsHold leaves a list's rows to decide for themselves", () => {
+  const inner: Field = { name: "href", type: "url", admin: { condition: { field: "items.kind", equals: "linked" } } };
+  const out = whereConditionsHold([{ name: "items", type: "array", fields: [inner] }], { items: [] });
+  expect(out[0].fields).toEqual([inner]);
 });

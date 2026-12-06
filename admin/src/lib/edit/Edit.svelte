@@ -181,12 +181,14 @@
   const shown = (f: Field, path: string) => !!editorFor(f) && (isLayout(f) || (!!f.name && access?.fields?.[path]?.read === true));
   const fields = $derived(form ? prune(schema?.fields ?? [], shown) : []);
   const columns = $derived(splitSidebar(fields));
+  // Access answers name a field in a list's rows without the row's index (`items.label`).
+  const answer = (path: string) => access?.fields?.[path.replace(/\.\d+(?=\.|$)/g, "")];
   const readOnly = (f: Field, path: string) =>
-    access?.fields?.[path]?.[action] !== true || !!adminOf(f).readOnly || !!f.virtual || (mode === "edit" && access?.update !== true);
+    answer(path)?.[action] !== true || !!adminOf(f).readOnly || !!f.virtual || (mode === "edit" && access?.update !== true);
   const fieldState = (f: Field, path: string): FieldState => ({
     readOnly: readOnly(f, path),
     errors: fieldErrors.get(path) ?? [],
-    access: { create: access?.fields?.[path]?.create === true, update: access?.fields?.[path]?.update === true },
+    access: { create: answer(path)?.create === true, update: answer(path)?.update === true },
   });
   context.fieldState = fieldState;
   context.doc = () => form?.values ?? {};
@@ -289,7 +291,7 @@
     const found = failuresOf(whereConditionsHold(fields, form.values), context.invalid, (f, path) => {
       if (readOnly(f, path) || filledByServer(f)) return;
       return clientCheck(f, at(form!.values, path), { draft });
-    });
+    }, form.values);
     if (!found.length) return true;
     void showErrors(found);
     return false;

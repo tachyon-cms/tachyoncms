@@ -12,7 +12,7 @@
   // the widths give way to the gaps rather than overflow.
   const cols = $derived(
     fields
-      .filter((f) => editorFor(f) && conditionHolds(f, lists, context.doc?.()))
+      .filter((f) => editorFor(f) && conditionHolds(f, lists(), context.doc?.()))
       .map((f) => `minmax(0, ${adminOf(f).width ?? "1fr"})`)
       .join(" "),
   );

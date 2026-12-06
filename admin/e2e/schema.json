@@ -166,6 +166,46 @@
     ]
   },
   {
+    "slug": "menus",
+    "labels": { "singular": "Menu", "plural": "Menus" },
+    "admin": { "useAsTitle": "title", "group": "Tests" },
+    "versions": { "drafts": { "autosave": { "interval": 2000 } } },
+    "fields": [
+      { "name": "title", "type": "text", "required": true },
+      {
+        "name": "links",
+        "type": "array",
+        "minRows": 1,
+        "maxRows": 3,
+        "fields": [
+          {
+            "type": "row",
+            "fields": [
+              { "name": "label", "type": "text", "maxLength": 20 },
+              { "name": "kind", "type": "select", "options": ["page", "external"], "default": "page" }
+            ]
+          },
+          { "name": "href", "type": "url", "admin": { "condition": { "field": "links.kind", "equals": "external" } } }
+        ]
+      },
+      {
+        "name": "sections",
+        "type": "blocks",
+        "blocks": [
+          { "blockRef": "callout" },
+          {
+            "slug": "hero",
+            "labels": { "singular": "Hero", "plural": "Heroes" },
+            "fields": [
+              { "name": "heading", "type": "text" },
+              { "name": "subheading", "type": "textarea" }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
     "slug": "pages",
     "labels": { "singular": "Page", "plural": "Pages" },
     "fields": [{ "name": "title", "type": "text", "required": true }]

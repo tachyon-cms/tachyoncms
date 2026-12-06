@@ -555,3 +555,28 @@ test("Enter after a pick in a single-pick combobox submits the form", async () =
   expect(await fireEvent.keyDown(box, { key: "Enter" })).toBe(false);
   form.remove();
 });
+
+test("the failures check each row's fields, leaving out what a condition hides in that row", () => {
+  const fields = [
+    { name: "title", type: "text" },
+    {
+      name: "items",
+      type: "array",
+      minRows: 3,
+      fields: [
+        { name: "kind", type: "select", options: ["plain", "linked"] },
+        { type: "row", fields: [{ name: "href", type: "url", required: true, admin: { condition: { field: "items.kind", equals: "linked" } } }] },
+      ],
+    },
+    { name: "layout", type: "blocks", blocks: [{ slug: "cta", fields: [{ name: "text", type: "text", required: true }] }] },
+  ];
+  const doc = { items: [{ kind: "linked" }, { kind: "plain" }], layout: [{ blockType: "cta" }] };
+  const check = (f: { name?: string; required?: boolean; minRows?: unknown }, path: string) =>
+    f.required ? `${path} is required` : f.minRows ? "needs 3 rows" : null;
+  // Row 2's link is hidden there, so it can't block the save; row 1's shows.
+  expect(failuresOf(fields, new Map(), check, doc)).toEqual([
+    { path: "items.0.href", message: "items.0.href is required" },
+    { path: "items", message: "needs 3 rows" },
+    { path: "layout.0.text", message: "layout.0.text is required" },
+  ]);
+});
