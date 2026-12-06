@@ -1530,10 +1530,11 @@ fn text_error(v: &Value, min: Option<usize>, max: Option<usize>) -> Option<Strin
     None
 }
 
-/// A plausible email address: one `@`, a dotted domain, at most 254 characters, and no
-/// spaces or characters that can disguise it or break out of where it's shown: control
-/// characters, format characters such as bidirectional overrides and a zero-width space,
-/// fillers that show as nothing, `<`, `>` and `"`.
+/// A plausible email address: one `@`, a dotted domain, at most 254 bytes overall
+/// and 64 bytes in the local part, no consecutive dots, and no spaces or characters
+/// that can disguise it or break out of where it's shown: control characters, format
+/// characters such as bidirectional overrides and a zero-width space, fillers that
+/// show as nothing, `<`, `>` and `"`.
 pub fn is_email(s: &str) -> bool {
     let Some((local, domain)) = s.rsplit_once('@') else {
         return false;
@@ -1585,9 +1586,12 @@ pub fn is_email(s: &str) -> bool {
     };
     s.len() <= 254
         && !local.is_empty()
+        && local.len() <= 64
         && !local.contains('@')
+        && !local.contains("..")
         && !s.chars().any(unsafe_char)
         && domain.contains('.')
+        && !domain.contains("..")
         && !domain.starts_with('.')
         && !domain.ends_with('.')
 }
