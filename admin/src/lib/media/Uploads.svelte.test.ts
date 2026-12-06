@@ -91,7 +91,9 @@ test("held for a sign-in, the file can still be cancelled", async () => {
   calls[0].opts.onProgress(10, 10);
   calls[0].opts.onHold?.();
   await tick();
-  expect(screen.getByText("Waiting for you to sign in again")).toBeTruthy();
+  expect(screen.getByRole("listitem").textContent).toContain("Waiting for you to sign in again");
+  // The status line says so too, not "Uploading held.png…".
+  expect(screen.getByRole("status").textContent).toBe("Waiting for you to sign in again");
   expect(screen.getByRole("button", { name: "Cancel upload of held.png" })).toBeTruthy();
 });
 

@@ -296,6 +296,55 @@ test.describe("the media library", () => {
     await expect(tile(page, /fresh\.png/).getByText("Processing sizes…")).toHaveCount(0);
   });
 
+  test("in the list, processing shows beside the file's link, not in it", async ({ page, admin }) => {
+    const slug = await pics(admin);
+    const res = await admin.post(`/api/${slug}`, { multipart: { file: png("listed.png") } });
+    expect(res.status(), await res.text()).toBe(201);
+    // Every read answers as if the size job hadn't run yet.
+    await page.route(new RegExp(`/api/${slug}(\\?|$)`), async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      const r = await route.fetch();
+      const body = (await r.json()) as { docs: Record<string, unknown>[] };
+      for (const d of body.docs) d.sizes = { thumbnail: null };
+      await route.fulfill({ response: r, json: body });
+    });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    await page.getByRole("button", { name: "List", exact: true }).click();
+    const table = page.getByRole("region", { name: "Pictures" });
+    await expect(table.getByRole("link", { name: "listed.png", exact: true })).toBeVisible();
+    await expect(table.getByRole("row", { name: /listed\.png/ }).getByText("Processing sizes…")).toBeVisible();
+    await expectAccessible(page);
+  });
+
+  test("inside a folder they can't file into, the zone says where files go, and they go there", async ({ page, admin }) => {
+    // Editors may create files here, but only an Admin may set their folder.
+    const slug = await pics(
+      admin,
+      {},
+      {
+        folders: true,
+        fields: [
+          { name: "alt", type: "text" },
+          { name: "folder", type: "relationship", relationTo: "folders", access: { create: { role: "admin" }, update: { role: "admin" } } },
+        ],
+      },
+    );
+    const box = await post(admin, "/api/folders", { name: "Locked box", collections: [slug] });
+    expect(box.status(), await box.text()).toBe(201);
+    const { id: folder } = (await box.json()) as { id: string };
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/?folder=${folder}`);
+    await expect(page.getByRole("group", { name: "Upload" }).getByText("Files you upload here go to All pictures, not this folder.")).toBeVisible();
+    await chooser(page).setInputFiles([png("loose.png")]);
+    await expect(uploads(page).getByText("loose.png uploaded")).toBeVisible();
+    const made = (await docs(admin, slug)).find((d) => d.filename === "loose.png");
+    expect(made?.folder ?? null).toBeNull();
+    // At the top, where it went.
+    await page.goto(`/admin/collections/${slug}/`);
+    await expect(tile(page, /loose\.png/)).toBeVisible();
+  });
+
   test("grid or list, remembered; search by filename; uploads go into the folder viewed", async ({ page, admin }) => {
     const slug = await pics(admin, {}, { folders: true });
     for (const name of ["apple.png", "pear.png"]) {
