@@ -1,6 +1,8 @@
 import type { Component } from "svelte";
 import { defaultsToCaller } from "#lib/form/values.ts";
 import type { Field } from "#lib/session.svelte.ts";
+import ArrayField from "./Array.svelte";
+import Blocks from "./Blocks.svelte";
 import Checkbox from "./Checkbox.svelte";
 import Code from "./Code.svelte";
 import Collapsible from "./Collapsible.svelte";
@@ -44,6 +46,8 @@ export const registry: Record<string, Component<FieldProps>> = {
   row: Row,
   collapsible: Collapsible,
   tabs: Tabs,
+  array: ArrayField,
+  blocks: Blocks,
 };
 
 /** What edits `field`: nothing for `admin.hidden`; a virtual field's value as read; a
