@@ -1199,9 +1199,13 @@ async fn a_size_being_written_holds_off_a_keys_cleanup(pool: PgPool) {
         let (pool, key) = (pool.clone(), key.clone());
         tokio::spawn(async move {
             let mut tx = pool.begin().await.unwrap();
-            files::key_in_use_in(&mut tx, "default", &key)
+            let in_use = files::key_in_use_in(&mut tx, "default", &key)
                 .await
-                .unwrap()
+                .unwrap();
+            // Dropped, it'd hold its `FOR SHARE` until the pool got round to rolling it
+            // back, and the size locked below would find the file busy.
+            tx.rollback().await.unwrap();
+            in_use
         })
     };
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
