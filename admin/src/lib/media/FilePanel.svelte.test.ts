@@ -6,10 +6,10 @@ import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import FilePanel from "./FilePanel.svelte";
 
 const ID = "0193a5b2-7c1d-7000-8000-00000000000a";
-// As the server lists them (`built_in_fields_json`): only what it works out on read is marked,
-// computed and read-only; what it sets from the file is a plain built-in.
-const text = (name: string, computed = false): Field => ({ name, type: "text", builtin: true, ...(computed && { computed: true, admin: { readOnly: true } }) });
-const num = (name: string): Field => ({ name, type: "number", builtin: true });
+// As the server lists them (`built_in_fields_json`, as in `edit/fixtures/permalink.json`): what it
+// sets from the file is read-only; what it works out on read is computed as well.
+const text = (name: string, computed = false): Field => ({ name, type: "text", builtin: true, admin: { readOnly: true }, ...(computed && { computed: true }) });
+const num = (name: string): Field => ({ name, type: "number", builtin: true, admin: { readOnly: true } });
 const entry = (upload: Record<string, unknown> = {}): SchemaEntry => ({
   id: "pics",
   schemaVersion: 1,
@@ -23,7 +23,7 @@ const entry = (upload: Record<string, unknown> = {}): SchemaEntry => ({
     num("height"),
     text("url", true),
     text("thumbnailURL", true),
-    { name: "sizes", type: "group", builtin: true, fields: [{ name: "thumbnail", type: "group", builtin: true, fields: [text("url", true), num("width"), num("height"), text("filename")] }] },
+    { name: "sizes", type: "group", builtin: true, admin: { readOnly: true }, fields: [{ name: "thumbnail", type: "group", builtin: true, fields: [text("url", true), num("width"), num("height"), text("filename")] }] },
   ],
 });
 const stored = {

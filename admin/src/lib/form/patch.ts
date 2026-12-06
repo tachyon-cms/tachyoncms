@@ -1,9 +1,5 @@
 import { dataFields } from "#lib/schema/data-fields.ts";
 import type { Field } from "#lib/session.svelte.ts";
-
-/** The upload built-ins the server sets from the file (`tachyon-core` uploads.rs `SERVER_SET`):
- * a write that differs from the stored value is refused, so they're never sent. */
-const SERVER_SET = ["filename", "mimeType", "filesize", "width", "height", "sizes", "blurhash", "sha256", "storedSha256", "hashSkipped"];
 import { canonicalJson, hooks } from "./canonical.ts";
 import { blockFields } from "./values.ts";
 
@@ -12,13 +8,9 @@ type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** Whether a field's value is ever part of a write: not one the server works out (computed,
- * join, virtual) or sets itself (a read-only built-in, or an upload's `filename`, size…). */
+ * join, virtual) or sets itself (a read-only built-in such as `filename`). */
 const sendable = (f: Field): boolean =>
-  !!f.name &&
-  !f.computed &&
-  f.type !== "join" &&
-  f.virtual == null &&
-  !(f.builtin && ((f.admin as { readOnly?: boolean } | undefined)?.readOnly || SERVER_SET.includes(f.name)));
+  !!f.name && !f.computed && f.type !== "join" && f.virtual == null && !(f.builtin && (f.admin as { readOnly?: boolean } | undefined)?.readOnly);
 
 /** What a save sends (D13): the fields that changed from `baseline` to `current`, each whole,
  * except a group (or named tab), which sends only its changed leaves, since the server merges

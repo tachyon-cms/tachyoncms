@@ -215,3 +215,41 @@ test("Show more for one folder never lands in another opened meanwhile", async (
   await new Promise((r) => setTimeout(r, 20));
   expect(within(dialog).queryAllByRole("button", { name: /aa\d+\.png/ })).toHaveLength(0);
 });
+
+test("hasMany: the pick that reaches maxRows closes the dialog", async () => {
+  const { emitted } = renderField("upload", { relationTo: "pics", hasMany: true, maxRows: 2 }, [P2], { links: new SvelteMap([[`pics:${P2}`, { title: "dog.png" }]]) });
+  await fireEvent.click(screen.getByRole("button", { name: "Choose from library" }));
+  const dialog = await screen.findByRole("dialog");
+  await fireEvent.click(await within(dialog).findByRole("button", { name: "A cat, cat.png" }));
+  expect(emitted()).toEqual([P2, P1]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("Show more that lands after an upload re-read the files is dropped", async () => {
+  const page = (n: number, prefix: string) =>
+    Array.from({ length: n }, (_, i) => ({ id: `0193a5b2-7c1d-7000-8000-${prefix}${String(i).padStart(12 - prefix.length, "0")}`, filename: `${prefix}${i}.png` }));
+  let release: () => void = () => {};
+  answers["/api/pics?"] = async () => {
+    if (urls.at(-1)!.includes("page=2")) {
+      await new Promise<void>((r) => (release = r));
+      return json({ docs: page(2, "cc"), totalDocs: 26 });
+    }
+    return json({ docs: page(24, "aa"), totalDocs: 26 });
+  };
+  made = { id: P2, filename: "new.png" };
+  vi.stubGlobal("XMLHttpRequest", StoredXhr);
+  renderField("upload", { relationTo: "pics", hasMany: true }, [], {});
+  await fireEvent.click(screen.getByRole("button", { name: "Choose from library" }));
+  const dialog = await screen.findByRole("dialog");
+  await fireEvent.click(await within(dialog).findByRole("button", { name: "Show more" }));
+  // An upload reads the first page again, with the same query.
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Upload new" }));
+  const input = dialog.querySelector<HTMLInputElement>('input[type="file"]')!;
+  Object.defineProperty(input, "files", { value: [new File(["x"], "new.png", { type: "image/png" })], configurable: true });
+  await fireEvent.change(input);
+  await vi.waitFor(() => expect(urls.filter((u) => u.startsWith("/api/pics?") && !u.includes("page=2")).length).toBeGreaterThan(1));
+  await new Promise((r) => setTimeout(r, 20));
+  release();
+  await new Promise((r) => setTimeout(r, 20));
+  expect(within(dialog).queryAllByRole("button", { name: /cc\d+\.png/ })).toHaveLength(0);
+});

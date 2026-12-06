@@ -298,8 +298,8 @@ test("create with a file posts it as multipart, with the fields beside it", asyn
 });
 
 test("a replace sends none of what the server sets, and reads the draft back when the answer is short", async () => {
-  // As the server lists them: only `url` is marked, computed and read-only.
-  const ro = { builtin: true };
+  // As the server lists them (`edit/fixtures/permalink.json`): what it sets from the file is read-only.
+  const ro = { builtin: true, admin: { readOnly: true } };
   const files: SchemaEntry = {
     id: "pics",
     schemaVersion: 1,
@@ -311,7 +311,7 @@ test("a replace sends none of what the server sets, and reads the draft back whe
       { name: "filesize", type: "number", ...ro },
       { name: "width", type: "number", ...ro },
       { name: "height", type: "number", ...ro },
-      { name: "url", type: "text", computed: true, admin: { readOnly: true }, ...ro },
+      { name: "url", type: "text", computed: true, ...ro },
       { name: "sizes", type: "group", ...ro, fields: [] },
     ],
   };

@@ -62,6 +62,8 @@
   let uploading = $state(false);
   // Bumped to read the files again (after an upload).
   let changed = $state(0);
+  // Each read of the first page starts a new generation; a later page from an older one is dropped.
+  let gen = 0;
 
   $effect(() => {
     const back = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -98,6 +100,7 @@
     void changed;
     const qy = query(1);
     const ctl = new AbortController();
+    gen++;
     loading = true;
     problem = "";
     request<{ docs: Doc[]; totalDocs: number }>("GET", `/api/${encodeURIComponent(slug)}`, { query: qy, signal: ctl.signal })
@@ -133,17 +136,18 @@
   async function more() {
     if (loading) return;
     loading = true;
-    // Another folder or search opened meanwhile: this page belongs to the old one.
-    const asked = JSON.stringify(query(1));
+    // Another folder, search or upload read the files again meanwhile: this page, and the
+    // loading state, belong to that read now.
+    const mine = gen;
     try {
       const a = await request<{ docs: Doc[]; totalDocs: number }>("GET", `/api/${encodeURIComponent(slug)}`, { query: query(page + 1) });
-      if (JSON.stringify(query(1)) !== asked) return;
+      if (mine !== gen) return;
       const seen = new Set(docs.map((d) => d.id));
       [docs, total, page] = [[...docs, ...a.docs.filter((d) => !seen.has(d.id))], a.totalDocs, page + 1];
     } catch (e) {
-      problem = errorText(e).text;
+      if (mine === gen) problem = errorText(e).text;
     } finally {
-      loading = false;
+      if (mine === gen) loading = false;
     }
   }
 
