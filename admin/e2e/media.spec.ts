@@ -451,21 +451,24 @@ const panel = (page: Page) => page.getByRole("group", { name: "File", exact: tru
 
 test.describe("the file edit screen", () => {
   test("replacing a published file changes the draft; the live one stays until Publish", async ({ page, admin }) => {
-    const doc = await stored(admin, "photos", "live.png", { alt: "Live" });
+    // A shared collection: names of its own, so other browsers' runs don't number them.
+    const tag = crypto.randomUUID().slice(0, 8);
+    const [live, next] = [`live-${tag}.png`, `next-${tag}.png`];
+    const doc = await stored(admin, "photos", live, { alt: "Live" });
     const pub = await admin.post(`/api/photos/${doc.id}/publish`, { data: {} });
     expect(pub.status(), await pub.text()).toBe(200);
     const read = async (draft: boolean) =>
       ((await (await admin.get(`/api/photos/${doc.id}?depth=0${draft ? "&draft=true" : ""}`)).json()) as { filename: string }).filename;
     await signIn(page, "editor");
     await page.goto(`/admin/collections/photos/${doc.id}/`);
-    await expect(panel(page).getByText("live.png", { exact: true })).toBeVisible();
-    await panel(page).getByLabel("Replace file").setInputFiles([png("next.png")]);
+    await expect(panel(page).getByText(live, { exact: true })).toBeVisible();
+    await panel(page).getByLabel("Replace file").setInputFiles([png(next)]);
     await expect(panel(page).getByText("File replaced.")).toBeVisible();
-    await expect(panel(page).getByText("next.png", { exact: true })).toBeVisible();
-    expect([await read(false), await read(true)]).toEqual(["live.png", "next.png"]);
+    await expect(panel(page).getByText(next, { exact: true })).toBeVisible();
+    expect([await read(false), await read(true)]).toEqual([live, next]);
     await page.getByRole("button", { name: "Publish changes" }).click();
     await expect(page.getByText("Published.")).toBeVisible();
-    expect(await read(false)).toBe("next.png");
+    expect(await read(false)).toBe(next);
   });
 
   test("a Replace the server refuses for a field shows it on that field", async ({ page, admin }) => {
