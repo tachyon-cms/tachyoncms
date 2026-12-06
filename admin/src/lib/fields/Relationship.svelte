@@ -259,7 +259,8 @@
             onclose={() => (library = false)}
           />
         {/if}
-        {#if !full && target !== "users" && can(target, "create")}
+        <!-- A filter picks what exists; making one belongs to the edit screen. -->
+        {#if !compact && !full && target !== "users" && can(target, "create")}
           <a class="add" href={docHref(target, "new")} target="_blank" rel="noopener noreferrer"
             ><Icon name="plus" />{t("relationship.addNew", { label: names(target).singular })}<span class="vh">{t("fields.newTab")}</span></a
           >

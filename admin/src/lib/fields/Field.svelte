@@ -75,7 +75,7 @@
   {#if description}<p id="{id}-desc" class="hint">{description}</p>{/if}
   {#if errors.length}
     <div id="{id}-err">
-      {#each errors as message, i (i)}<p class="field-error">{t("fields.error", { label, message })}</p>{/each}
+      {#each [...new Set(errors)] as message (message)}<p class="field-error">{t("fields.error", { label, message })}</p>{/each}
     </div>
   {/if}
 {/snippet}

@@ -1,11 +1,16 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
   import { request } from "#lib/api/client.ts";
+  import { ApiError } from "#lib/api/errors.ts";
+  import type { LinkCache } from "#lib/form/values.ts";
   import type { Where } from "#lib/api/where.ts";
   import { t } from "#lib/i18n/t.ts";
   import Cell from "#lib/list/Cell.svelte";
+  import Filter from "#lib/list/Filter.svelte";
+  import { afterRefusal, describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
   import { BUILT_INS, columnsFor, fieldOf, sortable } from "#lib/list/columns.ts";
   import Folders from "#lib/list/Folders.svelte";
   import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
@@ -45,6 +50,7 @@
   };
   const tabs = ["all", ...STATUSES] as const;
   const numbers = new Intl.NumberFormat("en");
+  const inWords = new Intl.ListFormat("en", { type: "conjunction" });
 
   const slug = $derived(page.params.slug ?? "");
   // Hidden collections still open by address; globals, blocks and unknown slugs don't.
@@ -70,6 +76,25 @@
   const searchable = $derived(schema ? searchFields(schema).filter(readable) : []);
   const sizes = $derived(schema ? pageSizes(schema) : { limits: [], defaultLimit: 10 });
   const filtered = $derived(!!(list.search || list.where || list.status));
+  const filterFields = $derived(schema ? filterableFields(schema, readable) : []);
+  const applied = $derived(fromWhere(list.where, filterFields).rows);
+  // The titles of linked documents, shared by the chips and the filter pickers.
+  const links: LinkCache = new SvelteMap();
+  const fieldNamed = (name: string) => filterFields.find((f) => f.name === name)!;
+  // Where the list went from an address whose filters couldn't all be used (a field gone or
+  // unreadable, a bad value, or one the server refused); the note stays while the list does.
+  let droppedAt = $state<string>();
+  $effect(() => {
+    if (!schema) return;
+    const raw = page.url.searchParams.get("where");
+    const asked = listState(page.url).where;
+    if (!raw || (asked && !fromWhere(asked, filterFields).dropped)) return;
+    untrack(() => dropFilters({ page: 1 }));
+  });
+  function dropFilters(s: Partial<ListState>) {
+    droppedAt = go(s);
+    void goto(go(s), { replace: true, reset: false });
+  }
   const mayCreate = $derived(can(slug, "create"));
   const mayTrash = $derived(can(slug, "delete"));
   const browsing = $derived(!!schema && foldersOn(schema, readable));
@@ -175,6 +200,8 @@
   });
 
   const go = (s: Partial<ListState>) => listHref(slug, listUrl({ ...list, ...s }));
+  // Another set of filters starts again from the first page.
+  const applyFilters = (rows: Row[]) => goto(go({ where: toWhere(rows), page: 1 }), { reset: false });
 
   const fail = (e: unknown) => {
     if (e instanceof DOMException && e.name === "AbortError") return;
@@ -187,7 +214,7 @@
     if (!schema) return;
     const ctl = new AbortController();
     const query = listQuery(schema, list, readDrafts, readable);
-    const [at, from] = [list.page, slug];
+    const [at, from, filters] = [list.page, slug, applied];
     error = undefined;
     request<Answer>("GET", `/api/${slug}`, { query, signal: ctl.signal })
       .then((a) => {
@@ -200,7 +227,13 @@
         const last = Math.ceil(a.totalDocs / query.limit!);
         if (!a.docs.length && last && at > last) void goto(go({ page: last }), { replaceState: true });
       })
-      .catch(fail);
+      .catch((e: unknown) => {
+        // The server refused a filter (a field changed since the schema was read, say): the
+        // list goes on without it, and says so. Any other refusal shows as it is.
+        const left = filters.length && e instanceof ApiError && e.status === 400 ? afterRefusal(e.detail, filters) : null;
+        if (left) dropFilters({ where: toWhere(left), page: 1 });
+        else fail(e);
+      });
     return () => ctl.abort();
   });
 
@@ -384,7 +417,9 @@
       {/if}
     </div>
 
-    <!-- Says how many there are after a search, a tab or a page change, as focus stays put. -->
+    <Filter fields={filterFields} rows={applied} {links} onapply={applyFilters} />
+
+    <!-- Says how many there are after a search, a filter, a tab or a page change, as focus stays put. -->
     <p class="vh" role="status">
       {rows ? t("list.items", { count: rows.totalDocs }) : ""}
       {browsing && searching ? t("list.folders.searchingAll") : ""}
@@ -408,6 +443,7 @@
     {/if}
     <!-- Announced through the status line above; this is the one people see. -->
     {#if browsing && searching}<p class="note" aria-hidden="true">{t("list.folders.searchingAll")}</p>{/if}
+    {#if droppedAt === page.url.pathname + page.url.search}<Banner tone="info" text={t("list.filtersDropped")} />{/if}
     {#if missing === page.url.pathname + page.url.search}<Banner tone="info" text={t("list.folders.missing")} />{/if}
     {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
     {#if trashed?.slug === slug}
@@ -423,7 +459,17 @@
       <div class="empty">
         {#if filtered}
           <p>{t("list.noMatch", { label: inline })}</p>
-          <a class="button" data-sveltekit-reset="false" href={go({ search: "", where: undefined, status: undefined, page: 1 })}>{t("list.clear")}</a>
+          {#if applied.length}
+            <p>{t("list.filteredBy", { filters: inWords.format(applied.map((r) => describe(r, fieldNamed(r.field), links))) })}</p>
+          {/if}
+          <div class="clear">
+            {#if applied.length}
+              <a class="button" data-sveltekit-reset="false" href={go({ where: undefined, page: 1 })}>{t("list.clearFilters")}</a>
+            {/if}
+            {#if list.search || list.status || !applied.length}
+              <a class="button" data-sveltekit-reset="false" href={go({ search: "", where: undefined, status: undefined, page: 1 })}>{t("list.clear")}</a>
+            {/if}
+          </div>
         {:else}
           <p>{list.folder ? t("list.folders.empty") : t("list.empty", { label: inline })}</p>
           {#if mayCreate && !upload}
@@ -614,6 +660,12 @@
   }
   .empty p {
     margin: 0 0 1rem;
+  }
+  .clear {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    justify-content: center;
   }
   .title {
     min-width: 12rem;

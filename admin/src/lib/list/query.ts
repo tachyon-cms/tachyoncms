@@ -2,6 +2,7 @@ import type { Query, Where } from "#lib/api/where.ts";
 import { titleField } from "#lib/schema/title.ts";
 import type { Schema } from "#lib/session.svelte.ts";
 import { columnsFor, fieldOf, sortable } from "./columns.ts";
+import { filterableFields, forServer, fromWhere, toWhere } from "./filters.ts";
 import { folderWhere } from "./folders.ts";
 
 export const STATUSES = ["published", "draft", "scheduled"] as const;
@@ -88,7 +89,8 @@ export const searches = (schema: Schema, state: ListState, readable: (field: str
 /** `state` with what `schema` can't take put back to the defaults: a page size it doesn't
  * offer (the server would cap it, and the pager would count wrong), a sort by a field that
  * can't sort or that the caller can't read, a status tab where there are no drafts or
- * the caller can't read them, and a folder where there are no folders to browse. */
+ * the caller can't read them, a folder where there are no folders to browse, and each
+ * filter the builder couldn't have made here (a field gone or unreadable, a bad value). */
 export function forSchema(
   schema: Schema,
   state: ListState,
@@ -103,6 +105,7 @@ export function forSchema(
     // Without drafts, or the right to read them, there are no tabs to choose.
     status: schema.versions?.drafts && canReadDrafts ? state.status : undefined,
     folder: foldersOn(schema, readable) ? state.folder : undefined,
+    where: toWhere(fromWhere(state.where, filterableFields(schema, readable)).rows),
   };
 }
 
@@ -136,10 +139,9 @@ export function listQuery(
   const parts: Where[] = [];
   const fields = searchFields(schema).filter(readable);
   if (state.search && fields.length) parts.push({ or: fields.map((f) => ({ [f]: { like: state.search } })) });
-  if (state.where) {
-    const w = state.where as { and?: Where[] };
-    parts.push(...(Object.keys(w).length === 1 && w.and ? w.and : [state.where]));
-  }
+  const filters = filterableFields(schema, readable);
+  const sent = toWhere(forServer(fromWhere(state.where, filters).rows, filters)) as { and?: Where[] } | undefined;
+  if (sent?.and) parts.push(...sent.and);
   if (state.status) parts.push({ _status: { equals: state.status } });
   if (foldersOn(schema, readable) && !searches(schema, state, readable)) parts.push(folderWhere(state.folder ?? null));
   const title = titleField(schema);
