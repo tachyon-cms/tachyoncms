@@ -2,7 +2,7 @@
   import { t } from "#lib/i18n/t.ts";
   import { titleOf } from "#lib/schema/title.ts";
   import { session, type Schema } from "#lib/session.svelte.ts";
-  import { processing, uploadOf } from "#lib/media/upload.ts";
+  import { uploadOf } from "#lib/media/upload.ts";
   import { fieldOf, plainText } from "./columns.ts";
 
   type Doc = { id: string } & Record<string, unknown>;
@@ -52,7 +52,6 @@
 {:else if column === "filename" && upload}
   <!-- The filename beside it names the file, so the picture adds nothing to read out. -->
   {#if typeof doc.thumbnailURL === "string"}<img src={doc.thumbnailURL} alt="" width="32" height="32" />{/if}<span>{String(value)}</span>
-  {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
 {:else if kind === "relationship" || kind === "upload"}
   {#each many(value).map((v) => linked(v, field?.relationTo)) as link, i (i)}
     {#if i}<span>, </span>{/if}
@@ -86,12 +85,5 @@
     margin-right: 0.375rem;
     object-fit: cover;
     border-radius: 2px;
-  }
-  /* Inline-block, so the title link's underline doesn't run under it. */
-  .processing {
-    display: inline-block;
-    margin-left: 0.5rem;
-    color: var(--c-muted);
-    font-size: 0.875rem;
   }
 </style>

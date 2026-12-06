@@ -109,9 +109,16 @@
       try {
         await sendFile(schema.slug, p.file, data(p.values), {
           // Once the body is all sent the server may store it at any moment, so Cancel goes.
-          onProgress: (loaded, total) => Object.assign(item, { loaded, total, state: total && loaded >= total ? "sizing" : "sending" }),
+          onProgress: (loaded, total) => {
+            // Sent again after a sign-in: the status line goes back to saying so.
+            if (item.state === "held") status = t("media.sending", { name: item.name });
+            Object.assign(item, { loaded, total, state: total && loaded >= total ? "sizing" : "sending" });
+          },
           signal: item.ctl.signal,
-          onHold: () => Object.assign(item, { loaded: 0, state: "held" }),
+          onHold: () => {
+            Object.assign(item, { loaded: 0, state: "held" });
+            status = t("media.held");
+          },
         });
         item.state = "done";
       } catch (e) {

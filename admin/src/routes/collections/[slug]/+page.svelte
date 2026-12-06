@@ -488,6 +488,8 @@
                   <a class="name" href={docHref(slug, doc.id)}>
                     {#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}
                   </a>
+                  <!-- Beside the link, so it isn't part of the file's name. -->
+                  {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
                   <div class="actions">
                     <a href={docHref(slug, doc.id)}>{t("list.edit")}</a>
                     {#if mayTrash}
@@ -616,6 +618,11 @@
   .title {
     min-width: 12rem;
     overflow-wrap: anywhere;
+  }
+  .processing {
+    margin-left: 0.5rem;
+    color: var(--c-muted);
+    font-size: 0.875rem;
   }
   .name,
   .folder {
