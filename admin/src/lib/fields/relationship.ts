@@ -66,6 +66,8 @@ function sourceOf(slug: string, name: string, hops = 0): Field | undefined {
 export function searchableTitle(slug: string): string | null {
   const target = schemaOf(slug);
   const title = target ? titleField(target) : null;
+  // A file with no title of its own goes by its filename (D18), which `like` searches.
+  if (target?.upload && !title) return fieldAccess(slug, "filename").read ? "filename" : null;
   const kind = title ? sourceOf(slug, title) : undefined;
   return title && kind && fieldAccess(slug, title).read && LIKE.includes(kind.type) && !kind.hasMany && !kind.multiple ? title : null;
 }
@@ -91,7 +93,8 @@ export function searchQuery(f: Field, slug: string, q: string): Query {
     depth: 0,
     ...(!searched && { sort: "-createdAt" }),
     ...(!!target?.versions?.drafts && can(slug, "readDrafts") && { draft: true }),
-    ...(readable && { select: { [title!]: true } }),
+    // A file's thumbnail is worked out from several of its fields, so it's read whole.
+    ...(readable && !target?.upload && { select: { [title!]: true } }),
   };
 }
 

@@ -84,25 +84,27 @@ function answer<T>(method: string, path: string, status: number, header: (name: 
 
 const aborted = () => new DOMException("The upload was cancelled.", "AbortError");
 
-/** POSTs `form` with upload progress, which fetch can't report. */
+/** Sends `form` (a POST, or a PATCH replacing a file) with upload progress, which fetch can't report. */
 export function upload<T>(
   path: string,
   form: FormData,
   onProgress: (loaded: number, total: number) => void,
   signal?: AbortSignal,
+  { method = "POST", headers = {} }: { method?: string; headers?: Record<string, string> } = {},
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     // An XHR aborted before send() fires no abort event, so it would never settle.
     if (signal?.aborted) return reject(aborted());
-    const refused = blocked("POST");
+    const refused = blocked(method);
     if (refused) return reject(refused);
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", path);
+    xhr.open(method, path);
+    for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
     // `load` too: a small body can be sent whole without a progress event.
     xhr.upload.onprogress = xhr.upload.onload = (e) => onProgress(e.loaded, e.total);
     xhr.onload = () => {
       try {
-        resolve(answer<T>("POST", path, xhr.status, (n) => xhr.getResponseHeader(n), xhr.responseText));
+        resolve(answer<T>(method, path, xhr.status, (n) => xhr.getResponseHeader(n), xhr.responseText));
       } catch (e) {
         reject(e);
       }

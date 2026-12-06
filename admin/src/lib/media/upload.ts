@@ -13,6 +13,11 @@ export type UploadOptions = {
   pasteURL?: boolean | { allowList: unknown[] };
   imageSizes?: { name: string }[];
   adminThumbnail?: string | null;
+  displayPreview?: boolean;
+  hideFileInputOnCreate?: boolean;
+  hideRemoveFile?: boolean;
+  /** Unset is the server's default, true. */
+  filesRequiredOnCreate?: boolean;
 };
 type File_ = { name: string; type: string; size: number };
 type Doc = Record<string, unknown>;
@@ -116,24 +121,27 @@ export function refusal(e: unknown): string {
   return errorText(e).text;
 }
 
-/** Sends `file` with `data` as its other fields; the answer waits for its sizes (R19). Held
+/** Sends `file` with `data` as its other fields: a new document, or with `id` the file that
+ * replaces document `id`'s (a multipart PATCH). The answer waits for its sizes (R19). Held
  * over a re-sign-in if the session died, and then sent again whole. */
 export const sendFile = (
   slug: string,
   file: File,
   data: Doc,
-  opts: { onProgress: (loaded: number, total: number) => void; signal?: AbortSignal; onHold?: () => void },
-) =>
-  held(
+  opts: { onProgress: (loaded: number, total: number) => void; signal?: AbortSignal; onHold?: () => void; id?: string; headers?: Record<string, string> },
+) => {
+  const path = opts.id ? `/api/${slug}/${encodeURIComponent(opts.id)}` : `/api/${slug}`;
+  return held(
     () => {
       const form = new FormData();
       form.append("_data", JSON.stringify(data));
       form.append("file", file);
-      return upload<Doc>(`/api/${slug}?wait=true`, form, opts.onProgress, opts.signal);
+      return upload<Doc>(`${path}?wait=true`, form, opts.onProgress, opts.signal, { method: opts.id ? "PATCH" : "POST", headers: opts.headers });
     },
-    `/api/${slug}`,
+    path,
     opts,
   );
+};
 
 /** Has the server fetch `url` as a new file, with `data` as its other fields. */
 export const sendUrl = (slug: string, url: string, data: Doc) =>

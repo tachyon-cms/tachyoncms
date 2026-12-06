@@ -21,6 +21,7 @@
     publish,
     putSchedule,
     readDoc,
+    replaceFile,
     save as saveForm,
     type Target,
     unpublish,
@@ -41,6 +42,8 @@
   import { defaultsToCaller } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
   import { docHref, listHref } from "#lib/nav.ts";
+  import FilePanel from "#lib/media/FilePanel.svelte";
+  import { uploadOf } from "#lib/media/upload.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { dataFields } from "#lib/schema/data-fields.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
@@ -74,6 +77,13 @@
   // In a sentence: "Edit article", but "Edit FAQ".
   const inline = $derived(/^.[a-z]/.test(label.singular) ? label.singular.charAt(0).toLowerCase() + label.singular.slice(1) : label.singular);
   const drafts = $derived(!!schema?.versions?.drafts);
+  // An upload collection's file (D18): picked on create to go with the first save, which
+  // sends it as multipart; replaced on its own after.
+  const upload = $derived(schema ? uploadOf(schema) : undefined);
+  let file = $state<File | null>(null);
+  let sending = $state<{ loaded: number; total: number } | null>(null);
+  const needsFile = $derived(!!upload && mode === "create" && upload.filesRequiredOnCreate !== false && !upload.hideFileInputOnCreate);
+  const isFile = (path: string) => !!upload && (path === "file" || path.startsWith("file."));
 
   let form = $state.raw<Form>();
   let access = $state.raw<DocAccess>();
@@ -118,6 +128,7 @@
     held = false;
     stored = diff = sched = null;
     waiting = schedUnknown = diffUnknown = false;
+    file = sending = null;
     scheduleErrors = {};
     status = "";
     failures = [];
@@ -231,10 +242,13 @@
   /** Shows `errors` on the form (D13): each on its field, what holds it opened, all listed in the
    * summary, which takes focus. Entries an editor couldn't read are its own to show. */
   async function showErrors(errors: { path: string; message: string }[]) {
-    const mapped = mapErrors(errors, fields, { doc: form?.values ?? {}, schema: schema?.fields ?? [] });
+    // What's said of the file shows in its panel, which the summary links to.
+    const own = errors.filter((e) => isFile(e.path));
+    const mapped = mapErrors(errors.filter((e) => !isFile(e.path)), fields, { doc: form?.values ?? {}, schema: schema?.fields ?? [] });
     for (const [p, messages] of mapped.byPath) if (!context.invalid.has(p)) fieldErrors.set(p, messages);
+    if (own.length) fieldErrors.set("file", own.map((e) => e.message));
     openAll(mapped.open);
-    failures = mapped.summary;
+    failures = [...own.map((e) => ({ label: t("media.file"), message: e.message, target: "file" })), ...mapped.summary];
     await tick();
     summary?.focus();
   }
@@ -294,6 +308,7 @@
       if (readOnly(f, path) || filledByServer(f)) return;
       return clientCheck(f, at(form!.values, path), { draft });
     }, form.values);
+    if (needsFile && !file) found.unshift({ path: "file", message: t("media.fileRequired") });
     if (!found.length) return true;
     void showErrors(found);
     return false;
@@ -399,7 +414,8 @@
     // made the document, mid-typing; it creates by hand, as without autosave.
     // Only an unconditional yes: "conditional" (an Author's own, a filter) is answered by the
     // stored document, so Save draft makes it and its screen autosaves from then on.
-    const [f, ms, may] = [form, interval, editable && (mode !== "create" || session.access?.collections[slug]?.update === true)];
+    // A new file goes with the first save by hand: an autosave can't send it.
+    const [f, ms, may] = [form, interval, editable && (mode !== "create" || (!upload && session.access?.collections[slug]?.update === true))];
     if (!f || !ms || !may) return;
     const a = autosaver(f, ms, autosend);
     saver = a;
@@ -455,6 +471,33 @@
     return true;
   }
   const legacy = $derived(!!schema && legacyStatus(schema));
+  /** On create, the file picked, sent with the first save, its progress shown in the panel. */
+  function withFile() {
+    if (mode !== "create" || !file) return {};
+    sending = { loaded: 0, total: file.size };
+    return { file, onProgress: (loaded: number, total: number) => (sending = { loaded, total }) };
+  }
+
+  /** Replace file (D18): checked and sent as a save is, through the same queue and the same
+   * stale question, carrying any unsaved changes with it. False when it wasn't sent. */
+  async function onreplace(f: File, opts: { onProgress: (loaded: number, total: number) => void; signal?: AbortSignal; onHold?: () => void }) {
+    if (!begin(drafts)) return false;
+    actionFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    saving = true;
+    try {
+      const answer = await serial(() => withStale(() => replaceFile(form!, { slug, id }, f, opts)));
+      if (answer === undefined) return false;
+      await saved(answer);
+      return true;
+    } finally {
+      saving = false;
+      actionFocus = null;
+    }
+  }
+  // A file picked clears what was said about the file.
+  $effect(() => {
+    if (file) untrack(() => fieldErrors.delete("file"));
+  });
   /** Saves the draft while anything is unsaved, typing during the save too, as Publish,
    * Unpublish and Schedule do first (D15): their answers replace the form's values. */
   async function saveFirst() {
@@ -483,8 +526,9 @@
     if (!begin(drafts)) return;
     await run("saveDraft", async () => {
       if (mode === "create") creating = true;
-      const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global }).finally(() => {
+      const answer = await saveForm(form!, { slug, id: mode === "edit" ? id : undefined, draft: drafts, global, ...withFile() }).finally(() => {
         if (!gone) creating = false;
+        sending = null;
       });
       if (mode !== "edit") return;
       status = t("edit.saved");
@@ -501,8 +545,9 @@
     await run(publishButton, async () => {
       if (mode === "create") {
         creating = true;
-        await saveForm(form!, { slug, draft: drafts, publish: (newId) => publish(form!, { slug, id: newId }) }).finally(() => {
+        await saveForm(form!, { slug, draft: drafts, publish: (newId) => publish(form!, { slug, id: newId }), ...withFile() }).finally(() => {
           if (!gone) creating = false;
+          sending = null;
         });
         return;
       }
@@ -712,6 +757,18 @@
                last; shown on top. Sticky, so Save stays in reach on a long form, and a message
                a field draws can't move it. -->
           <div class="side">
+            {#if upload && !global && !(mode === "create" && upload.hideFileInputOnCreate)}
+              <FilePanel
+                {schema}
+                doc={form.baseline}
+                {mode}
+                readOnly={!editable}
+                bind:file
+                {sending}
+                errors={fieldErrors.get("file") ?? []}
+                onreplace={mode === "edit" ? onreplace : undefined}
+              />
+            {/if}
             {#key form}
               {#each columns.sidebar as f, i (i)}
                 <!-- A box per field; the editor's own label, legend or button titles it. Hidden
