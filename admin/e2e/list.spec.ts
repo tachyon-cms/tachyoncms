@@ -376,9 +376,11 @@ test.describe("the list", { tag: "@cross" }, () => {
     // Each browser's run makes its own pair on the shared server, hence first().
     const markup = "<img src=x onerror=alert(1)>";
     const long = "a".repeat(300);
+    const ids: string[] = [];
     for (const title of [markup, long]) {
       const res = await admin.post("/api/articles", { data: { title } });
       expect(res.status(), await res.text()).toBe(201);
+      ids.push(((await res.json()) as { id: string }).id);
     }
     page.on("dialog", (d) => {
       throw new Error(`a dialog opened: ${d.message()}`);
@@ -402,6 +404,14 @@ test.describe("the list", { tag: "@cross" }, () => {
     await expectAccessible(page);
     await page.getByRole("link", { name: long, exact: true }).first().click();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(long);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    // And the notice a trash from the edit screen leaves on the list. This run's own, so no
+    // other browser's run loses the one it's looking at.
+    await page.goto(`/admin/collections/articles/${ids[0]}/`);
+    await page.getByRole("button", { name: "Move to Trash" }).click();
+    await expect(page).toHaveURL(/\/admin\/collections\/articles\/$/);
+    await expect(page.getByText(`Moved “${markup}” to the Trash.`)).toBeVisible();
+    await expect(page.locator("img[src=x]")).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
 });

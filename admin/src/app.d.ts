@@ -5,6 +5,21 @@ declare global {
       message: string;
       requestId?: string;
     }
+    // The edit screen's Move to Trash hands the list what it trashed, for the notice and Undo;
+    // Create tells the edit screen it lands on that it was just saved.
+    interface PageState {
+      trashed?: { slug: string; id: string; title: string };
+      created?: boolean;
+      // Create published the document too, so the new screen says that rather than "Saved."
+      published?: boolean;
+      // What was typed during Create that the follow-up save didn't store, with that save's
+      // error and the `updatedAt` it was sent on; the new screen puts it back after its load.
+      unsaved?: {
+        values: Record<string, unknown>;
+        updatedAt: string | null;
+        error: Pick<import("#lib/api/errors.ts").ApiError, "status" | "title" | "detail" | "code" | "errors" | "requestId">;
+      };
+    }
   }
 }
 
