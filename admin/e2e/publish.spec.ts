@@ -422,7 +422,7 @@ test.describe("permalink, footer and globals", { tag: "@cross" }, () => {
     await expect(page.getByText("Permalink: (set when you first save)")).toBeVisible();
     const name = uniqueTitle("Linked");
     await title(page).fill(name);
-    await page.getByRole("button", { name: "Create" }).click();
+    await page.getByRole("button", { name: "Save draft" }).click();
     await expect(page).toHaveURL(/\/admin\/collections\/articles\/[0-9a-f-]{36}\/$/);
     const slug = page.getByLabel(/^Slug/);
     const stored = await slug.inputValue();
