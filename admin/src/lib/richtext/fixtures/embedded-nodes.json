@@ -1,0 +1,239 @@
+{
+  "name": "embedded nodes",
+  "stored": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "relationship",
+        "attrs": {
+          "relationTo": "authors",
+          "value": "0199d5c4-0000-7000-8000-0000000000b1"
+        }
+      },
+      {
+        "type": "upload",
+        "attrs": {
+          "relationTo": "media",
+          "value": "0199d5c4-0000-7000-8000-0000000000d1",
+          "fields": {
+            "caption": "Hi",
+            "credit": "0199d5c4-0000-7000-8000-0000000000b2"
+          }
+        }
+      },
+      {
+        "type": "upload",
+        "attrs": {
+          "relationTo": "media",
+          "value": "0199d5c4-0000-7000-8000-0000000000d2"
+        }
+      },
+      {
+        "type": "block",
+        "attrs": {
+          "blockType": "cta",
+          "id": "0199d5c4-0000-7000-8000-0000000000c1",
+          "fields": {
+            "label": "Go",
+            "author": "0199d5c4-0000-7000-8000-0000000000b2"
+          }
+        }
+      },
+      {
+        "type": "block",
+        "attrs": {
+          "blockType": "cta",
+          "fields": {
+            "label": "New"
+          }
+        }
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Ann",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "doc": {
+                    "relationTo": "authors",
+                    "value": "0199d5c4-0000-7000-8000-0000000000b1"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "editorOutput": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "relationship",
+        "attrs": {
+          "relationTo": "authors",
+          "value": {
+            "id": "0199d5c4-0000-7000-8000-0000000000b1",
+            "name": "Ann"
+          }
+        }
+      },
+      {
+        "type": "upload",
+        "attrs": {
+          "relationTo": "media",
+          "value": {
+            "id": "0199d5c4-0000-7000-8000-0000000000d1",
+            "filename": "a.png",
+            "url": "/api/media/file/a.png",
+            "mimeType": "image/png"
+          },
+          "fields": {
+            "caption": "Hi",
+            "credit": {
+              "id": "0199d5c4-0000-7000-8000-0000000000b2",
+              "name": "Bo"
+            }
+          }
+        }
+      },
+      {
+        "type": "upload",
+        "attrs": {
+          "relationTo": "media",
+          "value": {
+            "id": "0199d5c4-0000-7000-8000-0000000000d2",
+            "filename": "terms.pdf",
+            "url": "/api/media/file/terms.pdf",
+            "mimeType": "application/pdf"
+          },
+          "fields": null
+        }
+      },
+      {
+        "type": "block",
+        "attrs": {
+          "blockType": "cta",
+          "id": "0199d5c4-0000-7000-8000-0000000000c1",
+          "fields": {
+            "label": "Go",
+            "author": {
+              "id": "0199d5c4-0000-7000-8000-0000000000b2",
+              "name": "Bo"
+            }
+          }
+        }
+      },
+      {
+        "type": "block",
+        "attrs": {
+          "blockType": "cta",
+          "id": null,
+          "fields": {
+            "label": "New"
+          }
+        }
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Ann",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": null,
+                  "doc": {
+                    "relationTo": "authors",
+                    "value": {
+                      "id": "0199d5c4-0000-7000-8000-0000000000b1",
+                      "name": "Ann"
+                    }
+                  },
+                  "newTab": false
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "canonical": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "relationship",
+        "attrs": {
+          "relationTo": "authors",
+          "value": "0199d5c4-0000-7000-8000-0000000000b1"
+        }
+      },
+      {
+        "type": "upload",
+        "attrs": {
+          "relationTo": "media",
+          "value": "0199d5c4-0000-7000-8000-0000000000d1",
+          "fields": {
+            "caption": "Hi",
+            "credit": "0199d5c4-0000-7000-8000-0000000000b2"
+          }
+        }
+      },
+      {
+        "type": "upload",
+        "attrs": {
+          "relationTo": "media",
+          "value": "0199d5c4-0000-7000-8000-0000000000d2"
+        }
+      },
+      {
+        "type": "block",
+        "attrs": {
+          "blockType": "cta",
+          "id": "0199d5c4-0000-7000-8000-0000000000c1",
+          "fields": {
+            "label": "Go",
+            "author": "0199d5c4-0000-7000-8000-0000000000b2"
+          }
+        }
+      },
+      {
+        "type": "block",
+        "attrs": {
+          "blockType": "cta",
+          "fields": {
+            "label": "New"
+          }
+        }
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Ann",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "doc": {
+                    "relationTo": "authors",
+                    "value": "0199d5c4-0000-7000-8000-0000000000b1"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
