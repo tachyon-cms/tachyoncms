@@ -1,0 +1,41 @@
+name: Coming from another CMS
+description: Something from the CMS you're moving from has no home in TachyonCMS.
+type: Feature
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Moving content over is the hard part of switching, so this helps a lot. Tell us what you had, and what you couldn't find a place for here.
+  - type: input
+    id: source
+    attributes:
+      label: The CMS you're coming from
+      description: Name and version.
+      placeholder: WordPress 6.8
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: TachyonCMS version or commit
+      placeholder: v0.4.0
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What doesn't map
+      description: The field type, setting, plugin or behaviour you rely on there, and what it does for you.
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: A small sample
+      description: An export, a schema or a screenshot that shows it. Remove anything private first.
+  - type: textarea
+    id: today
+    attributes:
+      label: How you'd work around it today
+      description: If you found a way, even an ugly one.
