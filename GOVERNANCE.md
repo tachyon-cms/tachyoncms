@@ -25,7 +25,7 @@ decisions. They happen in public: in issues, Discussions and pull requests.
 | Final decisions | James Conway ([@jamesconwaydev](https://github.com/jamesconwaydev)) | In public, in issues, Discussions and pull requests |
 | Security response | James Conway | Reports through [private vulnerability reporting](https://github.com/tachyon-cms/tachyoncms/security/advisories/new) or security@tachyoncms.com, as [SECURITY.md](SECURITY.md) describes |
 | Releases | James Conway | The release workflow builds, signs (cosign, keyless) and attests every release from `main` |
-| Second review | Foothills Digital ([@foothillsdigital](https://github.com/foothillsdigital)) | Asked on every pull request by the second-review workflow, and a code owner for the code that signs people in, decides access and builds releases ([CODEOWNERS](.github/CODEOWNERS)) |
+| Second review | Foothills Digital ([@foothillsdigital](https://github.com/foothillsdigital)) | Asked on every pull request as a default code owner, and a code owner for the code that signs people in, decides access and builds releases ([CODEOWNERS](.github/CODEOWNERS)) |
 
 ## If one of us can't continue
 
