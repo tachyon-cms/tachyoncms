@@ -296,13 +296,7 @@ async fn authors_publish_only_their_own_documents(pool: PgPool) {
     assert_eq!(visible.status, 201, "{}", visible.json);
     let visible = visible.json["id"].as_str().unwrap();
 
-    let hidden = send(
-        &alice,
-        "POST",
-        "/api/posts",
-        Some(r#"{"title": "hidden"}"#),
-    )
-    .await;
+    let hidden = send(&alice, "POST", "/api/posts", Some(r#"{"title": "hidden"}"#)).await;
     assert_eq!(hidden.status, 201, "{}", hidden.json);
     let hidden = hidden.json["id"].as_str().unwrap();
 
