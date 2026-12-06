@@ -5,7 +5,7 @@ import type { Query } from "#lib/api/where.ts";
 import type { Form } from "#lib/form/form.svelte.ts";
 import { sendFile } from "#lib/media/upload.ts";
 import { docHref } from "#lib/nav.ts";
-import { heldRequest } from "#lib/session.svelte.ts";
+import { held, heldRequest } from "#lib/session.svelte.ts";
 import type { Diff, Schedule } from "./state.ts";
 
 type Obj = Record<string, unknown>;
@@ -132,6 +132,24 @@ export async function replaceFile(
   const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
   const answer = await sendFile(slug, file, form.patch(), { ...opts, id, headers });
   await form.markSaved(answer, sent, () => request<Obj>("GET", docPath(slug, id), { query: { depth: 1, draft: draft || undefined } }));
+  return answer;
+}
+
+/** Edits document `id`'s image (crop, focal point): a PATCH with `uploadEdits` beside the form's
+ * unsaved changes, on the `updatedAt` the form holds, taken as a save. The server makes a new
+ * file and its sizes, waited for, and sets the focal fields; the answer brings them. */
+export async function editImage(
+  form: Form,
+  { slug, id, draft = false }: { slug: string; id: string; draft?: boolean },
+  uploadEdits: Obj,
+  opts: { onHold?: () => void } = {},
+): Promise<Obj> {
+  const sent = form.beginSave();
+  const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
+  const path = docPath(slug, id);
+  const json = { ...form.patch(), uploadEdits };
+  const answer = await held(() => request<Obj>("PATCH", path, { json, headers, query: { wait: true } }), path, opts);
+  await form.markSaved(answer, sent, () => request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined } }));
   return answer;
 }
 
