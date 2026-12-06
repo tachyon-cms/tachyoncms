@@ -62,9 +62,13 @@ const NODES: Record<string, boolean> = {
   upload: false,
 };
 
-/** The server's marks, in the order its reader nests them (`normal.rs` `ORDER`, R37), so text
- * saved here and text saved from Markdown come out the same. */
+/** Every mark the server takes. */
 const MARKS = ["bold", "italic", "underline", "strike", "link", "code", "subscript", "superscript"];
+
+/** The order the server's reader nests marks in (`normal.rs` `ORDER`, R37), so text saved here
+ * and text saved from Markdown come out the same. Its stable sort by position puts the marks it
+ * doesn't list first, as `indexOf`'s -1 does here. */
+const ORDER = ["bold", "italic", "underline", "strike", "link", "code"];
 
 /** Whether `key` may sit on a node of type `type`. `marks` may: TipTap leaves them on a hard
  * break, and `strip` drops them there. */
@@ -106,7 +110,7 @@ export function normalise(json: JSONContent, field: Field = { type: "richText" }
   return richTextToWritable(field, strip(forEditor(json)), cache) as StoredDoc;
 }
 
-const byType = (a: JSONContent, b: JSONContent) => MARKS.indexOf(a.type!) - MARKS.indexOf(b.type!);
+const byType = (a: JSONContent, b: JSONContent) => ORDER.indexOf(a.type!) - ORDER.indexOf(b.type!);
 const sameMarks = (a: JSONContent, b: JSONContent) => canonicalJson(a.marks ?? []) === canonicalJson(b.marks ?? []);
 
 /** `doc` with the differences that don't change what it renders taken out, so the stored value

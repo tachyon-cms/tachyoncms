@@ -324,6 +324,9 @@
             "text": "mix",
             "marks": [
               {
+                "type": "superscript"
+              },
+              {
                 "type": "bold"
               },
               {
@@ -340,9 +343,6 @@
                 "attrs": {
                   "href": "/m"
                 }
-              },
-              {
-                "type": "superscript"
               }
             ]
           },

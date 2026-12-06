@@ -115,7 +115,9 @@ describe("canonical", () => {
   test("orders marks as the server's reader does", () => {
     const names = ["superscript", "subscript", "code", "link", "strike", "underline", "italic", "bold"];
     const doc = { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "x", marks: names.map((type) => ({ type })) }] }] };
-    expect(canonical(doc).content?.[0].content?.[0].marks?.map((m) => m.type)).toEqual([...names].reverse());
+    // As `normal.rs` `ORDER` sorts them: marks it doesn't list come first, in the order given.
+    const sorted = ["superscript", "subscript", "bold", "italic", "underline", "strike", "link", "code"];
+    expect(canonical(doc).content?.[0].content?.[0].marks?.map((m) => m.type)).toEqual(sorted);
   });
 
   test("merges adjacent text only when its marks match", () => {
