@@ -17,7 +17,7 @@
 A headless CMS written in Rust. One binary, one Postgres database, and an API generated from the content types you define.
 
 > [!WARNING]
-> TachyonCMS is pre-alpha. The core content API, sign-in, access rules, drafts, publishing, uploads, live preview's server side and content as files work today. The admin UI and GraphQL don't exist yet, so don't put it on a public network. Watch the repo to follow along, or jump in.
+> TachyonCMS is pre-alpha. The core content API, sign-in, access rules, drafts, publishing, uploads, live preview's server side and content as files work today. The admin is on `main` and ships in v0.5.0. GraphQL doesn't exist yet. Don't put it on a public network. Watch the repo to follow along, or jump in.
 
 The full documentation, with a step-by-step tutorial and a complete API reference, is at **[docs.tachyoncms.com](https://docs.tachyoncms.com)**.
 
@@ -102,7 +102,9 @@ The server listens on `127.0.0.1:3000`. Until someone runs setup it logs `setup 
 
 ### First run
 
-Create the first Admin. This works once; after that, setup refuses.
+Built from `main`? Open [localhost:3000/admin/](http://localhost:3000/admin/). The setup wizard makes your Admin account, then offers to start you with a Blog: posts, pages, categories, media and site settings. Or start with nothing and add your own content types. The admin ships in v0.5.0, so with the v0.4.0 image or release above, use the API below.
+
+Over the API, create the first Admin. This works once; after that, setup refuses.
 
 ```bash
 curl -X POST localhost:3000/api/setup \
