@@ -412,3 +412,121 @@ async fn other_update_rules_keep_the_generic_refusal(pool: PgPool) {
         "An access rule doesn't let you change this document."
     );
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn authors_publish_only_their_own_documents(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let schema = json!({
+        "slug": "posts",
+        "versions": {"drafts": true},
+        "access": {"publish": {"title": {"not_equals": "blocked"}}},
+        "fields": [{"name": "title", "type": "text"}]
+    });
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(&schema.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+
+    let alice = app_as(&pool, "alice@example.com", "author").await;
+    let bob = app_as(&pool, "bob@example.com", "author").await;
+
+    let visible = send(
+        &alice,
+        "POST",
+        "/api/posts",
+        Some(r#"{"title": "visible"}"#),
+    )
+    .await;
+    assert_eq!(visible.status, 201, "{}", visible.json);
+    let visible = visible.json["id"].as_str().unwrap();
+
+    let hidden = send(&alice, "POST", "/api/posts", Some(r#"{"title": "hidden"}"#)).await;
+    assert_eq!(hidden.status, 201, "{}", hidden.json);
+    let hidden = hidden.json["id"].as_str().unwrap();
+
+    // An Author may publish their own document.
+    let published = send(
+        &alice,
+        "POST",
+        &format!("/api/posts/{visible}/publish"),
+        None,
+    )
+    .await;
+    assert_eq!(published.status, 200, "{}", published.json);
+
+    // Bob can read the published copy, but not Alice's unpublished draft.
+    assert_eq!(
+        send(&bob, "GET", &format!("/api/posts/{visible}"), None)
+            .await
+            .status,
+        200
+    );
+    assert_problem(
+        &send(&bob, "GET", &format!("/api/posts/{hidden}"), None).await,
+        404,
+    );
+
+    let missing = uuid::Uuid::now_v7().to_string();
+
+    for (id, expected) in [(visible, 403), (hidden, 404), (missing.as_str(), 404)] {
+        let batch = json!({
+            "documents": [{"collection": "posts", "id": id}]
+        })
+        .to_string();
+
+        for (uri, body) in [
+            (format!("/api/posts/{id}/publish"), None),
+            (format!("/api/posts/{id}/unpublish"), None),
+            ("/api/publish-batch".to_owned(), Some(batch.as_str())),
+        ] {
+            let res = send(&bob, "POST", &uri, body).await;
+            assert_problem(&res, expected);
+            if expected == 403 {
+                assert_eq!(
+                    res.json["detail"],
+                    "You can only change documents you created."
+                );
+            }
+        }
+    }
+
+    // The refused operations must not change what is published.
+    let live = send(&bob, "GET", &format!("/api/posts/{visible}"), None).await;
+    assert_eq!(live.status, 200, "{}", live.json);
+    assert_problem(
+        &send(&bob, "GET", &format!("/api/posts/{hidden}"), None).await,
+        404,
+    );
+    // The owner can still be refused by the publish rule.
+    let edited = send(
+        &alice,
+        "PATCH",
+        &format!("/api/posts/{visible}"),
+        Some(r#"{"title": "blocked"}"#),
+    )
+    .await;
+    assert_eq!(edited.status, 200, "{}", edited.json);
+
+    let batch = json!({
+        "documents": [{"collection": "posts", "id": visible}]
+    })
+    .to_string();
+
+    for (uri, body) in [
+        (format!("/api/posts/{visible}/publish"), None),
+        (format!("/api/posts/{visible}/unpublish"), None),
+        ("/api/publish-batch".to_owned(), Some(batch.as_str())),
+    ] {
+        let res = send(&alice, "POST", &uri, body).await;
+        assert_problem(&res, 403);
+        assert_eq!(res.json["detail"], "You don't have permission to do this.");
+    }
+
+    let live = send(&bob, "GET", &format!("/api/posts/{visible}"), None).await;
+    assert_eq!(live.status, 200, "{}", live.json);
+    assert_eq!(live.json["title"], "visible");
+}

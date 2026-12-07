@@ -1315,11 +1315,21 @@ impl Access {
                 true => documents::get(pool, c.id, id, DocCopy::Draft).await.is_ok(),
                 false => self.sees_published(pool, c, id).await?,
             };
-            return Err(if known {
-                self.refuse()
-            } else {
-                ApiError::NotFound
-            });
+            if !known {
+                return Err(ApiError::NotFound);
+            }
+            // Only distinguish ownership after the document is known to the caller.
+            if let Some(owner) = draft.owner {
+                let own = Readable {
+                    owner: Some(owner),
+                    ..Readable::published(None)
+                };
+                let one = HashMap::from([(c.id, own)]);
+                if get_many_readable(pool, &[id], &one).await?.is_empty() {
+                    return Err(DbError::NotOwner.into());
+                }
+            }
+            return Err(self.refuse());
         }
         Ok(draft)
     }
