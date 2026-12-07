@@ -125,3 +125,25 @@ test("an aborted run sends nothing more and reports nothing", async () => {
   expect(result.aborted).toBe(true);
   expect(seen).toEqual(["a:working"]);
 });
+
+test("a queued create whose job is cancelled stops with a problem", async () => {
+  fetchMock.mockResolvedValueOnce(answer(202, { job: { id: "j1", state: "queued" } })).mockResolvedValueOnce(job("cancelled"));
+  const result = await applyStarter(entries, undefined, { pollMs: 0 });
+  expect(result.failed).toBe("a");
+  expect(result.error?.title).toBe("The server couldn't finish making it");
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+test("an abort while waiting on a queued create stops the polling", async () => {
+  const stop = new AbortController();
+  fetchMock.mockResolvedValueOnce(answer(202, { job: { id: "j1", state: "queued" } })).mockImplementation(async () => {
+    stop.abort();
+    return job("running");
+  });
+  const seen: string[] = [];
+  const result = await applyStarter(entries, (slug, state) => seen.push(`${slug}:${state}`), { signal: stop.signal, pollMs: 0, polls: 50 });
+  expect(result.aborted).toBe(true);
+  // One poll, then nothing: no more checks and no next entry.
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(seen).toEqual(["a:working"]);
+});

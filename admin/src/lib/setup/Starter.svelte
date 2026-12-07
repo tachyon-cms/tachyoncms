@@ -25,7 +25,8 @@
 
   let list = $state<HTMLElement>();
   // What a screen reader hears: each entry as it's sent, then how it ended.
-  let said = $state("");
+  // Set before the first request, so the first entry is heard too.
+  let said = $state(t("starter.adding", { label: label(BLOG[0].slug) }));
   // Leaving mid-apply sends nothing more and reports nothing.
   const leaving = new AbortController();
   // The reload of the schemas after it, which can fail even when every entry was made.
@@ -40,7 +41,11 @@
       },
       { signal: leaving.signal },
     );
-    if (r.aborted) return;
+    if (r.aborted) {
+      // Gone from the screen, but what was made still belongs in the menu.
+      void loadSession().catch(() => {});
+      return;
+    }
     for (const slug in states) if (states[slug] === "waiting") states[slug] = "stopped";
     try {
       await loadSession();
@@ -56,7 +61,8 @@
       problem = { text: t("starter.failed", { label: label(r.failed!), message: r.error.detail || reasons || text }), requestId };
     }
     result = r;
-    said = r.error ? t("starter.stoppedAt", { label: label(r.failed!) }) : t("starter.done");
+    // A failure is the alert Banner's to say; saying it here too would read it twice.
+    said = r.error ? "" : t("starter.done");
     onended?.(r);
   }
 

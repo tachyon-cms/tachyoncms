@@ -41,14 +41,20 @@ test("focus starts on the progress list, and each entry and the outcome are anno
   expect(document.activeElement).toBe(list);
 });
 
-test("a failed entry is announced where it stopped", async () => {
+test("the first entry is announced before its request goes", () => {
+  fetchMock.mockImplementation(() => new Promise(() => {}));
+  render(Starter);
+  expect(screen.getByRole("status").textContent).toBe("Adding Media…");
+});
+
+test("a failure is left to the alert, not said twice", async () => {
   fetchMock.mockImplementation(async (url, init) => {
     if (init?.method !== "POST") return session(String(url));
     return JSON.parse(String(init.body)).slug === "categories" ? answer(422, { title: "Validation failed", detail: "bad" }) : answer(201, {});
   });
   render(Starter);
-  await vi.waitFor(() => expect(screen.getByRole("status").textContent).toBe("Stopped at Categories."));
-  expect(screen.getByRole("alert").textContent).toContain("Categories couldn't be added: bad");
+  await vi.waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Categories couldn't be added: bad"));
+  expect(screen.getByRole("status").textContent).toBe("");
 });
 
 test("when the session reload fails, the done line and the error both show", async () => {
@@ -73,7 +79,8 @@ test("leaving mid-apply sends nothing more and doesn't report", async () => {
   await vi.waitFor(() => expect(posts()).toBe(1));
   unmount();
   release();
-  await new Promise((r) => setTimeout(r, 20));
+  // The schemas are still reloaded, so what was made shows in the menu.
+  await vi.waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith("/api/admin/collections") && !init?.method?.match(/POST/))).toBe(true));
   expect(posts()).toBe(1);
   expect(onended).not.toHaveBeenCalled();
 });
