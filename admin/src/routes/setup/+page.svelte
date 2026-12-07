@@ -8,6 +8,8 @@
   import { errorText, session, signIn, type Problem } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import Password from "#lib/ui/Password.svelte";
+  import Starter from "#lib/setup/Starter.svelte";
+  import { ownsNothing } from "#lib/setup/starter.ts";
 
   const fields = ["name", "email", "password"] as const;
   let tryAnyway = $state(false);
@@ -17,6 +19,12 @@
   let done = $state(false);
   let busy = $state(false);
   let summary = $state<HTMLElement>();
+  // Step 2 (D19): what the new install starts with. `attempt` remounts the starter to try again.
+  let step = $state(1);
+  let start = $state<"blog" | "nothing">("blog");
+  let applying = $state(false);
+  let attempt = $state(0);
+  let heading = $state<HTMLElement>();
 
   const fieldError = (name: string) => errors.find((e) => e.path === name)?.message;
   const label = (path: string) =>
@@ -26,6 +34,15 @@
   function toField(e: MouseEvent, id: string) {
     e.preventDefault();
     document.getElementById(id)?.focus();
+  }
+
+  const dashboard = () => goto(resolve("/"), { replaceState: true });
+  const code = (text: string) => text.split("`");
+
+  function finish(e: SubmitEvent) {
+    e.preventDefault();
+    if (start === "blog") applying = true;
+    else void dashboard();
   }
 
   async function submit(e: SubmitEvent) {
@@ -57,7 +74,13 @@
     session.setup.needed = false;
     try {
       if ((await signIn(email, values.password)) === "ok") {
-        await goto(resolve("/"), { replaceState: true });
+        values.password = "";
+        // Only someone who may change schemas can apply a starter, and only to an empty install.
+        if (session.access?.schemas && ownsNothing(session.schemas)) {
+          step = 2;
+          await tick();
+          heading?.focus();
+        } else await dashboard();
         return;
       }
       error = { text: t("errors.cookie") };
@@ -75,76 +98,105 @@
 </svelte:head>
 
 <main>
-  <h1>{t("setup.title")}</h1>
-  {#if !window.isSecureContext && !tryAnyway}
-    <Banner text={t("errors.insecure", { origin: location.origin, port: location.port || "80" })}>
-      <button type="button" onclick={() => (tryAnyway = true)}>{t("errors.tryAnyway")}</button>
-    </Banner>
-  {:else if done}
-    <Banner text={t("setup.done")}>
-      <a href={resolve("sign-in/")}>{t("setup.signInInstead")}</a>
-    </Banner>
-  {:else}
-    <p>{t("setup.welcome")}</p>
-    {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
-    {#if errors.length}
-      <!-- Focused when drawn, so it is read out; a live role as well would read it twice. -->
-      <div class="summary" tabindex="-1" bind:this={summary}>
-        <h2>{t("form.errorsHeading", { count: errors.length })}</h2>
-        <ul>
-          {#each errors as e (e.path + e.message)}
-            <li>
-              {#if (fields as readonly string[]).includes(e.path)}
-                <a href="#{e.path}" onclick={(ev) => toField(ev, e.path)}>{label(e.path)}: {e.message}</a>
-              {:else}
-                {label(e.path)}: {e.message}
-              {/if}
-            </li>
+  {#if step === 2}
+    <h1 tabindex="-1" bind:this={heading} id="start-heading">{t("setup.startTitle")}</h1>
+    {#if applying}
+      {#key attempt}
+        <Starter>
+          {#snippet children(r)}
+            <div class="actions">
+              {#if r.error}<button type="button" onclick={() => attempt++}>{t("errors.retry")}</button>{/if}
+              <button class="primary" type="button" onclick={dashboard}>{t("starter.toDashboard")}</button>
+            </div>
+          {/snippet}
+        </Starter>
+      {/key}
+    {:else}
+      <form method="post" onsubmit={finish}>
+        <div class="choices" role="radiogroup" aria-labelledby="start-heading">
+          {#each [["blog", t("setup.blog"), t("setup.blogHint")], ["nothing", t("setup.nothing"), t("setup.nothingHint")]] as [value, name, hint] (value)}
+            <label class="choice">
+              <input type="radio" name="start" {value} bind:group={start} aria-describedby="{value}-hint" />
+              <span class="choice-name">{name}</span>
+              <span class="hint" id="{value}-hint">{#each code(hint) as part, i (i)}{#if i % 2}<code>{part}</code>{:else}{part}{/if}{/each}</span>
+            </label>
           {/each}
-        </ul>
-      </div>
+        </div>
+        <button class="primary" type="submit">{t("setup.finish")}</button>
+      </form>
     {/if}
-    <form method="post" onsubmit={submit} novalidate>
-      <label for="name">{t("setup.name")}</label>
-      <input
-        id="name"
-        type="text"
-        bind:value={values.name}
-        autocomplete="name"
-        required
-        aria-invalid={!!fieldError("name")}
-        aria-describedby={fieldError("name") ? "name-error" : undefined}
-      />
-      {#if fieldError("name")}<p class="field-error" id="name-error">{fieldError("name")}</p>{/if}
+  {:else}
+    <h1>{t("setup.title")}</h1>
+    {#if !window.isSecureContext && !tryAnyway}
+      <Banner text={t("errors.insecure", { origin: location.origin, port: location.port || "80" })}>
+        <button type="button" onclick={() => (tryAnyway = true)}>{t("errors.tryAnyway")}</button>
+      </Banner>
+    {:else if done}
+      <Banner text={t("setup.done")}>
+        <a href={resolve("sign-in/")}>{t("setup.signInInstead")}</a>
+      </Banner>
+    {:else}
+      <p>{t("setup.welcome")}</p>
+      {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
+      {#if errors.length}
+        <!-- Focused when drawn, so it is read out; a live role as well would read it twice. -->
+        <div class="summary" tabindex="-1" bind:this={summary}>
+          <h2>{t("form.errorsHeading", { count: errors.length })}</h2>
+          <ul>
+            {#each errors as e (e.path + e.message)}
+              <li>
+                {#if (fields as readonly string[]).includes(e.path)}
+                  <a href="#{e.path}" onclick={(ev) => toField(ev, e.path)}>{label(e.path)}: {e.message}</a>
+                {:else}
+                  {label(e.path)}: {e.message}
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
+      <form method="post" onsubmit={submit} novalidate>
+        <label for="name">{t("setup.name")}</label>
+        <input
+          id="name"
+          type="text"
+          bind:value={values.name}
+          autocomplete="name"
+          required
+          aria-invalid={!!fieldError("name")}
+          aria-describedby={fieldError("name") ? "name-error" : undefined}
+        />
+        {#if fieldError("name")}<p class="field-error" id="name-error">{fieldError("name")}</p>{/if}
 
-      <label for="email">{t("signIn.email")}</label>
-      <input
-        id="email"
-        type="email"
-        bind:value={values.email}
-        autocomplete="username"
-        required
-        aria-invalid={!!fieldError("email")}
-        aria-describedby={fieldError("email") ? "email-error" : undefined}
-      />
-      {#if fieldError("email")}<p class="field-error" id="email-error">{fieldError("email")}</p>{/if}
+        <label for="email">{t("signIn.email")}</label>
+        <input
+          id="email"
+          type="email"
+          bind:value={values.email}
+          autocomplete="username"
+          required
+          aria-invalid={!!fieldError("email")}
+          aria-describedby={fieldError("email") ? "email-error" : undefined}
+        />
+        {#if fieldError("email")}<p class="field-error" id="email-error">{fieldError("email")}</p>{/if}
 
-      <label for="password">{t("signIn.password")}</label>
-      <Password
-        id="password"
-        bind:value={values.password}
-        autocomplete="new-password"
-        required
-        aria-invalid={!!fieldError("password")}
-        aria-describedby={fieldError("password") ? "password-error password-hint" : "password-hint"}
-      />
-      <p class="hint" id="password-hint">{t("setup.passwordHint")}</p>
-      {#if fieldError("password")}<p class="field-error" id="password-error">{fieldError("password")}</p>{/if}
+        <label for="password">{t("signIn.password")}</label>
+        <Password
+          id="password"
+          bind:value={values.password}
+          autocomplete="new-password"
+          required
+          aria-invalid={!!fieldError("password")}
+          aria-describedby={fieldError("password") ? "password-error password-hint" : "password-hint"}
+        />
+        <p class="hint" id="password-hint">{t("setup.passwordHint")}</p>
+        {#if fieldError("password")}<p class="field-error" id="password-error">{fieldError("password")}</p>{/if}
 
-      <button class="primary" type="submit" disabled={busy}>
-        {busy ? t("setup.busy") : t("setup.submit")}
-      </button>
-    </form>
+        <button class="primary" type="submit" disabled={busy}>
+          {busy ? t("setup.busy") : t("setup.submit")}
+        </button>
+      </form>
+    {/if}
   {/if}
 </main>
 
@@ -179,6 +231,49 @@
   }
   .primary {
     margin-top: 1.5rem;
+  }
+  h1:focus {
+    outline: none;
+  }
+  .choices {
+    display: grid;
+    gap: 0.5rem;
+    margin-top: 1rem;
+  }
+  /* The whole tile is the radio's label, so it's one large target. */
+  .choice {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    column-gap: 0.625rem;
+    margin: 0;
+    padding: 0.75rem 0.875rem;
+    border: 1px solid var(--c-border);
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .choice:has(:checked) {
+    border-color: var(--c-accent);
+    box-shadow: inset 3px 0 0 var(--c-accent);
+    background: var(--c-accent-soft);
+  }
+  .choice input {
+    width: 1.125rem;
+    height: 1.125rem;
+    margin: 0.125rem 0 0;
+    accent-color: var(--c-accent);
+  }
+  .choice .hint {
+    grid-column: 2;
+    font-weight: 400;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.5rem;
+  }
+  .actions .primary {
+    margin-top: 0;
   }
   @media (max-width: 32rem) {
     main {
