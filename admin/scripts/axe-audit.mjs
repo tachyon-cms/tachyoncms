@@ -38,11 +38,14 @@ function argAt(src, open) {
 const UPLOAD_SLUGS = /\/collections\/(library|photos|media)\//;
 
 /** Which kind of screen a URL (or the expression for one) names, or undefined. */
+/** `s` matched literally inside a RegExp. */
+const literal = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 export function screenOf(expr, file) {
   let text = expr;
   // `list`, `doc.href`: what the file says they are.
   const name = /^[A-Za-z_$][\w$]*$/.exec(expr)?.[0];
-  if (name) text = new RegExp(`\\b(?:const|let)\\s+${name}\\s*=\\s*([^;\\n]+)`).exec(file)?.[1] ?? expr;
+  if (name) text = new RegExp(`\\b(?:const|let)\\s+${literal(name)}\\s*=\\s*([^;\\n]+)`).exec(file)?.[1] ?? expr;
   // A regular expression's `\/` is a slash too.
   text = text.replace(/\\\//g, "/");
   if (/\.href$/.test(text)) return "edit screen";
@@ -70,7 +73,7 @@ function eventsOf(src, file, helpers = new Map()) {
   for (const m of src.matchAll(DIALOG)) events.push({ at: m.index, dialog: `dialog ${m[1]}` });
   for (const m of src.matchAll(/\bexpectAccessible\(/g)) events.push({ at: m.index, axe: true });
   for (const [name, opens] of helpers)
-    for (const m of src.matchAll(new RegExp(`(?<![\\w$.])${name.replace(/\$/g, "\\$")}\\(`, "g")))
+    for (const m of src.matchAll(new RegExp(`(?<![\\w$.])${literal(name)}\\(`, "g")))
       events.push(...opens.map((e) => ({ ...e, at: m.index })));
   return events.sort((a, b) => a.at - b.at);
 }

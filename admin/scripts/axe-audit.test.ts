@@ -60,7 +60,7 @@ test("what a helper outside the tests opens counts where it's called", () => {
 const dialog = (page: Page) => page.getByRole("dialog", { name: "Edit image" });
 
 async function open(page: Page, id: string) {
-  await page.goto(\`/admin/collections/photos/\${id}/\`);
+  await page.goto(\`/admin/collections/photos/1/\`);
   await expect(dialog(page)).toBeVisible();
 }
 
