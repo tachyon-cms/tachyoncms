@@ -113,6 +113,16 @@ const blockShortcuts = (allowed: (f: string) => boolean) =>
       ),
   });
 
+/** `html` without `<style>`, `<script>` or `<link>` tags. Repeated until nothing changes, so a
+ * tag split around another (`<scr<script></script>ipt>`) can't come back together. */
+export function stripStyles(html: string): string {
+  for (;;) {
+    const next = html.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "").replace(/<(style|script|link)\b[^>]*>/gi, "");
+    if (next === html) return html;
+    html = next;
+  }
+}
+
 /** A TipTap editor in `el` holding `value` (D17). Its first `docChanged` transaction that the
  * user made, after a focus or an input event, and every one after, goes to `onUserChange`;
  * loads and what plugins append (the trailing paragraph, table fixes) never do. */
@@ -131,7 +141,7 @@ export async function createEditor(el: HTMLElement, o: EditorOptions): Promise<E
       // ProseMirror parses pasted HTML in a document the admin's CSP still covers, where a
       // `<style>` is a violation even though nothing would apply it; none has a node to become.
       // Whole pairs first, then a lone opening tag, so no text outside them is ever lost.
-      transformPastedHTML: (html) => html.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "").replace(/<(style|script|link)\b[^>]*>/gi, ""),
+      transformPastedHTML: stripStyles,
       transformPasted: (slice) => gatePasted(slice, allowed),
       handlePaste: (view, event) => {
         const files = filesOf(event.clipboardData);

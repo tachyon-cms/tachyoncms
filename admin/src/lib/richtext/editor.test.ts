@@ -6,7 +6,7 @@ import { autosaver } from "#lib/edit/autosave.ts";
 import { renderField } from "#lib/fields/test-utils.svelte.ts";
 import { buildPatch } from "#lib/form/patch.ts";
 import type { Field } from "#lib/session.svelte.ts";
-import { createEditor, load } from "./editor.ts";
+import { createEditor, load, stripStyles } from "./editor.ts";
 import field from "./field.json";
 import { isAllowedUri, linkMark } from "./link.ts";
 import { canonical, normalise } from "./normalise.ts";
@@ -467,4 +467,11 @@ test("a stored doc ending in a list and an empty paragraph is clean again after 
   expect(buildPatch([{ ...body, name: "f" }], { f: stored }, { f: r.emitted() })).not.toEqual({});
   editor.commands.undo();
   expect(buildPatch([{ ...body, name: "f" }], { f: stored }, { f: r.emitted() })).toEqual({});
+});
+
+test("a style tag split around another one doesn't survive the paste strip", () => {
+  for (const html of ["<scr<script></script>ipt>alert(1)</script>a", "<sty<style>x</style>le>p{}</style><p>b</p>", "<li<link>nk href=x>"]) {
+    expect(stripStyles(html)).not.toMatch(/<(style|script|link)\b/i);
+  }
+  expect(stripStyles("<p>plain</p>")).toBe("<p>plain</p>");
 });
