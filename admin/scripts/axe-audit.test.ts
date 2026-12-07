@@ -1,0 +1,95 @@
+import { fileURLToPath } from "node:url";
+import { expect, test } from "vitest";
+import { audit, auditSource, screenOf } from "./axe-audit.mjs";
+
+const gaps = (src: string) => {
+  const { opened, checked } = auditSource(src);
+  return [...opened].filter((o) => !checked.has(o));
+};
+
+test("every screen and dialog the e2e suite opens is checked with axe somewhere", () => {
+  expect(audit(fileURLToPath(new URL("../e2e", import.meta.url)))).toEqual([]);
+});
+
+test("screens are told apart by their URL", () => {
+  expect(screenOf('"/admin/"', "")).toBe("dashboard");
+  expect(screenOf("`${base}/admin/sign-in/`", "")).toBe("sign-in");
+  expect(screenOf("`/admin/collections/${slug}/?search=Pear`", "")).toBe("list");
+  expect(screenOf('"/admin/collections/articles/new/"', "")).toBe("create screen");
+  expect(screenOf("`/admin/collections/${slug}/${doc.id}/`", "")).toBe("edit screen");
+  expect(screenOf("/\\/admin\\/collections\\/library\\/new\\/$/", "")).toBe("file create screen");
+  expect(screenOf("`/admin/collections/${slug}/`", "const slug = await pics(admin);")).toBe("media library");
+  expect(screenOf("list", "const list = `/admin/collections/${slug}/`;")).toBe("list");
+  expect(screenOf("doc.href", "")).toBe("edit screen");
+  expect(screenOf("someUrl", "")).toBeUndefined();
+});
+
+test("a screen or dialog with axe after it is checked; one without, or with axe only before it, isn't", () => {
+  const src = `
+test("a", async ({ page }) => {
+  await page.goto("/admin/");
+  await expectAccessible(page);
+  await page.goto("/admin/globals/settings/");
+  const d = page.getByRole("dialog", { name: "Link" });
+});
+test("b", async ({ page }) => {
+  await expectAccessible(page);
+  await page.goto("/admin/collections/pages/new/");
+});
+`;
+  expect(gaps(src).sort()).toEqual(["create screen", 'dialog "Link"', "global"]);
+});
+
+test("a dialog closes with the next screen, so axe there doesn't count for it", () => {
+  const src = `
+test("a", async ({ page }) => {
+  await page.goto("/admin/collections/pages/new/");
+  await page.getByRole("dialog", { name: "Link" }).click();
+  await page.goto("/admin/");
+  await expectAccessible(page);
+});
+`;
+  expect(gaps(src).sort()).toEqual(["create screen", 'dialog "Link"']);
+});
+
+test("what a helper outside the tests opens counts where it's called", () => {
+  const src = `
+const dialog = (page: Page) => page.getByRole("dialog", { name: "Edit image" });
+
+async function open(page: Page, id: string) {
+  await page.goto(\`/admin/collections/photos/\${id}/\`);
+  await expect(dialog(page)).toBeVisible();
+}
+
+test("a", async ({ page }) => {
+  await open(page, "1");
+  await expectAccessible(page);
+});
+`;
+  const { opened, checked } = auditSource(src);
+  expect([...opened].sort()).toEqual(['dialog "Edit image"', "file edit screen"]);
+  expect([...checked].sort()).toEqual(['dialog "Edit image"', "file edit screen"]);
+});
+
+test("a helper inside a describe block counts too, and isn't taken for a test's own step", () => {
+  const src = `
+test.describe("stale", () => {
+  const dialog = (page: Page) => page.getByRole("dialog", { name: "Changed since you opened it" });
+
+  async function opened(page: Page) {
+    await page.goto(doc.href);
+    await expect(dialog(page)).toBeVisible();
+  }
+
+  test("a", async ({ page }) => {
+    await opened(page);
+    await expectAccessible(page);
+  });
+
+  test("b", async ({ page }) => {
+    await page.goto("/admin/");
+  });
+});
+`;
+  expect(gaps(src)).toEqual(["dashboard"]);
+});

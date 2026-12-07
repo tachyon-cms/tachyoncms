@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
-import { measure, overBudget } from "./size.mjs";
+import { BUDGETS, CEILINGS, measure, overBudget } from "./size.mjs";
 
 function fixture(files: Record<string, string | Buffer>): string {
   const dir = mkdtempSync(join(tmpdir(), "size-"));
@@ -97,4 +97,14 @@ test("an app.js with no sign-in route fails", () => {
     }),
   );
   expect(overBudget(m)[0]).toMatch(/no \/sign-in route/);
+});
+
+test("no budget is above its ceiling", () => {
+  for (const [key, [, ceiling]] of Object.entries(CEILINGS)) expect(BUDGETS[key as keyof typeof BUDGETS]).toBeLessThanOrEqual(ceiling);
+});
+
+test("the CLI prints each measure against its budget", () => {
+  const out = execFileSync("node", [cli, fixture({ "index.html": modulepreload("_app/x.js"), "_app/x.js": "let a = 1;" })], { encoding: "utf8" });
+  expect(out).toMatch(/^sign-in JS: 0\.0 KB gzip, budget 67 KB, ceiling 100 KB$/m);
+  expect(out.trim().split("\n")).toHaveLength(4);
 });

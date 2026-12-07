@@ -5,6 +5,18 @@ import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 
 const KB = 1024;
+
+/** What each budget measures, its name in messages, and its ceiling in KB (spec, Performance
+ * budgets). */
+export const CEILINGS = {
+  signIn: ["sign-in JS", 100],
+  largest: ["largest chunk", 170],
+  total: ["JS and CSS together", 700],
+  css: ["CSS", 30],
+};
+/** The build as measured on 2026-12-07 plus 10%, rounded up to a whole KB: growth shows here
+ * long before it reaches a ceiling. Never above the ceilings. */
+export const BUDGETS = { signIn: 67, largest: 148, total: 325, css: 16 };
 const gz = (p) => gzipSync(readFileSync(p), { level: 9 }).length;
 
 function* walk(dir) {
@@ -79,21 +91,25 @@ function staticImports(buildDir, start, files) {
 export function overBudget(m) {
   const kb = (n) => `${(n / KB).toFixed(1)} KB`;
   const out = [];
-  const check = (name, got, max) => {
-    if (got > max * KB) out.push(`The ${name} is ${kb(got)} gzip, over its ${max} KB budget.`);
-  };
-  check("sign-in JS", m.signIn, 100);
-  check("largest chunk", m.largest, 170);
-  check("JS and CSS together", m.total, 700);
-  check("CSS", m.css, 30);
+  for (const [key, [name]] of Object.entries(CEILINGS))
+    if (m[key] > BUDGETS[key] * KB) out.push(`The ${name} is ${kb(m[key])} gzip, over its ${BUDGETS[key]} KB budget.`);
   if (m.noPreload) out.push("index.html has no modulepreload links, so the sign-in JS could not be measured.");
   if (m.noSignInNode) out.push("app.js names no /sign-in route, so the sign-in JS could not be measured.");
   for (const f of m.maps) out.push(`${f} is a source map, and build/ must not ship one.`);
   return out;
 }
 
+/** One line per budget: measured, budget and ceiling. */
+export function report(m) {
+  return Object.entries(CEILINGS).map(
+    ([key, [name, ceiling]]) => `${name}: ${(m[key] / KB).toFixed(1)} KB gzip, budget ${BUDGETS[key]} KB, ceiling ${ceiling} KB`,
+  );
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const problems = overBudget(measure(process.argv[2] ?? "build"));
+  const m = measure(process.argv[2] ?? "build");
+  console.log(report(m).join("\n"));
+  const problems = overBudget(m);
   if (problems.length) {
     console.error(problems.join("\n"));
     process.exit(1);
