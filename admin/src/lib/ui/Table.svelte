@@ -14,7 +14,16 @@
     rows,
     key,
     row,
-  }: { label: string; columns: Column[]; rows: T[]; key: (r: T) => string; row: Snippet<[T]> } = $props();
+    lead,
+  }: {
+    label: string;
+    columns: Column[];
+    rows: T[];
+    key: (r: T) => string;
+    row: Snippet<[T]>;
+    /** A first header cell before the columns, such as the page's checkbox. */
+    lead?: Snippet;
+  } = $props();
 </script>
 
 <!-- A wide table scrolls inside its own box, so the page itself still reflows at 320 px; the box
@@ -24,6 +33,7 @@
   <table>
     <thead>
       <tr>
+        {#if lead}<th scope="col" class="lead">{@render lead()}</th>{/if}
         {#each columns as c (c.key)}
           <th scope="col" aria-sort={c.sort}>
             {#if c.href}
@@ -66,6 +76,9 @@
     padding: 0.5rem 0.75rem;
     border-bottom: 1px solid var(--c-line);
     vertical-align: top;
+  }
+  .lead {
+    width: 1.5rem;
   }
   tbody tr:last-child :global(td) {
     border-bottom: 0;

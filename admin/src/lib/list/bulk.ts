@@ -1,0 +1,173 @@
+import { request } from "#lib/api/client.ts";
+import { ApiError } from "#lib/api/errors.ts";
+import type { Query } from "#lib/api/where.ts";
+import { t } from "#lib/i18n/t.ts";
+import { errorText } from "#lib/session.svelte.ts";
+import { limited } from "./folders.ts";
+
+/** A document a bulk action works on, and the title a summary names it by. */
+export type Item = { id: string; title: string };
+export type Result<T> = { ok: true; value: T } | { ok: false; error: unknown };
+/** What a bulk action did: the ones it changed, and each one it couldn't with the reason. */
+export type Outcome = { done: Item[]; failed: { item: Item; reason: string }[] };
+export type Kind = "trash" | "restore" | "publish" | "unpublish" | "move";
+
+/** At most this many writes at once (D16), so a big selection doesn't swamp the server. */
+const AT_ONCE = 4;
+/** What `POST /api/publish-batch` takes in one call. */
+const BATCH = 100;
+/** The most "Select all" gathers (D16). */
+export const MAX_MATCHING = 1000;
+
+const stopped = () => new DOMException("Stopped before it was sent.", "AbortError");
+
+/** `fn` over `items`, at most `n` at a time, each result in order; one failing doesn't stop
+ * the rest. Once `signal` fires no new item starts (each left fails); those under way finish. */
+export const pool = <T, R>(items: T[], n: number, fn: (item: T) => Promise<R>, signal?: AbortSignal): Promise<Result<R>[]> =>
+  limited(items, n, (x) =>
+    signal?.aborted
+      ? Promise.resolve<Result<R>>({ ok: false, error: stopped() })
+      : fn(x).then(
+          (value): Result<R> => ({ ok: true, value }),
+          (error: unknown): Result<R> => ({ ok: false, error }),
+        ),
+  );
+
+type Progress = (done: number) => void;
+
+/** `send` for each item, four at a time, sorted into done and failed; `onProgress` hears how
+ * many have finished. */
+async function each(items: Item[], send: (i: Item) => Promise<unknown>, onProgress?: Progress, signal?: AbortSignal): Promise<Outcome> {
+  let finished = 0;
+  const results = await pool(items, AT_ONCE, (i) => send(i).finally(() => onProgress?.(++finished)), signal);
+  return sort(items, results);
+}
+
+function sort(items: Item[], results: Result<unknown>[]): Outcome {
+  const out: Outcome = { done: [], failed: [] };
+  results.forEach((r, k) => {
+    if (r.ok) out.done.push(items[k]);
+    else out.failed.push({ item: items[k], reason: reason(r.error) });
+  });
+  return out;
+}
+
+const reason = (e: unknown) => (e instanceof DOMException && e.name === "AbortError" ? t("bulk.stopped") : errorText(e).text);
+
+const doc = (slug: string, id: string) => `/api/${slug}/${encodeURIComponent(id)}`;
+
+/** Moves each to the Trash. */
+export const trash = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal) =>
+  each(items, (i) => request("DELETE", doc(slug, i.id)), onProgress, signal);
+
+/** Brings each back from the Trash: Undo passes only the ones the trash moved. */
+export const restore = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal) =>
+  each(items, (i) => request("POST", `/api/${slug}/trash/${encodeURIComponent(i.id)}/restore`), onProgress, signal);
+
+/** Takes each one's published copy down. */
+export const unpublish = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal) =>
+  each(items, (i) => request("POST", `${doc(slug, i.id)}/unpublish`), onProgress, signal);
+
+/** Files each in `folder`, or at the top level for null. Only `folder` is sent, so nothing
+ * else anyone changed meanwhile is touched. */
+export const move = (slug: string, items: Item[], folder: string | null, onProgress?: Progress, signal?: AbortSignal) =>
+  each(items, (i) => request("PATCH", doc(slug, i.id), { json: { folder } }), onProgress, signal);
+
+/** Publishes in batches of 100, which also publishes drafts that link each other. A batch is
+ * all or nothing, so one refused for what's in it (a 403 naming its entries, or any 4xx but
+ * 401, 403, 408 and 429) is published one by one instead, and each refusal there names its
+ * own reason. One refused for who's asking, or that failed on the server's side or on the
+ * way, would fail each single publish too, so the whole chunk fails with that one reason. */
+export async function publish(slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal): Promise<Outcome> {
+  const out: Outcome = { done: [], failed: [] };
+  for (let at = 0; at < items.length; at += BATCH) {
+    const chunk = items.slice(at, at + BATCH);
+    if (signal?.aborted) {
+      out.failed.push(...chunk.map((item) => ({ item, reason: t("bulk.stopped") })));
+      continue;
+    }
+    try {
+      await request("POST", "/api/publish-batch", { json: { documents: chunk.map((i) => ({ collection: slug, id: i.id })) } });
+      out.done.push(...chunk);
+      onProgress?.(at + chunk.length);
+    } catch (e) {
+      // A 403 naming the entries is about those documents (an owner or a rule), so the rest
+      // may still publish; a bare one, a 401, a timeout or a rate limit is about the caller.
+      const forContent =
+        e instanceof ApiError &&
+        e.status >= 400 &&
+        e.status < 500 &&
+        ![401, 408, 429].includes(e.status) &&
+        (e.status !== 403 || !!e.documents);
+      if (!forContent) {
+        out.failed.push(...chunk.map((item) => ({ item, reason: reason(e) })));
+        onProgress?.(at + chunk.length);
+        continue;
+      }
+      const one = await each(chunk, (i) => request("POST", `${doc(slug, i.id)}/publish`, { json: {} }), (n) => onProgress?.(at + n), signal);
+      out.done.push(...one.done);
+      out.failed.push(...one.failed);
+    }
+  }
+  return out;
+}
+
+/** Undoes a click on a box that can't be changed now. A click clears `indeterminate` before
+ * the change is heard, so a page box's partial state is put back too. */
+export function undoChange(box: { checked: boolean; indeterminate: boolean }, partial?: boolean): void {
+  box.checked = !box.checked;
+  if (partial !== undefined) box.indeterminate = partial;
+}
+
+/** Every document `query` matches (the list's search, filters, tab and folder), read 100 at a
+ * time, or "too-many" past `max` (D16). `query.select` should name `id` and the title. */
+export async function allMatching(slug: string, query: Query, max = MAX_MATCHING, signal?: AbortSignal): Promise<({ id: string } & Record<string, unknown>)[] | "too-many"> {
+  // By ID, as a document added or removed meanwhile shifts the pages and one can come round again.
+  const out = new Map<string, { id: string } & Record<string, unknown>>();
+  const select = query.select ?? { id: true };
+  for (let page = 1; ; page++) {
+    const a = await request<{ docs: ({ id: string } & Record<string, unknown>)[]; totalDocs: number }>("GET", `/api/${slug}`, {
+      query: { ...query, depth: 0, select, page, limit: BATCH, count: true },
+      signal,
+    });
+    if (a.totalDocs > max) return "too-many";
+    for (const d of a.docs) out.set(d.id, d);
+    if (a.docs.length < BATCH || out.size >= a.totalDocs) return [...out.values()];
+  }
+}
+
+/** "Spring sale (you can only trash your own posts)": the reason made to sit in a sentence. */
+export function failure({ item, reason }: Outcome["failed"][number]): string {
+  let r = reason.trim().replace(/\.$/, "");
+  // Lowercased only where the next letter is too, so "API keys" stays as it is.
+  if (/^[A-Z][a-z]/.test(r)) r = r[0].toLowerCase() + r.slice(1);
+  return t("bulk.failure", { title: item.title, reason: r });
+}
+
+const inWords = new Intl.ListFormat("en", { type: "conjunction" });
+
+type Values = Record<string, string | number>;
+// Each kind's words, as literal keys so the key scan finds them.
+const words: Record<Kind, { done: (v: Values) => string; failed: (v: Values) => string; running: (v: Values) => string }> = {
+  trash: { done: (v) => t("bulk.trash.done", v), failed: (v) => t("bulk.trash.failed", v), running: (v) => t("bulk.trash.running", v) },
+  restore: { done: (v) => t("bulk.restore.done", v), failed: (v) => t("bulk.restore.failed", v), running: (v) => t("bulk.restore.running", v) },
+  publish: { done: (v) => t("bulk.publish.done", v), failed: (v) => t("bulk.publish.failed", v), running: (v) => t("bulk.publish.running", v) },
+  unpublish: {
+    done: (v) => t("bulk.unpublish.done", v),
+    failed: (v) => t("bulk.unpublish.failed", v),
+    running: (v) => t("bulk.unpublish.running", v),
+  },
+  move: { done: (v) => t("bulk.move.done", v), failed: (v) => t("bulk.move.failed", v), running: (v) => t("bulk.move.running", v) },
+};
+
+/** "Moving 3 of 12 to the Trash…" while `kind` runs. */
+export const running = (kind: Kind, done: number, count: number) => words[kind].running({ done, count });
+
+/** The banner after a bulk action (D16): how many it changed, then each one it couldn't and
+ * why. `label` is the collection's name as it reads in a sentence; `folder` the one moved to. */
+export function summary(kind: Kind, out: Outcome, label: { one: string; other: string }, folder = ""): string {
+  const count = out.done.length;
+  const said = words[kind].done({ count, label: count === 1 ? label.one : label.other, folder });
+  if (!out.failed.length) return said;
+  return `${said} ${words[kind].failed({ count: out.failed.length, failures: inWords.format(out.failed.map(failure)) })}`;
+}
