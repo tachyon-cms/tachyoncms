@@ -104,6 +104,12 @@ export async function shiftTab(page: Page): Promise<void> {
   await page.keyboard.press(webkit ? "Alt+Shift+Tab" : "Shift+Tab");
 }
 
+/** Moves focus on one stop, reaching every control on macOS WebKit too (see `shiftTab`). */
+export async function tab(page: Page): Promise<void> {
+  const webkit = page.context().browser()?.browserType().name() === "webkit";
+  await page.keyboard.press(webkit ? "Alt+Tab" : "Tab");
+}
+
 /** The top bar's account menu button, "Name (Role)", there whenever someone is signed in. */
 export const accountMenu = (page: Page) => page.getByRole("banner").getByRole("button", { name: /\(\w+\)$/ });
 

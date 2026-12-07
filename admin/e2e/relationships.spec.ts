@@ -40,6 +40,8 @@ test.describe("relationships", { tag: "@cross" }, () => {
     await signIn(page, "admin");
     await page.goto("/admin/collections/reviews/new/");
     await page.getByLabel(/^Title/).fill(title);
+    // "Add new" is always there, not only once the field has focus, so nothing below it moves.
+    await expect(page.locator('[data-path="topic"]').getByRole("link", { name: /^Add new Topic/ })).toBeVisible();
 
     // Mouse.
     await pick(page, combo(page, "Topic"), a.name as string, a.name as string);

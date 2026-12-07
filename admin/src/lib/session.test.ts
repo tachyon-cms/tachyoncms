@@ -146,6 +146,41 @@ test("same user after re-sign-in: held write sent once", async () => {
   expect(JSON.parse(String(login?.[1]?.body)).email).toBe("ann@example.com");
 });
 
+test("held: any send (an upload, say) is replayed once the same user signs back in", async () => {
+  await signedIn();
+  const { ApiError } = await import("#lib/api/errors.ts");
+  const send = vi
+    .fn<() => Promise<string>>()
+    .mockRejectedValueOnce(new ApiError({ status: 401, title: "Signed out" }))
+    .mockResolvedValueOnce("stored");
+  const onHold = vi.fn();
+  on("GET /api/auth/me", problem(401));
+  const held = s.held(send, "/api/media", { onHold });
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+  expect(onHold).toHaveBeenCalledTimes(1);
+  on("POST /api/auth/login", json(200, { user: ann }));
+  on("GET /api/auth/me", json(200, ann), json(200, ann));
+  expect(await s.reSignIn("pw")).toBe("same");
+  expect(await held).toBe("stored");
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
+test("held: an abort while waiting for the sign-in rejects at once, and nothing is resent", async () => {
+  await signedIn();
+  const { ApiError } = await import("#lib/api/errors.ts");
+  const send = vi.fn<() => Promise<string>>().mockRejectedValue(new ApiError({ status: 401, title: "Signed out" }));
+  on("GET /api/auth/me", problem(401));
+  const ctl = new AbortController();
+  const held = s.held(send, "/api/media", { signal: ctl.signal });
+  await vi.waitFor(() => expect(s.session.expired).toBe(true));
+  ctl.abort();
+  await expect(held).rejects.toMatchObject({ name: "AbortError" });
+  on("POST /api/auth/login", json(200, { user: ann }));
+  on("GET /api/auth/me", json(200, ann));
+  expect(await s.reSignIn("pw")).toBe("same");
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
 test("other user: held write dropped, never sent", async () => {
   await signedIn();
   on("PATCH /api/posts/1", problem(401));
