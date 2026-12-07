@@ -41,7 +41,7 @@
     /** Whether a file is picked for a bulk action; without it, no checkboxes show. */
     picked?: (id: string) => boolean;
     onpick?: (doc: Doc, on: boolean) => void;
-    /** The files shown are being read again: a pick now would be of the old ones. */
+    /** Another list is being read: a pick now would be of the files about to go. */
     inert?: boolean;
   } = $props();
 
@@ -79,7 +79,7 @@
             checked={picked(d.id)}
             aria-disabled={inert || undefined}
             onchange={(e) => {
-              // Focusable still, so a reload doesn't drop focus; the change is undone.
+              // Focusable still, so the switch doesn't drop focus; the change is undone.
               if (inert) e.currentTarget.checked = !e.currentTarget.checked;
               else onpick?.(d, e.currentTarget.checked);
             }}

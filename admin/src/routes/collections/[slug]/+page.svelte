@@ -6,7 +6,7 @@
   import { request } from "#lib/api/client.ts";
   import { ApiError } from "#lib/api/errors.ts";
   import type { LinkCache } from "#lib/form/values.ts";
-  import type { Where } from "#lib/api/where.ts";
+  import { encodeQuery, type Where } from "#lib/api/where.ts";
   import { t } from "#lib/i18n/t.ts";
   import BulkBar from "#lib/list/BulkBar.svelte";
   import { allMatching, type Item } from "#lib/list/bulk.ts";
@@ -181,7 +181,8 @@
 
   // Each answer is tagged with its collection, so another collection's rows never show
   // while this one's load.
-  let answer = $state<Answer & { slug: string }>();
+  // `key` is the query it answers, so a re-read of the same list can be told from another list.
+  let answer = $state<Answer & { slug: string; key: string }>();
   const rows = $derived(answer?.slug === slug && ready ? answer : undefined);
   let counts = $state<Record<string, number>>({});
   // Bumped when a folder is made here, so the folders are read again.
@@ -242,15 +243,16 @@
     const ctl = new AbortController();
     const query = listQuery(schema, list, readDrafts, readable);
     const [at, from, filters] = [list.page, slug, applied];
+    const key = `${slug}?${encodeQuery(query)}`;
     error = undefined;
-    loading = true;
+    loading = key;
     request<Answer>("GET", `/api/${slug}`, { query, signal: ctl.signal })
       .finally(() => {
-        if (!ctl.signal.aborted) loading = false;
+        if (!ctl.signal.aborted) loading = undefined;
       })
       .then((a) => {
         const again = answer?.slug === from;
-        answer = { ...a, slug: from };
+        answer = { ...a, slug: from, key };
         // A link that held focus can go with the reload (Next onto the last page, Clear);
         // focus then lands on the heading rather than the whole page (WCAG 2.4.3).
         if (again) void tick().then(() => document.activeElement === document.body && heading?.focus({ preventScroll: true }));
@@ -268,8 +270,10 @@
     return () => ctl.abort();
   });
 
-  // The list being read: the rows still showing are the last one's, so they can't be picked.
-  let loading = $state(false);
+  // The query being read. While it's another list's, the rows still showing are the last
+  // one's, so they can't be picked; a re-read of the same list (a file's sizes) leaves them live.
+  let loading = $state<string>();
+  const switching = $derived(loading !== undefined && loading !== answer?.key);
   const onPage = $derived(rows?.docs ?? []);
   // Picks are of the rows shown; a reload that drops one drops its pick (all matching aside).
   $effect(() => {
@@ -282,10 +286,10 @@
   const pageFull = $derived(onPage.length > 0 && onPage.every((d) => picks.has(d.id)));
   const pagePartial = $derived(!pageFull && onPage.some((d) => picks.has(d.id)));
 
-  /** A checkbox's change, or, while the list loads, its undoing: `aria-disabled` keeps it
-   * focusable, so focus isn't lost to every reload. */
+  /** A checkbox's change, or, while another list loads, its undoing: `aria-disabled` keeps
+   * it focusable, so focus isn't lost to the switch. */
   function toggled(e: Event & { currentTarget: HTMLInputElement }, then: (on: boolean) => void) {
-    if (loading) e.currentTarget.checked = !e.currentTarget.checked;
+    if (switching) e.currentTarget.checked = !e.currentTarget.checked;
     else then(e.currentTarget.checked);
   }
 
@@ -569,7 +573,7 @@
         {@attach (el) => {
           el.indeterminate = pagePartial;
         }}
-        aria-disabled={loading || undefined}
+        aria-disabled={switching || undefined}
         onchange={(e) => toggled(e, pickPage)}
       />
     {/snippet}
@@ -610,7 +614,7 @@
         {busy}
         ontrash={trash}
         picked={selectable ? (id) => picks.has(id) : undefined}
-        inert={loading}
+        inert={switching}
         onpick={pick}
       />
       <Pager
@@ -657,7 +661,7 @@
                   <input
                     type="checkbox"
                     checked={picks.has(doc.id)}
-                    aria-disabled={loading || undefined}
+                    aria-disabled={switching || undefined}
                     onchange={(e) => toggled(e, (on) => pick(doc, on))}
                   />
                   <span class="vh">{t("bulk.select", { title: titleOf(schema, doc) })}</span>

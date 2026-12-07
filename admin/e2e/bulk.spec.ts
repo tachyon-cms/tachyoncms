@@ -159,6 +159,41 @@ test.describe("bulk actions", () => {
     await expect(rowBox(page, "One")).not.toBeChecked();
   });
 
+  test("a tile ticked while the library re-reads for its sizes stays ticked", async ({ page, admin }) => {
+    const slug = await pics(admin);
+    const res = await admin.post(`/api/${slug}`, { multipart: { file: png("slow.png") } });
+    expect(res.status(), await res.text()).toBe(201);
+    // Every read says the sizes aren't made yet, so the library keeps re-reading the same
+    // list; once the tile shows, the next read is held until the tick is in.
+    let reads = 0;
+    let hold = false;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    await page.route(new RegExp(`/api/${slug}\\?`), async (route) => {
+      if (route.request().method() !== "GET" || !route.request().url().includes("depth=1&")) return route.continue();
+      reads++;
+      if (hold) await held;
+      const answer = await route.fetch();
+      const body = (await answer.json()) as { docs: Record<string, unknown>[] };
+      for (const d of body.docs) Object.assign(d, { sizes: { thumbnail: null }, thumbnailURL: null });
+      await route.fulfill({ response: answer, json: body });
+    });
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    await expect(page.getByText("Processing sizes…")).toBeVisible();
+    const seen = reads;
+    hold = true;
+    await expect.poll(() => reads, { timeout: 10_000 }).toBe(seen + 1);
+    // The same list is being read: the box stays live.
+    await expect(rowBox(page, "slow.png")).not.toHaveAttribute("aria-disabled", "true");
+    await rowBox(page, "slow.png").check();
+    hold = false;
+    release();
+    await expect.poll(() => reads, { timeout: 10_000 }).toBeGreaterThan(seen + 1);
+    await expect(rowBox(page, "slow.png")).toBeChecked();
+    await expect(bar(page).getByText("1 selected")).toBeVisible();
+  });
+
   test("a Viewer gets no checkboxes and no bulk actions", async ({ page, admin }) => {
     const slug = await notes(admin, drafts);
     await note(admin, slug, "Look only", true);
