@@ -8,8 +8,10 @@ export class ApiError extends Error {
   code?: string;
   errors: { path: string; message: string }[];
   requestId?: string;
+  /** For a batch: the positions of the entries the refusal is about. */
+  documents?: number[];
 
-  constructor(init: Pick<ApiError, "status" | "title"> & Partial<Pick<ApiError, "detail" | "code" | "errors" | "requestId">>) {
+  constructor(init: Pick<ApiError, "status" | "title"> & Partial<Pick<ApiError, "detail" | "code" | "errors" | "requestId" | "documents">>) {
     super(init.detail || init.title);
     this.name = "ApiError";
     this.status = init.status;
@@ -18,6 +20,7 @@ export class ApiError extends Error {
     this.code = init.code;
     this.errors = init.errors ?? [];
     this.requestId = init.requestId;
+    this.documents = init.documents;
   }
 }
 
@@ -47,6 +50,7 @@ export function toApiError(status: number, header: (name: string) => string | nu
     code: text(p.code),
     errors: Array.isArray(p.errors) ? p.errors.filter(isFieldError).map(({ path, message }) => ({ path, message })) : [],
     requestId: text(p.requestId) ?? header("x-request-id") ?? undefined,
+    documents: Array.isArray(p.documents) && p.documents.every((n) => Number.isInteger(n)) ? (p.documents as number[]) : undefined,
   });
 }
 
