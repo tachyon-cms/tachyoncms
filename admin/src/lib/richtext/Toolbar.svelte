@@ -91,10 +91,16 @@
   // Paragraph or heading: H1 to H4 offered, H5 and H6 too while the caret is in one.
   const style = $derived(read(() => (editor.isActive("paragraph") ? "p" : ([1, 2, 3, 4, 5, 6].map((l) => (editor.isActive("heading", { level: l }) ? `h${l}` : "")).find(Boolean) ?? ""))));
   const levels = $derived([1, 2, 3, 4, ...(style === "h5" ? [5] : []), ...(style === "h6" ? [6] : [])]);
+  // A keyboard change keeps focus on the list: Firefox and Safari change a closed list on each
+  // arrow or letter, so moving focus to the text would stop the keyboard at the first option
+  // (3.2.2). A pick with a pointer from the open list is done, so it goes back to the text.
+  let pointed = false;
   function setStyle(v: string) {
     onarm();
-    if (v === "p") chain().setParagraph().run();
-    else if (v.startsWith("h")) chain().setHeading({ level: Number(v.slice(1)) as 1 | 2 | 3 | 4 | 5 | 6 }).run();
+    const c = pointed ? chain() : editor.chain();
+    pointed = false;
+    if (v === "p") c.setParagraph().run();
+    else if (v.startsWith("h")) c.setHeading({ level: Number(v.slice(1)) as 1 | 2 | 3 | 4 | 5 | 6 }).run();
   }
 
   // What Insert offers: a linked document, a file from each upload collection, each block type.
@@ -240,7 +246,13 @@
           tabindex={tabindex(m.length)}
           aria-label={t("richtext.tool.style")}
           value={style}
-          onpointerdown={onarm}
+          onpointerdown={(e) => {
+            onarm();
+            // iOS changes the value while its wheel is still open; focusing the text then would
+            // raise the keyboard over it.
+            pointed = e.pointerType !== "touch";
+          }}
+          onkeydown={() => (pointed = false)}
           onchange={(e) => setStyle(e.currentTarget.value)}
           {@attach stop}
         >

@@ -47,9 +47,11 @@
   src: url("@fontsource/geist-mono/files/geist-mono-latin-400-normal.woff2") format("woff2");
 }
 
-/* The top bar is sticky and 3rem tall: focus and anchors scroll to below it (WCAG 2.4.11). */
+/* The top bar is sticky and 3rem tall: focus and anchors scroll to below it (WCAG 2.4.11).
+   Safari lines up a text field's caret, not its box, with this edge, so the field's border and
+   outline need the extra 0.75rem to clear the bar too. */
 html {
-  scroll-padding-top: 3.5rem;
+  scroll-padding-top: 4.25rem;
 }
 
 body {
