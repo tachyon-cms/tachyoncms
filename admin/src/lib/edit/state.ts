@@ -54,3 +54,8 @@ export function zonedTime(iso: string, timeZone: string): string {
   const zone = new Intl.DateTimeFormat("en", { timeZone, timeZoneName: "short" }).formatToParts(at).find((p) => p.type === "timeZoneName");
   return zone ? `${when} ${zone.value}` : when;
 }
+
+/** Where the server's field answers (`/api/access`) hold the field at data path `path`: without
+ * row indices, as a list's fields are, and a rich text node's fields under the rich text
+ * field itself (`body.content.3.attrs.fields.caption` is `body.caption`). */
+export const accessPath = (path: string): string => path.replace(/(\.content\.\d+)+\.attrs\.fields(?=\.)/g, "").replace(/\.\d+(?=\.|$)/g, "");

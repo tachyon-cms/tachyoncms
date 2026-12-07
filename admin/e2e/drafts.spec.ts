@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { expect, expectAccessible, signIn, test, uniqueTitle } from "./fixtures.ts";
 
@@ -340,6 +341,26 @@ test.describe("autosave", { tag: "@cross" }, () => {
     await page.waitForTimeout(3 * INTERVAL + 500);
     expect(writes).toEqual([]);
   });
+
+  // Moving the caret is no change, even at the end of a mark TipTap could "exit" by typing.
+  for (const name of ["code-with-marks", "links"])
+    test(`moving through ${name} rich text for three intervals writes nothing`, async ({ page, admin }) => {
+      const target = await newArticle(admin);
+      // The fixture's document link points at a collection this schema hasn't; aim it at an article.
+      const text = readFileSync(new URL(`../src/lib/richtext/fixtures/${name}.json`, import.meta.url), "utf8")
+        .replaceAll('"relationTo": "posts"', '"relationTo": "articles"')
+        .replaceAll("0199d5c4-0000-7000-8000-0000000000a1", target.id);
+      const doc = await newArticle(admin, { body: (JSON.parse(text) as { stored: unknown }).stored });
+      await signIn(page, "editor");
+      const writes = articleWrites(page);
+      await page.goto(doc.href);
+      await expect(statusLine(page)).toHaveText("Status: Draft");
+      const body = page.getByRole("textbox", { name: "Body" });
+      await body.click();
+      for (const key of ["End", "ArrowRight", "ArrowRight", "Home", "ArrowLeft", "ArrowDown", "ArrowUp", "End", "ArrowRight"]) await page.keyboard.press(key);
+      await page.waitForTimeout(3 * INTERVAL + 500);
+      expect(writes).toEqual([]);
+    });
 
   test("autosave status line", async ({ page, admin }) => {
     const doc = await newArticle(admin);

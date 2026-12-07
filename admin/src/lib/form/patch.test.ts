@@ -1,14 +1,10 @@
-import { afterEach, expect, test } from "vitest";
+import { expect, test } from "vitest";
 import type { Field } from "#lib/session.svelte.ts";
 import permalink from "#lib/edit/fixtures/permalink.json";
-import { canonicalJson, hooks } from "./canonical.ts";
+import { canonicalJson } from "./canonical.ts";
 import { buildPatch } from "./patch.ts";
 
 const A = "0193a5b2-7c1d-7000-8000-00000000000a";
-
-afterEach(() => {
-  hooks.richTextValue = (_, v) => v;
-});
 
 test("canonicalJson ignores key order and undefined, not nulls in arrays", () => {
   expect(canonicalJson({ b: 1, a: { d: [2, { y: 1, x: 2 }], c: undefined } })).toBe('{"a":{"d":[2,{"x":2,"y":1}]},"b":1}');
@@ -166,22 +162,6 @@ test("a field the caller may not write is never sent", () => {
   });
 });
 
-test("rich text compares and sends through the hook", () => {
-  const fields: Field[] = [
-    { name: "body", type: "richText" },
-    { name: "seo", type: "group", fields: [{ name: "intro", type: "richText" }] },
-  ];
-  const stored = { type: "doc", content: [{ type: "paragraph" }] };
-  const rewritten = { type: "doc", content: [{ type: "paragraph" }, { type: "paragraph" }] };
-  const seen: string[] = [];
-  // As the rich text step will: the stored value until the user changes it.
-  hooks.richTextValue = (path, v) => (seen.push(path), path === "body" ? stored : v);
-  expect(buildPatch(fields, { body: stored, seo: { intro: stored } }, { body: rewritten, seo: { intro: rewritten } })).toStrictEqual({
-    seo: { intro: rewritten },
-  });
-  expect(seen).toStrictEqual(["body", "seo.intro"]);
-});
-
 test("a field in a row the caller may not write is left out of each row, at any depth", () => {
   const fields: Field[] = [
     {
@@ -221,4 +201,25 @@ test("an upload's server-set built-ins are never sent, as the schema list marks 
     expect(sent).not.toContain(k);
   // What the caller may set still goes.
   expect(sent).toContain("focalX");
+});
+
+test("a field in a rich text node the caller may not write is left out of each node, at any depth", () => {
+  const body: Field = {
+    name: "body",
+    type: "richText",
+    blocks: [{ slug: "note", fields: [{ name: "label", type: "text" }, { name: "tone", type: "text" }] }],
+    upload: { collections: { media: { fields: [{ name: "caption", type: "text" }, { name: "credit", type: "text" }] } } },
+  };
+  const doc = (...content: unknown[]) => ({ type: "doc", content });
+  const now = doc(
+    { type: "block", attrs: { blockType: "note", fields: { label: "Hi", tone: "calm" } } },
+    { type: "bulletList", content: [{ type: "listItem", content: [{ type: "upload", attrs: { relationTo: "media", value: "m1", fields: { caption: "c", credit: "x" } } }] }] },
+  );
+  const may = (p: string) => p !== "body.tone" && p !== "body.credit";
+  expect(buildPatch([body], { body: doc({ type: "paragraph" }) }, { body: now }, may)).toEqual({
+    body: doc(
+      { type: "block", attrs: { blockType: "note", fields: { label: "Hi" } } },
+      { type: "bulletList", content: [{ type: "listItem", content: [{ type: "upload", attrs: { relationTo: "media", value: "m1", fields: { caption: "c" } } }] }] },
+    ),
+  });
 });

@@ -1,0 +1,270 @@
+{
+  "name": "code with other marks",
+  "stored": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "x",
+            "marks": [
+              {
+                "type": "code"
+              },
+              {
+                "type": "bold"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": "2",
+            "marks": [
+              {
+                "type": "code"
+              },
+              {
+                "type": "superscript"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " and "
+          },
+          {
+            "type": "text",
+            "text": "y",
+            "marks": [
+              {
+                "type": "italic"
+              },
+              {
+                "type": "code"
+              },
+              {
+                "type": "subscript"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "editorOutput": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "x",
+            "marks": [
+              {
+                "type": "bold"
+              },
+              {
+                "type": "code"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": "2",
+            "marks": [
+              {
+                "type": "code"
+              },
+              {
+                "type": "superscript"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " and "
+          },
+          {
+            "type": "text",
+            "text": "y",
+            "marks": [
+              {
+                "type": "italic"
+              },
+              {
+                "type": "code"
+              },
+              {
+                "type": "subscript"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "canonical": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "x",
+            "marks": [
+              {
+                "type": "bold"
+              },
+              {
+                "type": "code"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": "2",
+            "marks": [
+              {
+                "type": "superscript"
+              },
+              {
+                "type": "code"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " and "
+          },
+          {
+            "type": "text",
+            "text": "y",
+            "marks": [
+              {
+                "type": "subscript"
+              },
+              {
+                "type": "italic"
+              },
+              {
+                "type": "code"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "edited": {
+    "output": {
+      "type": "doc",
+      "content": [
+        {
+          "type": "paragraph",
+          "content": [
+            {
+              "type": "text",
+              "text": "x",
+              "marks": [
+                {
+                  "type": "bold"
+                },
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "2",
+              "marks": [
+                {
+                  "type": "code"
+                },
+                {
+                  "type": "superscript"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " and "
+            },
+            {
+              "type": "text",
+              "text": "y",
+              "marks": [
+                {
+                  "type": "italic"
+                },
+                {
+                  "type": "code"
+                },
+                {
+                  "type": "subscript"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "type": "doc",
+      "content": [
+        {
+          "type": "paragraph",
+          "content": [
+            {
+              "type": "text",
+              "text": "x",
+              "marks": [
+                {
+                  "type": "bold"
+                },
+                {
+                  "type": "code"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "2",
+              "marks": [
+                {
+                  "type": "code"
+                },
+                {
+                  "type": "superscript"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": " and "
+            },
+            {
+              "type": "text",
+              "text": "y",
+              "marks": [
+                {
+                  "type": "italic"
+                },
+                {
+                  "type": "code"
+                },
+                {
+                  "type": "subscript"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -110,9 +110,9 @@ test.each(SCALAR_KINDS)("$type renders label, description, (required), placehold
   expect(ids.map((id) => document.getElementById(id)?.textContent)).toContain("Thing is required");
 });
 
-test("admin.hidden isn't rendered, and kinds a later step edits have no editor yet", () => {
+test("admin.hidden isn't rendered, and a kind nothing edits has no editor", () => {
   expect(editorFor({ name: "f", type: "text", admin: { hidden: true } })).toBeUndefined();
-  expect(editorFor({ name: "f", type: "richText" })).toBeUndefined();
+  expect(editorFor({ name: "f", type: "nothingEditsThis" })).toBeUndefined();
   expect(registry.text).toBe(Text);
 });
 

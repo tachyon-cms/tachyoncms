@@ -15,6 +15,16 @@
     close: "M6 6l12 12M18 6L6 18",
     plus: "M12 5v14M5 12h14",
     grip: "M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01",
+    // The rich text toolbar's (D17).
+    code: "M9 7l-5 5 5 5M15 7l5 5-5 5",
+    bulletList: "M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01",
+    orderedList: "M10 6h10M10 12h10M10 18h10M4 4.5l1.5-1V9M3.5 14.5a1.5 1.5 0 1 1 2.5 1.2L3.5 19h3",
+    taskList: "M11 6h9M11 12h9M11 18h9M3.5 6l1.5 1.5 3-3M4 11h4v4H4z",
+    quote: "M5 7h5v5H5zM10 12c0 3.5-2 5-5 6M14 7h5v5h-5zM19 12c0 3.5-2 5-5 6",
+    codeBlock: "M3 4h18v16H3zM10 10l-2 2 2 2M14 10l2 2-2 2",
+    rule: "M3 12h18M7 7h10M7 17h10",
+    link: "M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1",
+    table: "M3 5h18v14H3zM3 10h18M3 15h18M9 5v14M15 5v14",
   };
   export type IconName = keyof typeof paths;
 </script>

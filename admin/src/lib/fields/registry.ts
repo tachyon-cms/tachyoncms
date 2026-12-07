@@ -15,6 +15,7 @@ import Point from "./Point.svelte";
 import { adminOf, type FieldProps } from "./props.ts";
 import Radio from "./Radio.svelte";
 import Relationship from "./Relationship.svelte";
+import RichText from "./RichText.svelte";
 import Row from "./Row.svelte";
 import Select from "./Select.svelte";
 import Slug from "./Slug.svelte";
@@ -49,6 +50,7 @@ export const registry: Record<string, Component<FieldProps>> = {
   array: ArrayField,
   blocks: Blocks,
   relationship: Relationship,
+  richText: RichText,
   upload: Relationship,
   join: Join,
 };
