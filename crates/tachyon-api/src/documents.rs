@@ -693,7 +693,8 @@ pub(crate) async fn may_change(
             .is_empty()
         {
             return Err(match (own, &guard) {
-                (Some(_), None) => DbError::NotOwner,
+                // With ownership-only access, the guard is just the read filter already checked by write_guard.
+                (Some(_), _) => DbError::NotOwner,
                 _ => DbError::Forbidden,
             }
             .into());
