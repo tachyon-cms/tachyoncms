@@ -115,10 +115,10 @@ function uploadFields(field: Field, relationTo: unknown): Field[] | undefined {
 
 /** Every node of a rich text value with its links turned into what a write takes, and its block
  * and upload nodes' fields walked like a document's. */
-function richText(field: Field, node: unknown, cache: LinkCache): unknown {
+export function richTextToWritable(field: Field, node: unknown, cache: LinkCache): unknown {
   if (!isObj(node)) return node;
   const out = { ...node };
-  if (Array.isArray(node.content)) out.content = node.content.map((n) => richText(field, n, cache));
+  if (Array.isArray(node.content)) out.content = node.content.map((n) => richTextToWritable(field, n, cache));
   if (Array.isArray(node.marks))
     out.marks = node.marks.map((m) =>
       isObj(m) && m.type === "link" && isObj(m.attrs) && "doc" in m.attrs
@@ -156,7 +156,7 @@ function writable(field: Field, value: unknown, cache: LinkCache): unknown {
         return fields && isObj(row) ? walk(fields, row, cache) : row;
       });
     case "richText":
-      return richText(field, value, cache);
+      return richTextToWritable(field, value, cache);
     default:
       return value;
   }

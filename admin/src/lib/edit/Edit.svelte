@@ -28,7 +28,7 @@
     unpublish,
     type Unsaved,
   } from "#lib/edit/save.ts";
-  import { type Button, type Diff, legacyStatus, publishState, type Schedule, zonedTime } from "#lib/edit/state.ts";
+  import { accessPath, type Button, type Diff, legacyStatus, publishState, type Schedule, zonedTime } from "#lib/edit/state.ts";
   import { browserZone } from "#lib/fields/dates.ts";
   import { failuresOf } from "#lib/fields/invalid.svelte.ts";
   import Fields from "#lib/fields/Fields.svelte";
@@ -198,7 +198,7 @@
   const fields = $derived(form ? prune(schema?.fields ?? [], shown) : []);
   const columns = $derived(splitSidebar(fields));
   // Access answers name a field in a list's rows without the row's index (`items.label`).
-  const answer = (path: string) => access?.fields?.[path.replace(/\.\d+(?=\.|$)/g, "")];
+  const answer = (path: string) => access?.fields?.[accessPath(path)];
   const readOnly = (f: Field, path: string) =>
     answer(path)?.[action] !== true || !!adminOf(f).readOnly || !!f.virtual || (mode === "edit" && access?.update !== true);
   const fieldState = (f: Field, path: string): FieldState => ({

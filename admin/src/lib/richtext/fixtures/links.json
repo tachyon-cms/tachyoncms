@@ -1,0 +1,483 @@
+{
+  "name": "links",
+  "stored": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "web",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "https://example.com/a?b=c#d"
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "text": "new tab",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "http://example.com",
+                  "newTab": true
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "text": "mail",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "mailto:ann@example.com",
+                  "newTab": false
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "text": "phone",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "tel:+441234567890",
+                  "newTab": null
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "text": "about",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "/about"
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "text": "top",
+            "marks": [
+              {
+                "type": "bold"
+              },
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "#top"
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "text": "a post",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "doc": {
+                    "relationTo": "posts",
+                    "value": "0199d5c4-0000-7000-8000-0000000000a1"
+                  },
+                  "newTab": true
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "editorOutput": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "https://example.com/a?b=c#d",
+                  "doc": null,
+                  "newTab": false
+                }
+              }
+            ],
+            "text": "web"
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "http://example.com",
+                  "doc": null,
+                  "newTab": true
+                }
+              }
+            ],
+            "text": "new tab"
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "mailto:ann@example.com",
+                  "doc": null,
+                  "newTab": false
+                }
+              }
+            ],
+            "text": "mail"
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "tel:+441234567890",
+                  "doc": null,
+                  "newTab": null
+                }
+              }
+            ],
+            "text": "phone"
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "/about",
+                  "doc": null,
+                  "newTab": false
+                }
+              }
+            ],
+            "text": "about"
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "#top",
+                  "doc": null,
+                  "newTab": false
+                }
+              },
+              {
+                "type": "bold"
+              }
+            ],
+            "text": "top"
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": null,
+                  "doc": {
+                    "relationTo": "posts",
+                    "value": "0199d5c4-0000-7000-8000-0000000000a1"
+                  },
+                  "newTab": true
+                }
+              }
+            ],
+            "text": "a post"
+          }
+        ]
+      }
+    ]
+  },
+  "canonical": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "web",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "https://example.com/a?b=c#d"
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "text": "new tab",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "http://example.com",
+                  "newTab": true
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "text": "mail",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "mailto:ann@example.com"
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "text": "phone",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "tel:+441234567890"
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "text": "about",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "/about"
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "text": "top",
+            "marks": [
+              {
+                "type": "bold"
+              },
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "#top"
+                }
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "text",
+            "text": "a post",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "doc": {
+                    "relationTo": "posts",
+                    "value": "0199d5c4-0000-7000-8000-0000000000a1"
+                  },
+                  "newTab": true
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "edited": {
+    "output": {
+      "type": "doc",
+      "content": [
+        {
+          "type": "paragraph",
+          "content": [
+            {
+              "type": "text",
+              "text": "a",
+              "marks": [
+                {
+                  "type": "link",
+                  "attrs": {
+                    "href": "https://example.com",
+                    "doc": null,
+                    "newTab": false,
+                    "target": "_blank",
+                    "rel": "noopener noreferrer nofollow",
+                    "class": null
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "b",
+              "marks": [
+                {
+                  "type": "link",
+                  "attrs": {
+                    "href": null,
+                    "doc": {
+                      "relationTo": "posts",
+                      "value": {
+                        "id": "0199d5c4-0000-7000-8000-0000000000a1",
+                        "title": "Hello"
+                      }
+                    },
+                    "newTab": true
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "type": "doc",
+      "content": [
+        {
+          "type": "paragraph",
+          "content": [
+            {
+              "type": "text",
+              "text": "a",
+              "marks": [
+                {
+                  "type": "link",
+                  "attrs": {
+                    "href": "https://example.com",
+                    "newTab": false
+                  }
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "text": "b",
+              "marks": [
+                {
+                  "type": "link",
+                  "attrs": {
+                    "doc": {
+                      "relationTo": "posts",
+                      "value": "0199d5c4-0000-7000-8000-0000000000a1"
+                    },
+                    "newTab": true
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

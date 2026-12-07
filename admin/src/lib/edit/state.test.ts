@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Schema } from "#lib/session.svelte.ts";
-import { buttons, publishState, type Button, type PublishState } from "./state.ts";
+import { accessPath, buttons, publishState, type Button, type PublishState } from "./state.ts";
 
 const schema: Schema = { slug: "posts", versions: { drafts: true }, fields: [{ name: "title", type: "text" }] } as Schema;
 const legacy: Schema = { ...schema, fields: [...schema.fields, { name: "status", type: "select", options: ["a"] }] } as Schema;
@@ -49,4 +49,12 @@ test("a scheduled republish of a published document keeps Unpublish", () => {
   expect(buttons("scheduled", { publish: true, live: true })).toEqual(["saveDraft", "unpublish", "publishNow"]);
   expect(buttons("scheduled", { publish: true, live: true, future: true })).toEqual(["saveDraft", "unpublish", "schedule"]);
   expect(buttons("scheduled", { publish: false, live: true })).toEqual(["saveDraft"]);
+});
+
+test("a field's access is answered by its path without row indices, a rich text node's by its field's", () => {
+  expect(accessPath("title")).toBe("title");
+  expect(accessPath("links.2.label")).toBe("links.label");
+  expect(accessPath("body.content.3.attrs.fields.caption")).toBe("body.caption");
+  expect(accessPath("body.content.1.content.0.attrs.fields.items.2.text")).toBe("body.items.text");
+  expect(accessPath("rows.0.text.content.2.attrs.fields.label")).toBe("rows.text.label");
 });

@@ -1,0 +1,37 @@
+{
+  "name": "empty content",
+  "stored": {
+    "type": "doc",
+    "content": []
+  },
+  "editorOutput": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph"
+      }
+    ]
+  },
+  "canonical": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph"
+      }
+    ]
+  },
+  "edited": {
+    "output": {
+      "type": "doc",
+      "content": []
+    },
+    "expected": {
+      "type": "doc",
+      "content": [
+        {
+          "type": "paragraph"
+        }
+      ]
+    }
+  }
+}

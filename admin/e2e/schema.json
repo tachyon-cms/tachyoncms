@@ -310,5 +310,36 @@
       { "name": "name", "type": "text", "required": true },
       { "name": "reviews", "type": "join", "collection": "reviews", "on": "topic", "defaultLimit": 2 }
     ]
+  },
+  {
+    "slug": "stories",
+    "labels": { "singular": "Story", "plural": "Stories" },
+    "admin": { "useAsTitle": "title", "group": "Tests" },
+    "versions": { "drafts": { "autosave": { "interval": 2000 } } },
+    "fields": [
+      { "name": "title", "type": "text", "required": true },
+      {
+        "name": "body",
+        "type": "richText",
+        "relationTo": ["articles", "library"],
+        "upload": { "collections": { "library": { "fields": [{ "name": "caption", "type": "text", "maxLength": 20 }] } } },
+        "blocks": [
+          {
+            "slug": "note",
+            "labels": { "singular": "Note", "plural": "Notes" },
+            "fields": [
+              { "name": "label", "type": "text", "maxLength": 10 },
+              { "name": "tone", "type": "text", "default": "calm", "access": { "create": false } }
+            ]
+          }
+        ]
+      },
+      { "name": "plain", "type": "richText", "features": ["bold", "italic"] },
+      {
+        "name": "sections",
+        "type": "blocks",
+        "blocks": [{ "slug": "prose", "labels": { "singular": "Prose", "plural": "Prose" }, "fields": [{ "name": "text", "type": "richText" }] }]
+      }
+    ]
   }
 ]
