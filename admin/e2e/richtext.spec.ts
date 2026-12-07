@@ -177,11 +177,19 @@ test.describe("rich text", { tag: "@cross" }, () => {
     await bar.getByRole("button", { name: "File from Library" }).click();
     const library = page.getByRole("dialog", { name: "Choose from library" });
     await library.getByRole("button", { name: new RegExp(file.filename) }).click();
-    await body.getByRole("textbox", { name: "Caption" }).fill("A caption");
+    // The node's view mounts after the pick lands: typing before then goes to the text below.
+    const caption = body.getByRole("textbox", { name: "Caption" });
+    await expect(caption).toBeVisible();
+    await caption.click();
+    await caption.fill("A caption");
+    await expect(caption).toHaveValue("A caption");
 
     await bar.getByRole("button", { name: "Insert", exact: true }).click();
     await bar.getByRole("button", { name: "Note" }).click();
-    await body.getByRole("textbox", { name: "Label" }).fill("Hi");
+    const label = body.getByRole("textbox", { name: "Label" });
+    await expect(label).toBeVisible();
+    await label.click();
+    await label.fill("Hi");
     await expectAccessible(page);
 
     const linked = { type: "link", attrs: { doc: { relationTo: "articles", value: article.id } } };
@@ -203,7 +211,6 @@ test.describe("rich text", { tag: "@cross" }, () => {
       .toEqual(want);
 
     // A server error on a node's field shows on that field, in the node.
-    const label = body.getByRole("textbox", { name: "Label" });
     await label.fill("Far too long");
     await page.getByRole("group", { name: "Publish", exact: true }).getByRole("button", { name: "Save draft" }).click();
     await expect(label).toHaveAttribute("aria-invalid", "true");

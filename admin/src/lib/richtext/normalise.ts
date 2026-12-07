@@ -122,7 +122,7 @@ export function normalise(json: JSONContent, field: Field = { type: "richText" }
 /** `doc` without the empty paragraph the editor keeps after a last block that isn't one (a
  * list, table, rule or embed), so the caret has somewhere to go: it's the editor's, not the
  * text's, and storing it would draw an empty paragraph and keep an undone edit dirty. */
-function untrailed(doc: JSONContent): JSONContent {
+export function untrailed(doc: JSONContent): JSONContent {
   const c = doc.content ?? [];
   const last = c.at(-1);
   const empty = last?.type === "paragraph" && !last.content?.length;

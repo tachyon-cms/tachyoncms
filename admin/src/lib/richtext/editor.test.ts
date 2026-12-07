@@ -456,3 +456,15 @@ test("a final empty paragraph after a list isn't stored, and an edit undone is c
   editor.commands.undo();
   expect(buildPatch([{ ...body, name: "f" }], { f: stored }, { f: r.emitted() })).toEqual({});
 });
+
+test("a stored doc ending in a list and an empty paragraph is clean again after an edit is undone", async () => {
+  const stored: JSONContent = { type: "doc", content: [{ type: "bulletList", content: [{ type: "listItem", content: [para("a")] }] }, { type: "paragraph" }] };
+  const r = renderField("richText", body, structuredClone(stored));
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  await fireEvent.focus(box);
+  const editor = (box as HTMLElement & { editor?: Editor }).editor!;
+  editor.commands.insertContentAt(3, "b");
+  expect(buildPatch([{ ...body, name: "f" }], { f: stored }, { f: r.emitted() })).not.toEqual({});
+  editor.commands.undo();
+  expect(buildPatch([{ ...body, name: "f" }], { f: stored }, { f: r.emitted() })).toEqual({});
+});

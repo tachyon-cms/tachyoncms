@@ -4,7 +4,7 @@
   import { t } from "#lib/i18n/t.ts";
   import { fieldLabel } from "#lib/schema/labels.ts";
   import type { Editor } from "#lib/richtext/editor.ts";
-  import { canonical, disallowed, normalise, plainText, refusedHrefs, type StoredDoc } from "#lib/richtext/normalise.ts";
+  import { canonical, disallowed, normalise, plainText, refusedHrefs, type StoredDoc, untrailed } from "#lib/richtext/normalise.ts";
   import BlockView from "#lib/richtext/nodes/BlockView.svelte";
   import RelationshipView from "#lib/richtext/nodes/RelationshipView.svelte";
   import UploadView from "#lib/richtext/nodes/UploadView.svelte";
@@ -30,6 +30,14 @@
   // The canonical form of what the editor holds, to tell a new value from outside.
   let holds = "";
   const key = (v: unknown) => canonicalJson(typeof v === "object" && v !== null ? canonical(v as StoredDoc) : v);
+  // The value as last loaded, and its canonical form as the editor's output would read: an
+  // edit that comes back to it (an undo) gives back these very bytes, so the field is clean.
+  let loaded: unknown;
+  let loadedKey = "";
+  const remember = (v: unknown) => {
+    loaded = v;
+    loadedKey = typeof v === "object" && v !== null ? canonicalJson(canonical(untrailed(v as StoredDoc))) : "";
+  };
 
   const label: Record<string, () => string> = {
     bold: () => t("richtext.feature.bold"),
@@ -162,6 +170,7 @@
         arm = kit.arm;
         const stored = value;
         holds = key(stored);
+        remember(stored);
         const e = await kit.createEditor(host, {
           value: stored,
           features,
@@ -177,8 +186,10 @@
               return;
             }
             unsaveable = "";
-            holds = canonicalJson(next);
-            value = next;
+            const back = canonicalJson(next) === loadedKey;
+            // As `key` reads it, so the stored bytes given back aren't taken for a load from outside.
+            holds = back ? key(loaded) : canonicalJson(next);
+            value = back ? loaded : next;
             form.edited?.(path);
           },
           onContentError: () => (phase = "broken"),
@@ -226,6 +237,7 @@
     const e = editor;
     if (!e || !load || k === holds) return;
     holds = k;
+    remember(untrack(() => value));
     // What the editor held is gone, and with it what couldn't be saved of it.
     unsaveable = "";
     try {
