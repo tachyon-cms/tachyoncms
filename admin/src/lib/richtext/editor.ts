@@ -116,11 +116,14 @@ const blockShortcuts = (allowed: (f: string) => boolean) =>
 /** `html` without `<style>`, `<script>` or `<link>` tags. Repeated until nothing changes, so a
  * tag split around another (`<scr<script></script>ipt>`) can't come back together. */
 export function stripStyles(html: string): string {
-  for (;;) {
-    const next = html.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "").replace(/<(style|script|link)\b[^>]*>/gi, "");
-    if (next === html) return html;
-    html = next;
-  }
+  // A whole pair where one closes, else the lone opening tag, so no text outside them is lost.
+  const tags = /<(style|script)\b[^>]*>[\s\S]*?<\/\1\s*>|<(?:style|script|link)\b[^>]*>/gi;
+  let before: string;
+  do {
+    before = html;
+    html = html.replace(tags, "");
+  } while (html !== before);
+  return html;
 }
 
 /** A TipTap editor in `el` holding `value` (D17). Its first `docChanged` transaction that the
