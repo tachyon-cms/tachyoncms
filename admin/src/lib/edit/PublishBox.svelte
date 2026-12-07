@@ -139,7 +139,15 @@
   async function act(b: Button) {
     if (!drafts) return;
     if (b !== "schedule") {
-      if ((await drafts.onpublish(editing ? pickUnpublish : null)) === true) close();
+      if ((await drafts.onpublish(editing ? pickUnpublish : null)) !== true) return;
+      close();
+      // Publish becomes Update, disabled until the next change, and a disabled button drops
+      // focus to the page; the status line says what happened. A new document opens its own
+      // screen, which takes focus itself.
+      if (mode === "edit") {
+        await tick();
+        statusEl?.focus();
+      }
       return;
     }
     if ((await drafts.onschedule(pickPublish, pickUnpublish)) === true) await closed();

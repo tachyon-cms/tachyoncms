@@ -228,3 +228,13 @@ test("a stored time that has passed says why Schedule waits, as the picker opens
   await fireEvent.click(screen.getByRole("button", { name: "Edit publish time" }));
   expect(screen.getByText("Publish on must be in the future")).toBeTruthy();
 });
+
+test("after Publish on a saved draft, focus goes to the status line, not the page", async () => {
+  const { rerender } = render(PublishBox, { props: drafted("draft", true, { onpublish: async () => true }) });
+  const publish = screen.getByRole("button", { name: "Publish" });
+  publish.focus();
+  await fireEvent.click(publish);
+  // The parent then marks it published with nothing to update: the same button, now disabled.
+  await rerender({ ...drafted("published", true, { onpublish: async () => true }), disabled: true });
+  await waitFor(() => expect(document.activeElement).toBe(statusP()));
+});
