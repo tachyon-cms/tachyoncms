@@ -180,3 +180,47 @@ test("create: the file input is described by the panel's errors", () => {
   expect(ids.map((id) => document.getElementById(id)?.textContent).join(" ")).toContain("Choose a file to upload");
   expect(input.getAttribute("aria-invalid")).toBe("true");
 });
+
+test("Edit image is offered for an image the server sizes, with crop or focal point on", () => {
+  const edit = { onreplace: vi.fn(), onedit: vi.fn() };
+  const offered = () => !!screen.queryByRole("button", { name: "Edit image" });
+  render(FilePanel, { schema: schemaOf({ crop: true, focalPoint: true }), doc: stored, mode: "edit", readOnly: false, ...edit });
+  expect(offered()).toBe(true);
+  cleanup();
+  // The server's default for both is on.
+  render(FilePanel, { schema: schemaOf(), doc: stored, mode: "edit", readOnly: false, ...edit });
+  expect(offered()).toBe(true);
+  cleanup();
+  render(FilePanel, { schema: schemaOf({ crop: false, focalPoint: false }), doc: stored, mode: "edit", readOnly: false, ...edit });
+  expect(offered()).toBe(false);
+  cleanup();
+  // An SVG is an image the server can't cut or size.
+  const svg = { ...stored, filename: "logo.svg", mimeType: "image/svg+xml", url: "/api/pics/file/logo.svg", sizes: {} };
+  render(FilePanel, { schema: schemaOf(), doc: svg, mode: "edit", readOnly: false, ...edit });
+  expect(offered()).toBe(false);
+  cleanup();
+  const pdf = { ...stored, filename: "menu.pdf", mimeType: "application/pdf", url: "/api/pics/file/menu.pdf", width: null, height: null, sizes: {} };
+  render(FilePanel, { schema: schemaOf(), doc: pdf, mode: "edit", readOnly: false, ...edit });
+  expect(offered()).toBe(false);
+  cleanup();
+  render(FilePanel, { schema: schemaOf(), doc: stored, mode: "edit", readOnly: true, ...edit });
+  expect(offered()).toBe(false);
+});
+
+test("Edit image opens the dialog; a save closes it and says so", async () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+  const onedit = vi.fn(async () => true);
+  render(FilePanel, { schema: schemaOf(), doc: { ...stored, focalX: 50, focalY: 50 }, mode: "edit", readOnly: false, onreplace: vi.fn(), onedit });
+  await fireEvent.click(screen.getByRole("button", { name: "Edit image" }));
+  const dialog = screen.getByRole("dialog", { name: "Edit image" });
+  await fireEvent.keyDown(screen.getByRole("slider", { name: "Focal point" }), { key: "ArrowRight" });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(onedit).toHaveBeenCalledWith({ focalPoint: { x: 51, y: 50 } }, expect.anything());
+  expect((await screen.findByRole("status")).textContent).toContain("Image saved.");
+  expect(dialog.isConnected).toBe(false);
+});
