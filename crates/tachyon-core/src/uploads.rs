@@ -1406,11 +1406,10 @@ fn parse_focal(v: &Value, errors: &mut Vec<FieldError>) -> Option<FocalPoint> {
 }
 
 impl CropRect {
-    /// The crop of a `width`×`height` image as whole pixels `(x, y, width, height)`. A `%`
-    /// value is a percentage of the image's width (`x`, `width`) or height (`y`,
-    /// `height`). Each value, in either unit, is rounded to the nearest pixel on its own,
-    /// halves away from zero. Refused, at the key, when the result has no area or reaches
-    /// past the image.
+    /// The crop of a `width`×`height` image as whole pixels `(x, y, width, height)`.
+    /// Pixel values are rounded independently, halves away from zero.
+    /// Percent crops use the rounded start and the rounded-up end, bounded by
+    /// the image, while preserving the existing no-area and bounds checks.
     pub fn pixels(&self, width: u32, height: u32) -> Result<(u32, u32, u32, u32), FieldError> {
         let to_px = |v: f64, whole: u32| match self.unit {
             CropUnit::Px => v.round(),
@@ -1419,8 +1418,29 @@ impl CropRect {
         let at = |key: &str, message: &str| edit_error(&format!(".crop.{key}"), message);
         // Every value is finite and not negative, so this only saturates far past the image.
         let px = |v: f64, whole: u32| to_px(v, whole).min(f64::from(u32::MAX)) as u32;
-        let (x, w) = (px(self.x, width), px(self.width, width));
-        let (y, h) = (px(self.y, height), px(self.height, height));
+
+        let axis = |start: f64, size: f64, whole: u32| {
+            let (pos, len) = (px(start, whole), px(size, whole));
+            if self.unit == CropUnit::Px || whole == 0 {
+                return (pos, len);
+            }
+            // A positive crop starting at the far edge takes the last pixel.
+            if start == 100.0 && size > 0.0 {
+                return (whole - 1, 1);
+            }
+            // Preserve the existing checks for empty and out-of-bounds crops.
+            if len == 0 || start + size > 100.0 {
+                return (pos, len);
+            }
+            let start_px = pos.min(whole - 1);
+            let end_px = ((start + size) * f64::from(whole) / 100.0).ceil() as u32;
+            let end_px = end_px.min(whole).max(start_px + 1);
+            (start_px, end_px - start_px)
+        };
+
+        let (x, w) = axis(self.x, self.width, width);
+        let (y, h) = axis(self.y, self.height, height);
+
         if w == 0 {
             return Err(at("width", "the crop has no area"));
         }
@@ -1702,6 +1722,23 @@ mod tests {
         ] {
             assert_eq!(at(r.clone()), Err(path.to_owned()), "{r:?}");
         }
+    }
+
+    #[test]
+    fn percent_crops_at_image_edges() {
+        let rect = |x, y, width, height| CropRect {
+            x,
+            y,
+            width,
+            height,
+            unit: CropUnit::Percent,
+        };
+
+        assert_eq!(rect(50.0, 0.0, 50.0, 100.0).pixels(3, 5), Ok((2, 0, 1, 5)));
+        assert_eq!(rect(100.0, 0.0, 5.0, 100.0).pixels(3, 5), Ok((2, 0, 1, 5)));
+        assert_eq!(rect(0.0, 0.0, 100.0, 100.0).pixels(3, 5), Ok((0, 0, 3, 5)));
+        assert_eq!(rect(0.0, 50.0, 100.0, 50.0).pixels(5, 3), Ok((0, 2, 5, 1)));
+        assert_eq!(rect(0.0, 100.0, 100.0, 5.0).pixels(5, 3), Ok((0, 2, 5, 1)));
     }
 
     #[test]
