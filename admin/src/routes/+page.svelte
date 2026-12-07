@@ -9,26 +9,36 @@
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, session, type Problem, type Schema } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
+  import Starter from "#lib/setup/Starter.svelte";
+  import { ownsNothing } from "#lib/setup/starter.ts";
 
   type Doc = { id: string; updatedAt: string } & Record<string, unknown>;
   type Recent = { href: ResolvedPathname; title: string; type: string; updatedAt: string };
 
   // Only the first 8 sidebar collections the user can read, so a large install doesn't send
   // dozens of requests; the sidebar reaches the rest (D10).
-  const shown = navItems(session.schemas, session.access)
-    .map((item) => session.schemas.find((e) => listHref(e.schema.slug) === item.href)?.schema)
-    .filter((s): s is Schema => !!s && can(s.slug, "read"))
-    .slice(0, 8);
+  // Derived, so the panels fill in once the Blog starter has made its collections.
+  const shown = $derived(
+    navItems(session.schemas, session.access)
+      .map((item) => session.schemas.find((e) => listHref(e.schema.slug) === item.href)?.schema)
+      .filter((s): s is Schema => !!s && can(s.slug, "read"))
+      .slice(0, 8),
+  );
 
   // The install hint is for an install with no collections of its own, not for a user who can
   // read none of them.
-  const noCollections = !session.schemas.some((e) => !e.builtin && (e.schema.kind ?? "collection") === "collection");
+  const noCollections = $derived(!session.schemas.some((e) => !e.builtin && (e.schema.kind ?? "collection") === "collection"));
+  // The starter is offered only to who may change schemas (an Admin), on an install with
+  // nothing of its own.
+  const offerStarter = $derived(!!session.access?.schemas && ownsNothing(session.schemas));
+  let applying = $state(false);
+  let attempt = $state(0);
   const number = new Intl.NumberFormat("en");
   let counts = $state<Record<string, number>>({});
   let recent = $state<Recent[]>();
   let error = $state<Problem>();
   // The empty-install text holds a command in backticks, shown as code.
-  const empty = t("dashboard.empty").split("`");
+  const empty = $derived((offerStarter || applying ? t("dashboard.emptyAdmin") : t("dashboard.empty")).split("`"));
 
   // A changed content model has its own banner, with the reload that fixes it.
   const fail = (e: unknown) => {
@@ -56,7 +66,7 @@
     }));
   }
 
-  onMount(() => {
+  function load() {
     for (const s of shown) {
       request<{ totalDocs: number }>("GET", `/api/${s.slug}`, { query: { limit: 1, count: true, select: { id: true } } })
         .then((r) => (counts[s.slug] = r.totalDocs))
@@ -64,7 +74,9 @@
     }
     void Promise.all(shown.map((s) => latest(s).catch((e) => (fail(e), []))))
       .then((lists) => (recent = lists.flat().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 10)));
-  });
+  }
+
+  onMount(load);
 </script>
 
 <svelte:head>
@@ -74,8 +86,23 @@
 <main>
   <h1>{t("dashboard.heading")}</h1>
   {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
+  {#if applying}
+    <!-- Kept up after it ends, so what was skipped or what failed stays on screen. -->
+    <div class="starter">
+      {#key attempt}
+        <Starter onended={() => !noCollections && load()}>
+          {#snippet children(r)}
+            {#if r.error}<button type="button" onclick={() => attempt++}>{t("errors.retry")}</button>{/if}
+          {/snippet}
+        </Starter>
+      {/key}
+    </div>
+  {/if}
   {#if noCollections}
     <p>{#each empty as part, i (i)}{#if i % 2}<code>{part}</code>{:else}{part}{/if}{/each}</p>
+    {#if offerStarter && !applying}
+      <button class="primary" type="button" onclick={() => (applying = true)}>{t("dashboard.starter")}</button>
+    {/if}
   {:else}
     <div class="panels">
       <!-- aria-label, not aria-labelledby: Firefox's content process crashed when axe read a
@@ -129,6 +156,10 @@
   h1 {
     margin: 0 0 1rem;
     font-size: 1.5rem;
+  }
+  .starter {
+    max-width: 30rem;
+    margin-bottom: 1rem;
   }
   .panels {
     display: grid;

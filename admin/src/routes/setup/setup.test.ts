@@ -111,3 +111,73 @@ test("insecure context shows the https message, not the form", () => {
   expect(screen.getByRole("alert").textContent).toContain("Signing in needs https or localhost.");
   expect(screen.queryByLabelText("Password")).toBeNull();
 });
+
+/** Setup, sign-in and a session whose install has no collections of its own, as an Admin. */
+function freshInstall() {
+  fetchMock
+    .mockResolvedValueOnce(answer(201, { id: "u1" }))
+    .mockResolvedValueOnce(answer(200, { user: { id: "u1" } }))
+    .mockResolvedValueOnce(answer(200, { id: "u1", email: "ann@example.com", role: "admin" }))
+    .mockResolvedValueOnce(answer(200, { collections: {}, globals: {}, schemas: true, users: true }))
+    .mockResolvedValueOnce(
+      answer(200, { docs: [{ id: "c1", schemaVersion: 1, builtin: true, dataOnly: [], schema: { slug: "users", fields: [] } }] }),
+    );
+}
+
+test("an Admin on an install with nothing of its own gets step 2; Nothing ends on the dashboard", async () => {
+  freshInstall();
+  render(Page);
+  await fill();
+  await vi.waitFor(() => expect(screen.getByRole("heading", { name: "Start with" })).toBeTruthy());
+  expect(goto).not.toHaveBeenCalled();
+  const blog = screen.getByRole("radio", { name: /^Blog/ }) as HTMLInputElement;
+  expect(blog.checked).toBe(true);
+  await fireEvent.click(screen.getByRole("radio", { name: /^Nothing/ }));
+  await fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));
+  await vi.waitFor(() => expect(goto).toHaveBeenCalledWith("/admin/", { replaceState: true }));
+  expect(calls().filter((c) => c === "POST /api/admin/collections")).toEqual([]);
+});
+
+test("Blog applies the starter entry by entry, reports a skipped one, then offers the dashboard", async () => {
+  freshInstall();
+  render(Page);
+  await fill();
+  await vi.waitFor(() => screen.getByRole("heading", { name: "Start with" }));
+  fetchMock.mockImplementation(async (_url, init) => {
+    const slug = init?.body ? JSON.parse(String(init.body)).slug : "";
+    if (init?.method === "POST") return slug === "categories" ? answer(409, { title: "Conflict", detail: "collection `categories` already exists" }) : answer(201, {});
+    return answer(200, String(_url).includes("/access") ? { collections: {}, globals: {}, schemas: true } : { id: "u1", docs: [] });
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));
+  const progress = await screen.findByRole("list", { name: "Blog starter progress" });
+  await vi.waitFor(() => expect(progress.textContent).toContain("Posts"));
+  await vi.waitFor(() => expect(screen.getByText("Categories already existed, so it was left as it was.")).toBeTruthy());
+  expect(progress.textContent).toMatch(/Categories\s*Already there, skipped/);
+  expect(progress.textContent).toMatch(/Posts\s*Added/);
+  expect(calls().filter((c) => c === "POST /api/admin/collections")).toHaveLength(5);
+  await fireEvent.click(screen.getByRole("button", { name: "Go to the dashboard" }));
+  expect(goto).toHaveBeenCalledWith("/admin/", { replaceState: true });
+});
+
+test("an error stops the starter and says where, with what was made kept", async () => {
+  freshInstall();
+  render(Page);
+  await fill();
+  await vi.waitFor(() => screen.getByRole("heading", { name: "Start with" }));
+  fetchMock.mockImplementation(async (_url, init) => {
+    const slug = init?.body ? JSON.parse(String(init.body)).slug : "";
+    if (init?.method === "POST")
+      return slug === "pages"
+        ? answer(422, { title: "Validation failed", errors: [{ path: "slug", message: "is taken by a block" }] })
+        : answer(201, {});
+    return answer(200, String(_url).includes("/access") ? { collections: {}, globals: {}, schemas: true } : { id: "u1", docs: [] });
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));
+  await vi.waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Pages couldn't be added: slug: is taken by a block"));
+  const progress = screen.getByRole("list", { name: "Blog starter progress" });
+  expect(progress.textContent).toMatch(/Media\s*Added/);
+  expect(progress.textContent).toMatch(/Pages\s*Couldn't be added/);
+  expect(progress.textContent).toMatch(/Posts\s*Not added/);
+  expect(calls().filter((c) => c === "POST /api/admin/collections")).toHaveLength(3);
+  expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+});

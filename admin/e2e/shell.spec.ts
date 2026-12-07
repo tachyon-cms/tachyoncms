@@ -1,5 +1,19 @@
 import type { Page } from "@playwright/test";
-import { PASSWORD, USERS, accountMenu, expect, expectAccessible, shiftTab, signIn, test } from "./fixtures.ts";
+import { request } from "@playwright/test";
+import {
+  ADMIN,
+  PASSWORD,
+  USERS,
+  accountMenu,
+  apiAs,
+  expect,
+  expectAccessible,
+  newUser,
+  ownInstall,
+  shiftTab,
+  signIn,
+  test,
+} from "./fixtures.ts";
 
 const sidebar = (page: Page) => page.getByRole("navigation", { name: "Main" });
 const glance = (page: Page) => page.getByRole("region", { name: "At a glance" });
@@ -117,5 +131,40 @@ test.describe("the shell", { tag: "@cross" }, () => {
     await page.unrouteAll();
     await banner.getByRole("button", { name: "Reload" }).click();
     await expect(page.getByRole("heading", { name: "Dashboard", level: 1 })).toBeVisible();
+  });
+
+  test("an Admin on an empty install sees the starter button; an Editor doesn't", async ({ page, newContext }) => {
+    test.setTimeout(60_000);
+    const own = await ownInstall();
+    try {
+      const anon = await request.newContext({ baseURL: own.base, ignoreHTTPSErrors: true, extraHTTPHeaders: { origin: own.base } });
+      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD } });
+      expect(made.status(), await made.text()).toBe(201);
+      await anon.dispose();
+      const admin = await apiAs(ADMIN.email, PASSWORD, own.base);
+      const editor = await newUser(admin, "editor");
+      await admin.dispose();
+
+      const other = await (await newContext()).newPage();
+      await signIn(other, editor, own.base);
+      await expect(other.getByText("Nothing here yet. Create a collection with tachyon schema apply.")).toBeVisible();
+      await expect(other.getByRole("button", { name: "Start from the Blog starter" })).toHaveCount(0);
+
+      await signIn(page, { email: ADMIN.email }, own.base);
+      await expect(page.getByText("Nothing here yet. Create a collection with tachyon schema apply, or start from the Blog starter.")).toBeVisible();
+      await expectAccessible(page);
+      await page.getByRole("button", { name: "Start from the Blog starter" }).click();
+      // The button is gone; focus moves to the progress, and the outcome is announced.
+      await expect(page.getByRole("list", { name: "Blog starter progress" })).toBeFocused();
+      await expect(page.getByRole("status").filter({ hasText: "Your blog is ready to write in." })).toBeAttached();
+      await expect(page.locator("p.done")).toHaveText("Your blog is ready to write in.");
+      await expectAccessible(page);
+      // The new collections show without a reload.
+      await expect(glance(page).getByRole("link", { name: "0 Posts" })).toBeVisible();
+      await expect(sidebar(page).getByRole("link", { name: "Posts", exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Start from the Blog starter" })).toHaveCount(0);
+    } finally {
+      await own.stop();
+    }
   });
 });
