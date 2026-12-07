@@ -22,6 +22,8 @@
     mayTrash = false,
     busy = false,
     ontrash,
+    picked,
+    onpick,
   }: {
     schema: Schema;
     label: string;
@@ -35,6 +37,9 @@
     mayTrash?: boolean;
     busy?: boolean;
     ontrash?: (doc: Doc) => void;
+    /** Whether a file is picked for a bulk action; without it, no checkboxes show. */
+    picked?: (id: string) => boolean;
+    onpick?: (doc: Doc, on: boolean) => void;
   } = $props();
 
   const upload = $derived(uploadOf(schema) ?? {});
@@ -63,7 +68,13 @@
   {#each docs as d (d.id)}
     {@const name = str(d.filename) || d.id}
     {@const thumb = str(d.thumbnailURL)}
-    <li class="tile">
+    <li class="tile" class:on={picked?.(d.id)}>
+      {#if picked}
+        <label class="pick">
+          <input type="checkbox" checked={picked(d.id)} onchange={(e) => onpick?.(d, e.currentTarget.checked)} />
+          <span class="vh">{t("bulk.select", { title: name })}</span>
+        </label>
+      {/if}
       <a href={docHref(schema.slug, d.id)}>
         <span class="preview">
           {#if thumb}
@@ -101,6 +112,36 @@
     border-radius: 8px;
     background: var(--c-surface);
     overflow: hidden;
+  }
+  .tile {
+    position: relative;
+  }
+  .tile.on {
+    border-color: var(--c-accent);
+    box-shadow: 0 0 0 1px var(--c-accent);
+  }
+  /* Over the picture's corner, on a backing of its own so it shows on any image. */
+  .pick {
+    position: absolute;
+    top: 0.375rem;
+    left: 0.375rem;
+    z-index: 1;
+    display: grid;
+    place-items: center;
+    width: 1.75rem;
+    height: 1.75rem;
+    margin: 0;
+    border-radius: 4px;
+    background: var(--c-surface);
+    box-shadow: 0 0 0 1px var(--c-line);
+    cursor: pointer;
+  }
+  .pick input {
+    width: 1.125rem;
+    height: 1.125rem;
+    margin: 0;
+    accent-color: var(--c-accent);
+    cursor: pointer;
   }
   .tile:has(a:hover) {
     border-color: var(--c-border);
