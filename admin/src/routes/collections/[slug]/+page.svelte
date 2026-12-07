@@ -243,7 +243,11 @@
     const query = listQuery(schema, list, readDrafts, readable);
     const [at, from, filters] = [list.page, slug, applied];
     error = undefined;
+    loading = true;
     request<Answer>("GET", `/api/${slug}`, { query, signal: ctl.signal })
+      .finally(() => {
+        if (!ctl.signal.aborted) loading = false;
+      })
       .then((a) => {
         const again = answer?.slug === from;
         answer = { ...a, slug: from };
@@ -264,9 +268,26 @@
     return () => ctl.abort();
   });
 
+  // The list being read: the rows still showing are the last one's, so they can't be picked.
+  let loading = $state(false);
   const onPage = $derived(rows?.docs ?? []);
+  // Picks are of the rows shown; a reload that drops one drops its pick (all matching aside).
+  $effect(() => {
+    const ids = new Set(onPage.map((d) => d.id));
+    untrack(() => {
+      if (matching) return;
+      for (const id of [...picks.keys()]) if (!ids.has(id)) picks.delete(id);
+    });
+  });
   const pageFull = $derived(onPage.length > 0 && onPage.every((d) => picks.has(d.id)));
   const pagePartial = $derived(!pageFull && onPage.some((d) => picks.has(d.id)));
+
+  /** A checkbox's change, or, while the list loads, its undoing: `aria-disabled` keeps it
+   * focusable, so focus isn't lost to every reload. */
+  function toggled(e: Event & { currentTarget: HTMLInputElement }, then: (on: boolean) => void) {
+    if (loading) e.currentTarget.checked = !e.currentTarget.checked;
+    else then(e.currentTarget.checked);
+  }
 
   function pick(doc: Doc, on: boolean) {
     if (on) picks.set(doc.id, schema ? titleOf(schema, doc) : doc.id);
@@ -281,11 +302,11 @@
   }
 
   /** The documents a bulk action works on: those picked, or every match read afresh. */
-  async function chosen(): Promise<Item[] | "too-many"> {
+  async function chosen(signal: AbortSignal): Promise<Item[] | "too-many"> {
     if (!matching || !schema) return [...picks].map(([id, title]) => ({ id, title }));
     const root = title?.split(".")[0];
     const select = { id: true, ...(root && readable(root) ? { [root]: true } : {}), ...(upload ? { filename: true } : {}) };
-    const docs = await allMatching(slug, { ...listQuery(schema, list, readDrafts, readable), select });
+    const docs = await allMatching(slug, { ...listQuery(schema, list, readDrafts, readable), select }, undefined, signal);
     return docs === "too-many" ? docs : docs.map((d) => ({ id: d.id, title: titleOf(schema, d) }));
   }
 
@@ -524,6 +545,7 @@
             matching = false;
           }}
           items={chosen}
+          listKey={page.url.search}
           ondone={() => {
             picks.clear();
             matching = false;
@@ -547,7 +569,8 @@
         {@attach (el) => {
           el.indeterminate = pagePartial;
         }}
-        onchange={(e) => pickPage(e.currentTarget.checked)}
+        aria-disabled={loading || undefined}
+        onchange={(e) => toggled(e, pickPage)}
       />
     {/snippet}
 
@@ -587,6 +610,7 @@
         {busy}
         ontrash={trash}
         picked={selectable ? (id) => picks.has(id) : undefined}
+        inert={loading}
         onpick={pick}
       />
       <Pager
@@ -604,7 +628,6 @@
         key={(d) => d.id}
         lead={selectable ? tableBox : undefined}
       >
-
         {#snippet row(r: Doc | Sub)}
           {#if r === MORE}
             <td colspan={columns.length + (selectable ? 1 : 0)}>
@@ -631,7 +654,12 @@
             {#if selectable}
               <td>
                 <label class="box">
-                  <input type="checkbox" checked={picks.has(doc.id)} onchange={(e) => pick(doc, e.currentTarget.checked)} />
+                  <input
+                    type="checkbox"
+                    checked={picks.has(doc.id)}
+                    aria-disabled={loading || undefined}
+                    onchange={(e) => toggled(e, (on) => pick(doc, on))}
+                  />
                   <span class="vh">{t("bulk.select", { title: titleOf(schema, doc) })}</span>
                 </label>
               </td>

@@ -33,7 +33,7 @@
   <table>
     <thead>
       <tr>
-        {#if lead}<td class="lead">{@render lead()}</td>{/if}
+        {#if lead}<th scope="col" class="lead">{@render lead()}</th>{/if}
         {#each columns as c (c.key)}
           <th scope="col" aria-sort={c.sort}>
             {#if c.href}

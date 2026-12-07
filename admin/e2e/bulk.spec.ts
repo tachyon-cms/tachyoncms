@@ -44,7 +44,7 @@ const drafts = { versions: { drafts: true } };
 const rowBox = (page: Page, title: string) => page.getByRole("checkbox", { name: `Select ${title}`, exact: true });
 const pageBox = (page: Page) => page.getByRole("checkbox", { name: "Select all on this page" });
 const bar = (page: Page) => page.getByRole("region", { name: "Bulk actions" });
-const summary = (page: Page) => bar(page).getByRole("status").locator("p");
+const summary = (page: Page) => bar(page).getByRole("status");
 
 test.describe("bulk actions", () => {
   test("bulk trash with undo", { tag: "@cross" }, async ({ page, admin }) => {
@@ -133,6 +133,30 @@ test.describe("bulk actions", () => {
     await page.goto(`/admin/collections/${slug}/?where=${encodeURIComponent(JSON.stringify({ title: { equals: "Keep me" } }))}`);
     await expect(rowBox(page, "Keep me")).not.toBeChecked();
     await expect(bar(page).getByText("Nothing selected")).toBeVisible();
+  });
+
+  test("a row picked while the next page loads isn't kept", async ({ page, admin }) => {
+    const slug = await notes(admin, { admin: { hidden: true, pagination: { defaultLimit: 2, limits: [2, 5] } } });
+    for (const t of ["One", "Two", "Three"]) await note(admin, slug, t);
+    await signIn(page, "editor");
+    await page.goto(`/admin/collections/${slug}/`);
+    await expect(page.locator("tbody .name")).toHaveText(["Three", "Two"]);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    await page.route(`**/api/${slug}?*page=2*`, async (route) => {
+      await held;
+      await route.continue();
+    });
+    await page.getByRole("link", { name: "Next page" }).click();
+    // The old page still shows while the next one loads; a pick there must not stick. It's
+    // aria-disabled meanwhile, which Playwright would wait out, so the click is forced.
+    await expect(rowBox(page, "Two")).toHaveAttribute("aria-disabled", "true");
+    await rowBox(page, "Two").click({ force: true });
+    await expect(rowBox(page, "Two")).not.toBeChecked();
+    release();
+    await expect(page.locator("tbody .name")).toHaveText(["One"]);
+    await expect(bar(page).getByText("Nothing selected")).toBeVisible();
+    await expect(rowBox(page, "One")).not.toBeChecked();
   });
 
   test("a Viewer gets no checkboxes and no bulk actions", async ({ page, admin }) => {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, type Snippet } from "svelte";
+  import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import { request } from "#lib/api/client.ts";
   import { t } from "#lib/i18n/t.ts";
   import { errorText } from "#lib/session.svelte.ts";
@@ -25,6 +25,7 @@
     items,
     ondone,
     lead,
+    listKey = "",
   }: {
     slug: string;
     /** The collection's name as it reads in a sentence. */
@@ -42,12 +43,16 @@
     matching: boolean;
     onselectall: () => void;
     onclear: () => void;
-    /** The picked documents, read when an action starts. */
-    items: () => Promise<Item[] | "too-many">;
+    /** The picked documents, read when an action starts; `signal` fires if the list changes
+     * meanwhile. */
+    items: (signal: AbortSignal) => Promise<Item[] | "too-many">;
     /** An action or an Undo finished: the list reads itself again, picking nothing. */
     ondone: () => void;
     /** Shown first, such as the library's page checkbox. */
     lead?: Snippet;
+    /** The list's search, filters, tab and folder: a change while the matches are read
+     * stops the action, since they'd be another list's. */
+    listKey?: string;
   } = $props();
 
   const uid = $props.id();
@@ -63,6 +68,17 @@
   let target = $state<Option>();
   let targetError = $state("");
   const busy = $derived(!!running || gathering);
+  // The action or Undo under way. Gone with the bar, it starts no more writes.
+  let ctl: AbortController | undefined;
+  let gatherCtl: AbortController | undefined;
+  onDestroy(() => {
+    ctl?.abort();
+    gatherCtl?.abort();
+  });
+  $effect(() => {
+    void listKey;
+    untrack(() => gatherCtl?.abort());
+  });
   const allLabel = $derived(t("list.folders.all", { label: label.other }));
 
   // A new selection starts again.
@@ -79,26 +95,31 @@
     if (busy) return;
     [error, said, tooMany] = ["", undefined, false];
     gathering = true;
+    const gather = (gatherCtl = new AbortController());
     let picked: Item[] | "too-many";
     try {
-      picked = await items();
+      picked = await items(gather.signal);
     } catch (e) {
-      error = errorText(e).text;
+      if (!gather.signal.aborted) error = errorText(e).text;
       return;
     } finally {
       gathering = false;
+      gatherCtl = undefined;
     }
+    if (gather.signal.aborted) return;
     if (picked === "too-many") {
       tooMany = true;
       return;
     }
     running = { kind, done: 0, of: picked.length };
     const step = (n: number) => running && (running.done = n);
+    const { signal } = (ctl = new AbortController());
     let out: Outcome;
-    if (kind === "trash") out = await trash(slug, picked, step);
-    else if (kind === "publish") out = await publish(slug, picked, step);
-    else if (kind === "unpublish") out = await unpublish(slug, picked, step);
-    else out = await move(slug, picked, folder?.value || null, step);
+    if (kind === "trash") out = await trash(slug, picked, step, signal);
+    else if (kind === "publish") out = await publish(slug, picked, step, signal);
+    else if (kind === "unpublish") out = await unpublish(slug, picked, step, signal);
+    else out = await move(slug, picked, folder?.value || null, step, signal);
+    if (signal.aborted) return;
     running = undefined;
     said = { text: summary(kind, out, label, folder?.label), undo: kind === "trash" && out.done.length ? out.done : undefined };
     ondone();
@@ -109,7 +130,9 @@
     if (busy || !said?.undo) return;
     const back = said.undo;
     running = { kind: "restore", done: 0, of: back.length };
-    const out = await restore(slug, back, (n) => running && (running.done = n));
+    const { signal } = (ctl = new AbortController());
+    const out = await restore(slug, back, (n) => running && (running.done = n), signal);
+    if (signal.aborted) return;
     running = undefined;
     said = { text: summary("restore", out, label) };
     ondone();
@@ -195,13 +218,11 @@
     </div>
   {/if}
 
-  <!-- Always there, so a screen reader hears the summary as it changes. -->
-  <div class="said" class:shown={!!said} role="status" tabindex="-1" bind:this={saidBox}>
-    {#if said}
-      <p>{said.text}</p>
-      {#if said.undo}
-        <button type="button" bind:this={undoButton} disabled={busy} onclick={undo}>{t("bulk.undo")}</button>
-      {/if}
+  <div class="said" class:shown={!!said}>
+    <!-- Always there, so a screen reader hears the summary as it changes; Undo sits beside it. -->
+    <p role="status" tabindex="-1" bind:this={saidBox}>{said?.text ?? ""}</p>
+    {#if said?.undo}
+      <button type="button" bind:this={undoButton} disabled={busy} onclick={undo}>{t("bulk.undo")}</button>
     {/if}
   </div>
 </div>

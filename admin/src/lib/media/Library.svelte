@@ -24,6 +24,7 @@
     ontrash,
     picked,
     onpick,
+    inert = false,
   }: {
     schema: Schema;
     label: string;
@@ -40,6 +41,8 @@
     /** Whether a file is picked for a bulk action; without it, no checkboxes show. */
     picked?: (id: string) => boolean;
     onpick?: (doc: Doc, on: boolean) => void;
+    /** The files shown are being read again: a pick now would be of the old ones. */
+    inert?: boolean;
   } = $props();
 
   const upload = $derived(uploadOf(schema) ?? {});
@@ -71,7 +74,16 @@
     <li class="tile" class:on={picked?.(d.id)}>
       {#if picked}
         <label class="pick">
-          <input type="checkbox" checked={picked(d.id)} onchange={(e) => onpick?.(d, e.currentTarget.checked)} />
+          <input
+            type="checkbox"
+            checked={picked(d.id)}
+            aria-disabled={inert || undefined}
+            onchange={(e) => {
+              // Focusable still, so a reload doesn't drop focus; the change is undone.
+              if (inert) e.currentTarget.checked = !e.currentTarget.checked;
+              else onpick?.(d, e.currentTarget.checked);
+            }}
+          />
           <span class="vh">{t("bulk.select", { title: name })}</span>
         </label>
       {/if}

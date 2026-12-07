@@ -150,3 +150,69 @@ test("the summary reads as D16 says", () => {
 test("a reason keeps an acronym's capitals", () => {
   expect(failure({ item: { id: "x", title: "A" }, reason: "API keys can't do that." })).toBe("A (API keys can't do that)");
 });
+
+test("once the signal fires, no new item starts", async () => {
+  const ctl = new AbortController();
+  const started: number[] = [];
+  const out = await pool(
+    [1, 2, 3, 4, 5, 6, 7, 8],
+    2,
+    async (x) => {
+      started.push(x);
+      if (x === 2) ctl.abort();
+      await new Promise((r) => setTimeout(r, 1));
+      return x;
+    },
+    ctl.signal,
+  );
+  expect(started).toEqual([1, 2]);
+  expect(out.map((r) => r.ok)).toEqual([true, true, false, false, false, false, false, false]);
+});
+
+test("an aborted trash sends nothing more", async () => {
+  const ctl = new AbortController();
+  fetchMock.mockImplementation(async () => {
+    await new Promise((r) => setTimeout(r, 1));
+    ctl.abort();
+    return new Response(null, { status: 204 });
+  });
+  const out = await trash("posts", items(9), undefined, ctl.signal);
+  expect(fetchMock.mock.calls.length).toBe(4);
+  expect(out.done).toHaveLength(4);
+  expect(out.failed).toHaveLength(5);
+});
+
+test("allMatching names each document once when pages overlap", async () => {
+  fetchMock.mockImplementation(async (url) => {
+    const p = Number(new URL(String(url), "https://x").searchParams.get("page"));
+    // A document added meanwhile pushes the first page's last one onto the second.
+    return json(200, { totalDocs: 150, docs: p === 1 ? items(100) : items(51, 99) });
+  });
+  const out = await allMatching("posts", {});
+  expect((out as Item[]).map((d) => d.id)).toEqual(items(150).map((d) => d.id));
+});
+
+for (const [what, answer] of [
+  ["403", () => refused("You may not publish here.")],
+  ["401", () => json(401, { title: "Unauthorized", status: 401, detail: "Sign in again." })],
+  ["500", () => json(500, { title: "Internal server error", status: 500, detail: "Boom." })],
+] as const) {
+  test(`a batch refused with ${what} fails the whole chunk with that reason, sending nothing else`, async () => {
+    fetchMock.mockImplementation(async () => answer());
+    const out = await publish("posts", items(3));
+    // A 401 also has the session checked, which isn't a publish.
+    expect(calls().filter((c) => c.url.includes("publish"))).toHaveLength(1);
+    expect(out.done).toEqual([]);
+    expect(out.failed.map((f) => f.item.id)).toEqual(["id0", "id1", "id2"]);
+    expect(new Set(out.failed.map((f) => f.reason)).size).toBe(1);
+  });
+}
+
+test("a batch that gets no answer fails the whole chunk, sending nothing else", async () => {
+  fetchMock.mockImplementation(async () => {
+    throw new TypeError("offline");
+  });
+  const out = await publish("posts", items(2));
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(out.failed).toHaveLength(2);
+});

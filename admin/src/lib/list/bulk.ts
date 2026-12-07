@@ -1,4 +1,5 @@
 import { request } from "#lib/api/client.ts";
+import { ApiError } from "#lib/api/errors.ts";
 import type { Query } from "#lib/api/where.ts";
 import { t } from "#lib/i18n/t.ts";
 import { errorText } from "#lib/session.svelte.ts";
@@ -18,25 +19,27 @@ const BATCH = 100;
 /** The most "Select all" gathers (D16). */
 export const MAX_MATCHING = 1000;
 
+const stopped = () => new DOMException("Stopped before it was sent.", "AbortError");
+
 /** `fn` over `items`, at most `n` at a time, each result in order; one failing doesn't stop
- * the rest. */
-export const pool = <T, R>(items: T[], n: number, fn: (item: T) => Promise<R>): Promise<Result<R>[]> =>
+ * the rest. Once `signal` fires no new item starts (each left fails); those under way finish. */
+export const pool = <T, R>(items: T[], n: number, fn: (item: T) => Promise<R>, signal?: AbortSignal): Promise<Result<R>[]> =>
   limited(items, n, (x) =>
-    fn(x).then(
-      (value): Result<R> => ({ ok: true, value }),
-      (error: unknown): Result<R> => ({ ok: false, error }),
-    ),
+    signal?.aborted
+      ? Promise.resolve<Result<R>>({ ok: false, error: stopped() })
+      : fn(x).then(
+          (value): Result<R> => ({ ok: true, value }),
+          (error: unknown): Result<R> => ({ ok: false, error }),
+        ),
   );
 
 type Progress = (done: number) => void;
 
 /** `send` for each item, four at a time, sorted into done and failed; `onProgress` hears how
  * many have finished. */
-async function each(items: Item[], send: (i: Item) => Promise<unknown>, onProgress?: Progress): Promise<Outcome> {
+async function each(items: Item[], send: (i: Item) => Promise<unknown>, onProgress?: Progress, signal?: AbortSignal): Promise<Outcome> {
   let finished = 0;
-  const results = await pool(items, AT_ONCE, (i) =>
-    send(i).finally(() => onProgress?.(++finished)),
-  );
+  const results = await pool(items, AT_ONCE, (i) => send(i).finally(() => onProgress?.(++finished)), signal);
   return sort(items, results);
 }
 
@@ -44,43 +47,57 @@ function sort(items: Item[], results: Result<unknown>[]): Outcome {
   const out: Outcome = { done: [], failed: [] };
   results.forEach((r, k) => {
     if (r.ok) out.done.push(items[k]);
-    else out.failed.push({ item: items[k], reason: errorText(r.error).text });
+    else out.failed.push({ item: items[k], reason: reason(r.error) });
   });
   return out;
 }
 
+const reason = (e: unknown) => (e instanceof DOMException && e.name === "AbortError" ? t("bulk.stopped") : errorText(e).text);
+
 const doc = (slug: string, id: string) => `/api/${slug}/${encodeURIComponent(id)}`;
 
 /** Moves each to the Trash. */
-export const trash = (slug: string, items: Item[], onProgress?: Progress) =>
-  each(items, (i) => request("DELETE", doc(slug, i.id)), onProgress);
+export const trash = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal) =>
+  each(items, (i) => request("DELETE", doc(slug, i.id)), onProgress, signal);
 
 /** Brings each back from the Trash: Undo passes only the ones the trash moved. */
-export const restore = (slug: string, items: Item[], onProgress?: Progress) =>
-  each(items, (i) => request("POST", `/api/${slug}/trash/${encodeURIComponent(i.id)}/restore`), onProgress);
+export const restore = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal) =>
+  each(items, (i) => request("POST", `/api/${slug}/trash/${encodeURIComponent(i.id)}/restore`), onProgress, signal);
 
 /** Takes each one's published copy down. */
-export const unpublish = (slug: string, items: Item[], onProgress?: Progress) =>
-  each(items, (i) => request("POST", `${doc(slug, i.id)}/unpublish`), onProgress);
+export const unpublish = (slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal) =>
+  each(items, (i) => request("POST", `${doc(slug, i.id)}/unpublish`), onProgress, signal);
 
 /** Files each in `folder`, or at the top level for null. Only `folder` is sent, so nothing
  * else anyone changed meanwhile is touched. */
-export const move = (slug: string, items: Item[], folder: string | null, onProgress?: Progress) =>
-  each(items, (i) => request("PATCH", doc(slug, i.id), { json: { folder } }), onProgress);
+export const move = (slug: string, items: Item[], folder: string | null, onProgress?: Progress, signal?: AbortSignal) =>
+  each(items, (i) => request("PATCH", doc(slug, i.id), { json: { folder } }), onProgress, signal);
 
 /** Publishes in batches of 100, which also publishes drafts that link each other. A batch is
- * all or nothing, so one the server refuses is published one by one instead, and each
- * refusal there names its own reason. */
-export async function publish(slug: string, items: Item[], onProgress?: Progress): Promise<Outcome> {
+ * all or nothing, so one refused for what's in it (a 4xx but 401 or 403) is published one by
+ * one instead, and each refusal there names its own reason. One refused for who's asking,
+ * or that failed on the server's side or on the way, would fail each single publish too,
+ * so the whole chunk fails with that one reason. */
+export async function publish(slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal): Promise<Outcome> {
   const out: Outcome = { done: [], failed: [] };
   for (let at = 0; at < items.length; at += BATCH) {
     const chunk = items.slice(at, at + BATCH);
+    if (signal?.aborted) {
+      out.failed.push(...chunk.map((item) => ({ item, reason: t("bulk.stopped") })));
+      continue;
+    }
     try {
       await request("POST", "/api/publish-batch", { json: { documents: chunk.map((i) => ({ collection: slug, id: i.id })) } });
       out.done.push(...chunk);
       onProgress?.(at + chunk.length);
-    } catch {
-      const one = await each(chunk, (i) => request("POST", `${doc(slug, i.id)}/publish`, { json: {} }), (n) => onProgress?.(at + n));
+    } catch (e) {
+      const forContent = e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 401 && e.status !== 403;
+      if (!forContent) {
+        out.failed.push(...chunk.map((item) => ({ item, reason: reason(e) })));
+        onProgress?.(at + chunk.length);
+        continue;
+      }
+      const one = await each(chunk, (i) => request("POST", `${doc(slug, i.id)}/publish`, { json: {} }), (n) => onProgress?.(at + n), signal);
       out.done.push(...one.done);
       out.failed.push(...one.failed);
     }
@@ -91,7 +108,8 @@ export async function publish(slug: string, items: Item[], onProgress?: Progress
 /** Every document `query` matches (the list's search, filters, tab and folder), read 100 at a
  * time, or "too-many" past `max` (D16). `query.select` should name `id` and the title. */
 export async function allMatching(slug: string, query: Query, max = MAX_MATCHING, signal?: AbortSignal): Promise<({ id: string } & Record<string, unknown>)[] | "too-many"> {
-  const out: ({ id: string } & Record<string, unknown>)[] = [];
+  // By ID, as a document added or removed meanwhile shifts the pages and one can come round again.
+  const out = new Map<string, { id: string } & Record<string, unknown>>();
   const select = query.select ?? { id: true };
   for (let page = 1; ; page++) {
     const a = await request<{ docs: ({ id: string } & Record<string, unknown>)[]; totalDocs: number }>("GET", `/api/${slug}`, {
@@ -99,8 +117,8 @@ export async function allMatching(slug: string, query: Query, max = MAX_MATCHING
       signal,
     });
     if (a.totalDocs > max) return "too-many";
-    out.push(...a.docs);
-    if (a.docs.length < BATCH || out.length >= a.totalDocs) return out;
+    for (const d of a.docs) out.set(d.id, d);
+    if (a.docs.length < BATCH || out.size >= a.totalDocs) return [...out.values()];
   }
 }
 

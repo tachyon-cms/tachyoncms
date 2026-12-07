@@ -110,7 +110,8 @@ test.describe("the list", { tag: "@cross" }, () => {
     await page.goto(list);
     await expect(titles(page)).toHaveText(["Plain"]);
     await expect(page.getByRole("navigation", { name: "Filter by status" })).toHaveCount(0);
-    await expect(page.getByRole("columnheader")).toHaveText([/^Title/, /^Updated/]);
+    // The page's checkbox heads the first column.
+    await expect(page.getByRole("columnheader")).toHaveText([/^Select all on this page$/, /^Title/, /^Updated/]);
 
     // An address the collection can't take falls back to the defaults instead of breaking.
     await page.goto(`${list}?where=${encodeURIComponent('{"and":5}')}&limit=500&sort=nope&status=draft`);

@@ -430,5 +430,6 @@
   "bulk.folder": "Folder",
   "bulk.pickFolder": "Choose a folder.",
   "bulk.moveButton": "Move",
-  "bulk.cancel": "Cancel"
+  "bulk.cancel": "Cancel",
+  "bulk.stopped": "stopped before it was sent"
 }
