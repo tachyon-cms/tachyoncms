@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { allMatching, failure, move, pool, publish, restore, summary, trash, unpublish, type Item } from "./bulk.ts";
+import { allMatching, failure, undoChange, move, pool, publish, restore, summary, trash, unpublish, type Item } from "./bulk.ts";
 
 const fetchMock = vi.fn<typeof fetch>();
 const json = (status: number, body: unknown) =>
@@ -215,4 +215,39 @@ test("a batch that gets no answer fails the whole chunk, sending nothing else", 
   const out = await publish("posts", items(2));
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expect(out.failed).toHaveLength(2);
+});
+
+test("a batch refused with 403 for one named document falls back to singles", async () => {
+  fetchMock.mockImplementation(async (url) => {
+    const u = String(url);
+    if (u.endsWith("/publish-batch")) return json(403, { title: "Forbidden", status: 403, detail: "documents.1: You can only change documents you created.", documents: [1] });
+    if (u.includes("/id1/")) return refused("You can only change documents you created.");
+    return json(200, { id: "x" });
+  });
+  const out = await publish("posts", items(3));
+  expect(calls().filter((c) => !c.url.endsWith("publish-batch")).map((c) => c.url).sort()).toEqual([
+    "/api/posts/id0/publish",
+    "/api/posts/id1/publish",
+    "/api/posts/id2/publish",
+  ]);
+  expect(out.done.map((i) => i.id)).toEqual(["id0", "id2"]);
+  expect(out.failed).toEqual([{ item: { id: "id1", title: "Doc 1" }, reason: "You can only change documents you created." }]);
+});
+
+for (const status of [408, 429]) {
+  test(`a batch answered ${status} fails the whole chunk, sending no singles`, async () => {
+    fetchMock.mockImplementation(async () => json(status, { title: "Try later", status, detail: "Not now." }));
+    const out = await publish("posts", items(2));
+    expect(calls().filter((c) => c.url.includes("publish"))).toHaveLength(1);
+    expect(out.failed.map((f) => f.reason)).toEqual(["Not now.", "Not now."]);
+  });
+}
+
+test("undoing a change on an inert box puts back its partial state too", () => {
+  // A click on an indeterminate box clears `indeterminate` before the change is heard.
+  const box = { checked: true, indeterminate: false };
+  undoChange(box, true);
+  expect(box).toEqual({ checked: false, indeterminate: true });
+  undoChange(box);
+  expect(box).toEqual({ checked: true, indeterminate: true });
 });

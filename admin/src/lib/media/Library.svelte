@@ -3,6 +3,7 @@
   import { docHref } from "#lib/nav.ts";
   import type { Schema } from "#lib/session.svelte.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
+  import { undoChange } from "#lib/list/bulk.ts";
   import { processing, uploadOf } from "./upload.ts";
 
   type Doc = { id: string } & Record<string, unknown>;
@@ -80,7 +81,7 @@
             aria-disabled={inert || undefined}
             onchange={(e) => {
               // Focusable still, so the switch doesn't drop focus; the change is undone.
-              if (inert) e.currentTarget.checked = !e.currentTarget.checked;
+              if (inert) undoChange(e.currentTarget);
               else onpick?.(d, e.currentTarget.checked);
             }}
           />

@@ -74,10 +74,10 @@ export const move = (slug: string, items: Item[], folder: string | null, onProgr
   each(items, (i) => request("PATCH", doc(slug, i.id), { json: { folder } }), onProgress, signal);
 
 /** Publishes in batches of 100, which also publishes drafts that link each other. A batch is
- * all or nothing, so one refused for what's in it (a 4xx but 401 or 403) is published one by
- * one instead, and each refusal there names its own reason. One refused for who's asking,
- * or that failed on the server's side or on the way, would fail each single publish too,
- * so the whole chunk fails with that one reason. */
+ * all or nothing, so one refused for what's in it (a 403 naming its entries, or any 4xx but
+ * 401, 403, 408 and 429) is published one by one instead, and each refusal there names its
+ * own reason. One refused for who's asking, or that failed on the server's side or on the
+ * way, would fail each single publish too, so the whole chunk fails with that one reason. */
 export async function publish(slug: string, items: Item[], onProgress?: Progress, signal?: AbortSignal): Promise<Outcome> {
   const out: Outcome = { done: [], failed: [] };
   for (let at = 0; at < items.length; at += BATCH) {
@@ -91,7 +91,14 @@ export async function publish(slug: string, items: Item[], onProgress?: Progress
       out.done.push(...chunk);
       onProgress?.(at + chunk.length);
     } catch (e) {
-      const forContent = e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 401 && e.status !== 403;
+      // A 403 naming the entries is about those documents (an owner or a rule), so the rest
+      // may still publish; a bare one, a 401, a timeout or a rate limit is about the caller.
+      const forContent =
+        e instanceof ApiError &&
+        e.status >= 400 &&
+        e.status < 500 &&
+        ![401, 408, 429].includes(e.status) &&
+        (e.status !== 403 || !!e.documents);
       if (!forContent) {
         out.failed.push(...chunk.map((item) => ({ item, reason: reason(e) })));
         onProgress?.(at + chunk.length);
@@ -103,6 +110,13 @@ export async function publish(slug: string, items: Item[], onProgress?: Progress
     }
   }
   return out;
+}
+
+/** Undoes a click on a box that can't be changed now. A click clears `indeterminate` before
+ * the change is heard, so a page box's partial state is put back too. */
+export function undoChange(box: { checked: boolean; indeterminate: boolean }, partial?: boolean): void {
+  box.checked = !box.checked;
+  if (partial !== undefined) box.indeterminate = partial;
 }
 
 /** Every document `query` matches (the list's search, filters, tab and folder), read 100 at a

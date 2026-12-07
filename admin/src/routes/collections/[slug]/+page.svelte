@@ -9,7 +9,7 @@
   import { encodeQuery, type Where } from "#lib/api/where.ts";
   import { t } from "#lib/i18n/t.ts";
   import BulkBar from "#lib/list/BulkBar.svelte";
-  import { allMatching, type Item } from "#lib/list/bulk.ts";
+  import { allMatching, undoChange, type Item } from "#lib/list/bulk.ts";
   import Cell from "#lib/list/Cell.svelte";
   import Filter from "#lib/list/Filter.svelte";
   import { afterRefusal, describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
@@ -288,8 +288,8 @@
 
   /** A checkbox's change, or, while another list loads, its undoing: `aria-disabled` keeps
    * it focusable, so focus isn't lost to the switch. */
-  function toggled(e: Event & { currentTarget: HTMLInputElement }, then: (on: boolean) => void) {
-    if (switching) e.currentTarget.checked = !e.currentTarget.checked;
+  function toggled(e: Event & { currentTarget: HTMLInputElement }, then: (on: boolean) => void, partial?: boolean) {
+    if (switching) undoChange(e.currentTarget, partial);
     else then(e.currentTarget.checked);
   }
 
@@ -574,7 +574,7 @@
           el.indeterminate = pagePartial;
         }}
         aria-disabled={switching || undefined}
-        onchange={(e) => toggled(e, pickPage)}
+        onchange={(e) => toggled(e, pickPage, pagePartial)}
       />
     {/snippet}
 
