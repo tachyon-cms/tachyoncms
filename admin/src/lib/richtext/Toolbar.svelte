@@ -246,9 +246,11 @@
           tabindex={tabindex(m.length)}
           aria-label={t("richtext.tool.style")}
           value={style}
-          onpointerdown={() => {
+          onpointerdown={(e) => {
             onarm();
-            pointed = true;
+            // iOS changes the value while its wheel is still open; focusing the text then would
+            // raise the keyboard over it.
+            pointed = e.pointerType !== "touch";
           }}
           onkeydown={() => (pointed = false)}
           onchange={(e) => setStyle(e.currentTarget.value)}

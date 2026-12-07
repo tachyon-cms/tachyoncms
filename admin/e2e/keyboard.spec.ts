@@ -285,6 +285,7 @@ test("the WordPress test by keyboard alone, with bulk actions", { tag: "@cross" 
 
 // A screen taller than the window, its sidebar column taller than its own box: every field
 // scrolls into view somewhere, under the top bar or past the publish box if anything is wrong.
+// At 1280 only: under 960 px the sidebar is inline, so the publish box can't cover anything.
 test.describe("a tall screen", { tag: "@cross" }, () => {
   test.use({ viewport: { width: 1280, height: 500 } });
 

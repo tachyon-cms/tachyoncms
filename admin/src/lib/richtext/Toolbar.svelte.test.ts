@@ -265,4 +265,11 @@ test("a style picked by keyboard keeps focus on the list; one picked by pointer 
   await fireEvent.keyDown(style, { key: "p" });
   await fireEvent.change(style, { target: { value: "p" } });
   expect(document.activeElement).toBe(style);
+
+  // A touch pick stays on the list, under a wheel that may still be open.
+  await fireEvent.pointerDown(style, { pointerType: "touch" });
+  await fireEvent.change(style, { target: { value: "h3" } });
+  // TipTap would move focus a frame later, so give it the frames before looking.
+  await new Promise((r) => setTimeout(r, 50));
+  expect(document.activeElement).toBe(style);
 });
