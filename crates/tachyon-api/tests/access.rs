@@ -266,6 +266,154 @@ async fn allow_id_on_create_shows_where_the_only_create_is_on_users(pool: PgPool
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn authors_edit_only_their_own_with_a_read_rule(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let schema = json!({
+        "slug": "posts",
+        "access": {
+            "read": {
+                "title": { "not_equals": "hidden" }
+            }
+        },
+        "fields": [
+            { "name": "title", "type": "text" }
+        ]
+    });
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(&schema.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+
+    let alice = app_as(&pool, "alice@example.com", "author").await;
+    let bob = app_as(&pool, "bob@example.com", "author").await;
+
+    let visible = send(
+        &alice,
+        "POST",
+        "/api/posts",
+        Some(r#"{"title": "visible"}"#),
+    )
+    .await;
+    assert_eq!(visible.status, 201, "{}", visible.json);
+    let visible = visible.json["id"].as_str().unwrap();
+    let visible_uri = format!("/api/posts/{visible}");
+
+    let hidden = send(&admin, "POST", "/api/posts", Some(r#"{"title": "hidden"}"#)).await;
+    assert_eq!(hidden.status, 201, "{}", hidden.json);
+    let hidden = hidden.json["id"].as_str().unwrap();
+    let hidden_uri = format!("/api/posts/{hidden}");
+
+    // Bob can read Alice's visible document.
+    let read = send(&bob, "GET", &visible_uri, None).await;
+    assert_eq!(read.status, 200, "{}", read.json);
+
+    // Alice can still update her own document.
+    let edited = send(
+        &alice,
+        "PATCH",
+        &visible_uri,
+        Some(r#"{"title": "edited"}"#),
+    )
+    .await;
+    assert_eq!(edited.status, 200, "{}", edited.json);
+
+    // Ownership is the only reason Bob cannot update it.
+    let refused = send(
+        &bob,
+        "PATCH",
+        &visible_uri,
+        Some(r#"{"title": "changed by Bob"}"#),
+    )
+    .await;
+    assert_problem(&refused, 403);
+    assert_eq!(
+        refused.json["detail"],
+        "You can only change documents you created."
+    );
+
+    // A refused update must leave the document unchanged.
+    let stored = send(&alice, "GET", &visible_uri, None).await;
+    assert_eq!(stored.status, 200, "{}", stored.json);
+    assert_eq!(stored.json["title"], "edited");
+
+    // Unreadable documents must remain hidden.
+    let read = send(&bob, "GET", &hidden_uri, None).await;
+    assert_problem(&read, 404);
+
+    let refused = send(&bob, "PATCH", &hidden_uri, Some(r#"{"title": "changed"}"#)).await;
+    assert_problem(&refused, 404);
+    assert!(refused.json.get("detail").is_none());
+
+    // A missing document gives the same kind of refusal.
+    let missing_uri = format!("/api/posts/{}", uuid::Uuid::new_v4());
+    let missing = send(&bob, "PATCH", &missing_uri, Some(r#"{"title": "changed"}"#)).await;
+    assert_problem(&missing, 404);
+
+    let without_request_id = |res: &common::Res| {
+        let mut body = res.json.clone();
+        body.as_object_mut().unwrap().remove("requestId");
+        body
+    };
+    assert_eq!(without_request_id(&refused), without_request_id(&missing));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn other_update_rules_keep_the_generic_refusal(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    let schema = json!({
+        "slug": "posts",
+        "access": {
+            "read": {
+                "title": { "not_equals": "hidden" }
+            },
+            "update": {
+                "title": { "equals": "editable" }
+            }
+        },
+        "fields": [
+            { "name": "title", "type": "text" }
+        ]
+    });
+    let res = send(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(&schema.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+
+    let author = app_as(&pool, "author@example.com", "author").await;
+    let post = send(
+        &author,
+        "POST",
+        "/api/posts",
+        Some(r#"{"title": "locked"}"#),
+    )
+    .await;
+    assert_eq!(post.status, 201, "{}", post.json);
+    let id = post.json["id"].as_str().unwrap();
+    let uri = format!("/api/posts/{id}");
+
+    // An explicit update rule replaces the default ownership-only restriction.
+    // This test guards the existing generic refusal behavior.
+    let read = send(&author, "GET", &uri, None).await;
+    assert_eq!(read.status, 200, "{}", read.json);
+
+    // The explicit update rule must keep its generic refusal.
+    let refused = send(&author, "PATCH", &uri, Some(r#"{"title": "changed"}"#)).await;
+    assert_problem(&refused, 403);
+    assert_eq!(
+        refused.json["detail"],
+        "An access rule doesn't let you change this document."
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn authors_publish_only_their_own_documents(pool: PgPool) {
     let admin = admin_app(pool.clone()).await;
     let schema = json!({

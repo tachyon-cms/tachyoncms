@@ -76,12 +76,13 @@ jobs:
       # suite in about a third of the time.
       RUST_TEST_THREADS: 12
       # Tests that compare one run's time with another's (linear, not quadratic; a dummy
-      # check as slow as a real one). Eleven others on 4 cores can slow either run, so they
-      # run apart, one at a time. A new test that compares timings goes here, by name.
+      # check as slow as a real one), and the image fuzzers, which give each input a fixed
+      # budget. Eleven others on 4 cores can slow either, so they run apart, one at a time.
+      # A new test that measures time goes here, by name.
       TIMING: >-
         linear_time takes_time_linear scales_with_its_input are_cheap
         refused_with_a_short_list cost_little stay_cheap share_one_budget
-        matches_quickly takes_as_long_as look_the_same
+        matches_quickly takes_as_long_as look_the_same walker_fuzz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
