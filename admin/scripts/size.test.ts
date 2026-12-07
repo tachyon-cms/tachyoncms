@@ -34,6 +34,7 @@ test("over-budget sign-in JS fails", () => {
   const m = measure(fixture({ "index.html": modulepreload("_app/x.js"), "_app/x.js": random(101 * 1024) }));
   expect(m.signIn).toBeGreaterThan(100 * 1024);
   expect(overBudget(m)[0]).toMatch(/sign-in/);
+  expect(overBudget(m)[0]).toMatch(/raise BUDGETS in size\.mjs in the same PR, with the reason/);
 });
 
 test("an oversized chunk, CSS and total each fail", () => {

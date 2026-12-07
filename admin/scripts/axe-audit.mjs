@@ -3,6 +3,20 @@
 // screen opens (`goto` or `toHaveURL`) and where a named dialog is first used, and counts one
 // as checked when an `expectAccessible` call follows before the next screen opens. It lists
 // each kind of screen and each dialog that is opened somewhere but never checked.
+//
+// What it can't see, so a spec has to say it plainly:
+// - A URL it can't read: a `goto(x)` whose `x` isn't a literal, a `const` in the file, or
+//   `.href`. Such a screen isn't counted at all.
+// - A screen reached by a click with no `toHaveURL` after it: it's still the last screen.
+// - Which collection a list or edit screen is for: only route kinds, plus the media library
+//   and file screens when the slug is literal (library, photos, media) or comes from `pics(`.
+// - A dialog found only by `getByRole("dialog")` with no name, or by a locator other than
+//   `getByRole`.
+// - A dialog that has closed before the `expectAccessible` call after it.
+// - Helpers imported from another file (fixtures.ts, media.ts): their screens and dialogs
+//   don't count.
+// - Code it can't split into tests and helpers: it trusts the formatting, where a block ends
+//   at the next line indented no deeper.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -101,7 +115,12 @@ export function auditSource(src) {
   return { opened, checked };
 }
 
-/** Each screen kind and dialog opened in `dir`'s specs and never checked with axe, sorted. */
+// Fewer than this and a pattern has stopped matching: the suite opens 10 kinds of screen and
+// 10 dialog names.
+const AT_LEAST = { screens: 8, dialogs: 6 };
+
+/** Each screen kind and dialog opened in `dir`'s specs and never checked with axe, sorted.
+ * Throws when it finds so few that its patterns must have broken. */
 export function audit(dir) {
   const opened = new Set();
   const checked = new Set();
@@ -110,6 +129,12 @@ export function audit(dir) {
     r.opened.forEach((o) => opened.add(o));
     r.checked.forEach((c) => checked.add(c));
   }
+  const dialogs = [...opened].filter((o) => o.startsWith("dialog ")).length;
+  const screens = opened.size - dialogs;
+  if (screens < AT_LEAST.screens || dialogs < AT_LEAST.dialogs)
+    throw new Error(
+      `The axe audit found only ${screens} kind${screens === 1 ? "" : "s"} of screen and ${dialogs} dialog${dialogs === 1 ? "" : "s"} (at least ${AT_LEAST.screens} and ${AT_LEAST.dialogs} expected), so its patterns no longer match the specs.`,
+    );
   return [...opened].filter((o) => !checked.has(o)).sort();
 }
 

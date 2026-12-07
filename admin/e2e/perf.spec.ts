@@ -47,7 +47,9 @@ async function medianRender(page: Page, url: string, selector: string, count: nu
         while (!performance.getEntriesByName("drawn").length) await new Promise((r) => setTimeout(r, 10));
         const drawn = performance.getEntriesByName("drawn")[0].startTime;
         const answers = performance.getEntriesByName("answer").filter((m) => m.startTime <= drawn);
-        return performance.measure("mount", { start: answers.at(-1)!.startTime, end: drawn }).duration;
+        const last = answers.at(-1);
+        if (!last) throw new Error("No API answer arrived before the screen was drawn, so there's no start to measure from.");
+        return performance.measure("mount", { start: last.startTime, end: drawn }).duration;
       }),
     );
   }

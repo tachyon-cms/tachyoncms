@@ -1,5 +1,5 @@
 import type { Locator, Page } from "@playwright/test";
-import { ADMIN, PASSWORD, apiAs, expect, expectAccessible, ownInstall, shiftTab, tab, test } from "./fixtures.ts";
+import { ADMIN, PASSWORD, apiAs, expect, expectAccessible, ownInstall, shiftTab, signIn, tab, test } from "./fixtures.ts";
 import { png } from "./media.ts";
 
 // The WordPress test (D23) again, by keyboard alone: no click, hover or other mouse event.
@@ -11,24 +11,33 @@ const KEY = mac
   ? { home: "Meta+ArrowLeft", end: "Meta+ArrowRight", docEnd: "Meta+ArrowDown" }
   : { home: "Home", end: "End", docEnd: "Control+End" };
 
-/** Fails when the focused element sits under the sticky top bar or the publish box. */
+/** Fails when the focused element sits under the sticky top bar or the publish box. Gives how
+ * far the page and the sidebar column were scrolled, so a caller can tell the check had
+ * something to catch. */
 async function expectFocusUncovered(page: Page) {
-  const covered = await page.evaluate(() => {
+  const { covered, page: pageY, side } = await page.evaluate(async () => {
+    // WebKit scrolls a newly focused element into view a frame later.
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    const scrolled = { page: window.scrollY, side: document.querySelector(".side")?.scrollTop ?? 0 };
     const el = document.activeElement;
     // A modal dialog is drawn above everything, the bar included.
-    if (!el || el === document.body || el.closest("dialog")) return null;
+    if (!el || el === document.body || el.closest("dialog")) return { covered: null, ...scrolled };
     const r = el.getBoundingClientRect();
     for (const cover of document.querySelectorAll("header, .box.publish")) {
-      if (cover.contains(el)) continue;
+      if (cover.contains(el) || el.contains(cover)) continue;
       const c = cover.getBoundingClientRect();
       if (r.left < c.right && c.left < r.right && r.top < c.bottom && c.top < r.bottom) {
         const name = el.getAttribute("aria-label") ?? el.textContent?.trim().slice(0, 40) ?? "";
-        return `<${el.tagName.toLowerCase()}> "${name}" at y ${Math.round(r.top)} is under <${cover.tagName.toLowerCase()} class="${cover.className}"> (to y ${Math.round(c.bottom)})`;
+        return {
+          covered: `<${el.tagName.toLowerCase()}> "${name}" at y ${Math.round(r.top)} is under <${cover.tagName.toLowerCase()} class="${cover.className}"> (to y ${Math.round(c.bottom)})`,
+          ...scrolled,
+        };
       }
     }
-    return null;
+    return { covered: null, ...scrolled };
   });
   expect(covered, "focus hidden under a sticky element").toBeNull();
+  return { page: pageY, side };
 }
 
 const focused = (target: Locator) => target.evaluate((el) => el === document.activeElement).catch(() => false);
@@ -43,9 +52,12 @@ async function tabTo(page: Page, target: Locator) {
     return !!from && from !== document.body && !!(from.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_PRECEDING);
   });
   const stops: string[] = [];
-  for (let i = 0; i < 100 && !(await focused(target)); i++) {
+  const most = { page: 0, side: 0 };
+  for (let i = 0; i < 200 && !(await focused(target)); i++) {
     await (back ? shiftTab(page) : tab(page));
-    await expectFocusUncovered(page);
+    const scrolled = await expectFocusUncovered(page);
+    most.page = Math.max(most.page, scrolled.page);
+    most.side = Math.max(most.side, scrolled.side);
     stops.push(
       await page.evaluate(() => {
         const el = document.activeElement;
@@ -54,6 +66,7 @@ async function tabTo(page: Page, target: Locator) {
     );
   }
   await expect(target, `stops on the way: ${stops.slice(-20).join(" | ")}`).toBeFocused({ timeout: 1000 });
+  return most;
 }
 
 /** Presses `key` until `target` has focus: arrows along a toolbar or tab list. */
@@ -268,4 +281,33 @@ test("the WordPress test by keyboard alone, with bulk actions", { tag: "@cross" 
     await api?.dispose();
     await own.stop();
   }
+});
+
+// A screen taller than the window, its sidebar column taller than its own box: every field
+// scrolls into view somewhere, under the top bar or past the publish box if anything is wrong.
+test.describe("a tall screen", { tag: "@cross" }, () => {
+  test.use({ viewport: { width: 1280, height: 500 } });
+
+  test("Tab and Shift+Tab through every field never leave focus under the top bar or the publish box", async ({ page, admin }) => {
+    const slug = `tall_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
+    const main = Array.from({ length: 30 }, (_, i) => ({ name: `main${i + 1}`, label: `Main ${i + 1}`, type: "text" }));
+    const side = Array.from({ length: 10 }, (_, i) => ({ name: `side${i + 1}`, label: `Side ${i + 1}`, type: "text", admin: { position: "sidebar" } }));
+    const res = await admin.post("/api/admin/collections", {
+      data: { slug, admin: { hidden: true }, versions: { drafts: true }, fields: [...main, ...side] },
+    });
+    expect(res.status(), await res.text()).toBe(201);
+    const made = await admin.post(`/api/${slug}`, { data: { main1: "Tall" } });
+    expect(made.status(), await made.text()).toBe(201);
+    await signIn(page, "admin");
+    await page.goto(`/admin/collections/${slug}/${((await made.json()) as { id: string }).id}/`);
+    await expect(page.getByLabel("Main 30", { exact: true })).toBeVisible();
+
+    const down = await tabTo(page, page.getByLabel("Side 10", { exact: true }));
+    const publish = page.getByRole("group", { name: "Publish", exact: true }).getByRole("button", { name: "Publish", exact: true });
+    await tabTo(page, publish);
+    const up = await tabTo(page, page.getByLabel("Main 1", { exact: true }));
+    // The check had something to catch: the page scrolled, and so did the sidebar column.
+    expect(Math.max(down.page, up.page), "the page never scrolled").toBeGreaterThan(0);
+    expect(Math.max(down.side, up.side), "the sidebar column never scrolled").toBeGreaterThan(0);
+  });
 });

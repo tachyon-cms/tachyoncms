@@ -1,3 +1,6 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 import { audit, auditSource, screenOf } from "./axe-audit.mjs";
@@ -92,4 +95,10 @@ test.describe("stale", () => {
 });
 `;
   expect(gaps(src)).toEqual(["dashboard"]);
+});
+
+test("finding too few screens or dialogs is an error, not a pass: the patterns must have broken", () => {
+  const dir = mkdtempSync(join(tmpdir(), "axe-audit-"));
+  writeFileSync(join(dir, "a.spec.ts"), 'test("a", async ({ page }) => {\n  await page.goto("/admin/");\n  await expectAccessible(page);\n});\n');
+  expect(() => audit(dir)).toThrow(/found only 1 kind of screen and 0 dialogs/);
 });

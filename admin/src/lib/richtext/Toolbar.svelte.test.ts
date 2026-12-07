@@ -239,3 +239,30 @@ test("a pasted image lands where it was pasted, though text was typed before it 
   upload.done({ id: P1, filename: "cat.png" });
   await vi.waitFor(() => expect(r.emitted()).toEqual(doc(para("Xabc"), { type: "upload", attrs: { relationTo: "pics", value: P1 } })));
 });
+
+test("a style picked by keyboard keeps focus on the list; one picked by pointer goes back to the text", async () => {
+  renderField("richText", { features: ["heading"] }, doc(para("ab")));
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  const style = within(await toolbar()).getByRole("combobox", { name: "Text style" }) as HTMLSelectElement;
+
+  // Firefox and Safari change a closed list on each arrow or letter: focus must stay to go on.
+  style.focus();
+  await fireEvent.keyDown(style, { key: "h" });
+  await fireEvent.change(style, { target: { value: "h1" } });
+  expect(editorOf(box).getJSON().content?.[0]).toMatchObject({ type: "heading", attrs: { level: 1 } });
+  expect(document.activeElement).toBe(style);
+
+  // Picked from the open list with a pointer: the choice is made, so back to writing.
+  await fireEvent.pointerDown(style);
+  style.focus();
+  await fireEvent.change(style, { target: { value: "h2" } });
+  expect(editorOf(box).getJSON().content?.[0]).toMatchObject({ type: "heading", attrs: { level: 2 } });
+  // TipTap focuses on the next frame.
+  await vi.waitFor(() => expect(box.contains(document.activeElement)).toBe(true));
+
+  // A key after a pointer counts as the keyboard again.
+  style.focus();
+  await fireEvent.keyDown(style, { key: "p" });
+  await fireEvent.change(style, { target: { value: "p" } });
+  expect(document.activeElement).toBe(style);
+});

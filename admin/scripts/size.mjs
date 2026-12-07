@@ -92,7 +92,9 @@ export function overBudget(m) {
   const kb = (n) => `${(n / KB).toFixed(1)} KB`;
   const out = [];
   for (const [key, [name]] of Object.entries(CEILINGS))
-    if (m[key] > BUDGETS[key] * KB) out.push(`The ${name} is ${kb(m[key])} gzip, over its ${BUDGETS[key]} KB budget.`);
+    if (m[key] > BUDGETS[key] * KB) out.push(
+        `The ${name} is ${kb(m[key])} gzip, over its ${BUDGETS[key]} KB budget. If it has to grow, raise BUDGETS in size.mjs in the same PR, with the reason, to the new size plus 10% (at most ${CEILINGS[key][1]} KB).`,
+      );
   if (m.noPreload) out.push("index.html has no modulepreload links, so the sign-in JS could not be measured.");
   if (m.noSignInNode) out.push("app.js names no /sign-in route, so the sign-in JS could not be measured.");
   for (const f of m.maps) out.push(`${f} is a source map, and build/ must not ship one.`);
