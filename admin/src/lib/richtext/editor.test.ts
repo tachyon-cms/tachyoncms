@@ -340,7 +340,8 @@ test("stored links the server won't keep are named in the notice", async () => {
 test("the notice region stays in the accessibility tree while empty", async () => {
   renderField("richText", {}, one([]));
   await screen.findByRole("textbox", { name: "Thing" });
-  const status = screen.getByRole("status");
+  // The notice is the first live region; the one after it tells of pasted files.
+  const status = screen.getAllByRole("status")[0];
   expect(status.textContent).toBe("");
   expect(status.classList.contains("vh")).toBe(true);
 });
@@ -351,4 +352,53 @@ test("clicking the field's label focuses the editor", async () => {
   const label = screen.getByText("Thing", { selector: "label" });
   await fireEvent.click(label);
   await vi.waitFor(() => expect(document.activeElement).toBe(box));
+});
+
+const pasted = async (html: string, features?: string[]) => {
+  globalThis.ClipboardEvent ??= class extends Event {} as unknown as typeof ClipboardEvent;
+  const { editor, changes, dom } = await open({ type: "doc", content: [{ type: "paragraph" }] }, features);
+  await fireEvent.focus(dom);
+  editor.view.pasteHTML(html);
+  return { editor, changes, sent: () => canonical(normalise(editor.getJSON())) };
+};
+
+test("pasted HTML keeps what the schema has and drops styles, scripts and handlers", async () => {
+  const { sent, editor } = await pasted(
+    '<style>p{color:red}</style><script>alert(1)</script><p style="color:red" onclick="alert(1)"><b>a</b><span style="font-family:x">b</span><img src="https://x.example/i.png" onerror="alert(1)"><iframe src="https://x.example"></iframe></p>',
+  );
+  expect(sent()).toEqual({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "a", marks: [{ type: "bold" }] }, { type: "text", text: "b" }] }] });
+  expect(editor.view.dom.querySelectorAll("[style], [onclick], [onerror], script, iframe, img")).toHaveLength(0);
+});
+
+test("pasted formatting the field doesn't allow is dropped or turned into plain text", async () => {
+  const { sent } = await pasted(
+    '<h2>Head</h2><ul><li><p><b>one</b> <a href="https://x.example">two</a></p></li></ul><blockquote><p>q</p></blockquote><pre><code>c</code></pre><hr><table><tr><td>t</td></tr></table><p>a<br>b</p>',
+    ["italic"],
+  );
+  expect(sent()).toEqual({
+    type: "doc",
+    content: [para("Head"), para("one two"), para("q"), para("c"), para("t"), para("a b")],
+  });
+});
+
+test("pasted values the server refuses are made ones it takes", async () => {
+  const { sent } = await pasted(
+    '<pre><code class="language-c#">x</code></pre><table><tr><td colspan="5000">a</td></tr><tr><td>b</td><td>c</td><td>d</td></tr></table>',
+  );
+  const out = sent();
+  expect(out.content?.[0]).toEqual({ type: "codeBlock", content: [{ type: "text", text: "x" }] });
+  const rows = out.content?.[1].content ?? [];
+  const width = (row: JSONContent) => (row.content ?? []).reduce((n, c) => n + Number(c.attrs?.colspan ?? 1), 0);
+  expect(rows.map(width)).toEqual([3, 3]);
+  expect(JSON.stringify(out)).not.toMatch(/5000/);
+});
+
+function para(text: string): JSONContent {
+  return { type: "paragraph", content: [{ type: "text", text }] };
+}
+
+test("a link to a document has no href in the editor", async () => {
+  renderField("richText", {}, one([{ type: "link", attrs: { doc: { relationTo: "posts", value: "p1" } } }]));
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  expect(box.querySelector("a")!.hasAttribute("href")).toBe(false);
 });

@@ -25,3 +25,18 @@ test("an edit normalise can't take is never lost silently: the field says so and
   // Nothing half-made is sent: the value is still the stored one.
   expect(r.emitted()).toEqual(stored);
 });
+
+test("a new value from outside clears what the last edit couldn't save", async () => {
+  const stored = { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "a" }] }] };
+  const r = renderField("richText", {}, stored);
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  await fireEvent.focus(box);
+  (box as HTMLElement & { editor: Editor }).editor.commands.insertContent("b");
+  await screen.findByText(/This text can't be saved/);
+  // The stale dialog's Reload: the stored value again, as a load.
+  const fresh = { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "theirs" }] }] };
+  r.set(fresh);
+  await vi.waitFor(() => expect(screen.queryByText(/This text can't be saved/)).toBeNull());
+  expect(r.invalid.get("f")).toBeUndefined();
+  expect(box.getAttribute("aria-invalid")).toBeNull();
+});

@@ -1,10 +1,19 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { getAllContexts, untrack } from "svelte";
   import { canonicalJson } from "#lib/form/canonical.ts";
   import { t } from "#lib/i18n/t.ts";
   import { fieldLabel } from "#lib/schema/labels.ts";
   import type { Editor } from "#lib/richtext/editor.ts";
   import { canonical, disallowed, normalise, plainText, refusedHrefs, type StoredDoc } from "#lib/richtext/normalise.ts";
+  import BlockView from "#lib/richtext/nodes/BlockView.svelte";
+  import RelationshipView from "#lib/richtext/nodes/RelationshipView.svelte";
+  import UploadView from "#lib/richtext/nodes/UploadView.svelte";
+  import { svelteView } from "#lib/richtext/nodes/view.svelte.ts";
+  import Toolbar from "#lib/richtext/Toolbar.svelte";
+  import { checkFile, refusal, sendFile, uploadOf } from "#lib/media/upload.ts";
+  import { labelOf } from "#lib/schema/labels.ts";
+  import { can } from "#lib/session.svelte.ts";
+  import { schemaOf } from "./relationship.ts";
   import Field from "./Field.svelte";
   import { reportInvalid } from "./invalid.svelte.ts";
   import { formContext, type FieldProps } from "./props.ts";
@@ -45,6 +54,7 @@
     upload: () => t("richtext.feature.upload"),
   };
   const features = $derived(Array.isArray(field.features) ? (field.features as string[]) : undefined);
+  const allowed = (f: string) => !features || features.includes(f);
   const list = new Intl.ListFormat("en", { type: "conjunction" });
 
   // What a normalise throw said of the last edit; while set, the form refuses to save.
@@ -73,6 +83,60 @@
   }
 
   let load: ((e: Editor, value: unknown) => void) | undefined;
+  let arm: ((e: Editor) => void) | undefined;
+
+  // Node views draw with the form's own context: its links, errors and lists.
+  const context = getAllContexts();
+  const base = () => ({ field, base: path, readOnly, context, arm: (e: Editor) => arm?.(e) });
+  const views = {
+    relationship: svelteView(RelationshipView, base),
+    upload: svelteView(UploadView, base),
+    block: svelteView(BlockView, base),
+  };
+
+  // What happened to the last files pasted or dropped, read out as it changes.
+  let said = $state("");
+
+  /** Pasted or dropped images go to the field's first upload collection (D17); the editor
+   * takes no other files. */
+  function onFiles(files: File[], at: number): boolean {
+    const images = files.filter((f) => f.type.startsWith("image/"));
+    if (!images.length) return false;
+    const slug = Object.keys((field.upload as { collections?: Record<string, unknown> } | undefined)?.collections ?? {})[0];
+    const schema = slug ? schemaOf(slug) : undefined;
+    const into = schema ? labelOf(schema).plural : "";
+    for (const file of images) {
+      const name = file.name || "image";
+      if (!allowed("upload") || !schema) {
+        said = t("richtext.paste.noFiles", { name, label: fieldLabel(field) });
+        continue;
+      }
+      if (!can(slug, "create")) {
+        said = t("richtext.paste.cantCreate", { name, label: into });
+        continue;
+      }
+      const refused = checkFile(file, uploadOf(schema) ?? {});
+      if (refused) {
+        said = refused;
+        continue;
+      }
+      said = t("richtext.paste.uploading", { name, label: into });
+      sendFile(slug, file, {}, { onProgress: () => {} }).then(
+        (doc) => {
+          const e = editor;
+          if (!e || typeof doc.id !== "string") return;
+          const title = typeof doc.filename === "string" ? doc.filename : doc.id;
+          form.links.set(`${slug}:${doc.id}`, typeof doc.thumbnailURL === "string" ? { title, thumbnail: doc.thumbnailURL } : { title });
+          e.chain()
+            .insertContentAt(Math.min(at, e.state.doc.content.size), { type: "upload", attrs: { relationTo: slug, value: doc.id } })
+            .run();
+          said = t("richtext.paste.uploaded", { name, label: into });
+        },
+        (err: unknown) => (said = t("richtext.paste.failed", { name, reason: refusal(err) })),
+      );
+    }
+    return true;
+  }
 
   /** Makes the editor in `host`, as editable as the field is now; a field that turns read-only
    * or back gets a new one, since links render differently in each. */
@@ -80,10 +144,13 @@
     let gone = false;
     let mine: Editor | undefined;
     untrack(() => {
+      // A new editor holds the stored value: nothing unsaved is left of the last one.
+      unsaveable = "";
       (async () => {
         const kit = await import("#lib/richtext/editor.ts");
         if (gone) return;
         load = kit.load;
+        arm = kit.arm;
         const stored = value;
         holds = key(stored);
         const e = await kit.createEditor(host, {
@@ -106,6 +173,8 @@
             form.edited?.(path);
           },
           onContentError: () => (phase = "broken"),
+          views,
+          onFiles,
         });
         mine = e;
         if (gone || phase === "broken") return e.destroy();
@@ -148,6 +217,8 @@
     const e = editor;
     if (!e || !load || k === holds) return;
     holds = k;
+    // What the editor held is gone, and with it what couldn't be saved of it.
+    unsaveable = "";
     try {
       load(e, untrack(() => value));
     } catch {
@@ -158,7 +229,7 @@
 
 <Field {field} {errors} {readOnly} {compact}>
   {#snippet children(a)}
-    <div class="rich" {@attach () => labelFocus(a.id)}>
+    <div class={["rich", editor && !readOnly && "tools"]} {@attach () => labelFocus(a.id)}>
       {#if phase === "broken"}
         <p class="notice" id="{a.id}-broken">{t("richtext.cantEdit")}</p>
         <div class="fallback" role="region" aria-label={fieldLabel(field)} aria-describedby="{a.id}-broken">{plainText(value)}</div>
@@ -166,10 +237,15 @@
         <p class={["notice", !notice && "vh"]} id="{a.id}-notice" role="status">{notice}</p>
         {#if phase === "loading"}<p class="hint">{t("richtext.loading")}</p>{/if}
         {#if phase === "failed"}<p class="field-error">{t("richtext.loadFailed")}</p>{/if}
+        {#if editor && !readOnly}
+          {@const e = editor}
+          <Toolbar editor={e} {field} {path} label={fieldLabel(field)} {allowed} onarm={() => arm?.(e)} />
+        {/if}
         {#key readOnly}
           <div class="editor" class:ro={readOnly} {@attach mount} {@attach () => void (attrs = aria(a, a.id))}></div>
         {/key}
         {#if unsaveable}<p class="field-error" id="{a.id}-unsaveable">{t("richtext.unsaveable", { detail: unsaveable })}</p>{/if}
+        <p class="said" role="status">{said}</p>
       {/if}
     </div>
   {/snippet}
@@ -190,6 +266,7 @@
   }
   /* Empty, it stays in the accessibility tree, so what's put in it later is announced. */
   .notice:global(.vh) {
+    margin: 0;
     border: 0;
     padding: 0;
   }
@@ -202,6 +279,18 @@
     background: var(--c-surface);
     line-height: 1.6;
     overflow-wrap: anywhere;
+  }
+  .tools .editor :global(.ProseMirror) {
+    border-top: 0;
+    border-radius: 0 0 4px 4px;
+  }
+  .said {
+    margin: 0.375rem 0 0;
+    color: var(--c-muted);
+    font-size: 0.875rem;
+  }
+  .said:empty {
+    margin: 0;
   }
   .editor :global(.ProseMirror:focus) {
     border-color: var(--c-focus);
@@ -259,6 +348,11 @@
   .editor :global(a) {
     color: var(--c-accent);
   }
+  /* A link's box as tall as the line (24 px): inside the editor, itself a target, axe holds it
+   * to WCAG 2.5.8 even alone on a line. The padding moves nothing around it. */
+  .editor :global(.ProseMirror a) {
+    padding-block: 3px;
+  }
   .editor :global(hr) {
     border: 0;
     border-top: 1px solid var(--c-line);
@@ -300,6 +394,12 @@
     height: 1.6em;
     margin: 0;
   }
+  /* 24 px: a target that size needs no spacing to meet WCAG 2.5.8. */
+  .editor :global(ul[data-type="taskList"] input[type="checkbox"]) {
+    width: 1.5rem;
+    height: 1.5rem;
+    margin: 0;
+  }
   .editor :global(li > * > p),
   .editor :global(li > p) {
     margin-bottom: 0.25rem;
@@ -313,5 +413,63 @@
   }
   .editor :global(.ProseMirror-selectednode) {
     outline: 2px solid var(--c-focus);
+  }
+  /* The embeds (D17): a quiet frame, set apart from the text by its rule on the left. */
+  .editor :global(.rt-node) {
+    margin: 0 0 0.75rem;
+    padding: 0.5rem 0.75rem 0.75rem;
+    border: 1px solid var(--c-line);
+    border-left: 3px solid var(--c-accent);
+    border-radius: 4px;
+    background: var(--c-bg);
+    line-height: 1.5;
+    white-space: normal;
+    cursor: default;
+  }
+  .editor :global(.rt-node .head) {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 0.25rem;
+  }
+  .editor :global(.rt-node .kind) {
+    flex: 1;
+    font-weight: 600;
+  }
+  .editor :global(.rt-node .acts) {
+    display: flex;
+  }
+  .editor :global(.rt-node .acts button) {
+    display: grid;
+    place-items: center;
+    width: 2rem;
+    min-height: 2rem;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: var(--c-muted);
+  }
+  .editor :global(.rt-node .acts button:hover:not(:disabled)) {
+    background: var(--c-surface);
+    color: var(--c-text);
+  }
+  .editor :global(.rt-node .acts .remove:hover) {
+    color: var(--c-danger);
+  }
+  .editor :global(.rt-node .acts button:disabled) {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+  /* Inside the editor, which is itself a target, a link needs 24 px of its own (WCAG 2.5.8). */
+  .editor :global(.rt-node a) {
+    display: inline-block;
+    min-height: 1.5rem;
+    line-height: 1.5rem;
+  }
+  .editor :global(.rt-node .fields) {
+    margin-top: 0.5rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid var(--c-line);
   }
 </style>

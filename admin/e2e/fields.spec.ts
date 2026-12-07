@@ -5,7 +5,8 @@ import { ADMIN, expect, expectAccessible, signIn, test, uniqueTitle } from "./fi
 test.use({ timezoneId: "Pacific/Auckland" });
 
 /** A field's control by its label, "(required)" or not. */
-const field = (page: Page, name: string) => page.getByLabel(new RegExp(`^${name}(\\s\\(required\\))?$`));
+// Not a button: the rich text toolbar has a Code button of its own.
+const field = (page: Page, name: string) => page.getByLabel(new RegExp(`^${name}(\\s\\(required\\))?$`)).and(page.locator(":not(button)"));
 const group = (page: Page, name: string) => page.getByRole("group", { name });
 // Create on a new document, Save on a stored one.
 const save = (page: Page) => page.getByRole("button", { name: /^(Save|Create)$/ });

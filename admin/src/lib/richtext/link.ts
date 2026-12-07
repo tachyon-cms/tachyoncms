@@ -16,11 +16,13 @@ export const linkMark = (autolink: boolean) =>
         newTab: { default: null, rendered: false },
       };
     },
-    // Read-only, the editor's links are focusable and clickable, so they get nothing to follow.
+    // Read-only, the editor's links are focusable and clickable, so they get nothing to follow;
+    // nor does a link to a document, which has no web address of its own (`href=""` is this page).
     renderHTML(props) {
       const out = this.parent!(props);
-      if (this.editor?.options.editable || !Array.isArray(out)) return out;
+      if (!Array.isArray(out)) return out;
       const [tag, attrs, ...rest] = out as [string, Record<string, unknown>, ...unknown[]];
+      if (this.editor?.options.editable && attrs.href) return out;
       const kept = { ...attrs };
       delete kept.href;
       return [tag, kept, ...rest] as typeof out;
