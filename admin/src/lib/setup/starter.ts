@@ -1,5 +1,6 @@
 import { request } from "#lib/api/client.ts";
 import { ApiError } from "#lib/api/errors.ts";
+import { t } from "#lib/i18n/t.ts";
 import type { Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import blog from "./blog.json";
 
@@ -8,21 +9,50 @@ export const BLOG = blog.collections as Schema[];
 
 /** An entry's progress; "stopped" is one never sent because an earlier one failed. */
 export type StepState = "waiting" | "working" | "made" | "skipped" | "failed" | "stopped";
-export type StarterResult = { made: string[]; skipped: string[]; error?: ApiError; failed?: string };
+export type StarterResult = { made: string[]; skipped: string[]; error?: ApiError; failed?: string; aborted?: boolean };
+type Options = { signal?: AbortSignal; pollMs?: number; polls?: number };
+type Job = { id: string; state: string; result?: { status?: number; problem?: { title?: string; detail?: string; errors?: ApiError["errors"] } } };
 
-/** Makes each schema with `POST /api/admin/collections`, one at a time and in order. A 409 means
- * the slug is taken, so that entry is skipped and reported; any other error stops there,
- * leaving what was made. `onStep` hears each entry's progress. */
-export async function applyStarter(entries: Schema[], onStep?: (slug: string, state: StepState) => void): Promise<StarterResult> {
+// The server's words for a slug that's taken (`DbError::Conflict`); it gives a 409 no code.
+const TAKEN = /^collection `[^`]+` already exists$/;
+
+/** Waits for a queued create (`GET /api/admin/jobs/{id}`) for up to `polls` checks. Throws the
+ * job's problem if it failed, or says it's still going if the wait runs out. */
+async function settled(id: string, { signal, pollMs = 1000, polls = 60 }: Options): Promise<void> {
+  for (let i = 0; i < polls; i++) {
+    await new Promise((r) => setTimeout(r, pollMs));
+    if (signal?.aborted) return;
+    const job = await request<Job>("GET", `/api/admin/jobs/${id}`, { signal });
+    if (job.state === "done") return;
+    if (job.state === "failed" || job.state === "cancelled") {
+      const p = job.result?.problem ?? {};
+      throw new ApiError({ status: job.result?.status ?? 500, title: p.title ?? t("starter.jobFailed"), detail: p.detail, errors: p.errors });
+    }
+  }
+  throw new ApiError({ status: 0, title: t("starter.jobFailed"), detail: t("starter.stillRunning", { id }) });
+}
+
+/** Makes each schema with `POST /api/admin/collections`, one at a time and in order. A 409
+ * saying the slug is taken skips that entry and reports it; any other error stops there,
+ * leaving what was made. A create the server queues counts once its job is done. `onStep`
+ * hears each entry's progress; after `signal` aborts nothing more is sent or reported. */
+export async function applyStarter(
+  entries: Schema[],
+  onStep?: (slug: string, state: StepState) => void,
+  opts: Options = {},
+): Promise<StarterResult> {
   const result: StarterResult = { made: [], skipped: [] };
+  const { signal } = opts;
   for (const entry of entries) {
+    if (signal?.aborted) return { ...result, aborted: true };
     onStep?.(entry.slug, "working");
     try {
-      // shortcut: a 202 (the create queued as a job) counts as made; a fresh install has no
-      // rows to scan, so it never queues. Wait on the job if starters reach older installs.
-      await request("POST", "/api/admin/collections", { json: entry });
+      const answer = await request<{ job?: { id: string } } | undefined>("POST", "/api/admin/collections", { json: entry, signal });
+      // A 202 carries the job; a 201 carries the schema.
+      if (answer?.job) await settled(answer.job.id, opts);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
+      if (signal?.aborted) return { ...result, aborted: true };
+      if (e instanceof ApiError && e.status === 409 && TAKEN.test(e.detail)) {
         result.skipped.push(entry.slug);
         onStep?.(entry.slug, "skipped");
         continue;
@@ -31,6 +61,7 @@ export async function applyStarter(entries: Schema[], onStep?: (slug: string, st
       const error = e instanceof ApiError ? e : new ApiError({ status: 0, title: String(e) });
       return { ...result, error, failed: entry.slug };
     }
+    if (signal?.aborted) return { ...result, aborted: true };
     result.made.push(entry.slug);
     onStep?.(entry.slug, "made");
   }

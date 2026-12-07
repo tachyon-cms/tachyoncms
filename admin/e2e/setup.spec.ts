@@ -49,13 +49,26 @@ test("the WordPress test: setup, the Blog starter, an image, a post with links, 
   const own = await ownInstall();
   const base = own.base;
   const sidebar = page.getByRole("navigation", { name: "Main" });
+  let api: Awaited<ReturnType<typeof apiAs>> | undefined;
   try {
     await page.goto(`${base}/admin/`);
     await createAccount(page);
     await expect(page.getByRole("heading", { name: "Start with" })).toBeFocused();
+    // The Finish button goes away as the starter starts: focus must move to its progress, never
+    // fall back to the page, at any point while it runs.
+    await page.evaluate(() => {
+      const w = window as unknown as { onBody: number };
+      w.onBody = 0;
+      const check = () => void (document.activeElement === document.body && w.onBody++);
+      new MutationObserver(check).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+    });
     await page.getByRole("button", { name: "Finish setup" }).click();
     const progress = page.getByRole("list", { name: "Blog starter progress" });
-    await expect(page.getByText("Your blog is ready to write in.")).toBeVisible();
+    await expect(progress).toBeFocused();
+    await expect(page.getByRole("status").filter({ hasText: "Your blog is ready to write in." })).toBeAttached();
+    await expect(page.locator("p.done")).toHaveText("Your blog is ready to write in.");
+    expect(await page.evaluate(() => (window as unknown as { onBody: number }).onBody)).toBe(0);
+    await expect(progress).toBeFocused();
     for (const label of ["Media", "Categories", "Pages", "Posts", "Site"])
       await expect(progress.getByRole("listitem").filter({ hasText: label })).toContainText("Added");
     await expectAccessible(page);
@@ -68,6 +81,13 @@ test("the WordPress test: setup, the Blog starter, an image, a post with links, 
     await sidebar.getByRole("link", { name: "Media", exact: true }).click();
     await page.locator('input[type="file"]').setInputFiles([png("sunrise.png")]);
     const details = page.getByRole("region", { name: "Details for 1 file" });
+    // The starter makes alt text required: without it the upload is refused.
+    await details.getByRole("button", { name: "Upload 1 file" }).click();
+    await expect(details.getByText("Alt text is required")).toBeVisible();
+    api = await apiAs(ADMIN.email, PASSWORD, base);
+    const bare = await api.post("/api/media", { multipart: { file: png("bare.png") } });
+    expect(bare.status(), await bare.text()).toBe(422);
+    expect(((await bare.json()) as { errors: { path: string }[] }).errors.map((e) => e.path)).toEqual(["alt"]);
     await details.getByLabel(/Alt text/).fill("The sun over the hills");
     await details.getByRole("button", { name: "Upload 1 file" }).click();
     await expect(page.getByRole("link", { name: /sunrise/ }).getByRole("img", { name: "The sun over the hills" })).toBeVisible();
@@ -133,11 +153,9 @@ test("the WordPress test: setup, the Blog starter, an image, a post with links, 
     await expect(publish.locator("p").filter({ hasText: /^Status:/ })).toHaveText("Status: Published");
     // What was published is what was written: the heading, both links and the image.
     const id = /posts\/([0-9a-f-]{36})\//.exec(page.url())![1];
-    const api = await apiAs(ADMIN.email, PASSWORD, base);
     const post = (await (await api.get(`/api/posts/${id}?depth=0`)).json()) as { status: string; content: unknown };
     const page_ = (await (await api.get("/api/pages?depth=0")).json()) as { docs: { id: string }[] };
     const file = (await (await api.get("/api/media?depth=0")).json()) as { docs: { id: string }[] };
-    await api.dispose();
     expect(post.status).toBe("published");
     const text = (text: string, marks?: unknown[]) => ({ type: "text", text, ...(marks && { marks }) });
     expect(post.content).toEqual({
@@ -168,6 +186,7 @@ test("the WordPress test: setup, the Blog starter, an image, a post with links, 
     await sidebar.getByRole("link", { name: "Posts", exact: true }).click();
     await expect(page.getByRole("row").filter({ hasText: "Hello world" })).toContainText("Published");
   } finally {
+    await api?.dispose();
     await own.stop();
   }
 });

@@ -154,7 +154,10 @@ test.describe("the shell", { tag: "@cross" }, () => {
       await expect(page.getByText("Nothing here yet. Create a collection with tachyon schema apply, or start from the Blog starter.")).toBeVisible();
       await expectAccessible(page);
       await page.getByRole("button", { name: "Start from the Blog starter" }).click();
-      await expect(page.getByText("Your blog is ready to write in.")).toBeVisible();
+      // The button is gone; focus moves to the progress, and the outcome is announced.
+      await expect(page.getByRole("list", { name: "Blog starter progress" })).toBeFocused();
+      await expect(page.getByRole("status").filter({ hasText: "Your blog is ready to write in." })).toBeAttached();
+      await expect(page.locator("p.done")).toHaveText("Your blog is ready to write in.");
       await expectAccessible(page);
       // The new collections show without a reload.
       await expect(glance(page).getByRole("link", { name: "0 Posts" })).toBeVisible();

@@ -145,7 +145,7 @@ test("Blog applies the starter entry by entry, reports a skipped one, then offer
   await vi.waitFor(() => screen.getByRole("heading", { name: "Start with" }));
   fetchMock.mockImplementation(async (_url, init) => {
     const slug = init?.body ? JSON.parse(String(init.body)).slug : "";
-    if (init?.method === "POST") return slug === "categories" ? answer(409, { title: "Conflict" }) : answer(201, {});
+    if (init?.method === "POST") return slug === "categories" ? answer(409, { title: "Conflict", detail: "collection `categories` already exists" }) : answer(201, {});
     return answer(200, String(_url).includes("/access") ? { collections: {}, globals: {}, schemas: true } : { id: "u1", docs: [] });
   });
   await fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));

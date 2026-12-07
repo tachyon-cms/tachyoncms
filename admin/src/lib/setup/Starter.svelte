@@ -14,7 +14,6 @@
   let states = $state<Record<string, StepState>>(Object.fromEntries(BLOG.map((e) => [e.slug, "waiting"])));
   let result = $state<StarterResult>();
   let problem = $state<Problem>();
-  let end = $state<HTMLElement>();
   const words: Record<StepState, () => string> = {
     waiting: () => t("starter.state.waiting"),
     working: () => t("starter.state.working"),
@@ -24,15 +23,32 @@
     stopped: () => t("starter.state.stopped"),
   };
 
+  let list = $state<HTMLElement>();
+  // What a screen reader hears: each entry as it's sent, then how it ended.
+  let said = $state("");
+  // Leaving mid-apply sends nothing more and reports nothing.
+  const leaving = new AbortController();
+  // The reload of the schemas after it, which can fail even when every entry was made.
+  let reloadProblem = $state<Problem>();
+
   async function run() {
-    const r = await applyStarter(BLOG, (slug, state) => (states[slug] = state));
+    const r = await applyStarter(
+      BLOG,
+      (slug, state) => {
+        states[slug] = state;
+        if (state === "working") said = t("starter.adding", { label: label(slug) });
+      },
+      { signal: leaving.signal },
+    );
+    if (r.aborted) return;
     for (const slug in states) if (states[slug] === "waiting") states[slug] = "stopped";
     try {
       await loadSession();
     } catch (e) {
       // What was made is made; the sidebar catches up on the next page load.
-      problem ??= errorText(e);
+      reloadProblem = errorText(e);
     }
+    if (leaving.signal.aborted) return;
     if (r.error) {
       // A refused schema's reasons are in its field errors; the title alone says only "invalid".
       const reasons = r.error.errors.map((e) => (e.path ? `${e.path}: ${e.message}` : e.message)).join("; ");
@@ -40,16 +56,21 @@
       problem = { text: t("starter.failed", { label: label(r.failed!), message: r.error.detail || reasons || text }), requestId };
     }
     result = r;
+    said = r.error ? t("starter.stoppedAt", { label: label(r.failed!) }) : t("starter.done");
     onended?.(r);
-    // Focus the outcome, so it's read out once, as the setup errors are.
-    queueMicrotask(() => end?.focus());
   }
 
-  onMount(() => void run());
+  onMount(() => {
+    // The button that started it is gone, so focus lands here rather than on the page.
+    list?.focus();
+    void run();
+    return () => leaving.abort();
+  });
 </script>
 
 <div class="starter">
-  <ol aria-label={t("starter.progress")} aria-busy={!result}>
+  <p class="vh" role="status">{said}</p>
+  <ol aria-label={t("starter.progress")} aria-busy={!result} tabindex="-1" bind:this={list}>
     {#each BLOG as entry (entry.slug)}
       {@const state = states[entry.slug]}
       <li class={state}>
@@ -60,11 +81,14 @@
     {/each}
   </ol>
   {#if result}
-    <div class="end" tabindex="-1" bind:this={end}>
+    <div class="end">
       {#if problem}
         <Banner text={problem.text} requestId={problem.requestId} />
       {:else}
         <p class="done">{t("starter.done")}</p>
+      {/if}
+      {#if reloadProblem && !problem}
+        <Banner text={reloadProblem.text} requestId={reloadProblem.requestId} />
       {/if}
       {#if result.skipped.length}
         <p>{t("starter.skipped", { count: result.skipped.length, list: result.skipped.map(label).join(", ") })}</p>
@@ -141,8 +165,8 @@
       animation: none;
     }
   }
-  .end {
-    outline-offset: 4px;
+  ol {
+    outline-offset: 2px;
   }
   .end p {
     margin: 0 0 0.75rem;

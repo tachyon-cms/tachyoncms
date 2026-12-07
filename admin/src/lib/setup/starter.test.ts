@@ -48,7 +48,9 @@ test("a 409 is skipped and reported; another error stops", async () => {
 });
 
 test("a second apply skips every entry", async () => {
-  fetchMock.mockImplementation(async () => answer(409, { title: "Conflict" }));
+  fetchMock.mockImplementation(async (_url, init) =>
+    answer(409, { title: "Conflict", detail: `collection \`${JSON.parse(String(init?.body)).slug}\` already exists` }),
+  );
   expect(await applyStarter(entries)).toEqual({ made: [], skipped: ["a", "b", "c"] });
 });
 
@@ -59,4 +61,67 @@ test("only collections and globals of the install's own count, not built-ins or 
   expect(ownsNothing([entry("users", true), entry("hero", false, "block")])).toBe(true);
   expect(ownsNothing([entry("users", true), entry("posts")])).toBe(false);
   expect(ownsNothing([entry("site", false, "global")])).toBe(false);
+});
+
+const job = (state: string, result?: unknown) => answer(200, { id: "j1", kind: "schema_create", state, result });
+
+test("a queued create (202) is made only once its job is done", async () => {
+  fetchMock
+    .mockResolvedValueOnce(answer(202, { job: { id: "j1", state: "queued" } }))
+    .mockResolvedValueOnce(job("queued"))
+    .mockResolvedValueOnce(job("running"))
+    .mockResolvedValueOnce(job("done", { status: 201, body: {} }))
+    .mockResolvedValueOnce(answer(201, {}));
+  const result = await applyStarter(entries.slice(0, 2), undefined, { pollMs: 0 });
+  expect(result).toEqual({ made: ["a", "b"], skipped: [] });
+  expect(fetchMock.mock.calls.map(([url, init]) => `${init?.method ?? "GET"} ${url}`)).toEqual([
+    "POST /api/admin/collections",
+    "GET /api/admin/jobs/j1",
+    "GET /api/admin/jobs/j1",
+    "GET /api/admin/jobs/j1",
+    "POST /api/admin/collections",
+  ]);
+});
+
+test("a queued create whose job fails stops with the job's problem", async () => {
+  fetchMock
+    .mockResolvedValueOnce(answer(202, { job: { id: "j1", state: "queued" } }))
+    .mockResolvedValueOnce(job("failed", { status: 422, problem: { title: "Validation failed", status: 422, detail: "slug is taken" } }));
+  const result = await applyStarter(entries, undefined, { pollMs: 0 });
+  expect(result.failed).toBe("a");
+  expect(result.error?.status).toBe(422);
+  expect(result.error?.detail).toBe("slug is taken");
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+test("a queued create still running after the wait stops with a clear error", async () => {
+  fetchMock.mockResolvedValueOnce(answer(202, { job: { id: "j1", state: "queued" } })).mockImplementation(async () => job("running"));
+  const result = await applyStarter(entries, undefined, { pollMs: 0, polls: 3 });
+  expect(result.failed).toBe("a");
+  expect(result.error?.detail).toBe("It's still being made in the background (job j1). Reload in a minute, then try again.");
+  expect(fetchMock).toHaveBeenCalledTimes(4);
+});
+
+test("a 409 that isn't 'already exists' stops with its message", async () => {
+  fetchMock.mockResolvedValueOnce(
+    answer(409, { title: "Conflict", detail: "a change to `a` is already queued; wait for job 0198" }),
+  );
+  const result = await applyStarter(entries);
+  expect(result.skipped).toEqual([]);
+  expect(result.failed).toBe("a");
+  expect(result.error?.detail).toBe("a change to `a` is already queued; wait for job 0198");
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+test("an aborted run sends nothing more and reports nothing", async () => {
+  const stop = new AbortController();
+  fetchMock.mockImplementation(async () => {
+    stop.abort();
+    return answer(201, {});
+  });
+  const seen: string[] = [];
+  const result = await applyStarter(entries, (slug, state) => seen.push(`${slug}:${state}`), { signal: stop.signal });
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(result.aborted).toBe(true);
+  expect(seen).toEqual(["a:working"]);
 });
