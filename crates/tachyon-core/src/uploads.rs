@@ -1433,7 +1433,9 @@ impl CropRect {
                 return (pos, len);
             }
             let start_px = pos.min(whole - 1);
-            let end_px = ((start + size) * f64::from(whole) / 100.0).ceil() as u32;
+            // Avoid adding a pixel when floating-point noise puts an
+            // otherwise integral boundary slightly above the integer.
+            let end_px = ((start + size) * f64::from(whole) / 100.0 - 1e-9).ceil() as u32;
             let end_px = end_px.min(whole).max(start_px + 1);
             (start_px, end_px - start_px)
         };
@@ -1739,6 +1741,16 @@ mod tests {
         assert_eq!(rect(0.0, 0.0, 100.0, 100.0).pixels(3, 5), Ok((0, 0, 3, 5)));
         assert_eq!(rect(0.0, 50.0, 100.0, 50.0).pixels(5, 3), Ok((0, 2, 5, 1)));
         assert_eq!(rect(0.0, 100.0, 100.0, 5.0).pixels(5, 3), Ok((0, 2, 5, 1)));
+        // Floating-point noise must not add an extra pixel.
+        assert_eq!(
+            rect(0.0, 0.0, 32.2, 100.0).pixels(500, 5),
+            Ok((0, 0, 161, 5))
+        );
+        assert_eq!(rect(0.1, 0.0, 1.1, 100.0).pixels(500, 5), Ok((1, 0, 5, 5)));
+        assert_eq!(
+            rect(0.0, 0.0, 100.0, 32.2).pixels(5, 500),
+            Ok((0, 0, 5, 161))
+        );
     }
 
     #[test]
