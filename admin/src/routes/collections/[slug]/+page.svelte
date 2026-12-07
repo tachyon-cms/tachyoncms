@@ -6,8 +6,10 @@
   import { request } from "#lib/api/client.ts";
   import { ApiError } from "#lib/api/errors.ts";
   import type { LinkCache } from "#lib/form/values.ts";
-  import type { Where } from "#lib/api/where.ts";
+  import { encodeQuery, type Where } from "#lib/api/where.ts";
   import { t } from "#lib/i18n/t.ts";
+  import BulkBar from "#lib/list/BulkBar.svelte";
+  import { allMatching, undoChange, type Item } from "#lib/list/bulk.ts";
   import Cell from "#lib/list/Cell.svelte";
   import Filter from "#lib/list/Filter.svelte";
   import { afterRefusal, describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
@@ -64,7 +66,8 @@
     BUILT_INS.includes(name) || (fieldAccess(slug, name.split(".")[0]).read && (name !== "folder" || can(FOLDERS, "read")));
   const label = $derived(schema ? labelOf(schema) : { singular: "", plural: "" });
   // In a sentence: "No articles yet", but "No FAQs yet".
-  const inline = $derived(/^.[a-z]/.test(label.plural) ? label.plural.charAt(0).toLowerCase() + label.plural.slice(1) : label.plural);
+  const sentence = (s: string) => (/^.[a-z]/.test(s) ? s.charAt(0).toLowerCase() + s.slice(1) : s);
+  const inline = $derived(sentence(label.plural));
   const readDrafts = $derived(!!schema?.versions?.drafts && can(slug, "readDrafts"));
   // What the address asks for, less what this collection can't take (a page size it doesn't
   // offer, a sort it can't do, a tab where there are no drafts).
@@ -100,6 +103,30 @@
   const browsing = $derived(!!schema && foldersOn(schema, readable));
   // A folder is a document of `folders`, and filing into it changes this collection's.
   const mayFolder = $derived(can(FOLDERS, "create") && can(slug, "update"));
+  // The bulk actions the caller may take here (D16); with none, no checkboxes.
+  const mayPublish = $derived(!!schema?.versions?.drafts && can(slug, "publish"));
+  const bulk = $derived({
+    trash: mayTrash,
+    publish: mayPublish,
+    unpublish: mayPublish,
+    move: browsing && can(slug, "update") && fieldAccess(slug, "folder").update,
+  });
+  const selectable = $derived(Object.values(bulk).some(Boolean));
+  // What's picked, by ID with its title for the summary; or, with `matching`, every
+  // document the list matches.
+  const picks = new SvelteMap<string, string>();
+  let matching = $state(false);
+  // A bulk action ran here: its bar stays for the summary, even once the list is empty.
+  let acted = $state(false);
+  // Another page, search, filter, tab or folder starts the selection again.
+  $effect(() => {
+    void `${slug}${page.url.search}`;
+    untrack(() => {
+      picks.clear();
+      matching = false;
+      acted = false;
+    });
+  });
 
   // An upload collection opens as the media library (D18): a grid by default, or the list.
   const upload = $derived(schema && uploadOf(schema));
@@ -154,7 +181,8 @@
 
   // Each answer is tagged with its collection, so another collection's rows never show
   // while this one's load.
-  let answer = $state<Answer & { slug: string }>();
+  // `key` is the query it answers, so a re-read of the same list can be told from another list.
+  let answer = $state<Answer & { slug: string; key: string }>();
   const rows = $derived(answer?.slug === slug && ready ? answer : undefined);
   let counts = $state<Record<string, number>>({});
   // Bumped when a folder is made here, so the folders are read again.
@@ -215,11 +243,16 @@
     const ctl = new AbortController();
     const query = listQuery(schema, list, readDrafts, readable);
     const [at, from, filters] = [list.page, slug, applied];
+    const key = `${slug}?${encodeQuery(query)}`;
     error = undefined;
+    loading = key;
     request<Answer>("GET", `/api/${slug}`, { query, signal: ctl.signal })
+      .finally(() => {
+        if (!ctl.signal.aborted) loading = undefined;
+      })
       .then((a) => {
         const again = answer?.slug === from;
-        answer = { ...a, slug: from };
+        answer = { ...a, slug: from, key };
         // A link that held focus can go with the reload (Next onto the last page, Clear);
         // focus then lands on the heading rather than the whole page (WCAG 2.4.3).
         if (again) void tick().then(() => document.activeElement === document.body && heading?.focus({ preventScroll: true }));
@@ -236,6 +269,50 @@
       });
     return () => ctl.abort();
   });
+
+  // The query being read. While it's another list's, the rows still showing are the last
+  // one's, so they can't be picked; a re-read of the same list (a file's sizes) leaves them live.
+  let loading = $state<string>();
+  const switching = $derived(loading !== undefined && loading !== answer?.key);
+  const onPage = $derived(rows?.docs ?? []);
+  // Picks are of the rows shown; a reload that drops one drops its pick (all matching aside).
+  $effect(() => {
+    const ids = new Set(onPage.map((d) => d.id));
+    untrack(() => {
+      if (matching) return;
+      for (const id of [...picks.keys()]) if (!ids.has(id)) picks.delete(id);
+    });
+  });
+  const pageFull = $derived(onPage.length > 0 && onPage.every((d) => picks.has(d.id)));
+  const pagePartial = $derived(!pageFull && onPage.some((d) => picks.has(d.id)));
+
+  /** A checkbox's change, or, while another list loads, its undoing: `aria-disabled` keeps
+   * it focusable, so focus isn't lost to the switch. */
+  function toggled(e: Event & { currentTarget: HTMLInputElement }, then: (on: boolean) => void, partial?: boolean) {
+    if (switching) undoChange(e.currentTarget, partial);
+    else then(e.currentTarget.checked);
+  }
+
+  function pick(doc: Doc, on: boolean) {
+    if (on) picks.set(doc.id, schema ? titleOf(schema, doc) : doc.id);
+    else {
+      picks.delete(doc.id);
+      matching = false;
+    }
+  }
+
+  function pickPage(on: boolean) {
+    for (const d of onPage) pick(d, on);
+  }
+
+  /** The documents a bulk action works on: those picked, or every match read afresh. */
+  async function chosen(signal: AbortSignal): Promise<Item[] | "too-many"> {
+    if (!matching || !schema) return [...picks].map(([id, title]) => ({ id, title }));
+    const root = title?.split(".")[0];
+    const select = { id: true, ...(root && readable(root) ? { [root]: true } : {}), ...(upload ? { filename: true } : {}) };
+    const docs = await allMatching(slug, { ...listQuery(schema, list, readDrafts, readable), select }, undefined, signal);
+    return docs === "too-many" ? docs : docs.map((d) => ({ id: d.id, title: titleOf(schema, d) }));
+  }
 
   /** Reads page `p` of the folders in `parent` (for the key `at`), then each one's count, a
    * few at a time: its documents (on the status tab, if any) and its folders. */
@@ -455,6 +532,52 @@
       </Banner>
     {/if}
 
+    {#if selectable && rows && subsReady && (rows.docs.length || acted)}
+      {#key slug}
+        <BulkBar
+          {slug}
+          label={{ one: sentence(label.singular), other: inline }}
+          actions={bulk}
+          count={matching ? rows.totalDocs : picks.size}
+          onPage={onPage.length}
+          {pageFull}
+          total={rows.totalDocs}
+          {matching}
+          onselectall={() => (matching = true)}
+          onclear={() => {
+            picks.clear();
+            matching = false;
+          }}
+          items={chosen}
+          listKey={page.url.search}
+          ondone={() => {
+            picks.clear();
+            matching = false;
+            acted = true;
+            changed++;
+          }}
+          lead={upload && view === "grid" ? gridBox : undefined}
+        />
+      {/key}
+    {/if}
+    {#snippet gridBox()}
+      <label class="page-box">{@render pageBox()}{t("bulk.selectPage")}</label>
+    {/snippet}
+    {#snippet tableBox()}
+      <label class="box">{@render pageBox()}<span class="vh">{t("bulk.selectPage")}</span></label>
+    {/snippet}
+    {#snippet pageBox()}
+      <input
+        type="checkbox"
+        checked={pageFull}
+        {@attach (el) => {
+          el.indeterminate = pagePartial;
+        }}
+        aria-disabled={switching || undefined}
+        onchange={(e) => toggled(e, pickPage, pagePartial)}
+      />
+    {/snippet}
+
     {#if rows && subsReady && rows.totalDocs === 0 && !shown.length}
       <div class="empty">
         {#if filtered}
@@ -490,6 +613,9 @@
         {mayTrash}
         {busy}
         ontrash={trash}
+        picked={selectable ? (id) => picks.has(id) : undefined}
+        inert={switching}
+        onpick={pick}
       />
       <Pager
         total={rows.totalDocs}
@@ -504,10 +630,11 @@
         columns={columns.map(header)}
         rows={[...shown, ...(moreFolders > 0 ? [MORE] : []), ...rows.docs]}
         key={(d) => d.id}
+        lead={selectable ? tableBox : undefined}
       >
         {#snippet row(r: Doc | Sub)}
           {#if r === MORE}
-            <td colspan={columns.length}>
+            <td colspan={columns.length + (selectable ? 1 : 0)}>
               <button type="button" class="link more" disabled={loadingMore} onclick={moreOfThem}>{t("list.folders.more", { count: moreFolders })}</button>
             </td>
           {:else if shown.includes(r as Sub)}
@@ -515,6 +642,7 @@
             {@const count = f.count === undefined ? "…" : t("list.items", { count: f.count })}
             <!-- The name where the documents' titles are, the count in the next column. -->
             {@const countAt = columns.find((c) => c !== linkColumn) ?? linkColumn}
+            {#if selectable}<td></td>{/if}
             {#each columns as c (c)}
               {#if c === linkColumn}
                 <td class="title">
@@ -527,6 +655,19 @@
             {/each}
           {:else}
             {@const doc = r as Doc}
+            {#if selectable}
+              <td>
+                <label class="box">
+                  <input
+                    type="checkbox"
+                    checked={picks.has(doc.id)}
+                    aria-disabled={switching || undefined}
+                    onchange={(e) => toggled(e, (on) => pick(doc, on))}
+                  />
+                  <span class="vh">{t("bulk.select", { title: titleOf(schema, doc) })}</span>
+                </label>
+              </td>
+            {/if}
             {#each columns as c (c)}
               {#if c === linkColumn}
                 {@const name = titleOf(schema, doc)}
@@ -666,6 +807,28 @@
     flex-wrap: wrap;
     gap: 0.5rem;
     justify-content: center;
+  }
+  /* The checkbox fills a 24 px target (WCAG 2.5.8), its label the rest. */
+  .box,
+  .page-box {
+    display: inline-flex;
+    align-items: center;
+    min-width: 1.5rem;
+    min-height: 1.5rem;
+    margin: 0;
+    font-weight: 400;
+    cursor: pointer;
+  }
+  .page-box {
+    gap: 0.5rem;
+  }
+  .box input,
+  .page-box input {
+    width: 1.125rem;
+    height: 1.125rem;
+    margin: 0;
+    accent-color: var(--c-accent);
+    cursor: pointer;
   }
   .title {
     min-width: 12rem;
