@@ -39,7 +39,11 @@ const toggle = (page: Page) => page.getByRole("button", { name: "Filter", exact:
 const row = (page: Page, n: number) => page.getByRole("group", { name: `Filter ${n}`, exact: true });
 const chip = (page: Page, text: string | RegExp) => page.getByRole("button", { name: typeof text === "string" ? `Remove filter: ${text}` : text });
 const apply = (page: Page) => page.getByRole("button", { name: "Apply filters" });
-const iso = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+// The browser's own date, as the date box reads it: a UTC date is a day ahead in the evening west of UTC.
+const iso = (days: number) => {
+  const d = new Date(Date.now() + days * 86_400_000);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
 
 async function pick(page: Page, box: Locator, name: string) {
   await box.fill(name.split(" ")[1]);
@@ -181,7 +185,7 @@ test.describe("list filters", { tag: "@cross" }, () => {
   test("an empty result names its filters and offers Clear filters", async ({ page, admin }) => {
     const { list } = await notes(admin, [{ title: "Only", views: 5 }]);
     await signIn(page, "editor");
-    const where = { and: [{ updatedAt: { gt: `${iso(1)}T00:00:00.000Z` } }, { views: { exists: true } }] };
+    const where = { and: [{ updatedAt: { gt: `${iso(2)}T00:00:00.000Z` } }, { views: { exists: true } }] };
     await page.goto(`${list}?where=${encodeURIComponent(JSON.stringify(where))}`);
     const empty = page.locator(".empty");
     await expect(empty.getByText("No notes match.")).toBeVisible();

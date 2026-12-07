@@ -1,0 +1,24 @@
+{
+  "name": "body",
+  "type": "richText",
+  "relationTo": ["posts", "authors", "media"],
+  "upload": {
+    "collections": {
+      "media": {
+        "fields": [
+          { "name": "caption", "type": "text" },
+          { "name": "credit", "type": "relationship", "relationTo": "authors" }
+        ]
+      }
+    }
+  },
+  "blocks": [
+    {
+      "slug": "cta",
+      "fields": [
+        { "name": "label", "type": "text", "required": true },
+        { "name": "author", "type": "relationship", "relationTo": "authors" }
+      ]
+    }
+  ]
+}
