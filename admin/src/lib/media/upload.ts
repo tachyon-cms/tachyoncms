@@ -17,6 +17,10 @@ export type UploadOptions = {
   hideFileInputOnCreate?: boolean;
   hideRemoveFile?: boolean;
   /** Unset is the server's default, true. */
+  crop?: boolean;
+  /** Unset is the server's default, true. */
+  focalPoint?: boolean;
+  /** Unset is the server's default, true. */
   filesRequiredOnCreate?: boolean;
 };
 type File_ = { name: string; type: string; size: number };
@@ -101,6 +105,9 @@ export function nested(values: Record<string, unknown>): Doc {
 // The types the server makes sizes from (`tachyon-media/src/image/sizes.rs`); others never get them.
 const SIZED = ["image/jpeg", "image/png", "image/tiff", "image/bmp", "image/vnd.microsoft.icon", "image/x-icon", "image/webp", "image/avif", "image/gif"];
 
+/** Whether the server makes sizes from, crops and sets a focal point on a file of type `mime`. */
+export const sized = (mime: unknown): boolean => SIZED.includes(String(mime ?? ""));
+
 /** Whether `doc`'s sizes are still being made: an image they're made from, whose thumbnail
  * size (the admin's, else the first) is still `null`. The server writes each size as `null`
  * with a new file, and the job replaces it, with nulls inside for a size it skipped (one
@@ -108,7 +115,7 @@ const SIZED = ["image/jpeg", "image/png", "image/tiff", "image/bmp", "image/vnd.
 export function processing(doc: Doc, u: UploadOptions): boolean {
   const size = u.adminThumbnail ?? u.imageSizes?.[0]?.name;
   const sizes = doc.sizes;
-  if (!size || !SIZED.includes(String(doc.mimeType ?? "")) || !sizes || typeof sizes !== "object") return false;
+  if (!size || !sized(doc.mimeType) || !sizes || typeof sizes !== "object") return false;
   return (sizes as Record<string, unknown>)[size] === null;
 }
 
@@ -116,7 +123,9 @@ export function processing(doc: Doc, u: UploadOptions): boolean {
 export function refusal(e: unknown): string {
   if (e instanceof DOMException && e.name === "AbortError") return t("media.cancelled");
   if (e instanceof ApiError && e.errors.length) {
-    return e.errors.map((x) => (x.path === "file" || x.path.startsWith("file.") ? x.message : `${x.path}: ${x.message}`)).join("; ");
+    // What's said of the file or of an image edit is said of the thing in hand.
+    const own = (p: string) => p === "file" || p.startsWith("file.") || p === "uploadEdits" || p.startsWith("uploadEdits.");
+    return e.errors.map((x) => (own(x.path) ? x.message : `${x.path}: ${x.message}`)).join("; ");
   }
   return errorText(e).text;
 }

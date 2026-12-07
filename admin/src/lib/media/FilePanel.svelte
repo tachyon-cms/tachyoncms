@@ -3,7 +3,9 @@
   import { t } from "#lib/i18n/t.ts";
   import type { Schema } from "#lib/session.svelte.ts";
   import DropZone from "./DropZone.svelte";
-  import { checkFile, fileSize, refusal, uploadOf } from "./upload.ts";
+  import ImageEdit from "./ImageEdit.svelte";
+  import type { imageEdits } from "./crop.ts";
+  import { checkFile, fileSize, refusal, sized, uploadOf } from "./upload.ts";
 
   type Doc = Record<string, unknown>;
   type Progress = { onProgress: (loaded: number, total: number) => void; signal?: AbortSignal; onHold?: () => void };
@@ -20,6 +22,7 @@
     sending = null,
     errors = [],
     onreplace,
+    onedit,
   }: {
     schema: Schema;
     /** The document as last read or saved. */
@@ -36,6 +39,9 @@
     /** Sends `f` in place of the stored file; true once replaced, false when it wasn't sent
      * (the form needs fixing, or a stale answer was kept or reloaded). */
     onreplace?: (f: File, opts: Progress) => Promise<boolean>;
+    /** Sends an image edit (crop, focal point); true once saved, false when it wasn't sent
+     * (as for `onreplace`). A throw is the dialog's to show. */
+    onedit?: (edits: NonNullable<ReturnType<typeof imageEdits>>, opts: { onHold: () => void }) => Promise<boolean>;
   } = $props();
 
   const upload = $derived(uploadOf(schema) ?? {});
@@ -54,6 +60,32 @@
     ),
   );
   const mayReplace = $derived(mode === "edit" && !readOnly && !upload.hideRemoveFile && !!onreplace);
+
+  // Only what the server can cut and size, with its size known, where either edit is on.
+  const mayEdit = $derived(
+    mode === "edit" &&
+      !readOnly &&
+      !!onedit &&
+      (upload.crop !== false || upload.focalPoint !== false) &&
+      sized(doc.mimeType) &&
+      !!url &&
+      num(doc.width) != null &&
+      num(doc.height) != null,
+  );
+  let editing = $state(false);
+  let editButton = $state<HTMLButtonElement>();
+
+  async function closeEdit(text = "") {
+    editing = false;
+    await tick();
+    editButton?.focus();
+    if (text) void say(text);
+  }
+  async function saveEdit(edits: NonNullable<ReturnType<typeof imageEdits>>, opts: { onHold: () => void }) {
+    problem = "";
+    const done = await onedit!(edits, opts);
+    await closeEdit(done ? t("media.edited") : t("media.notEdited"));
+  }
 
   type State = "idle" | "sending" | "sizing" | "held";
   let phase = $state<State>("idle");
@@ -199,9 +231,12 @@
         {/each}
       </ul>
     {/if}
-    {#if mayReplace}
+    {#if mayReplace || mayEdit}
       <div class="replace">
-        {#if phase === "idle"}
+        {#if mayEdit && phase === "idle"}
+          <button type="button" bind:this={editButton} disabled={editing} onclick={() => (editing = true)}>{t("media.editImage")}</button>
+        {/if}
+        {#if mayReplace && phase === "idle"}
           <label class="button">
             {t("media.replace")}
             <input
@@ -216,7 +251,7 @@
               }}
             />
           </label>
-        {:else}
+        {:else if mayReplace}
           {#if phase === "held"}
             <p class="note">{t("media.held")}</p>
           {:else if phase === "sending"}
@@ -237,6 +272,7 @@
   {#if problem}<p class="field-error" role="alert">{problem}</p>{/if}
   {#if errors.length}<div id="{id}-errors">{#each errors as e, i (i)}<p class="field-error">{e}</p>{/each}</div>{/if}
   <p class="said" role="status">{said}</p>
+  {#if editing}<ImageEdit {doc} {upload} onsave={saveEdit} onclose={() => closeEdit()} />{/if}
 </div>
 
 <style>
