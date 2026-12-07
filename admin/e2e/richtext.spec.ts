@@ -1,5 +1,5 @@
 import type { APIRequestContext, Locator, Page } from "@playwright/test";
-import { expect, expectAccessible, signIn, test, uniqueTitle } from "./fixtures.ts";
+import { expect, expectAccessible, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
 import { PNG, stored as uploaded } from "./media.ts";
 
 // Stories (schema.json): `body` takes every feature, links to articles and the library, holds
@@ -135,7 +135,6 @@ test.describe("rich text", { tag: "@cross" }, () => {
         p("link", [{ type: "link", attrs: { href: "https://example.com/", newTab: true } }]),
         { type: "horizontalRule" },
         { type: "table", content: [row("tableHeader"), row("tableCell"), row("tableCell")] },
-        { type: "paragraph" },
       ),
     );
   });
@@ -190,7 +189,8 @@ test.describe("rich text", { tag: "@cross" }, () => {
       p("see this", [linked]),
       { type: "relationship", attrs: { relationTo: "articles", value: article.id } },
       { type: "upload", attrs: { relationTo: "library", value: file.id, fields: { caption: "A caption" } } },
-      { type: "block", attrs: { blockType: "note", fields: { label: "Hi" } } },
+      // Seeded with its default, which an update may write.
+      { type: "block", attrs: { blockType: "note", fields: { label: "Hi", tone: "calm" } } },
     );
     await expect
       .poll(async () => {
@@ -208,10 +208,40 @@ test.describe("rich text", { tag: "@cross" }, () => {
     await page.getByRole("group", { name: "Publish", exact: true }).getByRole("button", { name: "Save draft" }).click();
     await expect(label).toHaveAttribute("aria-invalid", "true");
 
-    // Removed by keyboard, by name.
-    await body.getByRole("button", { name: "Remove Note" }).focus();
+    // Reached from the text with Tab, and removed by keyboard, by name.
+    await body.getByText("see this").click();
+    const remove = body.getByRole("button", { name: "Remove Note" });
+    for (let i = 0; i < 30 && !(await remove.evaluate((el) => el === document.activeElement)); i++) await tab(page);
+    await expect(remove).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(body.getByRole("textbox", { name: "Label" })).toHaveCount(0);
+  });
+
+  test("a new document's block node leaves out a default the caller may not write", async ({ page }) => {
+    await signIn(page, "editor");
+    // Every write and its answer: the first autosave of a new document is its POST.
+    const saves: { status: number; sent: { body?: Node } }[] = [];
+    page.on("response", (r) => {
+      const m = r.request().method();
+      if ((m === "POST" || m === "PATCH") && new URL(r.url()).pathname.startsWith("/api/stories"))
+        saves.push({ status: r.status(), sent: r.request().postDataJSON() as { body?: Node } });
+    });
+    await page.goto("/admin/collections/stories/new/");
+    await page.getByLabel("Title").fill(uniqueTitle("New story"));
+    const bar = toolbarOf(page, "Body");
+    await editorOf(page, "Body").click();
+    await bar.getByRole("button", { name: "Insert", exact: true }).click();
+    await bar.getByRole("button", { name: "Note" }).click();
+    // The field no one may set on create shows its default, read-only.
+    const tone = editorOf(page, "Body").getByRole("textbox", { name: "Tone" });
+    await expect(tone).toHaveValue("calm");
+    await expect(tone).not.toBeEditable();
+    await editorOf(page, "Body").getByRole("textbox", { name: "Label" }).fill("Hi");
+    const note = (s: { sent: { body?: Node } }) => s.sent.body?.content?.find((n) => n.type === "block")?.attrs;
+    const labelled = () => saves.find((s) => (note(s)?.fields as { label?: string } | undefined)?.label === "Hi");
+    await expect.poll(labelled, { timeout: 3 * INTERVAL + 5000 }).toBeTruthy();
+    expect(note(labelled()!)).toEqual({ blockType: "note", fields: { label: "Hi" } });
+    expect(saves.map((s) => s.status).filter((st) => st >= 400)).toEqual([]);
   });
 
   test("paste from HTML drops styles and scripts", async ({ page, admin }) => {
@@ -233,7 +263,6 @@ test.describe("rich text", { tag: "@cross" }, () => {
       doc(
         { type: "paragraph", content: [{ type: "text", text: "Word", marks: [{ type: "bold" }] }, { type: "text", text: " doc" }] },
         { type: "heading", attrs: { level: 2 }, content: [{ type: "text", text: "Title" }] },
-        { type: "paragraph" },
       ),
     );
     expect(await body.evaluate((el) => el.querySelectorAll("[style], [onclick], [onerror], script, iframe, img").length)).toBe(0);
@@ -278,8 +307,6 @@ test.describe("rich text", { tag: "@cross" }, () => {
       const block = (text: string): Node => (first === "heading" ? { type: "heading", attrs: { level: 3 }, content: [{ type: "text", text }] } : p(text));
       const item = (...content: Node[]): Node => ({ type: "listItem", content });
       const list = (...items: Node[]): Node => ({ type: "bulletList", content: items });
-      // After the first edit the editor keeps an empty paragraph below a last block that isn't one.
-      const after = (...content: Node[]) => doc(...content, { type: "paragraph" });
       const story = await newStory(admin, { body: doc(list(item(block("one")), item(block("two")))) });
       await signIn(page, "editor");
       await page.goto(story.href);
@@ -291,21 +318,22 @@ test.describe("rich text", { tag: "@cross" }, () => {
       await page.keyboard.type("three");
       // A new item after the heading is a paragraph: that's what typing below a heading gives.
       const third = first === "heading" ? p("three") : block("three");
-      await storedAs(admin, story.id, "body", after(list(item(block("one")), item(block("two")), item(third))));
+      await storedAs(admin, story.id, "body", doc(list(item(block("one")), item(block("two")), item(third))));
 
       await page.keyboard.press("Tab");
-      await storedAs(admin, story.id, "body", after(list(item(block("one")), item(block("two"), list(item(third))))));
+      await storedAs(admin, story.id, "body", doc(list(item(block("one")), item(block("two"), list(item(third))))));
 
       await page.keyboard.press("Shift+Tab");
-      await storedAs(admin, story.id, "body", after(list(item(block("one")), item(block("two")), item(third))));
+      await storedAs(admin, story.id, "body", doc(list(item(block("one")), item(block("two")), item(third))));
 
       // ListKeymap: Backspace at the start of the last item lifts it out of the list, and again
       // joins it to the item above.
       await page.keyboard.press(KEY.home);
       await page.keyboard.press("Backspace");
-      await storedAs(admin, story.id, "body", after(list(item(block("one")), item(block("two"))), third));
+      // The editor's empty paragraph below a last list isn't stored; below a paragraph it stays.
+      await storedAs(admin, story.id, "body", doc(list(item(block("one")), item(block("two"))), third, { type: "paragraph" }));
       await page.keyboard.press("Backspace");
-      await storedAs(admin, story.id, "body", after(list(item(block("one")), item(block("twothree")))));
+      await storedAs(admin, story.id, "body", doc(list(item(block("one")), item(block("twothree")))));
     });
 
   test("a rich text field in a collapsed block row, expanded and collapsed, three autosave intervals: nothing written", async ({ page, admin }) => {

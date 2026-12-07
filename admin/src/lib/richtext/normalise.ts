@@ -116,7 +116,17 @@ export function forEditor(doc: StoredDoc): StoredDoc {
  * as `{href}` or `{doc}` plus `newTab`, and populated documents back to ids, remembered in
  * `cache`. `field` lets the fields of block and upload nodes be walked too. */
 export function normalise(json: JSONContent, field: Field = { type: "richText" }, cache: LinkCache = new Map()): StoredDoc {
-  return richTextToWritable(field, strip(forEditor(json)), cache) as StoredDoc;
+  return richTextToWritable(field, strip(forEditor(untrailed(json))), cache) as StoredDoc;
+}
+
+/** `doc` without the empty paragraph the editor keeps after a last block that isn't one (a
+ * list, table, rule or embed), so the caret has somewhere to go: it's the editor's, not the
+ * text's, and storing it would draw an empty paragraph and keep an undone edit dirty. */
+function untrailed(doc: JSONContent): JSONContent {
+  const c = doc.content ?? [];
+  const last = c.at(-1);
+  const empty = last?.type === "paragraph" && !last.content?.length;
+  return doc.type === "doc" && empty && c.length > 1 && c.at(-2)?.type !== "paragraph" ? { ...doc, content: c.slice(0, -1) } : doc;
 }
 
 const byType = (a: JSONContent, b: JSONContent) => ORDER.indexOf(a.type!) - ORDER.indexOf(b.type!);

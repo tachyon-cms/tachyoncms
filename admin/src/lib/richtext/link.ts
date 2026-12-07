@@ -12,8 +12,10 @@ export const linkMark = (autolink: boolean) =>
     addAttributes() {
       return {
         href: (this.parent?.() as Record<string, unknown> | undefined)?.href,
-        doc: { default: null, rendered: false },
-        newTab: { default: null, rendered: false },
+        // Pasted markup names neither: a document link is chosen in the dialog, never parsed
+        // from HTML, and a new tab is only what `target="_blank"` asks for.
+        doc: { default: null, rendered: false, parseHTML: () => null },
+        newTab: { default: null, rendered: false, parseHTML: (el: HTMLElement) => (el.getAttribute("target") === "_blank" ? true : null) },
       };
     },
     // Read-only, the editor's links are focusable and clickable, so they get nothing to follow;

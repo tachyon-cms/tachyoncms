@@ -202,3 +202,24 @@ test("an upload's server-set built-ins are never sent, as the schema list marks 
   // What the caller may set still goes.
   expect(sent).toContain("focalX");
 });
+
+test("a field in a rich text node the caller may not write is left out of each node, at any depth", () => {
+  const body: Field = {
+    name: "body",
+    type: "richText",
+    blocks: [{ slug: "note", fields: [{ name: "label", type: "text" }, { name: "tone", type: "text" }] }],
+    upload: { collections: { media: { fields: [{ name: "caption", type: "text" }, { name: "credit", type: "text" }] } } },
+  };
+  const doc = (...content: unknown[]) => ({ type: "doc", content });
+  const now = doc(
+    { type: "block", attrs: { blockType: "note", fields: { label: "Hi", tone: "calm" } } },
+    { type: "bulletList", content: [{ type: "listItem", content: [{ type: "upload", attrs: { relationTo: "media", value: "m1", fields: { caption: "c", credit: "x" } } }] }] },
+  );
+  const may = (p: string) => p !== "body.tone" && p !== "body.credit";
+  expect(buildPatch([body], { body: doc({ type: "paragraph" }) }, { body: now }, may)).toEqual({
+    body: doc(
+      { type: "block", attrs: { blockType: "note", fields: { label: "Hi" } } },
+      { type: "bulletList", content: [{ type: "listItem", content: [{ type: "upload", attrs: { relationTo: "media", value: "m1", fields: { caption: "c" } } }] }] },
+    ),
+  });
+});

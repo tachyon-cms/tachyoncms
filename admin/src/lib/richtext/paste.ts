@@ -4,8 +4,9 @@
 import { Fragment, type Node, Slice } from "@tiptap/pm/model";
 import { EDITOR_BLOCK, FEATURES } from "./normalise.ts";
 
-/** The server's limit on a cell's span (`richtext/mod.rs` `MAX_SPAN`). */
+/** The server's limits (`richtext/mod.rs`): a cell's span, and an ordered list's start. */
 const MAX_SPAN = 1000;
+const MAX_START = 1_000_000;
 /** A code block language the server takes. */
 const LANGUAGE = /^[A-Za-z0-9_+-]{0,32}$/;
 /** Nodes that only exist inside a list or table: unwrapped with it. */
@@ -13,13 +14,28 @@ const PARTS = new Set(["listItem", "taskItem", "tableRow", "tableCell", "tableHe
 
 const span = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_SPAN;
 
+const whole = (v: unknown, min: number, max: number) => typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
+
 /** `node`'s attributes with what the server refuses put back to its default. */
 function fixAttrs(node: Node): Record<string, unknown> | null {
   const a = node.attrs;
-  if (node.type.name === "codeBlock" && a.language != null && !(typeof a.language === "string" && LANGUAGE.test(a.language))) return { ...a, language: null };
-  // A span too wide would have the table fix pad every other row out to it.
-  if ((node.type.name === "tableCell" || node.type.name === "tableHeader") && (!span(a.colspan) || !span(a.rowspan)))
-    return { ...a, colspan: span(a.colspan) ? a.colspan : 1, rowspan: span(a.rowspan) ? a.rowspan : 1, colwidth: null };
+  switch (node.type.name) {
+    case "codeBlock":
+      return a.language != null && !(typeof a.language === "string" && LANGUAGE.test(a.language)) ? { ...a, language: null } : null;
+    case "heading":
+      return whole(a.level, 1, 6) ? null : { ...a, level: 1 };
+    case "orderedList":
+      return whole(a.start, 0, MAX_START) ? null : { ...a, start: 1 };
+    case "tableCell":
+    case "tableHeader": {
+      // A span too wide would have the table fix pad every other row out to it.
+      const colspan = span(a.colspan) ? (a.colspan as number) : 1;
+      const rowspan = span(a.rowspan) ? a.rowspan : 1;
+      const w = a.colwidth as unknown;
+      const colwidth = Array.isArray(w) && w.length === colspan && w.every((n) => whole(n, 1, Number.MAX_SAFE_INTEGER)) ? w : null;
+      return colspan === a.colspan && rowspan === a.rowspan && colwidth === w ? null : { ...a, colspan, rowspan, colwidth };
+    }
+  }
   return null;
 }
 

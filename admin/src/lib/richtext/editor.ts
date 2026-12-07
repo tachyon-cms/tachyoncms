@@ -130,7 +130,8 @@ export async function createEditor(el: HTMLElement, o: EditorOptions): Promise<E
       attributes: { "aria-multiline": "true", ...o.attributes },
       // ProseMirror parses pasted HTML in a document the admin's CSP still covers, where a
       // `<style>` is a violation even though nothing would apply it; none has a node to become.
-      transformPastedHTML: (html) => html.replace(/<(style|script)\b[\s\S]*?(<\/\1\s*>|$)|<link\b[^>]*>/gi, ""),
+      // Whole pairs first, then a lone opening tag, so no text outside them is ever lost.
+      transformPastedHTML: (html) => html.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "").replace(/<(style|script|link)\b[^>]*>/gi, ""),
       transformPasted: (slice) => gatePasted(slice, allowed),
       handlePaste: (view, event) => {
         const files = filesOf(event.clipboardData);
@@ -147,7 +148,14 @@ export async function createEditor(el: HTMLElement, o: EditorOptions): Promise<E
         // The server takes inline code with other marks; TipTap's own code mark excludes them all.
         // Not exitable: on ArrowRight at the end of a textblock it would type a space.
         addExtensions() {
-          return (this.parent?.() ?? []).map((e) => (e.name === "code" ? e.extend({ excludes: "", exitable: false }) : e));
+          return (this.parent?.() ?? []).map((e) =>
+            e.name === "code"
+              ? e.extend({ excludes: "", exitable: false })
+              : // Its level is the tag's: a `level` attribute on pasted markup would be read first.
+                e.name === "heading"
+                ? e.extend({ addAttributes: () => ({ level: { default: 1, rendered: false, parseHTML: (el: HTMLElement) => Number(el.tagName.slice(1)) } }) })
+                : e,
+          );
         },
       }),
       ListItem.extend({ content: "block+" }),

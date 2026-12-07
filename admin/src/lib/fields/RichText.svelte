@@ -121,18 +121,27 @@
         continue;
       }
       said = t("richtext.paste.uploading", { name, label: into });
+      // Where it was pasted, moved along by every edit made while it uploads.
+      let pos = at;
+      const e0 = editor;
+      const follow = ({ transaction }: { transaction: { mapping: { map: (p: number) => number } } }) => (pos = transaction.mapping.map(pos));
+      e0?.on("transaction", follow);
       sendFile(slug, file, {}, { onProgress: () => {} }).then(
         (doc) => {
+          e0?.off("transaction", follow);
           const e = editor;
-          if (!e || typeof doc.id !== "string") return;
+          if (!e || e !== e0 || typeof doc.id !== "string") return;
           const title = typeof doc.filename === "string" ? doc.filename : doc.id;
           form.links.set(`${slug}:${doc.id}`, typeof doc.thumbnailURL === "string" ? { title, thumbnail: doc.thumbnailURL } : { title });
           e.chain()
-            .insertContentAt(Math.min(at, e.state.doc.content.size), { type: "upload", attrs: { relationTo: slug, value: doc.id } })
+            .insertContentAt(Math.min(pos, e.state.doc.content.size), { type: "upload", attrs: { relationTo: slug, value: doc.id } })
             .run();
           said = t("richtext.paste.uploaded", { name, label: into });
         },
-        (err: unknown) => (said = t("richtext.paste.failed", { name, reason: refusal(err) })),
+        (err: unknown) => {
+          e0?.off("transaction", follow);
+          said = t("richtext.paste.failed", { name, reason: refusal(err) });
+        },
       );
     }
     return true;

@@ -35,7 +35,7 @@ function diff(fields: Field[], before: Obj, after: Obj, prefix: string, may: (pa
       // the leaves the caller can read, and a null group would wipe the others too.
       const inner = diff(f.fields ?? [], isObj(was) ? was : {}, isObj(now) ? now : {}, path, may);
       if (Object.keys(inner).length) out[name] = inner;
-    } else if (canonicalJson(was) !== canonicalJson(now)) out[name] = (f.type === "array" || f.type === "blocks" ? rowsMay(f, now, path, may) : now) ?? null;
+    } else if (canonicalJson(was) !== canonicalJson(now)) out[name] = (f.type === "array" || f.type === "blocks" ? rowsMay(f, now, path, may) : f.type === "richText" ? nodesMay(f, now, path, may) : now) ?? null;
   }
   return out;
 }
@@ -61,7 +61,23 @@ function keysMay(fields: Field[], obj: Obj, prefix: string, may: (path: string) 
     if (!may(path)) delete out[f.name];
     else if (f.type === "group" && isObj(v)) out[f.name] = keysMay(f.fields ?? [], v, path, may);
     else if (f.type === "array" || f.type === "blocks") out[f.name] = rowsMay(f, v, path, may);
+    else if (f.type === "richText") out[f.name] = nodesMay(f, v, path, may);
   }
+  return out;
+}
+
+/** Rich text as sent: the fields of each block and upload node, at any depth, without the keys
+ * `may` refuses, named after the rich text field (`body.caption`) as access answers name them.
+ * A new node is seeded with its fields' defaults, as a new row is. */
+function nodesMay(f: Field, node: unknown, path: string, may: (path: string) => boolean): unknown {
+  if (!isObj(node)) return node;
+  const out: Obj = { ...node };
+  if (Array.isArray(node.content)) out.content = node.content.map((n) => nodesMay(f, n, path, may));
+  const attrs = node.attrs;
+  if (!isObj(attrs) || !isObj(attrs.fields)) return out;
+  const uploads = (f.upload as { collections?: Record<string, { fields?: Field[] }> } | undefined)?.collections;
+  const fields = node.type === "block" ? blockFields(f, attrs.blockType) : node.type === "upload" && typeof attrs.relationTo === "string" ? uploads?.[attrs.relationTo]?.fields : undefined;
+  if (fields) out.attrs = { ...attrs, fields: keysMay(dataFields(fields), attrs.fields, path, may) };
   return out;
 }
 

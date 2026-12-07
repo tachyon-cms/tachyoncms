@@ -402,3 +402,57 @@ test("a link to a document has no href in the editor", async () => {
   const box = await screen.findByRole("textbox", { name: "Thing" });
   expect(box.querySelector("a")!.hasAttribute("href")).toBe(false);
 });
+
+test.each([
+  ['<h1 level="9">x</h1>', { type: "heading", attrs: { level: 1 }, content: [{ type: "text", text: "x" }] }],
+  ['<h3 level="0">x</h3>', { type: "heading", attrs: { level: 3 }, content: [{ type: "text", text: "x" }] }],
+  ['<ol start="-3"><li><p>x</p></li></ol>', { type: "orderedList", content: [{ type: "listItem", content: [para("x")] }] }],
+  ['<ol start="5000000"><li><p>x</p></li></ol>', { type: "orderedList", content: [{ type: "listItem", content: [para("x")] }] }],
+  ['<ol start="7"><li><p>x</p></li></ol>', { type: "orderedList", attrs: { start: 7 }, content: [{ type: "listItem", content: [para("x")] }] }],
+])("pasted %s keeps only what the server takes", async (html, want) => {
+  const { sent } = await pasted(html);
+  expect(sent().content?.[0]).toEqual(want);
+});
+
+test.each([
+  ['<p><a href="https://ok.example" doc="evil">x</a></p>', { href: "https://ok.example" }],
+  ['<p><a href="https://ok.example" newtab="yes">x</a></p>', { href: "https://ok.example" }],
+  ['<p><a href="https://ok.example" target="_blank">x</a></p>', { href: "https://ok.example", newTab: true }],
+])("a pasted link %s takes no attribute from the markup but its address", async (html, attrs) => {
+  const { sent } = await pasted(html);
+  expect(sent().content?.[0].content?.[0].marks).toEqual([{ type: "link", attrs }]);
+});
+
+test.each(['colwidth="0"', 'colwidth="abc"', 'colwidth="100,200"', 'colspan="2" colwidth="100"'])(
+  "a pasted cell with %s gets no colwidth the server refuses",
+  async (cell) => {
+    const { sent } = await pasted(`<table><tr><td ${cell}>a</td><td>b</td><td>c</td></tr></table>`);
+    for (const c of sent().content?.[0].content?.[0].content ?? []) {
+      const w = c.attrs?.colwidth as unknown;
+      if (w !== undefined) expect(Array.isArray(w) && w.length === Number(c.attrs?.colspan ?? 1) && w.every((n) => Number.isInteger(n) && n >= 1)).toBe(true);
+    }
+  },
+);
+
+test.each([
+  ["<!--<style>-->a<p>after</p>", ["a", "after"]],
+  ["<p>before</p><style>unclosed f", ["before", "unclosed f"]],
+  ["<p>x</p><script>alert(1)</script><p>y</p>", ["x", "y"]],
+])("pasted %j keeps every bit of text outside style and script", async (html, texts) => {
+  const { editor } = await pasted(html);
+  const text = editor.getText();
+  for (const t of texts) expect(text).toContain(t);
+  expect(text).not.toContain("alert");
+});
+
+test("a final empty paragraph after a list isn't stored, and an edit undone is clean again", async () => {
+  const stored: JSONContent = { type: "doc", content: [{ type: "bulletList", content: [{ type: "listItem", content: [para("a")] }] }] };
+  const r = renderField("richText", body, structuredClone(stored));
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  await fireEvent.focus(box);
+  const editor = (box as HTMLElement & { editor?: Editor }).editor!;
+  editor.commands.insertContentAt(3, "b");
+  expect(r.emitted()).toEqual({ type: "doc", content: [{ type: "bulletList", content: [{ type: "listItem", content: [para("ba")] }] }] });
+  editor.commands.undo();
+  expect(buildPatch([{ ...body, name: "f" }], { f: stored }, { f: r.emitted() })).toEqual({});
+});

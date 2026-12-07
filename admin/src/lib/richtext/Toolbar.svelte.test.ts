@@ -6,6 +6,13 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { renderField } from "#lib/fields/test-utils.svelte.ts";
 import { type Access, session } from "#lib/session.svelte.ts";
 
+// A pasted file's upload, held until the test lets it land.
+const upload = vi.hoisted(() => ({ done: (() => {}) as (doc: Record<string, unknown>) => void }));
+vi.mock("#lib/media/upload.ts", async (actual) => ({
+  ...(await actual<typeof import("#lib/media/upload.ts")>()),
+  sendFile: () => new Promise((resolve) => (upload.done = resolve)),
+}));
+
 // jsdom lays nothing out; ProseMirror measures ranges when focus scrolls the caret into view.
 Range.prototype.getClientRects ??= () => [] as unknown as DOMRectList;
 Range.prototype.getBoundingClientRect ??= () => new DOMRect();
@@ -105,8 +112,7 @@ test("a toolbar edit made before the editor had focus counts as the user's", asy
   await fireEvent.pointerDown(list);
   await fireEvent.click(list);
   await vi.waitFor(() =>
-    // With the empty paragraph the editor keeps after a last block that isn't one.
-    expect(r.emitted()).toEqual(doc({ type: "bulletList", content: [{ type: "listItem", content: [para("a")] }] }, { type: "paragraph" })),
+    expect(r.emitted()).toEqual(doc({ type: "bulletList", content: [{ type: "listItem", content: [para("a")] }] })),
   );
 });
 
@@ -197,7 +203,7 @@ test("a block node's fields edit through the form and show their errors", async 
   expect(r.emitted()).toEqual(stored);
   label.focus();
   await fireEvent.input(label, { target: { value: "Go now" } });
-  await vi.waitFor(() => expect(r.emitted()).toEqual(doc({ type: "block", attrs: { blockType: "cta", fields: { label: "Go now" } } }, { type: "paragraph" })));
+  await vi.waitFor(() => expect(r.emitted()).toEqual(doc({ type: "block", attrs: { blockType: "cta", fields: { label: "Go now" } } })));
   expect(screen.getByRole("button", { name: "Remove Call to action" })).toBeTruthy();
 });
 
@@ -209,7 +215,27 @@ test("block nodes move and go by their buttons, a press being the user's edit ev
   const down = await screen.findByRole("button", { name: "Move Alpha down" });
   expect(screen.getByRole("button", { name: "Move Alpha up" }).hasAttribute("disabled")).toBe(true);
   await fireEvent.click(down);
-  await vi.waitFor(() => expect(r.emitted()).toEqual(doc(block("b"), block("a"), { type: "paragraph" })));
+  await vi.waitFor(() => expect(r.emitted()).toEqual(doc(block("b"), block("a"))));
   await fireEvent.click(screen.getByRole("button", { name: "Remove Beta" }));
-  await vi.waitFor(() => expect(r.emitted()).toEqual(doc(block("a"), { type: "paragraph" })));
+  await vi.waitFor(() => expect(r.emitted()).toEqual(doc(block("a"))));
+});
+
+test("a pasted image lands where it was pasted, though text was typed before it meanwhile", async () => {
+  const P1 = "0193a5b2-7c1d-7000-8000-0000000000c1";
+  Object.assign(session, {
+    access: { collections: { pics: { read: true, create: true, update: true, delete: true, fields: {} } }, globals: {}, users: true } as unknown as Access,
+    schemas: [{ id: "pics", schemaVersion: 1, builtin: false, schema: { slug: "pics", upload: { mimeTypes: ["image/*"] }, fields: [] }, dataOnly: [] }],
+  });
+  const r = renderField("richText", { relationTo: ["pics"], upload: { collections: { pics: {} } } }, doc(para("abc")));
+  const box = await screen.findByRole("textbox", { name: "Thing" });
+  const editor = editorOf(box);
+  editor.commands.setTextSelection(4);
+  const paste = new Event("paste", { bubbles: true, cancelable: true });
+  const file = new File(["x"], "cat.png", { type: "image/png" });
+  Object.defineProperty(paste, "clipboardData", { value: { files: [file], getData: () => "", types: ["Files"] } });
+  box.dispatchEvent(paste);
+  await screen.findByText("Uploading cat.png to Pics…");
+  editor.commands.insertContentAt(1, "X");
+  upload.done({ id: P1, filename: "cat.png" });
+  await vi.waitFor(() => expect(r.emitted()).toEqual(doc(para("Xabc"), { type: "upload", attrs: { relationTo: "pics", value: P1 } })));
 });

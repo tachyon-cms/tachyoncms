@@ -323,7 +323,16 @@
         "type": "richText",
         "relationTo": ["articles", "library"],
         "upload": { "collections": { "library": { "fields": [{ "name": "caption", "type": "text", "maxLength": 20 }] } } },
-        "blocks": [{ "slug": "note", "labels": { "singular": "Note", "plural": "Notes" }, "fields": [{ "name": "label", "type": "text", "maxLength": 10 }] }]
+        "blocks": [
+          {
+            "slug": "note",
+            "labels": { "singular": "Note", "plural": "Notes" },
+            "fields": [
+              { "name": "label", "type": "text", "maxLength": 10 },
+              { "name": "tone", "type": "text", "default": "calm", "access": { "create": false } }
+            ]
+          }
+        ]
       },
       { "name": "plain", "type": "richText", "features": ["bold", "italic"] },
       {
