@@ -16,7 +16,7 @@ test("root lists exists:false", () => {
 });
 
 test("a search or a filter looks in every folder; a status tab keeps to this one", () => {
-  for (const s of [{ search: "x" }, { where: { a: { equals: 1 } } }]) {
+  for (const s of [{ search: "x" }, { where: { title: { equals: "x" } } }]) {
     expect(JSON.stringify(listQuery(posts, { ...empty, folder: id, ...s }, true).where)).not.toContain("folder");
   }
   // A search with nothing to search in doesn't count.

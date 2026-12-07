@@ -3,8 +3,9 @@ import { request } from "#lib/api/client.ts";
 import { ApiError } from "#lib/api/errors.ts";
 import type { Query } from "#lib/api/where.ts";
 import type { Form } from "#lib/form/form.svelte.ts";
+import { sendFile } from "#lib/media/upload.ts";
 import { docHref } from "#lib/nav.ts";
-import { heldRequest } from "#lib/session.svelte.ts";
+import { held, heldRequest } from "#lib/session.svelte.ts";
 import type { Diff, Schedule } from "./state.ts";
 
 type Obj = Record<string, unknown>;
@@ -50,6 +51,8 @@ export async function save(
     global,
     publish: publishNew,
     autosave = false,
+    file,
+    onProgress = () => {},
   }: {
     slug: string;
     id?: string;
@@ -59,13 +62,18 @@ export async function save(
     publish?: (id: string) => Promise<unknown>;
     /** An autosave: patched without recording a version (D15). */
     autosave?: boolean;
+    /** On create in an upload collection, the file, sent with the fields as multipart. */
+    file?: File | null;
+    onProgress?: (loaded: number, total: number) => void;
   },
 ): Promise<Obj> {
   if (global) return patch(form, globalPath(slug), draft, autosave);
   if (id === undefined) {
     const sent = form.beginSave();
     const json = form.patch();
-    const doc = await heldRequest<Obj & { id: string }>("POST", `/api/${slug}`, { json });
+    const doc = (
+      file ? await sendFile(slug, file, json, { onProgress }) : await heldRequest<Obj & { id: string }>("POST", `/api/${slug}`, { json })
+    ) as Obj & { id: string };
     await form.markSaved(doc, sent);
     let unsaved: Unsaved;
     let published = false;
@@ -107,6 +115,40 @@ async function patch(form: Form, path: string, draft: boolean, autosave = false)
   // Without a known `updatedAt` no precondition can be right, so none is sent.
   const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
   const answer = await heldRequest<Obj>("PATCH", path, { json, headers, query: autosave ? { autosave: true } : undefined });
+  await form.markSaved(answer, sent, () => request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined } }));
+  return answer;
+}
+
+/** Replaces document `id`'s file (D18): a multipart PATCH carrying the form's unsaved changes
+ * as `_data`, on the `updatedAt` the form holds, taken as a save. The server works out the new
+ * filename, type, size and sizes, which the answer brings; none is ever sent. */
+export async function replaceFile(
+  form: Form,
+  { slug, id, draft = false }: { slug: string; id: string; draft?: boolean },
+  file: File,
+  opts: { onProgress: (loaded: number, total: number) => void; signal?: AbortSignal; onHold?: () => void },
+): Promise<Obj> {
+  const sent = form.beginSave();
+  const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
+  const answer = await sendFile(slug, file, form.patch(), { ...opts, id, headers });
+  await form.markSaved(answer, sent, () => request<Obj>("GET", docPath(slug, id), { query: { depth: 1, draft: draft || undefined } }));
+  return answer;
+}
+
+/** Edits document `id`'s image (crop, focal point): a PATCH with `uploadEdits` beside the form's
+ * unsaved changes, on the `updatedAt` the form holds, taken as a save. The server makes a new
+ * file and its sizes, waited for, and sets the focal fields; the answer brings them. */
+export async function editImage(
+  form: Form,
+  { slug, id, draft = false }: { slug: string; id: string; draft?: boolean },
+  uploadEdits: Obj,
+  opts: { onHold?: () => void } = {},
+): Promise<Obj> {
+  const sent = form.beginSave();
+  const headers: Record<string, string> = form.updatedAt ? { "tachyon-if-updated-at": form.updatedAt } : {};
+  const path = docPath(slug, id);
+  const json = { ...form.patch(), uploadEdits };
+  const answer = await held(() => request<Obj>("PATCH", path, { json, headers, query: { wait: true } }), path, opts);
   await form.markSaved(answer, sent, () => request<Obj>("GET", path, { query: { depth: 1, draft: draft || undefined } }));
   return answer;
 }

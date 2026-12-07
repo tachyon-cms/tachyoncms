@@ -42,6 +42,7 @@
   const crumbs = $derived(shown?.crumbs ?? []);
   let open = $state(false);
   let busy = $state(false);
+  let nameError = $state("");
   let nameBox = $state<HTMLInputElement>();
   let newButton = $state<HTMLButtonElement>();
 
@@ -64,6 +65,7 @@
   // Focus follows the form in and back out to the button that opened it.
   async function toggle(to: boolean) {
     open = to;
+    nameError = "";
     await tick();
     (to ? nameBox : newButton)?.focus();
   }
@@ -71,7 +73,13 @@
   async function create(e: SubmitEvent) {
     e.preventDefault();
     const name = String(new FormData(e.currentTarget as HTMLFormElement).get("name") ?? "").trim();
-    if (!name || busy) return;
+    if (busy) return;
+    if (!name) {
+      nameError = t("list.folders.nameRequired");
+      nameBox?.focus();
+      return;
+    }
+    nameError = "";
     busy = true;
     onstart();
     try {
@@ -115,11 +123,23 @@
   </nav>
   {#if mayCreate}
     {#if open}
-      <form onsubmit={create}>
+      <form onsubmit={create} novalidate>
         <label class="vh" for="folder-name">{t("list.folders.name")}</label>
-        <input id="folder-name" name="name" type="text" required maxlength="200" bind:this={nameBox} />
+        <input
+          id="folder-name"
+          name="name"
+          type="text"
+          required
+          maxlength="200"
+          placeholder={t("list.folders.name")}
+          bind:this={nameBox}
+          aria-invalid={nameError ? "true" : undefined}
+          aria-describedby={nameError ? "folder-name-error" : undefined}
+          oninput={() => (nameError = "")}
+        />
         <button type="submit" disabled={busy}>{t("list.folders.create")}</button>
         <button type="button" onclick={() => toggle(false)}>{t("session.cancel")}</button>
+        {#if nameError}<p id="folder-name-error" class="field-error">{nameError}</p>{/if}
       </form>
     {:else}
       <button type="button" bind:this={newButton} onclick={() => toggle(true)}>{t("list.folders.new")}</button>
@@ -166,6 +186,10 @@
     flex-wrap: wrap;
     gap: 0.5rem;
     min-width: 0;
+  }
+  form .field-error {
+    flex-basis: 100%;
+    margin: 0;
   }
   form input {
     width: auto;

@@ -31,3 +31,11 @@ test("titleOf falls back to Untitled + short id", () => {
 
 test("titleOf shows a number title as text", () =>
   expect(titleOf(schema([{ name: "n", type: "number" }], { useAsTitle: "n" }), { id, n: 42 })).toBe("42"));
+
+test("a file with no title goes by its filename", () => {
+  const files: Schema = { slug: "media", fields: [{ name: "alt", type: "text" }], upload: {} };
+  expect(titleOf(files, { id, filename: "cat.png" })).toBe("cat.png");
+  expect(titleOf(files, { id })).toBe("Untitled 0193a5b2");
+  // A collection that takes no files keeps its Untitled, whatever its fields are called.
+  expect(titleOf(schema([]), { id, filename: "cat.png" })).toBe("Untitled 0193a5b2");
+});

@@ -17,7 +17,8 @@ const scalar = (f: Field | undefined) => !!f && SCALAR.has(f.type) && !f.hasMany
  * stand in for it, R28) and Updated. */
 export function columnsFor(schema: Schema): string[] {
   if (schema.admin?.defaultColumns?.length) return schema.admin.defaultColumns;
-  const title = titleField(schema);
+  // A file with no title of its own goes by its filename.
+  const title = titleField(schema) ?? (schema.upload ? "filename" : null);
   const fields = topLevel(schema.fields);
   const others = fields.filter((f) => f.name && f.name !== title && scalar(f)).slice(0, 2);
   const status = !!schema.versions?.drafts && !fields.some((f) => f.name === "status");
