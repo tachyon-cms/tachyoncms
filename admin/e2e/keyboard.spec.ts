@@ -222,8 +222,12 @@ test("the WordPress test by keyboard alone, with bulk actions", { tag: "@cross" 
     await tabTo(page, publishBox.getByRole("button", { name: "Publish", exact: true }));
     await press(page);
     await expect(publishBox.locator("p").filter({ hasText: /^Status:/ })).toHaveText("Status: Published");
-    // The first publish made the post, so its own screen opens with focus on its heading.
-    await expect(page.getByRole("heading", { level: 1, name: "Hello world" })).toBeFocused();
+    // Posts autosave after 2 s, so on a slow machine the post may exist before Publish: then
+    // focus stays on the button; else its new screen opens with focus on its heading (the page
+    // above covers that path every time). Either way it never drops to the page.
+    await expect
+      .poll(() => page.evaluate(() => document.activeElement?.tagName === "H1" ? "H1" : document.activeElement?.textContent?.trim()))
+      .toMatch(/^(H1|Publish)$/);
 
     // What was published is what was written: the heading, both links and the image.
     api = await apiAs(ADMIN.email, PASSWORD, base);
