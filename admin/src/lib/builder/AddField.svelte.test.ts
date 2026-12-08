@@ -36,6 +36,13 @@ function open(props: Partial<{ taken: string[]; place: typeof top; world: Schema
 const pick = (name: string | RegExp) => fireEvent.click(screen.getByRole("radio", { name }));
 const fill = (name: string, value: string) => fireEvent.input(screen.getByRole("textbox", { name }), { target: { value } });
 const label = (text: string) => fill("Label", text);
+/** Types each choice's label, adding a row for each after the first. */
+async function choices(...labels: string[]) {
+  for (const [i, l] of labels.entries()) {
+    if (i) await fireEvent.click(screen.getByRole("button", { name: "Add row" }));
+    await fireEvent.input(screen.getByRole("textbox", { name: `Label Row ${i + 1}` }), { target: { value: l } });
+  }
+}
 const add = () => fireEvent.click(screen.getByRole("button", { name: "Add field" }));
 const described = (el: Element) => (el.getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent?.trim());
 
@@ -102,11 +109,11 @@ const FILL: Record<string, () => Promise<unknown>> = {
   },
   select: async () => {
     await label("Size");
-    await fill("Choices", "Small\n\n Large \nSmall");
+    await choices("Small", "Large");
   },
   radio: async () => {
     await label("Colour");
-    await fill("Choices", "Red\nBlue");
+    await choices("Red", "Blue");
   },
   richText: () => label("Body"),
   // The only collection holding files is ticked already.

@@ -120,7 +120,6 @@
   "builder.add.change": "Change",
   "builder.add.required": "Required",
   "builder.add.choices": "Choices",
-  "builder.add.choicesHint": "One per line",
   "builder.add.linksTo": "Links to",
   "builder.add.filesFrom": "Files from",
   "builder.add.madeFrom": "Made from",
@@ -206,5 +205,19 @@
   "builder.condition.empty": "is empty",
   "builder.settings.caller": "The person who creates it",
   "builder.settings.callerAdmins": "Only Admins can change it afterwards",
-  "builder.settings.callerEditors": "Admins and Editors can change it"
+  "builder.settings.callerEditors": "Admins and Editors can change it",
+  "builder.settings.storedValue": "Stored value",
+  "builder.settings.createFirst": "Don't see it? Create the content type first.",
+  "builder.settings.several": "Holds several links",
+  "builder.settings.maxDepth": "Populate at most N levels deep",
+  "builder.settings.preview": "Show a preview",
+  "builder.settings.filterOptions": "Only offer items that match…",
+  "builder.settings.customFilter": "Custom filter (kept as is)",
+  "builder.settings.filterRemove": "Remove",
+  "builder.settings.joinWhere": "Only items that match…",
+  "builder.settings.perPage": "Items per page",
+  "builder.settings.sortBy": "Sort by",
+  "builder.settings.ascending": "Ascending",
+  "builder.settings.descending": "Descending",
+  "builder.settings.virtual": "Value from linked content"
 }

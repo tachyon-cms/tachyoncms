@@ -6,6 +6,8 @@
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
   import Dialog from "#lib/ui/Dialog.svelte";
+  import { holdsFiles, isCollection, joinSources, paths, single, virtualLinks } from "./linked.ts";
+  import Choices from "./options/Choices.svelte";
   import { apiName, blockSlug, choiceHint, choiceName, familyName, offered, reservedAt, shortForm, type Family } from "./types.ts";
 
   // The type picker and the least each type needs (D7). Add field hands the new field to the
@@ -58,7 +60,7 @@
   const name = $derived(custom ?? apiName(label, [...taken, ...reserved]));
 
   // Short forms.
-  let choicesText = $state("");
+  let choiceOptions = $state<(string | { label: string; value: string })[]>([]);
   let targets = $state<string[]>([]);
   let from = $state("");
   let blockMode = $state<"new" | "shared">("new");
@@ -69,44 +71,20 @@
   let link = $state("");
   let readField = $state("");
 
-  const isCollection = (s: Schema) => (s.kind ?? "collection") === "collection";
-  const holdsFiles = (s: Schema) => s.upload === true || (typeof s.upload === "object" && s.upload !== null);
   const linkable = $derived(world.filter((e) => isCollection(e.schema) && (choice.kind !== "upload" || holdsFiles(e.schema))));
   const shared = $derived(world.filter((e) => e.schema.kind === "block"));
   // What's ticked among what this type can link to: a switch of type drops the rest.
   const chosen = $derived(targets.filter((s) => linkable.some((e) => e.schema.slug === s)));
-  const targetsOf = (f: Field): string[] => (typeof f.relationTo === "string" ? [f.relationTo] : Array.isArray(f.relationTo) ? (f.relationTo as string[]) : []);
-
-  /** Data fields at a level with their paths, through layout and into groups and named tabs. */
-  function paths(fields: Field[], prefix = ""): [string, Field][] {
-    return fields.flatMap((f): [string, Field][] => {
-      if (f.type === "row" || f.type === "collapsible") return paths(f.fields ?? [], prefix);
-      if (f.type === "tabs") return (f.tabs ?? []).flatMap((tab) => (tab.name ? paths(tab.fields, `${prefix}${tab.name}.`) : paths(tab.fields, prefix)));
-      if (!f.name) return [];
-      const here: [string, Field] = [prefix + f.name, f];
-      return f.type === "group" ? [here, ...paths(f.fields ?? [], `${prefix}${f.name}.`)] : [here];
-    });
-  }
-  const isLink = (f: Field) => f.type === "relationship" || f.type === "upload";
-  const single = (f: Field) => f.hasMany !== true && f.multiple !== true && typeof f.virtual !== "string";
   // A slug is made from a top-level single text field.
   const sources = $derived(paths(schema.fields).filter(([p, f]) => !p.includes(".") && f.type === "text" && single(f)));
   // A join lists another collection's documents whose link field points here.
-  const joins = $derived(
-    world
-      .filter((e) => isCollection(e.schema) && schema.slug)
-      .map((e) => [e, paths(e.schema.fields).filter(([, f]) => isLink(f) && targetsOf(f).includes(schema.slug))] as const)
-      .filter(([, on]) => on.length),
-  );
+  const joins = $derived(joinSources(world, schema.slug));
   const joinFields = $derived(joins.find(([e]) => e.schema.slug === joinFrom)?.[1] ?? []);
   // A virtual reads through a single link to one collection, into a stored field holding one value.
-  const links = $derived(paths(schema.fields).filter(([, f]) => isLink(f) && single(f) && typeof f.relationTo === "string"));
-  const READABLE = ["text", "textarea", "number", "checkbox", "boolean", "date", "email", "url", "code", "json", "point", "select", "radio", "slug"];
-  const linkedTo = $derived.by(() => {
-    const f = links.find(([p]) => p === link)?.[1];
-    return world.find((e) => e.schema.slug === f?.relationTo)?.schema;
-  });
-  const readable = $derived(linkedTo ? paths(linkedTo.fields).filter(([, g]) => READABLE.includes(g.type) && single(g)) : []);
+  const through = $derived(virtualLinks(schema, world));
+  const links = $derived(through.map((l) => [l.path, l.field] as [string, Field]));
+  const linkedTo = $derived(through.find((l) => l.path === link)?.target);
+  const readable = $derived(through.find((l) => l.path === link)?.readable ?? []);
   const nothingToShow = $derived(t("builder.add.nothingToShow", { type: linkedTo ? labelOf(linkedTo).plural : "" }));
 
   // A short form's first choice, picked for you while it's the obvious one.
@@ -135,7 +113,11 @@
       else if (reserved.includes(custom)) out.name = t("builder.check.reservedName");
       else if (taken.includes(custom)) out.name = t("builder.check.duplicateName");
     }
-    if (form.includes("options") && !options().length) out.options = missing(t("builder.add.choices"));
+    if (form.includes("options")) {
+      const values = choiceOptions.map((o) => (typeof o === "string" ? o : o.value));
+      if (!values.length) out.options = missing(t("builder.add.choices"));
+      else if (new Set(values).size < values.length) out.options = t("builder.check.options");
+    }
     if (form.includes("relationTo") && !chosen.length) out.relationTo = t("builder.check.linkTarget");
     if (form.includes("blocks")) {
       if (blockMode === "new" && !blockLabel.trim()) out.blockLabel = missing(t("builder.add.blockLabel"));
@@ -146,7 +128,6 @@
     return out;
   }
 
-  const options = () => [...new Set(choicesText.split("\n").map((s) => s.trim()))].filter(Boolean);
 
   function build(): Field {
     if (choice.kind === "row") return { type: "row", fields: [] };
@@ -156,7 +137,7 @@
     if (choice.kind === "group" || choice.kind === "array") return { name, type: choice.kind, label: label.trim(), ...(canRequire && required ? { required: true } : {}), fields: [] };
     const f: Field = { name, type: choice.kind, label: label.trim() };
     if (canRequire && required) f.required = true;
-    if (form.includes("options")) f.options = options();
+    if (form.includes("options")) f.options = $state.snapshot(choiceOptions);
     if (form.includes("relationTo")) f.relationTo = chosen.length === 1 ? chosen[0] : [...chosen];
     if (form.includes("from") && from) f.from = from;
     if (form.includes("blocks"))
@@ -262,10 +243,7 @@
       {/if}
 
       {#if form.includes("options")}
-        <label for="{uid}-options">{t("builder.add.choices")}</label>
-        <textarea id="{uid}-options" rows="4" bind:value={choicesText} aria-describedby="{uid}-options-hint{errors.options ? ` ${uid}-options-err` : ''}" aria-invalid={errors.options ? "true" : undefined}
-        ></textarea>
-        <p id="{uid}-options-hint" class="hint">{t("builder.add.choicesHint")}</p>
+        <div class="choices"><Choices options={choiceOptions} onchange={(o) => (choiceOptions = o)} errorId={errors.options ? `${uid}-options-err` : undefined} /></div>
         {@render problem("options")}
       {/if}
 
@@ -462,19 +440,11 @@
     height: 1.125rem;
     margin: 0;
   }
-  textarea {
-    box-sizing: border-box;
-    width: 100%;
-    padding: 0.5rem 0.625rem;
-    border: 1px solid var(--c-border);
-    border-radius: 4px;
-    font: inherit;
-    background: var(--c-surface);
-    color: var(--c-text);
-  }
-  textarea[aria-invalid="true"],
   select[aria-invalid="true"] {
     border-color: var(--c-danger);
+  }
+  .choices {
+    margin-top: 1rem;
   }
   .dialog-actions {
     display: flex;
