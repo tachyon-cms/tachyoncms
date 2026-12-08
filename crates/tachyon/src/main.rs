@@ -175,7 +175,7 @@ async fn main() -> anyhow::Result<()> {
             let options = tachyon_api::Options {
                 auth,
                 jobs,
-                schema_inline_rows: None,
+                schema_inline_rows: Some(config.schema_inline_rows().map_err(anyhow::Error::msg)?),
                 request_timeout: None,
                 uploads: config.uploads_config().map_err(anyhow::Error::msg)?,
                 live_preview: config.live_preview_config().map_err(anyhow::Error::msg)?,
