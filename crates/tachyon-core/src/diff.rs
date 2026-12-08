@@ -610,6 +610,182 @@ pub fn migrate_document(
     doc
 }
 
+/// Whether `doc` holds anything at `path`, a path a change names in `fields`: through
+/// groups, any array row, and block rows or rich text nodes of the type the path names
+/// (`layout.hero.heading`, `body.@media.caption`). `null`, `""`, `[]`, a group holding
+/// nothing and empty rich text hold nothing. A path ending at a block or node type holds
+/// when a row or node of that type exists.
+pub fn holds_value(fields: &[Field], doc: &Map<String, Value>, path: &str) -> bool {
+    let segments: Vec<&str> = path.split('.').collect();
+    holds_at(&data_fields(fields), doc, &segments)
+}
+
+fn holds_at(fields: &[Field], obj: &Map<String, Value>, segments: &[&str]) -> bool {
+    let [head, rest @ ..] = segments else {
+        return false;
+    };
+    let Some(value) = obj.get(*head) else {
+        return false;
+    };
+    let kind = fields.iter().find(|f| f.name == *head).map(|f| &f.kind);
+    if rest.is_empty() {
+        return has_value(kind, value);
+    }
+    let Some(kind) = kind else {
+        return false;
+    };
+    match (kind, value) {
+        (FieldKind::Group { fields }, Value::Object(inner)) => holds_at(fields, inner, rest),
+        (FieldKind::Array { fields, .. }, Value::Array(rows)) => rows
+            .iter()
+            .filter_map(Value::as_object)
+            .any(|row| holds_at(fields, row, rest)),
+        (kind @ FieldKind::Blocks { .. }, Value::Array(rows)) => {
+            let [slug, rest @ ..] = rest else {
+                return false;
+            };
+            let mut rows = rows
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|row| row.get("blockType").and_then(Value::as_str) == Some(*slug));
+            match kind.block(slug) {
+                _ if rest.is_empty() => rows.next().is_some(),
+                Some(block) => rows.any(|row| holds_at(&block.fields, row, rest)),
+                None => false,
+            }
+        }
+        (kind @ FieldKind::RichText { .. }, text) => {
+            let [key, rest @ ..] = rest else {
+                return false;
+            };
+            let mut nodes = crate::richtext::field_nodes(text)
+                .into_iter()
+                .filter(|(_, k, _)| k == key);
+            match kind.node_type_at(key) {
+                _ if rest.is_empty() => nodes.next().is_some(),
+                Some((_, fields)) => nodes.any(|(_, _, attrs)| {
+                    attrs
+                        .get("fields")
+                        .and_then(Value::as_object)
+                        .is_some_and(|inner| holds_at(fields, inner, rest))
+                }),
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether `value`, stored for a field of `kind`, holds anything an editor put there.
+fn has_value(kind: Option<&FieldKind>, value: &Value) -> bool {
+    match (kind, value) {
+        (_, Value::Null) => false,
+        (_, Value::String(s)) => !s.is_empty(),
+        (_, Value::Array(items)) => !items.is_empty(),
+        (Some(FieldKind::Group { fields }), Value::Object(inner)) => fields.iter().any(|f| {
+            inner
+                .get(&f.name)
+                .is_some_and(|v| has_value(Some(&f.kind), v))
+        }),
+        (Some(FieldKind::RichText { .. }), text) => !crate::richtext::is_empty(text),
+        _ => true,
+    }
+}
+
+/// Whether validation's `error_path` in `doc` (`items.2.label`, `layout.0.heading`,
+/// `body.content.1.attrs.fields.by`) is at `path`, a path a change names in `fields`, or
+/// under it: array indexes dropped, block rows and rich text nodes named by their type.
+pub fn error_under(
+    fields: &[Field],
+    doc: &Map<String, Value>,
+    error_path: &str,
+    path: &str,
+) -> bool {
+    is_under(&error_change_path(fields, doc, error_path), path)
+}
+
+/// Validation's `error_path` in `doc` as a change in `fields` would name it: `items.label`
+/// for `items.2.label`, `layout.hero.heading` for `layout.0.heading` on a hero row. Map
+/// each error once, then test it against every change with `is_under`.
+pub fn error_change_path(fields: &[Field], doc: &Map<String, Value>, error_path: &str) -> String {
+    let segments: Vec<&str> = error_path.split('.').collect();
+    let mut named = Vec::new();
+    change_path(&data_fields(fields), doc, &segments, &mut named);
+    named.join(".")
+}
+
+/// Whether `named` is `path` or a path under it.
+pub fn is_under(named: &str, path: &str) -> bool {
+    named
+        .strip_prefix(path)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// Row `i` of `rows`, when `i` is an index and the row an object.
+fn row<'v>(rows: &'v [Value], i: &str) -> Option<&'v Map<String, Value>> {
+    rows.get(i.parse::<usize>().ok()?)?.as_object()
+}
+
+/// Pushes the `segments` of an error path onto `out` as a change names them. What `obj`
+/// doesn't lead through is pushed as it is.
+fn change_path(
+    fields: &[Field],
+    obj: &Map<String, Value>,
+    segments: &[&str],
+    out: &mut Vec<String>,
+) {
+    let [head, rest @ ..] = segments else {
+        return;
+    };
+    out.push((*head).to_owned());
+    let kind = fields.iter().find(|f| f.name == *head).map(|f| &f.kind);
+    match (kind, obj.get(*head), rest) {
+        (Some(FieldKind::Group { fields }), Some(Value::Object(inner)), _) => {
+            return change_path(fields, inner, rest, out);
+        }
+        (Some(FieldKind::Array { fields, .. }), Some(Value::Array(rows)), [i, rest @ ..]) => {
+            if let Some(inner) = row(rows, i) {
+                return change_path(fields, inner, rest, out);
+            }
+        }
+        (Some(kind @ FieldKind::Blocks { .. }), Some(Value::Array(rows)), [i, rest @ ..]) => {
+            let typed = row(rows, i).and_then(|inner| {
+                let slug = inner.get("blockType")?.as_str()?;
+                Some((slug, inner, kind.block(slug)?))
+            });
+            if let Some((slug, inner, block)) = typed {
+                out.push(slug.to_owned());
+                return change_path(&block.fields, inner, rest, out);
+            }
+        }
+        (Some(kind @ FieldKind::RichText { .. }), Some(text), _) => {
+            use crate::richtext::Item;
+            let within = rest.join(".");
+            for (at, item) in crate::richtext::items(text) {
+                let (upload, attrs) = match item {
+                    Item::Block(attrs) => (false, attrs),
+                    Item::Upload(Value::Object(attrs)) => (true, attrs),
+                    _ => continue,
+                };
+                let Some(under) = within.strip_prefix(&format!("{at}.fields.")) else {
+                    continue;
+                };
+                let key = crate::richtext::node_key(upload, attrs);
+                let (Some(fields), Some(Value::Object(inner))) =
+                    (kind.node_type(upload, &key), attrs.get("fields"))
+                else {
+                    break;
+                };
+                out.push(key);
+                let under: Vec<&str> = under.split('.').collect();
+                return change_path(fields, inner, &under, out);
+            }
+        }
+        _ => {}
+    }
+    out.extend(rest.iter().map(|s| (*s).to_owned()));
+}
+
 /// `path`, a field path in the new schema, as the stored documents still name it before
 /// `renames` are applied: `meta.headline` is `seo.title` after `seo → meta` and
 /// `seo.title → headline`.
@@ -2142,6 +2318,103 @@ mod tests {
             })
         );
         assert_eq!(changes(&one, &one), []);
+    }
+
+    #[test]
+    fn holds_value_ignores_empty_values() {
+        let fields = schema(json!({"slug": "posts", "fields": [
+            {"name": "a", "type": "text"},
+            {"name": "seo", "type": "group", "fields": [{"name": "title", "type": "text"}]},
+            {"name": "items", "type": "array", "fields": [{"name": "label", "type": "text"}]},
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "hero", "fields": [{"name": "heading", "type": "text"}]},
+                {"slug": "text", "fields": [{"name": "heading", "type": "text"}]}
+            ]},
+            {"name": "body", "type": "richText", "relationTo": ["media"],
+                "upload": {"collections": {"media": {"fields": [{"name": "caption", "type": "text"}]}}}}
+        ]}))
+        .fields;
+        let holds = |doc: Value, path: &str| holds_value(&fields, doc.as_object().unwrap(), path);
+        for empty in [json!(null), json!(""), json!([])] {
+            assert!(!holds(json!({"a": empty}), "a"), "{empty}");
+        }
+        assert!(!holds(json!({}), "a"));
+        assert!(holds(json!({"a": 0}), "a"));
+        assert!(holds(json!({"a": false}), "a"));
+        assert!(holds(json!({"seo": {"title": "t"}}), "seo.title"));
+        assert!(!holds(json!({"seo": {"title": ""}}), "seo.title"));
+        assert!(holds(
+            json!({"items": [{"label": ""}, {"label": "x"}]}),
+            "items.label"
+        ));
+        let layout = json!({"layout": [{"blockType": "text", "heading": "h"}]});
+        assert!(!holds(layout.clone(), "layout.hero"));
+        assert!(!holds(layout.clone(), "layout.hero.heading"));
+        assert!(holds(layout.clone(), "layout.text"));
+        assert!(holds(layout, "layout.text.heading"));
+        let file = |caption: &str| {
+            json!({"body": {"type": "doc", "content": [{"type": "upload",
+            "attrs": {"relationTo": "media", "value": "0199d5c4-0000-7000-8000-00000000000a",
+                "fields": {"caption": caption}}}]}})
+        };
+        assert!(holds(file("c"), "body.@media.caption"));
+        assert!(!holds(file(""), "body.@media.caption"));
+    }
+
+    #[test]
+    fn error_under_maps_rows_to_the_change_path() {
+        let fields = schema(json!({"slug": "posts", "fields": [
+            {"name": "items", "type": "array", "fields": [{"name": "label", "type": "text"}]},
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "hero", "fields": [{"name": "heading", "type": "number"}]},
+                {"slug": "text", "fields": [{"name": "heading", "type": "text"}]}
+            ]},
+            {"name": "body", "type": "richText", "blocks": [
+                {"slug": "quote", "fields": [{"name": "by", "type": "number"}]}
+            ]}
+        ]}))
+        .fields;
+        let under = |doc: Value, error: &str, path: &str| {
+            error_under(&fields, doc.as_object().unwrap(), error, path)
+        };
+        let items = json!({"items": [{}, {}, {"label": 1}]});
+        assert!(under(items.clone(), "items.2.label", "items.label"));
+        assert!(under(items.clone(), "items.2.label", "items"));
+        assert!(!under(items, "items.2.label", "items.lab"));
+        let row = |t: &str| json!({"layout": [{"blockType": t, "heading": "h"}]});
+        assert!(under(
+            row("hero"),
+            "layout.0.heading",
+            "layout.hero.heading"
+        ));
+        assert!(!under(
+            row("text"),
+            "layout.0.heading",
+            "layout.hero.heading"
+        ));
+        let quote = json!({"body": {"type": "doc", "content": [
+            {"type": "paragraph"},
+            {"type": "block", "attrs": {"blockType": "quote", "fields": {"by": "x"}}}
+        ]}});
+        assert!(under(
+            quote,
+            "body.content.1.attrs.fields.by",
+            "body.quote.by"
+        ));
+        let media = schema(
+            json!({"slug": "posts", "fields": [{"name": "body", "type": "richText",
+            "relationTo": ["media"], "upload": {"collections": {"media": {"fields": [
+                {"name": "caption", "type": "number"}
+            ]}}}}]}),
+        )
+        .fields;
+        let file = json!({"body": {"type": "doc", "content": [{"type": "upload", "attrs": {
+            "relationTo": "media", "value": "0199d5c4-0000-7000-8000-00000000000a",
+            "fields": {"caption": "c"}}}]}});
+        let file = file.as_object().unwrap();
+        let at = "body.content.0.attrs.fields.caption";
+        assert!(error_under(&media, file, at, "body.@media.caption"));
+        assert!(!error_under(&media, file, at, "body.@docs.caption"));
     }
 
     #[test]

@@ -1063,7 +1063,7 @@ pub(crate) fn each_item_mut(value: &mut Value, f: &mut impl FnMut(usize, ItemMut
 /// The key of the node type a block or upload node's `attrs` name, as
 /// `FieldKind::node_type` takes it with the node's kind: the block type's slug, or
 /// `@<collection>`.
-fn node_key(upload: bool, attrs: &Map<String, Value>) -> String {
+pub(crate) fn node_key(upload: bool, attrs: &Map<String, Value>) -> String {
     let named = |k: &str| attrs.get(k).and_then(Value::as_str).unwrap_or("");
     match upload {
         true => crate::schema::upload_node_key(named("relationTo")),
