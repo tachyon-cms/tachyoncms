@@ -320,7 +320,11 @@ fn shown(
 
 /// `entry` with its schema's pending job, if it has one, so the builder can hold the schema
 /// read-only until the job ends. Only Schemas holders get it: the job is an Admin's change.
-fn with_pending(mut entry: Value, slug: &str, pending: &HashMap<String, jobs::Status>) -> Value {
+fn with_pending(
+    mut entry: Value,
+    slug: &str,
+    pending: &HashMap<String, jobs::PendingSchemaJob>,
+) -> Value {
     if let Some(s) = pending.get(slug) {
         entry["pendingJob"] = json!({
             "id": s.id,

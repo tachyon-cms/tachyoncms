@@ -5,7 +5,7 @@ mod common;
 use std::time::Duration;
 
 use axum::Router;
-use common::{ADMIN, PASSWORD, Res, add_user, assert_problem, send, signed_in};
+use common::{ADMIN, PASSWORD, Res, add_user, assert_problem, send, signed_in, with_key};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tachyon_db::jobs::{self, NewJob};
@@ -833,6 +833,108 @@ async fn readers_without_the_ability_never_see_pending(pool: PgPool) {
         "{}",
         list.json
     );
+    assert!(listed.get("pendingJob").is_none(), "{listed}");
+    assert!(one.get("pendingJob").is_none(), "{one}");
+}
+
+/// A queued job of `kind` keyed `key`, as anything else might queue one.
+async fn job_keyed(pool: &PgPool, kind: &str, key: &str) -> Uuid {
+    let job = NewJob {
+        kind,
+        document_id: None,
+        collection_id: None,
+        payload: json!({}),
+        run_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
+        dedupe_key: Some(key.to_owned()),
+        created_by: None,
+        key_id: None,
+        max_attempts: None,
+    };
+    jobs::add(&mut pool.acquire().await.unwrap(), &job)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn other_keys_never_show_pending(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "posts", 0).await;
+    job_keyed(&pool, "file_cleanup", "file:posts").await;
+    job_keyed(&pool, "schema_change", "xschema:posts").await;
+    // `schema` and any one character, as a `LIKE 'schema_%'` would take it.
+    job_keyed(&pool, "schema_change", "schemaxposts").await;
+    job_keyed(&pool, "schema_change", "schema:post").await;
+    job_keyed(&pool, "schema_change", "schema:postsx").await;
+    let (listed, one) = entries(&app, "posts").await;
+    assert!(listed.get("pendingJob").is_none(), "{listed}");
+    assert!(one.get("pendingJob").is_none(), "{one}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_slug_with_an_underscore_shows_pending(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "blog_posts", 3).await;
+    let res = call(
+        &app,
+        "PUT",
+        "/api/admin/collections/blog_posts",
+        rename("blog_posts"),
+    )
+    .await;
+    let (_, job) = queued(&res);
+    let (listed, one) = entries(&app, "blog_posts").await;
+    assert_eq!(listed["pendingJob"]["id"], job["id"], "{listed}");
+    assert_eq!(one["pendingJob"]["id"], job["id"], "{one}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_failed_or_cancelled_change_shows_no_pending(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "posts", 0).await;
+    collection(&app, "pages", 0).await;
+    for (slug, state) in [("posts", "failed"), ("pages", "cancelled")] {
+        let id = job_keyed(&pool, "schema_change", &format!("schema:{slug}")).await;
+        sqlx::query("UPDATE jobs SET state = $2, finished_at = now() WHERE id = $1")
+            .bind(id)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (listed, one) = entries(&app, slug).await;
+        assert!(listed.get("pendingJob").is_none(), "{state}: {listed}");
+        assert!(one.get("pendingJob").is_none(), "{state}: {one}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_key_without_the_admin_scope_never_sees_pending(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "posts", 3).await;
+    let res = call(&app, "PUT", "/api/admin/collections/posts", rename("posts")).await;
+    queued(&res);
+    let res = call(
+        &app,
+        "POST",
+        "/api/auth/keys",
+        json!({"name": "site", "scopes": ["posts:read"]}),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let key = res.json["key"].as_str().unwrap().to_owned();
+    let reader = with_key(
+        tachyon_api::router_with(pool.clone(), options(Some(ROWS), 0))
+            .await
+            .unwrap(),
+        &key,
+    );
+    let list = send(&reader, "GET", "/api/admin/collections", None).await;
+    assert_eq!(list.status, 200, "{}", list.json);
+    assert!(
+        !list.json.to_string().contains("pendingJob"),
+        "{}",
+        list.json
+    );
+    let (listed, one) = entries(&reader, "posts").await;
     assert!(listed.get("pendingJob").is_none(), "{listed}");
     assert!(one.get("pendingJob").is_none(), "{one}");
 }
