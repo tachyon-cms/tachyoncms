@@ -36,6 +36,11 @@ class NoXhr {
   abort() {}
 }
 beforeEach(() => {
+  // jsdom has neither, and a view torn down after its test still calls them.
+  Element.prototype.scrollIntoView = vi.fn();
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
   calls = [];
   vi.stubGlobal("XMLHttpRequest", NoXhr);
   vi.stubGlobal(
