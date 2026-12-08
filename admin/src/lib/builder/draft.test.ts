@@ -364,3 +364,21 @@ test("compact drops what the server's compact form drops", () => {
     { type: "tabs", tabs: [{ label: "A", fields: [] }] },
   ]);
 });
+
+test("kept holds the fields that are the stored ones where they stand", () => {
+  const draft = createDraft(posts([
+    { name: "title", type: "text" },
+    { name: "seo", type: "group", fields: [{ name: "image", type: "text" }] },
+  ]),
+  );
+  const [title, seo] = draft.schema.fields;
+  const image = (seo.fields as Field[])[0];
+  draft.set(title, "name", "heading");
+  draft.schema.fields.push({ name: "added", type: "text" });
+  expect(draft.kept()).toEqual(new Set([title, seo, image]));
+  // Out of its group it's new; back in, it's kept again.
+  draft.schema.fields.push((seo.fields as Field[]).pop()!);
+  expect(draft.kept().has(image)).toBe(false);
+  (seo.fields as Field[]).push(draft.schema.fields.pop()!);
+  expect(draft.kept().has(image)).toBe(true);
+});

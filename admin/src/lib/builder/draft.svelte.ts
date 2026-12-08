@@ -22,6 +22,9 @@ export type Draft = {
   forget(f: Field): void;
   /** Old path to new name, for every loaded field whose name changed (D3). */
   renames(): Record<string, string>;
+  /** The fields and named tabs that are stored ones where they stand: moved to another data
+   * level, a field isn't, until it's moved back. */
+  kept(): Set<object>;
   /** Writes `target[key]`, or removes it when `value` is `undefined` or equals `fallback`. Pass
    * `fallback` only where the server's compact form leaves a default out: a field's keys holding
    * `false` or `null`, and a field's `admin`. A field's, tab's or block's `admin` left empty goes
@@ -69,6 +72,15 @@ function walk(fields: Field[], prefix: string, visit: (f: Obj, path: string) => 
     const nodes = isObj(f.upload) && isObj(f.upload.collections) ? f.upload.collections : {};
     for (const [c, n] of Object.entries(nodes)) if (isObj(n) && Array.isArray(n.fields)) walk(n.fields as Field[], join(path, `@${c}`), visit);
   }
+}
+
+/** Each named field and tab under `fields` with its data path, as identities name them. */
+export function dataPaths(fields: Field[]): Map<object, string> {
+  // A fresh value each call, read once: nothing reacts to it changing.
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const out = new Map<object, string>();
+  walk(fields, "", (f, path) => out.set(f, path));
+  return out;
 }
 
 /** Calls `visit` with each field or tab whose identity still counts: it sits under the parent
@@ -197,6 +209,12 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
       walkOld(schema.fields, "", (f, id) => {
         if (f.name !== id.originPath.split(".").at(-1)) out[id.originPath] = f.name as string;
       });
+      return out;
+    },
+    kept() {
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- a fresh value each call
+      const out = new Set<object>();
+      walkOld(schema.fields, "", (f) => out.add(f));
       return out;
     },
     set(target, key, value, fallback) {

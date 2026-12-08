@@ -1,4 +1,19 @@
+import type { APIRequestContext, Page } from "@playwright/test";
 import { expect, expectAccessible, signIn, test } from "./fixtures.ts";
+
+/** A hidden collection of its own, so browser projects running at once don't share a list. */
+async function made(admin: APIRequestContext, fields: unknown[]): Promise<string> {
+  const slug = `fl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const res = await admin.post("/api/admin/collections", { data: { slug, labels: { singular: "Note", plural: "Notes" }, admin: { hidden: true }, fields } });
+  expect(res.status(), await res.text()).toBe(201);
+  return slug;
+}
+const row = (page: Page, label: string) => page.getByRole("button", { name: new RegExp(`^${label}, `) });
+const order = (page: Page) =>
+  page
+    .getByRole("list", { name: "Fields in Notes" })
+    .locator(":scope > li > .head .label")
+    .allTextContents();
 
 test.describe("the builder", { tag: "@cross" }, () => {
   test("Add field picks a type, asks its short form, and closes", async ({ page }) => {
@@ -34,5 +49,91 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toBeHidden();
+  });
+
+  test("fields are added, moved by keyboard and removed with undo", async ({ page, admin }) => {
+    const slug = await made(admin, [
+      { name: "title", type: "text", label: "Title" },
+      { name: "summary", type: "textarea", label: "Summary" },
+      { name: "seo", type: "group", label: "SEO", fields: [{ name: "image", type: "text", label: "Image" }] },
+    ]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+    await expect(page.getByRole("list", { name: "Fields in Notes" })).toBeVisible();
+    await expectAccessible(page);
+
+    await page.getByRole("button", { name: "Add field", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Add a field to Notes" });
+    await expectAccessible(page);
+    await dialog.getByRole("textbox", { name: "Label" }).fill("Subtitle");
+    await dialog.getByRole("button", { name: "Add field" }).click();
+    await expect(dialog).toBeHidden();
+    // The new row is open, with focus on its Label (D7).
+    await expect(row(page, "Subtitle")).toHaveAttribute("aria-expanded", "true");
+    await expect(page.getByRole("textbox", { name: "Label" })).toBeFocused();
+    await expectAccessible(page);
+
+    await page.getByRole("button", { name: "Move Subtitle up" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("status")).toHaveText("Moved Subtitle to position 3 of 4 in Notes.");
+    await expect(page.getByRole("button", { name: "Move Subtitle up" })).toBeFocused();
+    expect(await order(page)).toEqual(["Title", "Summary", "Subtitle", "SEO"]);
+
+    await row(page, "Subtitle").locator("xpath=..").getByRole("button", { name: "More" }).click();
+    await page.getByRole("button", { name: "Move to…" }).click();
+    await expect(page.getByRole("dialog", { name: "Move to…" })).toBeVisible();
+    await expectAccessible(page);
+    await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
+
+    await row(page, "Summary").locator("xpath=..").getByRole("button", { name: "More" }).click();
+    await page.getByRole("button", { name: "Delete" }).click();
+    await expect(page.getByRole("status")).toHaveText("Removed Summary. Undo it below the list.");
+    await expect(row(page, "Subtitle")).toBeFocused();
+    await expect(page.getByText("Removed when you save:")).toBeVisible();
+    await expectAccessible(page);
+    await page.getByRole("button", { name: "Undo" }).click();
+    await expect(row(page, "Summary")).toBeFocused();
+    expect(await order(page)).toEqual(["Title", "Summary", "Subtitle", "SEO"]);
+  });
+
+  test("drag reorders within a level and offers no target in a group", async ({ page, admin }) => {
+    const slug = await made(admin, [
+      { name: "first", type: "text", label: "First" },
+      { name: "second", type: "text", label: "Second" },
+      { name: "seo", type: "group", label: "SEO", fields: [{ name: "image", type: "text", label: "Image" }] },
+    ]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+    const handle = page.locator("li[data-row]").filter({ has: row(page, "First") }).locator(":scope > .head .handle");
+    const box = async (label: string) => (await row(page, label).boundingBox())!;
+    const from = (await handle.boundingBox())!;
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await page.mouse.down();
+    // Over the group's field: no line, as that's another data level (R2).
+    const image = await box("Image");
+    await page.mouse.move(image.x + 10, image.y + image.height - 2, { steps: 5 });
+    await expect(page.locator("li[data-line]")).toHaveCount(0);
+    // Below Second's middle: it lands after it.
+    const second = await box("Second");
+    await page.mouse.move(second.x + 10, second.y + second.height - 2, { steps: 5 });
+    await expect(page.locator("li[data-line=after]")).toHaveCount(1);
+    await page.mouse.up();
+    await expect(page.getByRole("status")).toHaveText("Moved First to position 2 of 3 in Notes.");
+    expect(await order(page)).toEqual(["Second", "First", "SEO"]);
+  });
+
+  test("leaving a changed content type asks first", async ({ page, admin }) => {
+    const slug = await made(admin, [{ name: "title", type: "text", label: "Title" }]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+    await row(page, "Title").click();
+    await page.getByRole("textbox", { name: "Label" }).fill("Heading");
+    const asked = page.waitForEvent("dialog");
+    void page.getByRole("link", { name: "Dashboard" }).click();
+    const question = await asked;
+    expect(question.message()).toBe("Leave without saving? Your changes to Notes will be lost.");
+    await question.dismiss();
+    await expect(page).toHaveURL(new RegExp(`/content-types/edit/${slug}/`));
+    await expect(page.getByRole("heading", { name: "Notes › Edit fields", level: 1 })).toBeVisible();
   });
 });
