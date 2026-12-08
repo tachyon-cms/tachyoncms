@@ -7,10 +7,13 @@ export type JobState = "queued" | "running" | "done" | "failed" | "cancelled";
 export type JobStatus = { id: string; kind: string; state: JobState; attempts: number; runAt: string; finishedAt: string | null; result: unknown };
 type Failure = { status?: number; problem?: Record<string, unknown> } | null;
 
-/** The error a failed or cancelled job ends with; `title` stands in when its problem has none. */
-const failure = (job: JobStatus, title: string) => {
+/** The error a failed or cancelled job ends with: its problem, titled `untitled` when it has
+ * no title (the status's own words if that's unset too), or `fallback` when it has no result. */
+const failure = (job: JobStatus, fallback: string, untitled?: string) => {
   const r = job.result as Failure;
-  return problemError(r?.status ?? 500, { title, ...r?.problem });
+  return r?.problem
+    ? problemError(r.status ?? 500, { ...r.problem, title: r.problem.title ?? untitled })
+    : problemError(r?.status ?? 500, { title: fallback });
 };
 
 /** Waits for a queued create for up to `polls` checks. Throws the job's problem if it failed,
@@ -21,7 +24,7 @@ export async function settled(id: string, { signal, pollMs = 1000, polls = 60 }:
     if (signal?.aborted) return;
     const job = await request<JobStatus>("GET", `/api/admin/jobs/${id}`, { signal });
     if (job.state === "done") return;
-    if (job.state === "failed" || job.state === "cancelled") throw failure(job, t("starter.jobFailed"));
+    if (job.state === "failed" || job.state === "cancelled") throw failure(job, t("starter.jobFailed"), t("starter.jobFailed"));
   }
   throw new ApiError({ status: 0, title: t("starter.jobFailed"), detail: t("starter.stillRunning", { id }) });
 }

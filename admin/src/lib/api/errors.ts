@@ -38,7 +38,9 @@ export function toApiError(status: number, header: (name: string) => string | nu
   let p: Record<string, unknown> = {};
   if (header("content-type")?.startsWith("application/problem+json")) {
     try {
-      p = JSON.parse(body) ?? {};
+      const parsed: unknown = JSON.parse(body);
+      // Only an object is a problem; a string or an array would spread into nonsense.
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) p = parsed as Record<string, unknown>;
     } catch {
       // A broken body still leaves the status to report.
     }

@@ -31,7 +31,10 @@ test("follow polls every second, then every 3 s", async () => {
   await vi.advanceTimersByTimeAsync(10_000);
   expect(fetchMock).toHaveBeenCalledTimes(10);
   expect(fetchMock.mock.calls[0][0]).toBe("/api/admin/jobs/j1");
-  await vi.advanceTimersByTimeAsync(9_000);
+  // The eleventh check waits 3 s, not 1.
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(fetchMock).toHaveBeenCalledTimes(10);
+  await vi.advanceTimersByTimeAsync(7_000);
   expect(fetchMock).toHaveBeenCalledTimes(13);
 });
 
@@ -66,7 +69,7 @@ test("a cancelled job with no result still throws a readable error", async () =>
   const out = run();
   await vi.advanceTimersByTimeAsync(1_000);
   const { e } = (await out) as { e: ApiError };
-  expect(e).toMatchObject({ status: 500, title: "the job couldn't run; queue the change again" });
+  expect(e).toMatchObject({ status: 500, title: "The job couldn't run; queue the change again" });
 });
 
 test("onState hears each new state once", async () => {
@@ -87,6 +90,25 @@ test("aborting stops polling", async () => {
   stop.abort();
   await vi.advanceTimersByTimeAsync(10_000);
   expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(vi.getTimerCount()).toBe(0);
   const { e } = (await out) as { e: DOMException };
   expect(e.name).toBe("AbortError");
+});
+
+test("an already aborted signal sends nothing", async () => {
+  const stop = new AbortController();
+  stop.abort();
+  const { e } = (await run({ signal: stop.signal })) as { e: DOMException };
+  expect(e.name).toBe("AbortError");
+  expect(vi.getTimerCount()).toBe(0);
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test("a failed job's problem with no title gets the status's words", async () => {
+  fetchMock.mockResolvedValueOnce(job("failed", { status: 409, problem: { title: null, code: "stale" } }));
+  const out = run();
+  await vi.advanceTimersByTimeAsync(1_000);
+  const { e } = (await out) as { e: ApiError };
+  expect(e).toMatchObject({ status: 409, code: "stale" });
+  expect(e.title).toContain("409");
 });

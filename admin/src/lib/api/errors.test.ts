@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { toApiError } from "./errors.ts";
+import { problemError, toApiError } from "./errors.ts";
 
 const headers = (h: Record<string, string>) => (name: string) => h[name.toLowerCase()] ?? null;
 
@@ -53,4 +53,18 @@ test("extra keys of a problem are kept", () => {
   const e = toApiError(409, headers({ "content-type": "application/problem+json" }), JSON.stringify(body));
   expect(e.code).toBe("confirm");
   expect(e.extra).toEqual({ preview: { documents: 3 } });
+});
+
+test("a problem body that isn't an object is ignored", () => {
+  for (const body of ['"Conflict"', '["a","b"]']) {
+    const e = toApiError(409, headers({ "content-type": "application/problem+json" }), body);
+    expect(e).toMatchObject({ status: 409, detail: "", extra: {} });
+    expect(e.title).toContain("409");
+  }
+});
+
+test("problemError keeps type and status out of extra", () => {
+  const e = problemError(409, { type: "about:blank", status: 409, title: "Conflict", job: "j1" });
+  expect(e).toMatchObject({ status: 409, title: "Conflict" });
+  expect(e.extra).toEqual({ job: "j1" });
 });
