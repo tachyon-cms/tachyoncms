@@ -1,0 +1,4651 @@
+{
+  "_note": "Every rule in checks.ts has a refused and an accepted case. A rule added to the server needs one here; review catches a missing one, not CI. A refused case gives the server's own message in expected.message, which the server's test compares; an others entry whose slug is already made is sent as a change.",
+  "cases": [
+    {
+      "name": "slug: capitals aren't allowed",
+      "schema": {
+        "slug": "Posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "slug",
+        "message": "collection slug `Posts` must start with a lowercase letter and use only lowercase letters, digits and underscores (64 at most)"
+      }
+    },
+    {
+      "name": "slug: longer than 64 characters",
+      "schema": {
+        "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "slug",
+        "message": "collection slug `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` must start with a lowercase letter and use only lowercase letters, digits and underscores (64 at most)"
+      }
+    },
+    {
+      "name": "slug: lowercase letters, digits and underscores",
+      "schema": {
+        "slug": "slug_ok_1",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "reservedSlug: a path the server keeps",
+      "schema": {
+        "slug": "admin",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "slug",
+        "message": "collection slug `admin` is reserved"
+      }
+    },
+    {
+      "name": "reservedSlug: a longer slug starting the same",
+      "schema": {
+        "slug": "admin_pages",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "urlKind: a global has no page of its own",
+      "schema": {
+        "slug": "site",
+        "kind": "global",
+        "url": "/",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "url",
+        "message": "url: only collections have pages of their own"
+      }
+    },
+    {
+      "name": "urlKind: a collection takes a url",
+      "schema": {
+        "slug": "pages",
+        "url": "/{title}",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "url: names a field that isn't there",
+      "schema": {
+        "slug": "pages",
+        "url": "/p/{nope}",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "url",
+        "message": "url: `{nope}` must name a top-level text or slug field"
+      }
+    },
+    {
+      "name": "url: a script link",
+      "schema": {
+        "slug": "pages",
+        "url": "javascript:alert(1)",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "url",
+        "message": "url: must start with http://, https://, / or #"
+      }
+    },
+    {
+      "name": "url: a dot segment",
+      "schema": {
+        "slug": "pages",
+        "url": "/a/../{title}",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "url",
+        "message": "url: can't have `.` or `..` segments"
+      }
+    },
+    {
+      "name": "url: a brace never closed",
+      "schema": {
+        "slug": "pages",
+        "url": "/p/{title",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "url",
+        "message": "url: a `{` is never closed"
+      }
+    },
+    {
+      "name": "url: a path with a text field",
+      "schema": {
+        "slug": "pages",
+        "url": "/p/{title}",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "publishedAt: taken with drafts",
+      "schema": {
+        "slug": "posts",
+        "versions": {
+          "drafts": true
+        },
+        "fields": [
+          {
+            "name": "publishedAt",
+            "type": "date"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field name `publishedAt` is reserved"
+      }
+    },
+    {
+      "name": "publishedAt: free without drafts",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "publishedAt",
+            "type": "date"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "blockOptions: a shared block takes no admin options",
+      "schema": {
+        "slug": "hero",
+        "kind": "block",
+        "admin": {
+          "group": "Blocks"
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "admin",
+        "message": "admin: a shared block has no documents to preview"
+      }
+    },
+    {
+      "name": "blockOptions: a shared block has no versions",
+      "schema": {
+        "slug": "hero",
+        "kind": "block",
+        "versions": {
+          "drafts": true
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "versions",
+        "message": "versions: a shared block has no documents, so it has no versions"
+      }
+    },
+    {
+      "name": "blockOptions: a shared block with fields only",
+      "schema": {
+        "slug": "hero",
+        "kind": "block",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "autosave: under 100 ms",
+      "schema": {
+        "slug": "posts",
+        "versions": {
+          "drafts": {
+            "autosave": {
+              "interval": 50
+            }
+          }
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "versions.drafts.autosave.interval",
+        "message": "versions.drafts.autosave.interval: must be from 100 to 600000 milliseconds"
+      }
+    },
+    {
+      "name": "autosave: two seconds",
+      "schema": {
+        "slug": "posts",
+        "versions": {
+          "drafts": {
+            "autosave": {
+              "interval": 2000
+            }
+          }
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "adminText: a blank group",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "group": "   "
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "admin.group",
+        "message": "can't be empty"
+      }
+    },
+    {
+      "name": "adminText: a description over 500 characters",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "description": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "admin.description",
+        "message": "must be 500 characters at most"
+      }
+    },
+    {
+      "name": "adminText: a group and a description",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "group": "Content",
+          "description": "Articles"
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "pagination: a limit over 100",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "pagination": {
+            "limits": [
+              10,
+              500
+            ]
+          }
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "admin.pagination.limits.1",
+        "message": "must be from 1 to 100"
+      }
+    },
+    {
+      "name": "pagination: a default that isn't a limit",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "pagination": {
+            "defaultLimit": 15,
+            "limits": [
+              10,
+              20
+            ]
+          }
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "admin.pagination.defaultLimit",
+        "message": "15 must be one of limits"
+      }
+    },
+    {
+      "name": "pagination: a default among the limits",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "pagination": {
+            "defaultLimit": 20,
+            "limits": [
+              10,
+              20
+            ]
+          }
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "joinOnGlobal: nothing links to a global",
+      "schema": {
+        "slug": "site",
+        "kind": "global",
+        "fields": [
+          {
+            "name": "posts",
+            "type": "join",
+            "collection": "site",
+            "on": "site"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `posts`: globals can't have join fields, since nothing links to a global"
+      }
+    },
+    {
+      "name": "joinOnGlobal: a collection joins its own links",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "children",
+            "type": "join",
+            "collection": "cats",
+            "on": "parent"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "useAsTitle: rich text can't be a title",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "useAsTitle": "body"
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "body",
+            "type": "richText"
+          }
+        ]
+      },
+      "expected": {
+        "path": "admin.useAsTitle",
+        "message": "`body` must be a top-level text, textarea, email, slug, number, date, select or virtual field holding one value"
+      }
+    },
+    {
+      "name": "useAsTitle: a field that isn't there",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "useAsTitle": "nope"
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "admin.useAsTitle",
+        "message": "`nope` must be a top-level text, textarea, email, slug, number, date, select or virtual field holding one value"
+      }
+    },
+    {
+      "name": "useAsTitle: a text field",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "useAsTitle": "title"
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "body",
+            "type": "richText"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "defaultColumns: a field that isn't there",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "defaultColumns": [
+            "title",
+            "nope"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "admin.defaultColumns.1",
+        "message": "`nope` must be a top-level field, id, createdAt, updatedAt or status"
+      }
+    },
+    {
+      "name": "defaultColumns: listed twice",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "defaultColumns": [
+            "title",
+            "title"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "admin.defaultColumns.1",
+        "message": "`title` is listed more than once"
+      }
+    },
+    {
+      "name": "defaultColumns: fields and document columns",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "defaultColumns": [
+            "title",
+            "createdAt",
+            "status"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "listSearchableFields: a number can't be searched",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "listSearchableFields": [
+            "count"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "count",
+            "type": "number"
+          }
+        ]
+      },
+      "expected": {
+        "path": "admin.listSearchableFields.0",
+        "message": "`count` must be a stored top-level text, textarea, email, url, code or slug field"
+      }
+    },
+    {
+      "name": "listSearchableFields: a text field",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "listSearchableFields": [
+            "title"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "count",
+            "type": "number"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "fieldName: starts with a digit",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "1x",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field name `1x` must start with a letter and use only letters, digits and underscores (64 at most)"
+      }
+    },
+    {
+      "name": "fieldName: a space inside a group",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "seo",
+            "type": "group",
+            "fields": [
+              {
+                "name": "a b",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.fields.0",
+        "message": "field name `a b` must start with a letter and use only letters, digits and underscores (64 at most)"
+      }
+    },
+    {
+      "name": "fieldName: letters and digits",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "x1",
+            "type": "text"
+          },
+          {
+            "name": "camelCase",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "reservedName: id at the top",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "id",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field name `id` is reserved"
+      }
+    },
+    {
+      "name": "reservedName: blockType in a block",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "slug": "hero",
+                "fields": [
+                  {
+                    "name": "blockType",
+                    "type": "text"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.blocks.0.fields.0",
+        "message": "field name `blockType` is reserved"
+      }
+    },
+    {
+      "name": "reservedName: id inside a group",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "meta",
+            "type": "group",
+            "fields": [
+              {
+                "name": "id",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "duplicateName: the same name twice",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1",
+        "message": "field `title` is defined more than once"
+      }
+    },
+    {
+      "name": "duplicateName: a row's field clashes with the top",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "type": "row",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1.fields.0",
+        "message": "field `title` is defined more than once"
+      }
+    },
+    {
+      "name": "duplicateName: one name in two groups",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "a",
+            "type": "group",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "b",
+            "type": "group",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "indexTopLevel: unique inside a group",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "seo",
+            "type": "group",
+            "fields": [
+              {
+                "name": "code",
+                "type": "text",
+                "unique": true
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.fields.0",
+        "message": "field `code`: unique, filterable and slug fields must be at the top level"
+      }
+    },
+    {
+      "name": "indexTopLevel: a slug inside an array",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "slug",
+                "type": "slug"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.fields.0",
+        "message": "field `slug`: unique, filterable and slug fields must be at the top level"
+      }
+    },
+    {
+      "name": "indexTopLevel: unique at the top",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "code",
+            "type": "text",
+            "unique": true
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "indexable: filterable rich text",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "filterable": true
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `body`: richText fields can't be unique or filterable"
+      }
+    },
+    {
+      "name": "indexable: unique text with many values",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "tags",
+            "type": "text",
+            "hasMany": true,
+            "unique": true
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `tags`: text fields with multiple values can't be unique or filterable"
+      }
+    },
+    {
+      "name": "indexable: a filterable select",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "select",
+            "options": [
+              "a",
+              "b"
+            ],
+            "filterable": true
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "minMax: text",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text",
+            "minLength": 5,
+            "maxLength": 2
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.maxLength",
+        "message": "field `title`: minLength is greater than maxLength"
+      }
+    },
+    {
+      "name": "minMax: textarea in a group",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "seo",
+            "type": "group",
+            "fields": [
+              {
+                "name": "note",
+                "type": "textarea",
+                "minLength": 9,
+                "maxLength": 3
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.fields.0.maxLength",
+        "message": "field `note`: minLength is greater than maxLength"
+      }
+    },
+    {
+      "name": "minMax: in order",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text",
+            "minLength": 2,
+            "maxLength": 5
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "minMaxValue: number",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "n",
+            "type": "number",
+            "min": 10,
+            "max": 1
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.max",
+        "message": "field `n`: min is greater than max"
+      }
+    },
+    {
+      "name": "minMaxValue: in order",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "n",
+            "type": "number",
+            "min": 1,
+            "max": 10
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "rows: array",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "minRows": 3,
+            "maxRows": 1,
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.maxRows",
+        "message": "field `items`: minRows is greater than maxRows"
+      }
+    },
+    {
+      "name": "rows: relationship",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": "posts",
+            "hasMany": true,
+            "minRows": 2,
+            "maxRows": 1
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.maxRows",
+        "message": "field `rel`: minRows is greater than maxRows"
+      }
+    },
+    {
+      "name": "rows: in order",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "minRows": 1,
+            "maxRows": 3,
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "rowsHasMany: text with one value",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "tags",
+            "type": "text",
+            "minRows": 1
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `tags`: minRows and maxRows only apply with hasMany"
+      }
+    },
+    {
+      "name": "rowsHasMany: text with many values",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "tags",
+            "type": "text",
+            "hasMany": true,
+            "minRows": 1
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "options: a select with none",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "select",
+            "options": []
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `kind`: select needs at least one option"
+      }
+    },
+    {
+      "name": "options: a value twice",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "radio",
+            "options": [
+              "a",
+              {
+                "label": "A",
+                "value": "a"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `kind`: option values must be unique; `a` appears twice"
+      }
+    },
+    {
+      "name": "options: two values",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "radio",
+            "options": [
+              "a",
+              {
+                "label": "B",
+                "value": "b"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "slugFrom: a field that isn't there",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "slug",
+            "type": "slug",
+            "from": "nope"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1",
+        "message": "field `slug`: from must name a top-level text field, not `nope`"
+      }
+    },
+    {
+      "name": "slugFrom: the title",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "slug",
+            "type": "slug",
+            "from": "title"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "linkTarget: no content type",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": []
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `rel`: relationTo needs at least one collection"
+      }
+    },
+    {
+      "name": "linkTargetTwice: one listed twice",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": [
+              "posts",
+              "posts"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `rel`: relationTo lists `posts` twice"
+      }
+    },
+    {
+      "name": "linkTargetTwice: two targets",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": [
+              "posts",
+              "authors"
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "linkTarget: its own collection",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": "posts"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "maxDepth: over 5",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": "posts",
+            "maxDepth": 6
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `rel`: maxDepth can be at most 5"
+      }
+    },
+    {
+      "name": "maxDepth: 5",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": "posts",
+            "maxDepth": 5
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "blocksEmpty: no block types",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": []
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `layout`: blocks needs at least one block type"
+      }
+    },
+    {
+      "name": "blocksEmpty: one block type",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "slug": "hero",
+                "fields": [
+                  {
+                    "name": "title",
+                    "type": "text"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "blockSlug: capitals",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "slug": "Hero",
+                "fields": [
+                  {
+                    "name": "title",
+                    "type": "text"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `layout`: block slug `Hero` must start with a lowercase letter and use only lowercase letters, digits and underscores (64 at most)"
+      }
+    },
+    {
+      "name": "blockSlug: twice",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "slug": "hero",
+                "fields": [
+                  {
+                    "name": "title",
+                    "type": "text"
+                  }
+                ]
+              },
+              {
+                "slug": "hero",
+                "fields": []
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `layout`: block `hero` is defined more than once"
+      }
+    },
+    {
+      "name": "blockSlug: two slugs",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "slug": "hero",
+                "fields": [
+                  {
+                    "name": "title",
+                    "type": "text"
+                  }
+                ]
+              },
+              {
+                "slug": "text",
+                "fields": []
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "richText: a feature twice",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "features": [
+              "bold",
+              "bold"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `body`: features lists `bold` twice"
+      }
+    },
+    {
+      "name": "richText: blocks without the block tool",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "features": [
+              "bold"
+            ],
+            "blocks": [
+              {
+                "slug": "note",
+                "fields": [
+                  {
+                    "name": "title",
+                    "type": "text"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `body`: blocks needs `block` in features, or no features list"
+      }
+    },
+    {
+      "name": "richText: link targets without a link tool",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "features": [
+              "bold"
+            ],
+            "relationTo": [
+              "posts"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `body`: relationTo needs `link`, `relationship` or `upload` in features, or no features list"
+      }
+    },
+    {
+      "name": "richText: tools that fit",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "features": [
+              "bold",
+              "link",
+              "block"
+            ],
+            "relationTo": [
+              "posts"
+            ],
+            "blocks": [
+              {
+                "slug": "note",
+                "fields": [
+                  {
+                    "name": "title",
+                    "type": "text"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "join: inside a list",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "kids",
+                "type": "join",
+                "collection": "cats",
+                "on": "parent"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2.fields.0",
+        "message": "field `kids`: join fields can't be inside a list"
+      }
+    },
+    {
+      "name": "join: required",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "kids",
+            "type": "join",
+            "collection": "cats",
+            "on": "parent",
+            "required": true
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2",
+        "message": "field `kids`: join fields can't be required, unique, filterable, virtual or have a default"
+      }
+    },
+    {
+      "name": "join: a default limit over 100",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "kids",
+            "type": "join",
+            "collection": "cats",
+            "on": "parent",
+            "defaultLimit": 101
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2",
+        "message": "field `kids`: defaultLimit must be between 1 and 100"
+      }
+    },
+    {
+      "name": "join: its own links",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "children",
+            "type": "join",
+            "collection": "cats",
+            "on": "parent"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "virtual: through a field that doesn't link",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "t",
+            "type": "text",
+            "virtual": "title.x"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1",
+        "message": "field `t`: virtual must name a relationship field, then a field in the linked document, like author.name"
+      }
+    },
+    {
+      "name": "virtual: required",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "parentTitle",
+            "type": "text",
+            "virtual": "parent.title",
+            "required": true
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2",
+        "message": "field `parentTitle`: virtual fields can't be required, unique, filterable or have a default"
+      }
+    },
+    {
+      "name": "virtual: a group",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "g",
+            "type": "group",
+            "virtual": "parent.title",
+            "fields": []
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2",
+        "message": "field `g`: group fields can't be virtual; a virtual field holds one value"
+      }
+    },
+    {
+      "name": "virtual: through a link",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "parentTitle",
+            "type": "text",
+            "virtual": "parent.title"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "layout: a row with a name",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "r",
+            "type": "row",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `fields.0`: row fields don't take a name"
+      }
+    },
+    {
+      "name": "layout: a collapsible without a label",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "type": "collapsible",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `fields.0`: collapsible fields need a label"
+      }
+    },
+    {
+      "name": "layout: a tab without a label",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "type": "tabs",
+            "tabs": [
+              {
+                "label": " ",
+                "fields": [
+                  {
+                    "name": "title",
+                    "type": "text"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `fields.0`: every tab needs a label"
+      }
+    },
+    {
+      "name": "layout: no tabs",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "type": "tabs",
+            "tabs": []
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `fields.0`: tabs needs at least one tab"
+      }
+    },
+    {
+      "name": "layout: a required row in a group",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "g",
+            "type": "group",
+            "fields": [
+              {
+                "type": "row",
+                "required": true,
+                "fields": [
+                  {
+                    "name": "title",
+                    "type": "text"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.fields.0",
+        "message": "field `fields.0.fields.0`: row fields can't be required, unique, filterable or have a default"
+      }
+    },
+    {
+      "name": "layout: rows, collapsibles and tabs",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "type": "row",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "type": "collapsible",
+            "label": "More",
+            "fields": [
+              {
+                "name": "a",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "type": "tabs",
+            "tabs": [
+              {
+                "label": "SEO",
+                "name": "seo",
+                "fields": [
+                  {
+                    "name": "b",
+                    "type": "text"
+                  }
+                ]
+              },
+              {
+                "label": "Other",
+                "fields": [
+                  {
+                    "name": "c",
+                    "type": "text"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "condition: a field that isn't there",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "nope",
+                "equals": "x"
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `a`: admin.condition refers to `nope`, which isn't a field"
+      }
+    },
+    {
+      "name": "condition: the field itself",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "a",
+                "equals": "x"
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `a`: admin.condition can't depend on the field itself"
+      }
+    },
+    {
+      "name": "condition: into a list from outside",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items.title",
+                "equals": "x"
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1",
+        "message": "field `a`: admin.condition can't reach into the list `items` from outside it"
+      }
+    },
+    {
+      "name": "condition: on a group",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "g",
+            "type": "group",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "g",
+                "equals": "x"
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1",
+        "message": "field `a`: admin.condition must point at a field with a value, not the group `g`"
+      }
+    },
+    {
+      "name": "condition: a list tested for a value",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "equals": "x"
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1",
+        "message": "field `a`: admin.condition on the array `items` can only test exists"
+      }
+    },
+    {
+      "name": "condition: a field inside a collapsible",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "type": "collapsible",
+            "label": "More",
+            "admin": {
+              "condition": {
+                "field": "a",
+                "equals": "x"
+              }
+            },
+            "fields": [
+              {
+                "name": "a",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `fields.0`: admin.condition can't depend on a field inside it"
+      }
+    },
+    {
+      "name": "condition: a sibling, and a row's own field",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "title",
+                "equals": "x"
+              }
+            }
+          },
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              },
+              {
+                "name": "b",
+                "type": "text",
+                "admin": {
+                  "condition": {
+                    "field": "items.title",
+                    "equals": "x"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "name": "c",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items",
+                "exists": true
+              }
+            }
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "width: not a size",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "width": "abc"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `a`: admin.width must be a size like 50% or 240px"
+      }
+    },
+    {
+      "name": "width: over 100%",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "width": "150%"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `a`: admin.width must be a size like 50% or 240px"
+      }
+    },
+    {
+      "name": "width: half",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "a",
+            "type": "text",
+            "admin": {
+              "width": "50%"
+            }
+          },
+          {
+            "name": "b",
+            "type": "text",
+            "admin": {
+              "width": "240px"
+            }
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "uploadKind: a global can't hold files",
+      "schema": {
+        "slug": "site",
+        "kind": "global",
+        "upload": true,
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload",
+        "message": "upload: only collections can hold files"
+      }
+    },
+    {
+      "name": "uploadKind: a collection holds files",
+      "schema": {
+        "slug": "media",
+        "upload": true,
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "imageSizes: a size with no width or height",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "imageSizes": [
+            {
+              "name": "thumb"
+            }
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.imageSizes.0",
+        "message": "upload.imageSizes.0: needs a width, a height or both"
+      }
+    },
+    {
+      "name": "imageSizes: a name twice",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "imageSizes": [
+            {
+              "name": "thumb",
+              "width": 100
+            },
+            {
+              "name": "thumb",
+              "width": 200
+            }
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.imageSizes.1.name",
+        "message": "upload.imageSizes.1.name: `thumb` is used by another size"
+      }
+    },
+    {
+      "name": "imageSizes: a name with a space",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "imageSizes": [
+            {
+              "name": "a b",
+              "width": 100
+            }
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.imageSizes.0.name",
+        "message": "upload.imageSizes.0.name: `a b` must start with a letter and use only letters, digits and underscores"
+      }
+    },
+    {
+      "name": "imageSizes: two sizes",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "imageSizes": [
+            {
+              "name": "thumb",
+              "width": 100
+            },
+            {
+              "name": "card",
+              "height": 300
+            }
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "adminThumbnail: not a size",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "adminThumbnail": "thumb"
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.adminThumbnail",
+        "message": "upload.adminThumbnail: `thumb` isn't one of the imageSizes"
+      }
+    },
+    {
+      "name": "adminThumbnail: one of the sizes",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "imageSizes": [
+            {
+              "name": "thumb",
+              "width": 100
+            }
+          ],
+          "adminThumbnail": "thumb"
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "compoundIndex: a field that isn't there",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "filenameCompoundIndex": [
+            "nope"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.filenameCompoundIndex.0",
+        "message": "upload.filenameCompoundIndex.0: `nope` must name a stored top-level field"
+      }
+    },
+    {
+      "name": "compoundIndex: a stored field",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "filenameCompoundIndex": [
+            "title"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "builtinKind: filename as a number",
+      "schema": {
+        "slug": "media",
+        "upload": true,
+        "fields": [
+          {
+            "name": "filename",
+            "type": "number"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `filename`: is built in to upload collections as a text field; it can take a label, admin options and access rules, not another type"
+      }
+    },
+    {
+      "name": "builtinKind: filename with a label",
+      "schema": {
+        "slug": "media",
+        "upload": true,
+        "fields": [
+          {
+            "name": "filename",
+            "type": "text",
+            "label": "File"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "uploadEdits: a field by that name",
+      "schema": {
+        "slug": "media",
+        "upload": true,
+        "fields": [
+          {
+            "name": "uploadEdits",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field name `uploadEdits` is reserved"
+      }
+    },
+    {
+      "name": "uploadEdits: free without upload",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "uploadEdits",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "folders: a global can't be filed",
+      "schema": {
+        "slug": "site",
+        "kind": "global",
+        "folders": true,
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "folders",
+        "message": "field ``: unknown option `folders`"
+      }
+    },
+    {
+      "name": "folders: a collection can",
+      "schema": {
+        "slug": "posts",
+        "folders": true,
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "users: no name field",
+      "via": "put",
+      "schema": {
+        "slug": "users",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields",
+        "message": "field `name`: users need a text field called name, which setup and sign-in fill"
+      }
+    },
+    {
+      "name": "users: a field called email",
+      "via": "put",
+      "schema": {
+        "slug": "users",
+        "fields": [
+          {
+            "name": "name",
+            "type": "text"
+          },
+          {
+            "name": "email",
+            "type": "email"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1",
+        "message": "field `email`: users keep email, role and password in their account, so a field can't use that name"
+      }
+    },
+    {
+      "name": "users: a name and a bio",
+      "via": "put",
+      "schema": {
+        "slug": "users",
+        "fields": [
+          {
+            "name": "name",
+            "type": "text"
+          },
+          {
+            "name": "bio",
+            "type": "textarea"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "nesting: a shared block nine deep",
+      "others": [
+        {
+          "slug": "b8",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "b7",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b8"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "slug": "b6",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b7"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "slug": "b5",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b6"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "slug": "b4",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b5"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "slug": "b3",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b4"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "slug": "b2",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b3"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "slug": "b1",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "b0",
+        "kind": "block",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "blockRef": "b1"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.blocks.0",
+        "message": "field `inner`: shared blocks can nest at most 8 deep: b0 → b1 → b2 → b3 → b4 → b5 → b6 → b7 → b8"
+      }
+    },
+    {
+      "name": "nesting: a page placing eight deep",
+      "others": [
+        {
+          "slug": "b8",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "b7",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b8"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "slug": "b6",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b7"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "slug": "b5",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b6"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "slug": "b4",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b5"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "slug": "b3",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b4"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "slug": "b2",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b3"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "slug": "b1",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "inner",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "blockRef": "b2"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "pages",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "blockRef": "b1"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "relationTarget: no such collection",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": "nope"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.relationTo",
+        "message": "relationTo `nope` doesn't match an existing collection"
+      }
+    },
+    {
+      "name": "relationTarget: a global",
+      "others": [
+        {
+          "slug": "site",
+          "kind": "global",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": "site"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.relationTo",
+        "message": "relationTo `site` doesn't match an existing collection"
+      }
+    },
+    {
+      "name": "relationTarget: another collection",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "author",
+            "type": "relationship",
+            "relationTo": "authors"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "uploadTarget: a collection without files",
+      "others": [
+        {
+          "slug": "docs",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "cover",
+            "type": "upload",
+            "relationTo": "docs"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.relationTo",
+        "message": "`docs` doesn't hold files; an upload field links only to collections with upload on"
+      }
+    },
+    {
+      "name": "uploadTarget: a collection with files",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "cover",
+            "type": "upload",
+            "relationTo": "media"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "joinTarget: no such collection",
+      "schema": {
+        "slug": "authors",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "posts",
+            "type": "join",
+            "collection": "nope",
+            "on": "author"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1.collection",
+        "message": "field `posts`: collection `nope` doesn't exist"
+      }
+    },
+    {
+      "name": "joinTarget: a field that isn't there",
+      "via": "put",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "posts",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "author",
+              "type": "relationship",
+              "relationTo": "authors"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "authors",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "posts",
+            "type": "join",
+            "collection": "posts",
+            "on": "nope"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1.on",
+        "message": "field `posts`: posts has no field `nope`"
+      }
+    },
+    {
+      "name": "joinTarget: a field that doesn't link",
+      "via": "put",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "posts",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "author",
+              "type": "relationship",
+              "relationTo": "authors"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "authors",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "posts",
+            "type": "join",
+            "collection": "posts",
+            "on": "title"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1.on",
+        "message": "field `posts`: posts.title isn't a relationship field"
+      }
+    },
+    {
+      "name": "joinTarget: a relationship to here",
+      "via": "put",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "posts",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "author",
+              "type": "relationship",
+              "relationTo": "authors"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "authors",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "posts",
+            "type": "join",
+            "collection": "posts",
+            "on": "author"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "virtualTarget: a field the target lacks",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "author",
+            "type": "relationship",
+            "relationTo": "authors"
+          },
+          {
+            "name": "authorName",
+            "type": "text",
+            "virtual": "author.nope"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1.virtual",
+        "message": "field `authorName`: authors has no field `nope` to read"
+      }
+    },
+    {
+      "name": "virtualTarget: another type",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "author",
+            "type": "relationship",
+            "relationTo": "authors"
+          },
+          {
+            "name": "authorName",
+            "type": "number",
+            "virtual": "author.name"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1.virtual",
+        "message": "field `authorName`: authors.name is a text field, but authorName is a number field"
+      }
+    },
+    {
+      "name": "virtualTarget: a text field",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "author",
+            "type": "relationship",
+            "relationTo": "authors"
+          },
+          {
+            "name": "authorName",
+            "type": "text",
+            "virtual": "author.name"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "uploadReferrers: files off while an upload field points here",
+      "via": "put",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "covers",
+          "fields": [
+            {
+              "name": "cover",
+              "type": "upload",
+              "relationTo": "media"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "media",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "code": "referenced",
+        "message": "media can't stop holding files while these upload fields point at it: covers.cover; change them first"
+      }
+    },
+    {
+      "name": "uploadReferrers: files kept",
+      "via": "put",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "covers",
+          "fields": [
+            {
+              "name": "cover",
+              "type": "upload",
+              "relationTo": "media"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "media",
+        "upload": true,
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "statusReferrers: drafts off while a filter reads status",
+      "via": "put",
+      "others": [
+        {
+          "slug": "posts",
+          "versions": {
+            "drafts": true
+          },
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "links",
+          "fields": [
+            {
+              "name": "post",
+              "type": "relationship",
+              "relationTo": "posts",
+              "filterOptions": {
+                "_status": {
+                  "equals": "published"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "",
+        "code": "referenced",
+        "message": "posts can't turn drafts off while these filters use `_status` on it: links.post; change them first"
+      }
+    },
+    {
+      "name": "statusReferrers: drafts kept",
+      "via": "put",
+      "others": [
+        {
+          "slug": "posts",
+          "versions": {
+            "drafts": true
+          },
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "links",
+          "fields": [
+            {
+              "name": "post",
+              "type": "relationship",
+              "relationTo": "posts",
+              "filterOptions": {
+                "_status": {
+                  "equals": "published"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "versions": {
+          "drafts": true
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "blockRef: no such shared block",
+      "schema": {
+        "slug": "pages",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "blockRef": "nope"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.blocks.0",
+        "message": "field `layout`: blockRef `nope` doesn't match a shared block"
+      }
+    },
+    {
+      "name": "blockRef: a collection, not a block",
+      "others": [
+        {
+          "slug": "posts",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "pages",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "blockRef": "posts"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.blocks.0",
+        "message": "field `layout`: blockRef `posts` doesn't match a shared block"
+      }
+    },
+    {
+      "name": "blockRef: a shared block",
+      "others": [
+        {
+          "slug": "hero",
+          "kind": "block",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "pages",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "blockRef": "hero"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "richText: upload without the upload tool",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "media"
+            ],
+            "upload": {
+              "collections": {
+                "media": {
+                  "fields": []
+                }
+              }
+            },
+            "features": [
+              "bold",
+              "link"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `body`: upload needs `upload` in features, or no features list"
+      }
+    },
+    {
+      "name": "richText: a link target that isn't a slug",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "Bad"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `body`: relationTo `Bad` isn't a valid collection slug"
+      }
+    },
+    {
+      "name": "uploadNodes: no collections",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "media"
+            ],
+            "upload": {
+              "collections": {}
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `body`: upload.collections needs at least one collection"
+      }
+    },
+    {
+      "name": "uploadNodes: a collection relationTo doesn't list",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "media"
+            ],
+            "upload": {
+              "collections": {
+                "docs": {
+                  "fields": []
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `body`: upload.collections names `docs`, which relationTo doesn't list"
+      }
+    },
+    {
+      "name": "uploadNodes: a caption on media",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "media"
+            ],
+            "upload": {
+              "collections": {
+                "media": {
+                  "fields": [
+                    {
+                      "name": "caption",
+                      "type": "text"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "fieldName: a bad name in an upload node",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "media"
+            ],
+            "upload": {
+              "collections": {
+                "media": {
+                  "fields": [
+                    {
+                      "name": "1x",
+                      "type": "text"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.upload.collections.media.fields.0",
+        "message": "field name `1x` must start with a letter and use only letters, digits and underscores (64 at most)"
+      }
+    },
+    {
+      "name": "join: a collection that isn't a slug",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "kids",
+            "type": "join",
+            "collection": "Bad",
+            "on": "parent"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2",
+        "message": "field `kids`: collection `Bad` isn't a valid collection slug"
+      }
+    },
+    {
+      "name": "join: an on that isn't a path",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "kids",
+            "type": "join",
+            "collection": "cats",
+            "on": "a b"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2",
+        "message": "field `kids`: on `a b` must be a field path like category or links.target"
+      }
+    },
+    {
+      "name": "virtual: inside a list",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "pt",
+                "type": "text",
+                "virtual": "parent.title"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2.fields.0",
+        "message": "field `pt`: virtual fields can't be inside a list yet"
+      }
+    },
+    {
+      "name": "virtual: a slug field",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "s",
+            "type": "slug",
+            "virtual": "parent.title"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2",
+        "message": "field `s`: slug fields can't be virtual; a slug is stored so it can stay unique"
+      }
+    },
+    {
+      "name": "layout: a row with a label",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "type": "row",
+            "label": "R",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `fields.0`: row fields don't take a label"
+      }
+    },
+    {
+      "name": "layout: tabs with a label",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "type": "tabs",
+            "label": "T",
+            "tabs": [
+              {
+                "label": "A",
+                "fields": [
+                  {
+                    "name": "title",
+                    "type": "text"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `fields.0`: tabs fields don't take a label"
+      }
+    },
+    {
+      "name": "nesting: a block naming itself",
+      "schema": {
+        "slug": "loopy",
+        "kind": "block",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "blockRef": "loopy"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.blocks.0",
+        "message": "field `layout`: shared blocks can't name each other in a loop: loopy → loopy"
+      }
+    },
+    {
+      "name": "imageSizes: a width of 0",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "imageSizes": [
+            {
+              "name": "thumb",
+              "width": 0
+            }
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.imageSizes.0.width",
+        "message": "upload.imageSizes.0.width: must be at least 1"
+      }
+    },
+    {
+      "name": "folders: the folder field retyped",
+      "schema": {
+        "slug": "posts",
+        "folders": true,
+        "fields": [
+          {
+            "name": "folder",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `folder`: is built in to collections with folders as a relationship to folders; it can take a label, admin options and access rules, not another type"
+      }
+    },
+    {
+      "name": "users: access rules",
+      "via": "put",
+      "schema": {
+        "slug": "users",
+        "access": {
+          "read": true
+        },
+        "fields": [
+          {
+            "name": "name",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "access",
+        "message": "access: rules on users aren't enforced yet, so they can't be saved; rules on its fields are"
+      }
+    },
+    {
+      "name": "users: versions",
+      "via": "put",
+      "schema": {
+        "slug": "users",
+        "versions": true,
+        "fields": [
+          {
+            "name": "name",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "versions",
+        "message": "versions: accounts change through their own routes, so users can't have versions or drafts"
+      }
+    },
+    {
+      "name": "blockOptions: access rules",
+      "schema": {
+        "slug": "hero",
+        "kind": "block",
+        "access": {
+          "read": true
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "access",
+        "message": "access: a shared block has no documents, so it takes no access rules; put rules on its fields"
+      }
+    },
+    {
+      "name": "blockOptions: defaultPopulate",
+      "schema": {
+        "slug": "hero",
+        "kind": "block",
+        "defaultPopulate": {
+          "title": true
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "defaultPopulate",
+        "message": "defaultPopulate: a shared block is never populated, so it can't have one"
+      }
+    },
+    {
+      "name": "uploadKind: users can't hold files",
+      "via": "put",
+      "schema": {
+        "slug": "users",
+        "upload": true,
+        "fields": [
+          {
+            "name": "name",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload",
+        "message": "upload: users can't hold files; make an upload collection and link to it"
+      }
+    },
+    {
+      "name": "uploadKind: a block can't hold files",
+      "schema": {
+        "slug": "hero",
+        "kind": "block",
+        "upload": true,
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload",
+        "message": "upload: a shared block has no documents to hold files"
+      }
+    },
+    {
+      "name": "compoundIndex: a computed field",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "filenameCompoundIndex": [
+            "url"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.filenameCompoundIndex.0",
+        "message": "upload.filenameCompoundIndex.0: `url` must name a stored top-level field"
+      }
+    },
+    {
+      "name": "compoundIndex: a virtual field",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "filenameCompoundIndex": [
+            "relTitle"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": "media"
+          },
+          {
+            "name": "relTitle",
+            "type": "text",
+            "virtual": "rel.title"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.filenameCompoundIndex.0",
+        "message": "upload.filenameCompoundIndex.0: `relTitle` must name a stored top-level field"
+      }
+    },
+    {
+      "name": "compoundIndex: a join field",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "filenameCompoundIndex": [
+            "kids"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "media"
+          },
+          {
+            "name": "kids",
+            "type": "join",
+            "collection": "media",
+            "on": "parent"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.filenameCompoundIndex.0",
+        "message": "upload.filenameCompoundIndex.0: `kids` must name a stored top-level field"
+      }
+    },
+    {
+      "name": "virtualTarget: a field inside a list",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "items",
+              "type": "array",
+              "fields": [
+                {
+                  "name": "name",
+                  "type": "text"
+                }
+              ]
+            },
+            {
+              "name": "parent",
+              "type": "relationship",
+              "relationTo": "authors"
+            },
+            {
+              "name": "parentTitle",
+              "type": "text",
+              "virtual": "parent.title"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "author",
+            "type": "relationship",
+            "relationTo": "authors"
+          },
+          {
+            "name": "n",
+            "type": "text",
+            "virtual": "author.items.name"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1.virtual",
+        "message": "field `n`: authors.items.name is inside a list, so it can't be read"
+      }
+    },
+    {
+      "name": "virtualTarget: a virtual field",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "items",
+              "type": "array",
+              "fields": [
+                {
+                  "name": "name",
+                  "type": "text"
+                }
+              ]
+            },
+            {
+              "name": "parent",
+              "type": "relationship",
+              "relationTo": "authors"
+            },
+            {
+              "name": "parentTitle",
+              "type": "text",
+              "virtual": "parent.title"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "author",
+            "type": "relationship",
+            "relationTo": "authors"
+          },
+          {
+            "name": "n",
+            "type": "text",
+            "virtual": "author.parentTitle"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1.virtual",
+        "message": "field `n`: authors.parentTitle is itself virtual; read the field it reads"
+      }
+    },
+    {
+      "name": "statusReferrers: drafts off while a join filters on status",
+      "via": "put",
+      "others": [
+        {
+          "slug": "feed",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "posts",
+          "versions": {
+            "drafts": true
+          },
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "feed",
+              "type": "relationship",
+              "relationTo": "feed"
+            }
+          ]
+        },
+        {
+          "slug": "feed",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "posts",
+              "type": "join",
+              "collection": "posts",
+              "on": "feed",
+              "where": {
+                "_status": {
+                  "equals": "published"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "feed",
+            "type": "relationship",
+            "relationTo": "feed"
+          }
+        ]
+      },
+      "expected": {
+        "path": "",
+        "code": "referenced",
+        "message": "posts can't turn drafts off while these filters use `_status` on it: feed.posts; change them first"
+      }
+    },
+    {
+      "name": "uploadReferrers: files off while a rich text upload node points here",
+      "via": "put",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "notes",
+          "fields": [
+            {
+              "name": "body",
+              "type": "richText",
+              "relationTo": [
+                "media"
+              ],
+              "upload": {
+                "collections": {
+                  "media": {
+                    "fields": []
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "media",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "code": "referenced",
+        "message": "media can't stop holding files while these upload fields point at it: notes.body; change them first"
+      }
+    },
+    {
+      "name": "relationTarget: a change naming no such collection",
+      "via": "put",
+      "others": [
+        {
+          "slug": "posts",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": "nope"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1.relationTo",
+        "message": "relationTo `nope` doesn't match an existing collection"
+      }
+    },
+    {
+      "name": "options: the built-in folders list no collections yet",
+      "via": "put",
+      "builtin": true,
+      "others": [
+        {
+          "slug": "filed",
+          "folders": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "folders",
+        "fields": [
+          {
+            "name": "name",
+            "type": "text",
+            "required": true
+          },
+          {
+            "name": "folder",
+            "type": "relationship",
+            "relationTo": "folders"
+          },
+          {
+            "name": "collections",
+            "type": "select",
+            "multiple": true,
+            "options": []
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "width: on a built-in upload field",
+      "schema": {
+        "slug": "media",
+        "upload": true,
+        "fields": [
+          {
+            "name": "filename",
+            "type": "text",
+            "admin": {
+              "width": "abc"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `filename`: admin.width must be a size like 50% or 240px"
+      }
+    },
+    {
+      "name": "minMax: a built-in upload field takes the built-in's lengths",
+      "schema": {
+        "slug": "media",
+        "upload": true,
+        "fields": [
+          {
+            "name": "filename",
+            "type": "text",
+            "minLength": 5,
+            "maxLength": 2
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "condition: on an image size's width",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "imageSizes": [
+            {
+              "name": "thumb",
+              "width": 100
+            }
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "note",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "sizes.thumb.width",
+                "exists": true
+              }
+            }
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "adminText: a zero-width no-break space isn't blank",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "group": "﻿"
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "layout: a collapsible labelled with a zero-width no-break space",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "type": "collapsible",
+            "label": "﻿",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "linkTargetTwice: a repeat before a bad slug",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": [
+              "posts",
+              "posts",
+              "Bad"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `rel`: relationTo lists `posts` twice"
+      }
+    },
+    {
+      "name": "joinTarget: a change naming no such collection and a bad join",
+      "via": "put",
+      "others": [
+        {
+          "slug": "posts",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": "nope"
+          },
+          {
+            "name": "kids",
+            "type": "join",
+            "collection": "nope",
+            "on": "rel"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2.collection",
+        "message": "field `kids`: collection `nope` doesn't exist"
+      }
+    }
+  ]
+}
