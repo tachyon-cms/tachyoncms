@@ -438,7 +438,7 @@ test("a filter the new targets can't answer flags the row", async () => {
   expect(row.queryByText(/^Fix this:/)).toBeNull();
   await fireEvent.click(row.getByRole("checkbox", { name: "Editors" }));
   await settle();
-  expect(row.getByText("Fix this: Filter only on fields that every linked content type has, or remove the filter.")).toBeTruthy();
+  expect(row.getByText("Fix this: Filter only on fields that every linked content type has, or remove the filter")).toBeTruthy();
 });
 
 test("a join through block types sharing a link's name offers it once", async () => {
