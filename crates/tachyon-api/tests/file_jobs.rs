@@ -1553,6 +1553,7 @@ async fn apply(pool: &PgPool, schema: &CollectionSchema) {
         schema,
         &tachyon_core::diff::Renames::new(),
         true,
+        None,
     )
     .await
     .unwrap();

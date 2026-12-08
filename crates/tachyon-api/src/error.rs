@@ -119,6 +119,10 @@ impl From<DbError> for ApiError {
             }
             DbError::IdTaken => Self::Conflict(ID_TAKEN.into()),
             DbError::SchemaInUse(why) => Self::Conflict(why).coded("referenced"),
+            DbError::Stale { label } => Self::Conflict(format!(
+                "{label} changed since you opened it. Reload it and try again."
+            ))
+            .coded("stale"),
             DbError::SchemaChanged => Self::Conflict(
                 "This collection's fields just changed. Reload and try again.".into(),
             ),

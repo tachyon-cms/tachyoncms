@@ -122,28 +122,37 @@ pub async fn list(pool: &PgPool) -> Result<Vec<Collection>, DbError> {
 
 /// Removes the shared block `slug`, refused while any schema names it. Naming it through
 /// another shared block counts: that block names it directly, so it's the one reported.
-pub async fn delete_block(pool: &PgPool, slug: &str) -> Result<(), DbError> {
+/// `version`, when given, must be the stored one: a block changed since its caller read it
+/// is refused as stale.
+pub async fn delete_block(pool: &PgPool, slug: &str, version: Option<i32>) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
     // Under R42's lock, no schema naming it can be saved in between.
     crate::auth::lock_rule_roles(&mut tx).await?;
-    let all = sqlx::query_scalar!(
-        r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections
+    let rows = sqlx::query!(
+        r#"SELECT schema AS "schema: Json<CollectionSchema>", schema_version FROM collections
            WHERE tenant_id = $1 ORDER BY slug"#,
         DEFAULT_TENANT,
     )
     .fetch_all(&mut *tx)
     .await?;
-    let block = all
+    let (block, stored) = rows
         .iter()
-        .find(|s| s.slug == slug)
+        .find(|r| r.schema.slug == slug)
+        .map(|r| (&r.schema.0, r.schema_version))
         .ok_or(DbError::NotFound)?;
     if block.kind != CollectionKind::Block {
         return Err(DbError::Refused(format!(
             "`{slug}` isn't a shared block; collections and globals can't be deleted yet"
         )));
     }
-    if let Some(user) = all
+    if version.is_some_and(|v| v != stored) {
+        return Err(DbError::Stale {
+            label: crate::schema_change::label_of(block),
+        });
+    }
+    if let Some(user) = rows
         .iter()
+        .map(|r| &r.schema.0)
         .find(|s| s.block_refs().iter().any(|r| r == slug))
     {
         return Err(DbError::SchemaInUse(format!(
