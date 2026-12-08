@@ -55,3 +55,21 @@ test("block types sharing a link's name give its path once", () => {
   const [[, on]] = joinSources([entry(pages)], "posts");
   expect(on.map(([p]) => p)).toEqual(["layout.target"]);
 });
+
+test("a block type's link is offered when another type has a field of its name that isn't one", () => {
+  const pages: Schema = {
+    slug: "pages",
+    fields: [
+      {
+        name: "layout",
+        type: "blocks",
+        blocks: [
+          { slug: "hero", fields: [{ name: "target", type: "text" }] },
+          { slug: "cta", fields: [{ name: "target", type: "relationship", relationTo: "posts" }] },
+        ],
+      },
+    ],
+  };
+  const [[, on]] = joinSources([entry(pages)], "posts");
+  expect(on.map(([p]) => p)).toEqual(["layout.target"]);
+});

@@ -4901,6 +4901,37 @@
         ]
       },
       "expected": null
+    },
+    {
+      "name": "filterTarget: a filter whose and is neither a list nor a map",
+      "others": [
+        {
+          "slug": "tags",
+          "fields": [
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "related",
+            "type": "relationship",
+            "relationTo": "tags",
+            "filterOptions": {
+              "and": "x"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.filterOptions",
+        "message": "in tags: where[and]: expected a list of condition groups like [0][title][equals]"
+      }
     }
   ]
 }

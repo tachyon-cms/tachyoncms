@@ -448,3 +448,15 @@ test("a join through block types sharing a link's name offers it once", async ()
   const row = await expand("Mentions");
   expect([...(row.getByLabelText("Link field there", { exact: true }) as HTMLSelectElement).options].map((o) => o.value)).toEqual(["layout.target"]);
 });
+
+test("the choices editor is described by the row's errors only for its own rule", async () => {
+  // A condition on a field that's gone: checked after the choices, so both can be flagged.
+  await open(posts([{ name: "size", type: "select", label: "Size", options: ["Small", "Large"], admin: { condition: { field: "gone", exists: true } } }]));
+  const row = await expand("Size");
+  // Another rule's error on the row describes the row, not the choices.
+  expect(row.getByText(/^Fix this:/)).toBeTruthy();
+  expect(row.getByRole("textbox", { name: "Label Row 1" }).getAttribute("aria-describedby")).toBeNull();
+  await fireEvent.input(row.getByRole("textbox", { name: "Stored value Row 2" }), { target: { value: "Small" } });
+  await settle();
+  expect(row.getByRole("textbox", { name: "Label Row 1" }).getAttribute("aria-describedby")).toBeTruthy();
+});

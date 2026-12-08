@@ -883,8 +883,9 @@ export function checkSchema(schema: Schema, world: SchemaEntry[], opts: { new?: 
 function answers(where: Obj, data: Field[]): boolean {
   return Object.entries(where).every(([k, v]) =>
     k === "and" || k === "or"
-      ? // A list of groups, or a map of them, as the server's `where` parser takes both.
-        (Array.isArray(v) ? v : isObj(v) ? Object.values(v) : []).every((w) => !isObj(w) || answers(w, data))
+      ? // A list of groups, or a map of them, as the server's `where` parser takes; anything
+        // else it refuses.
+        (Array.isArray(v) ? v : isObj(v) ? Object.values(v) : null)?.every((w) => !isObj(w) || answers(w, data)) === true
       : [...DOCUMENT_COLUMNS, "_status"].includes(k.split(".")[0]) || data.some((f) => f.name === k.split(".")[0]),
   );
 }
