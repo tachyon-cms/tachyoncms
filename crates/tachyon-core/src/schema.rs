@@ -748,6 +748,92 @@ impl SelectOption {
     }
 }
 
+/// A schema that depends on one about to be deleted.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Referrer {
+    pub slug: String,
+    /// The data path of the field naming it (`items.x`); empty when it's named indirectly.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    /// Where the check that fails without it sits in the schema's JSON (`fields.1.where`,
+    /// `access.read`), when it's named indirectly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// What that check says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The check fails with it present too: the schema was broken before the delete.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub broken: bool,
+}
+
+/// Who depends on `slug`, sorted: each other schema's `references_to(slug)` by data path,
+/// then each other collection or global not listed yet whose virtual, join, link or access
+/// rule checks fail without `slug`, at the failing option's place. One already broken for
+/// another reason is listed too, marked `broken`: the delete runs the checks a change runs,
+/// and fails closed as a save does. Shared blocks are skipped there, since the schemas
+/// placing them are checked expanded. Roles aren't checked: a delete doesn't change them.
+/// Shared by the delete's preview and the delete itself, which runs it under the lock.
+pub fn referrers(world: &[CollectionSchema], slug: &str) -> Vec<Referrer> {
+    let rest: Vec<&CollectionSchema> = world.iter().filter(|s| s.slug != slug).collect();
+    let mut out: Vec<Referrer> = rest
+        .iter()
+        .flat_map(|s| {
+            s.references_to(slug).into_iter().map(|path| Referrer {
+                slug: s.slug.clone(),
+                path,
+                place: None,
+                message: None,
+                broken: false,
+            })
+        })
+        .collect();
+    let roles: std::collections::BTreeSet<String> =
+        world.iter().flat_map(crate::access::named_roles).collect();
+    let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+    let check = |s: &CollectionSchema, world: &[&CollectionSchema]| {
+        let lookup = |x: &str| world.iter().find(|c| c.slug == x).map(|c| (*c).clone());
+        let users = lookup("users").map(|u| u.fields).unwrap_or_default();
+        s.check_virtual_targets(lookup)
+            .and_then(|()| s.check_join_targets(lookup))
+            .and_then(|()| s.check_link_targets(lookup))
+            .and_then(|()| crate::access::check_rules(s, &users, &roles, &lookup))
+    };
+    let all: Vec<&CollectionSchema> = world.iter().collect();
+    for s in &rest {
+        if s.kind == CollectionKind::Block || out.iter().any(|r| r.slug == s.slug) {
+            continue;
+        }
+        if let Err(e) = check(s, &rest) {
+            let place = place_of(&e);
+            out.push(Referrer {
+                slug: s.slug.clone(),
+                path: String::new(),
+                place: (!place.is_empty()).then_some(place),
+                message: Some(e.into_unlocated().to_string()),
+                broken: check(s, &all).is_err(),
+            });
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Where `e` sits in its schema's JSON: its location, or the option path a collection rule's
+/// message starts with (`access.read: ...`), or "" when it has neither.
+fn place_of(e: &SchemaError) -> String {
+    match e {
+        SchemaError::Located { path, .. } | SchemaError::At { path, .. } => path.clone(),
+        SchemaError::InvalidOption(m) => m
+            .split_once(": ")
+            .map(|(p, _)| p)
+            .filter(|p| !p.contains(' '))
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    }
+}
+
 /// Refuses `changed` holding no files while upload fields in `others` point at it,
 /// naming them. Its own fields are left to `check_link_targets`.
 pub fn check_upload_referrers<'a>(
@@ -2387,6 +2473,35 @@ impl CollectionSchema {
         if self.folders {
             out.push(FOLDERS);
         }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The data path of every field naming `slug`: a relationship, upload or rich text
+    /// `relationTo`, a rich text upload node, a join's `collection`, and a virtual field
+    /// whose link can reach it. Sorted, each once.
+    pub fn references_to(&self, slug: &str) -> Vec<String> {
+        let names = |k: &FieldKind| match k {
+            FieldKind::Join { collection, .. } => collection == slug,
+            FieldKind::RichText { relation_to, .. } => {
+                relation_to.iter().any(|t| t == slug) || k.upload_targets().contains(&slug)
+            }
+            k => k
+                .link()
+                .is_some_and(|l| l.relation_to.targets().contains(&slug)),
+        };
+        let mut out: Vec<String> = self
+            .fields_where(&names)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        out.extend(
+            self.virtual_fields()
+                .into_iter()
+                .filter(|v| find_field(self.data(), &v.link).is_some_and(|f| names(&f.kind)))
+                .map(|v| v.path),
+        );
         out.sort_unstable();
         out.dedup();
         out
@@ -4078,6 +4193,161 @@ mod tests {
 
     fn schema(v: Value) -> CollectionSchema {
         serde_json::from_value(v).expect("schema JSON should parse")
+    }
+
+    type Row = (String, String, String, bool);
+
+    /// Each referrer as `(slug, path, place, broken)`.
+    fn rows(found: &[Referrer]) -> Vec<Row> {
+        found
+            .iter()
+            .map(|r| {
+                let place = r.place.clone().unwrap_or_default();
+                (r.slug.clone(), r.path.clone(), place, r.broken)
+            })
+            .collect()
+    }
+
+    fn direct(slug: &str, path: &str) -> Row {
+        (slug.to_owned(), path.to_owned(), String::new(), false)
+    }
+
+    fn indirect(slug: &str, place: &str, broken: bool) -> Row {
+        (slug.to_owned(), String::new(), place.to_owned(), broken)
+    }
+
+    /// Rich text upload nodes and links inside groups are found by their data paths, and a
+    /// schema that's already broken is listed too: it would block the delete as it blocks
+    /// every save, so the delete fails closed.
+    #[test]
+    fn referrers_list_direct_links_and_every_broken_schema() {
+        let world = [
+            schema(json!({"slug": "media", "upload": true, "fields": []})),
+            schema(json!({"slug": "posts", "fields": [
+                {"name": "meta", "type": "group", "fields": [
+                    {"name": "image", "type": "upload", "relationTo": "media"}
+                ]},
+                {"name": "body", "type": "richText", "upload": {"collections": {"media": {}}}}
+            ]})),
+            schema(json!({"slug": "stale", "fields": [
+                {"name": "ghosts", "type": "join", "collection": "ghosts", "on": "x"}
+            ]})),
+        ];
+        let found = referrers(&world, "media");
+        assert_eq!(
+            rows(&found),
+            [
+                direct("posts", "body"),
+                direct("posts", "meta.image"),
+                indirect("stale", "fields.0.collection", true)
+            ]
+        );
+        assert_eq!(found[0].message, None);
+        assert_eq!(
+            found[2].message.as_deref(),
+            Some("field `ghosts`: collection `ghosts` doesn't exist")
+        );
+        assert_eq!(
+            serde_json::to_value(&found).unwrap(),
+            json!([
+                {"slug": "posts", "path": "body"},
+                {"slug": "posts", "path": "meta.image"},
+                {"slug": "stale", "place": "fields.0.collection",
+                 "message": "field `ghosts`: collection `ghosts` doesn't exist", "broken": true}
+            ])
+        );
+    }
+
+    /// A schema broken for another reason and through the deleted one is still listed.
+    #[test]
+    fn a_schema_broken_twice_is_listed() {
+        let world = [
+            schema(json!({"slug": "products", "fields": [{"name": "title", "type": "text"}]})),
+            schema(json!({"slug": "posts", "fields": [
+                {"name": "product", "type": "relationship", "relationTo": "products"},
+                {"name": "review", "type": "relationship", "relationTo": "reviews"}
+            ]})),
+            schema(json!({"slug": "reviews", "fields": [
+                {"name": "ghosts", "type": "join", "collection": "ghosts", "on": "x"},
+                {"name": "posts", "type": "join", "collection": "posts", "on": "review",
+                 "where": {"product.title": {"equals": "x"}}}
+            ]})),
+        ];
+        let found = referrers(&world, "products");
+        assert!(found.iter().any(|r| r.slug == "reviews"), "{found:?}");
+    }
+
+    /// Each way a schema can name another, direct or through a filter, is found.
+    #[test]
+    fn referrers_find_every_kind_of_reference() {
+        let world = [
+            schema(json!({"slug": "products", "fields": [{"name": "title", "type": "text"}]})),
+            schema(json!({"slug": "notes", "fields": [
+                {"name": "body", "type": "richText", "relationTo": ["products"]},
+                {"name": "either", "type": "relationship", "relationTo": ["notes", "products"]},
+                {"name": "items", "type": "array", "fields": [
+                    {"name": "x", "type": "relationship", "relationTo": "products"}
+                ]},
+                {"name": "layout", "type": "blocks", "blocks": [
+                    {"slug": "hero", "fields": [
+                        {"name": "x", "type": "relationship", "relationTo": "products"}
+                    ]}
+                ]},
+                {"name": "links", "type": "join", "collection": "products", "on": "note"}
+            ]})),
+            schema(json!({"slug": "posts", "fields": [
+                {"name": "product", "type": "relationship", "relationTo": "products"},
+                {"name": "productTitle", "type": "text", "virtual": "product.title"}
+            ]})),
+            schema(
+                json!({"slug": "ruled", "access": {"read": {"post.product.title": "x"}},
+                "fields": [{"name": "post", "type": "relationship", "relationTo": "posts"}]}),
+            ),
+            schema(json!({"slug": "picky", "fields": [
+                {"name": "post", "type": "relationship", "relationTo": "posts",
+                 "filterOptions": {"product.title": {"equals": "x"}}}
+            ]})),
+        ];
+        assert_eq!(
+            rows(&referrers(&world, "products")),
+            [
+                direct("notes", "body"),
+                direct("notes", "either"),
+                direct("notes", "items.x"),
+                direct("notes", "layout.hero.x"),
+                direct("notes", "links"),
+                indirect("picky", "fields.0.filterOptions", false),
+                direct("posts", "product"),
+                direct("posts", "productTitle"),
+                indirect("ruled", "access.read", false),
+            ]
+        );
+    }
+
+    /// A shared block is checked where it's placed, so one that fails the checks on its own
+    /// doesn't block deleting a collection it has nothing to do with.
+    #[test]
+    fn a_broken_shared_block_doesnt_block_an_unrelated_delete() {
+        let world = [
+            schema(json!({"slug": "products", "fields": [{"name": "title", "type": "text"}]})),
+            schema(json!({"slug": "cta", "kind": "block", "fields": [
+                {"name": "ghosts", "type": "join", "collection": "ghosts", "on": "x"}
+            ]})),
+        ];
+        assert_eq!(referrers(&world, "products"), []);
+    }
+
+    /// A field inside a placed shared block is found at its path through the block.
+    #[test]
+    fn references_reach_into_placed_shared_blocks() {
+        let cta = schema(json!({"slug": "cta", "kind": "block", "fields": [
+            {"name": "x", "type": "relationship", "relationTo": "products"}
+        ]}));
+        let page = schema(json!({"slug": "pages", "fields": [
+            {"name": "layout", "type": "blocks", "blocks": [{"blockRef": "cta"}]}
+        ]}));
+        let placed = page.expand(|s: &str| (s == "cta").then_some(&cta)).unwrap();
+        assert_eq!(placed.references_to("products"), ["layout.cta.x"]);
     }
 
     /// A field type that holds `filterOptions` can't pair it with `$user.id`, whichever

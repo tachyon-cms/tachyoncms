@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM relations r USING documents d\n         WHERE r.tenant_id = $1 AND d.id = r.to_doc AND d.collection_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "395c1ac9c615b47574cf49da3f9a132968a901059b27753f4eeed6924ad5f08d"
+}

@@ -1,0 +1,74 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT f.id, f.storage, f.key, f.names,\n                  greatest(now(),\n                           CASE WHEN f.state = 'pending'\n                                THEN f.created_at + make_interval(secs => $3) END,\n                           (SELECT max(j.run_at) FROM jobs j\n                            WHERE j.tenant_id = f.tenant_id AND j.dedupe_key = $4 || ':' || f.id\n                              AND j.state IN ('queued', 'running'))) AS \"run_at!\"\n           FROM files f WHERE f.tenant_id = $1 AND f.collection_id = $2\n           ORDER BY f.id FOR UPDATE OF f",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "storage",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "storage"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "key"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "names",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "names"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "run_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Float8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "0af59186bc787844135f902d8b6c099e8851956399b2ef1396e0ba5d9dc6f0c0"
+}

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT coalesce(d.published ->> 'name', d.draft ->> 'name', d.id::text) AS \"name!\"\n           FROM documents d\n           JOIN collections c ON c.id = d.collection_id AND c.builtin AND c.slug = $2\n           WHERE d.tenant_id = $1 AND (d.deleted_at IS NOT NULL) = $4\n             AND (d.published -> 'collections' = jsonb_build_array($3::text)\n                  OR d.draft -> 'collections' = jsonb_build_array($3::text))\n           ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "05a2a1b3d148a1f9909dcf2e20bb26a1ee4527bdd3fd65465c458f9d4742e3e5"
+}

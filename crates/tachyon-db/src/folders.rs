@@ -214,8 +214,8 @@ pub fn check_folders_schema(schema: &CollectionSchema) -> Result<(), SchemaError
 /// Lists `listable`, the collections a folder may name, as the options of the folders'
 /// `collections`, and returns the folders collection when that changed it. Inside a schema
 /// change, which holds the schema lock; the folders' writes retry against the new options.
-/// Stored lists are never rewritten: no slug leaves the options while collections can't
-/// be deleted.
+/// Stored lists aren't rewritten here: only a delete takes a slug out of the options, and
+/// it rewrites them first (`forget_collection_in`).
 pub(crate) async fn refresh_in(
     conn: &mut PgConnection,
     listable: Vec<String>,
@@ -263,6 +263,85 @@ pub(crate) async fn refresh_in(
         .execute(&mut *conn)
         .await?;
     Ok(Some(saved))
+}
+
+/// Takes the deleted collection `slug` out of every folder's `collections`, both copies,
+/// trashed folders too, and out of the options, inside the delete's transaction under the
+/// schema lock: a folder's next save would otherwise be refused for naming it. A list left
+/// empty goes, key and all, as a folder saved with none is stored: no reader should tell
+/// the two apart. Such a folder then holds any collection (`widened_by` warns of it).
+pub(crate) async fn forget_collection_in(
+    conn: &mut PgConnection,
+    slug: &str,
+) -> Result<(), DbError> {
+    // The folders collection's row before any folder, the order a folder's save takes them
+    // (this row's key, then its document); `refresh_in` below would otherwise take it last.
+    sqlx::query_scalar!(
+        "SELECT id FROM collections WHERE tenant_id = $1 AND slug = $2 AND builtin FOR UPDATE",
+        DEFAULT_TENANT,
+        FOLDERS,
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    sqlx::query!(
+        r#"UPDATE documents d
+           SET published = CASE
+                   WHEN NOT coalesce((d.published -> 'collections') ? $3, false) THEN d.published
+                   WHEN jsonb_array_length((d.published -> 'collections') - $3) = 0
+                       THEN d.published - 'collections'
+                   ELSE jsonb_set(d.published, '{collections}', (d.published -> 'collections') - $3)
+               END,
+               draft = CASE
+                   WHEN NOT coalesce((d.draft -> 'collections') ? $3, false) THEN d.draft
+                   WHEN jsonb_array_length((d.draft -> 'collections') - $3) = 0
+                       THEN d.draft - 'collections'
+                   ELSE jsonb_set(d.draft, '{collections}', (d.draft -> 'collections') - $3)
+               END
+           FROM collections c
+           WHERE c.id = d.collection_id AND c.tenant_id = $1 AND c.slug = $2 AND c.builtin
+             AND ((d.published -> 'collections') ? $3 OR (d.draft -> 'collections') ? $3)"#,
+        DEFAULT_TENANT,
+        FOLDERS,
+        slug,
+    )
+    .execute(&mut *conn)
+    .await?;
+    let all: Vec<CollectionSchema> = sqlx::query_scalar!(
+        r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections WHERE tenant_id = $1"#,
+        DEFAULT_TENANT,
+    )
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|s| s.0)
+    .collect();
+    refresh_in(conn, listable(&all)).await?;
+    Ok(())
+}
+
+/// The names of the folders, in the trash or not as `trashed` says, whose `collections`
+/// (either copy) lists `slug` and nothing else: deleting it leaves them holding any
+/// collection, or, for one in the trash, once it's restored. Sorted.
+pub async fn widened_by(
+    conn: &mut PgConnection,
+    slug: &str,
+    trashed: bool,
+) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT coalesce(d.published ->> 'name', d.draft ->> 'name', d.id::text) AS "name!"
+           FROM documents d
+           JOIN collections c ON c.id = d.collection_id AND c.builtin AND c.slug = $2
+           WHERE d.tenant_id = $1 AND (d.deleted_at IS NOT NULL) = $4
+             AND (d.published -> 'collections' = jsonb_build_array($3::text)
+                  OR d.draft -> 'collections' = jsonb_build_array($3::text))
+           ORDER BY 1"#,
+        DEFAULT_TENANT,
+        FOLDERS,
+        slug,
+        trashed,
+    )
+    .fetch_all(conn)
+    .await?)
 }
 
 /// Holds every change to where folders sit until `conn`'s transaction ends, so two moves

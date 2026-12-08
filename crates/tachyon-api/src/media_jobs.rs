@@ -1260,9 +1260,17 @@ async fn complete(state: &AppState, job: &Job, forget: Option<Uuid>) -> Result<(
     if let Some(id) = forget
         && !files::forget_in(&mut tx, id).await.map_err(retry)?
     {
-        // Gone is final and nothing can point at a gone file, so this would mean a file
-        // something holds just lost its objects.
-        tracing::error!(file = %id, "a cleaned-up file was still referenced; its objects are deleted");
+        match files::get(&mut *tx, id).await {
+            // Its collection was deleted meanwhile, which queued its keys' cleanup itself.
+            Err(DbError::NotFound) => {
+                tracing::debug!(file = %id, "a cleaned-up file's row went with its collection");
+            }
+            // Gone is final and nothing can point at a gone file, so this would mean a file
+            // something holds just lost its objects.
+            _ => {
+                tracing::error!(file = %id, "a cleaned-up file was still referenced; its objects are deleted")
+            }
+        }
     }
     if jobs::complete_in(&mut tx, job).await.map_err(retry)? {
         tx.commit().await.map_err(retry)?;
