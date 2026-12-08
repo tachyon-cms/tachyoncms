@@ -65,14 +65,38 @@ fn entry_json(c: &Collection, data_only: &[Field]) -> Value {
     })
 }
 
+/// Answers `e` at its place in the schema sent (`fields.1.fields.0.maxLength`), or at no
+/// path when it's about another schema or has no place.
 fn schema_error(e: SchemaError) -> ApiError {
+    let (place, e) = match e {
+        SchemaError::Located { path, source } => (Some(path), source.into_unlocated()),
+        e => (None, e),
+    };
     if let SchemaError::Referenced(m) = e {
         return ApiError::Conflict(m);
     }
     ApiError::Validation(vec![match e {
-        SchemaError::At { path, message } => FieldError { path, message },
+        SchemaError::At { path, message } => FieldError {
+            path: place.unwrap_or(path),
+            message,
+        },
+        // Its message starts with the option's path (`url: ...`); a prefix with a space is
+        // a sentence, not a path.
+        // shortcut: assumes no author-typed key sits in the prefix; locate an error at its
+        // source (as header names are) when one does.
+        SchemaError::InvalidOption(message) => FieldError {
+            path: place.unwrap_or_else(|| {
+                message
+                    .split_once(": ")
+                    .map(|(p, _)| p)
+                    .filter(|p| !p.contains(' '))
+                    .unwrap_or_default()
+                    .to_owned()
+            }),
+            message,
+        },
         e => FieldError {
-            path: String::new(),
+            path: place.unwrap_or_default(),
             message: e.to_string(),
         },
     }])
@@ -371,9 +395,12 @@ async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(),
                 .iter()
                 .any(|c| c.slug == target && c.kind == CollectionKind::Collection);
         if !ok {
-            return Err(schema_error(SchemaError::InvalidChange(format!(
-                "relationTo `{target}` doesn't match an existing collection"
-            ))));
+            return Err(schema_error(
+                SchemaError::InvalidChange(format!(
+                    "relationTo `{target}` doesn't match an existing collection"
+                ))
+                .at(world[0].relation_target_path(target).unwrap_or_default()),
+            ));
         }
     }
     check_virtuals(&world)?;

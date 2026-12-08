@@ -1154,7 +1154,7 @@ async fn upload_nodes_hold_files(pool: PgPool) {
     assert_problem(&res, 422);
     assert_eq!(
         res.json["errors"],
-        json!([{"path": "fields.body.upload.collections",
+        json!([{"path": "fields.0.upload.collections",
             "message": "`authors` doesn't hold files; upload nodes link only to collections with upload on"}])
     );
     let media_node = json!({"fields": [
