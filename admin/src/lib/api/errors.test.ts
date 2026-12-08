@@ -47,3 +47,10 @@ test("a Retry-After that isn't a positive number of seconds gives no wait time",
     expect(e.detail).toBe("d");
   }
 });
+
+test("extra keys of a problem are kept", () => {
+  const body = { title: "Confirm", status: 409, code: "confirm", preview: { documents: 3 }, requestId: "r", errors: [] };
+  const e = toApiError(409, headers({ "content-type": "application/problem+json" }), JSON.stringify(body));
+  expect(e.code).toBe("confirm");
+  expect(e.extra).toEqual({ preview: { documents: 3 } });
+});

@@ -10,8 +10,10 @@ export class ApiError extends Error {
   requestId?: string;
   /** For a batch: the positions of the entries the refusal is about. */
   documents?: number[];
+  /** The problem's other keys, such as a refusal's `preview` or `job`. */
+  extra: Record<string, unknown>;
 
-  constructor(init: Pick<ApiError, "status" | "title"> & Partial<Pick<ApiError, "detail" | "code" | "errors" | "requestId" | "documents">>) {
+  constructor(init: Pick<ApiError, "status" | "title"> & Partial<Pick<ApiError, "detail" | "code" | "errors" | "requestId" | "documents" | "extra">>) {
     super(init.detail || init.title);
     this.name = "ApiError";
     this.status = init.status;
@@ -21,6 +23,7 @@ export class ApiError extends Error {
     this.errors = init.errors ?? [];
     this.requestId = init.requestId;
     this.documents = init.documents;
+    this.extra = init.extra ?? {};
   }
 }
 
@@ -43,14 +46,29 @@ export function toApiError(status: number, header: (name: string) => string | nu
   const retry = header("retry-after")?.trim() ?? "";
   const seconds = /^\d+$/.test(retry) ? Number(retry) : 0;
   const busy = status === 503 && seconds > 0;
+  return problemError(status, {
+    ...p,
+    detail: busy ? t("errors.busy", { seconds }) : p.detail,
+    requestId: text(p.requestId) ?? header("x-request-id") ?? undefined,
+  });
+}
+
+/** The problem keys `ApiError` has fields for; the rest go to `extra`. */
+const KNOWN = ["type", "title", "status", "detail", "code", "errors", "requestId", "documents"];
+
+/** The `ApiError` for a problem object, whether a response's body or a failed job's result. */
+export function problemError(status: number, problem: Record<string, unknown>): ApiError {
+  const { title, detail, code, errors, requestId, documents } = problem;
+  const extra = Object.fromEntries(Object.entries(problem).filter(([k]) => !KNOWN.includes(k)));
   return new ApiError({
     status,
-    title: text(p.title) ?? t("errors.status", { status }),
-    detail: busy ? t("errors.busy", { seconds }) : text(p.detail),
-    code: text(p.code),
-    errors: Array.isArray(p.errors) ? p.errors.filter(isFieldError).map(({ path, message }) => ({ path, message })) : [],
-    requestId: text(p.requestId) ?? header("x-request-id") ?? undefined,
-    documents: Array.isArray(p.documents) && p.documents.every((n) => Number.isInteger(n)) ? (p.documents as number[]) : undefined,
+    title: text(title) ?? t("errors.status", { status }),
+    detail: text(detail),
+    code: text(code),
+    errors: Array.isArray(errors) ? errors.filter(isFieldError).map(({ path, message }) => ({ path, message })) : [],
+    requestId: text(requestId),
+    documents: Array.isArray(documents) && documents.every((n) => Number.isInteger(n)) ? (documents as number[]) : undefined,
+    extra,
   });
 }
 
