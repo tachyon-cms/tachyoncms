@@ -300,7 +300,7 @@ test("turning off a tool in use is blocked with the reason", async () => {
   expect(document.getElementById(blocks.getAttribute("aria-describedby")!)?.textContent).toBe("Turn off Blocks in the text first");
   // The last tool that links stays while something is linked to.
   expect((tools.getByRole("checkbox", { name: "Links" }) as HTMLInputElement).disabled).toBe(true);
-  expect(tools.getByText("Turn off Links and embeds may point at first")).toBeTruthy();
+  expect(tools.getByText("Untick everything under Links and embeds may point at first")).toBeTruthy();
   expect((tools.getByRole("checkbox", { name: "Bold" }) as HTMLInputElement).disabled).toBe(false);
   expect(draft.schema.fields[1].features).toEqual(["bold", "block", "link"]);
 });
@@ -332,11 +332,13 @@ test("naming a tab warns that its fields move", async () => {
 });
 
 test("the last tab can't be removed", async () => {
-  const draft = await open(posts([{ name: "title", type: "text", label: "Title" }, tabs]));
+  const draft = await open(posts([{ name: "title", type: "text", label: "Title" }, { type: "tabs", tabs: [{ label: "One", fields: [] }, { label: "Two", fields: [] }] }]));
   const row = await expand(/^Tabs, /);
-  await fireEvent.click(row.getByRole("button", { name: "Remove Meta" }));
+  await fireEvent.click(row.getByRole("button", { name: "Remove Two" }));
   expect(draft.schema.fields[1].tabs).toHaveLength(1);
-  expect((row.getByRole("button", { name: "Remove Main" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((row.getByRole("button", { name: "Remove One" }) as HTMLButtonElement).disabled).toBe(true);
+  // Focus goes to what's left, never to the page.
+  expect(document.activeElement).toBe(row.getByRole("textbox", { name: "Label" }));
 });
 
 test("collapsible needs a title", async () => {
@@ -347,4 +349,183 @@ test("collapsible needs a title", async () => {
   await fireEvent.input(title, { target: { value: "" } });
   await settle();
   expect(screen.getByText(/^Fix this: .*collapsibles and tabs need a label/)).toBeTruthy();
+});
+
+// Fix round 1.
+
+const describedBy = (el: HTMLElement) => document.getElementById(el.getAttribute("aria-describedby") ?? "")?.textContent;
+
+test("clearing a named tab's name puts it back; only the checkbox takes it away", async () => {
+  const draft = await open(posts([{ name: "title", type: "text", label: "Title" }, tabs]));
+  const meta = group(await expand(/^Tabs, /), "Meta");
+  const name = meta.getByRole("textbox", { name: "Name in the API" }) as HTMLInputElement;
+  await fireEvent.change(name, { target: { value: "  " } });
+  expect(draft.schema.fields[1].tabs![1].name).toBe("meta");
+  expect(name.value).toBe("meta");
+  expect(draft.dirty).toBe(false);
+});
+
+test("a stored named tab's rename warns, and what reads its fields follows", async () => {
+  const draft = await open(
+    posts([{ name: "title", type: "text", label: "Title", admin: { condition: { field: "meta.keywords", exists: true } } }, tabs]),
+  );
+  const meta = group(await expand(/^Tabs, /), "Meta");
+  expect(meta.getByText("Renaming keeps what's in it. Code that reads meta from the API must change to the new name.")).toBeTruthy();
+  await fireEvent.change(meta.getByRole("textbox", { name: "Name in the API" }), { target: { value: "info" } });
+  expect(draft.schema.fields[1].tabs![1].name).toBe("info");
+  expect((draft.schema.fields[0].admin as { condition: { field: string } }).condition.field).toBe("info.keywords");
+});
+
+test("after Move anyway focus is on the name; after Cancel on the checkbox", async () => {
+  await open(posts([{ name: "title", type: "text", label: "Title" }, tabs]));
+  const row = await expand(/^Tabs, /);
+  const main = group(row, "Main");
+  const box = main.getByRole("checkbox", { name: "Store fields under a name" });
+  await fireEvent.click(box);
+  await fireEvent.click(main.getByRole("button", { name: "Cancel" }));
+  await settle();
+  expect(document.activeElement).toBe(main.getByRole("checkbox", { name: "Store fields under a name" }));
+  await fireEvent.click(main.getByRole("checkbox", { name: "Store fields under a name" }));
+  await fireEvent.click(main.getByRole("button", { name: "Move anyway" }));
+  await settle();
+  expect(document.activeElement).toBe(main.getByRole("textbox", { name: "Name in the API" }));
+});
+
+test("Add tab focuses the new tab's Label, and its fields list is named for it", async () => {
+  await open(posts([{ name: "title", type: "text", label: "Title" }, { type: "tabs", tabs: [{ label: "", fields: [] }] }]));
+  const row = await expand(/^Tabs, /);
+  await fireEvent.click(row.getByRole("button", { name: "Add tab" }));
+  await settle();
+  expect(document.activeElement).toBe(within(row.getByRole("group", { name: "Tab 2" })).getByRole("textbox", { name: "Label" }));
+  expect(screen.getByRole("list", { name: "Fields in Tab 1" })).toBeTruthy();
+  expect(screen.getByRole("list", { name: "Fields in Tab 2" })).toBeTruthy();
+});
+
+test("a tab or block type holding saved fields can't be removed, and says why", async () => {
+  await open(posts([{ name: "title", type: "text", label: "Title" }, tabs, layout]), [...others, callout]);
+  const meta = group(await expand(/^Tabs, /), "Meta");
+  const remove = meta.getByRole("button", { name: "Remove Meta" }) as HTMLButtonElement;
+  expect(remove.disabled).toBe(true);
+  expect(describedBy(remove)).toBe("Move or remove its saved fields first");
+  const hero = within(group(await expand("Layout"), "Block types").getByRole("group", { name: "Hero" }));
+  expect((hero.getByRole("button", { name: "Remove Hero" }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+test("a new tab or a type with only new fields removes at once", async () => {
+  const draft = await open(posts([{ name: "title", type: "text", label: "Title" }, tabs]));
+  draft.schema.fields[1].tabs![1].fields.splice(0, 1, { name: "fresh", type: "text", label: "Fresh" });
+  await settle();
+  const row = await expand(/^Tabs, /);
+  const remove = group(row, "Meta").getByRole("button", { name: "Remove Meta" }) as HTMLButtonElement;
+  // jsdom clicks a disabled button too, so that's read first.
+  expect(remove.disabled).toBe(false);
+  await fireEvent.click(remove);
+  expect(draft.schema.fields[1].tabs).toHaveLength(1);
+});
+
+test("block types keep focus: Add, a shared block, and each Remove", async () => {
+  await open(
+    posts([
+      { name: "title", type: "text", label: "Title" },
+      { name: "layout", type: "blocks", label: "Layout", blocks: [{ slug: "hero", labels: { singular: "Hero", plural: "Heroes" }, fields: [] }, { blockRef: "callout" }] },
+    ]),
+    [...others, callout],
+  );
+  const g = group(await expand("Layout"), "Block types");
+  await fireEvent.click(g.getByRole("button", { name: "Add block type" }));
+  await settle();
+  expect(document.activeElement).toBe(g.getByRole("button", { name: "New block type" }));
+  await fireEvent.change(g.getByRole("combobox", { name: "Use a shared block" }), { target: { value: "cta" } });
+  await settle();
+  expect(document.activeElement).toBe(within(g.getByRole("group", { name: "Shared: Call to action" })).getByRole("link", { name: "Edit it" }));
+  await fireEvent.click(g.getByRole("button", { name: "Remove Hero" }));
+  await settle();
+  expect(document.activeElement).toBe(within(g.getByRole("group", { name: "Shared: Callout" })).getByRole("link", { name: "Edit it" }));
+  await fireEvent.click(within(g.getByRole("group", { name: "Shared: Call to action" })).getByRole("button", { name: "Remove from here" }));
+  await settle();
+  expect(document.activeElement).toBe(g.getByRole("button", { name: "Add block type" }));
+  // The last type of Flexible content stays.
+  expect((within(g.getByRole("group", { name: "Shared: Callout" })).getByRole("button", { name: "Remove from here" }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+test("a new type's slug is fixed once the draft is saved, and free slugs number past taken ones", async () => {
+  const draft = await open(posts([{ name: "title", type: "text", label: "Title" }, layout]), [...others, callout]);
+  const g = group(await expand("Layout"), "Block types");
+  for (let i = 0; i < 2; i++) {
+    await fireEvent.click(g.getByRole("button", { name: "Add block type" }));
+    await fireEvent.click(g.getByRole("button", { name: "New block type" }));
+  }
+  const slugs = () => (draft.schema.fields[1].blocks as { slug?: string }[]).map((x) => x.slug);
+  expect(slugs()).toEqual(["hero", undefined, "block", "block_2"]);
+  draft.adopt({ ...entryOf($state.snapshot(draft.schema) as Schema), schemaVersion: 4 });
+  await settle();
+  expect(g.queryByRole("textbox", { name: "Slug" })).toBeNull();
+  expect(g.getByText("Slug: block_2 (fixed)")).toBeTruthy();
+});
+
+test("a new block type given a removed type's slug says it uses what's stored", async () => {
+  await open(posts([{ name: "title", type: "text", label: "Title" }, { name: "layout", type: "blocks", label: "Layout", blocks: [{ slug: "hero", fields: [] }, { slug: "quote", fields: [] }] }]));
+  const g = group(await expand("Layout"), "Block types");
+  await fireEvent.click(g.getByRole("button", { name: "Remove Quote" }));
+  await fireEvent.click(g.getByRole("button", { name: "Add block type" }));
+  await fireEvent.click(g.getByRole("button", { name: "New block type" }));
+  await fireEvent.input(g.getByRole("textbox", { name: "Slug" }), { target: { value: "quote" } });
+  expect(g.getByText("Uses what's stored under quote by the removed block type.")).toBeTruthy();
+});
+
+test("a block type with one label half empty is flagged", async () => {
+  await open(posts([{ name: "title", type: "text", label: "Title" }, layout]), [...others, callout]);
+  const hero = within(group(await expand("Layout"), "Block types").getByRole("group", { name: "Hero" }));
+  const plural = hero.getByRole("textbox", { name: "Plural" });
+  await fireEvent.input(plural, { target: { value: "" } });
+  expect(plural.getAttribute("aria-invalid")).toBe("true");
+  expect(describedBy(plural)).toBe("Fill in both labels, or neither");
+});
+
+test("Use a shared block never offers the shared block being edited", async () => {
+  const own: Schema = { slug: "promo", kind: "block", labels: { singular: "Promo", plural: "Promos" }, fields: [{ name: "inner", type: "blocks", label: "Inner", blocks: [{ slug: "a", fields: [] }] }] };
+  await open(own, [...others, own]);
+  const g = group(await expand("Inner"), "Block types");
+  await fireEvent.click(g.getByRole("button", { name: "Add block type" }));
+  expect(within(g.getByRole("combobox", { name: "Use a shared block" })).getAllByRole("option").map((o) => o.getAttribute("value"))).toEqual(["", "cta"]);
+});
+
+test("a shared block adds no empty fields list under the row", async () => {
+  await open(posts([{ name: "title", type: "text", label: "Title" }, layout]), [...others, callout]);
+  expect(screen.queryByText("Shared: Callout")).toBeNull();
+});
+
+test("rich text links keep their order and unknown targets; a second linking tool stays on", async () => {
+  const draft = await open(posts([{ name: "title", type: "text", label: "Title" }, body({ features: ["link", "relationship"], relationTo: ["gone", "media", "authors"] })]));
+  const row = await expand("Body");
+  const links = group(row, "Links and embeds may point at");
+  await fireEvent.click(links.getByRole("checkbox", { name: "Editors" }));
+  expect(draft.schema.fields[1].relationTo).toEqual(["gone", "media", "authors", "editors"]);
+  await fireEvent.click(links.getByRole("checkbox", { name: "Authors" }));
+  expect(draft.schema.fields[1].relationTo).toEqual(["gone", "media", "editors"]);
+  const tools = group(row, "Tools");
+  expect((tools.getByRole("checkbox", { name: "Links" }) as HTMLInputElement).disabled).toBe(false);
+  expect((tools.getByRole("checkbox", { name: "Relationships" }) as HTMLInputElement).disabled).toBe(false);
+});
+
+test("files in the text: a node blocks Uploads and its target, and a second node joins the first", async () => {
+  const draft = await open(
+    posts([{ name: "title", type: "text", label: "Title" }, body({ relationTo: ["media", "files"], upload: { collections: { media: { fields: [] } } } })]),
+  );
+  const row = await expand("Body");
+  const uploads = group(row, "Tools").getByRole("checkbox", { name: "Uploads" }) as HTMLInputElement;
+  expect(uploads.disabled).toBe(true);
+  expect(describedBy(uploads)).toBe("Turn off Images and files in the text first");
+  const media = group(row, "Links and embeds may point at").getByRole("checkbox", { name: "Media" }) as HTMLInputElement;
+  expect(media.disabled).toBe(true);
+  expect(describedBy(media)).toBe("Untick Media under Images and files in the text first");
+  await fireEvent.click(group(row, "Images and files in the text").getByRole("checkbox", { name: "Files" }));
+  expect(Object.keys((draft.schema.fields[1].upload as { collections: object }).collections)).toEqual(["media", "files"]);
+});
+
+test("with Uploads on but nothing with files linked, a line says how to add them", async () => {
+  await open(posts([{ name: "title", type: "text", label: "Title" }, body({})]));
+  const row = await expand("Body");
+  expect(row.queryByRole("group", { name: "Images and files in the text" })).toBeNull();
+  expect(row.getByText("Tick a files collection under Links and embeds may point at to add images and files")).toBeTruthy();
 });

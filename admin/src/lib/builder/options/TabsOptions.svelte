@@ -8,6 +8,7 @@
   import { containerOf, nameOf, namesAtLevel } from "../moves.ts";
   import { bindRefs } from "../refs.ts";
   import { apiName, reservedAt } from "../types.ts";
+  import { holdsKept } from "./write.ts";
 
   type Tab = NonNullable<Field["tabs"]>[number];
 
@@ -29,9 +30,15 @@
   /** Where the tab's fields go: under its label once named, else back to the level holding it. */
   const whereTo = (tab: Tab, i: number) => (tab.name ? containerOf(draft.schema, list) || b.name : titleOf(tab, i));
 
+  // Focus goes back where the choice was made: the name once shown, else the checkbox.
+  const refocus = async (i: number) => {
+    await tick();
+    (document.getElementById(`${uid}-name-${i}`) ?? document.getElementById(`${uid}-store-${i}`))?.focus();
+  };
   /** Gives `tab` a name from its label, or takes it away, keeping references with their fields. */
   function apply(tab: Tab) {
     pending = null;
+    void refocus(tabs.indexOf(tab));
     const rewrite = bindRefs(draft.schema, draft.refMemory);
     if (tab.name) draft.set(tab, "name", undefined);
     else draft.set(tab, "name", apiName(tab.label ?? "", [...namesAtLevel(draft.schema, list), ...reservedAt(draft.schema, list)]));
@@ -41,11 +48,17 @@
     if (losing(tab).length) pending = tab;
     else apply(tab);
   }
-  function rename(tab: Tab, value: string) {
+  /** A new name; an empty one is put back, since taking a name away moves fields (D6) and goes
+   * through the checkbox, with its warning. */
+  function rename(tab: Tab, input: HTMLInputElement) {
+    const value = input.value.trim();
+    if (!value) return void (input.value = tab.name ?? "");
     const rewrite = bindRefs(draft.schema, draft.refMemory);
-    draft.set(tab, "name", value.trim());
+    draft.set(tab, "name", value);
     rewrite();
   }
+  /** A stored named tab's stored name, which code reading the API knows its fields under (D13). */
+  const storedName = (tab: Tab) => (b.isKept(tab as Field) ? draft.identityOf(tab as Field)?.originPath.split(".").at(-1) : undefined);
   async function add() {
     field.tabs?.push({ label: "", fields: [] });
     await tick();
@@ -60,6 +73,8 @@
 
 {#each tabs as tab, i (i)}
   {@const title = titleOf(tab, i)}
+  {@const saved = holdsKept(b, tab.fields ?? [])}
+  {@const was = storedName(tab)}
   <fieldset class="tab">
     <legend>{title}</legend>
     <label class="line">
@@ -67,7 +82,7 @@
       <input id="{uid}-label-{i}" type="text" required value={tab.label ?? ""} oninput={(e) => draft.set(tab, "label", e.currentTarget.value)} />
     </label>
     <label class="check">
-      <input type="checkbox" checked={!!tab.name !== (pending === tab)} onchange={() => toggle(tab)} />
+      <input id="{uid}-store-{i}" type="checkbox" checked={!!tab.name !== (pending === tab)} onchange={() => toggle(tab)} />
       {t("builder.settings.storeUnder")}
     </label>
     {#if pending === tab}
@@ -75,16 +90,37 @@
         {#each losing(tab) as f (f)}<p>{t("builder.moveTo.empty", { label: nameOf(f), where: whereTo(tab, i) })}</p>{/each}
         <div class="acts">
           <button type="button" onclick={() => apply(tab)}>{t("builder.moveTo.anyway")}</button>
-          <button type="button" class="quiet" onclick={() => (pending = null)}>{t("session.cancel")}</button>
+          <button
+            type="button"
+            class="quiet"
+            onclick={() => {
+              pending = null;
+              void refocus(i);
+            }}>{t("session.cancel")}</button>
         </div>
       </div>
     {:else if tab.name}
       <label class="line">
         <span>{t("builder.add.name")}</span>
-        <input type="text" class="mono" value={tab.name} onchange={(e) => rename(tab, e.currentTarget.value)} />
+        <input
+          id="{uid}-name-{i}"
+          type="text"
+          class="mono"
+          value={tab.name}
+          aria-describedby={was ? `${uid}-keeps-${i}` : undefined}
+          onchange={(e) => rename(tab, e.currentTarget)}
+        />
       </label>
+      {#if was}<p class="hint" id="{uid}-keeps-{i}">{t("builder.rename.keeps", { name: was })}</p>{/if}
     {/if}
-    <button type="button" class="link" disabled={tabs.length === 1} onclick={() => remove(i)}>{t("rows.remove", { row: title })}</button>
+    <button
+      type="button"
+      class="link"
+      disabled={tabs.length === 1 || saved}
+      aria-describedby={saved ? `${uid}-saved-${i}` : undefined}
+      onclick={() => remove(i)}>{t("rows.remove", { row: title })}</button
+    >
+    {#if saved}<p class="hint" id="{uid}-saved-{i}">{t("builder.settings.holdsSaved")}</p>{/if}
   </fieldset>
 {/each}
 <button type="button" class="link add" onclick={add}><span aria-hidden="true">+</span> {t("builder.settings.addTab")}</button>
@@ -139,8 +175,14 @@
     border-left: 3px solid var(--c-danger);
     background: var(--c-surface);
   }
-  .warn p {
+  .warn p,
+  .hint {
     margin: 0;
+  }
+  .hint {
+    max-width: 40rem;
+    color: var(--c-muted);
+    font-size: 0.875rem;
   }
   .acts {
     display: flex;

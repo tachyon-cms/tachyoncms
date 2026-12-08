@@ -222,7 +222,8 @@
   {#if field.type === "tabs"}
     {#each field.tabs ?? [] as tab, ti (ti)}
       {#if Array.isArray(tab.fields)}
-        {@const name = tab.label ?? tab.name ?? type}
+        <!-- Named as its settings name it (TabsOptions). -->
+        {@const name = tab.label || tab.name || t("builder.settings.tabN", { n: ti + 1 })}
         <div class="sub">
           <p class="subhead">{name}</p>
           <FieldList {draft} list={tab.fields} label={name} depth={depth + 1} {selected} {onselect} />
@@ -230,18 +231,15 @@
       {/if}
     {/each}
   {:else if field.type === "blocks" || field.type === "richText"}
+    <!-- A shared block's fields are edited in its own builder, so it has no list here. -->
     {#each blocks as block, bi (bi)}
-      {@const labels = (block.labels ?? {}) as Obj}
-      {@const ref = typeof block.blockRef === "string" ? block.blockRef : undefined}
-      {@const name = ref
-        ? t("builder.settings.shared", { label: labelOf(b.world.find((e) => e.schema.kind === "block" && e.schema.slug === ref)?.schema ?? { slug: ref }).singular })
-        : blockLabel({ slug: String(block.slug), labels: labels.singular ? (labels as { singular: string }) : undefined })}
-      <div class="sub">
-        <p class="subhead">{name}</p>
-        {#if Array.isArray(block.fields)}
+      {#if Array.isArray(block.fields)}
+        {@const name = blockLabel({ slug: String(block.slug), labels: (block.labels as { singular?: string } | undefined)?.singular ? (block.labels as { singular: string }) : undefined })}
+        <div class="sub">
+          <p class="subhead">{name}</p>
           <FieldList {draft} list={block.fields as Field[]} label={name} depth={depth + 1} {selected} {onselect} />
-        {/if}
-      </div>
+        </div>
+      {/if}
     {/each}
     <!-- A rich text field's files each carry their own fields (D8). -->
     {#each Object.entries(nodes) as [slug, node] (slug)}

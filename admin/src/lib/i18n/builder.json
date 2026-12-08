@@ -244,5 +244,11 @@
   "builder.settings.toolInUse": "Turn off {setting} first",
   "builder.settings.storeUnder": "Store fields under a name",
   "builder.settings.addTab": "Add tab",
-  "builder.settings.tabN": "Tab {n}"
+  "builder.settings.tabN": "Tab {n}",
+  "builder.settings.holdsSaved": "Move or remove its saved fields first",
+  "builder.settings.usesStoredBlock": "Uses what's stored under {name} by the removed block type.",
+  "builder.settings.labelsBoth": "Fill in both labels, or neither",
+  "builder.settings.toolLinks": "Untick everything under Links and embeds may point at first",
+  "builder.settings.targetFiles": "Untick {collection} under Images and files in the text first",
+  "builder.settings.filesHint": "Tick a files collection under Links and embeds may point at to add images and files"
 }

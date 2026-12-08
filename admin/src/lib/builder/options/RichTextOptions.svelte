@@ -34,24 +34,28 @@
   const collections = $derived(world.filter((e) => isCollection(e.schema)));
   const withFiles = $derived(collections.filter((e) => relationTo.includes(e.schema.slug) && holdsFiles(e.schema)));
 
-  const textFiles = t("builder.settings.textFiles");
-  // A blocked checkbox is described by why, said once under its group (D8).
-  const SETTINGS = [t("builder.settings.textBlocks"), textFiles, t("builder.settings.linksTo")];
-  const reasonId = (setting: string, at = "tools") => `${uid}-${at}-${SETTINGS.indexOf(setting)}`;
+  // A blocked tool is described by why, said once under the tools (D8).
+  const WHY = {
+    block: () => t("builder.settings.toolInUse", { setting: t("builder.settings.textBlocks") }),
+    upload: () => t("builder.settings.toolInUse", { setting: t("builder.settings.textFiles") }),
+    links: () => t("builder.settings.toolLinks"),
+  };
+  type Why = keyof typeof WHY;
 
-  /** The setting that turning `x` off would leave with no tool to use it, as the server checks. */
-  function inUse(x: string): string | undefined {
+  /** What turning `x` off would leave with no tool to use it, as the server checks. */
+  function inUse(x: string): Why | undefined {
     if (!on.includes(x)) return undefined;
-    if (x === "block" && blocks.length) return SETTINGS[0];
-    if (x === "upload" && field.upload) return SETTINGS[1];
-    if (LINKING.includes(x) && relationTo.length && !on.some((y) => y !== x && LINKING.includes(y))) return SETTINGS[2];
+    if (x === "block" && blocks.length) return "block";
+    if (x === "upload" && field.upload) return "upload";
+    if (LINKING.includes(x) && relationTo.length && !on.some((y) => y !== x && LINKING.includes(y))) return "links";
     return undefined;
   }
   function tool(x: string, v: boolean) {
     draft.set(field, "features", v ? FEATURES.filter((y) => y === x || on.includes(y)) : on.filter((y) => y !== x));
   }
+  /** Adds or removes `slug` only, so the stored order and targets offered nowhere stay. */
   function link(slug: string, v: boolean) {
-    const next = collections.map((e) => e.schema.slug).filter((s) => (s === slug ? v : relationTo.includes(s)));
+    const next = v ? [...relationTo, slug] : relationTo.filter((s) => s !== slug);
     draft.set(field, "relationTo", next.length ? next : undefined);
   }
   function files(slug: string, v: boolean) {
@@ -64,12 +68,6 @@
   }
 </script>
 
-{#snippet reasons(list: (string | undefined)[], at?: string)}
-  {#each [...new Set(list.filter((x) => x !== undefined))] as why (why)}
-    <p class="why" id={reasonId(why, at)}>{t("builder.settings.toolInUse", { setting: why })}</p>
-  {/each}
-{/snippet}
-
 <fieldset class="plain">
   <legend>{t("builder.settings.tools")}</legend>
   <Check label={t("builder.settings.allTools")} checked={all} onchange={(v) => draft.set(field, "features", v ? undefined : [...FEATURES])} />
@@ -81,31 +79,35 @@
           label={featureLabel[x]()}
           checked={on.includes(x)}
           disabled={!!why}
-          describedby={why ? reasonId(why) : undefined}
+          describedby={why ? `${uid}-${why}` : undefined}
           onchange={(v) => tool(x, v)}
         />
       {/each}
     </div>
   {/each}
-  {@render reasons(FEATURES.map(inUse))}
+  {#each [...new Set(FEATURES.map(inUse))].filter((w) => !!w) as why (why)}
+    <p class="why" id="{uid}-{why}">{WHY[why!]()}</p>
+  {/each}
 </fieldset>
 {#if relationTo.length || on.some((x) => LINKING.includes(x))}
   <fieldset class="plain">
     <legend>{t("builder.settings.linksTo")}</legend>
     <div class="tools">
       {#each collections as e (e.schema.slug)}
-        {@const why = nodes[e.schema.slug] ? textFiles : undefined}
+        {@const why = !!nodes[e.schema.slug]}
         <Check
           label={labelOf(e.schema).plural}
           value={e.schema.slug}
           checked={relationTo.includes(e.schema.slug)}
-          disabled={!!why}
-          describedby={why ? reasonId(why, "to") : undefined}
+          disabled={why}
+          describedby={why ? `${uid}-to-${e.schema.slug}` : undefined}
           onchange={(v) => link(e.schema.slug, v)}
         />
       {/each}
     </div>
-    {@render reasons([Object.keys(nodes).length ? textFiles : undefined], "to")}
+    {#each collections.filter((e) => nodes[e.schema.slug]) as e (e.schema.slug)}
+      <p class="why" id="{uid}-to-{e.schema.slug}">{t("builder.settings.targetFiles", { collection: labelOf(e.schema).plural })}</p>
+    {/each}
     <p class="hint">{t("builder.settings.createFirst")}</p>
   </fieldset>
 {/if}
@@ -121,6 +123,8 @@
       {/each}
     </div>
   </fieldset>
+{:else if on.includes("upload")}
+  <p class="hint">{t("builder.settings.filesHint")}</p>
 {/if}
 
 <style>

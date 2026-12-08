@@ -26,3 +26,6 @@ export function storedOf(draft: Draft, b: Pick<BuilderContext, "isKept" | "usesS
   for (const [g, p] of dataPaths(draft.baseline.fields)) if (p === path) return g as Field;
   return undefined;
 }
+
+/** Whether `fields` hold a stored field (D3): removing what holds them would lose its values. */
+export const holdsKept = (b: Pick<BuilderContext, "isKept">, fields: Field[]): boolean => [...dataPaths(fields)].some(([f]) => b.isKept(f as Field));

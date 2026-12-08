@@ -265,12 +265,21 @@ test.describe("the builder", { tag: "@cross" }, () => {
     const layout = page.locator("li.row", { has: row(page, "Layout") });
     const types = layout.getByRole("group", { name: "Block types" });
     await expect(types.getByText("Slug: hero (fixed)")).toBeVisible();
-    await types.getByRole("button", { name: "Add block type" }).click();
+    // By keyboard, focus follows each step and never drops to the page.
+    await types.getByRole("button", { name: "Add block type" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(types.getByRole("button", { name: "New block type" })).toBeFocused();
     await types.getByRole("combobox", { name: "Use a shared block" }).selectOption("callout");
     await expect(types.getByText("Shared: Callout")).toBeVisible();
-    await expect(types.getByRole("link", { name: "Edit it" })).toHaveAttribute("href", "/admin/content-types/edit/callout/?tab=fields");
-    await types.getByRole("button", { name: "Add block type" }).click();
-    await types.getByRole("button", { name: "New block type" }).click();
+    const edit = types.getByRole("link", { name: "Edit it" });
+    await expect(edit).toHaveAttribute("href", "/admin/content-types/edit/callout/?tab=fields");
+    await expect(edit).toBeFocused();
+    // WebKit's Tab skips links, so the next control is focused directly.
+    await types.getByRole("button", { name: "Remove from here" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(types.getByRole("button", { name: "Add block type" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
     await expect(types.getByLabel("Singular").last()).toBeFocused();
     await page.keyboard.type("Pull quote");
     await expect(types.getByRole("textbox", { name: "Slug" })).toHaveValue("pull_quote");

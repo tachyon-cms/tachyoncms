@@ -1,7 +1,8 @@
 <script lang="ts" module>
-  // Block types added in this session: their slug stays editable until saved (R9), even
-  // where a stored type has the same slug.
-  const fresh = new WeakSet<object>();
+  // Block types added here, with the baseline they were added over: a type is new until a save
+  // gives the draft another baseline, so its slug stays editable till then (R9), even where a
+  // removed type stored the same slug.
+  const added = new WeakMap<object, unknown>();
 </script>
 
 <script lang="ts">
@@ -15,6 +16,7 @@
   import { builder } from "../context.ts";
   import type { Draft } from "../draft.svelte.ts";
   import { blockSlug } from "../types.ts";
+  import { holdsKept } from "./write.ts";
 
   type Obj = Record<string, unknown>;
   type Labels = { singular?: string; plural?: string };
@@ -28,7 +30,10 @@
   const blocks = $derived((Array.isArray(field.blocks) ? field.blocks : []) as Obj[]);
   // Inline slugs a save keeps: those are fixed (R9).
   const saved = $derived(((stored?.blocks ?? []) as Obj[]).flatMap((x) => (typeof x.slug === "string" ? [x.slug] : [])));
-  const fixed = (block: Obj) => !fresh.has(block) && saved.includes(block.slug as string);
+  const isNew = (block: Obj) => added.has(block) && added.get(block) === draft.baseline;
+  const fixed = (block: Obj) => !isNew(block) && saved.includes(block.slug as string);
+  // Flexible content keeps one type at least; rich text may have none.
+  const last = $derived(field.type === "blocks" && blocks.length === 1);
   const sharedOf = (slug: string) => b.world.find((e) => e.schema.kind === "block" && e.schema.slug === slug)?.schema;
   const nameOf = (block: Obj) =>
     typeof block.blockRef === "string"
@@ -46,18 +51,27 @@
     if (!taken.includes(slug)) return slug;
     for (let n = 2; ; n++) if (!taken.includes(`${slug}_${n}`)) return `${slug}_${n}`;
   }
-  async function add(block: Obj, focus?: string) {
+  /** Focuses the first control of the type at `i`, else [+ Add block type]. */
+  async function focusAt(i: number) {
+    await tick();
+    (document.getElementById(`${uid}-first-${i}`) ?? document.getElementById(`${uid}-add`))?.focus();
+  }
+  async function open() {
+    adding = true;
+    await tick();
+    document.getElementById(`${uid}-new`)?.focus();
+  }
+  function add(block: Obj) {
     if (Array.isArray(field.blocks)) field.blocks.push(block);
     else draft.set(field, "blocks", [block]);
-    const added = (field.blocks as Obj[]).at(-1)!;
-    fresh.add(added);
+    added.set((field.blocks as Obj[]).at(-1)!, draft.baseline);
     adding = false;
-    await tick();
-    if (focus) document.getElementById(`${uid}-${focus}-${blocks.length - 1}`)?.focus();
+    void focusAt(blocks.length - 1);
   }
   function remove(i: number) {
     if (blocks.length === 1) draft.set(field, "blocks", undefined);
     else (field.blocks as Obj[]).splice(i, 1);
+    void focusAt(i);
   }
 
   /** Writes the labels as typed, both or neither (the server takes both); the plural follows the
@@ -80,21 +94,34 @@
       <div class="type shared" role="group" aria-label={label}>
         <p>{label}</p>
         <div class="acts">
-          <a href={builderHref(block.blockRef, { tab: "fields" })}>{t("builder.settings.editIt")}</a>
-          <button type="button" class="link" onclick={() => remove(i)}>{t("builder.settings.removeHere")}</button>
+          <a id="{uid}-first-{i}" href={builderHref(block.blockRef, { tab: "fields" })}>{t("builder.settings.editIt")}</a>
+          <button type="button" class="link" disabled={last} onclick={() => remove(i)}>{t("builder.settings.removeHere")}</button>
         </div>
       </div>
     {:else}
       {@const labels = (block.labels ?? {}) as Labels}
+      {@const half = block.labels ? (!labels.singular ? "singular" : !labels.plural ? "plural" : undefined) : undefined}
+      {@const kept = holdsKept(b, (block.fields ?? []) as Field[])}
       <div class="type" role="group" aria-label={name}>
         <div class="names">
           <label class="line">
             <span>{t("builder.settings.singular")}</span>
-            <input id="{uid}-singular-{i}" type="text" value={labels.singular ?? ""} oninput={(e) => relabel(block, "singular", e.currentTarget.value)} />
+            <input
+              id="{uid}-first-{i}"
+              type="text"
+              value={labels.singular ?? ""}
+              aria-invalid={half === "singular" ? "true" : undefined}
+              aria-describedby={half === "singular" ? `${uid}-half-${i}` : undefined}
+              oninput={(e) => relabel(block, "singular", e.currentTarget.value)} />
           </label>
           <label class="line">
             <span>{t("builder.settings.plural")}</span>
-            <input type="text" value={labels.plural ?? ""} oninput={(e) => relabel(block, "plural", e.currentTarget.value)} />
+            <input
+              type="text"
+              value={labels.plural ?? ""}
+              aria-invalid={half === "plural" ? "true" : undefined}
+              aria-describedby={half === "plural" ? `${uid}-half-${i}` : undefined}
+              oninput={(e) => relabel(block, "plural", e.currentTarget.value)} />
           </label>
           {#if fixed(block)}
             <p class="fixed">{t("builder.settings.slugFixed", { slug: String(block.slug) })}</p>
@@ -103,15 +130,20 @@
               <span>{t("builder.settings.slug")}</span>
               <input type="text" class="mono" value={String(block.slug ?? "")} oninput={(e) => draft.set(block, "slug", e.currentTarget.value.trim())} />
             </label>
+            {#if saved.includes(block.slug as string)}<p class="note">{t("builder.settings.usesStoredBlock", { name: String(block.slug) })}</p>{/if}
           {/if}
         </div>
-        <button type="button" class="link" onclick={() => remove(i)}>{t("rows.remove", { row: name })}</button>
+        {#if half}<p class="note bad" id="{uid}-half-{i}">{t("builder.settings.labelsBoth")}</p>{/if}
+        <button type="button" class="link" disabled={last || kept} aria-describedby={kept ? `${uid}-kept-${i}` : undefined} onclick={() => remove(i)}
+          >{t("rows.remove", { row: name })}</button
+        >
+        {#if kept}<p class="note" id="{uid}-kept-{i}">{t("builder.settings.holdsSaved")}</p>{/if}
       </div>
     {/if}
   {/each}
   {#if adding}
     <div class="adding">
-      <button type="button" class="link" onclick={() => add({ slug: free("block"), fields: [] }, "singular")}>{t("builder.add.newBlock")}</button>
+      <button type="button" id="{uid}-new" class="link" onclick={() => add({ slug: free("block"), fields: [] })}>{t("builder.add.newBlock")}</button>
       {#if unused.length}
         <label class="line">
           <span>{t("builder.add.sharedBlock")}</span>
@@ -123,7 +155,7 @@
       {/if}
     </div>
   {:else}
-    <button type="button" class="link add" onclick={() => (adding = true)}><span aria-hidden="true">+</span> {t("builder.settings.addBlockType")}</button>
+    <button type="button" id="{uid}-add" class="link add" onclick={open}><span aria-hidden="true">+</span> {t("builder.settings.addBlockType")}</button>
   {/if}
 </fieldset>
 
@@ -185,6 +217,14 @@
     font-family: var(--font-mono, monospace);
   }
   /* Its own line under the names, at any width. */
+  .note {
+    flex-basis: 100%;
+    color: var(--c-muted);
+    font-size: 0.875rem;
+  }
+  .note.bad {
+    color: var(--c-danger);
+  }
   .fixed {
     flex-basis: 100%;
     color: var(--c-muted);
@@ -219,6 +259,11 @@
     color: var(--c-accent);
     text-decoration: underline;
     text-underline-offset: 2px;
+  }
+  .link:disabled {
+    color: var(--c-muted);
+    text-decoration: none;
+    cursor: not-allowed;
   }
   @media (width < 600px) {
     .line input {
