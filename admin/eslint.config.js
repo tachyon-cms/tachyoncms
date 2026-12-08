@@ -22,6 +22,19 @@ const markup = [
   },
 ];
 
+// The form draws from the schema list its context holds (D10), which the builder's editor view
+// fills with a draft; a read of the session's would draw the stored schemas instead.
+const sessionSchemas = [
+  {
+    selector: 'MemberExpression[object.name="session"][property.name="schemas"]',
+    message: "Read the schema list from the form's context (formContext().schemas), or take it as an argument.",
+  },
+  {
+    selector: 'VariableDeclarator[init.name="session"] > ObjectPattern > Property[key.name="schemas"]',
+    message: "Read the schema list from the form's context (formContext().schemas), or take it as an argument.",
+  },
+];
+
 const nodeOnly = ["process", "Buffer", "global", "require", "module", "__dirname", "__filename"];
 
 export default defineConfig(
@@ -54,6 +67,13 @@ export default defineConfig(
       "no-implied-eval": "error",
       "no-new-func": "error",
     },
+  },
+  // Flat config replaces a rule's options, so the base selectors are repeated here.
+  {
+    files: ["src/lib/fields/**", "src/lib/form/**", "src/lib/richtext/**"],
+    // A test sets the session's schemas up, as the app's load does.
+    ignores: ["**/*.test.ts"],
+    rules: { "no-restricted-syntax": ["error", tLiteral, ...markup, ...sessionSchemas] },
   },
   // Node runs only the config files and tests; the app itself runs in the browser.
   {

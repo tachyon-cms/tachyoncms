@@ -9,7 +9,7 @@
   import { t } from "#lib/i18n/t.ts";
   import { fieldLabel } from "#lib/schema/labels.ts";
   import { titleOf } from "#lib/schema/title.ts";
-  import type { Field } from "#lib/session.svelte.ts";
+  import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
   import { describe, editorField, fromEditor, MAX_FILTERS, MAX_PICKS, operatorLabel, operatorsFor, overPicks, problem, toEditor, type Operator, type Row } from "./filters.ts";
 
@@ -19,6 +19,7 @@
     fields,
     rows,
     links,
+    schemas,
     onapply,
   }: {
     fields: Field[];
@@ -26,6 +27,8 @@
     rows: Row[];
     /** The titles of linked documents, which the chips and the pickers share. */
     links: LinkCache;
+    /** The schema list the pickers' targets are read from. */
+    schemas: SchemaEntry[];
     /** Puts `rows` in the address; settles once the list is there. */
     onapply: (rows: Row[]) => Promise<void>;
   } = $props();
@@ -41,6 +44,9 @@
       return links;
     },
     fields: [],
+    get schemas() {
+      return schemas;
+    },
     invalid,
   });
 
@@ -81,13 +87,13 @@
     const asks = Object.entries(wanted).flatMap(([slug, all]) => Array.from({ length: Math.ceil(all.length / 100) }, (_, i) => [slug, all.slice(i * 100, i * 100 + 100)] as const));
     for (const [slug, ids] of asks) {
       const field = { name: "", type: "relationship", relationTo: slug };
-      const query = { ...searchQuery(field, slug, ""), where: { id: { in: ids } }, limit: ids.length };
+      const query = { ...searchQuery(field, slug, "", schemas), where: { id: { in: ids } }, limit: ids.length };
       request<{ docs: ({ id: string } & Record<string, unknown>)[] }>("GET", slug === "users" ? "/api/users" : `/api/${encodeURIComponent(slug)}`, {
         query,
         signal: ctl.signal,
       })
         .then((a) => {
-          const schema = schemaOf(slug);
+          const schema = schemaOf(slug, schemas);
           for (const d of a.docs) {
             const title = slug === "users" ? (typeof d.name === "string" && d.name.trim() ? d.name : t("fields.aUser")) : schema ? titleOf(schema, d) : d.id;
             links.set(`${slug}:${d.id}`, { title });

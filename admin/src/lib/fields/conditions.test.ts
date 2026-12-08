@@ -3,7 +3,7 @@ import { cleanup, fireEvent, screen } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, expect, test } from "vitest";
 import { clientCheck } from "#lib/form/checks.ts";
-import type { Field } from "#lib/session.svelte.ts";
+import { type Field, session } from "#lib/session.svelte.ts";
 import { failuresOf } from "./invalid.svelte.ts";
 import { whereConditionsHold } from "./layout.ts";
 import { renderField } from "./test-utils.svelte.ts";
@@ -67,5 +67,5 @@ test("a field a condition hides isn't checked on save, nor anything in a hidden 
   ];
   const doc = { kind: "b" };
   const check = (f: Field, path: string) => clientCheck(f, (doc as Record<string, unknown>)[path], { draft: false });
-  expect(failuresOf(whereConditionsHold(schema, doc), new Map(), check).map((e) => e.path)).toEqual(["body"]);
+  expect(failuresOf(whereConditionsHold(schema, doc, session.schemas), new Map(), check, session.schemas).map((e) => e.path)).toEqual(["body"]);
 });

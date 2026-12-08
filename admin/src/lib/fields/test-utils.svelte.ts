@@ -1,6 +1,6 @@
 import { render } from "@testing-library/svelte";
 import { SvelteMap } from "svelte/reactivity";
-import type { Field } from "#lib/session.svelte.ts";
+import { type Field, session } from "#lib/session.svelte.ts";
 import type { LinkCache } from "#lib/form/values.ts";
 import { FORM, type FormContext } from "./props.ts";
 import { editorFor } from "./registry.ts";
@@ -47,7 +47,21 @@ export function renderField(type: string, extra: Record<string, unknown> = {}, v
     ...(opts.timeZone ? { timeZone: opts.timeZone } : {}),
   };
   const invalid: FormContext["invalid"] = opts.invalid ?? new SvelteMap();
-  const context = new SvelteMap([[FORM, { mode: opts.mode ?? "edit", links: opts.links ?? new SvelteMap(), fields: opts.fields ?? [], invalid, fieldState: opts.fieldState, doc: opts.doc ? () => current as Record<string, unknown> : undefined, ...opts.context }]]);
+  const form: FormContext = {
+    mode: opts.mode ?? "edit",
+    links: opts.links ?? new SvelteMap(),
+    fields: opts.fields ?? [],
+    // As step 1's screens hold it; read when asked, since a test may set the session's after.
+    get schemas() {
+      // eslint-disable-next-line no-restricted-syntax -- a test's form stands for step 1's screens, which hold the session's.
+      return session.schemas;
+    },
+    invalid,
+    fieldState: opts.fieldState,
+    doc: opts.doc ? () => current as Record<string, unknown> : undefined,
+    ...opts.context,
+  };
+  const context = new SvelteMap([[FORM, form]]);
   const editor = editorFor(field);
   if (!editor) throw new Error(`no editor for ${type}`);
   const result = render(editor, { props, context });

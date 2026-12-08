@@ -42,19 +42,26 @@ export type Form = {
 
 /** The form for one document (D13). Edit: `loaded` is the `depth=1` read. Create: the defaults,
  * over `loaded` when given. `fieldAccess` is the `fields` map of the access answer; without
- * it every field may be written. */
-export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create" | "edit", fieldAccess?: Record<string, FieldAnswers>): Form {
+ * it every field may be written. `schemas` is the list the form draws from: shared blocks, link
+ * targets. */
+export function createForm(
+  entry: SchemaEntry,
+  loaded: Obj | null,
+  mode: "create" | "edit",
+  schemas: SchemaEntry[],
+  fieldAccess?: Record<string, FieldAnswers>,
+): Form {
   const fields = [...entry.schema.fields, ...entry.dataOnly];
   const links: LinkCache = new SvelteMap();
-  const writable = (doc: Obj) => toWritable(fields, doc, links);
-  const start = mode === "create" ? applyDefaults(fields, writable(loaded ?? {})) : writable(loaded ?? {});
+  const writable = (doc: Obj) => toWritable(fields, doc, links, schemas);
+  const start = mode === "create" ? applyDefaults(fields, writable(loaded ?? {}), schemas) : writable(loaded ?? {});
   const action = mode === "create" ? "create" : "update";
   const may = fieldAccess && ((path: string) => Object.hasOwn(fieldAccess, path) && fieldAccess[path][action] === true);
 
   let values = $state(structuredClone(start));
   let baseline = $state.raw(start);
   let updatedAt = $state(mode === "edit" && typeof loaded?.updatedAt === "string" ? loaded.updatedAt : null);
-  const patch = () => buildPatch(fields, baseline, $state.snapshot(values) as Obj, may);
+  const patch = () => buildPatch(fields, baseline, $state.snapshot(values) as Obj, schemas, may);
   // shortcut: every change rebuilds the whole patch; revisit if long rich text lags (19.x).
   const dirty = $derived(Object.keys(patch()).length > 0);
   let latest: Obj | null = null;
@@ -62,7 +69,7 @@ export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create
   /** `saved` as the new baseline. What changed since `sent` was taken keeps its change, so
    * what was typed during the save stays, and stays dirty. */
   function settle(saved: Obj, sent: Obj) {
-    values = keep(dataFields(fields), structuredClone(saved), $state.snapshot(values) as Obj, sent);
+    values = keep(dataFields(fields), structuredClone(saved), $state.snapshot(values) as Obj, sent, schemas);
     baseline = saved;
   }
 
@@ -85,7 +92,7 @@ export function createForm(entry: SchemaEntry, loaded: Obj | null, mode: "create
     links,
     fields,
     patch,
-    differs: (doc) => leafPaths(fields, buildPatch(fields, baseline, writable(doc))),
+    differs: (doc) => leafPaths(fields, buildPatch(fields, baseline, writable(doc), schemas)),
     rebase(at) {
       updatedAt = at;
     },
@@ -118,13 +125,13 @@ const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !
 /** Writes into `saved` each value of `now` that differs from `sent`. A group merges leaf by
  * leaf, as the patch goes, so a leaf the server set in the answer isn't reverted by a sibling
  * typed during the save. */
-function keep(fields: Field[], saved: Obj, now: Obj, sent: Obj): Obj {
+function keep(fields: Field[], saved: Obj, now: Obj, sent: Obj, schemas: SchemaEntry[]): Obj {
   for (const f of fields) {
     const n = f.name;
     if (!n || canonicalJson(now[n]) === canonicalJson(sent[n])) continue;
     const [s, w, a] = [saved[n], now[n], sent[n]];
-    if (f.type === "group" && isObj(s) && isObj(w) && isObj(a)) keep(f.fields ?? [], s, w, a);
-    else saved[n] = withIds(f, w, a, s);
+    if (f.type === "group" && isObj(s) && isObj(w) && isObj(a)) keep(f.fields ?? [], s, w, a, schemas);
+    else saved[n] = withIds(f, w, a, s, schemas);
   }
   return saved;
 }
@@ -132,7 +139,7 @@ function keep(fields: Field[], saved: Obj, now: Obj, sent: Obj): Obj {
 /** A list kept from before the answer gets back the ids the answer gave the rows that went
  * without one, so the next save doesn't send them as new rows again; and so do the lists
  * inside each row, at any depth. */
-function withIds(f: Field, now: unknown, sent: unknown, saved: unknown): unknown {
+function withIds(f: Field, now: unknown, sent: unknown, saved: unknown, schemas: SchemaEntry[]): unknown {
   if ((f.type !== "array" && f.type !== "blocks") || !Array.isArray(now) || !Array.isArray(sent) || !Array.isArray(saved)) return now;
   // Each id-less row sent, with the row the answer holds in its place.
   const fresh =
@@ -151,19 +158,19 @@ function withIds(f: Field, now: unknown, sent: unknown, saved: unknown): unknown
     if (!isObj(r) || (r.id == null && !named)) return r;
     const [a, s] = r.id == null ? fresh[i++] : [byId(sent, r.id), byId(saved, r.id)];
     const row: Obj = { ...r, id: r.id ?? (s as Obj).id };
-    const fields = f.type === "array" ? f.fields : blockFields(f, row.blockType);
-    return isObj(a) && isObj(s) && fields ? idsIn(dataFields(fields), row, a, s) : row;
+    const fields = f.type === "array" ? f.fields : blockFields(f, row.blockType, schemas);
+    return isObj(a) && isObj(s) && fields ? idsIn(dataFields(fields), row, a, s, schemas) : row;
   });
 }
 
 /** `withIds` for each list in a row, through its groups. */
-function idsIn(fields: Field[], now: Obj, sent: Obj, saved: Obj): Obj {
+function idsIn(fields: Field[], now: Obj, sent: Obj, saved: Obj, schemas: SchemaEntry[]): Obj {
   const out = { ...now };
   for (const f of fields) {
     const n = f.name;
     if (!n) continue;
     const [w, a, s] = [now[n], sent[n], saved[n]];
-    out[n] = f.type === "group" && isObj(w) && isObj(a) && isObj(s) ? idsIn(f.fields ?? [], w, a, s) : withIds(f, w, a, s);
+    out[n] = f.type === "group" && isObj(w) && isObj(a) && isObj(s) ? idsIn(f.fields ?? [], w, a, s, schemas) : withIds(f, w, a, s, schemas);
   }
   return out;
 }

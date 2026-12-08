@@ -111,7 +111,7 @@
     const images = files.filter((f) => f.type.startsWith("image/"));
     if (!images.length) return false;
     const slug = Object.keys((field.upload as { collections?: Record<string, unknown> } | undefined)?.collections ?? {})[0];
-    const schema = slug ? schemaOf(slug) : undefined;
+    const schema = slug ? schemaOf(slug, form.schemas) : undefined;
     const into = schema ? labelOf(schema).plural : "";
     for (const file of images) {
       const name = file.name || "image";
@@ -179,7 +179,7 @@
           onUserChange: (json) => {
             let next: StoredDoc;
             try {
-              next = canonical(normalise(json, field, form.links));
+              next = canonical(normalise(json, field, form.links, form.schemas));
             } catch (err) {
               // The value stays the last good one, and the form can't be saved or left quietly.
               unsaveable = err instanceof Error ? err.message : String(err);

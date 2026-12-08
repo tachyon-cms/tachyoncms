@@ -50,7 +50,7 @@ afterEach(() => {
 
 function show(rows: Row[], links: LinkCache = new SvelteMap()) {
   const onapply = vi.fn(async () => {});
-  render(Filter, { props: { fields, rows, links, onapply } });
+  render(Filter, { props: { fields, rows, links, schemas: session.schemas, onapply } });
   return onapply;
 }
 

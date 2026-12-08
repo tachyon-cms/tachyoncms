@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import { createForm } from "#lib/form/form.svelte.ts";
-import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
+import { type Field, type Schema, type SchemaEntry, session } from "#lib/session.svelte.ts";
 import FilePanel from "./FilePanel.svelte";
 
 const ID = "0193a5b2-7c1d-7000-8000-00000000000a";
@@ -53,7 +53,7 @@ afterEach(() => {
 });
 
 test("panel never sends computed fields", async () => {
-  const form = createForm(entry(), stored, "edit");
+  const form = createForm(entry(), stored, "edit", session.schemas);
   const sent = form.beginSave();
   // A replace's answer: the server set a new file, its sizes and its address.
   const answer = {

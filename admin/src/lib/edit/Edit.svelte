@@ -115,9 +115,14 @@
   let failures = $state.raw<SummaryItem[]>([]);
   // Messages by the data path of the field showing them, until it's edited.
   const fieldErrors = new SvelteMap<string, string[]>();
-  // What the editors read of the form: whether it's new, the links' titles, the fields.
-  const context = $state<FormContext>({ mode: "edit", links: new SvelteMap(), fields: [], invalid: new SvelteMap(), open: new SvelteSet() });
+  // What the editors read of the form: whether it's new, the links' titles, the fields, and the
+  // schema list they're drawn from (the stored one, on this screen).
+  const context = $state<FormContext>({ mode: "edit", links: new SvelteMap(), fields: [], schemas: session.schemas, invalid: new SvelteMap(), open: new SvelteSet() });
   setContext(FORM, context);
+  // Signing in again reads the schemas anew; the form follows, as it did reading the session.
+  $effect.pre(() => {
+    context.schemas = session.schemas;
+  });
 
   $effect(() => {
     const [s, i, e, m, draft] = [slug, opened === "edit" ? (page.params.id ?? "") : "", entry, opened, drafts && can(slug, "readDrafts")];
@@ -151,12 +156,12 @@
       stored = doc;
       // Typing the create screen couldn't store: put back over what was loaded, on the
       // `updatedAt` it was sent with.
-      form = createForm(e, left && doc ? { ...doc, updatedAt: left.updatedAt } : doc, m, a.fields);
+      form = createForm(e, left && doc ? { ...doc, updatedAt: left.updatedAt } : doc, m, context.schemas, a.fields);
       if (left) {
         form.values = structuredClone(left.values);
         // Nothing differs from what's stored: the save landed after all (its answer was
         // lost), so the stored `updatedAt` is the one to go on.
-        if (!form.dirty) form = createForm(e, doc, m, a.fields);
+        if (!form.dirty) form = createForm(e, doc, m, context.schemas, a.fields);
       }
       Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields });
       if (created) void arrived(left, published);
@@ -195,7 +200,7 @@
   const action = $derived(mode === "create" ? "create" : "update");
   // Access answers are by data path, so a field in a row or tab is looked up where its value sits.
   const shown = (f: Field, path: string) => !!editorFor(f) && (isLayout(f) || (!!f.name && access?.fields?.[path]?.read === true));
-  const fields = $derived(form ? prune(schema?.fields ?? [], shown) : []);
+  const fields = $derived(form ? prune(schema?.fields ?? [], shown, context.schemas) : []);
   const columns = $derived(splitSidebar(fields));
   // Access answers name a field in a list's rows without the row's index (`items.label`).
   const answer = (path: string) => access?.fields?.[accessPath(path)];
@@ -249,7 +254,7 @@
   async function showErrors(errors: { path: string; message: string }[]) {
     // What's said of the file shows in its panel, which the summary links to.
     const own = errors.filter((e) => isFile(e.path));
-    const mapped = mapErrors(errors.filter((e) => !isFile(e.path)), fields, { doc: form?.values ?? {}, schema: schema?.fields ?? [] });
+    const mapped = mapErrors(errors.filter((e) => !isFile(e.path)), fields, { doc: form?.values ?? {}, schema: schema?.fields ?? [] }, context.schemas);
     for (const [p, messages] of mapped.byPath) if (!context.invalid.has(p)) fieldErrors.set(p, messages);
     if (own.length) fieldErrors.set("file", own.map((e) => e.message));
     openAll(mapped.open);
@@ -267,7 +272,7 @@
   /** A summary link: opens what holds the field, then focuses its first control (a control
    * inside something closed can't take focus). */
   async function reveal(target: string) {
-    openAll(place(fields, target, { doc: form?.values ?? {} })?.containers ?? []);
+    openAll(place(fields, target, { doc: form?.values ?? {} }, context.schemas)?.containers ?? []);
     await tick();
     const holder = document.querySelector(`[data-path="${CSS.escape(target)}"]`);
     holder?.querySelector<HTMLElement>("input, select, textarea, button, [tabindex]")?.focus();
@@ -309,10 +314,10 @@
     // An entry an editor couldn't read, at any depth, left the value as it was, so its field
     // isn't checked: the editor shows its own message, which the summary repeats.
     // A field a condition hides can't be fixed, so it isn't checked (D13).
-    const found = failuresOf(whereConditionsHold(fields, form.values), context.invalid, (f, path) => {
+    const found = failuresOf(whereConditionsHold(fields, form.values, context.schemas), context.invalid, (f, path) => {
       if (readOnly(f, path) || filledByServer(f)) return;
       return clientCheck(f, at(form!.values, path), { draft });
-    }, form.values);
+    }, context.schemas, form.values);
     if (needsFile && !file) found.unshift({ path: "file", message: t("media.fileRequired") });
     if (!found.length) return true;
     void showErrors(found);
@@ -369,7 +374,7 @@
   /** Shows the stored document in place of what was typed: the choice to take theirs. */
   function reload(doc: Obj) {
     if (!entry) return;
-    form = createForm(entry, doc, "edit", access?.fields);
+    form = createForm(entry, doc, "edit", context.schemas, access?.fields);
     context.links = form.links;
     stored = doc;
     if (doc.status !== "published" || legacy || !can(slug, "readDrafts")) diff = null;

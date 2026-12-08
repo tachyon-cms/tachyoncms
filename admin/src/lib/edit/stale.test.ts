@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest";
 import { createForm } from "#lib/form/form.svelte.ts";
-import type { SchemaEntry } from "#lib/session.svelte.ts";
+import { type SchemaEntry, session } from "#lib/session.svelte.ts";
 import { onStale } from "./stale.ts";
 
 const entry: SchemaEntry = {
@@ -14,7 +14,7 @@ const ID = "0193a5b2-7c1d-7000-8000-00000000000a";
 const T0 = "2026-12-05T10:00:00.000Z";
 const T1 = "2026-12-05T10:05:00.000Z";
 const open = () => {
-  const form = createForm(entry, { id: ID, title: "Hi", body: "x", updatedAt: T0 }, "edit");
+  const form = createForm(entry, { id: ID, title: "Hi", body: "x", updatedAt: T0 }, "edit", session.schemas);
   form.values.title = "mine";
   return form;
 };
@@ -79,7 +79,7 @@ const grouped: SchemaEntry = {
 const base = { id: ID, title: "Hi", seo: { title: "a", description: "b" }, meta: { code: "c", note: "d" }, tags: { a: 1, b: 2 }, updatedAt: T0 };
 
 test("in a group or named tab only a leaf both changed counts as both; a whole value counts whole", async () => {
-  const form = createForm(grouped, base, "edit");
+  const form = createForm(grouped, base, "edit", session.schemas);
   form.values.seo = { title: "a", description: "mine" };
   form.values.meta = { code: "mine", note: "d" };
   form.values.tags = { a: 9, b: 2 };
