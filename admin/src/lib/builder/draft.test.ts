@@ -71,6 +71,18 @@ test("an emptied upload or versions stays, since empty there means on", () => {
 test("set on an object outside the draft throws", () => {
   const draft = createDraft(posts([{ name: "title", type: "text" }]));
   expect(() => draft.set({ a: 1 }, "a", undefined)).toThrow();
+  const outside: Record<string, unknown> = {};
+  expect(() => draft.set(outside, "a", 1)).toThrow();
+  expect(outside).toEqual({});
+});
+
+test("forget drops the identities of everything under the field too", () => {
+  const draft = createDraft(posts([{ name: "seo", type: "group", fields: [{ type: "row", fields: [{ name: "title", type: "text" }] }] }]));
+  const seo = draft.schema.fields[0];
+  const title = (seo.fields ?? [])[0].fields?.[0] as Field;
+  draft.forget(seo);
+  expect(draft.identityOf(seo)).toBeUndefined();
+  expect(draft.identityOf(title)).toBeUndefined();
 });
 
 test("a set that doesn't empty its parent keeps it", () => {

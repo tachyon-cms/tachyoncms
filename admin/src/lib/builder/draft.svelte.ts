@@ -17,7 +17,8 @@ export type Draft = {
   version: number;
   readonly dirty: boolean;
   identityOf(f: Field): Identity | undefined;
-  /** Drops `f`'s identity, so a save treats it as new (a move across levels). */
+  /** Drops the identity of `f` and of every field under it, so a save treats them as new (a
+   * move across levels). */
   forget(f: Field): void;
   /** Old path to new name, for every loaded field whose name changed (D3). */
   renames(): Record<string, string>;
@@ -190,7 +191,7 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
       return baselineJson === null || canonicalJson(this.compact()) !== baselineJson;
     },
     identityOf: (f) => identities.get(f),
-    forget: (f) => void identities.delete(f),
+    forget: (f) => walk([f], "", (x) => void identities.delete(x)),
     renames() {
       const out: Record<string, string> = {};
       walkOld(schema.fields, "", (f, id) => {
@@ -199,12 +200,12 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
       return out;
     },
     set(target, key, value, fallback) {
+      const links = chain(schema, target);
+      if (!links) throw new Error("set: the target isn't part of this draft");
       if (value !== undefined && canonicalJson(value) !== canonicalJson(fallback)) {
         target[key] = value;
         return;
       }
-      const links = chain(schema, target);
-      if (!links) throw new Error("set: the target isn't part of this draft");
       delete target[key];
       // A field's, tab's or block's `admin` left empty: the server's compact form drops it.
       const [owner, k] = links.at(-1) ?? [];
