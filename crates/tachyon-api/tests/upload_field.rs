@@ -156,7 +156,7 @@ async fn upload_targets_must_be_uploads(pool: PgPool) {
     .await;
     assert_problem(&res, 422);
     let err = &res.json["errors"][0];
-    assert_eq!(err["path"], "fields.hero.relationTo", "{}", res.json);
+    assert_eq!(err["path"], "fields.0.relationTo", "{}", res.json);
     assert!(err["message"].as_str().unwrap().contains("posts"), "{err}");
 
     // Turning upload off on a target an upload field points at names the field, confirm or not.
@@ -213,7 +213,7 @@ async fn filter_options_bind_writes(pool: PgPool) {
     .await;
     assert_problem(&res, 422);
     assert_eq!(
-        res.json["errors"][0]["path"], "fields.cover.filterOptions",
+        res.json["errors"][0]["path"], "fields.0.filterOptions",
         "{}",
         res.json
     );
@@ -998,7 +998,7 @@ async fn a_new_filter_over_stored_files_that_dont_fit_needs_confirmation(pool: P
     let message = res.json["errors"][0]["message"].as_str().unwrap();
     assert!(
         message.contains("this change would break posts")
-            && message.contains("fields.cover.filterOptions"),
+            && message.contains("fields.0.filterOptions"),
         "{}",
         res.json
     );

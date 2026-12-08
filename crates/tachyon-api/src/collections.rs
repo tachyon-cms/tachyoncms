@@ -371,9 +371,12 @@ async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(),
                 .iter()
                 .any(|c| c.slug == target && c.kind == CollectionKind::Collection);
         if !ok {
-            return Err(schema_error(SchemaError::InvalidChange(format!(
-                "relationTo `{target}` doesn't match an existing collection"
-            ))));
+            return Err(schema_error(
+                SchemaError::InvalidChange(format!(
+                    "relationTo `{target}` doesn't match an existing collection"
+                ))
+                .at(world[0].relation_target_path(target).unwrap_or_default()),
+            ));
         }
     }
     check_virtuals(&world)?;

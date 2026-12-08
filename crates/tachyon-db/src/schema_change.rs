@@ -991,9 +991,12 @@ async fn run_in(
                 .into_iter()
                 .find(|t| !targets.contains_key(*t) && !own_target(t))
             {
-                return Err(fail(SchemaError::InvalidChange(format!(
-                    "relationTo `{t}` doesn't match an existing collection"
-                ))));
+                return Err(fail(
+                    SchemaError::InvalidChange(format!(
+                        "relationTo `{t}` doesn't match an existing collection"
+                    ))
+                    .at(schema.relation_target_path(t).unwrap_or_default()),
+                ));
             }
         }
         schema
