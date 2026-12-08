@@ -808,7 +808,7 @@ pub fn check_status_referrers<'a>(
     }
     // Collections come in no set order; the message shouldn't change with it.
     referrers.sort_unstable();
-    Err(SchemaError::InvalidChange(format!(
+    Err(SchemaError::Breaks(format!(
         "{slug} can't turn drafts off while these filters use `_status` on it: {}; change them first",
         referrers.join(", ")
     )))
@@ -1697,6 +1697,14 @@ pub enum SchemaError {
     /// fields at a collection that no longer holds files. A conflict, not a bad request.
     #[error("{0}")]
     Referenced(String),
+    /// Folders turned on while a collection of the owner's has the slug `folders`. A
+    /// conflict, but not with other schemas' references.
+    #[error("{0}")]
+    FoldersTaken(String),
+    /// The change would break another schema that reads from it, such as a join on a field
+    /// it removes or a filter on its `_status`; says which and how.
+    #[error("{0}")]
+    Breaks(String),
     /// A problem at a path in the schema, such as `fields.0.relationTo`.
     #[error("{path}: {message}")]
     At { path: String, message: String },
@@ -6330,7 +6338,7 @@ mod tests {
         ]}));
         assert_eq!(
             check_status_referrers(&off, [&categories, &picks, &plain, &off]),
-            Err(SchemaError::InvalidChange(
+            Err(SchemaError::Breaks(
                 "posts can't turn drafts off while these filters use `_status` on it: categories.g.posts, picks.post; change them first".into()
             ))
         );
@@ -6363,7 +6371,7 @@ mod tests {
         let (a, b) = (pick("apples"), pick("pears"));
         assert_eq!(
             check_status_referrers(&posts, [&b, &a]),
-            Err(SchemaError::InvalidChange(
+            Err(SchemaError::Breaks(
                 "posts can't turn drafts off while these filters use `_status` on it: apples.post, pears.post; change them first".into()
             ))
         );

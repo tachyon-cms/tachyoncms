@@ -178,7 +178,8 @@ async fn applying_the_blog_starter_again_is_a_conflict_for_every_entry(pool: PgP
         .await;
         assert_eq!(res.status, 201, "{}: {}", entry["slug"], res.json);
     }
-    // The admin skips a 409 and goes on, so every entry must answer 409, not 422.
+    // The admin skips a 409 with code `taken` and goes on, so every entry must answer
+    // that, not 422.
     for entry in &entries {
         let res = send(
             &app,
@@ -188,5 +189,6 @@ async fn applying_the_blog_starter_again_is_a_conflict_for_every_entry(pool: PgP
         )
         .await;
         assert_eq!(res.status, 409, "{}: {}", entry["slug"], res.json);
+        assert_eq!(res.json["code"], "taken", "{}: {}", entry["slug"], res.json);
     }
 }
