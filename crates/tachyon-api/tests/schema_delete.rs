@@ -110,7 +110,7 @@ async fn delete_preview_counts_documents_trash_versions_and_files(pool: PgPool) 
         res.json,
         // Each save keeps a version: four creates and one edit.
         json!({"documents": 3, "trashed": 1, "versions": 5, "files": 0, "referrers": [],
-               "foldersWidened": []})
+               "foldersWidened": [], "foldersWidenedInTrash": []})
     );
 
     schema(&app, json!({"slug": "media", "upload": true, "fields": []})).await;
@@ -138,7 +138,7 @@ async fn delete_preview_counts_documents_trash_versions_and_files(pool: PgPool) 
     assert_eq!(
         res.json,
         json!({"documents": 2, "trashed": 0, "versions": 0, "files": 3, "referrers": [],
-               "foldersWidened": []})
+               "foldersWidened": [], "foldersWidenedInTrash": []})
     );
 }
 
@@ -851,7 +851,16 @@ async fn a_big_delete_runs_as_a_job(pool: PgPool) {
         &send(&app, "GET", "/api/admin/collections/notes", None).await,
         404,
     );
-    assert_problem(&send(&app, "GET", "/api/notes", None).await, 404);
+    // This server learns of the worker's delete by notification, a moment later.
+    let mut res = send(&app, "GET", "/api/notes", None).await;
+    for _ in 0..200 {
+        if res.status == 404 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        res = send(&app, "GET", "/api/notes", None).await;
+    }
+    assert_problem(&res, 404);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -945,6 +954,7 @@ async fn folders_forget_the_deleted_slug(pool: PgPool) {
         ("Only", json!(["notes"])),
         ("Any", json!([])),
         ("Trashed", json!(["notes", "posts"])),
+        ("TrashedOnly", json!(["notes"])),
     ] {
         let f = ok(
             &app,
@@ -955,14 +965,10 @@ async fn folders_forget_the_deleted_slug(pool: PgPool) {
         .await;
         ids.insert(name, f["id"].as_str().unwrap().to_owned());
     }
-    let res = send(
-        &app,
-        "DELETE",
-        &format!("/api/folders/{}", ids["Trashed"]),
-        None,
-    )
-    .await;
-    assert_eq!(res.status, 204, "{}", res.json);
+    for name in ["Trashed", "TrashedOnly"] {
+        let res = send(&app, "DELETE", &format!("/api/folders/{}", ids[name]), None).await;
+        assert_eq!(res.status, 204, "{}", res.json);
+    }
     // Folders keep no drafts of their own; a draft copy stored all the same is rewritten too.
     sqlx::query(
         r#"UPDATE documents SET draft = jsonb_set(published, '{collections}', '["notes"]')
@@ -980,6 +986,13 @@ async fn folders_forget_the_deleted_slug(pool: PgPool) {
     assert_eq!(
         res.json["foldersWidened"],
         json!(["Mixed", "Only"]),
+        "{}",
+        res.json
+    );
+    // Those in the trash apart, needing no confirm: restoring one is when it'd hold anything.
+    assert_eq!(
+        res.json["foldersWidenedInTrash"],
+        json!(["TrashedOnly"]),
         "{}",
         res.json
     );

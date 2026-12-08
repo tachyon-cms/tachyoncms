@@ -376,7 +376,7 @@ async fn checked_in(
         return Err(DeleteError::Referenced(referrers));
     }
     let counts = delete_counts(&mut *conn, slug).await?;
-    let widened = crate::folders::widened_by(&mut *conn, slug).await?;
+    let widened = crate::folders::widened_by(&mut *conn, slug, false).await?;
     let held = counts.documents + counts.trashed + counts.versions + counts.files > 0;
     if (held || !widened.is_empty()) && !confirm {
         return Err(DeleteError::NeedsConfirmation { counts, widened });

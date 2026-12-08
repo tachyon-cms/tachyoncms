@@ -396,6 +396,16 @@ pub async fn issue(
         ));
     };
     let mut tx = pool.begin().await?;
+    // The collection's row before any file's, the order a collection's delete takes them,
+    // which its insert would otherwise take last; a collection deleted meanwhile is gone.
+    sqlx::query_scalar!(
+        "SELECT 1 FROM collections WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE",
+        DEFAULT_TENANT,
+        f.collection_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(DbError::NotFound)?;
     // One count at a time per client, so two requests can't both take the last place.
     sqlx::query!(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",

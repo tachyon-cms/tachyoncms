@@ -1921,7 +1921,8 @@ async fn a_file_stored_while_a_delete_waits_goes_with_it(pool: PgPool) {
     for _ in 0..200 {
         let blocked: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-             WHERE NOT l.granted AND a.datname = current_database()",
+             WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple')
+               AND a.datname = current_database()",
         )
         .fetch_one(&pool)
         .await
@@ -1948,4 +1949,69 @@ async fn a_file_stored_while_a_delete_waits_goes_with_it(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(queued, 1);
+}
+
+/// A folder's save takes the folders collection's row (`FOR KEY SHARE`), then its document.
+/// A delete takes the row first too, before rewriting any folder, so the two can't deadlock.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_delete_locks_the_folders_row_before_any_folder(pool: PgPool) {
+    let folders = tachyon_db::folders::ensure_folders_collection(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+    collections::create(&pool, &posts(json!([]))).await.unwrap();
+    let folder = Uuid::now_v7();
+    sqlx::query(
+        r#"INSERT INTO documents (id, tenant_id, collection_id, status, published)
+           VALUES ($1, '00000000-0000-0000-0000-000000000001', $2, 'published',
+                   '{"name": "F", "collections": ["posts"]}')"#,
+    )
+    .bind(folder)
+    .bind(folders.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Stands in for a folder's save, part way: it holds the collection row's key, and
+    // locks its document next.
+    let mut save = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM collections WHERE id = $1 FOR KEY SHARE")
+        .bind(folders.id)
+        .execute(&mut *save)
+        .await
+        .unwrap();
+    let p = pool.clone();
+    let deleting =
+        tokio::spawn(async move { collections::delete_collection(&p, "posts", None, true).await });
+    let mut seen = false;
+    for _ in 0..200 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+             WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple')
+               AND a.datname = current_database()",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked > 0 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen, "the delete never waited for the folders row");
+    // The save goes on to lock its folder: the delete holds none of them while it waits.
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(folder)
+        .execute(&mut *save)
+        .await
+        .expect("the delete holds a folder while it waits for the folders row");
+    save.commit().await.unwrap();
+    deleting.await.unwrap().unwrap();
+    let listed: Option<Value> =
+        sqlx::query_scalar("SELECT published -> 'collections' FROM documents WHERE id = $1")
+            .bind(folder)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(listed, None);
 }

@@ -274,6 +274,15 @@ pub(crate) async fn forget_collection_in(
     conn: &mut PgConnection,
     slug: &str,
 ) -> Result<(), DbError> {
+    // The folders collection's row before any folder, the order a folder's save takes them
+    // (this row's key, then its document); `refresh_in` below would otherwise take it last.
+    sqlx::query_scalar!(
+        "SELECT id FROM collections WHERE tenant_id = $1 AND slug = $2 AND builtin FOR UPDATE",
+        DEFAULT_TENANT,
+        FOLDERS,
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
     sqlx::query!(
         r#"UPDATE documents d
            SET published = CASE
@@ -310,20 +319,26 @@ pub(crate) async fn forget_collection_in(
     Ok(())
 }
 
-/// The names of the folders, not in the trash, whose `collections` (either copy) lists
-/// `slug` and nothing else: deleting it leaves them holding any collection. Sorted.
-pub async fn widened_by(conn: &mut PgConnection, slug: &str) -> Result<Vec<String>, DbError> {
+/// The names of the folders, in the trash or not as `trashed` says, whose `collections`
+/// (either copy) lists `slug` and nothing else: deleting it leaves them holding any
+/// collection, or, for one in the trash, once it's restored. Sorted.
+pub async fn widened_by(
+    conn: &mut PgConnection,
+    slug: &str,
+    trashed: bool,
+) -> Result<Vec<String>, DbError> {
     Ok(sqlx::query_scalar!(
         r#"SELECT coalesce(d.published ->> 'name', d.draft ->> 'name', d.id::text) AS "name!"
            FROM documents d
            JOIN collections c ON c.id = d.collection_id AND c.builtin AND c.slug = $2
-           WHERE d.tenant_id = $1 AND d.deleted_at IS NULL
+           WHERE d.tenant_id = $1 AND (d.deleted_at IS NOT NULL) = $4
              AND (d.published -> 'collections' = jsonb_build_array($3::text)
                   OR d.draft -> 'collections' = jsonb_build_array($3::text))
            ORDER BY 1"#,
         DEFAULT_TENANT,
         FOLDERS,
         slug,
+        trashed,
     )
     .fetch_all(conn)
     .await?)

@@ -589,10 +589,13 @@ pub async fn delete_preview(
     let counts = collections::delete_counts(&state.pool, &slug).await?;
     let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
     let referrers = collections::referrers_in(&mut conn, &slug).await?;
-    let widened = tachyon_db::folders::widened_by(&mut conn, &slug).await?;
+    let widened = tachyon_db::folders::widened_by(&mut conn, &slug, false).await?;
+    // Apart, and needing no confirm: restoring one is when it would hold anything.
+    let in_trash = tachyon_db::folders::widened_by(&mut conn, &slug, true).await?;
     let mut out = json!(counts);
     out["referrers"] = json!(referrers);
     out["foldersWidened"] = json!(widened);
+    out["foldersWidenedInTrash"] = json!(in_trash);
     Ok(Json(out))
 }
 

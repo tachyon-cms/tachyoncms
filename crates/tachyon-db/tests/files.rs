@@ -1671,3 +1671,66 @@ async fn a_key_cleanup_already_running_doesnt_stand_for_a_new_one(pool: PgPool) 
     .unwrap();
     assert_eq!(queued, 1);
 }
+
+/// Backends of this test's database waiting for a row lock, and whether any of them holds
+/// a lock on `files`.
+async fn waiting_on_a_row(pool: &PgPool) -> Option<bool> {
+    sqlx::query_scalar(
+        "SELECT bool_or(EXISTS (SELECT 1 FROM pg_locks h
+                                WHERE h.pid = l.pid AND h.granted
+                                  AND h.relation = 'files'::regclass))
+         FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+         WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple')
+           AND a.datname = current_database()",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A delete locks its collection's row, then the files' rows. An issue takes the collection
+/// row first too, before any file, so the two can't each hold what the other waits for.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_issue_waits_for_a_collection_being_deleted_before_locking_files(pool: PgPool) {
+    let c = seed(&pool).await;
+    let mut delete = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM collections WHERE id = $1 FOR UPDATE")
+        .bind(c.id)
+        .execute(&mut *delete)
+        .await
+        .unwrap();
+    let issuing = tokio::spawn({
+        let (pool, c) = (pool.clone(), c.clone());
+        async move {
+            let f = NewFile {
+                issued_to: Some((Uuid::now_v7(), None)),
+                ..new_file(&c, "a.png", "", Some(Uuid::now_v7()))
+            };
+            files::issue(&pool, &f, "_staging/x", |id, name| {
+                Ok(format!("images/{id}/{name}"))
+            })
+            .await
+        }
+    });
+    let mut holds_files = None;
+    for _ in 0..200 {
+        holds_files = waiting_on_a_row(&pool).await;
+        if holds_files.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        holds_files,
+        Some(false),
+        "the issue waited holding files, or never waited"
+    );
+    // Deleted meanwhile: the issue finds no collection.
+    sqlx::query("DELETE FROM collections WHERE id = $1")
+        .bind(c.id)
+        .execute(&mut *delete)
+        .await
+        .unwrap();
+    delete.commit().await.unwrap();
+    assert!(matches!(issuing.await.unwrap(), Err(DbError::NotFound)));
+}
