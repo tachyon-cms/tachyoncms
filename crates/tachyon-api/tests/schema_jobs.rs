@@ -693,3 +693,46 @@ async fn a_change_that_finds_many_dangling_links_keeps_a_short_error(pool: PgPoo
     assert!(kept.contains("and more errors, not listed"), "{kept}");
     assert!(kept.len() < 150_000, "{} bytes kept", kept.len());
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn swapping_a_block_type_for_a_reference_to_it_rewrites_nothing(pool: PgPool) {
+    let app = admin(&pool).await;
+    let fields = json!([{"name": "label", "type": "text"}]);
+    let cta = json!({"slug": "cta", "kind": "block", "fields": fields});
+    assert_eq!(
+        call(&app, "POST", "/api/admin/collections", cta)
+            .await
+            .status,
+        201
+    );
+    let pages = |block: Value| {
+        json!({"slug": "pages", "fields": [
+            {"name": "layout", "type": "blocks", "blocks": [block]}
+        ]})
+    };
+    let inline = pages(json!({"slug": "cta", "fields": fields}));
+    let res = call(&app, "POST", "/api/admin/collections", inline.clone()).await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    for _ in 0..ROWS {
+        let doc = json!({"layout": [{"blockType": "cta", "label": "Go"}]});
+        let res = call(&app, "POST", "/api/pages", doc).await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    // A rewritten row gets a new xmin.
+    let rows = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT d.xmin::text FROM documents d JOIN collections c ON c.id = d.collection_id
+             WHERE c.schema->>'slug' = 'pages' ORDER BY d.id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let before = rows().await;
+    for schema in [pages(json!({"blockRef": "cta"})), inline] {
+        let body = json!({"schema": schema, "confirm": true});
+        let res = call(&app, "PUT", "/api/admin/collections/pages", body).await;
+        assert_eq!(res.status, 200, "inline, not queued: {}", res.json);
+        assert_eq!(rows().await, before, "no document is rewritten");
+    }
+}

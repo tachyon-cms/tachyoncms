@@ -2893,6 +2893,17 @@ mod tests {
             .as_deref(),
             Some("fields.6.fields.0.access")
         );
+        // Inside a shared block, whose fields aren't in the schema's JSON: at the reference.
+        let cta = schema(json!({"slug": "cta", "kind": "block", "fields": [
+            {"name": "t", "type": "text", "access": {"read": {"status": "draft"}}}
+        ]}));
+        let page = schema(json!({"slug": "pages", "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "layout", "type": "blocks", "blocks": [{"blockRef": "cta"}]}
+        ]}))
+        .expand(|s: &str| (s == "cta").then_some(&cta))
+        .unwrap();
+        assert_eq!(path(&page).as_deref(), Some("fields.1.blocks.0"));
     }
 
     fn with_field_access(pointer: &str, access: Value) -> CollectionSchema {

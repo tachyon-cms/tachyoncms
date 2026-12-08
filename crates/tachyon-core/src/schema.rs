@@ -873,7 +873,7 @@ impl std::fmt::Display for RelationTo {
 }
 
 /// One kind of row in a `blocks` field.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockDef {
     pub slug: String,
     #[serde(default)]
@@ -883,6 +883,13 @@ pub struct BlockDef {
     /// an error inside it is located at the reference.
     #[serde(skip)]
     pub(crate) shared: bool,
+}
+
+// `shared` says where an error is located, not what the schema is.
+impl PartialEq for BlockDef {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.slug, &self.labels, &self.fields) == (&other.slug, &other.labels, &other.fields)
+    }
 }
 
 /// What editors call one row of a block, and several.
