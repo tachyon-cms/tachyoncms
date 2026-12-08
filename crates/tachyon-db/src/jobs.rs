@@ -17,6 +17,7 @@
 //! Finish times use `clock_timestamp()`, the moment of the write, not the start of the
 //! transaction, which for a short run is when its work began.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -480,6 +481,35 @@ pub async fn status(pool: &PgPool, id: Uuid) -> Result<Option<Status>, DbError> 
     .fetch_optional(pool)
     .await?;
     Ok(status)
+}
+
+/// Each schema's pending (queued or running) change, preview, create or delete, by slug.
+pub async fn pending_schema_jobs(pool: &PgPool) -> Result<HashMap<String, Status>, DbError> {
+    let rows = sqlx::query!(
+        r#"SELECT substr(dedupe_key, 8) AS "slug!", id, kind, state, attempts, max_attempts,
+                  run_at, finished_at, result
+           FROM jobs
+           WHERE tenant_id = $1 AND dedupe_key LIKE 'schema:%' AND state IN ('queued', 'running')"#,
+        DEFAULT_TENANT,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let status = Status {
+                id: r.id,
+                kind: r.kind,
+                state: r.state,
+                attempts: r.attempts,
+                max_attempts: r.max_attempts,
+                run_at: r.run_at,
+                finished_at: r.finished_at,
+                result: r.result,
+            };
+            (r.slug, status)
+        })
+        .collect())
 }
 
 /// The pending (queued or running) job with `dedupe_key`, if any.

@@ -745,3 +745,94 @@ async fn swapping_a_block_type_for_a_reference_to_it_rewrites_nothing(pool: PgPo
         assert_eq!(saved["schemaVersion"], version + 1);
     }
 }
+
+/// `slug`'s entry in the list and on its own, as `app` sees them.
+async fn entries(app: &Router, slug: &str) -> (Value, Value) {
+    let list = send(app, "GET", "/api/admin/collections", None).await;
+    assert_eq!(list.status, 200, "{}", list.json);
+    let listed = list.json["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["schema"]["slug"] == slug)
+        .cloned()
+        .unwrap();
+    let one = send(app, "GET", &format!("/api/admin/collections/{slug}"), None).await;
+    assert_eq!(one.status, 200, "{}", one.json);
+    (listed, one.json)
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_queued_change_shows_pending_on_the_entry(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "posts", 3).await;
+    collection(&app, "pages", 0).await;
+    let res = call(&app, "PUT", "/api/admin/collections/posts", rename("posts")).await;
+    let (_, job) = queued(&res);
+    for entry in <[Value; 2]>::from(entries(&app, "posts").await) {
+        assert_eq!(
+            entry["pendingJob"],
+            json!({
+                "id": job["id"], "kind": "schema_change", "state": "queued", "runAt": job["runAt"]
+            }),
+            "{entry}"
+        );
+    }
+    let (listed, one) = entries(&app, "pages").await;
+    assert!(listed.get("pendingJob").is_none(), "{listed}");
+    assert!(one.get("pendingJob").is_none(), "{one}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_running_change_shows_pending_running(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "posts", 3).await;
+    let res = call(&app, "PUT", "/api/admin/collections/posts", rename("posts")).await;
+    let (_, job) = queued(&res);
+    let id: Uuid = job["id"].as_str().unwrap().parse().unwrap();
+    // What a worker's claim does to it, without a worker that would go on to finish it.
+    sqlx::query(
+        "UPDATE jobs SET state = 'running', attempts = 1,
+                locked_until = now() + interval '1 hour' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (listed, one) = entries(&app, "posts").await;
+    assert_eq!(listed["pendingJob"]["state"], "running", "{listed}");
+    assert_eq!(one["pendingJob"]["state"], "running", "{one}");
+    assert_eq!(one["pendingJob"]["id"], job["id"]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_finished_change_leaves_no_pending_key(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "posts", 3).await;
+    let res = call(&app, "PUT", "/api/admin/collections/posts", rename("posts")).await;
+    let (location, _) = queued(&res);
+    let _worker = worker(&pool).await;
+    assert_eq!(finished(&app, &location).await["state"], "done");
+    let (listed, one) = entries(&app, "posts").await;
+    assert!(listed.get("pendingJob").is_none(), "{listed}");
+    assert!(one.get("pendingJob").is_none(), "{one}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn readers_without_the_ability_never_see_pending(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "posts", 3).await;
+    let res = call(&app, "PUT", "/api/admin/collections/posts", rename("posts")).await;
+    queued(&res);
+    add_user(&pool, "editor@example.com", "editor").await;
+    let editor = app_as(&pool, "editor@example.com").await;
+    let (listed, one) = entries(&editor, "posts").await;
+    let list = send(&editor, "GET", "/api/admin/collections", None).await;
+    assert!(
+        !list.json.to_string().contains("pendingJob"),
+        "{}",
+        list.json
+    );
+    assert!(listed.get("pendingJob").is_none(), "{listed}");
+    assert!(one.get("pendingJob").is_none(), "{one}");
+}
