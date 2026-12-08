@@ -13,6 +13,7 @@
 
 <!-- The one gate for every content types route: without the Schemas ability, no route
      mounts, so none of them fetches anything (D2). -->
+<!-- Never add a +page.ts or `load` under content-types: it would fetch before this gate runs, so components fetch instead. -->
 {#if session.access?.schemas}
   {@render children()}
 {:else}
