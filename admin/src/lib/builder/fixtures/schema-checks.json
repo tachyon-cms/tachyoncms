@@ -4646,6 +4646,111 @@
         "path": "fields.2.collection",
         "message": "field `kids`: collection `nope` doesn't exist"
       }
+    },
+    {
+      "name": "filterTarget: a filter naming a field one target lacks",
+      "others": [
+        {
+          "slug": "tags",
+          "fields": [
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "pages",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "related",
+            "type": "relationship",
+            "relationTo": [
+              "tags",
+              "pages"
+            ],
+            "filterOptions": {
+              "and": [
+                {
+                  "name": {
+                    "equals": "a"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.filterOptions",
+        "message": "in pages: where[and][0][name][equals]: unknown field `name`"
+      }
+    },
+    {
+      "name": "filterTarget: a filter every target can answer, inside layout too",
+      "others": [
+        {
+          "slug": "tags",
+          "fields": [
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "pages",
+          "fields": [
+            {
+              "type": "row",
+              "fields": [
+                {
+                  "name": "name",
+                  "type": "text"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "related",
+            "type": "relationship",
+            "relationTo": [
+              "tags",
+              "pages"
+            ],
+            "filterOptions": {
+              "or": [
+                {
+                  "name": {
+                    "equals": "a"
+                  }
+                },
+                {
+                  "createdAt": {
+                    "gt": "2026-01-01T00:00:00Z"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "expected": null
     }
   ]
 }

@@ -40,6 +40,7 @@
     draft.set(field, "type", type);
     if (g.options) draft.set(field, "options", $state.snapshot(g.options));
     if (g.dateOnly === true) draft.set(field, "dateOnly", true);
+    if (typeof g.language === "string") draft.set(field, "language", g.language);
     draft.set(field, "virtual", `${path}.${there}`);
   }
   function toggle(yes: boolean) {

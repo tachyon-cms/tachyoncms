@@ -85,8 +85,9 @@ const filter = (group: string, field: string, op: string, value: string) => asyn
   await fireEvent.click(g.getByRole("button", { name: "Apply filters" }));
 };
 
-/** One control: what it is, the one key it writes, and how it's set (on) or put back (off). */
-type Act = [name: string, key: string, run: (row: Row, on: boolean) => Promise<unknown>];
+/** One control: what it is, the key it writes (or the keys, for a virtual's change of kind),
+ * and how it's set (on) or put back (off). */
+type Act = [name: string, key: string | string[], run: (row: Row, on: boolean) => Promise<unknown>];
 const SHOWN: Act[] = [
   ["Help text", "admin.description", fill("Help text", "Shown under it")],
   ["Width", "admin.width", pick("Width", "50%", "100%")],
@@ -103,8 +104,9 @@ const START: Record<string, Field> = {
   pick: { name: "pick", type: "radio", label: "Pick", options: ["Red", "Blue"] },
   related: { name: "related", type: "relationship", label: "Related", relationTo: "authors" },
   cover: { name: "cover", type: "upload", label: "Cover", relationTo: "media" },
+  owner: { name: "owner", type: "relationship", label: "Owner", relationTo: "authors" },
   comments: { name: "comments", type: "join", label: "Comments", collection: "comments", on: "post" },
-  coverAlt: { name: "coverAlt", type: "text", label: "Cover alt" },
+  byline: { name: "byline", type: "text", label: "Byline" },
 };
 const linkKinds: [string, Act[]][] = [
   [
@@ -121,6 +123,7 @@ const linkKinds: [string, Act[]][] = [
           await fireEvent.input(choiceLabels(row).at(-1)!, { target: { value: "Extra large" } });
         },
       ],
+      ["stored value", "options", async (row, on) => fireEvent.input(row.getByRole("textbox", { name: "Stored value Row 2" }), { target: { value: on ? "big" : "Large" } })],
     ],
   ],
   [
@@ -148,16 +151,29 @@ const linkKinds: [string, Act[]][] = [
     "cover",
     [
       ...COMMON,
+      ["Files", "relationTo", check("Files")],
+      ["several", "hasMany", check("Holds several links")],
+      ["min", "minRows", fill("Min items", "1")],
+      ["max", "maxRows", fill("Max items", "2")],
+      ["preview on", "displayPreview", pick("Show a preview", "true", "")],
+      ["preview off", "displayPreview", pick("Show a preview", "false", "true")],
+      depth("1"),
+    ],
+  ],
+  [
+    "owner",
+    [
+      ...COMMON,
       ["unique", "unique", check("No two items may share this value")],
       ["filterable", "filterable", check("Fast filtering and sorting")],
-      ["preview", "displayPreview", pick("Show a preview", "false", "")],
-      depth("1"),
     ],
   ],
   [
     "comments",
     [
       ...SHOWN,
+      ["content type", "collection", pick("Content type", "reviews", "comments")],
+      ["link field there", "on", pick("Link field there", "parent", "post")],
       ["per page", "defaultLimit", fill("Items per page", "10")],
       ["sort", "defaultSort", async (row, on) => fireEvent.change(row.getByRole("combobox", { name: "Sort by" }), { target: { value: on ? "rating" : "" } })],
       ["order", "defaultSort", async (row, on) => fireEvent.click(row.getByRole("radio", { name: on ? "Descending" : "Ascending" }))],
@@ -165,12 +181,14 @@ const linkKinds: [string, Act[]][] = [
     ],
   ],
   [
-    "coverAlt",
+    "byline",
     [
       ...SHOWN,
       ["virtual", "virtual", check("Value from linked content")],
-      ["link", "virtual", pick("Link field here", "cover", "related")],
-      ["read", "virtual", pick("Field to show", "caption", "alt")],
+      ["link", "virtual", pick("Link field here", "owner", "related")],
+      ["read", "virtual", pick("Field to show", "bio", "name")],
+      // Reading a field of another kind takes that kind.
+      ["kind", ["type", "virtual"], pick("Field to show", "rank", "bio")],
     ],
   ],
 ];
@@ -187,7 +205,7 @@ test.each(linkKinds)("%s settings write exactly their keys", async (name, acts) 
     const before = field();
     await run(row, true);
     await settle();
-    expect(changed(before, field()), what).toEqual([key]);
+    expect(changed(before, field()), what).toEqual([key].flat());
   }
   expect(field()).toEqual(fixture.find((f) => f.name === name));
   // Each back at its default, and the key is gone.
@@ -195,13 +213,13 @@ test.each(linkKinds)("%s settings write exactly their keys", async (name, acts) 
     const before = field();
     await run(row, false);
     await settle();
-    expect(changed(before, field()), `${what} back`).toEqual([key]);
+    expect(changed(before, field()), `${what} back`).toEqual([key].flat());
   }
   expect(field()).toEqual(START[name]);
 });
 
 test("the settings fixture ends with the choice and link kinds", () => {
-  expect(fixture.slice(-6).map((f) => f.name)).toEqual(Object.keys(START));
+  expect(fixture.slice(-7).map((f) => f.name)).toEqual(Object.keys(START));
 });
 
 test("link targets list collections only; several makes it polymorphic", async () => {
@@ -217,7 +235,7 @@ test("link targets list collections only; several makes it polymorphic", async (
   );
   let row = await expand("Related");
   const links = within(row.getByRole("group", { name: "Links to" }));
-  expect(links.getAllByRole("checkbox").map((b) => b.getAttribute("value"))).toEqual(["posts", "authors", "editors", "media", "comments"]);
+  expect(links.getAllByRole("checkbox").map((b) => b.getAttribute("value"))).toEqual(["posts", "authors", "editors", "media", "files", "comments", "reviews"]);
   expect(row.getByText("Don't see it? Create the content type first.")).toBeTruthy();
   await fireEvent.click(links.getByRole("checkbox", { name: "Editors" }));
   // Several targets hold no one comparable value, so unique goes with the switch.
@@ -230,7 +248,7 @@ test("link targets list collections only; several makes it polymorphic", async (
 
   row = await expand("Cover");
   const files = within(row.getByRole("group", { name: "Files from" }));
-  expect(files.getAllByRole("checkbox").map((b) => b.getAttribute("value"))).toEqual(["media"]);
+  expect(files.getAllByRole("checkbox").map((b) => b.getAttribute("value"))).toEqual(["media", "files"]);
 });
 
 test("a stored polymorphic link unticked and ticked back reads clean", async () => {
@@ -273,9 +291,9 @@ test("join offers only link fields there that point here", async () => {
   ]);
   const row = await expand("Comments");
   const types = row.getByLabelText("Content type", { exact: true }) as HTMLSelectElement;
-  expect([...types.options].map((o) => o.value)).toEqual(["comments", "notes"]);
+  expect([...types.options].map((o) => o.value)).toEqual(["comments", "reviews", "notes"]);
   const on = row.getByLabelText("Link field there", { exact: true }) as HTMLSelectElement;
-  expect([...on.options].map((o) => o.value)).toEqual(["post"]);
+  expect([...on.options].map((o) => o.value)).toEqual(["post", "parent"]);
   // Another content type takes its first link field here, and drops what named the old one's fields.
   draft.schema.fields[0].defaultSort = "rating";
   await fireEvent.change(types, { target: { value: "notes" } });
@@ -311,4 +329,114 @@ test("virtual isn't offered inside a list", async () => {
   await expand("Items");
   const row = await expand("Note");
   expect(row.queryByRole("checkbox", { name: "Value from linked content" })).toBeNull();
+});
+
+test("a new field's choices re-derive from their labels; a saved field's keep their values", async () => {
+  const opts = [{ label: "Small", value: "Small" }, { label: "Extra large", value: "extra_large" }];
+  const draft = await open(posts([{ name: "saved", type: "select", label: "Saved", options: structuredClone(opts) }]));
+  draft.schema.fields.push({ name: "fresh", type: "select", label: "Fresh", options: structuredClone(opts) });
+  await tick();
+  let row = await expand("Fresh");
+  await fireEvent.input(choiceLabels(row)[1], { target: { value: "Huge" } });
+  expect($state.snapshot(draft.schema.fields[1].options)).toEqual([{ label: "Small", value: "Small" }, { label: "Huge", value: "huge" }]);
+  row = await expand("Saved");
+  await fireEvent.input(choiceLabels(row)[1], { target: { value: "Huge" } });
+  expect($state.snapshot(draft.schema.fields[0].options)).toEqual([{ label: "Small", value: "Small" }, { label: "Huge", value: "extra_large" }]);
+});
+
+test("a saved choice's value cleared stays cleared until typed", async () => {
+  const draft = await open(posts([{ name: "size", type: "select", label: "Size", options: ["Small", "Large"] }]));
+  const row = await expand("Size");
+  await fireEvent.input(row.getByRole("textbox", { name: "Stored value Row 1" }), { target: { value: "" } });
+  expect($state.snapshot(draft.schema.fields[0].options)).toEqual([{ label: "Small", value: "" }, { label: "Large", value: "Large" }]);
+  // Moving the rows doesn't derive it either.
+  await fireEvent.click(row.getByRole("button", { name: "Move Small down" }));
+  expect($state.snapshot(draft.schema.fields[0].options)).toEqual([{ label: "Large", value: "Large" }, { label: "Small", value: "" }]);
+});
+
+test("a radio's choice with an empty value doesn't clash with its Default value's None", async () => {
+  const draft = await open(posts([{ name: "tone", type: "radio", label: "Tone", options: ["Warm", "Cool"] }]));
+  const row = await expand("Tone");
+  await fireEvent.input(row.getByRole("textbox", { name: "Stored value Row 1" }), { target: { value: "" } });
+  await settle();
+  expect($state.snapshot(draft.schema.fields[0].options)).toEqual([{ label: "Warm", value: "" }, { label: "Cool", value: "Cool" }]);
+  expect(row.getByRole("radio", { name: "None" })).toBeTruthy();
+});
+
+test("choices sharing a value are flagged on the row and described by its error", async () => {
+  await open(posts([{ name: "size", type: "select", label: "Size", options: ["Small", "Large"] }]));
+  const row = await expand("Size");
+  await fireEvent.input(row.getByRole("textbox", { name: "Stored value Row 2" }), { target: { value: "Small" } });
+  await settle();
+  const error = row.getByText("Fix this: Add at least one choice, and give each choice a value of its own");
+  const ids = (row.getByRole("textbox", { name: "Label Row 1" }).getAttribute("aria-describedby") ?? "").split(" ");
+  expect(ids.map((id) => document.getElementById(id))).toContain(error.parentElement);
+});
+
+test("several targets filter on the fields they share, laid out or not", async () => {
+  const draft = await open(posts([{ name: "related", type: "relationship", label: "Related", relationTo: ["authors", "editors"] }]));
+  const row = await expand("Related");
+  const g = within(row.getByRole("group", { name: "Only offer items that match…" }));
+  await fireEvent.click(g.getByRole("button", { name: /^Filter/ }));
+  const field = g.getByRole("combobox", { name: "Field" }) as HTMLSelectElement;
+  expect([...field.options].map((o) => o.value)).toEqual(["name", "createdAt", "updatedAt"]);
+  expect(draft.dirty).toBe(false);
+});
+
+test("a creator field linked elsewhere keeps its rules, and says so", async () => {
+  const draft = await open(
+    posts([{ name: "owner", type: "relationship", label: "Owner", relationTo: "users", default: "$user.id", access: { create: false, update: false } }]),
+    [...others, { slug: "users", fields: [{ name: "name", type: "text" }] }],
+  );
+  const row = await expand("Owner");
+  expect(row.queryByText("Custom rules for create, update (kept as is)")).toBeNull();
+  await fireEvent.click(row.getByRole("checkbox", { name: "Authors" }));
+  await fireEvent.click(row.getByRole("checkbox", { name: "Users" }));
+  expect(draft.schema.fields[0].default).toBeUndefined();
+  expect(draft.schema.fields[0].access).toEqual({ create: false, update: false });
+  expect(row.getByText("Custom rules for create, update (kept as is)")).toBeTruthy();
+});
+
+test("a virtual reading code takes its language", async () => {
+  const draft = await open(posts([{ name: "cover", type: "upload", label: "Cover", relationTo: "media" }, { name: "shown", type: "text", label: "Shown" }]));
+  const row = await expand("Shown");
+  await fireEvent.click(row.getByRole("checkbox", { name: "Value from linked content" }));
+  await fireEvent.change(row.getByLabelText("Field to show", { exact: true }), { target: { value: "snippet" } });
+  expect($state.snapshot(draft.schema.fields[1])).toEqual({ name: "shown", type: "code", label: "Shown", language: "css", virtual: "cover.snippet" });
+});
+
+test("unset link and join options say Default", async () => {
+  await open(posts([{ name: "cover", type: "upload", label: "Cover", relationTo: "media" }, { name: "comments", type: "join", label: "Comments", collection: "comments", on: "post" }]));
+  let row = await expand("Cover");
+  for (const name of ["Show a preview", "Populate at most N levels deep"]) expect((row.getByLabelText(name, { exact: true }) as HTMLSelectElement).options[0].text).toBe("Default");
+  row = await expand("Comments");
+  expect((row.getByRole("combobox", { name: "Sort by" }) as HTMLSelectElement).options[0].text).toBe("Default");
+});
+
+test("a date filter's after a day is sent as the list page sends it, and reads back as picked", async () => {
+  const { describe, forServer, toWhere } = await import("#lib/list/filters.ts");
+  const events: Schema = { slug: "events", fields: [{ name: "starts", type: "date", label: "Starts" }] };
+  const draft = await open(posts([{ name: "event", type: "relationship", label: "Event", relationTo: "events" }]), [...others, events]);
+  const row = await expand("Event");
+  const g = within(row.getByRole("group", { name: "Only offer items that match…" }));
+  await fireEvent.click(g.getByRole("button", { name: /^Filter/ }));
+  await fireEvent.change(g.getByRole("combobox", { name: "Condition" }), { target: { value: "gt" } });
+  await settle();
+  await fireEvent.input(g.getByLabelText("Date"), { target: { value: "2026-03-04" } });
+  await fireEvent.click(g.getByRole("button", { name: "Apply filters" }));
+  await settle();
+  const day = new Date(2026, 2, 4).toISOString();
+  const sent = toWhere(forServer([{ field: "starts", op: "gt", value: day }], events.fields));
+  expect($state.snapshot(draft.schema.fields[0].filterOptions)).toEqual(sent);
+  // Read back, the chip names the day picked, as the list page's does.
+  expect(g.getByRole("button", { name: `Remove filter: ${describe({ field: "starts", op: "gt", value: day }, events.fields[0], new Map())}` })).toBeTruthy();
+});
+
+test("a filter the new targets can't answer flags the row", async () => {
+  await open(posts([{ name: "related", type: "relationship", label: "Related", relationTo: "authors", filterOptions: { bio: { equals: "a" } } }]));
+  const row = await expand("Related");
+  expect(row.queryByText(/^Fix this:/)).toBeNull();
+  await fireEvent.click(row.getByRole("checkbox", { name: "Editors" }));
+  await settle();
+  expect(row.getByText("Fix this: Filter only on fields that every content type it links to has")).toBeTruthy();
 });

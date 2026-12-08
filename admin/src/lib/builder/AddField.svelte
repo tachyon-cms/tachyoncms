@@ -149,6 +149,7 @@
       f.type = there.type === "checkbox" ? "boolean" : there.type;
       if (there.options) f.options = $state.snapshot(there.options);
       if (there.dateOnly === true) f.dateOnly = true;
+      if (typeof there.language === "string") f.language = there.language;
       f.virtual = `${link}.${readField}`;
     }
     return f;

@@ -30,12 +30,26 @@ export function paths(fields: Field[], prefix = ""): [string, Field][] {
   });
 }
 
-/** The collections a join here can list, each with its link fields that point at `slug`. */
+/** As `paths`, and into repeaters' rows and blocks' (by the blocks field's name, no block slug,
+ * as the server's `fields_at` reads them), shared blocks found in `world`. */
+function everyPath(fields: Field[], world: SchemaEntry[], prefix = ""): [string, Field][] {
+  return paths(fields, prefix).flatMap((here): [string, Field][] => {
+    const [p, f] = here;
+    if (f.type === "array") return [here, ...everyPath(f.fields ?? [], world, `${p}.`)];
+    if (f.type !== "blocks") return [here];
+    const types = (f.blocks ?? []) as { blockRef?: string; fields?: Field[] }[];
+    const inner = types.flatMap((b) => (b.blockRef ? (world.find((e) => e.schema.slug === b.blockRef && e.schema.kind === "block")?.schema.fields ?? []) : (b.fields ?? [])));
+    return [here, ...everyPath(inner, world, `${p}.`)];
+  });
+}
+
+/** The collections a join here can list, each with its link fields that point at `slug`,
+ * inside lists too. */
 export function joinSources(world: SchemaEntry[], slug: string): [SchemaEntry, [string, Field][]][] {
   if (!slug) return [];
   return world
     .filter((e) => isCollection(e.schema))
-    .map((e) => [e, paths(e.schema.fields).filter(([, f]) => isLink(f) && targetsOf(f).includes(slug))] as [SchemaEntry, [string, Field][]])
+    .map((e) => [e, everyPath(e.schema.fields, world).filter(([, f]) => isLink(f) && targetsOf(f).includes(slug))] as [SchemaEntry, [string, Field][]])
     .filter(([, on]) => on.length);
 }
 
@@ -45,9 +59,10 @@ const READABLE = ["text", "textarea", "number", "checkbox", "boolean", "date", "
 /** Whether `f` can read its value through a link instead (D8c). */
 export const canBeVirtual = (f: Field) => READABLE.includes(f.type) && f.hasMany !== true && f.multiple !== true;
 
-/** The fields of `target` a virtual can show. */
-export const readableIn = (target: Schema | undefined): [string, Field][] =>
-  target ? paths(target.fields).filter(([, g]) => canBeVirtual(g) && single(g)) : [];
+/** The fields of `target` a virtual can show, its built-ins (`dataOnly`) too, but `self` and
+ * what's computed when read. */
+export const readableIn = (target: SchemaEntry | undefined, self?: Field): [string, Field][] =>
+  target ? paths([...target.schema.fields, ...target.dataOnly]).filter(([, g]) => g !== self && !g.computed && canBeVirtual(g) && single(g)) : [];
 
 /** A virtual reads through a single link to one collection: each such link here, but `self`,
  * with what it can show there. */
@@ -55,7 +70,7 @@ export function virtualLinks(schema: Schema, world: SchemaEntry[], self?: Field)
   return paths(schema.fields)
     .filter(([, f]) => f !== self && isLink(f) && single(f) && typeof f.relationTo === "string")
     .map(([path, field]) => {
-      const target = world.find((e) => e.schema.slug === field.relationTo)?.schema;
-      return { path, field, target, readable: readableIn(target) };
+      const target = world.find((e) => e.schema.slug === field.relationTo);
+      return { path, field, target: target?.schema, readable: readableIn(target, self) };
     });
 }

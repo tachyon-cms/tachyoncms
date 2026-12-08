@@ -9,6 +9,12 @@ async function made(admin: APIRequestContext, fields: unknown[]): Promise<string
   return slug;
 }
 const row = (page: Page, label: string) => page.getByRole("button", { name: new RegExp(`^${label}, `) });
+/** Scrolls the page to its top and waits till it's there. Scrolled down, the rows above an open
+ * panel sit under the sticky bar, which axe counts as overlapping targets. */
+async function atTop(page: Page) {
+  await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+}
 const order = (page: Page) =>
   page
     .getByRole("list", { name: "Fields in Notes" })
@@ -176,8 +182,6 @@ test.describe("the builder", { tag: "@cross" }, () => {
       { name: "link", type: "url", label: "Link" },
       { name: "author", type: "relationship", label: "Author", relationTo: "users" },
     ]);
-    // Tall enough that the open panels never scroll the rows above under the sticky bar.
-    await page.setViewportSize({ width: 1280, height: 2400 });
     await signIn(page, "admin");
     await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
     await row(page, "Link").click();
@@ -187,6 +191,7 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await when.getByRole("combobox", { name: "Condition" }).selectOption({ label: "is" });
     await when.getByRole("combobox", { name: "Value" }).selectOption("video");
     await expect(when.getByRole("combobox", { name: "Value" })).toHaveValue("video");
+    await atTop(page);
     await expectAccessible(page);
     // Closed and opened again, the row reads the condition back from the draft.
     await row(page, "Link").click();
@@ -205,6 +210,7 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await expect(author.getByRole("radio", { name: "Only Admins can change it afterwards" })).not.toBeChecked();
     // The rules show in Default value alone, not again under Advanced.
     await expect(author.getByRole("heading", { name: "Advanced" })).toHaveCount(0);
+    await atTop(page);
     await expectAccessible(page);
   });
 
@@ -214,9 +220,6 @@ test.describe("the builder", { tag: "@cross" }, () => {
       { name: "topic", type: "relationship", label: "Topic", relationTo: "topics" },
       { name: "cover", type: "upload", label: "Cover", relationTo: "photos" },
     ]);
-    // Tall enough that the open panels never scroll the rows above under the sticky bar, which
-    // axe counts as overlapping targets.
-    await page.setViewportSize({ width: 1280, height: 2400 });
     await signIn(page, "admin");
     await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
     await row(page, "Topic").click();
@@ -229,6 +232,7 @@ test.describe("the builder", { tag: "@cross" }, () => {
     const only = topic.getByRole("group", { name: "Only offer items that match…" });
     await only.getByRole("button", { name: "Filter" }).click();
     await only.getByRole("textbox", { name: "Value" }).fill("News");
+    await atTop(page);
     await expectAccessible(page);
     await only.getByRole("button", { name: "Apply filters" }).click();
     await expect(only.getByRole("button", { name: /^Remove filter: / })).toBeVisible();
@@ -241,6 +245,7 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await title.getByRole("checkbox", { name: "Value from linked content" }).check();
     await expect(title.getByRole("combobox", { name: "Link field here" })).toHaveValue("cover");
     await expect(title.getByRole("combobox", { name: "Field to show" })).toHaveValue("alt");
+    await atTop(page);
     await expectAccessible(page);
   });
 });

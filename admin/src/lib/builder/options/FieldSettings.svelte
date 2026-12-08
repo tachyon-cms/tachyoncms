@@ -25,7 +25,8 @@
 
   // A field's settings (D8): the same sections in the same order for every kind, each left out
   // when it has nothing for this one.
-  let { draft, field, list }: { draft: Draft; field: Field; list: Field[] } = $props();
+  // `errorsId`: the row's client errors (D14), which a control at fault is described by.
+  let { draft, field, list, errorsId }: { draft: Draft; field: Field; list: Field[]; errorsId?: string } = $props();
   const uid = $props.id();
   const b = builder();
   // What a save keeps for it, which some settings compare against (D8d).
@@ -61,7 +62,15 @@
     <div class="controls">
       {#if s.id === "basics"}
         <Basics {draft} {field} />
-        {#if choices}<Choices options={field.options} onchange={(o) => draft.set(field, "options", o)} />{/if}
+        {#if choices}
+          <!-- A select retyped to radio (or back) keeps its stored values. -->
+          <Choices
+            options={field.options}
+            stored={stored?.options}
+            errorId={errorsId && b.errorsOf(field).includes(t("builder.check.options")) ? errorsId : undefined}
+            onchange={(o) => draft.set(field, "options", o)}
+          />
+        {/if}
         {#if link}<LinkOptions {draft} {field} {stored} part="main" />{/if}
         {#if field.type === "join"}<JoinOptions {draft} {field} part="main" />{/if}
       {:else if s.id === "rules"}

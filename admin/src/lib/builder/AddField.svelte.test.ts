@@ -284,3 +284,24 @@ test("picking a type with the pointer brings its form into view", async () => {
   await fireEvent.click(screen.getByRole("radio", { name: "Radio buttons" }), { detail: 0 });
   expect(scroll).toHaveBeenCalledOnce();
 });
+
+test("choices typed with the same value are refused, with the reason", async () => {
+  const { onadd } = open();
+  await pick("Dropdown");
+  await label("Size");
+  await choices("Small", "Big");
+  await fireEvent.input(screen.getByRole("textbox", { name: "Stored value Row 2" }), { target: { value: "small" } });
+  await add();
+  expect(onadd).not.toHaveBeenCalled();
+  expect(screen.getByText("Add at least one choice, and give each choice a value of its own")).toBeTruthy();
+});
+
+test("a virtual reading code takes its language", async () => {
+  const snippets: Schema = { slug: "snippets", fields: [{ name: "body", type: "code", language: "rust" }] };
+  const notes: Schema = { slug: "notes", fields: [{ name: "snippet", type: "relationship", relationTo: "snippets" }] };
+  const { onadd } = open({ schema: notes, world: [entry(notes), entry(snippets)] });
+  await pick(/^Value from linked content/);
+  await label("Code");
+  await add();
+  expect(onadd.mock.calls[0][0]).toEqual({ name: "code", type: "code", label: "Code", language: "rust", virtual: "snippet.body" });
+});

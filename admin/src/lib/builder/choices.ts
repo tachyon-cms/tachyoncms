@@ -20,6 +20,13 @@ export function valueFrom(label: string, taken: string[]): string {
   for (let n = 2; ; n++) if (!taken.includes(`${base}_${n}`)) return `${base}_${n}`;
 }
 
+/** Whether `value` is what `label` derives to, numbered or not: a value nobody typed. */
+export function derivedFrom(label: string, value: string): boolean {
+  const base = valueFrom(label, []);
+  const stem = base === "choice_1" ? "choice" : base;
+  return value === base || new RegExp(`^${stem}_\\d+$`).test(value);
+}
+
 /** The rows a stored `options` list reads as: a bare value is its own label. */
 export const choicesOf = (options: unknown): Choice[] =>
   (Array.isArray(options) ? options : []).map((o) =>

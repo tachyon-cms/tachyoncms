@@ -2,6 +2,7 @@
   import "#lib/builder/text.ts";
   import { t } from "#lib/i18n/t.ts";
   import { labelOf } from "#lib/schema/labels.ts";
+  import { topLevel } from "#lib/schema/title.ts";
   import type { Field } from "#lib/session.svelte.ts";
   import { indexable } from "../checks.ts";
   import { builder } from "../context.ts";
@@ -45,10 +46,11 @@
     loseIndex();
   }
 
-  // The filter is over the fields every target has, as the server checks it against each.
+  // The filter is over the fields every target has, as the server checks it against each,
+  // through rows and other layout.
   const filterFields = $derived(
     schemas.every((s) => !!s)
-      ? (schemas[0]?.fields ?? []).filter((f) => schemas.every((s) => s!.fields.some((g) => g.name === f.name && g.type === f.type)))
+      ? topLevel(schemas[0]?.fields ?? []).filter((f) => schemas.every((s) => topLevel(s!.fields).some((g) => g.name === f.name && g.type === f.type)))
       : [],
   );
   const filterTargets = $derived(schemas.every((s) => !!s) && schemas.length ? { ...schemas[0]!, fields: filterFields } : undefined);
@@ -80,7 +82,7 @@
   <label class="line">
     <span>{t("builder.settings.maxDepth")}</span>
     <select value={String(field.maxDepth ?? "")} onchange={(e) => draft.set(field, "maxDepth", e.currentTarget.value === "" ? undefined : Number(e.currentTarget.value))}>
-      <option value=""></option>
+      <option value="">{t("builder.settings.unset")}</option>
       {#each [0, 1, 2, 3, 4, 5] as n (n)}<option value={String(n)}>{n}</option>{/each}
     </select>
   </label>
@@ -91,7 +93,7 @@
         value={field.displayPreview === undefined ? "" : String(field.displayPreview)}
         onchange={(e) => draft.set(field, "displayPreview", PREVIEW[e.currentTarget.value as keyof typeof PREVIEW])}
       >
-        <option value=""></option>
+        <option value="">{t("builder.settings.unset")}</option>
         <option value="true">{t("list.yes")}</option>
         <option value="false">{t("list.no")}</option>
       </select>

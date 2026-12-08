@@ -5,13 +5,14 @@
   import type { LinkCache } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
   import Filter from "#lib/list/Filter.svelte";
-  import { filterableFields, fromWhere, toWhere } from "#lib/list/filters.ts";
+  import { filterableFields, forServer, fromServer, fromWhere, toWhere } from "#lib/list/filters.ts";
   import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
   import type { Draft } from "../draft.svelte.ts";
 
   // "Only offer items that match…" and "Only items that match…" (D8): step 1's filter builder
   // over `target`'s fields, ANDed, writing `field[key]`. A stored filter it can't show (an OR
-  // group, a field it doesn't offer) is kept as is, with [Remove].
+  // group, a field it doesn't offer) is kept as is, with [Remove]. Dates are written as the
+  // list page sends them (`forServer`), and read back as picked.
   let { draft, field, key, label, target, schemas }: { draft: Draft; field: Field; key: string; label: string; target: Schema | undefined; schemas: SchemaEntry[] } =
     $props();
   const uid = $props.id();
@@ -31,7 +32,7 @@
         <button type="button" aria-describedby="{uid}-custom" onclick={() => draft.set(field, key, undefined)}>{t("builder.settings.filterRemove")}</button>
       </p>
     {:else}
-      <Filter {fields} rows={read.rows} {links} {schemas} onapply={async (rows) => draft.set(field, key, toWhere(rows))} />
+      <Filter {fields} rows={fromServer(read.rows, fields)} {links} {schemas} onapply={async (rows) => draft.set(field, key, toWhere(forServer(rows, fields)))} />
     {/if}
   </div>
 {/if}

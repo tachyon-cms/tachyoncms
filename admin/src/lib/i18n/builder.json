@@ -52,6 +52,7 @@
   "builder.check.nesting": "Reusable blocks can sit 8 deep at most, and can't hold each other in a loop",
   "builder.check.relationTarget": "Link only to content types that exist and are collections",
   "builder.check.uploadTarget": "Link uploads only to collections that hold files",
+  "builder.check.filterTarget": "Filter only on fields that every content type it links to has",
   "builder.check.joinTarget": "Pick a collection with a relationship field that links here",
   "builder.check.virtualTarget": "Read a stored field of the same type from the linked content type",
   "builder.check.uploadReferrers": "Keep files on: upload fields in other content types point here. Change those first",
@@ -219,5 +220,6 @@
   "builder.settings.sortBy": "Sort by",
   "builder.settings.ascending": "Ascending",
   "builder.settings.descending": "Descending",
-  "builder.settings.virtual": "Value from linked content"
+  "builder.settings.virtual": "Value from linked content",
+  "builder.settings.unset": "Default"
 }

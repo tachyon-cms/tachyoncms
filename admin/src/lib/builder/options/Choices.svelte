@@ -4,17 +4,21 @@
   import { canonicalJson } from "#lib/form/canonical.ts";
   import { t } from "#lib/i18n/t.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
-  import { choicesOf, storedOptions, valueFrom } from "../choices.ts";
+  import { choicesOf, derivedFrom, storedOptions, valueFrom } from "../choices.ts";
 
   // A select's or radio's choices (D8): a row each, Label and Stored value, the value derived
-  // from the label until it's edited. A stored choice's value counts as edited, so relabelling
-  // never moves what documents hold. Rows with nothing typed aren't stored.
+  // from the label until it's edited. A value the stored field has, or one typed by hand, counts
+  // as edited, so relabelling never moves what documents hold. Rows with nothing typed aren't
+  // stored.
   let {
     options,
+    stored,
     onchange,
     errorId,
   }: {
     options: unknown;
+    /** The stored field's options, when it has a stored counterpart. */
+    stored?: unknown;
     onchange: (next: (string | { label: string; value: string })[]) => void;
     /** The id of an error shown for the choices, which every input is described by. */
     errorId?: string;
@@ -23,7 +27,10 @@
 
   type Row = { key: number; label: string; value: string; edited: boolean };
   let next = 0;
-  const load = (o: unknown): Row[] => choicesOf(o).map((c) => ({ key: next++, ...c, edited: true }));
+  const load = (o: unknown): Row[] => {
+    const kept = new Set(choicesOf(stored).map((c) => c.value));
+    return choicesOf(o).map((c) => ({ key: next++, ...c, edited: kept.has(c.value) || !derivedFrom(c.label, c.value) }));
+  };
   const blank = (): Row => ({ key: next++, label: "", value: "", edited: false });
   // None yet (Add field's), one empty row to type in.
   let rows = $state<Row[]>(untrack(() => (Array.isArray(options) && options.length ? load(options) : [blank()])));
@@ -41,17 +48,16 @@
     });
   });
 
-  /** Derives every value not edited, in order, past the ones already taken. */
-  function derive() {
-    const taken = rows.filter((r) => r.edited).map((r) => r.value);
-    for (const r of rows)
-      if (!r.edited) {
-        r.value = r.label.trim() ? valueFrom(r.label, taken) : "";
-        if (r.value) taken.push(r.value);
-      }
+  function emit() {
     const o = out();
     sent = canonicalJson(o);
     onchange(o);
+  }
+  /** A label typed: its value follows, past the other rows' values, until the value's edited. */
+  function relabel(r: Row, label: string) {
+    r.label = label;
+    if (!r.edited) r.value = label.trim() ? valueFrom(label, rows.filter((x) => x !== r).map((x) => x.value)) : "";
+    emit();
   }
 
   const nameOf = (r: Row, i: number) => r.label.trim() || t("rows.row", { n: i + 1 });
@@ -62,14 +68,14 @@
   function move(i: number, by: number) {
     const [r] = rows.splice(i, 1);
     rows.splice(i + by, 0, r);
-    derive();
+    emit();
     // Focus follows the row; at an end, where its button turns off, to the other one.
     const end = by < 0 ? i + by === 0 : i + by === rows.length - 1;
     void focus(`#${uid}-${r.key}-${(by < 0) !== end ? "up" : "down"}`);
   }
   function remove(i: number) {
     rows.splice(i, 1);
-    derive();
+    emit();
     const near = rows[Math.min(i, rows.length - 1)];
     void focus(near ? `#${uid}-${near.key}-label` : `#${uid}-add`);
   }
@@ -96,10 +102,7 @@
             aria-invalid={errorId ? "true" : undefined}
             aria-describedby={errorId}
             value={r.label}
-            oninput={(e) => {
-              r.label = e.currentTarget.value;
-              derive();
-            }}
+            oninput={(e) => relabel(r, e.currentTarget.value)}
           />
         </span>
         <span class="cell">
@@ -113,8 +116,8 @@
             value={r.value}
             oninput={(e) => {
               r.value = e.currentTarget.value;
-              r.edited = r.value !== "";
-              derive();
+              r.edited = true;
+              emit();
             }}
           />
         </span>

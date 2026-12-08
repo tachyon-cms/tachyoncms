@@ -315,7 +315,7 @@
           },
           {
             "label": "Large",
-            "value": "Large"
+            "value": "big"
           },
           {
             "label": "Extra large",
@@ -389,11 +389,31 @@
         "name": "cover",
         "type": "upload",
         "label": "Cover",
-        "relationTo": "media",
-        "unique": true,
-        "filterable": true,
+        "relationTo": [
+          "media",
+          "files"
+        ],
         "displayPreview": false,
         "maxDepth": 1,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        },
+        "required": true,
+        "hasMany": true,
+        "minRows": 1,
+        "maxRows": 2
+      },
+      {
+        "name": "owner",
+        "type": "relationship",
+        "label": "Owner",
+        "relationTo": "authors",
+        "unique": true,
+        "filterable": true,
         "admin": {
           "description": "Shown under it",
           "width": "50%",
@@ -407,8 +427,8 @@
         "name": "comments",
         "type": "join",
         "label": "Comments",
-        "collection": "comments",
-        "on": "post",
+        "collection": "reviews",
+        "on": "parent",
         "defaultLimit": 10,
         "defaultSort": "-rating",
         "where": {
@@ -429,10 +449,10 @@
         }
       },
       {
-        "name": "coverAlt",
-        "type": "text",
-        "label": "Cover alt",
-        "virtual": "cover.caption",
+        "name": "byline",
+        "type": "number",
+        "label": "Byline",
+        "virtual": "owner.rank",
         "admin": {
           "description": "Shown under it",
           "width": "50%",
@@ -450,6 +470,14 @@
         {
           "name": "name",
           "type": "text"
+        },
+        {
+          "name": "bio",
+          "type": "text"
+        },
+        {
+          "name": "rank",
+          "type": "number"
         }
       ]
     },
@@ -457,8 +485,13 @@
       "slug": "editors",
       "fields": [
         {
-          "name": "name",
-          "type": "text"
+          "type": "row",
+          "fields": [
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
         }
       ]
     },
@@ -481,6 +514,21 @@
             "warm",
             "cool"
           ]
+        },
+        {
+          "name": "snippet",
+          "type": "code",
+          "language": "css"
+        }
+      ]
+    },
+    {
+      "slug": "files",
+      "upload": true,
+      "fields": [
+        {
+          "name": "alt",
+          "type": "text"
         }
       ]
     },
@@ -493,9 +541,33 @@
           "relationTo": "posts"
         },
         {
+          "name": "parent",
+          "type": "relationship",
+          "relationTo": "posts"
+        },
+        {
           "name": "author",
           "type": "relationship",
           "relationTo": "authors"
+        },
+        {
+          "name": "rating",
+          "type": "number"
+        }
+      ]
+    },
+    {
+      "slug": "reviews",
+      "fields": [
+        {
+          "name": "post",
+          "type": "relationship",
+          "relationTo": "posts"
+        },
+        {
+          "name": "parent",
+          "type": "relationship",
+          "relationTo": "posts"
         },
         {
           "name": "rating",

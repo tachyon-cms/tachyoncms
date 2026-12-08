@@ -63,7 +63,7 @@
   <fieldset class="sort">
     <legend id="{uid}-sort">{t("builder.settings.sortBy")}</legend>
     <select aria-labelledby="{uid}-sort" value={by} onchange={(e) => writeSort(e.currentTarget.value, desc)}>
-      <option value=""></option>
+      <option value="">{t("builder.settings.unset")}</option>
       {#if by && !sortable.some((f) => f.name === by)}<option value={by}>{by}</option>{/if}
       {#each sortable as f (f.name)}<option value={f.name}>{fieldLabel(f)}</option>{/each}
     </select>

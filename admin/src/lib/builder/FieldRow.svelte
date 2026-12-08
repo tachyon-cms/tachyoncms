@@ -156,7 +156,7 @@
        draws it under the row. -->
   <div class="body" id="{uid}-body" hidden={!open}>
     {#if open}
-      <FieldSettings {draft} {field} {list} />
+      <FieldSettings {draft} {field} {list} errorsId={errors.length ? `${uid}-errors` : undefined} />
     {/if}
   </div>
   <span class="meta" aria-hidden="true">
