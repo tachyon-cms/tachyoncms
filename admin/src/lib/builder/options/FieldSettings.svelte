@@ -24,6 +24,7 @@
   import RichTextOptions from "./RichTextOptions.svelte";
   import Rules, { hasRules } from "./Rules.svelte";
   import TabsOptions from "./TabsOptions.svelte";
+  import { accountName } from "../types.ts";
   import { storedOf } from "./write.ts";
 
   // A field's settings (D8): the same sections in the same order for every kind, each left out
@@ -62,9 +63,9 @@
 {#each sections as s (s.id)}
   <div class="section">
     <h2 id="{uid}-{s.id}">{s.title}</h2>
-    <div class="controls">
+    <div>
       {#if s.id === "basics"}
-        <Basics {draft} {field} />
+        <Basics {draft} {field} fixedType={accountName(draft.schema, list, field)} />
         {#if choices}
           <!-- A select retyped to radio (or back) keeps its stored values. -->
           <Choices
@@ -95,30 +96,78 @@
 {/each}
 
 <style>
-  /* As the Settings tab lays out (D9): the section's name on the left, its controls beside it. */
-  .section {
+  /* As the Settings tab lays out (D9), which uses these too: the section's name on the left,
+     its controls beside it. */
+  :global(.section) {
     display: grid;
     grid-template-columns: 9rem minmax(0, 1fr);
     gap: 0.5rem 1.5rem;
     padding: 0.875rem 0;
   }
-  .section + .section {
+  :global(.section + .section) {
     border-top: 1px solid var(--c-line);
   }
-  h2 {
+  :global(.section > h2) {
     margin: 0;
     padding-top: 0.125rem;
     color: var(--c-muted);
     font-size: 0.875rem;
     font-weight: 600;
   }
-  .controls {
+  :global(.section > div) {
     display: grid;
     gap: 0.75rem;
     min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  :global(.section label) {
+    margin: 0;
+  }
+  :global(.section label > :is(input, select)) {
+    display: block;
+    max-width: 32rem;
+  }
+  /* The Settings tab's: a sentence with controls in it ("Keep the last [100] versions…"), and
+     a checklist of fields. */
+  :global(.sentence) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.5rem;
+    align-items: center;
+  }
+  :global(.sentence label) {
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+    font-weight: 400;
+  }
+  :global(.sentence input),
+  :global(.sentence select) {
+    width: auto;
+    max-width: 100%;
+  }
+  :global(.sentence input[type="checkbox"]) {
+    width: 1.125rem;
+    height: 1.125rem;
+    margin: 0;
+  }
+  :global(.sentence.sub) {
+    padding-left: 1.625rem;
+  }
+  :global(ul.checks) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1.25rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  :global(ul.checks li) {
+    display: flex;
+    align-items: center;
   }
   @media (width < 600px) {
-    .section {
+    :global(.section) {
       grid-template-columns: minmax(0, 1fr);
     }
   }

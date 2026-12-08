@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ApiError } from "#lib/api/errors.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
 import Builder from "./Builder.svelte";
@@ -11,6 +11,10 @@ const { request } = await import("#lib/api/client.ts");
 const { beforeNavigate } = await import("$app/navigation");
 type BeforeNavigate = Parameters<Parameters<typeof beforeNavigate>[0]>[0];
 
+// jsdom has none; the editor view calls it on a row's selection.
+beforeEach(() => {
+  Element.prototype.scrollIntoView = vi.fn();
+});
 afterEach(() => {
   cleanup();
   vi.mocked(request).mockReset();

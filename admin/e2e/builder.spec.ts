@@ -394,4 +394,53 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await tabs.getByRole("button", { name: "Add tab" }).click();
     await expect(tabs.getByRole("group", { name: "Tab 2" }).getByRole("textbox", { name: "Label" })).toBeFocused();
   });
+
+  test("the Settings tab writes the type's own options, and the editor view follows them", async ({ page, admin }) => {
+    const slug = await made(admin, [
+      { name: "title", type: "text", label: "Title" },
+      { name: "slug", type: "slug", label: "Slug", from: "title" },
+    ]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=settings`);
+    const settings = page.getByRole("region", { name: "Settings" });
+    await expect(settings.getByRole("heading", { name: "Names", level: 2 })).toBeVisible();
+    await expect(settings.getByText(`Slug: ${slug} (fixed)`)).toBeVisible();
+    await expect(settings.getByRole("checkbox", { name: "Hide from the sidebar" })).toBeChecked();
+    await atTop(page);
+    await expectAccessible(page);
+
+    await settings.getByRole("textbox", { name: "Singular" }).fill("Memo");
+    await settings.getByRole("checkbox", { name: "Drafts: save work before it's published" }).check();
+    await settings.getByRole("checkbox", { name: /^Save drafts automatically every/ }).check();
+    await settings.getByRole("textbox", { name: /^Save drafts automatically every/ }).fill("3");
+    // The permalink is checked as it's typed, and the picker puts a field where the cursor is.
+    const permalink = settings.getByRole("textbox", { name: "Permalink" });
+    await permalink.fill("memos/");
+    await expect(permalink).toHaveAttribute("aria-invalid", "true");
+    await permalink.fill("/memos/");
+    await settings.getByRole("combobox", { name: "Insert" }).selectOption({ label: "Slug" });
+    await expect(permalink).toHaveValue("/memos/{slug}");
+    await expect(permalink).toBeFocused();
+    await expect(permalink).not.toHaveAttribute("aria-invalid", "true");
+    // Columns move by their buttons, and focus stays on the one pressed.
+    const columns = settings.getByRole("group", { name: "Columns" });
+    await columns.getByRole("checkbox", { name: "Title" }).check();
+    await columns.getByRole("checkbox", { name: "Updated" }).check();
+    await columns.getByRole("button", { name: "Move Updated up" }).click();
+    await expect(columns.getByRole("button", { name: "Move Updated down" })).toBeFocused();
+    await atTop(page);
+    await expectAccessible(page);
+
+    // Back on Fields, the editor view draws what the settings say.
+    const tabs = page.getByRole("navigation", { name: "Edit fields" });
+    await tabs.getByRole("link", { name: "Fields" }).click();
+    const view = page.getByRole("region", { name: "Editor view: how writers see Notes" });
+    await expect(view.getByRole("heading", { name: "Add new memo" })).toBeVisible();
+    await expect(view.getByRole("group", { name: "sample only" }).getByRole("button", { name: "Save draft" })).toBeDisabled();
+    await expect(view.getByText("Permalink:")).toBeVisible();
+    // And the draft kept them through the switch.
+    await tabs.getByRole("link", { name: "Settings" }).click();
+    await expect(settings.getByRole("textbox", { name: "Permalink" })).toHaveValue("/memos/{slug}");
+    await expect(settings.getByRole("textbox", { name: /^Save drafts automatically every/ })).toHaveValue("3");
+  });
 });

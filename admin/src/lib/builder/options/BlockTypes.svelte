@@ -173,15 +173,6 @@
   .plain {
     display: grid;
     gap: 0.5rem;
-    min-width: 0;
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-  legend {
-    padding: 0;
-    margin-bottom: 0.375rem;
-    font-weight: 600;
   }
   /* Each type reads as one item of the list: a rule on its left, as nested field lists have. */
   .type {

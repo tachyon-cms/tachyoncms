@@ -4,6 +4,9 @@ import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import { ACCOUNT_KEYS, BLOCK_ROW_KEYS, RESERVED_FIELD_NAMES, builtInNames } from "./checks.ts";
 import { inBlockRow, levelOf } from "./moves.ts";
 
+/** A label inside a sentence: "Add new post", but "Add new FAQ". */
+export const inSentence = (label: string): string => (/^.[a-z]/.test(label) ? label.charAt(0).toLowerCase() + label.slice(1) : label);
+
 /** What a tab goes by in its settings and the field list: its label, its name, else its place. */
 export const tabTitle = (tab: { label?: string; name?: string }, i: number): string => tab.label || tab.name || t("builder.settings.tabN", { n: i + 1 });
 
@@ -112,6 +115,9 @@ export function offered(place: Place, world: SchemaEntry[]): { choice: TypeChoic
     choice.id === "upload" && !linkable.some((e) => holdsFiles(e.schema)) ? { choice, reason: t("builder.add.noFiles") } : { choice },
   );
 }
+
+/** Users' `name`, which setup and sign-in fill: it can't be removed or retyped (D9). */
+export const accountName = (schema: Schema, list: Field[], f: Field): boolean => schema.slug === "users" && f.name === "name" && levelOf(schema, list) === "";
 
 /** The names the server keeps for itself at `list`'s level (pass them to `apiName` with the
  * siblings' names). */

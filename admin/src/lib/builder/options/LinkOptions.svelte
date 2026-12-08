@@ -102,13 +102,14 @@
 {/if}
 
 <style>
-  .plain {
+  /* Every settings form's unboxed fieldset. */
+  :global(fieldset.plain) {
     min-width: 0;
     margin: 0;
     padding: 0;
     border: 0;
   }
-  legend {
+  :global(.plain > legend) {
     padding: 0;
     margin-bottom: 0.375rem;
     font-weight: 600;

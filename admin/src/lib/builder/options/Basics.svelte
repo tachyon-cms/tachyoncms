@@ -13,7 +13,8 @@
 
   // Basics (D8): Label, the name in the API with its [Change] (D13), Required, Help text,
   // Placeholder, Change type, and the few settings a scalar kind has besides its rules.
-  let { draft, field }: { draft: Draft; field: Field } = $props();
+  // `fixedType`: users' name, which keeps its kind (D9).
+  let { draft, field, fixedType = false }: { draft: Draft; field: Field; fixedType?: boolean } = $props();
   const b = builder();
   const uid = $props.id();
   const hasLabel = $derived(field.type !== "row" && field.type !== "tabs");
@@ -122,7 +123,7 @@
     </select>
   </label>
 {/if}
-{#if holdsValue}
+{#if holdsValue && !fixedType}
   {#if kinds.length}
     <label class="line">
       <span>{t("builder.settings.changeType")}</span>

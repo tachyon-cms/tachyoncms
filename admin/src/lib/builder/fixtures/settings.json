@@ -1,8 +1,49 @@
 {
-  "_": "Every scalar kind, then the choice and link kinds, then the containers, with each setting its settings form writes, set away from its default (options.svelte.test.ts, options/links.svelte.test.ts and options/containers.svelte.test.ts edit each field to this; admin_fixtures.rs runs the server's save checks on it, with the others it links to, and compares it with the stored form, hence 0.0 and 100.0).",
+  "_": "The content type's own settings (settings/settings.svelte.test.ts), then every scalar kind, then the choice and link kinds, then the containers, with each setting its settings form writes, set away from its default (options.svelte.test.ts, options/links.svelte.test.ts and options/containers.svelte.test.ts edit each field to this; admin_fixtures.rs runs the server's save checks on it, with the others it links to, and compares it with the stored form, hence 0.0 and 100.0).",
   "schema": {
     "slug": "posts",
     "kind": "collection",
+    "labels": {
+      "singular": "Article",
+      "plural": "Articles"
+    },
+    "defaultPopulate": {
+      "title": true,
+      "slug": true
+    },
+    "url": "/blog/{slug}",
+    "versions": {
+      "drafts": {
+        "autosave": {
+          "interval": 2000
+        }
+      },
+      "maxVersions": 20
+    },
+    "folders": true,
+    "admin": {
+      "useAsTitle": "headline",
+      "defaultColumns": [
+        "headline",
+        "status"
+      ],
+      "listSearchableFields": [
+        "headline",
+        "summary"
+      ],
+      "group": "Content",
+      "description": "Articles on the blog.",
+      "hidden": true,
+      "hideAPIURL": true,
+      "pagination": {
+        "defaultLimit": 25,
+        "limits": [
+          10,
+          25,
+          50
+        ]
+      }
+    },
     "fields": [
       {
         "name": "title",

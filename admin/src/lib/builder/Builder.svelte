@@ -37,6 +37,11 @@
   // Not {#await}: that would add the await block to the runtime every route, sign-in too, loads.
   let EditorView = $state<typeof import("./EditorView.svelte").default>();
   void import("./EditorView.svelte").then((m) => (EditorView = m.default));
+  // The Settings tab too, off the builder's own code, once it's asked for.
+  let SettingsTab = $state<typeof import("./settings/SettingsTab.svelte").default>();
+  $effect(() => {
+    if (tab === "settings" && !SettingsTab) void import("./settings/SettingsTab.svelte").then((m) => (SettingsTab = m.default));
+  });
   const name = $derived.by(() => {
     if (!draft) return "";
     const { singular, plural } = labelOf(draft.schema);
@@ -174,19 +179,18 @@
     return () => mid.removeEventListener("change", leave);
   });
 
-  /** "Edit field" in the editor view: its row, opened and focused, on the Fields tab. */
+  /** "Edit field" in the editor view, or a field's error from the Settings tab: its row, opened
+   * and focused, on the Fields tab. */
   async function pick(f: Field) {
     selected = f;
     // Focus stays put through the move, rather than resetting to the page, till the row takes it.
-    if (tab === "view" && slug) await goto(builderHref(slug, { tab: "fields" }), { reset: false });
+    if (tab !== "fields" && slug) await goto(builderHref(slug, { tab: "fields" }), { reset: false });
     void focus(f, "toggle");
   }
 
   function reveal(target: string) {
     const f = byKey.get(Number(target.replace("row-", "")));
-    if (!f) return;
-    selected = f;
-    void focus(f, "toggle");
+    if (f) void pick(f);
   }
 
   // Leaving with changes asks first (D3), as an entry's editor does.
@@ -257,18 +261,23 @@
           >{t("builder.review")}</button
         >
       </div>
-      <!-- shortcut: step 17 fills Settings. -->
       <section
         aria-label={tab === "settings" ? t("builder.tab.settings") : tab === "view" ? t("builder.tab.view") : t("builder.tab.fields")}
         class:split={tab !== "settings"}
         class:viewing={tab === "view"}
         bind:this={root}
       >
-        {#if tab !== "settings" && loaded}
+        {#snippet errorSummary()}
+          {#if summary.length}
+            <div id="builder-errors" class="summary"><ErrorSummary items={summary} onreveal={reveal} /></div>
+          {/if}
+        {/snippet}
+        {#if tab === "settings" && loaded}
+          {@render errorSummary()}
+          {#if SettingsTab}<SettingsTab {draft} world={loaded.world} />{/if}
+        {:else if loaded}
           <div class="list">
-            {#if summary.length}
-              <div id="builder-errors" class="summary"><ErrorSummary items={summary} onreveal={reveal} /></div>
-            {/if}
+            {@render errorSummary()}
             <FieldList {draft} list={draft.schema.fields} label={name} depth={0} {selected} onselect={(f) => (selected = f)} />
             <Removed {draft} />
           </div>

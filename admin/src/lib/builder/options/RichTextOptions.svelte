@@ -128,17 +128,6 @@
 {/if}
 
 <style>
-  .plain {
-    min-width: 0;
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-  legend {
-    padding: 0;
-    margin-bottom: 0.375rem;
-    font-weight: 600;
-  }
   .tools {
     display: flex;
     flex-wrap: wrap;

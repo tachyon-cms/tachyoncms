@@ -12,7 +12,7 @@
   import MoveTo from "./MoveTo.svelte";
   import FieldSettings from "./options/FieldSettings.svelte";
   import { containerOf, moveField, nameOf, namesAtLevel, stepDown, stepUp, targets, type Target } from "./moves.ts";
-  import { reservedAt, tabTitle, typeName } from "./types.ts";
+  import { accountName, reservedAt, tabTitle, typeName } from "./types.ts";
 
   type Obj = Record<string, unknown>;
 
@@ -214,7 +214,8 @@
             }}>{t("builder.moveTo")}</button
           >
         </li>
-        <li><button type="button" class="danger" onclick={remove}>{t("builder.delete")}</button></li>
+        <!-- Users' name stays: setup and sign-in fill it (D9). -->
+        {#if !accountName(draft.schema, list, field)}<li><button type="button" class="danger" onclick={remove}>{t("builder.delete")}</button></li>{/if}
       </ul>
     </div>
   </div>

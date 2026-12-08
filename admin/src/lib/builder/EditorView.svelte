@@ -18,6 +18,7 @@
   import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
   import { carry } from "./carry.ts";
   import type { Draft } from "./draft.svelte.ts";
+  import { inSentence } from "./types.ts";
 
   // The editor view (D10): the real edit form, drawn from the draft, so the builder shows what a
   // writer will see. Reads are real; nothing typed here is ever sent.
@@ -50,8 +51,7 @@
   const kind = $derived(draft.schema.kind ?? "collection");
   const label = $derived(labelOf(draft.schema));
   const name = $derived(kind === "collection" ? label.plural : label.singular);
-  // In a sentence: "Add new post", but "Add new FAQ".
-  const inline = $derived(/^.[a-z]/.test(label.singular) ? label.singular.charAt(0).toLowerCase() + label.singular.slice(1) : label.singular);
+  const inline = $derived(inSentence(label.singular));
 
   /** Pairs each object in `copy` with the one at the same place in `live`. */
   function pair(copy: unknown, live: unknown, out: WeakMap<object, Field>) {
