@@ -13,6 +13,9 @@ SELECT setval('schema_version_seq', coalesce(max(schema_version), 0)) FROM colle
 
 CREATE FUNCTION collections_version_mark() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+    -- Read-then-set is only safe with one writer at a time: R42's lock, which schema saves
+    -- already hold (re-entrant), is taken here too so no caller can skip it.
+    PERFORM pg_advisory_xact_lock(7311002);
     PERFORM setval('schema_version_seq',
                    greatest((SELECT last_value FROM schema_version_seq), OLD.schema_version));
     RETURN OLD;
@@ -24,6 +27,8 @@ CREATE TRIGGER collections_version_mark AFTER DELETE ON collections
 
 CREATE FUNCTION collections_version_start() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+    -- As above: the mark mustn't move between this read and the insert's commit.
+    PERFORM pg_advisory_xact_lock(7311002);
     NEW.schema_version := greatest(NEW.schema_version,
                                    (SELECT last_value FROM schema_version_seq) + 1);
     RETURN NEW;
