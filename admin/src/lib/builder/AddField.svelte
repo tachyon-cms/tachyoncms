@@ -1,6 +1,7 @@
 <script lang="ts">
   import "./text.ts";
   import { tick } from "svelte";
+  import { on } from "svelte/events";
   import { t } from "#lib/i18n/t.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
@@ -183,10 +184,14 @@
   }
 
   let details: HTMLElement;
-  /** A type picked with the pointer: show the form that came up below. Arrow keys (a click of
-   * detail 0) leave the dialog where it is. */
-  function shown(e: MouseEvent) {
-    if (e.detail > 0) details.scrollIntoView({ block: "nearest" });
+  // Set by a pointer on a card, so its click shows the form below. Arrow keys click too, and
+  // leave the dialog where it is; Safari's clicks don't say which is which (`detail` is 0).
+  let pointed = false;
+  // Attached rather than an `onpointerdown` prop: the card isn't a control, its radio is.
+  const onPointer = (el: HTMLElement) => on(el, "pointerdown", () => (pointed = true));
+  function shown() {
+    if (pointed) details.scrollIntoView({ block: "nearest" });
+    pointed = false;
   }
 
   async function change() {
@@ -213,7 +218,7 @@
             <legend>{familyName(fam)}</legend>
             <div class="types">
               {#each here as { choice: c, reason } (c.id)}
-                <div class="type" class:off={!!reason}>
+                <div class="type" class:off={!!reason} {@attach onPointer}>
                   <input
                     type="radio"
                     id="{uid}-t-{c.id}"

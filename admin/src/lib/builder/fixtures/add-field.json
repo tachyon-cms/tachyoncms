@@ -1,5 +1,5 @@
 {
-  "_": "Every type Add field offers, as it writes them, in one collection the server takes (AddField.svelte.test.ts writes each field; admin_fixtures.rs checks the schema).",
+  "_": "Every type Add field offers, as it writes them, then Flexible content from a shared block, in one collection the server takes (AddField.svelte.test.ts writes each field; admin_fixtures.rs runs the server's save checks on it).",
   "schema": {
     "slug": "posts",
     "fields": [
@@ -161,6 +161,16 @@
         "type": "textarea",
         "label": "Author bio",
         "virtual": "author.bio"
+      },
+      {
+        "name": "sections",
+        "type": "blocks",
+        "label": "Sections",
+        "blocks": [
+          {
+            "blockRef": "cta"
+          }
+        ]
       }
     ]
   },

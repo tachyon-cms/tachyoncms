@@ -40,3 +40,16 @@ test("the builder's text is kept apart from the rest, so sign-in doesn't load it
   expect(Object.keys(builder).filter((key) => !key.startsWith("builder."))).toEqual([]);
   expect(Object.keys(builder).filter((key) => key in en)).toEqual([]);
 });
+
+test("every file using the builder's text loads it first", () => {
+  const src = fileURLToPath(new URL("../../", import.meta.url));
+  const late: string[] = [];
+  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
+    if (!/\.(ts|svelte)$/.test(file) || /\.test\.ts$/.test(file)) continue;
+    const text = readFileSync(src + file, "utf8");
+    if (!/\bt\(\s*["'`]builder\./.test(text)) continue;
+    const first = /^\s*import\s+[^;]*?["']([^"']+)["']/m.exec(text.replace(/^[\s\S]*?<script[^>]*>/, ""))?.[1];
+    if (first !== "./text.ts" && first !== "#lib/builder/text.ts") late.push(file);
+  }
+  expect(late).toEqual([]);
+});

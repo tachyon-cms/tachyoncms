@@ -79,7 +79,7 @@ test("join and virtual are off, with the reason, when there's nothing to pick", 
   const linked: Schema = { slug: "notes", fields: [{ name: "tag", type: "relationship", relationTo: "tags" }] };
   const { onadd } = open({ schema: linked, world: [entry(linked), entry(bare)] });
   await pick(/^Value from linked content/);
-  expect(screen.getByText("Tags has no field this can show.")).toBeTruthy();
+  expect(screen.getByText("There's nothing in Tags this can show.")).toBeTruthy();
   expect(screen.queryByRole("combobox", { name: "Field to show" })).toBeNull();
   await label("Tag name");
   await add();
@@ -160,6 +160,16 @@ test("Add field writes each type as the fixture has it, and together they pass t
     written.push(onadd.mock.calls[0][0]);
     cleanup();
   }
+  // Flexible content can start from a shared block too.
+  const { onadd } = open();
+  await pick(/^Flexible content/);
+  await label("Sections");
+  await fireEvent.click(screen.getByRole("radio", { name: "Use a shared block" }));
+  await fireEvent.change(screen.getByRole("combobox", { name: "Shared block" }), { target: { value: "cta" } });
+  await add();
+  expect(onadd.mock.calls[0][0]).toEqual(fixture.schema.fields[2 + TYPES.length]);
+  written.push(onadd.mock.calls[0][0]);
+  cleanup();
   const schema = { ...posts, fields: [...posts.fields, ...written] };
   expect(schema).toEqual(fixture.schema);
   expect(checkSchema(schema, world)).toEqual([]);
@@ -257,7 +267,10 @@ test("Change edits the name, and a bad or taken one is refused", async () => {
 test("picking a type with the pointer brings its form into view", async () => {
   open();
   const scroll = vi.mocked(Element.prototype.scrollIntoView);
-  await fireEvent.click(screen.getByRole("radio", { name: "Dropdown" }), { detail: 1 });
+  // Safari gives a click on a radio `detail` 0, so the pointer is known from pointerdown.
+  const dropdown = screen.getByRole("radio", { name: "Dropdown" });
+  await fireEvent.pointerDown(dropdown.closest(".type")!);
+  await fireEvent.click(dropdown, { detail: 0 });
   expect(scroll).toHaveBeenCalledOnce();
   expect(scroll.mock.contexts[0]).toBe(screen.getByRole("textbox", { name: "Label" }).closest(".details"));
   // Arrow keys move through the types without the dialog jumping away from them.
