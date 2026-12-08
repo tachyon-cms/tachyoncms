@@ -3,7 +3,7 @@
   import { request } from "#lib/api/client.ts";
   import { ApiError } from "#lib/api/errors.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { builderHref } from "#lib/nav.ts";
+  import { builderHref, typesHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { errorText, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
@@ -28,17 +28,13 @@
 
   // Fresh, not the page-load copy (D3): another Admin may have saved since.
   $effect(() => {
-    if (!slug) {
-      loaded = { draft: createDraft(null, { slug: "", kind, fields: [] }), world: [] };
-      return;
-    }
     const stop = new AbortController();
-    const at = `/api/admin/collections/${encodeURIComponent(slug)}`;
+    const signal = stop.signal;
     Promise.all([
-      request<SchemaEntry>("GET", at, { signal: stop.signal }),
-      request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections", { signal: stop.signal }),
+      slug ? request<SchemaEntry>("GET", `/api/admin/collections/${encodeURIComponent(slug)}`, { signal }) : null,
+      request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections", { signal }),
     ]).then(
-      ([entry, list]) => (loaded = { draft: createDraft(entry), world: list.docs }),
+      ([entry, list]) => (loaded = { draft: entry ? createDraft(entry) : createDraft(null, { slug: "", kind, fields: [] }), world: list.docs }),
       (e) => {
         if (stop.signal.aborted) return;
         if (e instanceof ApiError && e.status === 404) missing = true;
@@ -52,6 +48,7 @@
 <main>
   {#if missing}
     <h1>{t("errors.notFound")}</h1>
+    <p><a href={typesHref()}>{t("nav.contentTypes")}</a></p>
   {:else if failed}
     <h1>{t("nav.contentTypes")}</h1>
     <Banner text={failed.text} requestId={failed.requestId} />

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import { request } from "#lib/api/client.ts";
   import { follow } from "#lib/api/jobs.ts";
   import { t } from "#lib/i18n/t.ts";
@@ -11,10 +12,22 @@
 
   const number = new Intl.NumberFormat("en");
   const clock = new Intl.DateTimeFormat("en", { timeStyle: "short" });
+  const day = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" });
+  /** When a change started: the time, with the date unless it's today. */
+  const started = (at: string) => {
+    const d = new Date(at);
+    return (d.toDateString() === new Date().toDateString() ? clock : day).format(d);
+  };
 
   let rows = $state<TypeRow[]>([]);
-  // Collections, the rows whose items are counted; the rest show a dash.
+  // The site's own collections, the rows whose items are counted; the rest show a dash.
   let counted = $state(new Set<string>());
+  // Counts that failed, shown as a dash too.
+  let uncounted = $state(new Set<string>());
+  // Jobs already followed: a reload lists a running one again, and it's followed once.
+  const followed = new SvelteSet<string>();
+  // Each load's number; an answer to an older one is dropped.
+  let run = 0;
   let failed = $state<Problem | null>(null);
   let open = $state(false);
   let menu = $state<HTMLElement>();
@@ -29,18 +42,22 @@
   ];
 
   async function load(signal: AbortSignal) {
+    const mine = ++run;
     try {
       const { docs } = await request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections", { signal });
-      if (signal.aborted || !session.access) return;
+      if (signal.aborted || mine !== run || !session.access) return;
       rows = typeRows(docs, session.access);
-      counted = new Set(docs.filter((e) => (e.schema.kind ?? "collection") === "collection").map((e) => e.schema.slug));
+      counted = new Set(docs.filter((e) => !e.builtin && (e.schema.kind ?? "collection") === "collection").map((e) => e.schema.slug));
+      uncounted = new Set();
       failed = null;
       // A finished change can alter the list, so it's read again once each running one ends.
       for (const r of rows)
-        if (r.pending)
+        if (r.pending && !followed.has(r.pending.id)) {
+          followed.add(r.pending.id);
           follow(r.pending.id, { signal })
             .catch(() => undefined)
             .then(() => (signal.aborted ? undefined : load(signal)));
+        }
       await eachLimited(
         rows.filter((r) => counted.has(r.slug)),
         8,
@@ -49,11 +66,13 @@
             query: { count: true, limit: 1, select: { id: true } },
             signal,
           }).catch(() => undefined);
+          if (mine !== run) return;
           if (answer) r.items = answer.totalDocs;
+          else uncounted = new Set([...uncounted, r.slug]);
         },
       );
     } catch (e) {
-      if (!signal.aborted) failed = errorText(e);
+      if (!signal.aborted && mine === run) failed = errorText(e);
     }
   }
 
@@ -71,13 +90,13 @@
 
 <svelte:window
   onclick={(e) => open && !menu?.contains(e.target as Node) && close(false)}
-  onkeydown={(e) => open && e.key === "Escape" && close(true)}
+  onkeydown={(e) => open && e.key === "Escape" && close(!!menu?.contains(document.activeElement))}
 />
 
 <main>
   <div class="head">
     <h1>{t("nav.contentTypes")}</h1>
-    <div class="add" bind:this={menu}>
+    <div class="add" bind:this={menu} onfocusout={(e) => open && !menu?.contains(e.relatedTarget as Node | null) && close(false)}>
       <button type="button" class="primary" aria-expanded={open} aria-controls="add-type" bind:this={toggle} onclick={() => (open = !open)}>
         {t("dashboard.addNew")}<span aria-hidden="true" class="caret">▾</span>
       </button>
@@ -94,13 +113,13 @@
   {:else}
     <Table label={t("nav.contentTypes")} {columns} {rows} key={(r) => r.slug}>
       {#snippet row(r: TypeRow)}
-        <td class="name">{r.name}</td>
+        <th scope="row" class="name"><a href={builderHref(r.slug, { tab: "fields" })}>{r.name}</a></th>
         <td>
           {r.what}
-          {#if r.pending}<span class="pending">{t("types.changing", { time: clock.format(new Date(r.pending.runAt)) })}</span>{/if}
+          {#if r.pending}<span class="pending">{t("types.changing", { time: started(r.pending.runAt) })}</span>{/if}
         </td>
         <td class="num">{number.format(r.fields)}</td>
-        <td class="num">{counted.has(r.slug) ? (r.items === null ? "" : number.format(r.items)) : "–"}</td>
+        <td class="num">{!counted.has(r.slug) || uncounted.has(r.slug) ? "–" : r.items === null ? "" : number.format(r.items)}</td>
         <td class="edit"><a href={builderHref(r.slug, { tab: "fields" })}>{t("types.editFields")}</a></td>
       {/snippet}
     </Table>
@@ -156,10 +175,22 @@
     background: var(--c-accent-soft);
     text-decoration: underline;
   }
+  /* A row header, styled as the table's own cells are (Table.svelte). */
   .name {
+    padding: 0.5rem 0.75rem;
+    border-bottom: 1px solid var(--c-line);
+    vertical-align: top;
     font-weight: 600;
+    text-align: left;
     /* Not `anywhere`: that lets a narrow table split "Articles" mid-word; the table scrolls instead. */
     overflow-wrap: break-word;
+  }
+  :global(tbody tr:last-child) .name {
+    border-bottom: 0;
+  }
+  .name a {
+    display: inline-block;
+    min-height: 1.5rem;
   }
   .pending {
     display: block;

@@ -37,3 +37,8 @@ test("with it, the route renders and the refusal doesn't", () => {
   render(Gate, { Page: List });
   expect(screen.queryByText("You don't have permission to change content types.")).toBeNull();
 });
+
+test("nothing under content-types loads before the gate: no +page.ts or +layout.ts", () => {
+  const found = Object.keys(import.meta.glob("./**/+{page,layout}.{ts,js}"));
+  expect(found).toEqual([]);
+});

@@ -5,7 +5,7 @@ import { ADMIN, PASSWORD, expect, expectAccessible, ownInstall, signIn, test } f
 const sidebar = (page: Page) => page.getByRole("navigation", { name: "Main" });
 const types = (page: Page) => page.getByRole("region", { name: "Content types" });
 const tabs = (page: Page) => page.getByRole("navigation", { name: "Edit fields" });
-const typeRow = (page: Page, name: string) => types(page).getByRole("row").filter({ has: page.getByRole("cell", { name, exact: true }) });
+const typeRow = (page: Page, name: string) => types(page).getByRole("row").filter({ has: page.getByRole("rowheader", { name, exact: true }) });
 
 test.describe("content types", { tag: "@cross" }, () => {
   test("an Admin reaches Content types from the sidebar and Edit fields", async ({ page }) => {
@@ -20,17 +20,27 @@ test.describe("content types", { tag: "@cross" }, () => {
     await expect(typeRow(page, "Library")).toContainText("Files");
     await expect(typeRow(page, "Users")).toContainText("Built in");
     await expect(typeRow(page, "Folders")).toHaveCount(0);
-    await expect(typeRow(page, "Articles").getByRole("cell").nth(3)).toHaveText(/^\d[\d,]*$/);
+    await expect(typeRow(page, "Articles").getByRole("cell").nth(2)).toHaveText(/^\d[\d,]*$/);
+    await expect(typeRow(page, "Users").getByRole("cell").nth(2)).toHaveText("–");
+    await expect(typeRow(page, "Articles").getByRole("rowheader").getByRole("link")).toHaveAttribute("href", "/admin/content-types/edit/articles/?tab=fields");
     await expectAccessible(page);
 
     const add = page.getByRole("button", { name: "Add new" });
-    await add.click();
+    // By keyboard: WebKit doesn't focus a clicked button, and Escape returns focus only from inside the menu.
+    await add.focus();
+    await page.keyboard.press("Enter");
     await expect(add).toHaveAttribute("aria-expanded", "true");
     await expect(page.getByRole("link", { name: "Settings (one page, like Site settings)" })).toHaveAttribute("href", "/admin/content-types/new/?kind=global");
     await expectAccessible(page);
     await page.keyboard.press("Escape");
     await expect(page.getByRole("link", { name: "Content (many items, like Posts)" })).toBeHidden();
     await expect(add).toBeFocused();
+    // Tabbing out of the menu closes it, and focus stays where it went.
+    await add.click();
+    await page.getByRole("link", { name: "Reusable block (used inside Flexible content)" }).focus();
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("link", { name: "Content (many items, like Posts)" })).toBeHidden();
+    await expect(add).not.toBeFocused();
 
     await page.goto("/admin/collections/articles/");
     await page.getByRole("link", { name: "Edit fields" }).click();
@@ -57,7 +67,10 @@ test.describe("content types", { tag: "@cross" }, () => {
       data: { slug: "new", labels: { singular: "Newcomer", plural: "Newcomers" }, admin: { hidden: true }, fields: [{ name: "title", type: "text" }] },
     });
     // Each browser project runs this against the same install.
-    expect([201, 409], await made.text()).toContain(made.status());
+    if (made.status() !== 201) {
+      expect(made.status(), await made.text()).toBe(409);
+      expect(((await made.json()) as { code?: string }).code).toBe("taken");
+    }
     await signIn(page, "admin");
     await page.goto("/admin/content-types/");
     await typeRow(page, "Newcomers").getByRole("link", { name: "Edit fields" }).click();

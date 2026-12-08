@@ -547,7 +547,7 @@
   "types.add.collection": "Content (many items, like Posts)",
   "types.add.global": "Settings (one page, like Site settings)",
   "types.add.block": "Reusable block (used inside Flexible content)",
-  "types.changing": "Changing… (started {time})",
+  "types.changing": "Changing… {time}",
   "builder.title": "{name} › Edit fields",
   "builder.tab.fields": "Fields",
   "builder.tab.settings": "Settings",
