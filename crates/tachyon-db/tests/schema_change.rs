@@ -1375,7 +1375,10 @@ async fn holding_counts_a_removed_block_type(pool: PgPool) {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn holding_counts_only_values_that_dont_fit_a_new_type(pool: PgPool) {
-    // Two of five values fit a number field, three don't.
+    // Two of five values fit a number field, three don't. A text field validates its
+    // values, so stored numbers come from data written around it (an import, an older
+    // schema); `documents::insert` stores them as given. A numeric string like "42" isn't
+    // a number to validation, so it would count as lost.
     let docs = [
         json!({"rating": 3}),
         json!({"rating": 7}),
@@ -1551,4 +1554,196 @@ async fn a_save_committed_while_one_waits_for_the_lock_makes_it_stale(pool: PgPo
     );
     let stored = collections::get_by_slug(&pool, "posts").await.unwrap();
     assert_eq!((stored.schema_version, stored.schema.fields.len()), (2, 1));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_field_turned_into_a_join(pool: PgPool) {
+    let docs = [json!({"x": "a"}), json!({"x": "b"}), json!({})];
+    let fields = json!([{"name": "name", "type": "text"}, {"name": "x", "type": "text"}]);
+    holding(&pool, "authors", fields, &docs).await;
+    holding(
+        &pool,
+        "posts",
+        json!([{"name": "author", "type": "relationship", "relationTo": "authors"}]),
+        &[],
+    )
+    .await;
+    let new = schema(json!({"slug": "authors", "fields": [
+        {"name": "name", "type": "text"},
+        {"name": "x", "type": "join", "collection": "posts", "on": "author"}
+    ]}));
+    let p = preview(&pool, "authors", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(p.holding["x"], 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_field_turned_virtual(pool: PgPool) {
+    holding(
+        &pool,
+        "authors",
+        json!([{"name": "name", "type": "text"}]),
+        &[],
+    )
+    .await;
+    let fields = json!([
+        {"name": "author", "type": "relationship", "relationTo": "authors"},
+        {"name": "x", "type": "text"}
+    ]);
+    holding(&pool, "posts", fields, &[json!({"x": "a"}), json!({})]).await;
+    let new = posts(json!([
+        {"name": "author", "type": "relationship", "relationTo": "authors"},
+        {"name": "x", "type": "text", "virtual": "author.name"}
+    ]));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(p.holding["x"], 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_drafts(pool: PgPool) {
+    let docs = [
+        json!({"title": "draft only", "subtitle": "s", "rating": "high"}),
+        json!({"title": "draft differs", "rating": 1}),
+        json!({"title": "same", "subtitle": "s", "rating": 2}),
+    ];
+    let fields = json!([
+        {"name": "title", "type": "text"},
+        {"name": "subtitle", "type": "text"},
+        {"name": "rating", "type": "text"}
+    ]);
+    holding(&pool, "posts", fields, &docs).await;
+    sqlx::query(
+        "UPDATE documents SET draft = published, published = NULL
+         WHERE published->>'title' = 'draft only'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Only the draft holds a subtitle, and a rating a number field refuses.
+    sqlx::query(
+        r#"UPDATE documents SET draft = '{"title": "draft differs", "subtitle": "d", "rating": "low"}'
+         WHERE published->>'title' = 'draft differs'"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE documents SET draft = published WHERE published->>'title' = 'same'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let new = posts(json!([
+        {"name": "title", "type": "text"},
+        {"name": "rating", "type": "number"}
+    ]));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!((p.holding["subtitle"], p.holding["rating"]), (3, 2));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_retyped_field_past_the_error_cap(pool: PgPool) {
+    let rows: Vec<Value> = (0..1001).map(|_| json!({"n": "x"})).collect();
+    let items = |kind: &str| json!({"name": "items", "type": "array", "fields": [{"name": "n", "type": kind}]});
+    let fields = json!([items("text"), {"name": "rating", "type": "text"}]);
+    holding(
+        &pool,
+        "posts",
+        fields,
+        &[json!({"items": rows, "rating": "high"})],
+    )
+    .await;
+    let new = posts(json!([items("number"), {"name": "rating", "type": "number"}]));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!((p.holding["items.n"], p.holding["rating"]), (1, 1));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_ignores_empty_groups_and_rich_text(pool: PgPool) {
+    let docs = [
+        json!({"seo": {}}),
+        json!({"seo": {"title": null}}),
+        json!({"body": {"type": "doc", "content": [{"type": "paragraph"}]}}),
+    ];
+    let fields = json!([
+        {"name": "title", "type": "text"},
+        {"name": "seo", "type": "group", "fields": [{"name": "title", "type": "text"}]},
+        {"name": "body", "type": "richText"}
+    ]);
+    holding(&pool, "posts", fields, &docs).await;
+    let new = posts(json!([{"name": "title", "type": "text"}]));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!((p.holding["seo"], p.holding["body"]), (0, 0));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_adds_up_changes_that_name_one_path(pool: PgPool) {
+    let docs = [
+        json!({"x": "a"}),
+        json!({"y": "b"}),
+        json!({"x": "a", "y": "c"}),
+    ];
+    let fields = json!([{"name": "x", "type": "text"}, {"name": "y", "type": "text"}]);
+    holding(&pool, "posts", fields, &docs).await;
+    // `x` is removed, and `y` takes its name as a number.
+    let new = posts(json!([{"name": "x", "type": "number"}]));
+    let renames: Renames = [("y".to_owned(), "x".to_owned())].into();
+    let p = preview(&pool, "posts", &new, &renames, None).await.unwrap();
+    assert_eq!(p.holding["x"], 4);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_retyped_block_field(pool: PgPool) {
+    let layout = |kind: &str| {
+        json!([{"name": "layout", "type": "blocks", "blocks": [
+            {"slug": "hero", "fields": [{"name": "heading", "type": kind}]},
+            {"slug": "text", "fields": [{"name": "heading", "type": "text"}]}
+        ]}])
+    };
+    let docs = [
+        json!({"layout": [{"blockType": "hero", "heading": "a"}]}),
+        json!({"layout": [{"blockType": "hero", "heading": 5}]}),
+        json!({"layout": [{"blockType": "text", "heading": "b"}]}),
+    ];
+    holding(&pool, "posts", layout("text"), &docs).await;
+    let p = preview(
+        &pool,
+        "posts",
+        &posts(layout("number")),
+        &Renames::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(p.holding["layout.hero.heading"], 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_nested_retarget(pool: PgPool) {
+    for slug in ["authors", "tags"] {
+        holding(&pool, slug, json!([{"name": "name", "type": "text"}]), &[]).await;
+    }
+    let items = |to: &str| {
+        json!([{"name": "items", "type": "array", "fields": [
+            {"name": "author", "type": "relationship", "relationTo": to}
+        ]}])
+    };
+    let id = Uuid::now_v7().to_string();
+    let docs = [
+        json!({"items": [{"author": id}, {"author": id}]}),
+        json!({"items": [{"author": id}]}),
+        json!({"items": [{}]}),
+    ];
+    holding(&pool, "posts", items("authors"), &docs).await;
+    let p = preview(&pool, "posts", &posts(items("tags")), &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!((p.holding["items.author"], p.cleared), (2, 2));
 }

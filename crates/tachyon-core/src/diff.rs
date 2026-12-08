@@ -610,10 +610,11 @@ pub fn migrate_document(
     doc
 }
 
-/// Whether `doc` holds anything but `null`, `""` or `[]` at `path`, a path a change names
-/// in `fields`: through groups, any array row, and block rows or rich text nodes of the
-/// type the path names (`layout.hero.heading`, `body.@media.caption`). A path ending at a
-/// block or node type holds when a row or node of that type exists.
+/// Whether `doc` holds anything at `path`, a path a change names in `fields`: through
+/// groups, any array row, and block rows or rich text nodes of the type the path names
+/// (`layout.hero.heading`, `body.@media.caption`). `null`, `""`, `[]`, a group holding
+/// nothing and empty rich text hold nothing. A path ending at a block or node type holds
+/// when a row or node of that type exists.
 pub fn holds_value(fields: &[Field], doc: &Map<String, Value>, path: &str) -> bool {
     let segments: Vec<&str> = path.split('.').collect();
     holds_at(&data_fields(fields), doc, &segments)
@@ -626,13 +627,14 @@ fn holds_at(fields: &[Field], obj: &Map<String, Value>, segments: &[&str]) -> bo
     let Some(value) = obj.get(*head) else {
         return false;
     };
+    let kind = fields.iter().find(|f| f.name == *head).map(|f| &f.kind);
     if rest.is_empty() {
-        return !(value.is_null() || value == "" || value.as_array().is_some_and(Vec::is_empty));
+        return has_value(kind, value);
     }
-    let Some(f) = fields.iter().find(|f| f.name == *head) else {
+    let Some(kind) = kind else {
         return false;
     };
-    match (&f.kind, value) {
+    match (kind, value) {
         (FieldKind::Group { fields }, Value::Object(inner)) => holds_at(fields, inner, rest),
         (FieldKind::Array { fields, .. }, Value::Array(rows)) => rows
             .iter()
@@ -674,6 +676,22 @@ fn holds_at(fields: &[Field], obj: &Map<String, Value>, segments: &[&str]) -> bo
     }
 }
 
+/// Whether `value`, stored for a field of `kind`, holds anything an editor put there.
+fn has_value(kind: Option<&FieldKind>, value: &Value) -> bool {
+    match (kind, value) {
+        (_, Value::Null) => false,
+        (_, Value::String(s)) => !s.is_empty(),
+        (_, Value::Array(items)) => !items.is_empty(),
+        (Some(FieldKind::Group { fields }), Value::Object(inner)) => fields.iter().any(|f| {
+            inner
+                .get(&f.name)
+                .is_some_and(|v| has_value(Some(&f.kind), v))
+        }),
+        (Some(FieldKind::RichText { .. }), text) => !crate::richtext::is_empty(text),
+        _ => true,
+    }
+}
+
 /// Whether validation's `error_path` in `doc` (`items.2.label`, `layout.0.heading`,
 /// `body.content.1.attrs.fields.by`) is at `path`, a path a change names in `fields`, or
 /// under it: array indexes dropped, block rows and rich text nodes named by their type.
@@ -683,21 +701,33 @@ pub fn error_under(
     error_path: &str,
     path: &str,
 ) -> bool {
+    is_under(&error_change_path(fields, doc, error_path), path)
+}
+
+/// Validation's `error_path` in `doc` as a change in `fields` would name it: `items.label`
+/// for `items.2.label`, `layout.hero.heading` for `layout.0.heading` on a hero row. Map
+/// each error once, then test it against every change with `is_under`.
+pub fn error_change_path(fields: &[Field], doc: &Map<String, Value>, error_path: &str) -> String {
     let segments: Vec<&str> = error_path.split('.').collect();
     let mut named = Vec::new();
     change_path(&data_fields(fields), doc, &segments, &mut named);
-    let named = named.join(".");
+    named.join(".")
+}
+
+/// Whether `named` is `path` or a path under it.
+pub fn is_under(named: &str, path: &str) -> bool {
     named
         .strip_prefix(path)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
-/// Pushes the `segments` of an error path onto `out` as a change names them. What `obj`
-/// doesn't lead through is pushed as it is.
+/// Row `i` of `rows`, when `i` is an index and the row an object.
 fn row<'v>(rows: &'v [Value], i: &str) -> Option<&'v Map<String, Value>> {
     rows.get(i.parse::<usize>().ok()?)?.as_object()
 }
 
+/// Pushes the `segments` of an error path onto `out` as a change names them. What `obj`
+/// doesn't lead through is pushed as it is.
 fn change_path(
     fields: &[Field],
     obj: &Map<String, Value>,
@@ -2371,6 +2401,20 @@ mod tests {
             "body.content.1.attrs.fields.by",
             "body.quote.by"
         ));
+        let media = schema(
+            json!({"slug": "posts", "fields": [{"name": "body", "type": "richText",
+            "relationTo": ["media"], "upload": {"collections": {"media": {"fields": [
+                {"name": "caption", "type": "number"}
+            ]}}}}]}),
+        )
+        .fields;
+        let file = json!({"body": {"type": "doc", "content": [{"type": "upload", "attrs": {
+            "relationTo": "media", "value": "0199d5c4-0000-7000-8000-00000000000a",
+            "fields": {"caption": "c"}}}]}});
+        let file = file.as_object().unwrap();
+        let at = "body.content.0.attrs.fields.caption";
+        assert!(error_under(&media, file, at, "body.@media.caption"));
+        assert!(!error_under(&media, file, at, "body.@docs.caption"));
     }
 
     #[test]
