@@ -2,7 +2,7 @@
 //! them whole. Anyone else signed in, or a key without the admin scope, reads each schema
 //! as they can read its documents (see `shown`).
 //!
-//! A change or preview too big to finish inside its request (over `INLINE_ROWS`) runs on a
+//! A change or preview too big to finish inside its request (over `[jobs] schema_inline_rows`) runs on a
 //! job worker instead: the route answers 202 with the job, which `GET /api/admin/jobs/{id}`
 //! reports on until it holds what the route would have answered.
 

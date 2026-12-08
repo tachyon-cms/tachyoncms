@@ -89,7 +89,8 @@ impl Default for AuthSettings {
 pub struct JobsSettings {
     /// Workers running scheduled work on this server; 0 leaves it to other servers.
     pub workers: usize,
-    /// Rows a schema change scans inside its request; a bigger one runs as a job.
+    /// Rows a schema change scans inside its request; a bigger one runs as a job. A very large
+    /// value keeps every change inline, so big changes hold the request open.
     pub schema_inline_rows: i64,
 }
 
@@ -633,6 +634,7 @@ impl Config {
                     .into(),
             );
         }
+        self.schema_inline_rows()?;
         Ok(())
     }
 
@@ -1398,6 +1400,29 @@ mod tests {
                 ))
             );
         }
+    }
+
+    #[test]
+    fn schema_inline_rows_of_one_is_accepted_and_a_string_is_refused() {
+        assert_eq!(
+            load("[jobs]\nschema_inline_rows = 1").schema_inline_rows(),
+            Ok(1)
+        );
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            jail.create_file("tachyon.toml", "[jobs]\nschema_inline_rows = \"x\"\n")?;
+            let err = Config::load(None).unwrap_err().to_string();
+            assert!(err.contains("expected i64"), "{err}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn serving_refuses_a_bad_schema_inline_rows_before_connecting() {
+        let err = load("[jobs]\nschema_inline_rows = 0")
+            .check_serve()
+            .unwrap_err();
+        assert!(err.contains("jobs.schema_inline_rows is 0"), "{err}");
     }
 
     #[test]
