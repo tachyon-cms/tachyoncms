@@ -1,5 +1,5 @@
 import { dataFields } from "#lib/schema/data-fields.ts";
-import { type Field, session } from "#lib/session.svelte.ts";
+import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
 import { canonicalJson } from "./canonical.ts";
 import { emptyRichText } from "./checks.ts";
 
@@ -80,19 +80,20 @@ export function expandBlockRef(fields: Field[], placedAt: string): Field[] {
   return each(fields);
 }
 
-/** The data fields of the block type `blockType` in `f`, placed at `at`. */
-export function blockFields(f: Field, blockType: unknown, at: string): Field[] | undefined {
+/** The data fields of the block type `blockType` in `f`, placed at `at`; a shared block's, from
+ * `schemas`. */
+export function blockFields(f: Field, blockType: unknown, at: string, schemas: SchemaEntry[]): Field[] | undefined {
   // A row that isn't there has no type, which an inline block's missing `blockRef` would match.
   if (typeof blockType !== "string") return undefined;
   const b = ((f.blocks ?? []) as Obj[]).find((b) => b.slug === blockType || b.blockRef === blockType);
   if (Array.isArray(b?.fields)) return dataFields(b.fields as Field[]);
-  const shared = session.schemas.find((e) => e.schema.kind === "block" && e.schema.slug === b?.blockRef)?.schema.fields;
+  const shared = schemas.find((e) => e.schema.kind === "block" && e.schema.slug === b?.blockRef)?.schema.fields;
   return shared && dataFields(expandBlockRef(shared, at));
 }
 
 /** The field at the data path `path` of `doc` (row indices included; a rich text node's fields
  * as `body.content.1.attrs.fields.cite`), and the lists enclosing it, outermost first. */
-export function locate(fields: Field[], path: string, doc: Obj): { field: Field; lists: ListAt[] } | undefined {
+export function locate(fields: Field[], path: string, doc: Obj, schemas: SchemaEntry[]): { field: Field; lists: ListAt[] } | undefined {
   const segs = path.split(".");
   const lists: ListAt[] = [];
   let level: Field[] | undefined = dataFields(fields);
@@ -106,7 +107,7 @@ export function locate(fields: Field[], path: string, doc: Obj): { field: Field;
     else if (f.type === "array" || f.type === "blocks") {
       at = join(at, segs[++i]);
       lists.push({ name, row: at });
-      level = f.type === "array" ? dataFields(f.fields ?? []) : blockFields(f, (read(doc, at) as Obj | undefined)?.blockType, name);
+      level = f.type === "array" ? dataFields(f.fields ?? []) : blockFields(f, (read(doc, at) as Obj | undefined)?.blockType, name, schemas);
     } else if (f.type === "richText") {
       while (segs[i + 1] === "content") {
         at = join(at, `content.${segs[i + 2]}`);
@@ -121,7 +122,7 @@ export function locate(fields: Field[], path: string, doc: Obj): { field: Field;
       const nodes = (f.upload as { collections?: Record<string, { fields?: Field[] }> } | undefined)?.collections;
       level =
         node?.type === "block"
-          ? blockFields(f, attrs.blockType, name)
+          ? blockFields(f, attrs.blockType, name, schemas)
           : node?.type === "upload" && typeof attrs.relationTo === "string"
             ? dataFields(nodes?.[attrs.relationTo]?.fields ?? [])
             : undefined;

@@ -16,7 +16,7 @@
   let { field, path, value, errors, compact }: FieldProps = $props();
   const form = formContext();
   const slug = $derived(field.collection as string);
-  const target = $derived(schemaOf(slug));
+  const target = $derived(schemaOf(slug, form.schemas));
   const names = $derived(labelOf(target ?? { slug }));
   const dates = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" });
 

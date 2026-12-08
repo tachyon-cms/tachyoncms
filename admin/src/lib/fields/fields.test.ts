@@ -4,6 +4,7 @@ import { tick } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import { afterEach, expect, test, vi } from "vitest";
 import { clientCheck } from "#lib/form/checks.ts";
+import { session } from "#lib/session.svelte.ts";
 import Combobox from "#lib/ui/Combobox.svelte";
 import { failuresOf } from "./invalid.svelte.ts";
 import { editorFor, registry } from "./registry.ts";
@@ -464,7 +465,7 @@ test("the failures list an unread entry at any depth, in field order", () => {
   // An unread entry at a field's own path stands in for its check, which reads the old value;
   // one deeper down leaves the check to run, so a row count still shows.
   const check = (f: { name?: string }) => (f.name === "n" ? "never asked" : f.name === "items" ? "needs 3 rows" : "is required");
-  expect(failuresOf(fields, invalid, check)).toEqual([
+  expect(failuresOf(fields, invalid, check, session.schemas)).toEqual([
     { path: "title", message: "is required" },
     { path: "n", message: "expected a number" },
     { path: "items.0.n", message: "expected a number" },
@@ -480,7 +481,7 @@ test("the failures under one field list in row order, whatever order they came i
     ["items.1.n", { message: "expected a number", owner }],
     ["items.0.n", { message: "expected a number", owner }],
   ]);
-  expect(failuresOf([{ name: "items", type: "array" }], invalid, () => null).map((e) => e.path)).toEqual([
+  expect(failuresOf([{ name: "items", type: "array" }], invalid, () => null, session.schemas).map((e) => e.path)).toEqual([
     "items.0.n",
     "items.1.n",
     "items.10.n",
@@ -508,7 +509,7 @@ test("the failures match fields inside rows, collapsibles and tabs by their data
   ];
   const asked: string[] = [];
   const check = (_f: unknown, path: string) => (asked.push(path), path.endsWith("title") ? "is required" : null);
-  expect(failuresOf(fields, invalid, check)).toEqual([
+  expect(failuresOf(fields, invalid, check, session.schemas)).toEqual([
     { path: "title", message: "is required" },
     { path: "n", message: "expected a number" },
     { path: "seo.n", message: "expected a number" },
@@ -574,7 +575,7 @@ test("the failures check each row's fields, leaving out what a condition hides i
   const check = (f: { name?: string; required?: boolean; minRows?: unknown }, path: string) =>
     f.required ? `${path} is required` : f.minRows ? "needs 3 rows" : null;
   // Row 2's link is hidden there, so it can't block the save; row 1's shows.
-  expect(failuresOf(fields, new Map(), check, doc)).toEqual([
+  expect(failuresOf(fields, new Map(), check, session.schemas, doc)).toEqual([
     { path: "items.0.href", message: "items.0.href is required" },
     { path: "items", message: "needs 3 rows" },
     { path: "layout.0.text", message: "layout.0.text is required" },
@@ -611,7 +612,7 @@ test("the failures reach a list inside a block inside an array, with its own row
   ];
   const doc = { items: [{ layout: [{ blockType: "sec", links: [{ kind: "plain" }, { kind: "linked" }] }] }] };
   const check = (f: { type: string; required?: unknown }, path: string) => (f.required ? `${path} is required` : null);
-  expect(failuresOf(fields, new Map(), check, doc)).toEqual([{ path: "items.0.layout.0.links.1.href", message: "items.0.layout.0.links.1.href is required" }]);
+  expect(failuresOf(fields, new Map(), check, session.schemas, doc)).toEqual([{ path: "items.0.layout.0.links.1.href", message: "items.0.layout.0.links.1.href is required" }]);
 });
 
 test("the combobox shows only the latest search's answer, whichever comes back first", async () => {

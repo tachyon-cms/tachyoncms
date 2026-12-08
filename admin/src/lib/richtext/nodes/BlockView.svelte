@@ -1,9 +1,8 @@
 <script lang="ts">
   import { nameAt } from "#lib/form/conditions.ts";
-  import { listsHere } from "#lib/fields/props.ts";
+  import { formContext, listsHere } from "#lib/fields/props.ts";
   import { t } from "#lib/i18n/t.ts";
   import { blockLabel, resolveBlocks } from "#lib/schema/blocks.ts";
-  import { session } from "#lib/session.svelte.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
   import NodeFields from "./NodeFields.svelte";
   import type { NodeViewProps } from "./view.svelte.ts";
@@ -12,7 +11,8 @@
   // Move up, Move down and Remove.
   let { field, base, attrs, at, readOnly, set, remove, move, canMove }: NodeViewProps = $props();
   const lists = listsHere();
-  const block = $derived(resolveBlocks(field, session.schemas, nameAt(base, lists())).find((b) => b.slug === attrs.blockType));
+  const form = formContext();
+  const block = $derived(resolveBlocks(field, form.schemas, nameAt(base, lists())).find((b) => b.slug === attrs.blockType));
   const label = $derived(block ? blockLabel(block) : t("rows.unknownType", { type: String(attrs.blockType ?? "") }));
   const plain = () => $state.snapshot(attrs) as Record<string, unknown>;
 </script>

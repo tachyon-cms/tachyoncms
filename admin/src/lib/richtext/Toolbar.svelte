@@ -9,7 +9,7 @@
   import LibraryDialog from "#lib/media/LibraryDialog.svelte";
   import { blockLabel, resolveBlocks } from "#lib/schema/blocks.ts";
   import { labelOf } from "#lib/schema/labels.ts";
-  import { can, type Field, session } from "#lib/session.svelte.ts";
+  import { can, type Field } from "#lib/session.svelte.ts";
   import Icon, { type IconName } from "#lib/ui/icons/Icon.svelte";
   import LinkDialog, { type LinkAttrs } from "./LinkDialog.svelte";
   import { EDITOR_BLOCK } from "./normalise.ts";
@@ -106,9 +106,9 @@
   // What Insert offers: a linked document, a file from each upload collection, each block type.
   const targets = $derived(targetsOf(field).filter(Boolean));
   const uploads = $derived(
-    allowed("upload") ? Object.keys((field.upload as { collections?: Record<string, unknown> } | undefined)?.collections ?? {}).filter((s) => can(s, "read") && schemaOf(s)) : [],
+    allowed("upload") ? Object.keys((field.upload as { collections?: Record<string, unknown> } | undefined)?.collections ?? {}).filter((s) => can(s, "read") && schemaOf(s, form.schemas)) : [],
   );
-  const blockTypes = $derived(allowed("block") ? resolveBlocks(field, session.schemas, nameAt(path, lists())) : []);
+  const blockTypes = $derived(allowed("block") ? resolveBlocks(field, form.schemas, nameAt(path, lists())) : []);
   const offersRelationship = $derived(allowed("relationship") && targets.length > 0);
   const inserts = $derived(offersRelationship || uploads.length > 0 || blockTypes.length > 0);
 
@@ -198,7 +198,7 @@
   }
   function insertBlock(slug: string, fields: Field[]) {
     closeMenu(false);
-    const f = defaults(fields);
+    const f = defaults(fields, form.schemas);
     insert({ type: EDITOR_BLOCK, attrs: { blockType: slug, ...(Object.keys(f).length && { fields: f }) } });
   }
   function nodeFields(slug: string): Field[] {
@@ -336,7 +336,7 @@
                   onclick={() => {
                     closeMenu(false);
                     dialog = { kind: "library", slug };
-                  }}>{t("richtext.insert.upload", { label: labelOf(schemaOf(slug) ?? { slug }).plural })}</button
+                  }}>{t("richtext.insert.upload", { label: labelOf(schemaOf(slug, form.schemas) ?? { slug }).plural })}</button
                 >
               </li>
             {/each}
@@ -380,14 +380,14 @@
 {:else if dialog?.kind === "library"}
   {@const slug = dialog.slug}
   <LibraryDialog
-    schema={schemaOf(slug)!}
+    schema={schemaOf(slug, form.schemas)!}
     field={{ name: "file", type: "upload", relationTo: slug }}
     chosen={[]}
     many={false}
     onpick={(d) => {
       const title = typeof d.filename === "string" ? d.filename : d.id;
       form.links.set(`${slug}:${d.id}`, typeof d.thumbnailURL === "string" ? { title, thumbnail: d.thumbnailURL } : { title });
-      const f = defaults(nodeFields(slug));
+      const f = defaults(nodeFields(slug), form.schemas);
       insert({ type: "upload", attrs: { relationTo: slug, value: d.id, ...(Object.keys(f).length && { fields: f }) } });
     }}
     onclose={() => (dialog = null)}

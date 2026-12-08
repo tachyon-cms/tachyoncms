@@ -498,7 +498,7 @@
       {/if}
     </div>
 
-    <Filter fields={filterFields} rows={applied} {links} onapply={applyFilters} />
+    <Filter fields={filterFields} rows={applied} {links} schemas={session.schemas} onapply={applyFilters} />
 
     <!-- Says how many there are after a search, a filter, a tab or a page change, as focus stays put. -->
     <p class="vh" role="status">

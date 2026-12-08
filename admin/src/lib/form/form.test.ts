@@ -115,7 +115,7 @@ const read = {
 };
 
 test("opening is never dirty, for every kind", () => {
-  const form = createForm(posts, structuredClone(read), "edit");
+  const form = createForm(posts, structuredClone(read), "edit", () => session.schemas);
   expect(form.dirty).toBe(false);
   expect(form.patch()).toStrictEqual({});
   expect(form.updatedAt).toBe(read.updatedAt);
@@ -127,11 +127,11 @@ test("opening is never dirty, for every kind", () => {
 
 test("a new document is never dirty, for every schema the fixtures hold", () => {
   for (const f of [...dataFieldsFixtures, ...defaultsFixtures, { fields }])
-    expect(createForm(entry({ slug: "x", fields: f.fields as Field[] }), null, "create").dirty).toBe(false);
+    expect(createForm(entry({ slug: "x", fields: f.fields as Field[] }), null, "create", () => session.schemas).dirty).toBe(false);
 });
 
 test("a change makes it dirty, and undoing it makes it clean", () => {
-  const form = createForm(posts, structuredClone(read), "edit");
+  const form = createForm(posts, structuredClone(read), "edit", () => session.schemas);
   form.values.title = "Changed";
   expect(form.dirty).toBe(true);
   expect(form.patch()).toStrictEqual({ title: "Changed" });
@@ -142,7 +142,7 @@ test("a change makes it dirty, and undoing it makes it clean", () => {
 });
 
 test("a create body holds no $user.id, seeded or literal", () => {
-  const form = createForm(posts, null, "create");
+  const form = createForm(posts, null, "create", () => session.schemas);
   expect(form.updatedAt).toBeNull();
   expect("author" in form.values).toBe(false);
   expect(form.values.title).toBe("Untitled");
@@ -154,11 +154,11 @@ test("a create body holds no $user.id, seeded or literal", () => {
 
 test("fields the caller may not write are left out", () => {
   const access = { title: { create: true, update: false }, summary: { create: true, update: true } };
-  const form = createForm(posts, structuredClone(read), "edit", access);
+  const form = createForm(posts, structuredClone(read), "edit", () => session.schemas, access);
   form.values.title = "No";
   form.values.summary = "Yes";
   expect(form.patch()).toStrictEqual({ summary: "Yes" });
-  const created = createForm(posts, null, "create", access);
+  const created = createForm(posts, null, "create", () => session.schemas, access);
   created.values.title = "Yes";
   created.values.slug = "no";
   expect(created.patch()).toStrictEqual({ title: "Yes" });
@@ -167,7 +167,7 @@ test("fields the caller may not write are left out", () => {
 const later = "2026-12-05T01:00:00.000Z";
 
 test("markSaved takes the answer as the new baseline and updatedAt", async () => {
-  const form = createForm(posts, structuredClone(read), "edit");
+  const form = createForm(posts, structuredClone(read), "edit", () => session.schemas);
   form.values.title = "Saved";
   const sent = form.beginSave();
   await form.markSaved({ ...structuredClone(read), title: "Saved", updatedAt: later }, sent);
@@ -178,7 +178,7 @@ test("markSaved takes the answer as the new baseline and updatedAt", async () =>
 });
 
 test("what's typed while a save is in flight survives it and is sent next", async () => {
-  const form = createForm(posts, structuredClone(read), "edit");
+  const form = createForm(posts, structuredClone(read), "edit", () => session.schemas);
   form.values.title = "Saved";
   const sent = form.beginSave();
   form.values.summary = "Typed meanwhile";
@@ -190,7 +190,7 @@ test("what's typed while a save is in flight survives it and is sent next", asyn
 });
 
 test("a value the server changed in its answer replaces what was sent", async () => {
-  const form = createForm(posts, structuredClone(read), "edit");
+  const form = createForm(posts, structuredClone(read), "edit", () => session.schemas);
   form.values.title = "  Saved  ";
   const sent = form.beginSave();
   await form.markSaved({ ...structuredClone(read), title: "Saved", updatedAt: later }, sent);
@@ -199,7 +199,7 @@ test("a value the server changed in its answer replaces what was sent", async ()
 });
 
 test("a group leaf typed during a save keeps the leaf the server set beside it", async () => {
-  const form = createForm(posts, structuredClone(read), "edit");
+  const form = createForm(posts, structuredClone(read), "edit", () => session.schemas);
   form.values.seo = { noindex: true, title: null };
   const sent = form.beginSave();
   (form.values.seo as Record<string, unknown>).noindex = false;
@@ -209,7 +209,7 @@ test("a group leaf typed during a save keeps the leaf the server set beside it",
 });
 
 test("rows saved without an id keep the id the answer gave them when the list changes during the save", async () => {
-  const form = createForm(posts, structuredClone(read), "edit");
+  const form = createForm(posts, structuredClone(read), "edit", () => session.schemas);
   form.values.layout = [{ blockType: "hero", heading: "New" }];
   const sent = form.beginSave();
   (form.values.layout as Record<string, unknown>[])[0].heading = "Newer";
@@ -222,7 +222,7 @@ test("rows inside rows keep the ids the answer gave them, in kept rows and in ne
   const cells = { name: "cells", type: "blocks", blocks: [{ slug: "cell", fields: [{ name: "text", type: "text" }] }] };
   const items = { name: "items", type: "array", fields: [{ name: "label", type: "text" }] };
   const pages = entry({ slug: "pages", fields: [{ name: "layout", type: "blocks", blocks: [{ slug: "section", fields: [cells, { name: "box", type: "group", fields: [items] }] }] }] });
-  const form = createForm(pages, { id: A, updatedAt: "2026-12-05T00:00:00.000Z", layout: [{ id: "s1", blockType: "section", cells: [], box: { items: [] } }] }, "edit");
+  const form = createForm(pages, { id: A, updatedAt: "2026-12-05T00:00:00.000Z", layout: [{ id: "s1", blockType: "section", cells: [], box: { items: [] } }] }, "edit", () => session.schemas);
   type Row = Record<string, unknown>;
   const layout = () => form.values.layout as Row[];
   layout()[0].cells = [{ blockType: "cell", text: "a" }];
@@ -249,7 +249,7 @@ test("rows inside rows keep the ids the answer gave them, in kept rows and in ne
 });
 
 test("an answer to an older save than the latest is ignored", async () => {
-  const form = createForm(posts, structuredClone(read), "edit");
+  const form = createForm(posts, structuredClone(read), "edit", () => session.schemas);
   form.values.title = "First";
   const first = form.beginSave();
   form.values.title = "Second";
@@ -262,7 +262,7 @@ test("an answer to an older save than the latest is ignored", async () => {
 });
 
 test("an answer of only the id is followed by a read for its updatedAt", async () => {
-  const form = createForm(posts, structuredClone(read), "edit");
+  const form = createForm(posts, structuredClone(read), "edit", () => session.schemas);
   form.values.title = "Saved";
   const sent = form.beginSave();
   form.values.summary = "Typed meanwhile";
@@ -280,7 +280,7 @@ test("when that read fails, no precondition is sent and nothing typed is lost", 
     async () => ({ id: A }),
     undefined,
   ]) {
-    const form = createForm(posts, structuredClone(read), "edit");
+    const form = createForm(posts, structuredClone(read), "edit", () => session.schemas);
     form.values.title = "Saved";
     const sent = form.beginSave();
     form.values.summary = "Typed meanwhile";
@@ -292,7 +292,7 @@ test("when that read fails, no precondition is sent and nothing typed is lost", 
 
 test("differs names the fields stored values changed from the baseline; rebase takes only the time", () => {
   const e = entry({ slug: "posts", fields: [{ name: "title", type: "text" }, { name: "body", type: "textarea" }] });
-  const form = createForm(e, { id: A, title: "Hi", body: "x", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit");
+  const form = createForm(e, { id: A, title: "Hi", body: "x", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);
   form.values.title = "mine";
   expect(form.differs({ id: A, title: "Hi", body: "x", updatedAt: "2026-12-05T10:05:00.000Z" })).toEqual([]);
   expect(form.differs({ id: A, title: "theirs", body: "y", updatedAt: "2026-12-05T10:05:00.000Z" })).toEqual(["title", "body"]);
@@ -318,7 +318,7 @@ test("differs compares links by id, however populated the refetch is, and never 
     replies: { docs: [{ id: M, title }], hasNextPage: false },
     updatedAt: "2026-12-05T10:00:00.000Z",
   });
-  const form = createForm(e, read("first"), "edit");
+  const form = createForm(e, read("first"), "edit", () => session.schemas);
   expect(form.values).toMatchObject({ author: B, about: [{ relationTo: "posts", value: M }], items: [{ link: M }] });
   // Their titles changed, not the links: nothing differs.
   expect(form.differs(read("renamed"))).toEqual([]);

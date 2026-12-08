@@ -108,19 +108,19 @@ test("typing waits for a pause before it searches", async () => {
 
 test("filterOptions is ANDed", () => {
   const field: Field = { name: "f", type: "relationship", relationTo: "topics", filterOptions: { name: { like: "live" } } };
-  expect(searchQuery(field, "topics", "ap")).toEqual({
+  expect(searchQuery(field, "topics", "ap", session.schemas)).toEqual({
     where: { and: [{ name: { like: "ap" } }, { name: { like: "live" } }] },
     limit: 10,
     depth: 0,
     select: { name: true },
   });
   // Nothing typed: the filter alone.
-  expect(searchQuery(field, "topics", " ").where).toEqual({ name: { like: "live" } });
+  expect(searchQuery(field, "topics", " ", session.schemas).where).toEqual({ name: { like: "live" } });
   // Drafts are found by those who may read them, and a title they can't read isn't searched.
   const articles: Field = { name: "f", type: "relationship", relationTo: "articles" };
-  expect(searchQuery(articles, "articles", "x")).toMatchObject({ draft: true, select: { title: true } });
+  expect(searchQuery(articles, "articles", "x", session.schemas)).toMatchObject({ draft: true, select: { title: true } });
   session.access!.collections.articles.fields = {};
-  expect(searchQuery(articles, "articles", "x")).toEqual({ limit: 10, depth: 0, draft: true, sort: "-createdAt" });
+  expect(searchQuery(articles, "articles", "x", session.schemas)).toEqual({ limit: 10, depth: 0, draft: true, sort: "-createdAt" });
 });
 
 test("users link read-only without manage-users", async () => {
@@ -244,26 +244,26 @@ test("the title is found inside rows and collapsibles, and a virtual title is se
       ],
     }),
   );
-  expect(searchQuery(field("rowed"), "rowed", "ap").where).toEqual({ name: { like: "ap" } });
+  expect(searchQuery(field("rowed"), "rowed", "ap", session.schemas).where).toEqual({ name: { like: "ap" } });
   // The server fills a virtual field in any list, whatever the depth, and filters it as its source.
-  expect(searchQuery(field("people"), "people", "ap")).toMatchObject({ where: { authorName: { like: "ap" } }, select: { authorName: true } });
+  expect(searchQuery(field("people"), "people", "ap", session.schemas)).toMatchObject({ where: { authorName: { like: "ap" } }, select: { authorName: true } });
 });
 
 test("drafts are searched only by those who may read them", () => {
   const articles: Field = { name: "f", type: "relationship", relationTo: "articles" };
-  expect(searchQuery(articles, "articles", "x").draft).toBe(true);
+  expect(searchQuery(articles, "articles", "x", session.schemas).draft).toBe(true);
   session.access!.collections.articles.readDrafts = false;
-  expect(searchQuery(articles, "articles", "x")).not.toHaveProperty("draft");
+  expect(searchQuery(articles, "articles", "x", session.schemas)).not.toHaveProperty("draft");
 });
 
 test("a title that can't be searched says so, shows the newest, and still finds an id", async () => {
   Object.assign(session.access!.collections, { scores: { read: true, fields: { points: { read: true } } } });
   session.schemas.push(entry("scores", { labels: { singular: "Score", plural: "Scores" }, admin: { useAsTitle: "points" }, fields: [{ name: "points", type: "number" }] }));
   const field: Field = { name: "f", type: "relationship", relationTo: "scores" };
-  expect(searchQuery(field, "scores", "12")).toEqual({ limit: 10, depth: 0, sort: "-createdAt", select: { points: true } });
-  expect(searchQuery(field, "scores", T1).where).toEqual({ id: { equals: T1 } });
+  expect(searchQuery(field, "scores", "12", session.schemas)).toEqual({ limit: 10, depth: 0, sort: "-createdAt", select: { points: true } });
+  expect(searchQuery(field, "scores", T1, session.schemas).where).toEqual({ id: { equals: T1 } });
   // With a searchable title, an id finds its document too.
-  expect(searchQuery({ ...field, relationTo: "topics" }, "topics", T1).where).toEqual({ or: [{ name: { like: T1 } }, { id: { equals: T1 } }] });
+  expect(searchQuery({ ...field, relationTo: "topics" }, "topics", T1, session.schemas).where).toEqual({ or: [{ name: { like: T1 } }, { id: { equals: T1 } }] });
   renderField("relationship", field, null);
   const hint = screen.getByText("Titles of Scores can't be searched; showing the newest 10.");
   expect(box().getAttribute("aria-describedby")).toContain(hint.id);
@@ -304,6 +304,6 @@ test("a virtual title is searched only when its source is text", () => {
       ],
     }),
   );
-  expect(searchableTitle("entries")).toBeNull();
-  expect(searchableTitle("labelled")).toBe("topicName");
+  expect(searchableTitle("entries", session.schemas)).toBeNull();
+  expect(searchableTitle("labelled", session.schemas)).toBe("topicName");
 });

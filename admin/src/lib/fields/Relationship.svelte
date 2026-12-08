@@ -31,7 +31,7 @@
   const offered = $derived(targets.filter(searchable));
   let from = $state("");
   const target = $derived(offered.includes(from) ? from : (offered[0] ?? ""));
-  const names = (slug: string) => labelOf(schemaOf(slug) ?? { slug });
+  const names = (slug: string) => labelOf(schemaOf(slug, form.schemas) ?? { slug });
   // A `$user.id` field is the server's to fill on create (F-C3).
   const creating = $derived(form.mode === "create" && defaultsToCaller(field));
   // Nothing to search: read-only, or only users and they can't list them.
@@ -44,7 +44,7 @@
   const note = $derived(
     full
       ? t("rows.atMost", { count: max ?? 0 })
-      : target && !searchableTitle(target)
+      : target && !searchableTitle(target, form.schemas)
         ? t("relationship.newest", { label: names(target).plural })
         : undefined,
   );
@@ -52,7 +52,7 @@
   const isUpload = $derived(field.type === "upload");
   // `displayPreview`: the field's own, else its collection's.
   const thumb = (l: Link) => {
-    const show = (field.displayPreview as boolean | undefined) ?? uploadOf(schemaOf(l.relationTo) ?? { slug: "", fields: [] })?.displayPreview;
+    const show = (field.displayPreview as boolean | undefined) ?? uploadOf(schemaOf(l.relationTo, form.schemas) ?? { slug: "", fields: [] })?.displayPreview;
     return isUpload && show ? form.links.get(`${l.relationTo}:${l.id}`)?.thumbnail : undefined;
   };
   // Thumbnails of what the search found, kept for the one picked; never drawn, so not reactive.
@@ -122,7 +122,7 @@
     const slug = target;
     let found: { docs: ({ id: string } & Record<string, unknown>)[] };
     try {
-      found = await request("GET", slug === "users" ? "/api/users" : `/api/${encodeURIComponent(slug)}`, { query: searchQuery(field, slug, q) });
+      found = await request("GET", slug === "users" ? "/api/users" : `/api/${encodeURIComponent(slug)}`, { query: searchQuery(field, slug, q, form.schemas) });
     } catch (e) {
       throw new Error(errorText(e).text, { cause: e });
     }
@@ -132,7 +132,7 @@
 
   /** How a document of `slug` is named, wherever it was found: a profile by its name, else by its title. */
   function docTitle(slug: string, d: { id: string } & Record<string, unknown>): string {
-    const schema = schemaOf(slug);
+    const schema = schemaOf(slug, form.schemas);
     return slug === "users" ? (typeof d.name === "string" && d.name.trim() ? d.name : t("fields.aUser")) : schema ? titleOf(schema, d) : d.id;
   }
 
@@ -247,7 +247,7 @@
         </div>
         {#if library}
           <LibraryDialog
-            schema={schemaOf(target) ?? { slug: target, fields: [] }}
+            schema={schemaOf(target, form.schemas) ?? { slug: target, fields: [] }}
             {field}
             chosen={chosen.filter((l) => l.relationTo === target).map((l) => l.id)}
             {many}

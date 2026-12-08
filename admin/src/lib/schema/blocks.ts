@@ -31,29 +31,29 @@ export const blockLabel = (b: Pick<Block, "slug" | "labels">): string => b.label
 
 /** A new row: its fields' static defaults, as a new document's (`$user.id` is left for the
  * server); a block row says its type first. It has no `id`: the server gives a block row one. */
-export const newRow = (fields: Field[], blockType?: string): Obj =>
-  blockType == null ? defaults(fields) : { blockType, ...defaults(fields) };
+export const newRow = (fields: Field[], schemas: SchemaEntry[], blockType?: string): Obj =>
+  blockType == null ? defaults(fields, schemas) : { blockType, ...defaults(fields, schemas) };
 
 /** A copy of `row` to add as a new one: a block row and every block row inside it lose their
  * `id`, which the server gives each again, since two rows may not share one. */
-export function copyRow(row: unknown, fields: Field[], block: boolean): unknown {
+export function copyRow(row: unknown, fields: Field[], block: boolean, schemas: SchemaEntry[]): unknown {
   if (!isObj(row)) return structuredClone(row);
-  const out = strip(dataFields(fields), structuredClone(row));
+  const out = strip(dataFields(fields), structuredClone(row), schemas);
   if (block) delete out.id;
   return out;
 }
 
 /** `row`'s lists, through its groups, with their block rows' ids dropped. Mutates the copy. */
-function strip(fields: Field[], row: Obj): Obj {
+function strip(fields: Field[], row: Obj, schemas: SchemaEntry[]): Obj {
   for (const f of fields) {
     const v = f.name ? row[f.name] : undefined;
-    if (f.type === "group" && isObj(v)) strip(f.fields ?? [], v);
+    if (f.type === "group" && isObj(v)) strip(f.fields ?? [], v, schemas);
     else if ((f.type === "array" || f.type === "blocks") && Array.isArray(v))
       for (const r of v) {
         if (!isObj(r)) continue;
         if (f.type === "blocks") delete r.id;
-        const inner = f.type === "array" ? f.fields : blockFields(f, r.blockType);
-        strip(inner ?? [], r);
+        const inner = f.type === "array" ? f.fields : blockFields(f, r.blockType, schemas);
+        strip(inner ?? [], r, schemas);
       }
   }
   return row;
