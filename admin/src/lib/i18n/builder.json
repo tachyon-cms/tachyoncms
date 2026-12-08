@@ -159,5 +159,6 @@
   "builder.fixThis": "Fix this: {message}",
   "builder.review": "Review and save",
   "builder.leave": "Leave without saving? Your changes to {name} will be lost.",
-  "builder.rename.accessRule": "Access rule"
+  "builder.rename.accessRule": "Access rule",
+  "builder.rename.fieldAccess": "{label}'s access rule"
 }

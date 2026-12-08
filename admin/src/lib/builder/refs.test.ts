@@ -165,5 +165,42 @@ test("access rules here and filters elsewhere are listed", () => {
     "People › Posts written reads this field; it must change too",
     "People › Sorted reads this field; it must change too",
   ]);
-  expect(readersOf([entry(posts), entry(people)], posts, "meta")).toContain("Posts › Price reads this field; it must change too");
+  // Only a whole step of the path counts: "met" names nothing.
+  expect(readersOf([entry(posts), entry(people)], posts, "met")).toEqual([]);
+  expect(readersOf([entry(posts), entry(people)], posts, "meta")).toContain("Posts › Price's access rule reads this field; it must change too");
+});
+
+test("a two-step swap leaves each reference with the field it named", () => {
+  const schema: Schema = {
+    slug: "posts",
+    fields: [
+      { name: "a", type: "text" },
+      { name: "b", type: "text" },
+      { name: "slug", type: "slug", from: "a" },
+      { name: "x", type: "text", admin: { condition: { field: "a", exists: true } } },
+      { name: "y", type: "text", admin: { condition: { field: "b", exists: true } } },
+    ],
+  };
+  const [a, b, slug, x, y] = schema.fields;
+  // a takes b's name, then the old b takes a's.
+  a.name = "b";
+  followRename(schema, a, "a");
+  b.name = "a";
+  followRename(schema, b, "b");
+  expect(cond(x)).toBe("b");
+  expect(slug.from).toBe("b");
+  expect(cond(y)).toBe("a");
+});
+
+test("a field named role or signedIn is read in a rule", () => {
+  const posts: Schema = {
+    slug: "posts",
+    labels: { singular: "Post", plural: "Posts" },
+    access: { read: { role: { equals: "editor" } }, update: { or: [{ role: "admin" }, { signedIn: true }] } },
+    fields: [{ name: "role", type: "text" }],
+  };
+  expect(readersOf([entry(posts)], posts, "role")).toEqual(["Posts › Access rule reads this field; it must change too"]);
+  posts.access = { update: { or: [{ role: ["admin", "editor"] }, { signedIn: false }] } };
+  expect(readersOf([entry(posts)], posts, "role")).toEqual([]);
+  expect(readersOf([entry(posts)], posts, "signedIn")).toEqual([]);
 });

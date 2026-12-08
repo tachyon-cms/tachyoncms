@@ -10,7 +10,7 @@
   import FieldList from "./FieldList.svelte";
   import MoveTo from "./MoveTo.svelte";
   import { containerOf, moveField, nameOf, namesAtLevel, stepDown, stepUp, targets, type Target } from "./moves.ts";
-  import { followRename, namedPath, readersOf } from "./refs.ts";
+  import { bindRefs, namedPath, readersOf } from "./refs.ts";
   import { reservedAt, typeName } from "./types.ts";
 
   type Obj = Record<string, unknown>;
@@ -128,9 +128,10 @@
     return path ? readersOf(b.world, draft.schema, path) : [];
   });
   function rename(e: Event & { currentTarget: HTMLInputElement }) {
-    const before = field.name;
+    // Each reference is bound to the field it names first, then follows that field's new path.
+    const rewrite = bindRefs(draft.schema);
     draft.set(field, "name", e.currentTarget.value.trim());
-    if (before) followRename(draft.schema, field, before);
+    rewrite();
   }
 
   // Dragging by the handle, within this data level only (R2): the buttons do the rest.

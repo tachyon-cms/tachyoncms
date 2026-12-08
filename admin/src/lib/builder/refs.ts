@@ -6,7 +6,6 @@ import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 const join = (a: string, b: string) => (a ? `${a}.${b}` : b);
-const parentOf = (path: string) => path.split(".").slice(0, -1).join(".");
 
 /** Each field under `fields` with its path as conditions, joins, virtuals and filters name it
  * (named tabs and groups add a step; rows, collapsibles, unnamed tabs and block types don't),
@@ -33,42 +32,82 @@ function each(fields: Field[], visit: (f: Field, path: string, data: string, blo
 const under = (path: string, of: string) => path === of || path.startsWith(`${of}.`);
 const targetsOf = (f: Field): string[] => (typeof f.relationTo === "string" ? [f.relationTo] : Array.isArray(f.relationTo) ? (f.relationTo as string[]) : []);
 
-/** After `field` was renamed from `from`, points what names it inside `schema` at the new name
- * (D13): conditions, a slug's `from`, a join here's `on`, a virtual's link path and, for a
- * top-level field, the list's title, columns and search, and the URL's `{name}`. Nothing
- * follows while another field beside it holds the old name or already holds the new one: the
- * references can't tell them apart. */
-export function followRename(schema: Schema, field: Field, from: string) {
-  let found: { path: string; data: string; blocks: string } | undefined;
-  each(schema.fields, (f, path, data, blocks) => {
-    if (f === field) found = { path, data, blocks };
+/** A reference held at `holder[key]` (or a `{name}` in a URL), bound to the field it names and
+ * what follows that field in the path (a virtual's read through the link). */
+type Binding = { obj: Field; rest: string[] };
+// What each reference was last bound to, so one left ambiguous by a rename (two fields beside
+// each other named alike, for a moment) still knows which field it meant.
+const remembered = new WeakMap<object, Map<string, Field>>();
+
+/** Binds every reference `schema` makes to one of its own fields (D13): conditions, a slug's
+ * `from`, a join here's `on`, a virtual's link, the list's title, columns and search, and the
+ * URL's `{name}`. Returns what rewrites each to its field's path then: call it after a rename,
+ * and references follow the field itself, not its old name. A reference inside a block type
+ * binds to fields of that type, or outside any block. */
+export function bindRefs(schema: Schema): () => void {
+  const index: { f: Field; path: string; blocks: string }[] = [];
+  each(schema.fields, (f, path, _d, blocks) => {
+    if (f.name) index.push({ f, path, blocks });
   });
-  const name = field.name;
-  if (!found || !name || name === from) return;
-  const { path: now, data, blocks } = found;
-  let clash = false;
-  each(schema.fields, (f, _, d) => {
-    if (f !== field && parentOf(d) === parentOf(data) && (f.name === from || f.name === name)) clash = true;
-  });
-  if (clash) return;
-  const old = join(parentOf(now), from);
-  const swap = (p: string) => (under(p, old) ? now + p.slice(old.length) : p);
-  // A field inside a block type is named by fields of that type, or under it, only.
-  const reaches = (b: string) => !blocks || b === blocks || b.startsWith(`${blocks}/`);
-  each(schema.fields, (f, _p, _d, b) => {
-    if (!reaches(b)) return;
+  const writes: { holder: object; key: string; bound: Binding; write: (path: string) => void }[] = [];
+  const bind = (holder: object, key: string, ref: string, from: string, top: boolean, write: (path: string) => void) => {
+    const steps = ref.split(".");
+    for (let k = steps.length; k > 0; k--) {
+      const prefix = steps.slice(0, k).join(".");
+      const found = index.filter((e) => e.path === prefix && (top ? !e.blocks : !e.blocks || from === e.blocks || from.startsWith(`${e.blocks}/`)));
+      if (!found.length) continue;
+      // The innermost block type's field, when one inside and one outside share the path.
+      const deepest = found.filter((e) => e.blocks.length === Math.max(...found.map((x) => x.blocks.length)));
+      const before = remembered.get(holder)?.get(key);
+      const obj = deepest.length === 1 ? deepest[0].f : deepest.find((e) => e.f === before)?.f;
+      if (obj) writes.push({ holder, key, bound: { obj, rest: steps.slice(k) }, write });
+      return;
+    }
+  };
+  each(schema.fields, (f, _p, _d, blocks) => {
     const condition = isObj(f.admin) && isObj(f.admin.condition) ? f.admin.condition : undefined;
-    if (typeof condition?.field === "string") condition.field = swap(condition.field);
-    if (f.type === "slug" && typeof f.from === "string") f.from = swap(f.from);
-    if (f.type === "join" && f.collection === schema.slug && typeof f.on === "string") f.on = swap(f.on);
-    if (typeof f.virtual === "string") f.virtual = swap(f.virtual);
+    if (condition && typeof condition.field === "string") bind(condition, "field", condition.field, blocks, false, (p) => (condition.field = p));
+    if (f.type === "slug" && typeof f.from === "string") bind(f, "from", f.from, blocks, false, (p) => (f.from = p));
+    if (f.type === "join" && f.collection === schema.slug && typeof f.on === "string") bind(f, "on", f.on, blocks, false, (p) => (f.on = p));
+    if (typeof f.virtual === "string") bind(f, "virtual", f.virtual, blocks, false, (p) => (f.virtual = p));
   });
-  if (now.includes(".") || blocks) return;
   const admin = isObj(schema.admin) ? schema.admin : undefined;
-  if (admin?.useAsTitle === from) admin.useAsTitle = name;
-  for (const key of ["defaultColumns", "listSearchableFields"])
-    if (admin && Array.isArray(admin[key])) admin[key] = (admin[key] as unknown[]).map((c) => (c === from ? name : c));
-  if (typeof schema.url === "string") schema.url = schema.url.split(`{${from}}`).join(`{${name}}`);
+  if (admin && typeof admin.useAsTitle === "string") bind(admin, "useAsTitle", admin.useAsTitle, "", true, (p) => (admin.useAsTitle = p));
+  for (const list of ["defaultColumns", "listSearchableFields"]) {
+    const names = admin?.[list];
+    if (Array.isArray(names))
+      names.forEach((n, i) => typeof n === "string" && bind(admin!, `${list}.${i}`, n, "", true, (p) => ((admin![list] as unknown[])[i] = p)));
+  }
+  const url = typeof schema.url === "string" ? schema.url.split(/(\{[^{}]*\})/) : [];
+  url.forEach((part, i) => {
+    if (part.startsWith("{") && part.endsWith("}")) bind(schema, `url.${i}`, part.slice(1, -1), "", true, (p) => (url[i] = `{${p}}`));
+  });
+
+  return () => {
+    const now = new Map<Field, string>();
+    each(schema.fields, (f, path) => {
+      if (f.name) now.set(f, path);
+    });
+    for (const { holder, key, bound, write } of writes) {
+      const path = now.get(bound.obj);
+      // Removed, or nameless for now: the reference stays as written.
+      if (path === undefined) continue;
+      write([path, ...bound.rest].join("."));
+      if (!remembered.has(holder)) remembered.set(holder, new Map());
+      remembered.get(holder)!.set(key, bound.obj);
+    }
+    if (url.length) schema.url = url.join("");
+  };
+}
+
+/** After `field` was renamed from `from`, points what names it inside `schema` at the new name:
+ * `bindRefs` with the old name in place. */
+export function followRename(schema: Schema, field: Field, from: string) {
+  const name = field.name;
+  field.name = from;
+  const rewrite = bindRefs(schema);
+  field.name = name;
+  rewrite();
 }
 
 /** The field paths a stored rule or `where` names, at any depth of `and` and `or`. */
@@ -77,8 +116,9 @@ function whereNames(rule: unknown, out: string[] = []): string[] {
   else if (isObj(rule))
     for (const [k, v] of Object.entries(rule)) {
       if (k === "and" || k === "or") whereNames(Array.isArray(v) ? v : isObj(v) ? Object.values(v) : [], out);
-      // A role or signed-in rule names no field.
-      else if (!((k === "role" || k === "signedIn") && Object.keys(rule).length === 1)) out.push(k);
+      // A role rule holds a name or names, a signed-in rule a boolean; a field called role or
+      // signedIn holds an operator object.
+      else if (!(k === "role" && (typeof v === "string" || Array.isArray(v))) && !(k === "signedIn" && typeof v === "boolean")) out.push(k);
     }
   return out;
 }
@@ -95,7 +135,7 @@ export function readersOf(world: SchemaEntry[], schema: Schema, path: string): s
   };
   if (isObj(schema.access) && Object.values(schema.access).some((r) => names(r, path))) line(schema, t("builder.rename.accessRule"));
   each(schema.fields, (f) => {
-    if (isObj(f.access) && Object.values(f.access).some((r) => names(r, path))) line(schema, fieldLabel(f));
+    if (isObj(f.access) && Object.values(f.access).some((r) => names(r, path))) line(schema, t("builder.rename.fieldAccess", { label: fieldLabel(f) }));
   });
   for (const { schema: s } of world) {
     if (s.slug === schema.slug) continue;
