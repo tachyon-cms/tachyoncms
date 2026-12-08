@@ -1,3 +1,4 @@
+import "./text.ts";
 import { t } from "#lib/i18n/t.ts";
 import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import { ACCOUNT_KEYS, BLOCK_ROW_KEYS, RESERVED_FIELD_NAMES, builtInNames } from "./checks.ts";
@@ -112,7 +113,8 @@ export function offered(place: Place, world: SchemaEntry[]): { choice: TypeChoic
 /** The names the server keeps for itself at `list`'s level (pass them to `apiName` with the
  * siblings' names). */
 export function reservedAt(schema: Schema, list: Field[]): string[] {
-  if (schema.kind === "block" ? levelOf(schema, list) === "" : inBlockRow(schema, list)) return [...BLOCK_ROW_KEYS];
+  // A shared block's own fields are a block row's, as is a block type's anywhere.
+  if ((schema.kind === "block" && levelOf(schema, list) === "") || inBlockRow(schema, list)) return [...BLOCK_ROW_KEYS];
   if (levelOf(schema, list) !== "") return [];
   const out = [...RESERVED_FIELD_NAMES];
   if (schema.versions?.drafts) out.push("publishedAt");
@@ -132,11 +134,20 @@ export function namesAt(list: Field[]): string[] {
   });
 }
 
+const LIGATURES: Record<string, string> = { ß: "ss", æ: "ae", Æ: "Ae", œ: "oe", Œ: "Oe", ø: "o", Ø: "O", ł: "l", Ł: "L", đ: "d", Đ: "D" };
+/** `text` with accents and ligatures folded to plain letters, and fullwidth forms made ASCII:
+ * "Crème" reads "Creme", "Straße" "Strasse", "Ｐｒｉｃｅ" "Price". */
+export const fold = (text: string): string =>
+  text
+    .replace(/[ßæÆœŒøØłŁđĐ]/g, (c) => LIGATURES[c])
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "");
+
 const MAX = 64;
 /** A name from `label`: its letters and digits camelCased, accents folded, `field` when nothing's
  * left or it would start with a digit, 64 characters at most, and numbered past `taken`. */
 export function apiName(label: string, taken: string[] = []): string {
-  const words = label.normalize("NFD").match(/[A-Za-z0-9]+/g) ?? [];
+  const words = fold(label).match(/[A-Za-z0-9]+/g) ?? [];
   const cap = (w: string) => w.charAt(0).toUpperCase() + w.slice(1);
   let base = words.map((w, i) => (i ? cap(w.toLowerCase()) : w.toLowerCase())).join("");
   if (!base) base = "field";
@@ -147,6 +158,13 @@ export function apiName(label: string, taken: string[] = []): string {
     const name = `${base.slice(0, MAX - String(n).length)}${n}`;
     if (!taken.includes(name)) return name;
   }
+}
+
+/** A block type's slug from its label: lowercase words joined by `_`, `block` when nothing's
+ * left, `block_` before a leading digit. */
+export function blockSlug(label: string): string {
+  const slug = (fold(label).toLowerCase().match(/[a-z0-9]+/g) ?? []).join("_");
+  return (!slug ? "block" : /^\d/.test(slug) ? `block_${slug}` : slug).slice(0, MAX);
 }
 
 /** The options the Add field dialog asks for (D7's short forms), as the keys they write. */

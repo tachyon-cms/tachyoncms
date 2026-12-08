@@ -1,4 +1,5 @@
 <script lang="ts">
+  import "./text.ts";
   import { page } from "$app/state";
   import { request } from "#lib/api/client.ts";
   import { ApiError } from "#lib/api/errors.ts";
@@ -9,7 +10,7 @@
   import Banner from "#lib/ui/Banner.svelte";
   import AddField from "./AddField.svelte";
   import { createDraft, type Draft } from "./draft.svelte.ts";
-  import { namesAt, reservedAt } from "./types.ts";
+  import { namesAt } from "./types.ts";
 
   // The page both `new/` and `edit/[slug]/` mount: with a slug, the stored type; without, a
   // fresh one of `kind` that step 19's create flow saves (pre-flight M13).
@@ -73,7 +74,7 @@
             <AddField
               place={{ top: draft.schema.kind !== "block", inList: draft.schema.kind === "block", global: draft.schema.kind === "global" }}
               world={loaded.world}
-              taken={[...namesAt(fields), ...reservedAt(draft.schema, fields)]}
+              taken={namesAt(fields)}
               to={name}
               schema={draft.schema}
               list={fields}

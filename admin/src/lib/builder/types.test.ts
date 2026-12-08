@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
-import { apiName, namesAt, offered, reservedAt, shortForm, TYPES, typeName, type Place } from "./types.ts";
+import { apiName, blockSlug, namesAt, offered, reservedAt, shortForm, TYPES, typeName, type Place } from "./types.ts";
 
 const entry = (schema: Schema): SchemaEntry => ({ id: schema.slug, schemaVersion: 1, schema, builtin: false, dataOnly: [] });
 const posts: Schema = { slug: "posts", fields: [] };
@@ -29,8 +29,24 @@ test("apiName folds accents, falls back, and caps the length", () => {
   expect(next).toHaveLength(64);
   expect(next).toBe(`${"a".repeat(63)}2`);
   // Every result is an identifier the server takes.
+  expect(apiName("Ünïcödé — mixed 42")).toBe("unicodeMixed42");
   for (const label of ["Café au lait", "価格", "2nd line", "a".repeat(300), "!!!", "Ünïcödé — mixed 42"])
     expect(apiName(label)).toMatch(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/);
+});
+
+test("accents and ligatures fold to plain letters, for names and block slugs alike", () => {
+  expect(apiName("Crème brûlée")).toBe("cremeBrulee");
+  expect(apiName("Résumé")).toBe("resume");
+  expect(apiName("São Paulo")).toBe("saoPaulo");
+  expect(apiName("Łódź")).toBe("lodz");
+  expect(apiName("Œuvre")).toBe("oeuvre");
+  expect(apiName("Straße")).toBe("strasse");
+  expect(apiName("Ærø")).toBe("aero");
+  expect(apiName("Ｐｒｉｃｅ")).toBe("price");
+  expect(blockSlug("Crème")).toBe("creme");
+  expect(blockSlug("Hero banner")).toBe("hero_banner");
+  expect(blockSlug("2 columns")).toBe("block_2_columns");
+  expect(blockSlug("価格")).toBe("block");
 });
 
 test("reservedAt depends on the level and the collection", () => {
@@ -49,6 +65,12 @@ test("reservedAt depends on the level and the collection", () => {
   // A shared block's own fields are a block row's.
   const cta: Schema = { slug: "cta", kind: "block", fields: [] };
   expect(reservedAt(cta, cta.fields)).toEqual(["id", "blockType"]);
+  // A block type inside a shared block is a block row too, and a group there isn't.
+  const inner = { slug: "card", fields: [] as Field[] };
+  const box: Field = { name: "box", type: "group", fields: [] };
+  const deck: Schema = { slug: "deck", kind: "block", fields: [{ name: "cards", type: "blocks", blocks: [inner] }, box] };
+  expect(reservedAt(deck, inner.fields)).toEqual(["id", "blockType"]);
+  expect(reservedAt(deck, box.fields!)).toEqual([]);
   const users: Schema = { slug: "users", fields: [] };
   expect(reservedAt(users, users.fields)).toEqual(expect.arrayContaining(["email", "role", "password"]));
 });

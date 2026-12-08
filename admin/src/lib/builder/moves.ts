@@ -1,3 +1,4 @@
+import "./text.ts";
 import { t } from "#lib/i18n/t.ts";
 import type { Field, Schema } from "#lib/session.svelte.ts";
 import type { Draft } from "./draft.svelte.ts";

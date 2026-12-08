@@ -54,3 +54,28 @@ fn admin_roundtrip_fixtures_are_in_the_servers_compact_form() {
         assert_eq!(schema.to_compact_json(), f, "{}", f["slug"]);
     }
 }
+
+#[test]
+fn admin_add_field_fixture_is_a_schema_the_server_takes() {
+    // Add field writes each type as this fixture has it (AddField.svelte.test.ts), so every
+    // field it makes has to parse and pass the server's own checks.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/builder/fixtures/add-field.json"
+    );
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for s in file["others"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain([&file["schema"]])
+    {
+        let schema: tachyon_core::schema::CollectionSchema =
+            serde_json::from_value(s.clone()).unwrap();
+        schema
+            .check()
+            .unwrap_or_else(|e| panic!("{}: {e}", s["slug"]));
+    }
+    // One field of every type the picker offers, after the title and author it starts from.
+    assert_eq!(file["schema"]["fields"].as_array().unwrap().len(), 2 + 24);
+}

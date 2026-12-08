@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
+import builder from "./builder.json";
 import en from "./en.json";
 import { t } from "./t.ts";
 
@@ -28,7 +29,14 @@ test("every literal key exists and every key is used", () => {
       used.add(key);
     }
   }
-  const keys = new Set(Object.keys(en).map((key) => key.replace(/_(one|other)$/, "")));
+  const keys = new Set([...Object.keys(en), ...Object.keys(builder)].map((key) => key.replace(/_(one|other)$/, "")));
   expect([...used].filter((key) => !keys.has(key))).toEqual([]);
   expect([...keys].filter((key) => !used.has(key))).toEqual([]);
+});
+
+test("the builder's text is kept apart from the rest, so sign-in doesn't load it", () => {
+  // Every builder.* key lives in builder.json, nothing else does, and no key is in both.
+  expect(Object.keys(en).filter((key) => key.startsWith("builder."))).toEqual([]);
+  expect(Object.keys(builder).filter((key) => !key.startsWith("builder."))).toEqual([]);
+  expect(Object.keys(builder).filter((key) => key in en)).toEqual([]);
 });

@@ -1,3 +1,4 @@
+import "./text.ts";
 import { expandBlockRef, join } from "#lib/form/conditions.ts";
 import { t } from "#lib/i18n/t.ts";
 import { dataFields } from "#lib/schema/data-fields.ts";

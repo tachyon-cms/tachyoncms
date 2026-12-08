@@ -1,10 +1,11 @@
 <script lang="ts">
+  import "./text.ts";
   import { tick } from "svelte";
   import { t } from "#lib/i18n/t.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
   import Dialog from "#lib/ui/Dialog.svelte";
-  import { apiName, choiceHint, choiceName, familyName, offered, reservedAt, shortForm, type Family } from "./types.ts";
+  import { apiName, blockSlug, choiceHint, choiceName, familyName, offered, reservedAt, shortForm, type Family } from "./types.ts";
 
   // The type picker and the least each type needs (D7). Add field hands the new field to the
   // caller, which appends it, closes this and moves focus to the new row's Label; Cancel only
@@ -21,21 +22,27 @@
   }: {
     place: { top: boolean; inList: boolean; global: boolean };
     world: SchemaEntry[];
-    /** The names the new field can't have: its siblings' and the level's reserved ones. */
+    /** Its siblings' names; the level's reserved ones are added here. */
     taken: string[];
     /** What it's added to, as the title says it: "Posts", "SEO". */
     to: string;
     /** The content type being edited, for the slug's source, a join's target and a virtual's link. */
-    schema?: Schema;
+    schema: Schema;
     /** The list the field goes into, for the level's reserved names. */
-    list?: Field[];
+    list: Field[];
     onadd: (f: Field) => void;
     onclose: () => void;
   } = $props();
   const uid = $props.id();
 
   const FAMILIES: Family[] = ["basic", "choices", "content", "layout", "advanced"];
-  const choices = $derived(offered(place, world));
+  // What the place takes, with join and virtual off while there's nothing for them to read.
+  const choices = $derived(
+    offered(place, world).map(({ choice: c, reason }) => ({
+      choice: c,
+      reason: reason ?? (c.id === "join" && !joins.length ? t("builder.add.noJoin") : c.virtual && !links.length ? t("builder.add.noLink") : undefined),
+    })),
+  );
   let picked = $state("text");
   const choice = $derived(choices.find((c) => c.choice.id === picked)!.choice);
   const form = $derived(shortForm(choice));
@@ -46,7 +53,7 @@
   let label = $state("");
   let custom = $state<string | null>(null);
   let required = $state(false);
-  const reserved = $derived(schema && list ? reservedAt(schema, list) : []);
+  const reserved = $derived(reservedAt(schema, list));
   const name = $derived(custom ?? apiName(label, [...taken, ...reserved]));
 
   // Short forms.
@@ -65,6 +72,8 @@
   const holdsFiles = (s: Schema) => s.upload === true || (typeof s.upload === "object" && s.upload !== null);
   const linkable = $derived(world.filter((e) => isCollection(e.schema) && (choice.kind !== "upload" || holdsFiles(e.schema))));
   const shared = $derived(world.filter((e) => e.schema.kind === "block"));
+  // What's ticked among what this type can link to: a switch of type drops the rest.
+  const chosen = $derived(targets.filter((s) => linkable.some((e) => e.schema.slug === s)));
   const targetsOf = (f: Field): string[] => (typeof f.relationTo === "string" ? [f.relationTo] : Array.isArray(f.relationTo) ? (f.relationTo as string[]) : []);
 
   /** Data fields at a level with their paths, through layout and into groups and named tabs. */
@@ -80,23 +89,24 @@
   const isLink = (f: Field) => f.type === "relationship" || f.type === "upload";
   const single = (f: Field) => f.hasMany !== true && f.multiple !== true && typeof f.virtual !== "string";
   // A slug is made from a top-level single text field.
-  const sources = $derived(paths(schema?.fields ?? []).filter(([p, f]) => !p.includes(".") && f.type === "text" && single(f)));
+  const sources = $derived(paths(schema.fields).filter(([p, f]) => !p.includes(".") && f.type === "text" && single(f)));
   // A join lists another collection's documents whose link field points here.
   const joins = $derived(
     world
-      .filter((e) => isCollection(e.schema) && schema?.slug)
-      .map((e) => [e, paths(e.schema.fields).filter(([, f]) => isLink(f) && targetsOf(f).includes(schema!.slug))] as const)
+      .filter((e) => isCollection(e.schema) && schema.slug)
+      .map((e) => [e, paths(e.schema.fields).filter(([, f]) => isLink(f) && targetsOf(f).includes(schema.slug))] as const)
       .filter(([, on]) => on.length),
   );
   const joinFields = $derived(joins.find(([e]) => e.schema.slug === joinFrom)?.[1] ?? []);
   // A virtual reads through a single link to one collection, into a stored field holding one value.
-  const links = $derived(paths(schema?.fields ?? []).filter(([, f]) => isLink(f) && single(f) && typeof f.relationTo === "string"));
+  const links = $derived(paths(schema.fields).filter(([, f]) => isLink(f) && single(f) && typeof f.relationTo === "string"));
   const READABLE = ["text", "textarea", "number", "checkbox", "boolean", "date", "email", "url", "code", "json", "point", "select", "radio", "slug"];
-  const readable = $derived.by(() => {
+  const linkedTo = $derived.by(() => {
     const f = links.find(([p]) => p === link)?.[1];
-    const there = world.find((e) => e.schema.slug === f?.relationTo)?.schema;
-    return there ? paths(there.fields).filter(([, g]) => READABLE.includes(g.type) && single(g)) : [];
+    return world.find((e) => e.schema.slug === f?.relationTo)?.schema;
   });
+  const readable = $derived(linkedTo ? paths(linkedTo.fields).filter(([, g]) => READABLE.includes(g.type) && single(g)) : []);
+  const nothingToShow = $derived(t("builder.add.nothingToShow", { type: linkedTo ? labelOf(linkedTo).plural : "" }));
 
   // A short form's first choice, picked for you while it's the obvious one.
   $effect(() => {
@@ -108,20 +118,13 @@
     if (!shared.some((e) => e.schema.slug === sharedBlock)) sharedBlock = shared[0]?.schema.slug ?? "";
   });
   $effect(() => {
-    if (linkable.length === 1 && !targets.length) targets = [linkable[0].schema.slug];
+    if (linkable.length === 1 && !chosen.length) targets = [linkable[0].schema.slug];
   });
 
   // Checked from the first Add field on, so each error goes as soon as it's fixed.
   let tried = $state(false);
   const errors = $derived(tried ? check() : {});
   const missing = (what: string) => `${what} ${t("check.required")}`;
-
-  /** A block type's slug from its label: lowercase words joined by `_`. */
-  function blockSlug(text: string): string {
-    const words = text.normalize("NFD").toLowerCase().match(/[a-z0-9]+/g) ?? [];
-    const slug = words.join("_").slice(0, 64);
-    return !slug ? "block" : /^\d/.test(slug) ? `block_${slug}`.slice(0, 64) : slug;
-  }
 
   function check(): Record<string, string> {
     const out: Record<string, string> = {};
@@ -132,13 +135,13 @@
       else if (taken.includes(custom)) out.name = t("builder.check.duplicateName");
     }
     if (form.includes("options") && !options().length) out.options = missing(t("builder.add.choices"));
-    if (form.includes("relationTo") && !targets.length) out.relationTo = t("builder.check.linkTarget");
+    if (form.includes("relationTo") && !chosen.length) out.relationTo = t("builder.check.linkTarget");
     if (form.includes("blocks")) {
       if (blockMode === "new" && !blockLabel.trim()) out.blockLabel = missing(t("builder.add.blockLabel"));
       if (blockMode === "shared" && !sharedBlock) out.blockLabel = t("builder.check.blockRef");
     }
-    if (form.includes("collection") && !joinOn) out.join = t("builder.check.joinTarget");
-    if (form.includes("virtual") && !readField) out.virtual = t("builder.add.noLink");
+    if (form.includes("collection") && !joinOn) out.join = t("builder.add.noJoin");
+    if (form.includes("virtual") && !readField) out.virtual = links.length ? nothingToShow : t("builder.add.noLink");
     return out;
   }
 
@@ -148,10 +151,12 @@
     if (choice.kind === "row") return { type: "row", fields: [] };
     if (choice.kind === "collapsible") return { type: "collapsible", label: label.trim(), fields: [] };
     if (choice.kind === "tabs") return { type: "tabs", tabs: [{ label: label.trim(), fields: [] }] };
+    // A group and a repeater hold a field list, empty to start.
+    if (choice.kind === "group" || choice.kind === "array") return { name, type: choice.kind, label: label.trim(), ...(canRequire && required ? { required: true } : {}), fields: [] };
     const f: Field = { name, type: choice.kind, label: label.trim() };
     if (canRequire && required) f.required = true;
     if (form.includes("options")) f.options = options();
-    if (form.includes("relationTo")) f.relationTo = targets.length === 1 ? targets[0] : [...targets];
+    if (form.includes("relationTo")) f.relationTo = chosen.length === 1 ? chosen[0] : [...chosen];
     if (form.includes("from") && from) f.from = from;
     if (form.includes("blocks"))
       f.blocks = [blockMode === "new" ? { slug: blockSlug(blockLabel), labels: { singular: blockLabel.trim(), plural: blockLabel.trim() }, fields: [] } : { blockRef: sharedBlock }];
@@ -174,7 +179,14 @@
     if (!first) return onadd(build());
     await tick();
     const at = document.querySelector<HTMLElement>(`[aria-describedby~="${uid}-${first}-err"]`);
-    (at instanceof HTMLFieldSetElement ? at.querySelector("input") : at)?.focus();
+    at?.focus();
+  }
+
+  let details: HTMLElement;
+  /** A type picked with the pointer: show the form that came up below. Arrow keys (a click of
+   * detail 0) leave the dialog where it is. */
+  function shown(e: MouseEvent) {
+    if (e.detail > 0) details.scrollIntoView({ block: "nearest" });
   }
 
   async function change() {
@@ -210,6 +222,7 @@
                     bind:group={picked}
                     disabled={!!reason}
                     aria-describedby="{uid}-t-{c.id}-hint"
+                    onclick={shown}
                   />
                   <label for="{uid}-t-{c.id}">{choiceName(c)}</label>
                   <span id="{uid}-t-{c.id}-hint" class="desc">{reason ?? choiceHint(c)}</span>
@@ -221,7 +234,7 @@
       {/each}
     </div>
 
-    <div class="details">
+    <div class="details" bind:this={details}>
       {#if choice.kind !== "row"}
         <label for="{uid}-label">{labelText}</label>
         <input id="{uid}-label" type="text" bind:value={label} required {...err("label")} />
@@ -252,10 +265,10 @@
       {/if}
 
       {#if form.includes("relationTo")}
-        <fieldset class="plain" aria-describedby={errors.relationTo ? `${uid}-relationTo-err` : undefined}>
+        <fieldset class="plain">
           <legend>{choice.kind === "upload" ? t("builder.add.filesFrom") : t("builder.add.linksTo")}</legend>
           {#each linkable as e (e.schema.slug)}
-            <p class="check"><label><input type="checkbox" value={e.schema.slug} bind:group={targets} /> {labelOf(e.schema).plural}</label></p>
+            <p class="check"><label><input type="checkbox" value={e.schema.slug} bind:group={targets} {...err("relationTo")} /> {labelOf(e.schema).plural}</label></p>
           {/each}
         </fieldset>
         {@render problem("relationTo")}
@@ -299,23 +312,25 @@
             {#each joinFields as [p, f] (p)}<option value={p}>{fieldLabel(f)}</option>{/each}
           </select>
         {:else}
-          <p class="hint" id="{uid}-join-err">{t("builder.check.joinTarget")}</p>
+          <p class="hint" id="{uid}-join-err">{t("builder.add.noJoin")}</p>
         {/if}
       {/if}
 
       {#if form.includes("virtual")}
         {#if links.length}
           <label for="{uid}-link">{t("builder.add.virtualLink")}</label>
-          <select id="{uid}-link" bind:value={link}>
+          <select id="{uid}-link" bind:value={link} aria-describedby={readable.length ? undefined : `${uid}-virtual-err`}>
             {#each links as [p, f] (p)}<option value={p}>{fieldLabel(f)}</option>{/each}
           </select>
-          <label for="{uid}-read">{t("builder.add.virtualField")}</label>
-          <select id="{uid}-read" bind:value={readField} {...err("virtual")}>
-            {#each readable as [p, f] (p)}<option value={p}>{fieldLabel(f)}</option>{/each}
-          </select>
-          {@render problem("virtual")}
-        {:else}
-          <p class="hint" id="{uid}-virtual-err">{t("builder.add.noLink")}</p>
+          {#if readable.length}
+            <label for="{uid}-read">{t("builder.add.virtualField")}</label>
+            <select id="{uid}-read" bind:value={readField} {...err("virtual")}>
+              {#each readable as [p, f] (p)}<option value={p}>{fieldLabel(f)}</option>{/each}
+            </select>
+            {@render problem("virtual")}
+          {:else}
+            <p class="hint" id="{uid}-virtual-err">{nothingToShow}</p>
+          {/if}
         {/if}
       {/if}
     </div>

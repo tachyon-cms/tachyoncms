@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import e2eSchemas from "../../../e2e/schema.json";
-import en from "#lib/i18n/en.json";
+import builder from "#lib/i18n/builder.json";
 import blog from "#lib/setup/blog.json";
 import type { Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import { checkSchema, RULES } from "./checks.ts";
@@ -14,7 +14,7 @@ const cases = fixture.cases as unknown as Case[];
 const entryOf = (schema: Schema): SchemaEntry => ({ id: schema.slug, schemaVersion: 1, schema, builtin: false, dataOnly: [] });
 const ruleOf = (name: string) => name.slice(0, name.indexOf(":"));
 
-const texts = en as Record<string, string>;
+const texts = builder as Record<string, string>;
 /** The schemas a case makes first; a later entry of the same slug is a change to it. */
 const worldOf = (others: Schema[] = []) => others.filter((s, i) => !others.slice(i + 1).some((x) => x.slug === s.slug)).map(entryOf);
 const run = ({ schema, others, via, builtin }: Case) => checkSchema(schema, worldOf(others), { new: via !== "put", builtin });
@@ -24,7 +24,7 @@ test.each(cases)("$name", (c) => {
   // A refusal with a code but no path (a 409) is about other schemas, so the admin puts it at "".
   const want = c.expected === null ? null : (c.expected.path ?? "");
   expect(errors[0]?.path ?? null).toBe(want);
-  // The key is built from the case's rule, so it's read from en.json rather than through t().
+  // The key is built from the case's rule, so it's read from builder.json rather than through t().
   if (c.expected !== null) expect(errors[0].message).toBe(texts[`builder.check.${ruleOf(c.name)}`]);
 });
 
@@ -38,8 +38,8 @@ test("every rule has a refused and an accepted case", () => {
 });
 
 test("every message is a builder.check key", () => {
-  // These keys have no placeholders, so t() gives each text as en.json has it.
-  const texts = new Set(Object.entries(en).flatMap(([k, text]) => (k.startsWith("builder.check.") ? [text] : [])));
+  // These keys have no placeholders, so t() gives each text as builder.json has it.
+  const texts = new Set(Object.entries(builder).flatMap(([k, text]) => (k.startsWith("builder.check.") ? [text] : [])));
   const messages = cases.flatMap((c) => run(c).map((e) => e.message));
   expect(messages.length).toBeGreaterThan(50);
   expect(messages.filter((m) => !texts.has(m))).toEqual([]);
