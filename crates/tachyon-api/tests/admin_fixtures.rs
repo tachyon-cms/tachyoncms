@@ -116,8 +116,8 @@ fn admin_add_field_fixture_is_a_schema_the_server_takes() {
 
 #[test]
 fn admin_settings_fixture_is_a_schema_the_server_takes() {
-    // The settings forms write each scalar kind's options as this fixture has them
-    // (options.svelte.test.ts), every one set away from its default.
+    // The settings forms write each kind's options as this fixture has them
+    // (options/*.svelte.test.ts), every one set away from its default.
     let file = server_takes(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../admin/src/lib/builder/fixtures/settings.json"

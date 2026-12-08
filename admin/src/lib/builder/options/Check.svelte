@@ -1,8 +1,15 @@
 <script lang="ts">
-  let { label, checked, value, onchange }: { label: string; checked: boolean; value?: string; onchange: (on: boolean) => void } = $props();
+  let {
+    label,
+    checked,
+    value,
+    disabled,
+    describedby,
+    onchange,
+  }: { label: string; checked: boolean; value?: string; disabled?: boolean; describedby?: string; onchange: (on: boolean) => void } = $props();
 </script>
 
-<label class="check"><input type="checkbox" {value} {checked} onchange={(e) => onchange(e.currentTarget.checked)} /> {label}</label>
+<label class="check"><input type="checkbox" {value} {checked} {disabled} aria-describedby={describedby} onchange={(e) => onchange(e.currentTarget.checked)} /> {label}</label>
 
 <style>
   .check {

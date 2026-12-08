@@ -218,8 +218,10 @@ test.each(linkKinds)("%s settings write exactly their keys", async (name, acts) 
   expect(field()).toEqual(START[name]);
 });
 
-test("the settings fixture ends with the choice and link kinds", () => {
-  expect(fixture.slice(-7).map((f) => f.name)).toEqual(Object.keys(START));
+test("the settings fixture has the choice and link kinds after the scalar ones", () => {
+  // The containers after them are containers.svelte.test.ts's.
+  const from = fixture.findIndex((f) => f.name === "choice");
+  expect(fixture.slice(from, from + 7).map((f) => f.name)).toEqual(Object.keys(START));
 });
 
 test("link targets list collections only; several makes it polymorphic", async () => {
