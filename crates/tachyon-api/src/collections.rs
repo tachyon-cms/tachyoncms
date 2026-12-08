@@ -82,6 +82,8 @@ fn schema_error(e: SchemaError) -> ApiError {
         },
         // Its message starts with the option's path (`url: ...`); a prefix with a space is
         // a sentence, not a path.
+        // shortcut: assumes no author-typed key sits in the prefix; locate an error at its
+        // source (as header names are) when one does.
         SchemaError::InvalidOption(message) => FieldError {
             path: place.unwrap_or_else(|| {
                 message

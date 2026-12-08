@@ -2707,7 +2707,7 @@ impl CollectionSchema {
                 &Value::Object(dp.clone()),
                 "defaultPopulate",
             )
-            .map_err(|e| SchemaError::InvalidOption(e.to_string()))?;
+            .map_err(|e| SchemaError::InvalidOption(e.to_string()).at(populate_place(&e.param)))?;
         }
         if let Some(url) = &self.url {
             self.check_url(url)?;
@@ -2776,7 +2776,8 @@ impl CollectionSchema {
                 .at(self.place(&f.name)));
             }
         }
-        crate::uploads::check(u, self.data()).map_err(SchemaError::InvalidOption)
+        crate::uploads::check(u, self.data()).map_err(SchemaError::InvalidOption)?;
+        crate::uploads::check_headers(u)
     }
 
     fn check_url(&self, url: &str) -> Result<(), SchemaError> {
@@ -3136,7 +3137,17 @@ impl CollectionSchema {
     pub fn check_option_types(input: &Value) -> Result<(), SchemaError> {
         let bad = |m: &str| Err(SchemaError::InvalidOption(m.into()));
         if let Some(u) = input.get("upload") {
-            crate::uploads::check_raw(u).map_err(SchemaError::InvalidOption)?;
+            crate::uploads::check_raw(u).map_err(|m| {
+                // A header's error starts with its name, the author's own text, so it's
+                // located at the option rather than read back out of the message.
+                let headers = m.starts_with(crate::uploads::HEADERS);
+                let e = SchemaError::InvalidOption(m);
+                if headers {
+                    e.at(crate::uploads::HEADERS)
+                } else {
+                    e
+                }
+            })?;
         }
         let versions = match input.get("versions") {
             None | Some(Value::Null | Value::Bool(_)) => return Ok(()),
@@ -3243,6 +3254,26 @@ fn unknown_key(input: &Value, known: &Value, field: &str, loc: &str) -> Result<(
     Ok(())
 }
 
+/// `defaultPopulate[seo][title]`, a select error's parameter, as the schema path
+/// `defaultPopulate.seo.title`; the option alone when a key holds a bracket or a dot, which
+/// would make the path ambiguous.
+fn populate_place(param: &str) -> String {
+    let keys = param
+        .strip_prefix("defaultPopulate[")
+        .and_then(|r| r.strip_suffix(']'))
+        .map(|r| r.split("][").collect::<Vec<_>>());
+    match keys {
+        Some(keys)
+            if keys
+                .iter()
+                .all(|k| !k.is_empty() && !k.contains(['[', ']', '.'])) =>
+        {
+            format!("defaultPopulate.{}", keys.join("."))
+        }
+        _ => "defaultPopulate".into(),
+    }
+}
+
 /// `unknown_key` at every depth of a collection option such as `versions`, named by its
 /// `path`. Where `known` holds a flag for an object given as input (`"drafts": true` for
 /// `{}`), that object's keys are all unknown.
@@ -3258,9 +3289,10 @@ fn unknown_deep(input: &Value, known: &Value, path: &str) -> Result<(), SchemaEr
     };
     for (k, v) in input {
         let Some(known) = known.get(k) else {
-            return Err(SchemaError::InvalidOption(format!(
-                "{path}: unknown option `{k}`"
-            )));
+            return Err(
+                SchemaError::InvalidOption(format!("{path}: unknown option `{k}`"))
+                    .at(format!("{path}.{k}")),
+            );
         };
         unknown_deep(v, known, &format!("{path}.{k}"))?;
     }

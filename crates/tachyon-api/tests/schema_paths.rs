@@ -385,8 +385,8 @@ async fn errors_about_another_schema_have_no_path(pool: PgPool) {
 async fn messages_are_unchanged(pool: PgPool) {
     let app = common::admin_app(pool).await;
     create(&app, json!({"slug": "docs", "fields": []})).await;
-    // A link target's message keeps naming the field by its data path; only where it's
-    // answered moved to the field's place in the schema.
+    // A link target's message is the bare one, as before; only its path moved from the
+    // field's name (`fields.cover.relationTo`) to its index in the schema sent.
     let cover = json!({"slug": "pages", "fields": [
         {"name": "cover", "type": "upload", "relationTo": "docs"}
     ]});
@@ -409,5 +409,179 @@ async fn messages_are_unchanged(pool: PgPool) {
     assert_eq!(
         refused_new(&app, order).await.1,
         "field `n`: min is greater than max"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn shared_block_references_are_refused_at_the_reference(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let pages = |reference: &str| {
+        json!({"slug": "pages", "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "hero", "fields": [{"name": "h", "type": "text"}]},
+                {"blockRef": reference}
+            ]}
+        ]})
+    };
+    assert_eq!(
+        refused_new(&app, pages("nope")).await,
+        at(
+            "fields.1.blocks.1",
+            "field `layout`: blockRef `nope` doesn't match a shared block"
+        )
+    );
+    create(&app, json!({"slug": "docs", "upload": true, "fields": []})).await;
+    let cover = json!({"name": "cover", "type": "upload", "relationTo": "docs"});
+    create(
+        &app,
+        json!({"slug": "cta", "kind": "block", "fields": [cover]}),
+    )
+    .await;
+    // docs stops holding files behind cta's back, which no route would allow.
+    sqlx::query("UPDATE collections SET schema = schema - 'upload' WHERE slug = 'docs'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let app = common::signed_in(tachyon_api::router(pool).await.unwrap(), common::ADMIN).await;
+    // Inside a shared block, at the reference: the block's own fields aren't in the schema sent.
+    assert_eq!(
+        refused_new(&app, pages("cta")).await,
+        at(
+            "fields.1.blocks.1",
+            "`docs` doesn't hold files; an upload field links only to collections with upload on"
+        )
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn join_options_and_folders_are_refused_at_the_option(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let name = json!({"name": "name", "type": "text"});
+    create(&app, json!({"slug": "authors", "fields": [name]})).await;
+    let author = json!({"name": "author", "type": "relationship", "relationTo": "authors"});
+    create(&app, json!({"slug": "posts", "fields": [author]})).await;
+    let join = |option: Value| {
+        let mut rel =
+            json!({"name": "posts", "type": "join", "collection": "posts", "on": "author"});
+        rel.as_object_mut()
+            .unwrap()
+            .extend(option.as_object().unwrap().clone());
+        json!({"slug": "authors", "fields": [name, {"name": "b", "type": "text"}, rel]})
+    };
+    assert_eq!(
+        refused_change(&app, join(json!({"where": {"titel": {"equals": "x"}}}))).await,
+        at(
+            "fields.2.where",
+            "field `posts`: where[titel][equals]: unknown field `titel`"
+        )
+    );
+    assert_eq!(
+        refused_change(&app, join(json!({"defaultSort": "titel"}))).await,
+        at(
+            "fields.2.defaultSort",
+            "field `posts`: sort: unknown field `titel`"
+        )
+    );
+    let global = json!({"slug": "site", "kind": "global", "folders": true, "fields": []});
+    assert_eq!(
+        refused_new(&app, global).await,
+        at("folders", "field ``: unknown option `folders`")
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_and_a_preview_refuse_a_missing_target_at_relation_to(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    create(
+        &app,
+        json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let schema = json!({"slug": "posts", "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "author", "type": "relationship", "relationTo": "nope"}
+    ]});
+    let want = at(
+        "fields.1.relationTo",
+        "relationTo `nope` doesn't match an existing collection",
+    );
+    assert_eq!(refused_change(&app, schema.clone()).await, want);
+    let preview = "/api/admin/collections/posts/preview";
+    assert_eq!(
+        refused(&app, "POST", preview, json!({"schema": schema})).await,
+        want
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn default_populate_is_refused_at_the_key(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let schema = |dp: Value| {
+        json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}],
+            "defaultPopulate": dp})
+    };
+    assert_eq!(
+        refused_new(&app, schema(json!({"titel": true}))).await,
+        at(
+            "defaultPopulate.titel",
+            "defaultPopulate[titel]: unknown field"
+        )
+    );
+    assert_eq!(
+        refused_new(&app, schema(json!({"title": true, "createdAt": false}))).await,
+        at(
+            "defaultPopulate",
+            "defaultPopulate: use either true or false throughout, not both"
+        )
+    );
+    // A dot in a key would make the path ambiguous, so it stays at the option.
+    assert_eq!(
+        refused_new(&app, schema(json!({"a.b": true}))).await,
+        at("defaultPopulate", "defaultPopulate[a.b]: unknown field")
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_header_name_never_makes_a_path(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let schema = json!({"slug": "media", "fields": [], "upload": {
+        "modifyResponseHeaders": {"x.a: b": "1"}
+    }});
+    assert_eq!(
+        refused_new(&app, schema).await,
+        at(
+            "upload.modifyResponseHeaders",
+            "upload.modifyResponseHeaders.x.a: b: isn't a valid header name"
+        )
+    );
+    let not_text = json!({"slug": "media", "fields": [], "upload": {
+        "modifyResponseHeaders": {"x.a: b": 1}
+    }});
+    assert_eq!(
+        refused_new(&app, not_text).await,
+        at(
+            "upload.modifyResponseHeaders",
+            "upload.modifyResponseHeaders.x.a: b: invalid type: integer `1`, expected a string"
+        )
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn nested_unknown_keys_are_refused_at_the_key(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let t = json!({"name": "title", "type": "text"});
+    let versions = json!({"slug": "posts", "fields": [t], "versions": {"drafts": {"foo": 1}}});
+    assert_eq!(
+        refused_new(&app, versions).await,
+        at(
+            "versions.drafts.foo",
+            "versions.drafts: unknown option `foo`"
+        )
+    );
+    let admin = json!({"slug": "posts", "fields": [t], "admin": {"previews": true}});
+    assert_eq!(
+        refused_new(&app, admin).await,
+        at("admin.previews", "admin: unknown option `previews`")
     );
 }
