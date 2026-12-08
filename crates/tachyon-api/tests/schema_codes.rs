@@ -212,6 +212,8 @@ async fn block_in_use(app: &Router) -> Res {
 /// change, by a server that knows.
 async fn folders_clash(pool: &PgPool, app: &Router) -> (Res, Res) {
     // Past the listener's first reload, so the change below is all this server hears of.
+    // Should that reload come later, `unknown` is refused by the route's own check instead,
+    // with the same answer; the unit test on `schema_error` pins the change's.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let made = sqlx::query("UPDATE collections SET builtin = false WHERE slug = 'folders'")
         .execute(pool)
@@ -393,4 +395,84 @@ async fn statuses_and_details_are_unchanged(pool: PgPool) {
         assert_problem(&res, status);
         assert_eq!(said(&res), detail, "{}", res.json);
     }
+}
+
+/// A change to the shared block at the bottom of `pages`' chain that nests it one block
+/// too deep: only the change itself sees it, as a server's checks skip a schema that won't
+/// expand.
+async fn over_nested(app: &Router) -> Res {
+    let deepest = tachyon_core::schema::MAX_BLOCK_NESTING;
+    let block = |i: usize, inner: Option<String>| {
+        let fields = match inner {
+            Some(r) => json!([{"name": "inner", "type": "blocks", "blocks": [{"blockRef": r}]}]),
+            None => json!([text("label")]),
+        };
+        json!({"slug": format!("b{i}"), "kind": "block", "fields": fields})
+    };
+    create(app, "/api/admin/collections", block(deepest + 1, None)).await;
+    create(app, "/api/admin/collections", block(deepest, None)).await;
+    for i in (1..deepest).rev() {
+        create(
+            app,
+            "/api/admin/collections",
+            block(i, Some(format!("b{}", i + 1))),
+        )
+        .await;
+    }
+    let layout = json!({"name": "layout", "type": "blocks", "blocks": [{"blockRef": "b1"}]});
+    create(
+        app,
+        "/api/admin/collections",
+        json!({"slug": "nested", "fields": [layout]}),
+    )
+    .await;
+    let deeper =
+        json!({"schema": block(deepest, Some(format!("b{}", deepest + 1))), "confirm": true});
+    call(
+        app,
+        "PUT",
+        &format!("/api/admin/collections/b{deepest}"),
+        deeper,
+    )
+    .await
+}
+
+/// Turning drafts off `drafted` while `picks` filters it on `_status`.
+async fn status_referrer(app: &Router) -> Res {
+    let drafted = |on: bool| json!({"slug": "drafted", "versions": {"drafts": on}, "fields": [text("title")]});
+    create(app, "/api/admin/collections", drafted(true)).await;
+    let pick = json!({"name": "post", "type": "relationship", "relationTo": "drafted",
+                      "filterOptions": {"_status": {"equals": "published"}}});
+    create(
+        app,
+        "/api/admin/collections",
+        json!({"slug": "picks", "fields": [pick]}),
+    )
+    .await;
+    let off = json!({"schema": drafted(false), "confirm": true});
+    call(app, "PUT", "/api/admin/collections/drafted", off).await
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn breaking_another_schema_inside_the_change_carries_code_referenced(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let res = over_nested(&app).await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["code"], "referenced", "{}", res.json);
+    assert_eq!(
+        said(&res),
+        "this change would break b1: field `inner`: shared blocks can nest at most 8 deep: b1 → b2 → b3 → b4 → b5 → b6 → b7 → b8 → b9"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn filters_on_status_carry_code_referenced(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let res = status_referrer(&app).await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["code"], "referenced", "{}", res.json);
+    assert_eq!(
+        said(&res),
+        "drafted can't turn drafts off while these filters use `_status` on it: picks.post; change them first"
+    );
 }

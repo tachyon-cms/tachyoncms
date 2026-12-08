@@ -820,7 +820,7 @@ async fn run_in(
         })
     };
     let breaks = |slug: &str, e: SchemaError| {
-        ChangeError::Invalid(SchemaError::InvalidChange(format!(
+        ChangeError::Invalid(SchemaError::Breaks(format!(
             "this change would break {slug}: {e}"
         )))
     };

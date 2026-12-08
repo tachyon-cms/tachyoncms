@@ -78,7 +78,8 @@ fn schema_error(e: SchemaError) -> ApiError {
         SchemaError::FoldersTaken(m) => return ApiError::Conflict(m),
         _ => {}
     }
-    ApiError::Validation(vec![match e {
+    let breaks = matches!(e, SchemaError::Breaks(_));
+    let refused = ApiError::Validation(vec![match e {
         SchemaError::At { path, message } => FieldError {
             path: place.unwrap_or(path),
             message,
@@ -102,7 +103,11 @@ fn schema_error(e: SchemaError) -> ApiError {
             path: place.unwrap_or_default(),
             message: e.to_string(),
         },
-    }])
+    }]);
+    match breaks {
+        true => refused.coded("referenced"),
+        false => refused,
+    }
 }
 
 /// Parses a schema, refusing unknown keys. Check it with `saved`, once its shared blocks are
@@ -486,11 +491,10 @@ fn check_dependents(world: &[CollectionSchema]) -> Result<(), ApiError> {
             .and_then(|()| other.check_join_targets(&lookup))
             .and_then(|()| other.check_link_targets(&lookup))
             .map_err(|e| {
-                schema_error(SchemaError::InvalidChange(format!(
+                schema_error(SchemaError::Breaks(format!(
                     "this change would break {}: {e}",
                     other.slug
                 )))
-                .coded("referenced")
             })?;
     }
     Ok(())
@@ -513,11 +517,10 @@ async fn check_rules(state: &AppState, world: &[CollectionSchema]) -> Result<(),
     access::check_rules(&world[0], &users, &roles, &lookup).map_err(schema_error)?;
     for other in &world[1..] {
         access::check_rules(other, &users, &roles, &lookup).map_err(|e| {
-            schema_error(SchemaError::InvalidChange(format!(
+            schema_error(SchemaError::Breaks(format!(
                 "this change would break {}: {e}",
                 other.slug
             )))
-            .coded("referenced")
         })?;
     }
     Ok(())
@@ -777,10 +780,18 @@ fn fault(e: &ApiError) -> bool {
 /// without a request ID, there being no request.
 fn failed(job: &Job, e: ApiError, retry: bool) -> JobError {
     // Logged and kept: as long as the answer, at most.
-    let e = match e {
-        ApiError::Validation(errors) => ApiError::Validation(crate::error::capped(errors)),
-        e => e,
-    };
+    fn cap(e: ApiError) -> ApiError {
+        match e {
+            ApiError::Validation(errors) => ApiError::Validation(crate::error::capped(errors)),
+            ApiError::Coded { code, extra, inner } => ApiError::Coded {
+                code,
+                extra,
+                inner: Box::new(cap(*inner)),
+            },
+            e => e,
+        }
+    }
+    let e = cap(e);
     let error = format!("{e:?}");
     if retry && job.attempts < job.max_attempts {
         return JobError::Retry(error);
@@ -1164,5 +1175,57 @@ mod tests {
         assert_eq!(version(&pool).await, 2, "the change went in once");
         let done = jobs::status(&pool, id).await.unwrap().unwrap();
         assert_eq!((done.state.as_str(), done.attempts), ("done", 2));
+    }
+
+    #[test]
+    fn the_folders_slug_clash_has_no_code() {
+        let e = schema_error(SchemaError::FoldersTaken(tachyon_db::folders::TAKEN.into()));
+        let (status, body) = e.problem();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["detail"], tachyon_db::folders::TAKEN);
+        assert!(body.get("code").is_none(), "{body}");
+    }
+
+    #[test]
+    fn a_slug_taken_inside_the_change_says_taken() {
+        let e = change_error(ChangeError::Db(DbError::Conflict("collection `x`".into())));
+        let (status, body) = e.problem();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "taken");
+        assert_eq!(body["detail"], "collection `x` already exists");
+    }
+
+    #[test]
+    fn a_failed_job_keeps_a_coded_refusal_capped() {
+        let max = tachyon_core::validate::MAX_ERRORS;
+        let errors = (0..max + 50)
+            .map(|i| FieldError {
+                path: format!("f{i}"),
+                message: "has duplicate values; make them unique first".into(),
+            })
+            .collect();
+        let job = Job {
+            id: Uuid::nil(),
+            kind: SCHEMA_CHANGE.into(),
+            document_id: None,
+            collection_id: None,
+            payload: json!({}),
+            attempts: 1,
+            max_attempts: 1,
+            created_by: None,
+            key_id: None,
+            run_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let e = ApiError::Validation(errors).coded("duplicates");
+        let JobError::Failed { error, result } = failed(&job, e, false) else {
+            panic!("not failed");
+        };
+        assert_eq!(result["problem"]["code"], "duplicates");
+        assert_eq!(
+            result["problem"]["errors"].as_array().unwrap().len(),
+            max + 1
+        );
+        // What's logged and kept is capped as the answer is.
+        assert!(!error.contains(&format!("f{}", max + 49)), "{error}");
     }
 }
