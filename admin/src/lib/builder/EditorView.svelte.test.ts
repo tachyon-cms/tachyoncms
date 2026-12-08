@@ -5,6 +5,13 @@ import { type Access, type Field, type Schema, type SchemaEntry, session } from 
 import { createDraft, type Draft } from "./draft.svelte.ts";
 import EditorView from "./EditorView.svelte";
 
+// Counts the forms the view builds.
+const forms = vi.hoisted(() => ({ made: 0 }));
+vi.mock("#lib/form/form.svelte.ts", async (load) => {
+  const real = await load<typeof import("#lib/form/form.svelte.ts")>();
+  return { ...real, createForm: (...a: Parameters<typeof real.createForm>) => (forms.made++, real.createForm(...a)) };
+});
+
 // The editor view (D10): the real edit form, drawn from the draft, with writes off.
 
 // jsdom lays nothing out; ProseMirror measures ranges when focus scrolls the caret into view.
@@ -59,8 +66,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function draw(draft: Draft, { world = [stored], baseline = stored as SchemaEntry | null, onselect = vi.fn() } = {}) {
-  const props = $state({ draft, world, baseline, selected: null as Field | null, onselect });
+function draw(draft: Draft, { world = [stored], baseline = stored as SchemaEntry | null, onselect = vi.fn(), hidden = false } = {}) {
+  const props = $state({ draft, world, baseline, selected: null as Field | null, onselect, hidden });
   render(EditorView, { props });
   return props;
 }
@@ -319,4 +326,22 @@ test("sidebar fields keep their editors' state when reordered", async () => {
   await vi.advanceTimersByTimeAsync(200);
   expect(screen.getByRole("button", { name: "First" }).getAttribute("aria-expanded")).toBe("false");
   expect(screen.getByRole("button", { name: "Second" }).getAttribute("aria-expanded")).toBe("true");
+});
+
+test("hidden, the view builds no form; shown, it draws the draft at once", async () => {
+  vi.useFakeTimers();
+  try {
+    forms.made = 0;
+    const draft = createDraft(stored);
+    const props = draw(draft, { hidden: true });
+    draft.schema.fields.push({ name: "subtitle", type: "text", label: "Subtitle" });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(forms.made).toBe(0);
+    props.hidden = false;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forms.made).toBe(1);
+    expect(screen.getByRole("textbox", { name: "Subtitle" })).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
 });

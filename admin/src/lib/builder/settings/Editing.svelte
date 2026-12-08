@@ -81,6 +81,7 @@
       value={secondsText}
       aria-invalid={badSeconds || autosaveErrors.length ? "true" : undefined}
       aria-describedby={badSeconds || autosaveErrors.length ? `${uid}-seconds` : undefined}
+      onblur={() => !seconds?.trim() && (seconds = null)}
       oninput={(e) => {
         seconds = e.currentTarget.value;
         const n = seconds.trim() ? parseNumber(seconds) : null;
@@ -114,6 +115,7 @@
     value={keptText}
     aria-invalid={badKept ? "true" : undefined}
     aria-describedby={badKept ? `${uid}-kept` : undefined}
+    onblur={() => !kept?.trim() && (kept = null)}
     oninput={(e) => {
       kept = e.currentTarget.value;
       const n = count(kept);

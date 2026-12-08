@@ -9,7 +9,7 @@
   import { t } from "#lib/i18n/t.ts";
   import { builderHref, typesHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
-  import { errorText, type Field, type Problem, type Schema, type SchemaEntry } from "#lib/session.svelte.ts";
+  import { errorText, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
   import { checkSchema } from "./checks.ts";
@@ -17,6 +17,7 @@
   import { createDraft, type Draft } from "./draft.svelte.ts";
   import FieldList from "./FieldList.svelte";
   import { nameOf } from "./moves.ts";
+  import { sectionIds, sectionOf, sectionTitle } from "./types.ts";
   import Removed from "./Removed.svelte";
 
   // The page both `new/` and `edit/[slug]/` mount: with a slug, the stored type; without, a
@@ -100,32 +101,17 @@
   });
   // A type-level error is under its Settings section, named by it; one about nothing the tabs
   // draw (a block's options) is said as is.
-  const REFERRERS: Record<string, string> = { statusReferrers: "versions.drafts", uploadReferrers: "upload" };
-  // The sections each kind's Settings tab draws (SettingsTab).
-  const sectionsOf = (s: Schema): string[] =>
-    s.kind === "block"
-      ? ["labels"]
-      : s.slug === "users"
-        ? ["labels", "admin"]
-        : s.kind === "global"
-          ? ["labels", "versions", "admin"]
-          : ["labels", "versions", "admin", "url", "defaultPopulate", "folders"];
-  const sectionOf = (path: string) =>
-    draft &&
-    sectionsOf(draft.schema).includes(path.split(".")[0]) &&
-    ({
-      labels: t("builder.settings.names"),
-      versions: t("builder.settings.editing"),
-      admin: t("builder.settings.listScreen"),
-      url: t("builder.settings.permalink"),
-      defaultPopulate: t("builder.settings.whenLinked"),
-      folders: t("builder.settings.folders"),
-    })[path.split(".")[0]];
+  // shortcut: `uploadReferrers` goes to Files once 17.2 draws it.
+  const REFERRERS: Record<string, string> = { statusReferrers: "versions.drafts" };
+  const sectionOfError = (path: string) => {
+    const id = draft && sectionOf(path);
+    return id && sectionIds(draft.schema).includes(id) ? sectionTitle(id) : undefined;
+  };
   const summary = $derived(
     checks.map(({ field, message, path, rule }) => {
       if (field) return { label: nameOf(field), message, target: `row-${keyOf(field)}` };
       const at = path || REFERRERS[rule] || "";
-      const section = sectionOf(at);
+      const section = sectionOfError(at);
       return section ? { label: section, message, target: `setting-${at}` } : { label: "", message };
     }),
   );

@@ -116,12 +116,17 @@
     [shown, form] = [{ schema, live }, next];
   }
 
-  // Drawn at once, then again at each pause of 150 ms in the draft's changes.
+  // Drawn at once, then again at each pause of 150 ms in the draft's changes. Hidden, it
+  // draws nothing, and draws at once when shown again.
   let drawn = false;
   $effect(() => {
     // Every key of the draft, so any change runs this.
     JSON.stringify(draft.schema);
     void [world, baseline, draft.version];
+    if (hidden) {
+      drawn = false;
+      return;
+    }
     if (!drawn) {
       drawn = true;
       untrack(derive);

@@ -15,7 +15,7 @@
   const s = $derived(draft.schema);
   // Users' built-in names, each falling back to the slug as words, never to the other one.
   const labels = $derived(
-    (readOnly ? { singular: s.labels?.singular || humanise(s.slug), plural: s.labels?.plural || humanise(s.slug) } : (s.labels ?? {})) as Labels,
+    (readOnly ? { singular: s.labels?.singular ?? humanise(s.slug), plural: s.labels?.plural ?? humanise(s.slug) } : (s.labels ?? {})) as Labels,
   );
   const half = $derived(s.labels && !readOnly ? (!labels.singular ? "singular" : !labels.plural ? "plural" : undefined) : undefined);
 
@@ -56,6 +56,7 @@
   <label
     >{t("builder.settings.plural")}
     <input
+    id="setting-labels.plural"
     type="text"
     readonly={readOnly}
     value={labels.plural ?? ""}
@@ -66,6 +67,7 @@
   <label
     >{t("builder.settings.singular")}
     <input
+    id="setting-labels.singular"
     type="text"
     readonly={readOnly}
     value={labels.singular ?? ""}

@@ -7,7 +7,7 @@
   import { checkSchema } from "../checks.ts";
   import type { Draft } from "../draft.svelte.ts";
   import Check from "../options/Check.svelte";
-  import { inSentence } from "../types.ts";
+  import { inSentence, sectionIds, sectionOf, sectionTitle } from "../types.ts";
   import Editing from "./Editing.svelte";
   import ListScreen from "./ListScreen.svelte";
   import Names from "./Names.svelte";
@@ -29,24 +29,11 @@
   const uid = $props.id();
   const s = $derived(draft.schema);
   const users = $derived(s.slug === "users");
-  const kind = $derived(s.kind ?? "collection");
-  const collection = $derived(kind === "collection" && !users);
   // The client checks (D14), each shown at the control that writes its path.
   const checks = $derived(checkSchema(s, world));
   const errorsAt = (path: string | null, rule?: string) =>
     checks.filter((e) => (path !== null && (e.path === path || e.path.startsWith(`${path}.`))) || e.rule === rule).map((e) => e.message);
-  const sections = $derived(
-    [
-      { id: "names", title: t("builder.settings.names") },
-      kind !== "block" && !users && { id: "editing", title: t("builder.settings.editing") },
-      kind !== "block" && { id: "list", title: t("builder.settings.listScreen") },
-      collection && { id: "url", title: t("builder.settings.permalink") },
-      collection && { id: "linked", title: t("builder.settings.whenLinked") },
-      collection && s.slug !== "folders" && { id: "folders", title: t("builder.settings.folders") },
-      kind !== "block" && !users && { id: "access", title: t("builder.settings.access") },
-      kind !== "block" && !users && { id: "preview", title: t("builder.settings.previewPane") },
-    ].filter((x) => !!x),
-  );
+  const sections = $derived(sectionIds(s).map((id) => ({ id, title: sectionTitle(id) })));
   const folders = $derived(errorsAt("folders"));
 
   // Each control's id is `setting-<path>`: the path's own, else the nearest one above it
@@ -56,8 +43,10 @@
     if (path === null) return;
     void tick().then(() => {
       const steps = path.split(".");
-      for (let n = steps.length; n > 0; n--) {
-        const el = document.getElementById(`setting-${steps.slice(0, n).join(".")}`);
+      // Else its section, which every path a check reports here has.
+      const ids = [...steps.map((_, i) => `setting-${steps.slice(0, steps.length - i).join(".")}`), `setting-section-${sectionOf(path)}`];
+      for (const id of ids) {
+        const el = document.getElementById(id);
         if (el) {
           el.focus();
           break;
@@ -69,7 +58,7 @@
 </script>
 
 {#each sections as section (section.id)}
-  <div class="section">
+  <div class="section" id="setting-section-{section.id}" tabindex="-1" role="group" aria-label={section.title}>
     <h2 id="{uid}-{section.id}">{section.title}</h2>
     <div>
       {#if section.id === "names"}

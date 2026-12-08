@@ -389,3 +389,33 @@ test("a check's path focuses its control, or the nearest one above it", async ()
   await view.rerender({ focusOn: "versions.drafts" });
   await vi.waitFor(() => expect(document.activeElement).toBe(box("Drafts: save work before it's published")));
 });
+
+test("a refused selection stays editable, and a tick writes a clean one", async () => {
+  const draft = open(posts({ defaultPopulate: { title: true, summary: false } }));
+  const why = "Populate only fields this content type has, all ticked or all left out";
+  expect(screen.getByText(why)).toBeTruthy();
+  const g = inGroup("Other content that links here gets:");
+  const slug = g.getByRole("checkbox", { name: "Slug" }) as HTMLInputElement;
+  expect(slug.disabled).toBe(false);
+  await fireEvent.click(slug);
+  expect(draft.schema.defaultPopulate).toEqual({ title: true, slug: true });
+  expect(screen.queryByText(why)).toBeNull();
+});
+
+test("a path with no control of its own focuses its section", async () => {
+  const entries = [posts({ admin: { livePreview: { url: "/live/{slug}" } } })].map(entryOf);
+  render(SettingsTab, { draft: createDraft(entries[0]), world: entries, focusOn: "admin.livePreview.url" });
+  await vi.waitFor(() => expect(document.activeElement?.id).toBe("setting-section-preview"));
+});
+
+test("an emptied Keep the last N or autosave gets its stored value back on blur", async () => {
+  open(posts({ versions: { drafts: { autosave: { interval: 3000 } }, maxVersions: 20 } }));
+  const keep = text(/^Keep the last\b.*versions of each post/) as HTMLInputElement;
+  await fireEvent.input(keep, { target: { value: "" } });
+  await fireEvent.blur(keep);
+  expect(keep.value).toBe("20");
+  const seconds = text(/^Save drafts automatically every/) as HTMLInputElement;
+  await fireEvent.input(seconds, { target: { value: "" } });
+  await fireEvent.blur(seconds);
+  expect(seconds.value).toBe("3");
+});

@@ -240,3 +240,43 @@ export function changeTypes(f: Field, world: SchemaEntry[]): string[] {
       return [];
   }
 }
+
+// The Settings tab's sections (D9), shared with the builder's error summary, which names a
+// type-level error by its section and links to it.
+
+/** The sections `s`'s Settings tab draws, in order. Users get Names and List screen; a shared
+ * block only Names. */
+export function sectionIds(s: Schema): string[] {
+  const kind = s.kind ?? "collection";
+  if (kind === "block") return ["names"];
+  if (s.slug === "users") return ["names", "list"];
+  const collection = kind === "collection";
+  return [
+    "names",
+    "editing",
+    "list",
+    ...(collection ? ["url", "linked"] : []),
+    ...(collection && s.slug !== "folders" ? ["folders"] : []),
+    "access",
+    "preview",
+  ];
+}
+
+export const sectionTitle = (id: string): string =>
+  (({
+    names: () => t("builder.settings.names"),
+    editing: () => t("builder.settings.editing"),
+    list: () => t("builder.settings.listScreen"),
+    url: () => t("builder.settings.permalink"),
+    linked: () => t("builder.settings.whenLinked"),
+    folders: () => t("builder.settings.folders"),
+    access: () => t("builder.settings.access"),
+    preview: () => t("builder.settings.previewPane"),
+  }) as Record<string, () => string>)[id]?.() ?? "";
+
+/** The section a check's path is under. */
+export function sectionOf(path: string): string | undefined {
+  const [head, key] = path.split(".");
+  if (head === "admin" && (key === "preview" || key === "livePreview")) return "preview";
+  return ({ labels: "names", versions: "editing", admin: "list", url: "url", defaultPopulate: "linked", folders: "folders" } as Record<string, string>)[head];
+}
