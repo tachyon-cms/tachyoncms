@@ -656,9 +656,12 @@ impl Checker<'_> {
                 } else {
                     path.clone()
                 };
-                let fail = |message: String| SchemaError::InvalidField {
-                    field: label.clone(),
-                    message,
+                let fail = |message: String| {
+                    SchemaError::InvalidField {
+                        field: label.clone(),
+                        message,
+                    }
+                    .at(format!("{here}.access"))
                 };
                 if f.kind.is_layout() {
                     return Err(fail(
@@ -699,7 +702,10 @@ impl Checker<'_> {
                 FieldKind::Blocks { blocks, .. } | FieldKind::RichText { blocks, .. } => {
                     for (b, block) in blocks.iter().enumerate() {
                         let Some(block) = block.def() else { continue };
-                        self.fields(&block.fields, &path, &format!("{here}.blocks.{b}.fields"))?;
+                        self.fields(&block.fields, &path, &format!("{here}.blocks.{b}.fields"))
+                            .map_err(|e| {
+                                crate::schema::shared_at(e, block, &format!("{here}.blocks.{b}"))
+                            })?;
                     }
                     if let FieldKind::RichText {
                         upload: Some(u), ..
@@ -2863,6 +2869,32 @@ mod tests {
     }
 
     /// `posts` with `access` set on the field at `fields[index]`.
+    #[test]
+    fn field_rule_errors_are_located_at_the_rule() {
+        let path = |s: &CollectionSchema| {
+            check_rules(s, &users().fields, ROLES, &lookup)
+                .unwrap_err()
+                .path()
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            path(&with_field_access(
+                "/fields/8/access",
+                json!({"read": false})
+            ))
+            .as_deref(),
+            Some("fields.8.access")
+        );
+        assert_eq!(
+            path(&with_field_access(
+                "/fields/6/fields/0/access",
+                json!({"read": {"status": "draft"}})
+            ))
+            .as_deref(),
+            Some("fields.6.fields.0.access")
+        );
+    }
+
     fn with_field_access(pointer: &str, access: Value) -> CollectionSchema {
         let mut v = serde_json::to_value(posts()).unwrap();
         *v.pointer_mut(pointer).unwrap() = json!(access);

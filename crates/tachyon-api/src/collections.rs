@@ -66,6 +66,8 @@ fn entry_json(c: &Collection, data_only: &[Field]) -> Value {
 }
 
 fn schema_error(e: SchemaError) -> ApiError {
+    // shortcut: answers as before locations existed; task 2.2 answers each at its path.
+    let e = e.into_unlocated();
     if let SchemaError::Referenced(m) = e {
         return ApiError::Conflict(m);
     }

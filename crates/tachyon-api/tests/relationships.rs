@@ -871,7 +871,7 @@ async fn relationship_row_limits_and_filter_options_bind_writes(pool: PgPool) {
     .await;
     assert_problem(&res, 422);
     assert_eq!(
-        res.json["errors"][0]["path"], "fields.0.filterOptions",
+        res.json["errors"][0]["path"], "fields.t.filterOptions",
         "{}",
         res.json
     );
@@ -1251,7 +1251,7 @@ async fn a_filter_can_lose_no_field_it_names(pool: PgPool) {
         let message = res.json["errors"][0]["message"].as_str().unwrap();
         assert!(
             message.contains("this change would break posts")
-                && message.contains("fields.0.filterOptions"),
+                && message.contains("fields.tag.filterOptions"),
             "{}",
             res.json
         );

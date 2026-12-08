@@ -205,7 +205,8 @@ pub fn check_folders_schema(schema: &CollectionSchema) -> Result<(), SchemaError
         Some((field, message, _)) => Err(SchemaError::InvalidField {
             field: (*field).into(),
             message: (*message).into(),
-        }),
+        }
+        .at("fields")),
         None => Ok(()),
     }
 }
@@ -449,5 +450,24 @@ pub async fn check_filed_in(
             message: format!("this folder doesn't hold {slug}"),
         }])),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folders_field_it_needs_is_located_at_fields() {
+        let folders: CollectionSchema = serde_json::from_value(serde_json::json!({
+            "slug": FOLDERS, "fields": [{"name": "name", "type": "text"}]
+        }))
+        .unwrap();
+        let e = check_folders_schema(&folders).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "field `folder`: folders need their folder field, a relationship to one folder, at the top level"
+        );
+        assert_eq!(e.path(), Some("fields"));
     }
 }
