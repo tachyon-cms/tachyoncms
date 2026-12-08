@@ -20,9 +20,11 @@ test.describe("content types", { tag: "@cross" }, () => {
     await expect(typeRow(page, "Library")).toContainText("Files");
     await expect(typeRow(page, "Users")).toContainText("Built in");
     await expect(typeRow(page, "Folders")).toHaveCount(0);
-    await expect(typeRow(page, "Articles").getByRole("cell").nth(2)).toHaveText(/^\d[\d,]*$/);
+    // Other tests make hidden collections labelled Articles too, so this one is found by its slug.
+    const articles = types(page).getByRole("row").filter({ has: page.locator('a[href="/admin/content-types/edit/articles/?tab=fields"]') });
+    await expect(articles.getByRole("cell").nth(2)).toHaveText(/^\d[\d,]*$/);
     await expect(typeRow(page, "Users").getByRole("cell").nth(2)).toHaveText("–");
-    await expect(typeRow(page, "Articles").getByRole("rowheader").getByRole("link")).toHaveAttribute("href", "/admin/content-types/edit/articles/?tab=fields");
+    await expect(articles.getByRole("rowheader").getByRole("link", { name: "Articles", exact: true })).toBeVisible();
     await expectAccessible(page);
 
     const add = page.getByRole("button", { name: "Add new" });
