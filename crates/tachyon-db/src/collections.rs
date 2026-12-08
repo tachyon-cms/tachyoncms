@@ -58,6 +58,35 @@ pub(crate) async fn create_as(
             "blockRef `{missing}` doesn't match a shared block"
         )));
     }
+    // Its links were checked against a cache before the lock: a collection deleted since
+    // must refuse it, or it'd be stored naming one that's gone. Only that's checked here;
+    // what kind each target may be is its callers' to check.
+    let kept = sqlx::query_scalar!(
+        "SELECT slug FROM collections WHERE tenant_id = $1 AND kind <> 'block'",
+        DEFAULT_TENANT,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let own = |t: &str| t == schema.slug && schema.kind != CollectionKind::Block;
+    if let Some(t) = schema
+        .relation_targets()
+        .into_iter()
+        .find(|t| !own(t) && !kept.iter().any(|k| k == t))
+    {
+        return Err(DbError::Refused(format!(
+            "relationTo `{t}` doesn't match an existing collection"
+        )));
+    }
+    if let Some(j) = schema
+        .join_fields()
+        .into_iter()
+        .find(|j| j.collection != schema.slug && !kept.contains(&j.collection))
+    {
+        return Err(DbError::Refused(format!(
+            "field `{}`: collection `{}` doesn't exist",
+            j.name, j.collection
+        )));
+    }
     let created = insert(&mut tx, Uuid::now_v7(), schema, builtin).await?;
     // Delivered to every listening server when the transaction commits.
     sqlx::query!("SELECT pg_notify('tachyon_schema', $1)", schema.slug)
@@ -141,9 +170,7 @@ pub async fn delete_block(pool: &PgPool, slug: &str, version: Option<i32>) -> Re
         .map(|r| (&r.schema.0, r.schema_version))
         .ok_or(DbError::NotFound)?;
     if block.kind != CollectionKind::Block {
-        return Err(DbError::Refused(format!(
-            "`{slug}` isn't a shared block; collections and globals can't be deleted yet"
-        )));
+        return Err(DbError::Refused(format!("`{slug}` isn't a shared block")));
     }
     if version.is_some_and(|v| v != stored) {
         return Err(DbError::Stale {
@@ -185,7 +212,10 @@ pub struct DeleteCounts {
 }
 
 /// `DeleteCounts` for `slug`; `NotFound` when no schema has it.
-pub async fn delete_counts(pool: &PgPool, slug: &str) -> Result<DeleteCounts, DbError> {
+pub async fn delete_counts(
+    conn: impl sqlx::PgExecutor<'_>,
+    slug: &str,
+) -> Result<DeleteCounts, DbError> {
     sqlx::query_as!(
         DeleteCounts,
         r#"SELECT
@@ -200,7 +230,7 @@ pub async fn delete_counts(pool: &PgPool, slug: &str) -> Result<DeleteCounts, Db
         DEFAULT_TENANT,
         slug
     )
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?
     .ok_or(DbError::NotFound)
 }
@@ -223,10 +253,187 @@ pub async fn referrers_in(
     .map(|s| s.0)
     .collect();
     let find = |s: &str| raw.iter().find(|c| c.slug == s);
-    // Stored references were checked when stored; one that no longer expands is read as is.
+    // A collection or global that no longer expands is read as is, and listed as broken:
+    // the delete fails closed, as a save would.
+    let mut unexpanded = Vec::new();
     let world: Vec<CollectionSchema> = raw
         .iter()
-        .map(|s| s.expand(find).unwrap_or_else(|_| s.clone()))
+        .map(|s| {
+            s.expand(find).unwrap_or_else(|e| {
+                if s.kind != CollectionKind::Block && s.slug != slug {
+                    unexpanded.push(tachyon_core::Referrer {
+                        slug: s.slug.clone(),
+                        path: String::new(),
+                        place: e.path().map(str::to_owned),
+                        message: Some(e.into_unlocated().to_string()),
+                        broken: true,
+                    });
+                }
+                s.clone()
+            })
+        })
         .collect();
-    Ok(tachyon_core::referrers(&world, slug))
+    let mut out = tachyon_core::referrers(&world, slug);
+    unexpanded.retain(|u| !out.iter().any(|r| r.slug == u.slug));
+    out.append(&mut unexpanded);
+    out.sort();
+    Ok(out)
+}
+
+/// Why a collection or global can't be deleted.
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteError {
+    /// Other schemas depend on it (see `tachyon_core::referrers`).
+    #[error("other schemas depend on it")]
+    Referenced(Vec<tachyon_core::Referrer>),
+    /// It holds something, and the caller didn't confirm losing it.
+    #[error("deleting it needs confirming")]
+    NeedsConfirmation(DeleteCounts),
+    /// The stored schema isn't at the version the caller read; its plural label, else slug.
+    #[error("{0} changed since it was read")]
+    Stale(String),
+    /// `users`, or the system's own folders.
+    #[error("built in")]
+    Builtin,
+    #[error(transparent)]
+    Db(#[from] DbError),
+}
+
+impl From<sqlx::Error> for DeleteError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Db(e.into())
+    }
+}
+
+/// Deletes the collection or global `slug`, with every document of it (live and trashed),
+/// their versions and links, its files (their objects queued for deletion), preview tokens
+/// and pending jobs, in one transaction under R42's lock (as `delete_block`). Refused while
+/// another schema depends on it, when `version` isn't the stored one, for a built-in one,
+/// and, unless `confirm`, while it holds anything.
+pub async fn delete_collection(
+    pool: &PgPool,
+    slug: &str,
+    version: Option<i32>,
+    confirm: bool,
+) -> Result<(), DeleteError> {
+    let mut tx = pool.begin().await?;
+    delete_collection_in(&mut tx, slug, version, confirm).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `delete_collection`'s checks alone, without the lock, so a delete too big for its
+/// request isn't queued only to be refused. The job checks again under the lock.
+pub async fn check_delete(
+    pool: &PgPool,
+    slug: &str,
+    version: Option<i32>,
+    confirm: bool,
+) -> Result<(), DeleteError> {
+    let mut conn = pool.acquire().await?;
+    checked_in(&mut conn, slug, version, confirm).await?;
+    Ok(())
+}
+
+/// The ID of `slug` once every check passes, read through `conn`. Built-in before the
+/// version, so a built-in one is refused as that whatever version the caller holds.
+async fn checked_in(
+    conn: &mut PgConnection,
+    slug: &str,
+    version: Option<i32>,
+    confirm: bool,
+) -> Result<Uuid, DeleteError> {
+    let c = sqlx::query_as!(
+        Collection,
+        r#"SELECT id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at, builtin
+           FROM collections WHERE tenant_id = $1 AND slug = $2"#,
+        DEFAULT_TENANT,
+        slug,
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(DbError::NotFound)?;
+    if c.schema.kind == CollectionKind::Block {
+        return Err(DbError::Refused(format!("`{slug}` is a shared block")).into());
+    }
+    if c.is_folders() || slug == crate::auth::USERS {
+        return Err(DeleteError::Builtin);
+    }
+    if version.is_some_and(|v| v != c.schema_version) {
+        return Err(DeleteError::Stale(crate::schema_change::label_of(
+            &c.schema,
+        )));
+    }
+    let referrers = referrers_in(conn, slug).await?;
+    if !referrers.is_empty() {
+        return Err(DeleteError::Referenced(referrers));
+    }
+    let counts = delete_counts(&mut *conn, slug).await?;
+    let held = counts.documents + counts.trashed + counts.versions + counts.files > 0;
+    if held && !confirm {
+        return Err(DeleteError::NeedsConfirmation(counts));
+    }
+    Ok(c.id)
+}
+
+/// `delete_collection` in `tx`, left open for the caller: a job completes itself in it.
+pub async fn delete_collection_in(
+    tx: &mut PgConnection,
+    slug: &str,
+    version: Option<i32>,
+    confirm: bool,
+) -> Result<(), DeleteError> {
+    // A big one runs on a job worker, with no time limit, as a schema change does.
+    crate::unlimited(&mut *tx).await?;
+    // Every schema save holds it to its commit, so none naming `slug` lands in between.
+    crate::auth::lock_rule_roles(&mut *tx).await?;
+    let id = checked_in(&mut *tx, slug, version, confirm).await?;
+    // Documents first, the order every write locks them in; then the links into them from
+    // other documents, which have no cascade of their own.
+    sqlx::query!(
+        "SELECT id FROM documents WHERE tenant_id = $1 AND collection_id = $2
+         ORDER BY id FOR UPDATE",
+        DEFAULT_TENANT,
+        id,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query!(
+        "DELETE FROM relations r USING documents d
+         WHERE r.tenant_id = $1 AND d.id = r.to_doc AND d.collection_id = $2",
+        DEFAULT_TENANT,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Versions, links from them and their documents' jobs go with them; their IDs retire.
+    sqlx::query!(
+        "DELETE FROM documents WHERE tenant_id = $1 AND collection_id = $2",
+        DEFAULT_TENANT,
+        id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    crate::files::drop_rows_in(&mut *tx, id).await?;
+    // Its size jobs and walks. A file cleanup naming it is kept: that's a client's
+    // staging object, which still has to go.
+    sqlx::query!(
+        r#"UPDATE jobs SET state = 'cancelled', locked_until = NULL, finished_at = clock_timestamp()
+           WHERE tenant_id = $1 AND collection_id = $2 AND kind <> $3
+             AND state IN ('queued', 'running')"#,
+        DEFAULT_TENANT,
+        id,
+        crate::files::CLEANUP,
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Preview tokens go by cascade.
+    sqlx::query!("DELETE FROM collections WHERE id = $1", id)
+        .execute(&mut *tx)
+        .await?;
+    crate::folders::forget_collection_in(&mut *tx, slug).await?;
+    sqlx::query!("SELECT pg_notify('tachyon_schema', $1)", slug)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
 }

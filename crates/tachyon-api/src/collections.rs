@@ -21,7 +21,7 @@ use tachyon_core::{
     check_status_referrers, check_upload_referrers, explain_parse_error,
 };
 use tachyon_db::DbError;
-use tachyon_db::collections::{self, Collection};
+use tachyon_db::collections::{self, Collection, DeleteError};
 use tachyon_db::indexes::reconcile_indexes;
 use tachyon_db::jobs::{self, Job, NewJob};
 use tachyon_db::schema_change::{self, ChangeError, Prebuilt, Save};
@@ -47,6 +47,8 @@ pub(crate) const SCHEMA_CHANGE: &str = "schema_change";
 pub(crate) const SCHEMA_PREVIEW: &str = "schema_preview";
 /// A new collection whose indexes take too long to build inside its request.
 pub(crate) const SCHEMA_CREATE: &str = "schema_create";
+/// A collection or global whose delete scans too many rows for its request.
+pub(crate) const SCHEMA_DELETE: &str = "schema_delete";
 
 /// A schema as the routes answer it, beside what's worked out on read and never stored or
 /// taken back: `builtin`, for the system's own collections, and `dataOnly`, the fields only
@@ -443,26 +445,117 @@ pub async fn get_one(
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct DeleteParams {
     /// The version the caller last read; a delete of one that's moved on is refused.
-    #[serde(default, rename = "schemaVersion")]
+    #[serde(
+        default,
+        rename = "schemaVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
     schema_version: Option<i32>,
+    /// Goes ahead though the collection or global holds documents, versions or files.
+    #[serde(default)]
+    confirm: bool,
 }
 
-/// Deletes a shared block that no schema names. Collections and globals can't be deleted yet.
+/// Deletes a shared block that no schema names, or a collection or global no other schema
+/// depends on, with everything it holds (see `collections::delete_collection`). One too big
+/// for its request is checked, then queued as a `schema_delete` job.
 pub async fn delete(
     State(state): State<AppState>,
     principal: Principal,
     path: Result<Path<String>, PathRejection>,
     query: Result<Query<DeleteParams>, QueryRejection>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     authorize(&principal, Action::Schemas, "")?;
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
     let Query(params) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
-    collections::delete_block(&state.pool, &slug, params.schema_version).await?;
+    let c = collections::get_by_slug(&state.pool, &slug).await?;
+    if c.schema.kind == CollectionKind::Block {
+        collections::delete_block(&state.pool, &slug, params.schema_version).await?;
+        state.schemas.reload(&state.pool).await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let inline = schema_change::inline(&state.pool, &slug, None, state.inline_rows).await?;
+    if !inline {
+        collections::check_delete(&state.pool, &slug, params.schema_version, params.confirm)
+            .await
+            .map_err(|e| delete_error(&slug, e))?;
+    }
+    if let Some(queued) = queue(&state, &principal, SCHEMA_DELETE, &slug, &params, inline).await? {
+        return Ok(queued);
+    }
+    let room = state.schemas.write().await?;
+    let (pool, at) = (state.pool.clone(), slug.clone());
+    in_room(room, async move {
+        collections::delete_collection(&pool, &at, params.schema_version, params.confirm)
+            .await
+            .map_err(|e| delete_error(&at, e))
+    })
+    .await?;
+    tidy_after_delete(&state, &slug).await;
     state.schemas.reload(&state.pool).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Drops the indexes a deleted collection had; logged, as startup drops them again.
+async fn tidy_after_delete(state: &AppState, slug: &str) {
+    if let Err(error) = tachyon_db::indexes::drop_orphans(&state.pool).await {
+        tracing::warn!(%error, collection = slug, "couldn't drop a deleted collection's indexes; startup will retry");
+    }
+}
+
+/// What a refused delete of `slug` answers.
+fn delete_error(slug: &str, e: DeleteError) -> ApiError {
+    match e {
+        DeleteError::Referenced(referrers) => {
+            let why: Vec<String> = referrers
+                .iter()
+                .map(|r| match (&r.path, &r.message) {
+                    (p, _) if !p.is_empty() => format!("{}.{p} links here", r.slug),
+                    (_, Some(m)) if r.broken => format!("{} is already broken: {m}", r.slug),
+                    (_, _) if r.broken => format!("{} is already broken", r.slug),
+                    _ => match &r.place {
+                        Some(place) => format!("{} links here through {place}", r.slug),
+                        None => format!("{} links here", r.slug),
+                    },
+                })
+                .collect();
+            ApiError::Coded {
+                code: "referenced",
+                extra: Some(("referrers", json!(referrers))),
+                inner: Box::new(ApiError::Conflict(format!(
+                    "{slug} can't be deleted while other schemas depend on it: {}. Change those first.",
+                    why.join("; ")
+                ))),
+            }
+        }
+        DeleteError::NeedsConfirmation(counts) => {
+            let n = |n: i64, one: &str, many: &str| match n {
+                1 => format!("1 {one}"),
+                n => format!("{n} {many}"),
+            };
+            let detail = format!(
+                "Deleting {slug} removes {}, {} and {}. Send it again with confirm=true to go ahead.",
+                n(counts.documents + counts.trashed, "document", "documents"),
+                n(counts.versions, "version", "versions"),
+                n(counts.files, "file", "files"),
+            );
+            let mut preview = json!(counts);
+            preview["referrers"] = json!([]);
+            ApiError::Coded {
+                code: "confirm",
+                extra: Some(("preview", preview)),
+                inner: Box::new(ApiError::Conflict(detail)),
+            }
+        }
+        DeleteError::Stale(label) => DbError::Stale { label }.into(),
+        DeleteError::Builtin => {
+            ApiError::Conflict(format!("{slug} is built in and can't be deleted."))
+        }
+        DeleteError::Db(e) => e.into(),
+    }
 }
 
 /// What deleting the collection or global `slug` would remove, and every schema that still
@@ -722,7 +815,7 @@ async fn queue(
     principal: &Principal,
     kind: &str,
     slug: &str,
-    req: &ChangeRequest,
+    req: &impl Serialize,
     inline: bool,
 ) -> Result<Option<Response>, ApiError> {
     let key = format!("schema:{slug}");
@@ -830,7 +923,10 @@ pub async fn job(
     let Path(id) = path.map_err(|_| ApiError::NotFound)?;
     let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
     match jobs::status(&state.pool, id).await? {
-        Some(s) if [SCHEMA_CHANGE, SCHEMA_PREVIEW, SCHEMA_CREATE].contains(&s.kind.as_str()) => {
+        Some(s)
+            if [SCHEMA_CHANGE, SCHEMA_PREVIEW, SCHEMA_CREATE, SCHEMA_DELETE]
+                .contains(&s.kind.as_str()) =>
+        {
             Ok(Json(job_json(&s)?))
         }
         _ => Err(ApiError::NotFound),
@@ -896,6 +992,9 @@ pub(crate) async fn run_job(state: &AppState, job: &Job) -> Result<(), JobError>
 }
 
 async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
+    if job.kind == SCHEMA_DELETE {
+        return run_delete(state, job).await;
+    }
     let (Some(slug), Ok(req)) = (
         job.payload["slug"].as_str(),
         ChangeRequest::deserialize(&job.payload["request"]),
@@ -919,17 +1018,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         failed(job, change_error(e), retry)
     };
     let db = |e: DbError| failed(job, e.into(), true);
-    let user = job
-        .created_by
-        .ok_or_else(|| JobError::Permanent("nobody queued it".into()))?;
-    let principal = Principal::for_job(state, user, job.key_id)
-        .await
-        .map_err(api)?
-        .ok_or_else(|| {
-            let why = "whoever queued this change was removed, or the API key they used was revoked or has expired";
-            failed(job, ApiError::Forbidden(why.into()), false)
-        })?;
-    authorize(&principal, Action::Schemas, "").map_err(api)?;
+    may_still_change_schemas(state, job).await?;
     let schema = changed_schema(&req).map_err(api)?;
     let creating = job.kind == SCHEMA_CREATE;
     if creating {
@@ -1047,6 +1136,73 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
                 "couldn't reload schemas after a change"
             );
         }
+    }
+    Ok(())
+}
+
+/// Fails `job` unless whoever queued it may still change schemas.
+async fn may_still_change_schemas(state: &AppState, job: &Job) -> Result<(), JobError> {
+    let api = |e: ApiError| {
+        let retry = fault(&e);
+        failed(job, e, retry)
+    };
+    let user = job
+        .created_by
+        .ok_or_else(|| JobError::Permanent("nobody queued it".into()))?;
+    let principal = Principal::for_job(state, user, job.key_id)
+        .await
+        .map_err(api)?
+        .ok_or_else(|| {
+            let why = "whoever queued this change was removed, or the API key they used was revoked or has expired";
+            failed(job, ApiError::Forbidden(why.into()), false)
+        })?;
+    authorize(&principal, Action::Schemas, "").map_err(api)?;
+    Ok(())
+}
+
+/// Runs a queued delete as whoever queued it is now, its checks made again under the lock,
+/// completing the job in the delete's own transaction, as `run_job_in` runs a change.
+async fn run_delete(state: &AppState, job: &Job) -> Result<(), JobError> {
+    let (Some(slug), Ok(params)) = (
+        job.payload["slug"].as_str(),
+        DeleteParams::deserialize(&job.payload["request"]),
+    ) else {
+        return Err(JobError::Permanent(
+            "the job's payload isn't a schema delete".into(),
+        ));
+    };
+    let leased = keep_leased(state, job, LEASE).await?;
+    if leased.lost() {
+        return Ok(());
+    }
+    may_still_change_schemas(state, job).await?;
+    let refused = |e: DeleteError| {
+        let e = delete_error(slug, e);
+        let retry = fault(&e);
+        failed(job, e, retry)
+    };
+    let db = |e: sqlx::Error| failed(job, DbError::from(e).into(), true);
+    let mut tx = state.pool.begin().await.map_err(db)?;
+    collections::delete_collection_in(&mut tx, slug, params.schema_version, params.confirm)
+        .await
+        .map_err(refused)?;
+    drop(leased);
+    if !jobs::complete_in(&mut tx, job)
+        .await
+        .map_err(|e| failed(job, e.into(), true))?
+    {
+        // Taken over: that run is the one that counts.
+        tx.rollback().await.map_err(db)?;
+        return Ok(());
+    }
+    tx.commit().await.map_err(db)?;
+    tidy_after_delete(state, slug).await;
+    if let Err(error) = state.schemas.reload(&state.pool).await {
+        tracing::warn!(
+            ?error,
+            collection = slug,
+            "couldn't reload schemas after a delete"
+        );
     }
     Ok(())
 }

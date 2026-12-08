@@ -220,7 +220,8 @@ async fn dispatch(state: &AppState, job: &Job) -> Result<(), JobError> {
         "publish" | "unpublish" => crate::schedule::run(state, job).await,
         crate::collections::SCHEMA_CHANGE
         | crate::collections::SCHEMA_PREVIEW
-        | crate::collections::SCHEMA_CREATE => crate::collections::run_job(state, job).await,
+        | crate::collections::SCHEMA_CREATE
+        | crate::collections::SCHEMA_DELETE => crate::collections::run_job(state, job).await,
         tachyon_db::files::CLEANUP => crate::media_jobs::run_cleanup(state, job).await,
         crate::media_jobs::CLEANUP_SWEEP => crate::media_jobs::run_cleanup_sweep(state, job).await,
         crate::media_jobs::IMAGE_SIZES => crate::media_jobs::run_sizes(state, job).await,

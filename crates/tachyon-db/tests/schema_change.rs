@@ -1771,3 +1771,117 @@ async fn a_draft_losing_a_link_counts_as_cleared(pool: PgPool) {
     .unwrap();
     assert_eq!((p.holding["author"], p.cleared), (1, 1));
 }
+
+/// Runs `save` while another transaction holds the schema lock, waits until `save` waits
+/// for it, then runs `sql` in that transaction and commits, and returns what `save` did.
+async fn behind_the_lock<T: Send + 'static>(
+    pool: &PgPool,
+    sql: &'static str,
+    save: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(7311002)")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let waiting = tokio::spawn(save);
+    let mut seen = false;
+    for _ in 0..200 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+               AND objid = 7311002
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked > 0 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen, "the save never waited for the lock");
+    assert!(!waiting.is_finished(), "the save didn't wait for the lock");
+    sqlx::query(sql).execute(&mut *other).await.unwrap();
+    other.commit().await.unwrap();
+    waiting.await.unwrap()
+}
+
+/// Stands in for a delete committing while a save naming the collection waits for the lock.
+const DROP_AUTHORS: &str = "DELETE FROM collections WHERE slug = 'authors'";
+
+fn authors() -> CollectionSchema {
+    schema(json!({"slug": "authors", "fields": [
+        {"name": "name", "type": "text"},
+        {"name": "post", "type": "relationship", "relationTo": "posts"}
+    ]}))
+}
+
+/// A save checks its links from a cache, before the lock; a delete committed meanwhile
+/// must still refuse it, or it'd be stored naming a collection that's gone.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_create_naming_a_collection_deleted_meanwhile_is_refused(pool: PgPool) {
+    collections::create(&pool, &posts(json!([]))).await.unwrap();
+    collections::create(&pool, &authors()).await.unwrap();
+    for fields in [
+        json!([{"name": "author", "type": "relationship", "relationTo": "authors"}]),
+        json!([{"name": "authors", "type": "join", "collection": "authors", "on": "post"}]),
+    ] {
+        let p = pool.clone();
+        let new = schema(json!({"slug": "pages", "fields": fields}));
+        let err = behind_the_lock(&pool, DROP_AUTHORS, async move {
+            collections::create(&p, &new).await
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("`authors`"), "{fields}: {err:?}");
+        assert!(collections::get_by_slug(&pool, "pages").await.is_err());
+        collections::create(&pool, &authors()).await.unwrap();
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_naming_a_collection_deleted_meanwhile_is_refused(pool: PgPool) {
+    collections::create(&pool, &posts(json!([]))).await.unwrap();
+    collections::create(&pool, &authors()).await.unwrap();
+    for fields in [
+        json!([{"name": "author", "type": "relationship", "relationTo": "authors"}]),
+        json!([{"name": "authors", "type": "join", "collection": "authors", "on": "post"}]),
+    ] {
+        let p = pool.clone();
+        let new = posts(fields.clone());
+        let err = behind_the_lock(&pool, DROP_AUTHORS, async move {
+            apply(&p, "posts", &new, &Renames::new(), false, None).await
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ChangeError::Invalid(_)), "{fields}: {err:?}");
+        let stored = collections::get_by_slug(&pool, "posts").await.unwrap();
+        assert!(stored.schema.fields.is_empty(), "{fields}");
+        collections::create(&pool, &authors()).await.unwrap();
+    }
+}
+
+/// The delete reads every schema under the lock, so one naming it saved while the delete
+/// waited still refuses it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_delete_waiting_behind_a_save_naming_it_is_refused(pool: PgPool) {
+    collections::create(&pool, &posts(json!([]))).await.unwrap();
+    collections::create(&pool, &authors()).await.unwrap();
+    let p = pool.clone();
+    let err = behind_the_lock(
+        &pool,
+        r#"UPDATE collections SET schema = jsonb_set(schema, '{fields}',
+               '[{"name": "author", "type": "relationship", "relationTo": "authors"}]')
+           WHERE slug = 'posts'"#,
+        async move { collections::delete_collection(&p, "authors", None, true).await },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, collections::DeleteError::Referenced(r) if r.len() == 1 && r[0].slug == "posts"),
+        "{err:?}"
+    );
+    assert!(collections::get_by_slug(&pool, "authors").await.is_ok());
+}

@@ -337,27 +337,18 @@ async fn a_delete_with_an_empty_version_is_a_bad_request(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn deleting_a_collection_says_why_before_its_version(pool: PgPool) {
     let app = common::admin_app(pool).await;
-    create(
-        &app,
-        "/api/admin/collections",
-        posts(json!([text("title")])),
-    )
-    .await;
+    // Built in whatever version the caller holds: that's said, not that it's stale.
     let res = send(
         &app,
         "DELETE",
-        "/api/admin/collections/posts?schemaVersion=9",
+        "/api/admin/collections/users?schemaVersion=9",
         None,
     )
     .await;
     assert_problem(&res, 409);
     assert_eq!(res.json["code"], Value::Null, "{}", res.json);
-    assert!(
-        res.json["detail"]
-            .as_str()
-            .unwrap()
-            .contains("isn't a shared block"),
-        "{}",
-        res.json
+    assert_eq!(
+        res.json["detail"],
+        "users is built in and can't be deleted."
     );
 }

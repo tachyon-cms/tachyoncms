@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE jobs SET state = 'cancelled', locked_until = NULL, finished_at = clock_timestamp()\n           WHERE tenant_id = $1 AND collection_id = $2 AND kind <> $3\n             AND state IN ('queued', 'running')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9c65236885e9a997791c18d4a768adf5d2d0b118a42964544f5b76c01aa48a85"
+}

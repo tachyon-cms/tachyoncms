@@ -261,3 +261,637 @@ async fn delete_preview_of_a_built_in_collection_is_refused(pool: PgPool) {
         );
     }
 }
+
+/// The API on `d`'s store, as `admin`, with the schema job threshold `inline_rows` and
+/// `workers` job workers.
+async fn api(
+    pool: &PgPool,
+    d: &tempfile::TempDir,
+    inline_rows: Option<i64>,
+    workers: usize,
+) -> Router {
+    let storages = Storages::open(&BTreeMap::from([(
+        "default".into(),
+        StorageConfig::local(d.path().join("store")),
+    )]))
+    .unwrap();
+    let options = Options {
+        uploads: UploadsConfig {
+            temp_dir: d.path().join("spool"),
+            storages: Arc::new(storages),
+            ..UploadsConfig::default()
+        },
+        jobs: tachyon_api::JobsConfig {
+            workers,
+            ..Default::default()
+        },
+        schema_inline_rows: inline_rows,
+        ..Options::default()
+    };
+    let app = tachyon_api::router_with(pool.clone(), options)
+        .await
+        .unwrap();
+    signed_in(app, ADMIN).await
+}
+
+async fn delete(app: &Router, uri: &str) -> Res {
+    send(
+        app,
+        "DELETE",
+        &format!("/api/admin/collections/{uri}"),
+        None,
+    )
+    .await
+}
+
+/// How many rows of `table` hold `column = id`.
+async fn rows(pool: &PgPool, table: &str, column: &str, id: &str) -> i64 {
+    // Only this file's own literals reach it.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {table} WHERE {column}::text = $1"
+    )))
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The stored ID of `slug`.
+async fn id_of(app: &Router, slug: &str) -> String {
+    let c = ok(
+        app,
+        "GET",
+        &format!("/api/admin/collections/{slug}"),
+        Value::Null,
+    )
+    .await;
+    c["id"].as_str().unwrap().to_owned()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_empty_collection_is_deleted_without_confirm(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    schema(
+        &app,
+        json!({"slug": "notes", "fields": [{"name": "body", "type": "text"}]}),
+    )
+    .await;
+    let res = delete(&app, "notes").await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    assert_problem(
+        &send(&app, "GET", "/api/admin/collections/notes", None).await,
+        404,
+    );
+    assert_problem(&send(&app, "GET", "/api/notes", None).await, 404);
+    assert_problem(&delete(&app, "notes").await, 404);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_collection_with_content_needs_confirm_then_goes(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    schema(
+        &app,
+        json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "parent", "type": "relationship", "relationTo": "notes"}
+        ]}),
+    )
+    .await;
+    let first = ok(&app, "POST", "/api/notes", json!({"title": "a"})).await;
+    let first = first["id"].as_str().unwrap().to_owned();
+    for title in ["b", "c", "d"] {
+        ok(
+            &app,
+            "POST",
+            "/api/notes",
+            json!({"title": title, "parent": first}),
+        )
+        .await;
+    }
+    let last: String = sqlx::query_scalar(
+        "SELECT id::text FROM documents WHERE draft->>'title' = 'd' OR published->>'title' = 'd'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let res = send(&app, "DELETE", &format!("/api/notes/{last}"), None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let id = id_of(&app, "notes").await;
+    assert_eq!(rows(&pool, "relations", "to_doc", &first).await, 3);
+
+    let res = delete(&app, "notes").await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "confirm");
+    assert_eq!(
+        res.json["detail"],
+        "Deleting notes removes 4 documents, 4 versions and 0 files. Send it again with confirm=true to go ahead."
+    );
+    assert_eq!(res.json["preview"]["documents"], 3);
+    assert_eq!(res.json["preview"]["trashed"], 1);
+    assert_eq!(res.json["preview"]["referrers"], json!([]));
+    assert_eq!(rows(&pool, "documents", "collection_id", &id).await, 4);
+
+    let res = delete(&app, "notes?confirm=true").await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    for table in ["documents", "versions", "preview_tokens"] {
+        assert_eq!(rows(&pool, table, "collection_id", &id).await, 0, "{table}");
+    }
+    assert_eq!(rows(&pool, "collections", "id", &id).await, 0);
+    assert_eq!(rows(&pool, "relations", "to_doc", &first).await, 0);
+    // Every ID it held stays retired.
+    assert_eq!(rows(&pool, "retired_ids", "id", &first).await, 1);
+}
+
+/// How many objects `d`'s store holds under `collection`.
+fn stored(d: &tempfile::TempDir, collection: &str) -> usize {
+    let dir = d.path().join("store").join(collection);
+    walk(&dir)
+}
+
+fn walk(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .map(|e| {
+            let p = e.unwrap().path();
+            if p.is_dir() { walk(&p) } else { 1 }
+        })
+        .sum()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn its_files_leave_storage_unless_another_holds_them(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    for slug in ["media", "other"] {
+        schema(&app, json!({"slug": slug, "upload": true, "fields": []})).await;
+        let res = upload(
+            &app,
+            "POST",
+            &format!("/api/{slug}"),
+            Some(&png(4, 4)),
+            "same.png",
+            None,
+        )
+        .await;
+        assert_eq!(res.status, 201, "{}", res.json);
+    }
+    let id = id_of(&app, "media").await;
+    // One already on its way out and one not yet claimed go too.
+    for state in ["pending", "gone"] {
+        sqlx::query(
+            "INSERT INTO files (id, tenant_id, collection_id, storage, key, filename, mime_type,
+                                filesize, names, state)
+             SELECT gen_random_uuid(), tenant_id, collection_id, storage, key || $1, filename,
+                    mime_type, filesize, names, $1
+             FROM files WHERE collection_id = $2::uuid LIMIT 1",
+        )
+        .bind(state)
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!((stored(&d, "media"), stored(&d, "other")), (1, 1));
+
+    let res = delete(&app, "media?confirm=true").await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    assert_eq!(rows(&pool, "files", "collection_id", &id).await, 0);
+    // The cleanups do the rest: the pending file's once its upload can't still be storing.
+    sqlx::query("UPDATE jobs SET run_at = now() WHERE kind = 'file_cleanup' AND state = 'queued'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let _worker = api(&pool, &d, None, 1).await;
+    for _ in 0..200 {
+        if stored(&d, "media") == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!((stored(&d, "media"), stored(&d, "other")), (0, 1));
+    let res = send(&app, "GET", "/api/other", None).await;
+    assert_eq!(
+        res.json["docs"].as_array().unwrap().len(),
+        1,
+        "{}",
+        res.json
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn each_referrer_kind_refuses_it(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    schema(
+        &app,
+        json!({"slug": "notes", "fields": [{"name": "body", "type": "text"}]}),
+    )
+    .await;
+    schema(
+        &app,
+        json!({"slug": "products", "upload": true, "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "note", "type": "relationship", "relationTo": "notes"}
+        ]}),
+    )
+    .await;
+    let posts = json!({"slug": "posts", "fields": [
+        {"name": "product", "type": "relationship", "relationTo": "products"}
+    ]});
+    let cases = [
+        (
+            "relationship",
+            vec![posts.clone()],
+            json!({"slug": "posts", "path": "product"}),
+        ),
+        (
+            "upload",
+            vec![json!({"slug": "pages", "fields": [
+                {"name": "featured", "type": "upload", "relationTo": "products"}
+            ]})],
+            json!({"slug": "pages", "path": "featured"}),
+        ),
+        (
+            "virtual",
+            vec![json!({"slug": "cards", "fields": [
+                {"name": "product", "type": "relationship", "relationTo": "products"},
+                {"name": "productTitle", "type": "text", "virtual": "product.title"}
+            ]})],
+            json!({"slug": "cards", "path": "productTitle"}),
+        ),
+        (
+            "access rule",
+            vec![
+                posts.clone(),
+                json!({"slug": "ruled", "access": {"read": {"post.product.title": "x"}},
+                       "fields": [{"name": "post", "type": "relationship", "relationTo": "posts"}]}),
+            ],
+            json!({"slug": "ruled", "place": "access.read"}),
+        ),
+    ];
+    for (kind, schemas, listed) in cases {
+        for s in &schemas {
+            schema(&app, s.clone()).await;
+        }
+        let res = delete(&app, "products?confirm=true").await;
+        assert_problem(&res, 409);
+        assert_eq!(res.json["code"], "referenced", "{kind}: {}", res.json);
+        let found = res.json["referrers"].as_array().unwrap().iter().any(|r| {
+            r["slug"] == listed["slug"]
+                && (r["path"] == listed["path"] || r["place"] == listed["place"])
+        });
+        assert!(found, "{kind}: {}", res.json);
+        assert!(
+            res.json["detail"].as_str().unwrap().contains("links here"),
+            "{kind}: {}",
+            res.json
+        );
+        ok(&app, "GET", "/api/admin/collections/products", Value::Null).await;
+        for s in schemas.iter().rev() {
+            let res = delete(&app, s["slug"].as_str().unwrap()).await;
+            assert_eq!(res.status, 204, "{kind}: {}", res.json);
+        }
+    }
+    // A join on notes, whose `on` is products' own field.
+    let notes = json!({"slug": "notes", "fields": [
+        {"name": "body", "type": "text"},
+        {"name": "links", "type": "join", "collection": "products", "on": "note"}
+    ]});
+    ok(
+        &app,
+        "PUT",
+        "/api/admin/collections/notes",
+        json!({"schema": notes}),
+    )
+    .await;
+    let res = delete(&app, "products?confirm=true").await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "referenced");
+    assert_eq!(
+        res.json["referrers"],
+        json!([{"slug": "notes", "path": "links"}])
+    );
+    assert_eq!(
+        res.json["detail"],
+        "products can't be deleted while other schemas depend on it: notes.links links here. Change those first."
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_broken_schema_refuses_it_saying_so(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    for slug in ["notes", "stale", "unplaced"] {
+        schema(
+            &app,
+            json!({"slug": slug, "fields": [{"name": "body", "type": "text"}]}),
+        )
+        .await;
+    }
+    // Stored before such checks, or by hand: a join on a collection that's gone, and a
+    // shared block that's gone.
+    sqlx::query(
+        r#"UPDATE collections SET schema = jsonb_set(schema, '{fields}',
+               '[{"name": "ghosts", "type": "join", "collection": "ghosts", "on": "x"}]')
+           WHERE slug = 'stale'"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"UPDATE collections SET schema = jsonb_set(schema, '{fields}',
+               '[{"name": "layout", "type": "blocks", "blocks": [{"blockRef": "gone"}]}]')
+           WHERE slug = 'unplaced'"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let res = delete(&app, "notes").await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "referenced", "{}", res.json);
+    let referrers = res.json["referrers"].as_array().unwrap();
+    let slugs: Vec<&str> = referrers
+        .iter()
+        .map(|r| r["slug"].as_str().unwrap())
+        .collect();
+    assert_eq!(slugs, ["stale", "unplaced"], "{}", res.json);
+    assert!(
+        referrers.iter().all(|r| r["broken"] == true),
+        "{}",
+        res.json
+    );
+    let detail = res.json["detail"].as_str().unwrap();
+    assert!(detail.contains("stale is already broken: "), "{detail}");
+    assert!(detail.contains("unplaced is already broken: "), "{detail}");
+    assert!(!detail.contains("links here"), "{detail}");
+    ok(&app, "GET", "/api/admin/collections/notes", Value::Null).await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_referrer_saved_after_the_preview_still_refuses(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    schema(
+        &app,
+        json!({"slug": "notes", "fields": [{"name": "body", "type": "text"}]}),
+    )
+    .await;
+    schema(
+        &app,
+        json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let res = preview(&app, "notes").await;
+    assert_eq!(res.json["referrers"], json!([]), "{}", res.json);
+    let posts = json!({"slug": "posts", "fields": [
+        {"name": "title", "type": "text"},
+        {"name": "note", "type": "relationship", "relationTo": "notes"}
+    ]});
+    ok(
+        &app,
+        "PUT",
+        "/api/admin/collections/posts",
+        json!({"schema": posts}),
+    )
+    .await;
+    let res = delete(&app, "notes").await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "referenced");
+    assert_eq!(
+        res.json["referrers"],
+        json!([{"slug": "posts", "path": "note"}])
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_global_is_deleted(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    schema(
+        &app,
+        json!({"slug": "site", "kind": "global", "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    ok(
+        &app,
+        "PATCH",
+        "/api/globals/site",
+        json!({"title": "Hello"}),
+    )
+    .await;
+    let res = delete(&app, "site").await;
+    assert_eq!(res.json["code"], "confirm", "{}", res.json);
+    let res = delete(&app, "site?confirm=true").await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    assert_problem(
+        &send(&app, "GET", "/api/admin/collections/site", None).await,
+        404,
+    );
+    assert_problem(&send(&app, "GET", "/api/globals/site", None).await, 404);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn users_and_folders_are_refused(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    schema(
+        &app,
+        json!({"slug": "notes", "folders": true, "fields": [{"name": "body", "type": "text"}]}),
+    )
+    .await;
+    // Before the version: it's built in whatever version the caller holds.
+    for uri in [
+        "users",
+        "folders",
+        "users?confirm=true",
+        "folders?schemaVersion=999",
+    ] {
+        let res = delete(&app, uri).await;
+        assert_problem(&res, 409);
+        let slug = uri.split('?').next().unwrap();
+        assert_eq!(
+            res.json["detail"],
+            format!("{slug} is built in and can't be deleted.")
+        );
+        assert!(res.json.get("code").is_none(), "{}", res.json);
+    }
+    ok(&app, "GET", "/api/admin/collections/folders", Value::Null).await;
+}
+
+/// A `folders` of your own, made where the built-in one was unused, is like any other.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn your_own_folders_can_be_deleted(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    let mine = json!({"slug": "folders", "fields": [{"name": "title", "type": "text"}]});
+    ok(&app, "POST", "/api/admin/collections", mine).await;
+    let res = preview(&app, "folders").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = delete(&app, "folders").await;
+    assert_eq!(res.status, 204, "{}", res.json);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_big_delete_runs_as_a_job(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    let app = {
+        drop(app);
+        api(&pool, &d, Some(1), 0).await
+    };
+    schema(
+        &app,
+        json!({"slug": "notes", "fields": [{"name": "body", "type": "text"}]}),
+    )
+    .await;
+    for body in ["a", "b", "c"] {
+        ok(&app, "POST", "/api/notes", json!({"body": body})).await;
+    }
+    // Refused before it's queued, not by the job.
+    let res = delete(&app, "notes").await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "confirm");
+
+    let res = delete(&app, "notes?confirm=true").await;
+    assert_eq!(res.status, 202, "{}", res.json);
+    let job = res.json["job"].clone();
+    assert_eq!(job["kind"], "schema_delete");
+    let location = res.headers["location"].to_str().unwrap().to_owned();
+    assert_eq!(
+        location,
+        format!("/api/admin/jobs/{}", job["id"].as_str().unwrap())
+    );
+    // One change to a schema at a time.
+    let res = delete(&app, "notes?confirm=true").await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "queued", "{}", res.json);
+
+    let _worker = api(&pool, &d, None, 1).await;
+    let mut state = Value::Null;
+    for _ in 0..200 {
+        let res = send(&app, "GET", &location, None).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        state = res.json["state"].clone();
+        if state == "done" || state == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(state, "done");
+    assert_problem(
+        &send(&app, "GET", "/api/admin/collections/notes", None).await,
+        404,
+    );
+    assert_problem(&send(&app, "GET", "/api/notes", None).await, 404);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stale_delete_is_refused(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    schema(
+        &app,
+        json!({"slug": "notes", "fields": [{"name": "body", "type": "text"}]}),
+    )
+    .await;
+    let res = delete(&app, "notes?schemaVersion=0").await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "stale");
+    let version =
+        ok(&app, "GET", "/api/admin/collections/notes", Value::Null).await["schemaVersion"].clone();
+    let res = delete(&app, &format!("notes?schemaVersion={version}")).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+}
+
+/// A slug made again starts above every version its old schema reached, so a client still
+/// holding one can't save over the new schema.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_recreated_slug_never_reuses_a_version(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    let notes = |n: usize| {
+        let fields: Vec<Value> = (0..n)
+            .map(|i| json!({"name": format!("f{i}"), "type": "text"}))
+            .collect();
+        json!({"slug": "notes", "fields": fields})
+    };
+    schema(&app, notes(1)).await;
+    for n in 2..5 {
+        ok(
+            &app,
+            "PUT",
+            "/api/admin/collections/notes",
+            json!({"schema": notes(n)}),
+        )
+        .await;
+    }
+    let old = ok(&app, "GET", "/api/admin/collections/notes", Value::Null).await["schemaVersion"]
+        .as_i64()
+        .unwrap();
+    // Above whatever any other schema reached, so this test sees the delete's own mark.
+    assert!(
+        old > sqlx::query_scalar::<_, i32>(
+            "SELECT max(schema_version) FROM collections WHERE slug <> 'notes'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap() as i64
+    );
+    let res = delete(&app, "notes").await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    schema(&app, notes(1)).await;
+    let new = ok(&app, "GET", "/api/admin/collections/notes", Value::Null).await["schemaVersion"]
+        .as_i64()
+        .unwrap();
+    assert!(new > old, "{new} after {old}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn folders_forget_the_deleted_slug(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    for slug in ["notes", "posts"] {
+        schema(
+            &app,
+            json!({"slug": slug, "folders": true, "fields": [{"name": "body", "type": "text"}]}),
+        )
+        .await;
+    }
+    let folder = ok(
+        &app,
+        "POST",
+        "/api/folders",
+        json!({"name": "Mixed", "collections": ["notes", "posts"]}),
+    )
+    .await;
+    let folder = folder["id"].as_str().unwrap().to_owned();
+    ok(
+        &app,
+        "POST",
+        "/api/notes",
+        json!({"body": "x", "folder": folder}),
+    )
+    .await;
+    let options = |c: &Value| c["schema"]["fields"][2]["options"].clone();
+    let before = ok(&app, "GET", "/api/admin/collections/folders", Value::Null).await;
+    assert_eq!(options(&before), json!(["notes", "posts", "users"]));
+
+    let res = delete(&app, "notes?confirm=true").await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    let after = ok(&app, "GET", "/api/admin/collections/folders", Value::Null).await;
+    assert_eq!(options(&after), json!(["posts", "users"]));
+    let f = ok(&app, "GET", &format!("/api/folders/{folder}"), Value::Null).await;
+    assert_eq!(f["collections"], json!(["posts"]), "{f}");
+    // The folder can still be saved: nothing it lists is missing from the options.
+    ok(
+        &app,
+        "PATCH",
+        &format!("/api/folders/{folder}"),
+        json!({"name": "Posts"}),
+    )
+    .await;
+}
