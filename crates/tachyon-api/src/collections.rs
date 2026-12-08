@@ -7,8 +7,8 @@
 //! reports on until it holds what the route would have answered.
 
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection};
-use axum::extract::{Path, State};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -350,6 +350,7 @@ pub async fn create(
         schema: body,
         renames: Renames::new(),
         confirm: false,
+        schema_version: None,
     };
     let queued = queue(
         &state,
@@ -442,15 +443,24 @@ pub async fn get_one(
     }))
 }
 
+#[derive(Deserialize)]
+pub struct DeleteParams {
+    /// The version the caller last read; a delete of one that's moved on is refused.
+    #[serde(default, rename = "schemaVersion")]
+    schema_version: Option<i32>,
+}
+
 /// Deletes a shared block that no schema names. Collections and globals can't be deleted yet.
 pub async fn delete(
     State(state): State<AppState>,
     principal: Principal,
     path: Result<Path<String>, PathRejection>,
+    query: Result<Query<DeleteParams>, QueryRejection>,
 ) -> Result<StatusCode, ApiError> {
     authorize(&principal, Action::Schemas, "")?;
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    collections::delete_block(&state.pool, &slug).await?;
+    let Query(params) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    collections::delete_block(&state.pool, &slug, params.schema_version).await?;
     state.schemas.reload(&state.pool).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -463,6 +473,9 @@ struct ChangeRequest {
     renames: Renames,
     #[serde(default)]
     confirm: bool,
+    /// The version the caller last read; a change to one that's moved on is refused.
+    #[serde(default, rename = "schemaVersion")]
+    schema_version: Option<i32>,
 }
 
 /// A schema in `world` (see `Schemas::with_saved`) by slug.
@@ -573,6 +586,7 @@ fn change_error(e: ChangeError) -> ApiError {
         }
         // Only a create meets a taken slug.
         ChangeError::Db(e @ DbError::Conflict(_)) => ApiError::from(e).coded("taken"),
+        ChangeError::Stale { label } => DbError::Stale { label }.into(),
         ChangeError::Db(e) => e.into(),
     }
 }
@@ -595,9 +609,15 @@ pub async fn preview(
     if let Some(queued) = queue(&state, &principal, SCHEMA_PREVIEW, &slug, &req, inline).await? {
         return Ok(queued);
     }
-    let p = schema_change::preview(&state.pool, &slug, &schema, &req.renames)
-        .await
-        .map_err(change_error)?;
+    let p = schema_change::preview(
+        &state.pool,
+        &slug,
+        &schema,
+        &req.renames,
+        req.schema_version,
+    )
+    .await
+    .map_err(change_error)?;
     Ok(Json(json!(p)).into_response())
 }
 
@@ -621,14 +641,15 @@ pub async fn update(
         return Ok(queued);
     }
     let room = state.schemas.write().await?;
-    let (pool, at, new, renames) = (
+    let (pool, at, new, renames, version) = (
         state.pool.clone(),
         slug.clone(),
         schema.clone(),
         req.renames.clone(),
+        req.schema_version,
     );
     let (c, p, indexed) = in_room(room, async move {
-        let (c, p) = schema_change::apply(&pool, &at, &new, &renames, req.confirm)
+        let (c, p) = schema_change::apply(&pool, &at, &new, &renames, req.confirm, version)
             .await
             .map_err(change_error)?;
         let indexed = reconcile_indexes(&pool, c.id).await;
@@ -884,6 +905,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
                 schema: &schema,
                 renames: &req.renames,
                 new: creating,
+                version: req.schema_version,
             };
             schema_change::prebuild(&state.pool, &[save])
                 .await
@@ -893,9 +915,15 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
     let mut committing = false;
     let committed = async {
         let (mut tx, result, changed) = if job.kind == SCHEMA_PREVIEW {
-            let p = schema_change::preview(&state.pool, slug, &schema, &req.renames)
-                .await
-                .map_err(change)?;
+            let p = schema_change::preview(
+                &state.pool,
+                slug,
+                &schema,
+                &req.renames,
+                req.schema_version,
+            )
+            .await
+            .map_err(change)?;
             if leased.lost() {
                 return Ok(None);
             }
@@ -909,9 +937,16 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
             (tx, to_json(&c), Some(c.id))
         } else {
             let mut tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
-            let (c, p) = schema_change::apply_in(&mut tx, slug, &schema, &req.renames, req.confirm)
-                .await
-                .map_err(change)?;
+            let (c, p) = schema_change::apply_in(
+                &mut tx,
+                slug,
+                &schema,
+                &req.renames,
+                req.confirm,
+                req.schema_version,
+            )
+            .await
+            .map_err(change)?;
             let result = json!({ "collection": to_json(&c), "preview": p });
             (tx, result, Some(c.id))
         };

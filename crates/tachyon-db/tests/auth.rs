@@ -1395,6 +1395,7 @@ async fn rules_and_the_roles_they_name_stay_in_step(pool: PgPool) {
         &schema("posts", "ghost"),
         &Default::default(),
         false,
+        None,
     )
     .await;
     // The change rechecks every rule under the lock, roles included.
@@ -1415,6 +1416,7 @@ async fn rules_and_the_roles_they_name_stay_in_step(pool: PgPool) {
         &schema("posts", "editor"),
         &Default::default(),
         false,
+        None,
     )
     .await
     .unwrap();

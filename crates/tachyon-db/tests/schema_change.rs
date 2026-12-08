@@ -118,7 +118,9 @@ async fn preview_reports_without_touching_anything(pool: PgPool) {
         {"name": "summary", "type": "textarea"},
         {"name": "rating", "type": "number", "required": true}
     ]));
-    let p = preview(&pool, "posts", &new, &renamed()).await.unwrap();
+    let p = preview(&pool, "posts", &new, &renamed(), None)
+        .await
+        .unwrap();
     assert_eq!((p.documents, p.invalid), (1, 1));
     assert_eq!(p.examples[0].id, s.post);
     assert_eq!(p.examples[0].errors[0].path, "rating");
@@ -146,7 +148,7 @@ async fn apply_carries_data_and_links_across(pool: PgPool) {
         {"name": "writer", "type": "relationship", "relationTo": "authors"},
         {"name": "summary", "type": "textarea"}
     ]));
-    let (c, p) = apply(&pool, "posts", &new, &renamed(), false)
+    let (c, p) = apply(&pool, "posts", &new, &renamed(), false, None)
         .await
         .unwrap();
     assert!(!p.needs_confirmation);
@@ -172,7 +174,7 @@ async fn destructive_changes_wait_for_confirmation(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": "authors"}
     ]));
     let Err(ChangeError::NeedsConfirmation(p)) =
-        apply(&pool, "posts", &new, &Renames::new(), false).await
+        apply(&pool, "posts", &new, &Renames::new(), false, None).await
     else {
         panic!("removing a field should need confirmation")
     };
@@ -186,7 +188,7 @@ async fn destructive_changes_wait_for_confirmation(pool: PgPool) {
         "S"
     );
 
-    apply(&pool, "posts", &new, &Renames::new(), true)
+    apply(&pool, "posts", &new, &Renames::new(), true, None)
         .await
         .unwrap();
     assert!(
@@ -212,7 +214,8 @@ async fn unique_over_duplicates_is_refused_even_when_confirmed(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": "authors"},
         {"name": "summary", "type": "textarea"}
     ]));
-    let Err(ChangeError::Duplicates(p)) = apply(&pool, "posts", &new, &Renames::new(), true).await
+    let Err(ChangeError::Duplicates(p)) =
+        apply(&pool, "posts", &new, &Renames::new(), true, None).await
     else {
         panic!("duplicates should block a unique field")
     };
@@ -240,7 +243,9 @@ async fn swapped_renames_keep_both_values(pool: PgPool) {
     ]
     .into_iter()
     .collect();
-    apply(&pool, "posts", &same, &swap, true).await.unwrap();
+    apply(&pool, "posts", &same, &swap, true, None)
+        .await
+        .unwrap();
     let doc = documents::get(&pool, s.posts, s.post, DocCopy::Published)
         .await
         .unwrap();
@@ -269,7 +274,7 @@ async fn equal_numbers_count_as_duplicates(pool: PgPool) {
         json!({"slug": "items", "fields": [{"name": "n", "type": "number", "unique": true}]}),
     );
     let Err(ChangeError::Duplicates(p)) =
-        apply(&pool, "items", &unique, &Renames::new(), true).await
+        apply(&pool, "items", &unique, &Renames::new(), true, None).await
     else {
         panic!("1 and 1.0 are the same number")
     };
@@ -290,12 +295,12 @@ async fn retargeting_a_link_clears_it_after_confirmation(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": "tags"},
         {"name": "summary", "type": "textarea"}
     ]));
-    let p = preview(&pool, "posts", &new, &Renames::new())
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
         .await
         .unwrap();
     assert_eq!(p.cleared, 1, "the preview must say which links go");
     assert!(p.needs_confirmation);
-    apply(&pool, "posts", &new, &Renames::new(), true)
+    apply(&pool, "posts", &new, &Renames::new(), true, None)
         .await
         .unwrap();
     let doc = documents::get(&pool, s.posts, s.post, DocCopy::Published)
@@ -322,7 +327,7 @@ async fn previews_never_wait_for_writers(pool: PgPool) {
     ]));
     tokio::time::timeout(
         Duration::from_secs(3),
-        preview(&pool, "posts", &same, &Renames::new()),
+        preview(&pool, "posts", &same, &Renames::new(), None),
     )
     .await
     .expect("preview waited for a lock")
@@ -338,7 +343,7 @@ async fn one_target_to_several_wraps_existing_links(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": ["authors", "posts"]},
         {"name": "summary", "type": "textarea"}
     ]));
-    let (_, p) = apply(&pool, "posts", &new, &Renames::new(), false)
+    let (_, p) = apply(&pool, "posts", &new, &Renames::new(), false, None)
         .await
         .unwrap();
     assert!(!p.needs_confirmation, "wrapping loses nothing");
@@ -364,7 +369,7 @@ async fn turning_a_link_into_a_list_keeps_it_protected(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": "authors", "hasMany": true},
         {"name": "summary", "type": "textarea"}
     ]));
-    let (_, p) = apply(&pool, "posts", &new, &Renames::new(), false)
+    let (_, p) = apply(&pool, "posts", &new, &Renames::new(), false, None)
         .await
         .unwrap();
     assert!(!p.needs_confirmation && p.invalid == 0, "{p:?}");
@@ -385,9 +390,9 @@ async fn renaming_onto_a_removed_field_moves_the_data(pool: PgPool) {
     let r: Renames = [("title".to_owned(), "summary".to_owned())]
         .into_iter()
         .collect();
-    let p = preview(&pool, "posts", &new, &r).await.unwrap();
+    let p = preview(&pool, "posts", &new, &r, None).await.unwrap();
     assert!(p.needs_confirmation, "the old summary's data goes");
-    apply(&pool, "posts", &new, &r, true).await.unwrap();
+    apply(&pool, "posts", &new, &r, true, None).await.unwrap();
     let doc = documents::get(&pool, s.posts, s.post, DocCopy::Published)
         .await
         .unwrap();
@@ -403,7 +408,7 @@ async fn previews_list_index_changes(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": "authors"},
         {"name": "summary", "type": "textarea"}
     ]));
-    let p = preview(&pool, "posts", &indexed, &Renames::new())
+    let p = preview(&pool, "posts", &indexed, &Renames::new(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -412,7 +417,7 @@ async fn previews_list_index_changes(pool: PgPool) {
     );
     assert!(p.indexes.drop.is_empty());
 
-    let (c, _) = apply(&pool, "posts", &indexed, &Renames::new(), false)
+    let (c, _) = apply(&pool, "posts", &indexed, &Renames::new(), false, None)
         .await
         .unwrap();
     tachyon_db::indexes::reconcile_indexes(&pool, c.id)
@@ -423,7 +428,7 @@ async fn previews_list_index_changes(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": "authors"},
         {"name": "summary", "type": "textarea"}
     ]));
-    let p = preview(&pool, "posts", &plain, &Renames::new())
+    let p = preview(&pool, "posts", &plain, &Renames::new(), None)
         .await
         .unwrap();
     assert!(p.indexes.create.is_empty());
@@ -435,7 +440,7 @@ async fn changing_default_populate_is_applied(pool: PgPool) {
     seed(&pool).await;
     let mut authors = schema(json!({"slug": "authors", "defaultPopulate": {"name": true},
                                      "fields": [{"name": "name", "type": "text"}]}));
-    let (c, p) = apply(&pool, "authors", &authors, &Renames::new(), false)
+    let (c, p) = apply(&pool, "authors", &authors, &Renames::new(), false, None)
         .await
         .unwrap();
     assert!(!p.diff.is_empty());
@@ -449,7 +454,7 @@ async fn removing_a_link_field_drops_its_links(pool: PgPool) {
         {"name": "title", "type": "text"},
         {"name": "summary", "type": "textarea"}
     ]));
-    apply(&pool, "posts", &new, &Renames::new(), true)
+    apply(&pool, "posts", &new, &Renames::new(), true, None)
         .await
         .unwrap();
     assert!(link_paths(&pool, s.ann).await.is_empty());
@@ -486,12 +491,13 @@ async fn a_change_rechecks_every_schema_under_the_lock(pool: PgPool) {
     let authors = schema(json!({"slug": "authors", "fields": [
         {"name": "stories", "type": "join", "collection": "stories", "on": "layout.who"}
     ]}));
-    apply(&pool, "authors", &authors, &Renames::new(), false)
+    apply(&pool, "authors", &authors, &Renames::new(), false, None)
         .await
         .unwrap();
 
     let gone = byline(json!([{"name": "name", "type": "text"}]));
-    let Err(ChangeError::Invalid(e)) = apply(&pool, "byline", &gone, &Renames::new(), true).await
+    let Err(ChangeError::Invalid(e)) =
+        apply(&pool, "byline", &gone, &Renames::new(), true, None).await
     else {
         panic!("the change went in");
     };
@@ -535,7 +541,7 @@ async fn creates_get_every_check_under_the_lock(pool: PgPool) {
             f.name = "u".into();
             f
         }));
-    apply(&pool, "b7", &b7, &Renames::new(), false)
+    apply(&pool, "b7", &b7, &Renames::new(), false, None)
         .await
         .unwrap();
 
@@ -569,6 +575,7 @@ async fn creates_get_every_check_under_the_lock(pool: PgPool) {
         &byline(json!([{"name": "t", "type": "text"}])),
         &Renames::new(),
         true,
+        None,
     )
     .await
     .unwrap();
@@ -603,12 +610,14 @@ async fn a_schema_reached_by_two_saved_blocks_is_listed_under_both(pool: PgPool)
             schema: &section2,
             renames: &none,
             new: false,
+            version: None,
         },
         Save {
             slug: "cta",
             schema: &cta2,
             renames: &none,
             new: false,
+            version: None,
         },
     ];
     let out = preview_all(&pool, &saves).await.unwrap();
@@ -631,7 +640,7 @@ async fn upload_stays_on_while_upload_fields_point_here(pool: PgPool) {
     let off = schema(json!({"slug": "media", "fields": []}));
     // Confirmed or not, it's the referrer that's named.
     for confirm in [false, true] {
-        match apply(&pool, "media", &off, &Renames::new(), confirm).await {
+        match apply(&pool, "media", &off, &Renames::new(), confirm, None).await {
             Err(ChangeError::Invalid(tachyon_core::SchemaError::Referenced(m))) => {
                 assert!(m.contains("posts.cover"), "{m}")
             }
@@ -685,14 +694,16 @@ async fn changes_reach_into_upload_node_fields(pool: PgPool) {
 
     // The page's own rename, by the node's collection.
     let renames: Renames = [("body.@media.caption".to_owned(), "alt".to_owned())].into();
-    apply(&pool, "pages", &pages("alt"), &renames, false)
+    apply(&pool, "pages", &pages("alt"), &renames, false, None)
         .await
         .unwrap();
     // A shared block's rename cascades into the node's fields that place it.
     let mut cta = block("cta", None);
     cta.fields[0].name = "u".into();
     let renames: Renames = [("t".to_owned(), "u".to_owned())].into();
-    let (_, p) = apply(&pool, "cta", &cta, &renames, false).await.unwrap();
+    let (_, p) = apply(&pool, "cta", &cta, &renames, false, None)
+        .await
+        .unwrap();
     assert_eq!(p.collections["pages"].documents, 1);
 
     let doc = documents::get(&pool, pages_id, page, DocCopy::Published)
@@ -734,7 +745,7 @@ async fn serving_cuts_off_long_statements_but_not_schema_changes(pool: PgPool) {
     .unwrap();
     let unique =
         posts(json!([{"name": "title", "type": "text", "unique": true, "filterable": true}]));
-    apply(&serving, "posts", &unique, &Renames::new(), true)
+    apply(&serving, "posts", &unique, &Renames::new(), true, None)
         .await
         .unwrap();
     tachyon_db::indexes::reconcile_indexes(&serving, c.id)
@@ -798,7 +809,7 @@ async fn building_unique_indexes_never_holds_up_other_collections(pool: PgPool) 
     };
     let changed = {
         let (pool, s) = (pool.clone(), unique());
-        tokio::spawn(async move { apply(&pool, "posts", &s, &Renames::new(), true).await })
+        tokio::spawn(async move { apply(&pool, "posts", &s, &Renames::new(), true, None).await })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
@@ -832,7 +843,7 @@ async fn a_change_cut_short_leaves_no_index_behind(pool: PgPool) {
         documents::insert(&pool, id, 1, None, &doc).await.unwrap();
     }
     let unique = posts(json!([{"name": "title", "type": "text", "unique": true}]));
-    let err = apply(&pool, "posts", &unique, &Renames::new(), true)
+    let err = apply(&pool, "posts", &unique, &Renames::new(), true, None)
         .await
         .unwrap_err();
     assert!(matches!(err, ChangeError::Duplicates(_)), "{err:?}");
@@ -903,7 +914,7 @@ async fn a_change_whose_caller_gives_up_still_ends_cleanly(pool: PgPool) {
     let unique = posts(json!([{"name": "title", "type": "text", "unique": true}]));
     let gave_up = tokio::time::timeout(
         Duration::from_millis(300),
-        apply(&pool, "posts", &unique, &Renames::new(), true),
+        apply(&pool, "posts", &unique, &Renames::new(), true, None),
     )
     .await;
     assert!(gave_up.is_err(), "the change should still be building");
@@ -925,6 +936,7 @@ async fn prebuilt_indexes_go_when_dropped_unkept(pool: PgPool) {
         schema: &unique,
         renames: &Renames::new(),
         new: false,
+        version: None,
     };
     let built = tachyon_db::schema_change::prebuild(&pool, &[save])
         .await
@@ -964,6 +976,7 @@ async fn a_change_reaching_more_collections_than_connections_completes(pool: PgP
             schema: s,
             renames: &renames,
             new: false,
+            version: None,
         })
         .collect();
     tachyon_db::schema_change::apply_all(&small, &saves, true)
@@ -1053,7 +1066,7 @@ async fn a_change_whose_commit_answer_is_lost_keeps_its_indexes_if_it_committed(
     let cutting = cutting_pool(&pool, cut.clone()).await;
     let unique = posts(json!([{"name": "title", "type": "text", "unique": true}]));
     cut.store(true, Ordering::SeqCst);
-    let result = apply(&cutting, "posts", &unique, &Renames::new(), true).await;
+    let result = apply(&cutting, "posts", &unique, &Renames::new(), true, None).await;
     assert!(result.is_err(), "the commit's answer never came");
     assert!(!cut.load(Ordering::SeqCst), "the commit went through");
     let stored = collections::get_by_slug(&pool, "posts").await.unwrap();
@@ -1101,12 +1114,14 @@ async fn a_change_whose_index_is_dropped_before_it_commits_is_refused(pool: PgPo
                     schema: &unique_a,
                     renames: &none,
                     new: false,
+                    version: None,
                 },
                 tachyon_db::schema_change::Save {
                     slug: "b",
                     schema: &renamed_b,
                     renames: &renames,
                     new: false,
+                    version: None,
                 },
             ];
             tachyon_db::schema_change::apply_all(&pool, &saves, true).await
@@ -1246,12 +1261,14 @@ async fn a_filter_follows_its_targets_renames_in_the_same_change(pool: PgPool) {
             schema: &new_tags,
             renames: &renames,
             new: false,
+            version: None,
         },
         Save {
             slug: "posts",
             schema: &new_posts,
             renames: &none,
             new: false,
+            version: None,
         },
     ];
     let out = preview_all(&pool, &saves).await.unwrap();
@@ -1264,4 +1281,54 @@ async fn a_filter_follows_its_targets_renames_in_the_same_change(pool: PgPool) {
         Err(ChangeError::NeedsConfirmation(_))
     ));
     apply_all(&pool, &saves, true).await.unwrap();
+}
+
+/// The version check reads the stored row under the change's lock, so a save that commits
+/// while this one waits for the lock still makes it stale. Checked before the lock, both
+/// would go through and the second would silently overwrite the first.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_save_committed_while_one_waits_for_the_lock_makes_it_stale(pool: PgPool) {
+    collections::create(&pool, &posts(json!([{"name": "title", "type": "text"}])))
+        .await
+        .unwrap();
+    // Stands in for another save: it holds the lock every schema save takes.
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(7311002)")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let waiting = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let new =
+                posts(json!([{"name": "title", "type": "text"}, {"name": "body", "type": "text"}]));
+            apply(&pool, "posts", &new, &Renames::new(), false, Some(1)).await
+        }
+    });
+    for _ in 0..200 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!waiting.is_finished(), "the save didn't wait for the lock");
+    sqlx::query("UPDATE collections SET schema_version = schema_version + 1 WHERE slug = 'posts'")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    other.commit().await.unwrap();
+    let err = waiting.await.unwrap().unwrap_err();
+    assert!(
+        matches!(&err, ChangeError::Stale { label } if label == "posts"),
+        "{err:?}"
+    );
+    let stored = collections::get_by_slug(&pool, "posts").await.unwrap();
+    assert_eq!((stored.schema_version, stored.schema.fields.len()), (2, 1));
 }
