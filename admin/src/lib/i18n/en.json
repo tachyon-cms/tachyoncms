@@ -58,6 +58,7 @@
   "starter.jobFailed": "The server couldn't finish making it",
   "starter.stillRunning": "It's still being made in the background (job {id}). Reload in a minute, then try again.",
   "starter.adding": "Adding {label}…",
+  "jobs.cancelled": "The job couldn't run; queue the change again",
   "form.errorsHeading_one": "There's {count} thing to fix:",
   "form.errorsHeading_other": "There are {count} things to fix:",
   "session.otherUserUnnamed": "Someone else is signed in now; your unsaved changes weren't saved.",

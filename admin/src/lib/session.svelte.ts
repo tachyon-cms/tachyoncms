@@ -1,5 +1,6 @@
 import { blockWrites, onFailure, request } from "#lib/api/client.ts";
 import { ApiError, networkError } from "#lib/api/errors.ts";
+import type { JobState } from "#lib/api/jobs.ts";
 import { checkMe, onMe, wasRead } from "#lib/api/watch.ts";
 import { t } from "#lib/i18n/t.ts";
 import { navItems } from "#lib/nav.ts";
@@ -40,7 +41,15 @@ export type Schema = {
   versions?: { drafts?: unknown } & Record<string, unknown>;
 } & Record<string, unknown>;
 /** One entry of that list: the schema, and what the server works out beside it (S2). */
-export type SchemaEntry = { id: string; schemaVersion: number; schema: Schema; builtin: boolean; dataOnly: Field[] };
+export type SchemaEntry = {
+  id: string;
+  schemaVersion: number;
+  schema: Schema;
+  builtin: boolean;
+  dataOnly: Field[];
+  /** The change queued or running on this schema, for Schemas holders; the builder holds it read-only till it ends. */
+  pendingJob?: { id: string; kind: string; state: JobState; runAt: string };
+};
 export type Action = "create" | "update" | "delete" | "publish" | "readDrafts" | "read" | "readVersions";
 
 /** Who is signed in, what they may do, and the schemas: the admin's only global state. */
