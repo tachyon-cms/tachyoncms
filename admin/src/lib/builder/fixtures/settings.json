@@ -1,0 +1,310 @@
+{
+  "_": "Every scalar kind with each setting its settings form writes, set away from its default (options.svelte.test.ts edits each field to this; admin_fixtures.rs runs the server's save checks on it and compares it with the stored form, hence 0.0 and 100.0).",
+  "schema": {
+    "slug": "posts",
+    "kind": "collection",
+    "fields": [
+      {
+        "name": "title",
+        "type": "text",
+        "label": "Title"
+      },
+      {
+        "name": "headline",
+        "type": "text",
+        "label": "Headline",
+        "minLength": 2,
+        "maxLength": 80,
+        "unique": true,
+        "filterable": true,
+        "default": "Hello",
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true,
+          "placeholder": "Type it"
+        },
+        "required": true
+      },
+      {
+        "name": "tags",
+        "type": "text",
+        "label": "Tags",
+        "hasMany": true,
+        "minRows": 1,
+        "maxRows": 5,
+        "default": [
+          "a"
+        ],
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true,
+          "placeholder": "Type it"
+        },
+        "required": true
+      },
+      {
+        "name": "summary",
+        "type": "textarea",
+        "label": "Summary",
+        "minLength": 2,
+        "maxLength": 300,
+        "unique": true,
+        "filterable": true,
+        "default": "Hi",
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true,
+          "placeholder": "Type it"
+        },
+        "required": true
+      },
+      {
+        "name": "price",
+        "type": "number",
+        "label": "Price",
+        "min": 0.0,
+        "max": 100.0,
+        "integer": true,
+        "unique": true,
+        "filterable": true,
+        "default": 5,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true,
+          "placeholder": "Type it"
+        },
+        "required": true
+      },
+      {
+        "name": "scores",
+        "type": "number",
+        "label": "Scores",
+        "hasMany": true,
+        "minRows": 1,
+        "maxRows": 5,
+        "default": [
+          3
+        ],
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true,
+          "placeholder": "Type it"
+        },
+        "required": true
+      },
+      {
+        "name": "featured",
+        "type": "boolean",
+        "label": "Featured",
+        "unique": true,
+        "filterable": true,
+        "default": true,
+        "required": true,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
+      },
+      {
+        "name": "publishedOn",
+        "type": "date",
+        "label": "Published on",
+        "dateOnly": true,
+        "unique": true,
+        "filterable": true,
+        "default": "2026-01-02",
+        "required": true,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
+      },
+      {
+        "name": "contact",
+        "type": "email",
+        "label": "Contact",
+        "unique": true,
+        "filterable": true,
+        "default": "a@b.co",
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true,
+          "placeholder": "Type it"
+        },
+        "required": true
+      },
+      {
+        "name": "website",
+        "type": "url",
+        "label": "Website",
+        "unique": true,
+        "filterable": true,
+        "default": "https://example.com",
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true,
+          "placeholder": "Type it"
+        },
+        "required": true
+      },
+      {
+        "name": "size",
+        "type": "select",
+        "label": "Size",
+        "options": [
+          "Small",
+          "Large"
+        ],
+        "unique": true,
+        "filterable": true,
+        "default": "Small",
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true,
+          "placeholder": "Type it"
+        },
+        "required": true
+      },
+      {
+        "name": "sizes",
+        "type": "select",
+        "label": "Sizes",
+        "options": [
+          "Small",
+          "Large"
+        ],
+        "multiple": true,
+        "default": [
+          "Small"
+        ],
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true,
+          "placeholder": "Type it"
+        },
+        "required": true
+      },
+      {
+        "name": "colour",
+        "type": "radio",
+        "label": "Colour",
+        "options": [
+          "Red",
+          "Blue"
+        ],
+        "unique": true,
+        "filterable": true,
+        "default": "Red",
+        "required": true,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
+      },
+      {
+        "name": "snippet",
+        "type": "code",
+        "label": "Snippet",
+        "language": "rust",
+        "unique": true,
+        "filterable": true,
+        "default": "x",
+        "required": true,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
+      },
+      {
+        "name": "data",
+        "type": "json",
+        "label": "Data",
+        "default": {
+          "a": 1
+        },
+        "admin": {
+          "description": "Shown under it",
+          "width": "240px",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        },
+        "required": true
+      },
+      {
+        "name": "place",
+        "type": "point",
+        "label": "Place",
+        "default": [
+          1,
+          2
+        ],
+        "required": true,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
+      },
+      {
+        "name": "slug",
+        "type": "slug",
+        "label": "Slug",
+        "from": "headline",
+        "unique": true,
+        "filterable": true,
+        "default": "hello",
+        "required": true,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
+      }
+    ]
+  },
+  "others": []
+}

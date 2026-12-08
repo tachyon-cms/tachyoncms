@@ -263,3 +263,14 @@ test("an index-keyed entry that shifted isn't bound by its old place", () => {
   rename(schema, c, "z");
   expect(admin.defaultColumns).toEqual(["b", "b"]);
 });
+
+test("a condition naming a rich text upload node's field follows its rename", () => {
+  const caption: Field = { name: "caption", type: "text" };
+  const credit: Field = { name: "credit", type: "text", admin: { condition: { field: "body.caption", exists: true } } };
+  const schema: Schema = {
+    slug: "posts",
+    fields: [{ name: "body", type: "richText", upload: { collections: { media: { fields: [caption, credit] } } } }],
+  };
+  rename(schema, caption, "alt");
+  expect((credit.admin as { condition: { field: string } }).condition.field).toBe("body.alt");
+});

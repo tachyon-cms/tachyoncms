@@ -18,10 +18,37 @@ const BUILT_IN: &[&str] = &["users", "folders"];
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_admins_check_fixtures_match_the_server(pool: PgPool) {
+    run_cases(
+        pool,
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../admin/src/lib/builder/fixtures/schema-checks.json"
+        ),
+    )
+    .await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_admins_creator_presets_are_rules_the_server_takes(pool: PgPool) {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../admin/src/lib/builder/fixtures/schema-checks.json"
+        "/../../admin/src/lib/builder/fixtures/caller-default.json"
     );
+    // Stored as written, so a draft holding a preset reads clean once saved.
+    let answers = run_cases(pool, path).await;
+    assert_eq!(answers.len(), 3);
+    for (case, answer) in answers {
+        if case["expected"].is_null() {
+            assert_eq!(answer["schema"], case["schema"], "{}", case["name"]);
+        }
+    }
+}
+
+/// Sends each case of the fixture at `path` as the admin would, and fails listing every case
+/// whose answer isn't the one it expects. Answers each case with the server's reply, its
+/// slugs back as the fixture wrote them.
+async fn run_cases(pool: PgPool, path: &str) -> Vec<(Value, Value)> {
+    let mut answers = Vec::new();
     let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = file["cases"].as_array().unwrap();
     assert!(!cases.is_empty());
@@ -107,6 +134,13 @@ async fn the_admins_check_fixtures_match_the_server(pool: PgPool) {
                 .await
             }
         };
+        answers.push((
+            case.clone(),
+            match suffix.is_empty() {
+                true => res.json.clone(),
+                false => serde_json::from_str(&res.json.to_string().replace(&suffix, "")).unwrap(),
+            },
+        ));
         let expected = &case["expected"];
         let status = res.status.as_u16();
         // The server names the slugs it was sent, which carry the suffix.
@@ -150,4 +184,5 @@ async fn the_admins_check_fixtures_match_the_server(pool: PgPool) {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    answers
 }
