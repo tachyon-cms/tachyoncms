@@ -12,7 +12,7 @@ const row = (page: Page, label: string) => page.getByRole("button", { name: new 
 const order = (page: Page) =>
   page
     .getByRole("list", { name: "Fields in Notes" })
-    .locator(":scope > li > .head .label")
+    .locator(":scope > li > .toggle .label")
     .allTextContents();
 
 test.describe("the builder", { tag: "@cross" }, () => {
@@ -79,13 +79,15 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await expect(page.getByRole("button", { name: "Move Subtitle up" })).toBeFocused();
     expect(await order(page)).toEqual(["Title", "Summary", "Subtitle", "SEO"]);
 
-    await row(page, "Subtitle").locator("xpath=..").getByRole("button", { name: "More" }).click();
+    await page.getByRole("button", { name: "More: Subtitle" }).click();
+    await expect(page.getByRole("button", { name: "Move to…" })).toBeVisible();
+    await expectAccessible(page);
     await page.getByRole("button", { name: "Move to…" }).click();
     await expect(page.getByRole("dialog", { name: "Move to…" })).toBeVisible();
     await expectAccessible(page);
     await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
 
-    await row(page, "Summary").locator("xpath=..").getByRole("button", { name: "More" }).click();
+    await page.getByRole("button", { name: "More: Summary" }).click();
     await page.getByRole("button", { name: "Delete" }).click();
     await expect(page.getByRole("status")).toHaveText("Removed Summary. Undo it below the list.");
     await expect(row(page, "Subtitle")).toBeFocused();
@@ -104,7 +106,7 @@ test.describe("the builder", { tag: "@cross" }, () => {
     ]);
     await signIn(page, "admin");
     await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
-    const handle = page.locator("li[data-row]").filter({ has: row(page, "First") }).locator(":scope > .head .handle");
+    const handle = page.locator("li[data-row]").filter({ has: row(page, "First") }).locator(":scope > .handle");
     const box = async (label: string) => (await row(page, label).boundingBox())!;
     const from = (await handle.boundingBox())!;
     await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);

@@ -78,5 +78,24 @@ test("leaving with a dirty draft asks first; a clean one doesn't", async () => {
   expect(confirm).not.toHaveBeenCalled();
   confirm.mockReturnValue(true);
   expect(leave()).not.toHaveBeenCalled();
+  // Closing the browser tab: the browser asks in its own words.
+  confirm.mockClear();
+  const nav = { type: "leave", cancel: vi.fn() } as unknown as BeforeNavigate;
+  guard(nav);
+  expect(nav.cancel).toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+  confirm.mockRestore();
+});
+
+test("leaving a new type nobody has touched doesn't ask", async () => {
+  vi.mocked(request).mockResolvedValue({ docs: [] });
+  render(Builder, { kind: "global" });
+  await screen.findByRole("heading", { name: "Add new" });
+  const guard = vi.mocked(beforeNavigate).mock.calls.at(-1)![0];
+  const nav = { type: "link", from: { url: new URL("https://x.test/admin/content-types/new/") }, to: { url: new URL("https://x.test/admin/") }, cancel: vi.fn() };
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  guard(nav as unknown as BeforeNavigate);
+  expect(nav.cancel).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
   confirm.mockRestore();
 });

@@ -144,7 +144,7 @@
   "builder.row.nameRequired": "{label}, {type}, required, {position} of {count}",
   "builder.row.required": "required",
   "builder.moved": "Moved {label} to position {position} of {count} in {where}.",
-  "builder.more": "More",
+  "builder.more": "More: {label}",
   "builder.duplicate": "Duplicate",
   "builder.moveTo": "Move to…",
   "builder.delete": "Delete",
@@ -158,5 +158,6 @@
   "builder.rename.keeps": "Renaming keeps what's in it. Code that reads {name} from the API must change to the new name.",
   "builder.fixThis": "Fix this: {message}",
   "builder.review": "Review and save",
-  "builder.leave": "Leave without saving? Your changes to {name} will be lost."
+  "builder.leave": "Leave without saving? Your changes to {name} will be lost.",
+  "builder.rename.accessRule": "Access rule"
 }

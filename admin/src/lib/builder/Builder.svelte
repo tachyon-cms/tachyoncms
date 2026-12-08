@@ -4,6 +4,7 @@
   import { beforeNavigate } from "$app/navigation";
   import { page } from "$app/state";
   import { request } from "#lib/api/client.ts";
+  import { canonicalJson } from "#lib/form/canonical.ts";
   import { ApiError } from "#lib/api/errors.ts";
   import { t } from "#lib/i18n/t.ts";
   import { builderHref, typesHref } from "#lib/nav.ts";
@@ -13,7 +14,7 @@
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
   import { checkSchema } from "./checks.ts";
   import { setBuilder, type BuilderContext } from "./context.ts";
-  import { createDraft, dataPaths, type Draft } from "./draft.svelte.ts";
+  import { createDraft, type Draft } from "./draft.svelte.ts";
   import FieldList from "./FieldList.svelte";
   import { nameOf } from "./moves.ts";
   import Removed from "./Removed.svelte";
@@ -39,6 +40,7 @@
   let selected = $state<Field | null>(null);
   let said = $state("");
   let drag = $state<BuilderContext["drag"]>(null);
+  let menu = $state<Field | null>(null);
   let root = $state<HTMLElement>();
 
   // Each row's key, kept off the JSON: it follows the field object wherever it moves.
@@ -93,14 +95,17 @@
     }
     return out;
   });
-  const paths = $derived(draft && removedAt.size ? dataPaths(draft.schema.fields) : new Map<object, string>());
+  // Where each field's values are stored, in the old names: what a removed field's are under.
+  const paths = $derived(draft && removedAt.size ? draft.oldPaths() : new Map<object, string>());
+  const none: string[] = [];
 
   async function focus(f: Field, act: string, or?: string) {
     await tick();
     const row = root?.querySelector(`li[data-row="${keyOf(f)}"]`);
     if (!row) return root?.querySelector<HTMLElement>(`[data-undo="${keyOf(f)}"]`)?.focus();
+    // This row's own controls, not those of the rows nested in it.
     const pick = (a?: string) =>
-      a ? row.querySelector<HTMLElement>(`:scope > .head [data-act="${a}"]:not(:disabled), :scope > .body [data-act="${a}"]`) : null;
+      a ? row.querySelector<HTMLElement>(`:scope > [data-act="${a}"]:not(:disabled), :scope > :not(.kids) [data-act="${a}"]:not(:disabled)`) : null;
     (pick(act) ?? pick(or) ?? pick("toggle"))?.focus();
   }
 
@@ -111,13 +116,16 @@
     get name() {
       return name;
     },
-    errorsOf: (f) => errors.get(f) ?? [],
+    errorsOf: (f) => errors.get(f) ?? none,
+    isKept: (f) => kept.has(f),
     renamedFrom(f) {
       const id = draft?.identityOf(f);
-      return id && kept.has(f) && renames[id.originPath] === f.name ? id.originPath.split(".").at(-1) : undefined;
+      // renames() counts a field only where it's kept, so one moved away isn't "renamed".
+      return id && renames[id.originPath] === f.name ? id.originPath.split(".").at(-1) : undefined;
     },
     usesStored(f) {
-      const at = kept.has(f) ? undefined : paths.get(f);
+      // A stored field's old path is its own, never a removed field's.
+      const at = removedAt.size ? paths.get(f) : undefined;
       return at ? removedAt.get(at) : undefined;
     },
     async say(text) {
@@ -134,6 +142,12 @@
     set drag(d) {
       drag = d;
     },
+    get menu() {
+      return menu;
+    },
+    set menu(f) {
+      menu = f;
+    },
   });
 
   function reveal(target: string) {
@@ -144,8 +158,12 @@
   }
 
   // Leaving with changes asks first (D3), as an entry's editor does.
+  // A new type's draft has nothing stored to differ from, so it counts as changed only once it
+  // differs from how it started.
+  let fresh = "";
+  const changed = () => !!draft && (slug ? draft.dirty : canonicalJson(draft.compact()) !== fresh);
   beforeNavigate((nav) => {
-    if (!draft?.dirty) return;
+    if (!changed()) return;
     // The Fields and Settings tabs are one page.
     if (nav.from && nav.to && nav.from.url.pathname === nav.to.url.pathname) return;
     // Closing or reloading the tab: the browser asks, in its own words.
@@ -161,7 +179,11 @@
       slug ? request<SchemaEntry>("GET", `/api/admin/collections/${encodeURIComponent(slug)}`, { signal }) : null,
       request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections", { signal }),
     ]).then(
-      ([entry, list]) => (loaded = { draft: entry ? createDraft(entry) : createDraft(null, { slug: "", kind, fields: [] }), world: list.docs }),
+      ([entry, list]) => {
+        const made = entry ? createDraft(entry) : createDraft(null, { slug: "", kind, fields: [] });
+        fresh = canonicalJson(made.compact());
+        loaded = { draft: made, world: list.docs };
+      },
       (e) => {
         if (stop.signal.aborted) return;
         if (e instanceof ApiError && e.status === 404) missing = true;
@@ -171,6 +193,9 @@
     return () => stop.abort();
   });
 </script>
+
+<!-- A click outside every More menu closes the open one, as the Add new menu does. -->
+<svelte:window onclick={(e) => menu && !(e.target instanceof Element && e.target.closest(".more")) && (menu = null)} />
 
 <main>
   {#if missing}

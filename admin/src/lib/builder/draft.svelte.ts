@@ -6,8 +6,9 @@ type Obj = Record<string, unknown>;
 /** Where a field loaded from the server was: its data path with the old names, naming block
  * types and rich text upload nodes (`layout.hero.heading`, `body.@media.caption`). */
 export type Identity = { originPath: string };
-/** A field taken out of `list` at `index`, kept so it can be put back. */
-export type Removed = { field: Field; list: Field[]; index: number };
+/** A field taken out of `list` at `index`, between `prev` and `next`, kept so it can be put
+ * back. */
+export type Removed = { field: Field; list: Field[]; index: number; prev: Field | null; next: Field | null };
 
 export type Draft = {
   /** The stored JSON, edited in place. */
@@ -25,6 +26,9 @@ export type Draft = {
   /** The fields and named tabs that are stored ones where they stand: moved to another data
    * level, a field isn't, until it's moved back. */
   kept(): Set<object>;
+  /** Each named field's and tab's data path in the stored names: a stored one's old path, a new
+   * one's under its parent's old path. What the server matches stored values by. */
+  oldPaths(): Map<object, string>;
   /** Writes `target[key]`, or removes it when `value` is `undefined` or equals `fallback`. Pass
    * `fallback` only where the server's compact form leaves a default out: a field's keys holding
    * `false` or `null`, and a field's `admin`. A field's, tab's or block's `admin` left empty goes
@@ -217,6 +221,33 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
       walkOld(schema.fields, "", (f) => out.add(f));
       return out;
     },
+    oldPaths() {
+      const kept = this.kept();
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- a fresh value each call
+      const out = new Map<object, string>();
+      const at = (f: Obj, prefix: string) => {
+        const old = kept.has(f) ? (identities.get(f) as Identity).originPath : join(prefix, f.name as string);
+        out.set(f, old);
+        return old;
+      };
+      const go = (fields: Field[], prefix: string) => {
+        for (const f of fields) {
+          if (f.type === "tabs") {
+            for (const tab of f.tabs ?? []) go(tab.fields ?? [], tab.name ? at(tab, prefix) : prefix);
+            continue;
+          }
+          const old = f.name ? at(f, prefix) : prefix;
+          if (Array.isArray(f.fields)) go(f.fields, old);
+          if (f.type !== "blocks" && f.type !== "richText") continue;
+          for (const b of (Array.isArray(f.blocks) ? f.blocks : []) as Obj[])
+            if (typeof b.slug === "string" && Array.isArray(b.fields)) go(b.fields as Field[], join(old, b.slug));
+          const nodes = isObj(f.upload) && isObj(f.upload.collections) ? f.upload.collections : {};
+          for (const [c, n] of Object.entries(nodes)) if (isObj(n) && Array.isArray(n.fields)) go(n.fields as Field[], join(old, `@${c}`));
+        }
+      };
+      go(schema.fields, "");
+      return out;
+    },
     set(target, key, value, fallback) {
       const links = chain(schema, target);
       if (!links) throw new Error("set: the target isn't part of this draft");
@@ -231,12 +262,17 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
     },
     duplicate: (f) => $state.snapshot(f) as Field,
     remove(list, index) {
-      const r = { field: list.splice(index, 1)[0], list, index };
+      const r = { field: list.splice(index, 1)[0], list, index, prev: list[index - 1] ?? null, next: list[index] ?? null };
       removed.push(r);
       return r;
     },
     restore(r) {
-      r.list.splice(Math.min(r.index, r.list.length), 0, r.field);
+      // Back before the field that followed it, else after the one before it, else by index:
+      // so removals undone in any order come back as they were.
+      const next = r.next ? r.list.indexOf(r.next) : -1;
+      const prev = r.prev ? r.list.indexOf(r.prev) : -1;
+      const at = next >= 0 ? next : prev >= 0 ? prev + 1 : r.prev === null && r.next !== null ? 0 : Math.min(r.index, r.list.length);
+      r.list.splice(at, 0, r.field);
       const i = removed.findIndex((x) => x.field === r.field);
       if (i >= 0) removed.splice(i, 1);
     },

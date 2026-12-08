@@ -1,5 +1,6 @@
 <script lang="ts">
   import "./text.ts";
+  import { tick } from "svelte";
   import { t } from "#lib/i18n/t.ts";
   import type { Field } from "#lib/session.svelte.ts";
   import Dialog from "#lib/ui/Dialog.svelte";
@@ -24,18 +25,32 @@
       return out;
     }, []);
   const groups = $derived({ same: byList(found.same), other: byList(found.other) });
-  let asking = $state<Target | null>(null);
+  let asking = $state<{ to: Target; id: string } | null>(null);
+  let places = $state<HTMLElement>();
+  let anyway = $state<HTMLButtonElement>();
+  // Asking, focus is on the answer; back from it, on the place picked.
+  async function ask(to: Target, id: string) {
+    asking = { to, id };
+    await tick();
+    anyway?.focus();
+  }
+  async function back() {
+    const id = asking?.id;
+    asking = null;
+    await tick();
+    places?.querySelector<HTMLElement>(`[data-id="${id}"]`)?.focus();
+  }
 </script>
 
 <Dialog title={t("builder.moveTo")}>
   {#if asking}
-    <p>{t("builder.moveTo.empty", { label, where: asking.in || b.name })}</p>
+    <p>{t("builder.moveTo.empty", { label, where: asking.to.in || b.name })}</p>
     <div class="buttons">
-      <button type="button" onclick={() => (asking = null)}>{t("session.cancel")}</button>
-      <button type="button" class="primary" onclick={() => onpick(asking!)}>{t("builder.moveTo.anyway")}</button>
+      <button type="button" onclick={back}>{t("session.cancel")}</button>
+      <button type="button" class="primary" bind:this={anyway} onclick={() => onpick(asking!.to)}>{t("builder.moveTo.anyway")}</button>
     </div>
-  {:else}
-    <div class="places">
+  {/if}
+  <div class="places" bind:this={places} hidden={!!asking}>
       {#each groups.same as g, i (i)}
         <section aria-labelledby="{uid}-s{i}">
           <h3 id="{uid}-s{i}">{g.name}</h3>
@@ -51,13 +66,16 @@
             <section aria-labelledby="{uid}-o{i}">
               <h4 id="{uid}-o{i}">{g.name}</h4>
               <ul>
-                {#each g.items as x, j (j)}<li><button type="button" class="place" onclick={() => (asking = x)}>{x.label}</button></li>{/each}
+                {#each g.items as x, j (j)}
+                  <li><button type="button" class="place" data-id="o{i}-{j}" onclick={() => ask(x, `o${i}-${j}`)}>{x.label}</button></li>
+                {/each}
               </ul>
             </section>
           {/each}
         </section>
       {/if}
-    </div>
+  </div>
+  {#if !asking}
     <div class="buttons">
       <button type="button" onclick={onclose}>{t("session.cancel")}</button>
     </div>

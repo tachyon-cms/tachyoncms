@@ -63,7 +63,7 @@ const button = (name: string | RegExp) => screen.getByRole("button", { name });
 const said = () => screen.getByRole("status").textContent;
 const rowOf = (label: string) => button(new RegExp(`^${label}, `)).closest("li") as HTMLElement;
 async function more(label: string, item: string) {
-  await fireEvent.click(within(rowOf(label)).getAllByRole("button", { name: "More" })[0]);
+  await fireEvent.click(within(rowOf(label)).getByRole("button", { name: `More: ${label}` }));
   await fireEvent.click(within(rowOf(label)).getByRole("button", { name: item }));
 }
 
@@ -247,4 +247,127 @@ test("errors show on the row and in the summary, and block review", async () => 
   await fireEvent.click(button("Change"));
   await fireEvent.change(screen.getByRole("textbox", { name: "Name in the API" }), { target: { value: "title" } });
   expect(screen.getByText("Fix this: Give this field a name no other field beside it has")).toBeTruthy();
+});
+
+test("a field inside a removed container comes back with it", async () => {
+  await open();
+  await more("Image", "Delete");
+  await tick();
+  await more("Social", "Delete");
+  await tick();
+  // Only Social's Undo: Image's would put it back into a container that isn't there.
+  expect(screen.getAllByRole("button", { name: "Undo" })).toHaveLength(1);
+  expect(document.activeElement).not.toBe(document.body);
+  await fireEvent.click(button("Undo"));
+  await tick();
+  expect(document.activeElement).toBe(button(/^Social, /));
+  expect(screen.getAllByRole("button", { name: "Undo" })).toHaveLength(1);
+  await fireEvent.click(button("Undo"));
+  await tick();
+  expect(document.activeElement).toBe(button(/^Image, /));
+});
+
+test("Move to… asks with focus on Move anyway, and Cancel goes back to the place", async () => {
+  await open();
+  await more("Subtitle", "Move to…");
+  const dialog = screen.getByRole("dialog", { name: "Move to…" });
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Inside Social" }));
+  await tick();
+  expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Move anyway" }));
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await tick();
+  expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Inside Social" }));
+});
+
+test("Change focuses the name and Label is one Tab from the row button", async () => {
+  await open();
+  const toggle = button(/^Price, /);
+  await fireEvent.click(toggle);
+  await tick();
+  const focusable = [...document.querySelectorAll<HTMLElement>("button, input, a[href]")].filter((el) => !el.closest("[hidden]"));
+  expect(focusable[focusable.indexOf(toggle) + 1]).toBe(screen.getByRole("textbox", { name: "Label" }));
+  await fireEvent.click(button("Change"));
+  await tick();
+  expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Name in the API" }));
+});
+
+test("the More menu closes on Escape, on a click outside, and when another opens", async () => {
+  await open();
+  const subtitle = button("More: Subtitle");
+  await fireEvent.click(subtitle);
+  expect(subtitle.getAttribute("aria-expanded")).toBe("true");
+  await fireEvent.keyDown(within(rowOf("Subtitle")).getByRole("button", { name: "Delete" }), { key: "Escape" });
+  expect(subtitle.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement).toBe(subtitle);
+  await fireEvent.click(subtitle);
+  await fireEvent.click(button("More: Price"));
+  expect(subtitle.getAttribute("aria-expanded")).toBe("false");
+  expect(button("More: Price").getAttribute("aria-expanded")).toBe("true");
+  await fireEvent.click(screen.getByRole("heading", { level: 1 }));
+  expect(button("More: Price").getAttribute("aria-expanded")).toBe("false");
+});
+
+test("Duplicate is announced", async () => {
+  await open();
+  await more("Price", "Duplicate");
+  await tick();
+  expect(said()).toBe("Price duplicated as row 4");
+});
+
+test("a field moved to another level is new there", async () => {
+  await open();
+  await fireEvent.click(button(/^Subtitle, /));
+  await fireEvent.click(button("Change"));
+  await fireEvent.change(screen.getByRole("textbox", { name: "Name in the API" }), { target: { value: "sub" } });
+  expect(screen.getByText("Renamed from subtitle")).toBeTruthy();
+  await more("Subtitle", "Move to…");
+  await fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Inside Social" }));
+  await fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Move anyway" }));
+  await tick();
+  expect(screen.queryByText("Renamed from subtitle")).toBeNull();
+  // Still the open row, drawn anew where it landed.
+  expect(button(/^Subtitle, /).getAttribute("aria-expanded")).toBe("true");
+  await fireEvent.click(button("Change"));
+  expect(screen.queryByText(/Renaming keeps what's in it/)).toBeNull();
+});
+
+test("a stored field taking a removed one's name brings its own values", async () => {
+  await open();
+  await more("Subtitle", "Delete");
+  await fireEvent.click(button(/^Title, /));
+  await fireEvent.click(button("Change"));
+  await fireEvent.change(screen.getByRole("textbox", { name: "Name in the API" }), { target: { value: "subtitle" } });
+  expect(screen.queryByText(/Uses what's stored under/)).toBeNull();
+});
+
+test("a new field under a renamed group, named like a removed one, keeps its data", async () => {
+  await open();
+  await fireEvent.click(button(/^Social, /));
+  await fireEvent.click(button("Change"));
+  await fireEvent.change(screen.getByRole("textbox", { name: "Name in the API" }), { target: { value: "share" } });
+  await more("Image", "Delete");
+  await fireEvent.click(button("Add field to Social"));
+  const dialog = screen.getByRole("dialog", { name: "Add a field to Social" });
+  await fireEvent.input(within(dialog).getByRole("textbox", { name: "Label" }), { target: { value: "Image" } });
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Add field" }));
+  await tick();
+  expect(screen.getByText("Uses what's stored under image by the removed field.")).toBeTruthy();
+});
+
+test("dragging lands only in the same data level", async () => {
+  const draft = await open();
+  Element.prototype.setPointerCapture = vi.fn();
+  const handle = rowOf("Title").querySelector(".handle")!;
+  const drag = async (over: string) => {
+    document.elementFromPoint = () => button(new RegExp(`^${over}, `));
+    await fireEvent.pointerDown(handle, { button: 0, pointerId: 1 });
+    await fireEvent.pointerMove(handle, { clientX: 5, clientY: 5, pointerId: 1 });
+    await fireEvent.pointerUp(handle, { pointerId: 1 });
+    await tick();
+  };
+  await drag("Image");
+  expect(draft.schema.fields.map((f) => f.name)[0]).toBe("title");
+  await drag("Price");
+  expect(draft.schema.fields.map((f) => f.name).slice(0, 3)).toEqual(["subtitle", "price", "title"]);
+  expect(said()).toBe("Moved Title to position 3 of 7 in Posts.");
 });

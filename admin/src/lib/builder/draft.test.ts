@@ -382,3 +382,29 @@ test("kept holds the fields that are the stored ones where they stand", () => {
   (seo.fields as Field[]).push(draft.schema.fields.pop()!);
   expect(draft.kept().has(image)).toBe(true);
 });
+
+test("undo puts fields back beside the neighbours they had, in either order", () => {
+  const names = (d: ReturnType<typeof createDraft>) => d.schema.fields.map((f) => f.name);
+  const four = () => createDraft(posts(["a", "b", "c", "d"].map((name) => ({ name, type: "text" }))));
+  // Undone in the order they were removed.
+  let draft = four();
+  const b = draft.remove(draft.schema.fields, 1);
+  const c = draft.remove(draft.schema.fields, 1);
+  draft.restore(b);
+  draft.restore(c);
+  expect(names(draft)).toEqual(["a", "b", "c", "d"]);
+  // And the other way round.
+  draft = four();
+  const b2 = draft.remove(draft.schema.fields, 1);
+  const c2 = draft.remove(draft.schema.fields, 1);
+  draft.restore(c2);
+  draft.restore(b2);
+  expect(names(draft)).toEqual(["a", "b", "c", "d"]);
+  // Its neighbours moved away, it goes back by index.
+  draft = four();
+  const b3 = draft.remove(draft.schema.fields, 1);
+  draft.remove(draft.schema.fields, 0);
+  draft.remove(draft.schema.fields, 0);
+  draft.restore(b3);
+  expect(names(draft)).toEqual(["d", "b"]);
+});

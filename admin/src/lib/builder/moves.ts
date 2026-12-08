@@ -58,6 +58,9 @@ function target(schema: Schema, p: Place, index: number): Target {
   return { list: p.list, index, level: p.level, label, in: p.label };
 }
 
+/** Whether `list` is in the schema: a removed container's lists aren't. */
+export const holds = (schema: Schema, list: Field[]): boolean => all(schema).some((p) => p.list === list);
+
 /** The label of what holds `list`: "" at the top. */
 export const containerOf = (schema: Schema, list: Field[]): string => find(schema, list).label;
 
@@ -78,7 +81,7 @@ function everyField(fields: Field[]): Field[] {
 }
 
 /** Whether `field` may move to `p`, another data level: no name it brings is taken there, and the
- * server takes its kind there (D7's rules: slug, unique and filterable at the top only, joins and
+ * server takes its kind there (D7's rules: slug, unique, filterable and a `$user.id` default at the top only, joins and
  * virtuals out of rows). */
 function fits(schema: Schema, field: Field, p: Place): boolean {
   const taken = [...namesAtLevel(schema, p.list), ...reservedAt(schema, p.list)];
@@ -86,7 +89,7 @@ function fits(schema: Schema, field: Field, p: Place): boolean {
   const top = p.level === "" && schema.kind !== "block";
   // The fields that land at `p`'s level: the field, and what its layout holds.
   const here = places([field], "", "").filter((x) => x.level === "").flatMap((x) => x.list);
-  if (!top && here.some((f) => f.type === "slug" || f.unique === true || f.filterable === true)) return false;
+  if (!top && here.some((f) => f.type === "slug" || f.unique === true || f.filterable === true || f.default === "$user.id")) return false;
   const rows = schema.kind === "block" || !!p.inList;
   return !(rows && everyField([field]).some((f) => f.type === "join" || typeof f.virtual === "string"));
 }

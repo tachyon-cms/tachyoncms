@@ -189,3 +189,13 @@ test("stepUp at a container's top steps out; stepDown into an adjacent container
   expect(moveField(draft, { list: top, index: 0 }, stepDown(draft.schema, top, 0)!)).toEqual({ across: false });
   expect(top.map((f) => f.name ?? f.label)).toEqual(["subtitle", "title", "SEO", "meta"]);
 });
+
+test("a field defaulting to the signed-in user stays at the top", () => {
+  const draft = createDraft(
+    posts([
+      { name: "owner", type: "relationship", relationTo: "users", default: "$user.id" },
+      { name: "meta", type: "group", fields: [{ name: "note", type: "text" }] },
+    ]),
+  );
+  expect(targets(draft.schema, draft.schema.fields[0]).other).toEqual([]);
+});

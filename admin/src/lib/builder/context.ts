@@ -9,6 +9,8 @@ export type BuilderContext = {
   readonly name: string;
   /** The client checks' messages for a row (D14). */
   errorsOf(f: Field): string[];
+  /** Whether `f` is a stored field where it stands (D3): not new, not moved to another level. */
+  isKept(f: Field): boolean;
   /** The stored name a saved field had, when it's been renamed (D13). */
   renamedFrom(f: Field): string | undefined;
   /** A new field's name, when a removed field at its place stored values under it (D13). */
@@ -24,6 +26,8 @@ export type BuilderContext = {
   focus(f: Field, act: string, or?: string): void;
   /** The field being dragged, and the row it would land before or after. */
   drag: { field: Field; over?: Field; after?: boolean; to?: Target } | null;
+  /** The field whose More menu is open: one at a time. */
+  menu: Field | null;
 };
 
 const KEY = Symbol("builder");

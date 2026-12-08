@@ -3,20 +3,22 @@
   import { t } from "#lib/i18n/t.ts";
   import { builder } from "./context.ts";
   import type { Draft } from "./draft.svelte.ts";
-  import { nameOf } from "./moves.ts";
+  import { holds, nameOf } from "./moves.ts";
 
   // "Removed when you save" (D5): nothing is gone until the review is confirmed, and Undo puts
   // each back where it was.
   let { draft }: { draft: Draft } = $props();
   const b = builder();
   const uid = $props.id();
+  // A field whose container was removed after it comes back with the container's Undo.
+  const shown = $derived(draft.removed.filter((r) => holds(draft.schema, r.list)));
 </script>
 
-{#if draft.removed.length}
+{#if shown.length}
   <div class="removed">
     <p id="{uid}-head">{t("builder.removed")}</p>
     <ul aria-labelledby="{uid}-head">
-      {#each draft.removed as r (b.keyOf(r.field))}
+      {#each shown as r (b.keyOf(r.field))}
         {@const key = b.keyOf(r.field)}
         <li>
           <span id="{uid}-{key}">{nameOf(r.field)}</span>
