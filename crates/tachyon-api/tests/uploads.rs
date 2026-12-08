@@ -2024,3 +2024,71 @@ async fn an_exif_rotated_image_is_hashed_as_stored(pool: PgPool) {
     assert_eq!(kept, sha(&stored(&d)));
     assert_ne!(kept, sent, "re-encoded upright");
 }
+
+/// Two local storages, `default` and `archive`, one more than `options` has.
+fn two_storages(d: &Dirs) -> Options {
+    let archive = d.root.join("archive");
+    std::fs::create_dir_all(&archive).unwrap();
+    let mut o = options(d, 0);
+    let storages = Storages::open(&BTreeMap::from([
+        ("default".into(), StorageConfig::local(&d.root)),
+        ("archive".into(), StorageConfig::local(&archive)),
+    ]))
+    .unwrap();
+    o.uploads.storages = Arc::new(storages);
+    o
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn upload_limits_list_storages_and_limits(pool: PgPool) {
+    let d = dirs();
+    let app = tachyon_api::router_with(pool.clone(), two_storages(&d))
+        .await
+        .unwrap();
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+    let app = signed_in(app, ADMIN).await;
+    let got = ok(&app, "GET", "/api/admin/uploads", None).await;
+    assert_eq!(
+        got,
+        json!({
+            "storages": [
+                {"name": "archive", "local": true},
+                {"name": "default", "local": true}
+            ],
+            "maxFileSize": 25000000,
+            "maxPixels": 50000000
+        })
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn upload_limits_are_for_schema_holders_only(pool: PgPool) {
+    let d = dirs();
+    let admin = admin(&pool, &d).await;
+    let editor = as_role(&pool, &d, "ed@example.com", "editor").await;
+    let res = call(&editor, "GET", "/api/admin/uploads", None).await;
+    assert_eq!(res.status, 403, "{}", res.json);
+    let res = call(&router(&pool, &d).await, "GET", "/api/admin/uploads", None).await;
+    assert_eq!(res.status, 401, "{}", res.json);
+    assert_eq!(
+        call(&admin, "GET", "/api/admin/uploads", None).await.status,
+        200
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn upload_limits_hold_no_storage_internals(pool: PgPool) {
+    let d = dirs();
+    let admin = admin(&pool, &d).await;
+    let got = ok(&admin, "GET", "/api/admin/uploads", None).await;
+    let keys = |v: &Value| {
+        let mut k: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    assert_eq!(keys(&got), ["maxFileSize", "maxPixels", "storages"]);
+    for s in got["storages"].as_array().unwrap() {
+        assert_eq!(keys(s), ["local", "name"]);
+    }
+}

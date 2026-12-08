@@ -363,6 +363,26 @@ pub async fn list(
     Ok(Json(json!({ "docs": docs })))
 }
 
+/// The storage names and upload limits the builder offers, for callers who change schemas.
+/// Names and limits only: nothing of a storage's adapter, keys or URLs.
+pub async fn upload_limits(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&principal, Action::Schemas, "")?;
+    let limits = state.media.limits();
+    let storages: Vec<Value> = limits
+        .storages
+        .iter()
+        .map(|(name, local)| json!({ "name": name, "local": local }))
+        .collect();
+    Ok(Json(json!({
+        "storages": storages,
+        "maxFileSize": state.media.max_file_size,
+        "maxPixels": limits.max_pixels,
+    })))
+}
+
 pub async fn create(
     State(state): State<AppState>,
     principal: Principal,

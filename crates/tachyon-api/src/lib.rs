@@ -257,6 +257,7 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             post(collections::delete_preview),
         )
         .route("/api/admin/jobs/{id}", get(collections::job))
+        .route("/api/admin/uploads", get(collections::upload_limits))
         .route("/api/access", get(access::report))
         .route(
             "/api/globals/{slug}",
