@@ -15,6 +15,7 @@
   import { can } from "#lib/session.svelte.ts";
   import { schemaOf } from "./relationship.ts";
   import Field from "./Field.svelte";
+  import { featureLabel } from "#lib/richtext/feature-labels.ts";
   import { reportInvalid } from "./invalid.svelte.ts";
   import { formContext, type FieldProps } from "./props.ts";
 
@@ -39,28 +40,6 @@
     loadedKey = typeof v === "object" && v !== null ? canonicalJson(canonical(untrailed(v as StoredDoc))) : "";
   };
 
-  const label: Record<string, () => string> = {
-    bold: () => t("richtext.feature.bold"),
-    italic: () => t("richtext.feature.italic"),
-    underline: () => t("richtext.feature.underline"),
-    strike: () => t("richtext.feature.strike"),
-    subscript: () => t("richtext.feature.subscript"),
-    superscript: () => t("richtext.feature.superscript"),
-    code: () => t("richtext.feature.code"),
-    link: () => t("richtext.feature.link"),
-    heading: () => t("richtext.feature.heading"),
-    bulletList: () => t("richtext.feature.bulletList"),
-    orderedList: () => t("richtext.feature.orderedList"),
-    taskList: () => t("richtext.feature.taskList"),
-    blockquote: () => t("richtext.feature.blockquote"),
-    horizontalRule: () => t("richtext.feature.horizontalRule"),
-    hardBreak: () => t("richtext.feature.hardBreak"),
-    table: () => t("richtext.feature.table"),
-    codeBlock: () => t("richtext.feature.codeBlock"),
-    relationship: () => t("richtext.feature.relationship"),
-    block: () => t("richtext.feature.block"),
-    upload: () => t("richtext.feature.upload"),
-  };
   const features = $derived(Array.isArray(field.features) ? (field.features as string[]) : undefined);
   const allowed = (f: string) => !features || features.includes(f);
   const list = new Intl.ListFormat("en", { type: "conjunction" });
@@ -204,7 +183,7 @@
         const names = disallowed(stored, features);
         const hrefs = refusedHrefs(stored);
         notice = [
-          names.length ? t("richtext.disallowed", { features: list.format(names.map((n) => label[n]())) }) : "",
+          names.length ? t("richtext.disallowed", { features: list.format(names.map((n) => featureLabel[n]())) }) : "",
           hrefs.length ? t("richtext.badLinks", { links: list.format(hrefs) }) : "",
         ]
           .filter(Boolean)

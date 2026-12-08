@@ -3,8 +3,8 @@
   import type { Field } from "#lib/session.svelte.ts";
   import DefaultValue, { CALLER, takesCaller, takesDefault } from "./DefaultValue.svelte";
 
-  /** Whether Basics has anything for `f`: a row and tabs have no label, name or value. */
-  const hasBasics = (f: Field) => f.type !== "row" && f.type !== "tabs";
+  /** Whether Basics has anything for `f`: a row has no label, name or value; tabs only its tabs. */
+  const hasBasics = (f: Field) => f.type !== "row";
 </script>
 
 <script lang="ts">
@@ -15,12 +15,15 @@
   import { inRows, levelOf } from "../moves.ts";
   import Advanced from "./Advanced.svelte";
   import Basics from "./Basics.svelte";
+  import BlockTypes from "./BlockTypes.svelte";
   import Choices from "./Choices.svelte";
   import Display from "./Display.svelte";
   import JoinOptions from "./JoinOptions.svelte";
   import LinkOptions from "./LinkOptions.svelte";
   import { offersVirtual } from "./VirtualOptions.svelte";
+  import RichTextOptions from "./RichTextOptions.svelte";
   import Rules, { hasRules } from "./Rules.svelte";
+  import TabsOptions from "./TabsOptions.svelte";
   import { storedOf } from "./write.ts";
 
   // A field's settings (D8): the same sections in the same order for every kind, each left out
@@ -73,6 +76,9 @@
         {/if}
         {#if link}<LinkOptions {draft} {field} {stored} part="main" />{/if}
         {#if field.type === "join"}<JoinOptions {draft} {field} part="main" />{/if}
+        {#if field.type === "blocks"}<BlockTypes {draft} {field} {stored} legend={t("builder.settings.blockTypes")} />{/if}
+        {#if field.type === "richText"}<RichTextOptions {draft} {field} {stored} />{/if}
+        {#if field.type === "tabs"}<TabsOptions {draft} {field} {list} />{/if}
       {:else if s.id === "rules"}
         {#if link}<LinkOptions {draft} {field} {stored} part="rules" />{/if}
         {#if field.type === "join"}<JoinOptions {draft} {field} part="rules" />{/if}

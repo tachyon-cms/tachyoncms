@@ -13,8 +13,10 @@ const row = (page: Page, label: string) => page.getByRole("button", { name: new 
  * panel sit under the sticky bar, which axe counts as overlapping targets. So axe runs
  * unscrolled here; keyboard.spec.ts checks that focus never lands under the sticky bar. */
 async function atTop(page: Page) {
-  await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
-  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+  // Firefox scrolls back to a focused control while the panel's layout settles, so focus
+  // is let go first and the scroll tried again until it holds.
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await expect.poll(() => page.evaluate(() => (window.scrollTo({ top: 0, behavior: "instant" }), window.scrollY))).toBe(0);
 }
 const order = (page: Page) =>
   page
@@ -248,5 +250,66 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await expect(title.getByRole("combobox", { name: "Field to show" })).toHaveValue("alt");
     await atTop(page);
     await expectAccessible(page);
+  });
+
+  test("container settings: block types, rich text tools and tabs", async ({ page, admin }) => {
+    const slug = await made(admin, [
+      { name: "title", type: "text", label: "Title" },
+      { name: "layout", type: "blocks", label: "Layout", blocks: [{ slug: "hero", labels: { singular: "Hero", plural: "Heroes" }, fields: [{ name: "heading", type: "text", label: "Heading" }] }] },
+      { name: "body", type: "richText", label: "Body", features: ["bold", "link", "block"], relationTo: ["topics"], blocks: [{ slug: "quote", fields: [] }] },
+      { type: "tabs", tabs: [{ label: "Main", fields: [{ name: "lede", type: "text", label: "Lede" }] }] },
+    ]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+    await row(page, "Layout").click();
+    const layout = page.locator("li.row", { has: row(page, "Layout") });
+    const types = layout.getByRole("group", { name: "Block types" });
+    await expect(types.getByText("Slug: hero (fixed)")).toBeVisible();
+    // By keyboard, focus follows each step and never drops to the page.
+    await types.getByRole("button", { name: "Add block type" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(types.getByRole("button", { name: "New block type" })).toBeFocused();
+    await types.getByRole("combobox", { name: "Use a shared block" }).selectOption("callout");
+    await expect(types.getByText("Shared: Callout")).toBeVisible();
+    const edit = types.getByRole("link", { name: "Edit it" });
+    await expect(edit).toHaveAttribute("href", "/admin/content-types/edit/callout/?tab=fields");
+    await expect(edit).toBeFocused();
+    // WebKit's Tab skips links, so the next control is focused directly.
+    await types.getByRole("button", { name: "Remove from here" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(types.getByRole("button", { name: "Add block type" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    await expect(types.getByLabel("Singular").last()).toBeFocused();
+    await page.keyboard.type("Pull quote");
+    await expect(types.getByRole("textbox", { name: "Slug" })).toHaveValue("pull_quote");
+    await expect(page.getByRole("button", { name: "Add field to Pull quote" })).toBeVisible();
+    await atTop(page);
+    await expectAccessible(page);
+
+    await row(page, "Body").click();
+    const body = page.locator("li.row", { has: row(page, "Body") });
+    const tools = body.getByRole("group", { name: "Tools" });
+    await expect(tools.getByRole("checkbox", { name: "Blocks", exact: true })).toBeDisabled();
+    await expect(tools.getByRole("checkbox", { name: "Blocks", exact: true })).toHaveAccessibleDescription("Turn off Blocks in the text first");
+    await tools.getByRole("checkbox", { name: "All tools" }).check();
+    await body.getByRole("group", { name: "Links and embeds may point at" }).getByRole("checkbox", { name: "Photos" }).check();
+    await body.getByRole("group", { name: "Images and files in the text" }).getByRole("checkbox", { name: "Photos" }).check();
+    await expect(page.getByRole("button", { name: "Add field to File from Photos" })).toBeVisible();
+    await atTop(page);
+    await expectAccessible(page);
+
+    await row(page, "Tabs").click();
+    const tabs = page.locator("li.row", { has: row(page, "Tabs") });
+    const main = tabs.getByRole("group", { name: "Main" });
+    await main.getByRole("checkbox", { name: "Store fields under a name" }).check();
+    await expect(main.getByText("Lede will start empty in Main. What's in it now is removed when you save.")).toBeVisible();
+    await expect(main.getByRole("button", { name: "Remove Main" })).toBeDisabled();
+    await atTop(page);
+    await expectAccessible(page);
+    await main.getByRole("button", { name: "Move anyway" }).click();
+    await expect(main.getByRole("textbox", { name: "Name in the API" })).toHaveValue("main");
+    await tabs.getByRole("button", { name: "Add tab" }).click();
+    await expect(tabs.getByRole("group", { name: "Tab 2" }).getByRole("textbox", { name: "Label" })).toBeFocused();
   });
 });

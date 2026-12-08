@@ -69,7 +69,7 @@
 {#if hasLabel}
   <label class="line">
     <span>{field.type === "collapsible" ? t("builder.add.sectionTitle") : t("builder.add.label")}</span>
-    <input type="text" data-act="label" value={field.label ?? ""} oninput={(e) => draft.set(field, "label", e.currentTarget.value || undefined)} />
+    <input type="text" data-act="label" required={field.type === "collapsible"} value={field.label ?? ""} oninput={(e) => draft.set(field, "label", e.currentTarget.value || undefined)} />
   </label>
 {/if}
 {#if named}

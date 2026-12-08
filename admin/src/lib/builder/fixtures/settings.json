@@ -1,5 +1,5 @@
 {
-  "_": "Every scalar kind, then the choice and link kinds, with each setting its settings form writes, set away from its default (options.svelte.test.ts and options/links.svelte.test.ts edit each field to this; admin_fixtures.rs runs the server's save checks on it, with the others it links to, and compares it with the stored form, hence 0.0 and 100.0).",
+  "_": "Every scalar kind, then the choice and link kinds, then the containers, with each setting its settings form writes, set away from its default (options.svelte.test.ts, options/links.svelte.test.ts and options/containers.svelte.test.ts edit each field to this; admin_fixtures.rs runs the server's save checks on it, with the others it links to, and compares it with the stored form, hence 0.0 and 100.0).",
   "schema": {
     "slug": "posts",
     "kind": "collection",
@@ -460,6 +460,165 @@
           "hidden": true,
           "readOnly": true
         }
+      },
+      {
+        "name": "meta",
+        "type": "group",
+        "label": "Meta",
+        "fields": [],
+        "required": true,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
+      },
+      {
+        "name": "links",
+        "type": "array",
+        "label": "Links",
+        "fields": [],
+        "minRows": 1,
+        "maxRows": 5,
+        "required": true,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
+      },
+      {
+        "name": "layout",
+        "type": "blocks",
+        "label": "Layout",
+        "blocks": [
+          {
+            "slug": "hero",
+            "labels": {
+              "singular": "Hero",
+              "plural": "Heroes"
+            },
+            "fields": []
+          },
+          {
+            "slug": "quote",
+            "labels": {
+              "singular": "Quote",
+              "plural": "Quote"
+            },
+            "fields": []
+          },
+          {
+            "blockRef": "cta"
+          }
+        ],
+        "minRows": 1,
+        "maxRows": 10,
+        "required": true,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
+      },
+      {
+        "name": "body",
+        "type": "richText",
+        "label": "Body",
+        "features": [
+          "bold",
+          "italic",
+          "underline",
+          "strike",
+          "subscript",
+          "superscript",
+          "code",
+          "link",
+          "heading",
+          "bulletList",
+          "orderedList",
+          "taskList",
+          "blockquote",
+          "horizontalRule",
+          "hardBreak",
+          "codeBlock",
+          "relationship",
+          "block",
+          "upload"
+        ],
+        "relationTo": [
+          "media"
+        ],
+        "upload": {
+          "collections": {
+            "media": {
+              "fields": []
+            }
+          }
+        },
+        "blocks": [
+          {
+            "slug": "block",
+            "fields": []
+          }
+        ],
+        "required": true,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
+      },
+      {
+        "type": "row",
+        "fields": [],
+        "admin": {
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
+      },
+      {
+        "type": "collapsible",
+        "label": "More extras",
+        "fields": [],
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        },
+        "initiallyCollapsed": true
+      },
+      {
+        "type": "tabs",
+        "tabs": [
+          {
+            "name": "main",
+            "label": "Main",
+            "fields": []
+          },
+          {
+            "label": "Second",
+            "fields": []
+          }
+        ],
+        "admin": {
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
       }
     ]
   },
@@ -572,6 +731,20 @@
         {
           "name": "rating",
           "type": "number"
+        }
+      ]
+    },
+    {
+      "slug": "cta",
+      "kind": "block",
+      "labels": {
+        "singular": "Call to action",
+        "plural": "Calls to action"
+      },
+      "fields": [
+        {
+          "name": "text",
+          "type": "text"
         }
       ]
     }
