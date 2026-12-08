@@ -1,0 +1,83 @@
+<script lang="ts" module>
+  import "#lib/builder/text.ts";
+  import type { Field } from "#lib/session.svelte.ts";
+
+  /** Whether the Advanced section has anything for `f`. */
+  export const hasAdvanced = (f: Field) => Object.keys((f.access ?? {}) as object).length > 0;
+</script>
+
+<script lang="ts">
+  import { t } from "#lib/i18n/t.ts";
+  import type { Draft } from "../draft.svelte.ts";
+  import { levelOf } from "../moves.ts";
+  import Advanced from "./Advanced.svelte";
+  import Basics from "./Basics.svelte";
+  import DefaultValue, { takesDefault } from "./DefaultValue.svelte";
+  import Display from "./Display.svelte";
+  import Rules, { hasRules } from "./Rules.svelte";
+
+  // A field's settings (D8): the same sections in the same order for every kind, each left out
+  // when it has nothing for this one.
+  let { draft, field, list }: { draft: Draft; field: Field; list: Field[] } = $props();
+  const uid = $props.id();
+  // The document's own level: not inside a group, a list or a shared block.
+  const top = $derived(draft.schema.kind !== "block" && levelOf(draft.schema, list) === "");
+  const sections = $derived(
+    [
+      { id: "basics", title: t("builder.settings.basics") },
+      hasRules(field, top) && { id: "rules", title: t("builder.settings.rules") },
+      takesDefault(field) && { id: "default", title: t("builder.settings.default") },
+      { id: "display", title: t("builder.settings.display") },
+      hasAdvanced(field) && { id: "advanced", title: t("builder.settings.advanced") },
+    ].filter((s) => !!s),
+  );
+</script>
+
+{#each sections as s (s.id)}
+  <section class="section" aria-labelledby="{uid}-{s.id}">
+    <h2 id="{uid}-{s.id}">{s.title}</h2>
+    <div class="controls">
+      {#if s.id === "basics"}
+        <Basics {draft} {field} />
+      {:else if s.id === "rules"}
+        <Rules {draft} {field} {top} isNew={!draft.identityOf(field)} />
+      {:else if s.id === "default"}
+        <DefaultValue {draft} {field} />
+      {:else if s.id === "display"}
+        <Display {draft} {field} {top} />
+      {:else}
+        <Advanced {field} />
+      {/if}
+    </div>
+  </section>
+{/each}
+
+<style>
+  /* As the Settings tab lays out (D9): the section's name on the left, its controls beside it. */
+  .section {
+    display: grid;
+    grid-template-columns: 9rem minmax(0, 1fr);
+    gap: 0.5rem 1.5rem;
+    padding: 0.875rem 0;
+  }
+  .section + .section {
+    border-top: 1px solid var(--c-line);
+  }
+  h2 {
+    margin: 0;
+    padding-top: 0.125rem;
+    color: var(--c-muted);
+    font-size: 0.875rem;
+    font-weight: 600;
+  }
+  .controls {
+    display: grid;
+    gap: 0.75rem;
+    min-width: 0;
+  }
+  @media (width < 600px) {
+    .section {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

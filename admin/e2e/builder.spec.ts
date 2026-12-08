@@ -138,4 +138,30 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await expect(page).toHaveURL(new RegExp(`/content-types/edit/${slug}/`));
     await expect(page.getByRole("heading", { name: "Notes › Edit fields", level: 1 })).toBeVisible();
   });
+
+  test("a saved text field shows Holds one value read-only; a new one has the checkbox", async ({ page, admin }) => {
+    const slug = await made(admin, [{ name: "title", type: "text", label: "Title" }]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+    await row(page, "Title").click();
+    const saved = page.locator("li.row", { has: row(page, "Title") });
+    await expect(saved.getByRole("heading", { name: "Basics" })).toBeVisible();
+    await expect(saved.getByText("Holds one value")).toBeVisible();
+    await expect(
+      saved.getByText("To change this, add a new field with the setting you want and remove this one. What's stored now doesn't fit the other shape."),
+    ).toBeVisible();
+    await expect(saved.getByRole("checkbox", { name: "Holds a list of values" })).toHaveCount(0);
+    await expectAccessible(page);
+
+    await page.getByRole("button", { name: "Add field", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Add a field to Notes" });
+    await dialog.getByRole("textbox", { name: "Label" }).fill("Tags");
+    await dialog.getByRole("button", { name: "Add field" }).click();
+    await expect(dialog).toBeHidden();
+    const fresh = page.locator("li.row", { has: row(page, "Tags") });
+    await fresh.getByRole("checkbox", { name: "Holds a list of values" }).check();
+    await expect(fresh.getByRole("textbox", { name: "Max items" })).toBeVisible();
+    await expect(saved.getByText("Holds one value")).toHaveCount(0);
+    await expectAccessible(page);
+  });
 });

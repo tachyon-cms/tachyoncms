@@ -656,7 +656,7 @@ function refRule(world: Schema[], ref: string, chain: string[]): Rule | undefine
 }
 
 /** A single comparable value, as the server's `is_indexable`. */
-function indexable(f: Field): boolean {
+export function indexable(f: Field): boolean {
   if (f.type === "select") return f.multiple !== true;
   if (isLink(f)) return f.hasMany !== true && typeof f.relationTo === "string";
   if (f.type === "text" || f.type === "number") return f.hasMany !== true;

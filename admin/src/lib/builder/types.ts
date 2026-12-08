@@ -191,3 +191,43 @@ export function shortForm(choice: TypeChoice): string[] {
       return [];
   }
 }
+
+/** The options each kind Change type moves between takes: what it drops going to another. */
+const KIND_KEYS: Record<string, string[]> = {
+  text: ["minLength", "maxLength", "hasMany", "minRows", "maxRows"],
+  textarea: ["minLength", "maxLength"],
+  code: ["language"],
+  select: ["options", "multiple"],
+  radio: ["options"],
+  relationship: ["relationTo", "hasMany", "minRows", "maxRows", "filterOptions", "maxDepth"],
+  upload: ["relationTo", "hasMany", "minRows", "maxRows", "filterOptions", "maxDepth", "displayPreview"],
+};
+/** The keys `from` has that `to` doesn't take. */
+export const keysLost = (from: string, to: string): string[] => (KIND_KEYS[from] ?? []).filter((k) => !(KIND_KEYS[to] ?? []).includes(k));
+
+/** The kinds `f` can become keeping what it stores (D13, R3): the server's `same_type` changes,
+ * on single values only; a link becomes an upload only when every target holds files. */
+export function changeTypes(f: Field, world: SchemaEntry[]): string[] {
+  if (typeof f.virtual === "string") return [];
+  switch (f.type) {
+    case "text":
+      return f.hasMany === true ? [] : ["textarea", "code"];
+    case "textarea":
+      return ["text", "code"];
+    case "code":
+      return ["text", "textarea"];
+    case "select":
+      return f.multiple === true ? [] : ["radio"];
+    case "radio":
+      return ["select"];
+    case "upload":
+      return ["relationship"];
+    case "relationship": {
+      const to = typeof f.relationTo === "string" ? [f.relationTo] : Array.isArray(f.relationTo) ? (f.relationTo as string[]) : [];
+      const files = (slug: string) => world.some((e) => e.schema.slug === slug && holdsFiles(e.schema));
+      return to.length && to.every(files) ? ["upload"] : [];
+    }
+    default:
+      return [];
+  }
+}

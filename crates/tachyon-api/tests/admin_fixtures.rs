@@ -55,16 +55,11 @@ fn admin_roundtrip_fixtures_are_in_the_servers_compact_form() {
     }
 }
 
-#[test]
-fn admin_add_field_fixture_is_a_schema_the_server_takes() {
-    // Add field writes each type as this fixture has it (AddField.svelte.test.ts), so every
-    // field it makes has to pass what a save runs: option types, parsing, unknown keys,
-    // shared blocks, the schema's own check, then the targets in other schemas.
+/// Runs what a save runs on a fixture's `schema`, with its `others` in place: option types,
+/// parsing, unknown keys, shared blocks, the schema's own check, then the targets in other
+/// schemas. Answers the fixture, for its own assertions.
+fn server_takes(path: &str) -> Value {
     use tachyon_core::schema::CollectionSchema;
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../admin/src/lib/builder/fixtures/add-field.json"
-    );
     let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let inputs: Vec<&Value> = [&file["schema"]]
         .into_iter()
@@ -101,10 +96,30 @@ fn admin_add_field_fixture_is_a_schema_the_server_takes() {
         .and_then(|()| world[0].check_join_targets(lookup))
         .and_then(|()| world[0].check_link_targets(lookup))
         .unwrap();
+    file
+}
+
+#[test]
+fn admin_add_field_fixture_is_a_schema_the_server_takes() {
+    // Add field writes each type as this fixture has it (AddField.svelte.test.ts).
+    let file = server_takes(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/builder/fixtures/add-field.json"
+    ));
     // One field of every type the picker offers, after the title and author it starts
     // from, then Flexible content from a shared block.
     assert_eq!(
         file["schema"]["fields"].as_array().unwrap().len(),
         2 + 24 + 1
     );
+}
+
+#[test]
+fn admin_settings_fixture_is_a_schema_the_server_takes() {
+    // The settings forms write each scalar kind's options as this fixture has them
+    // (options.svelte.test.ts), every one set away from its default.
+    server_takes(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/builder/fixtures/settings.json"
+    ));
 }
