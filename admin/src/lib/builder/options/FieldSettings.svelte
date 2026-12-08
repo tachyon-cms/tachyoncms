@@ -2,12 +2,15 @@
   import "#lib/builder/text.ts";
   import type { Field } from "#lib/session.svelte.ts";
 
+  /** Whether Basics has anything for `f`: a row and tabs have no label, name or value. */
+  const hasBasics = (f: Field) => f.type !== "row" && f.type !== "tabs";
   /** Whether the Advanced section has anything for `f`. */
   export const hasAdvanced = (f: Field) => Object.keys((f.access ?? {}) as object).length > 0;
 </script>
 
 <script lang="ts">
   import { t } from "#lib/i18n/t.ts";
+  import { builder } from "../context.ts";
   import type { Draft } from "../draft.svelte.ts";
   import { levelOf } from "../moves.ts";
   import Advanced from "./Advanced.svelte";
@@ -15,16 +18,20 @@
   import DefaultValue, { takesDefault } from "./DefaultValue.svelte";
   import Display from "./Display.svelte";
   import Rules, { hasRules } from "./Rules.svelte";
+  import { storedOf } from "./write.ts";
 
   // A field's settings (D8): the same sections in the same order for every kind, each left out
   // when it has nothing for this one.
   let { draft, field, list }: { draft: Draft; field: Field; list: Field[] } = $props();
   const uid = $props.id();
+  const b = builder();
+  // What a save keeps for it, which some settings compare against (D8d).
+  const stored = $derived(storedOf(draft, b, field));
   // The document's own level: not inside a group, a list or a shared block.
   const top = $derived(draft.schema.kind !== "block" && levelOf(draft.schema, list) === "");
   const sections = $derived(
     [
-      { id: "basics", title: t("builder.settings.basics") },
+      hasBasics(field) && { id: "basics", title: t("builder.settings.basics") },
       hasRules(field, top) && { id: "rules", title: t("builder.settings.rules") },
       takesDefault(field) && { id: "default", title: t("builder.settings.default") },
       { id: "display", title: t("builder.settings.display") },
@@ -34,22 +41,22 @@
 </script>
 
 {#each sections as s (s.id)}
-  <section class="section" aria-labelledby="{uid}-{s.id}">
+  <div class="section">
     <h2 id="{uid}-{s.id}">{s.title}</h2>
     <div class="controls">
       {#if s.id === "basics"}
         <Basics {draft} {field} />
       {:else if s.id === "rules"}
-        <Rules {draft} {field} {top} isNew={!draft.identityOf(field)} />
+        <Rules {draft} {field} {top} {stored} />
       {:else if s.id === "default"}
-        <DefaultValue {draft} {field} />
+        <DefaultValue {draft} {field} {stored} heading="{uid}-{s.id}" />
       {:else if s.id === "display"}
-        <Display {draft} {field} {top} />
+        <Display {draft} {field} {top} {stored} />
       {:else}
         <Advanced {field} />
       {/if}
     </div>
-  </section>
+  </div>
 {/each}
 
 <style>

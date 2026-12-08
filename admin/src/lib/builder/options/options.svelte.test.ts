@@ -9,7 +9,7 @@ import Builder from "../Builder.svelte";
 import type { Draft } from "../draft.svelte.ts";
 import roundtrip from "../fixtures/roundtrip.json";
 import settings from "../fixtures/settings.json";
-import { changeTypes } from "../types.ts";
+import { changeTypes, keysLost } from "../types.ts";
 
 vi.mock("$app/navigation", () => ({ beforeNavigate: vi.fn() }));
 vi.mock("#lib/api/client.ts", async (load) => ({ ...(await load<object>()), request: vi.fn() }));
@@ -49,7 +49,8 @@ async function open(schema: Schema, world: Schema[] = [schema]) {
 const posts = (fields: Field[]): Schema => ({ slug: "posts", kind: "collection", labels: { singular: "Post", plural: "Posts" }, fields });
 const rowOf = (label: string) => screen.getByRole("button", { name: new RegExp(`^${label}, `) }).closest("li") as HTMLElement;
 async function expand(label: string) {
-  await fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${label}, `) }));
+  const toggle = screen.getByRole("button", { name: new RegExp(`^${label}, `) });
+  if (toggle.getAttribute("aria-expanded") !== "true") await fireEvent.click(toggle);
   return within(rowOf(label));
 }
 
@@ -76,7 +77,7 @@ const START: Record<string, Field> = {
 
 /** One control: how it's set, its name, the value set and the one back at the default, and the
  * key it writes ("" for none: a point needs both its axes). */
-type Act = { how: "check" | "fill" | "select" | "radio"; name: string; on: string | boolean; off: string | boolean; key: string };
+type Act = { how: "check" | "fill" | "select" | "radio" | "chip"; name: string; on: string | boolean; off: string | boolean; key: string };
 const act = (how: Act["how"], name: string, on: Act["on"], off: Act["off"], key: string): Act => ({ how, name, on, off, key });
 const COMMON = [
   act("check", "Required", true, false, "required"),
@@ -93,7 +94,7 @@ const lengths = (max: string) => [act("fill", "Min length", "2", "", "minLength"
 const items = [act("fill", "Min items", "1", "", "minRows"), act("fill", "Max items", "5", "", "maxRows")];
 const KINDS: [string, Act[]][] = [
   ["headline", [placeholder, ...lengths("80"), unique, filterable, act("fill", "Headline", "Hello", "", "default")]],
-  ["tags", [placeholder, act("check", "Holds a list of values", true, false, "hasMany"), ...items]],
+  ["tags", [placeholder, act("check", "Holds a list of values", true, false, "hasMany"), ...items, act("chip", "Tags", "a", "", "default")]],
   ["summary", [placeholder, ...lengths("300"), unique, filterable, act("fill", "Summary", "Hi", "", "default")]],
   [
     "price",
@@ -107,18 +108,21 @@ const KINDS: [string, Act[]][] = [
       act("fill", "Price", "5", "", "default"),
     ],
   ],
-  ["scores", [act("check", "Holds a list", true, false, "hasMany"), ...items]],
-  ["featured", [filterable, act("check", "Featured", true, false, "default")]],
-  ["publishedOn", [act("check", "Date only, no time", true, false, "dateOnly"), filterable, act("fill", "Published on", "2026-01-02", "", "default")]],
-  ["contact", [placeholder, unique, act("fill", "Contact", "a@b.co", "", "default")]],
-  ["website", [placeholder, filterable, act("fill", "Website", "https://example.com", "", "default")]],
-  ["size", [placeholder, filterable, act("select", "Size", "Small", "", "default")]],
-  ["sizes", [act("check", "Allow more than one", true, false, "multiple")]],
-  ["colour", [filterable, act("radio", "Red", true, "None", "default")]],
-  ["snippet", [act("fill", "Language", "rust", "", "language"), act("fill", "Snippet", "x", "", "default")]],
-  ["data", [act("fill", "Data", '{"a":1}', "", "default")]],
+  ["scores", [placeholder, act("check", "Holds a list", true, false, "hasMany"), ...items, act("chip", "Scores", "3", "", "default")]],
+  ["featured", [unique, filterable, act("check", "Featured", true, false, "default")]],
+  ["publishedOn", [act("check", "Date only, no time", true, false, "dateOnly"), unique, filterable, act("fill", "Published on", "2026-01-02", "", "default")]],
+  ["contact", [placeholder, unique, filterable, act("fill", "Contact", "a@b.co", "", "default")]],
+  ["website", [placeholder, unique, filterable, act("fill", "Website", "https://example.com", "", "default")]],
+  ["size", [placeholder, unique, filterable, act("select", "Size", "Small", "", "default")]],
+  ["sizes", [placeholder, act("check", "Allow more than one", true, false, "multiple"), act("check", "Small", true, false, "default")]],
+  ["colour", [unique, filterable, act("radio", "Red", true, "None", "default")]],
+  ["snippet", [act("fill", "Language", "rust", "", "language"), unique, filterable, act("fill", "Snippet", "x", "", "default")]],
+  [
+    "data",
+    [act("select", "Width", "custom", "100%", ""), act("fill", "Custom width", "240px", "", "admin.width"), act("fill", "Data", '{"a":1}', "", "default")],
+  ],
   ["place", [act("fill", "Longitude", "1", "", ""), act("fill", "Latitude", "2", "", "default")]],
-  ["slug", [act("select", "Made from", "headline", "title", "from"), unique, act("fill", "Slug", "hello", "", "default")]],
+  ["slug", [act("select", "Made from", "headline", "title", "from"), unique, filterable, act("fill", "Slug", "hello", "", "default")]],
 ];
 
 async function perform(row: ReturnType<typeof within>, a: Act, value: string | boolean) {
@@ -127,7 +131,12 @@ async function perform(row: ReturnType<typeof within>, a: Act, value: string | b
     if (box.checked !== value) await fireEvent.click(box);
   } else if (a.how === "fill") await fireEvent.input(row.getByLabelText(a.name, { exact: true }), { target: { value } });
   else if (a.how === "select") await fireEvent.change(row.getByLabelText(a.name, { exact: true }), { target: { value } });
-  else await fireEvent.click(row.getByRole("radio", { name: value === true ? a.name : String(value) }));
+  else if (a.how === "chip") {
+    // Typed and Enter adds one; Backspace in the empty box takes the last off.
+    const box = row.getByLabelText(a.name, { exact: true });
+    if (value) await fireEvent.input(box, { target: { value } });
+    await fireEvent.keyDown(box, { key: value ? "Enter" : "Backspace" });
+  } else await fireEvent.click(row.getByRole("radio", { name: value === true ? a.name : String(value) }));
   await tick();
 }
 /** A field's keys, with its `admin` options as `admin.x`, so a change is named by one key. */
@@ -239,10 +248,14 @@ test("Change type offers only shape-keeping kinds", async () => {
   expect(changeTypes({ name: "a", type: "relationship", relationTo: ["media", "posts"] }, world)).toEqual([]);
   expect(changeTypes({ name: "a", type: "upload", relationTo: "media" }, world)).toEqual(["relationship"]);
   expect(changeTypes({ name: "a", type: "text", virtual: "author.name" }, world)).toEqual([]);
+  // The server takes "$user.id" only on a single relationship to users.
+  expect(changeTypes({ name: "a", type: "relationship", relationTo: "media", default: "$user.id" }, world)).toEqual([]);
+  expect(keysLost("upload", "relationship")).toEqual(["displayPreview"]);
+  expect(keysLost("text", "textarea")).toEqual(["hasMany", "minRows", "maxRows"]);
 
   const draft = await open(
     posts([
-      { name: "title", type: "text", label: "Title", minLength: 2 },
+      { name: "title", type: "text", label: "Title", minLength: 2, admin: { placeholder: "Type it" } },
       { name: "price", type: "number", label: "Price" },
     ]),
   );
@@ -252,7 +265,7 @@ test("Change type offers only shape-keeping kinds", async () => {
   row = await expand("Title");
   const pick = row.getByLabelText("Change type") as HTMLSelectElement;
   expect([...pick.options].map((o) => o.textContent)).toEqual(["Text", "Paragraph text", "Code"]);
-  // Code takes no lengths, so they go with the change.
+  // Code takes no lengths and offers no placeholder, so they go with the change.
   await fireEvent.change(pick, { target: { value: "code" } });
   expect($state.snapshot(draft.schema.fields[0])).toEqual({ name: "title", type: "code", label: "Title" });
 });
@@ -305,5 +318,146 @@ test("a field's access rules show read-only", async () => {
   await open(posts([{ name: "title", type: "text", label: "Title", access: { read: true, update: { role: "editor" } } }]));
   const row = await expand("Title");
   expect(row.getByRole("heading", { name: "Advanced" })).toBeTruthy();
-  expect(row.getByText("Custom rules: read, update (edited in step 3)")).toBeTruthy();
+  // A name and its value, so the two don't run together.
+  const term = row.getByText("Access");
+  expect(term.tagName).toBe("DT");
+  expect(term.nextElementSibling?.textContent).toBe("Custom rules for read, update (kept as is)");
+});
+
+const sentence = "To change this, add a new field with the setting you want and remove this one. What's stored now doesn't fit the other shape.";
+
+test("a field moved to another level can flip its switch, and flip it back once home", async () => {
+  const draft = await open(
+    posts([
+      { name: "title", type: "text", label: "Title" },
+      { name: "sub", type: "text", label: "Sub" },
+      { name: "seo", type: "group", label: "SEO", fields: [] },
+    ]),
+  );
+  const sub = draft.schema.fields[1];
+  const group = draft.schema.fields[2].fields!;
+  // Into the group: it starts empty there, so the switch is free.
+  draft.schema.fields.splice(1, 1);
+  group.push(sub);
+  await tick();
+  let row = await expand("Sub");
+  await fireEvent.click(row.getByRole("checkbox", { name: "Holds a list of values" }));
+  expect(sub.hasMany).toBe(true);
+  // Home again, and still a list: it can go back to what's stored.
+  group.splice(0, 1);
+  draft.schema.fields.splice(1, 0, sub);
+  await tick();
+  row = await expand("Sub");
+  await fireEvent.click(row.getByRole("checkbox", { name: "Holds a list of values" }));
+  expect(sub.hasMany).toBeUndefined();
+  expect(row.queryByRole("checkbox", { name: "Holds a list of values" })).toBeNull();
+  expect(row.getByText("Holds one value")).toBeTruthy();
+  expect(draft.dirty).toBe(false);
+});
+
+test("a new field using a removed field's stored values keeps its switch fixed", async () => {
+  const draft = await open(
+    posts([
+      { name: "title", type: "text", label: "Title" },
+      { name: "sub", type: "text", label: "Sub" },
+    ]),
+  );
+  draft.remove(draft.schema.fields, 1);
+  draft.schema.fields.push({ name: "sub", type: "text", label: "Sub again" });
+  await tick();
+  const row = await expand("Sub again");
+  expect(row.queryByRole("checkbox", { name: "Holds a list of values" })).toBeNull();
+  expect(row.getByText("Holds one value")).toBeTruthy();
+  expect(row.getByText(sentence)).toBeTruthy();
+});
+
+test("a stored default of No and a stored 100% width survive a change undone", async () => {
+  const draft = await open(
+    posts([
+      { name: "title", type: "text", label: "Title", admin: { width: "100%" } },
+      { name: "featured", type: "boolean", label: "Featured", default: false },
+    ]),
+  );
+  let row = await expand("Featured");
+  const box = row.getByRole("checkbox", { name: "Featured" });
+  await fireEvent.click(box);
+  expect(draft.schema.fields[1].default).toBe(true);
+  await fireEvent.click(box);
+  expect(draft.schema.fields[1].default).toBe(false);
+  expect(draft.dirty).toBe(false);
+
+  row = await expand("Title");
+  await fireEvent.change(row.getByLabelText("Width"), { target: { value: "50%" } });
+  await fireEvent.change(row.getByLabelText("Width"), { target: { value: "100%" } });
+  expect(draft.schema.fields[0].admin).toEqual({ width: "100%" });
+  expect(draft.dirty).toBe(false);
+});
+
+test("rows and tabs have no Basics", async () => {
+  await open(
+    posts([
+      { name: "title", type: "text", label: "Title" },
+      { type: "row", fields: [{ name: "a", type: "text", label: "A" }] },
+      { type: "tabs", tabs: [{ label: "One", fields: [{ name: "b", type: "text", label: "B" }] }] },
+    ]),
+  );
+  for (const name of [/^Side by side \(row\), /, /^Tabs, /]) {
+    await fireEvent.click(screen.getByRole("button", { name }));
+    const row = within(screen.getByRole("button", { name }).closest("li") as HTMLElement);
+    expect(row.queryByRole("heading", { name: "Basics" })).toBeNull();
+    expect(row.getByRole("heading", { name: "Display" })).toBeTruthy();
+  }
+});
+
+test("a number setting that doesn't read says why", async () => {
+  const draft = await open(posts([{ name: "title", type: "text", label: "Title", minLength: 2 }, { name: "price", type: "number", label: "Price" }]));
+  let row = await expand("Title");
+  const min = row.getByLabelText("Min length") as HTMLInputElement;
+  await fireEvent.input(min, { target: { value: "2.5" } });
+  expect(min.getAttribute("aria-invalid")).toBe("true");
+  const hint = document.getElementById(min.getAttribute("aria-describedby") ?? "");
+  expect(hint?.textContent).toBe("Min length expected a whole number");
+  // What's stored stays the last value that read, and the hint says why this one doesn't.
+  expect(draft.schema.fields[0].minLength).toBe(2);
+  await fireEvent.input(min, { target: { value: "3" } });
+  expect(min.hasAttribute("aria-describedby")).toBe(false);
+  expect(draft.schema.fields[0].minLength).toBe(3);
+  row = await expand("Price");
+  const most = row.getByLabelText("Maximum") as HTMLInputElement;
+  await fireEvent.input(most, { target: { value: "lots" } });
+  expect(document.getElementById(most.getAttribute("aria-describedby") ?? "")?.textContent).toBe("Maximum expected a number");
+  expect(draft.schema.fields[1].max).toBeUndefined();
+});
+
+test("Made from starts empty when the stored source isn't offered", async () => {
+  await open(
+    posts([
+      { name: "title", type: "text", label: "Title" },
+      { name: "slug", type: "slug", label: "Slug", from: "gone" },
+    ]),
+  );
+  const pick = (await expand("Slug")).getByLabelText("Made from") as HTMLSelectElement;
+  expect(pick.value).toBe("");
+  expect([...pick.options].map((o) => o.value)).toEqual(["", "title"]);
+});
+
+test("the width hint, a saved Dropdown's words, and how sections are named", async () => {
+  await open(
+    posts([
+      { name: "title", type: "text", label: "Title", admin: { width: "240px" } },
+      { name: "size", type: "select", label: "Size", options: ["S", "L"] },
+      { name: "sizes", type: "select", label: "Sizes", options: ["S", "L"], multiple: true },
+    ]),
+  );
+  let row = await expand("Title");
+  const custom = row.getByLabelText("Custom width");
+  expect(document.getElementById(custom.getAttribute("aria-describedby") ?? "")?.textContent).toBe("A size like 50% or 240px");
+  // Plain groups under a heading, not landmarks; the default's editor is described by its heading.
+  expect(row.queryByRole("region")).toBeNull();
+  const heading = row.getByRole("heading", { name: "Default value" });
+  expect(row.getByLabelText("Title", { exact: true }).getAttribute("aria-describedby")?.split(" ")).toContain(heading.id);
+  row = await expand("Size");
+  expect(row.getByText("One can be picked")).toBeTruthy();
+  row = await expand("Sizes");
+  expect(row.getByText("More than one can be picked")).toBeTruthy();
 });

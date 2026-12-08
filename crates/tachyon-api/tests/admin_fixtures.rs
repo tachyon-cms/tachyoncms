@@ -118,8 +118,12 @@ fn admin_add_field_fixture_is_a_schema_the_server_takes() {
 fn admin_settings_fixture_is_a_schema_the_server_takes() {
     // The settings forms write each scalar kind's options as this fixture has them
     // (options.svelte.test.ts), every one set away from its default.
-    server_takes(concat!(
+    let file = server_takes(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../admin/src/lib/builder/fixtures/settings.json"
     ));
+    // And as the server stores them, so a draft holding them reads clean once saved.
+    let schema: tachyon_core::schema::CollectionSchema =
+        serde_json::from_value(file["schema"].clone()).unwrap();
+    assert_eq!(schema.to_compact_json(), file["schema"]);
 }

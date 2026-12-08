@@ -8,16 +8,18 @@
 
   // Display (D8): Width, "Show in the sidebar" (top level only), Hidden, Read-only. Show only
   // when… joins it in 13.2.
-  let { draft, field, top }: { draft: Draft; field: Field; top: boolean } = $props();
+  let { draft, field, top, stored }: { draft: Draft; field: Field; top: boolean; stored: Field | undefined } = $props();
+  const uid = $props.id();
   const admin = $derived((field.admin ?? {}) as Record<string, unknown>);
   const PRESETS = ["25%", "33%", "50%", "66%", "75%", "100%"];
   const width = $derived(typeof admin.width === "string" ? admin.width : undefined);
   let custom = $state(false);
-  // Full width is what no width means, so 100% stores nothing.
+  // Full width is what no width means, so 100% stores nothing, unless 100% is what's stored.
+  const full = $derived((stored?.admin as Record<string, unknown> | undefined)?.width === "100%" ? undefined : "100%");
   const picked = $derived(custom || (width !== undefined && !PRESETS.includes(width)) ? "custom" : (width ?? "100%"));
   function pick(v: string) {
     custom = v === "custom";
-    if (!custom) setAdmin(draft, field, "width", v, "100%");
+    if (!custom) setAdmin(draft, field, "width", v, full);
   }
 </script>
 
@@ -35,10 +37,12 @@
       <input
         type="text"
         class="short"
+        aria-describedby="{uid}-width"
         value={width ?? ""}
         oninput={(e) => setAdmin(draft, field, "width", e.currentTarget.value.trim() || undefined)}
       />
     </label>
+    <p class="hint" id="{uid}-width">{t("builder.settings.widthHint")}</p>
   {/if}
 </div>
 {#if top}
@@ -64,5 +68,11 @@
   }
   .short {
     width: 8rem;
+  }
+  .hint {
+    flex-basis: 100%;
+    margin: 0;
+    color: var(--c-muted);
+    font-size: 0.875rem;
   }
 </style>

@@ -21,9 +21,12 @@
 
   // Rules (D8): the kind's limits, the switch that changes what it stores (editable only while
   // the field is new, D8d, R20), and unique and filterable where the server indexes them.
-  let { draft, field, top, isNew }: { draft: Draft; field: Field; top: boolean; isNew: boolean } = $props();
+  let { draft, field, top, stored }: { draft: Draft; field: Field; top: boolean; stored: Field | undefined } = $props();
   const key = $derived(shapeKey(field));
   const on = $derived(key ? field[key] === true : false);
+  // Free while nothing's stored for it, or while it differs from what is, so a flip made
+  // elsewhere can be undone (D8d, R20).
+  const free = $derived(!stored || !key || on !== (stored[key] === true));
   const lengths = $derived(field.type === "text" || field.type === "textarea");
   const list = $derived((field.type === "text" || field.type === "number") && field.hasMany === true);
 
@@ -35,7 +38,7 @@
       case "number":
         return { label: t("builder.settings.list"), on: t("builder.settings.list"), off: t("builder.settings.oneValue") };
       case "select":
-        return { label: t("builder.settings.multiple"), on: t("builder.settings.listOfValues"), off: t("builder.settings.oneValue") };
+        return { label: t("builder.settings.multiple"), on: t("builder.settings.manyPicked"), off: t("builder.settings.onePicked") };
       default:
         return { label: t("builder.settings.dateOnly"), on: t("builder.settings.dateOnly"), off: t("builder.settings.dateTime") };
     }
@@ -66,7 +69,7 @@
   <Check label={t("builder.settings.integer")} checked={field.integer === true} onchange={(v) => draft.set(field, "integer", v, false)} />
 {/if}
 {#if key}
-  {#if isNew}
+  {#if free}
     <Check label={words.label} checked={on} onchange={reshape} />
   {:else}
     <div class="fixed">
@@ -90,6 +93,7 @@
   .pair {
     display: flex;
     flex-wrap: wrap;
+    align-items: start;
     gap: 0.75rem 1.5rem;
   }
   .fixed p {

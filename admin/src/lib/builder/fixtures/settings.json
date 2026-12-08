@@ -1,7 +1,8 @@
 {
-  "_": "Every scalar kind with each setting its settings form writes, set away from its default (options.svelte.test.ts edits each field to this; admin_fixtures.rs runs the server's save checks on it).",
+  "_": "Every scalar kind with each setting its settings form writes, set away from its default (options.svelte.test.ts edits each field to this; admin_fixtures.rs runs the server's save checks on it and compares it with the stored form, hence 0.0 and 100.0).",
   "schema": {
     "slug": "posts",
+    "kind": "collection",
     "fields": [
       {
         "name": "title",
@@ -34,6 +35,9 @@
         "hasMany": true,
         "minRows": 1,
         "maxRows": 5,
+        "default": [
+          "a"
+        ],
         "admin": {
           "description": "Shown under it",
           "width": "50%",
@@ -67,8 +71,8 @@
         "name": "price",
         "type": "number",
         "label": "Price",
-        "min": 0,
-        "max": 100,
+        "min": 0.0,
+        "max": 100.0,
         "integer": true,
         "unique": true,
         "filterable": true,
@@ -90,19 +94,24 @@
         "hasMany": true,
         "minRows": 1,
         "maxRows": 5,
-        "required": true,
+        "default": [
+          3
+        ],
         "admin": {
           "description": "Shown under it",
           "width": "50%",
           "position": "sidebar",
           "hidden": true,
-          "readOnly": true
-        }
+          "readOnly": true,
+          "placeholder": "Type it"
+        },
+        "required": true
       },
       {
         "name": "featured",
         "type": "boolean",
         "label": "Featured",
+        "unique": true,
         "filterable": true,
         "default": true,
         "required": true,
@@ -119,6 +128,7 @@
         "type": "date",
         "label": "Published on",
         "dateOnly": true,
+        "unique": true,
         "filterable": true,
         "default": "2026-01-02",
         "required": true,
@@ -135,6 +145,7 @@
         "type": "email",
         "label": "Contact",
         "unique": true,
+        "filterable": true,
         "default": "a@b.co",
         "admin": {
           "description": "Shown under it",
@@ -150,6 +161,7 @@
         "name": "website",
         "type": "url",
         "label": "Website",
+        "unique": true,
         "filterable": true,
         "default": "https://example.com",
         "admin": {
@@ -170,6 +182,7 @@
           "Small",
           "Large"
         ],
+        "unique": true,
         "filterable": true,
         "default": "Small",
         "admin": {
@@ -191,14 +204,18 @@
           "Large"
         ],
         "multiple": true,
-        "required": true,
+        "default": [
+          "Small"
+        ],
         "admin": {
           "description": "Shown under it",
           "width": "50%",
           "position": "sidebar",
           "hidden": true,
-          "readOnly": true
-        }
+          "readOnly": true,
+          "placeholder": "Type it"
+        },
+        "required": true
       },
       {
         "name": "colour",
@@ -208,6 +225,7 @@
           "Red",
           "Blue"
         ],
+        "unique": true,
         "filterable": true,
         "default": "Red",
         "required": true,
@@ -224,6 +242,8 @@
         "type": "code",
         "label": "Snippet",
         "language": "rust",
+        "unique": true,
+        "filterable": true,
         "default": "x",
         "required": true,
         "admin": {
@@ -241,14 +261,14 @@
         "default": {
           "a": 1
         },
-        "required": true,
         "admin": {
           "description": "Shown under it",
-          "width": "50%",
+          "width": "240px",
           "position": "sidebar",
           "hidden": true,
           "readOnly": true
-        }
+        },
+        "required": true
       },
       {
         "name": "place",
@@ -273,6 +293,7 @@
         "label": "Slug",
         "from": "headline",
         "unique": true,
+        "filterable": true,
         "default": "hello",
         "required": true,
         "admin": {

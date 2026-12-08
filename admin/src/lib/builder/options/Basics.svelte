@@ -51,6 +51,7 @@
 
   function retype(to: string) {
     for (const key of keysLost(field.type, to)) draft.set(field, key, undefined);
+    if (!PLACEHOLDER.includes(to)) setAdmin(draft, field, "placeholder", undefined);
     draft.set(field, "type", to);
   }
 
@@ -113,7 +114,8 @@
 {#if sources.length}
   <label class="line">
     <span>{t("builder.add.madeFrom")}</span>
-    <select value={field.from} onchange={(e) => draft.set(field, "from", e.currentTarget.value)}>
+    <select value={sources.some(([, p]) => p === field.from) ? field.from : ""} onchange={(e) => draft.set(field, "from", e.currentTarget.value || undefined)}>
+      {#if !sources.some(([, p]) => p === field.from)}<option value=""></option>{/if}
       {#each sources as [f, p] (p)}<option value={p}>{fieldLabel(f)}</option>{/each}
     </select>
   </label>

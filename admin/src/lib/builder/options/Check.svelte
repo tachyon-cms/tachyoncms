@@ -8,7 +8,7 @@
   .check {
     display: flex;
     gap: 0.5rem;
-    align-items: center;
+    align-items: flex-start;
     min-height: 1.5rem;
     margin: 0;
     font-weight: 400;
@@ -16,6 +16,7 @@
   input {
     width: 1.125rem;
     height: 1.125rem;
-    margin: 0;
+    /* Level with the first line of a label that wraps. */
+    margin: 0.1875rem 0 0;
   }
 </style>

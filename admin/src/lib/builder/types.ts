@@ -208,7 +208,8 @@ export const keysLost = (from: string, to: string): string[] => (KIND_KEYS[from]
 /** The kinds `f` can become keeping what it stores (D13, R3): the server's `same_type` changes,
  * on single values only; a link becomes an upload only when every target holds files. */
 export function changeTypes(f: Field, world: SchemaEntry[]): string[] {
-  if (typeof f.virtual === "string") return [];
+  // "The person who creates it" is a users link's alone.
+  if (typeof f.virtual === "string" || f.default === "$user.id") return [];
   switch (f.type) {
     case "text":
       return f.hasMany === true ? [] : ["textarea", "code"];

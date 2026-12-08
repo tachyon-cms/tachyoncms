@@ -1,10 +1,11 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { parseNumber } from "#lib/fields/props.ts";
+  import { t } from "#lib/i18n/t.ts";
   import { count } from "./write.ts";
 
   // A number setting typed as text (as step 1's Number editor is): only a value that reads is
-  // written, empty removes it, and anything else is marked until fixed.
+  // written, empty removes it, and anything else is marked, with why, until fixed.
   let { label, value, whole = false, onwrite }: { label: string; value: unknown; whole?: boolean; onwrite: (n: number | undefined) => void } = $props();
   const id = $props.id();
   const show = (v: unknown) => (typeof v === "number" ? String(v) : "");
@@ -27,17 +28,20 @@
     type="text"
     inputmode={whole ? "numeric" : "decimal"}
     aria-invalid={bad ? "true" : undefined}
+    aria-describedby={bad ? `${id}-why` : undefined}
     bind:value={text}
     oninput={() => {
       const n = read(text);
       if (n !== null) onwrite(n);
     }}
   />
+  {#if bad}<span class="why" id="{id}-why">{t("fields.error", { label, message: whole ? t("check.integer") : t("check.number") })}</span>{/if}
 </span>
 
 <style>
   .num {
     display: grid;
+    align-content: start;
     gap: 0.25rem;
   }
   label {
@@ -45,5 +49,10 @@
   }
   input {
     width: 8rem;
+  }
+  .why {
+    max-width: 12rem;
+    color: var(--c-danger);
+    font-size: 0.875rem;
   }
 </style>
