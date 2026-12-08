@@ -46,7 +46,7 @@ async fn invalid_schemas_are_422(pool: PgPool) {
     ] {
         let res = send(&app, "POST", "/api/admin/collections", Some(body)).await;
         assert_problem(&res, 422);
-        assert_eq!(res.json["errors"][0]["path"], "");
+        assert_eq!(res.json["errors"][0]["path"], "slug");
     }
 }
 

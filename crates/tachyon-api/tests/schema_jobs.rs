@@ -729,10 +729,19 @@ async fn swapping_a_block_type_for_a_reference_to_it_rewrites_nothing(pool: PgPo
         .unwrap()
     };
     let before = rows().await;
+    let path = "/api/admin/collections/pages";
     for schema in [pages(json!({"blockRef": "cta"})), inline] {
+        let version = send(&app, "GET", path, None).await.json["schemaVersion"]
+            .as_i64()
+            .unwrap();
+        let sent = schema["fields"][0]["blocks"][0].clone();
         let body = json!({"schema": schema, "confirm": true});
-        let res = call(&app, "PUT", "/api/admin/collections/pages", body).await;
+        let res = call(&app, "PUT", path, body).await;
         assert_eq!(res.status, 200, "inline, not queued: {}", res.json);
         assert_eq!(rows().await, before, "no document is rewritten");
+        // The swap is saved, not taken for no change.
+        let saved = send(&app, "GET", path, None).await.json;
+        assert_eq!(saved["schema"]["fields"][0]["blocks"][0], sent);
+        assert_eq!(saved["schemaVersion"], version + 1);
     }
 }
