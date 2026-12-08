@@ -108,11 +108,26 @@ async fn delete_preview_counts_documents_trash_versions_and_files(pool: PgPool) 
         let res = upload(&app, "POST", "/api/media", Some(&png(4, 4)), name, None).await;
         assert_eq!(res.status, 201, "{}", res.json);
     }
+    // A file uploaded but not yet claimed goes with the collection; one already on its
+    // way out doesn't count.
+    for state in ["pending", "gone"] {
+        sqlx::query(
+            "INSERT INTO files (id, tenant_id, collection_id, storage, key, filename, mime_type,
+                                filesize, names, state)
+             SELECT gen_random_uuid(), tenant_id, collection_id, storage, key || $1, filename,
+                    mime_type, filesize, names, $1
+             FROM files LIMIT 1",
+        )
+        .bind(state)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
     let res = preview(&app, "media").await;
     assert_eq!(res.status, 200, "{}", res.json);
     assert_eq!(
         res.json,
-        json!({"documents": 2, "trashed": 0, "versions": 0, "files": 2, "referrers": []})
+        json!({"documents": 2, "trashed": 0, "versions": 0, "files": 3, "referrers": []})
     );
 }
 
@@ -189,7 +204,7 @@ async fn delete_preview_lists_each_referrer(pool: PgPool) {
             {"slug": "pages", "path": "featured"},
             {"slug": "posts", "path": "product"},
             {"slug": "posts", "path": "productTitle"},
-            {"slug": "reviews", "path": ""}
+            {"slug": "reviews", "path": "fields.1.where"}
         ])
     );
 }
@@ -218,4 +233,8 @@ async fn delete_preview_needs_the_schemas_ability(pool: PgPool) {
     .await;
     let editor = app_as(&pool, "editor@example.com", "editor").await;
     assert_problem(&preview(&editor, "notes").await, 403);
+    // No probing for which slugs exist.
+    assert_problem(&preview(&editor, "nothing").await, 403);
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    assert_problem(&preview(&anon, "notes").await, 401);
 }
