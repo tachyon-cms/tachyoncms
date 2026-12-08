@@ -87,7 +87,20 @@
     // The stored list, with the draft in place of what's stored for it.
     schemas = [...world.filter((e) => e.id !== baseline?.id && e.schema.slug !== schema.slug), entry];
     const fields = formFields(schema);
-    const typed = form && shown ? carry(formFields(shown.schema), fields, $state.snapshot(form.values) as Obj, before, schemas) : null;
+    const was = form && shown ? ($state.snapshot(form.values) as Obj) : null;
+    // A shared block's rows are carried by its own fields, so a new slug keeps them too.
+    const typed =
+      !was || !shown
+        ? null
+        : schema.kind === "block"
+          ? {
+              sample: (Array.isArray(was.sample) ? was.sample : []).filter(isObj).map((row) => ({
+                ...Object.fromEntries(["id", "blockName"].filter((k) => Object.hasOwn(row, k)).map((k) => [k, row[k]])),
+                blockType: schema.slug,
+                ...carry(shown!.schema.fields, schema.fields, row, before, schemas),
+              })),
+            }
+          : carry(formFields(shown.schema), fields, was, before, schemas);
     const start = typed ?? (schema.kind === "block" ? { sample: [{ blockType: schema.slug }] } : null);
     const formEntry = schema.kind === "block" ? { ...entry, schema: { slug: "", fields }, dataOnly: [] } : entry;
     // A global is only ever edited; its first save makes it. Either way it starts from defaults.
@@ -225,7 +238,7 @@
     {:else}
       <Fields fields={columns.main} path="" bind:value={form.values} />
     {/if}
-    {#each columns.sidebar as f, i (i)}
+    {#each columns.sidebar as f, i (context.key?.(f, i) ?? i)}
       {#if conditionHolds(f, [], form.values)}
         <div class="sidebox"><Fields fields={[f]} path="" bind:value={form.values} /></div>
       {/if}
@@ -287,7 +300,7 @@
     opacity: 1;
   }
   /* No hover on touch: always there. */
-  @media (hover: none) {
+  @media (hover: none), (any-pointer: coarse) {
     .edit {
       opacity: 1;
     }
@@ -305,10 +318,6 @@
     min-width: 0;
   }
   /* A tag on the box's corner. */
-  .sample :global(:disabled) {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
   .sample legend {
     position: absolute;
     top: 0.75rem;

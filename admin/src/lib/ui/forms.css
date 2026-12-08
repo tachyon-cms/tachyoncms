@@ -99,3 +99,8 @@ a {
   gap: 0.25rem;
   align-items: center;
 }
+.off button:disabled,
+.sample :disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}

@@ -286,3 +286,32 @@ test("a field in a row takes its width as its column, framed as it is here", asy
   const first = await screen.findByLabelText("First");
   expect(getComputedStyle(first.closest(".field") as HTMLElement).maxWidth).toBe("none");
 });
+
+test("renaming a shared block's slug keeps its sample row and what was typed in it", async () => {
+  vi.useFakeTimers();
+  const cta = entry({ slug: "cta", kind: "block", labels: { singular: "Call to action" }, fields: [{ name: "text", type: "text", label: "Button text" }] });
+  const draft = createDraft(null, structuredClone(cta.schema));
+  draw(draft, { world: [], baseline: null });
+  await vi.advanceTimersByTimeAsync(0);
+  await fireEvent.input(screen.getByLabelText("Button text"), { target: { value: "Buy" } });
+  draft.schema.slug = "promo";
+  await vi.advanceTimersByTimeAsync(200);
+  expect((screen.getByLabelText("Button text") as HTMLInputElement).value).toBe("Buy");
+});
+
+test("sidebar fields keep their editors' state when reordered", async () => {
+  vi.useFakeTimers();
+  const draft = createDraft(stored);
+  const side = { position: "sidebar" };
+  draft.schema.fields.push(
+    { type: "collapsible", label: "First", admin: side, fields: [{ name: "a", type: "text", label: "A" }] },
+    { type: "collapsible", label: "Second", admin: side, fields: [{ name: "b", type: "text", label: "B" }] },
+  );
+  draw(draft);
+  await vi.advanceTimersByTimeAsync(0);
+  await fireEvent.click(screen.getByRole("button", { name: "First" }));
+  draft.schema.fields.splice(1, 2, draft.schema.fields[2], draft.schema.fields[1]);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(screen.getByRole("button", { name: "First" }).getAttribute("aria-expanded")).toBe("false");
+  expect(screen.getByRole("button", { name: "Second" }).getAttribute("aria-expanded")).toBe("true");
+});
