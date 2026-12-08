@@ -1,6 +1,11 @@
 import en from "./en.json";
 
-const messages: Record<string, string> = en;
+const messages: Record<string, string> = { ...en };
+
+/** Adds a screen's own text, loaded with that screen so sign-in doesn't carry it. */
+export function addText(more: Record<string, string>): void {
+  Object.assign(messages, more);
+}
 const plurals = new Intl.PluralRules("en");
 // In dev and tests a missing key is a bug to stop on; a shipped build shows the key instead.
 const strict = import.meta.env.DEV || import.meta.env.MODE === "test";

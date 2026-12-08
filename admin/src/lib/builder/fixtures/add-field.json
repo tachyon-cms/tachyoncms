@@ -1,0 +1,217 @@
+{
+  "_": "Every type Add field offers, as it writes them, then Flexible content from a shared block, in one collection the server takes (AddField.svelte.test.ts writes each field; admin_fixtures.rs runs the server's save checks on it).",
+  "schema": {
+    "slug": "posts",
+    "fields": [
+      {
+        "name": "title",
+        "type": "text",
+        "label": "Title"
+      },
+      {
+        "name": "author",
+        "type": "relationship",
+        "relationTo": "authors"
+      },
+      {
+        "name": "subtitle",
+        "type": "text",
+        "label": "Subtitle"
+      },
+      {
+        "name": "summary",
+        "type": "textarea",
+        "label": "Summary"
+      },
+      {
+        "name": "price",
+        "type": "number",
+        "label": "Price"
+      },
+      {
+        "name": "featured",
+        "type": "boolean",
+        "label": "Featured"
+      },
+      {
+        "name": "publishedOn",
+        "type": "date",
+        "label": "Published on"
+      },
+      {
+        "name": "contactEmail",
+        "type": "email",
+        "label": "Contact email"
+      },
+      {
+        "name": "website",
+        "type": "url",
+        "label": "Website"
+      },
+      {
+        "name": "slug",
+        "type": "slug",
+        "label": "Slug",
+        "from": "title"
+      },
+      {
+        "name": "size",
+        "type": "select",
+        "label": "Size",
+        "options": [
+          "Small",
+          "Large"
+        ]
+      },
+      {
+        "name": "colour",
+        "type": "radio",
+        "label": "Colour",
+        "options": [
+          "Red",
+          "Blue"
+        ]
+      },
+      {
+        "name": "body",
+        "type": "richText",
+        "label": "Body"
+      },
+      {
+        "name": "cover",
+        "type": "upload",
+        "label": "Cover",
+        "relationTo": "media"
+      },
+      {
+        "name": "related",
+        "type": "relationship",
+        "label": "Related",
+        "relationTo": "authors"
+      },
+      {
+        "name": "meta",
+        "type": "group",
+        "label": "Meta",
+        "fields": []
+      },
+      {
+        "name": "gallery",
+        "type": "array",
+        "label": "Gallery",
+        "fields": []
+      },
+      {
+        "name": "layout",
+        "type": "blocks",
+        "label": "Layout",
+        "blocks": [
+          {
+            "slug": "hero_banner",
+            "labels": {
+              "singular": "Hero banner",
+              "plural": "Hero banner"
+            },
+            "fields": []
+          }
+        ]
+      },
+      {
+        "type": "row",
+        "fields": []
+      },
+      {
+        "type": "collapsible",
+        "label": "SEO",
+        "fields": []
+      },
+      {
+        "type": "tabs",
+        "tabs": [
+          {
+            "label": "Content",
+            "fields": []
+          }
+        ]
+      },
+      {
+        "name": "snippet",
+        "type": "code",
+        "label": "Snippet"
+      },
+      {
+        "name": "data",
+        "type": "json",
+        "label": "Data"
+      },
+      {
+        "name": "location",
+        "type": "point",
+        "label": "Location"
+      },
+      {
+        "name": "comments",
+        "type": "join",
+        "label": "Comments",
+        "collection": "comments",
+        "on": "post"
+      },
+      {
+        "name": "authorBio",
+        "type": "textarea",
+        "label": "Author bio",
+        "virtual": "author.bio"
+      },
+      {
+        "name": "sections",
+        "type": "blocks",
+        "label": "Sections",
+        "blocks": [
+          {
+            "blockRef": "cta"
+          }
+        ]
+      }
+    ]
+  },
+  "others": [
+    {
+      "slug": "authors",
+      "fields": [
+        {
+          "name": "name",
+          "type": "text",
+          "label": "Name"
+        },
+        {
+          "name": "bio",
+          "type": "textarea"
+        }
+      ]
+    },
+    {
+      "slug": "comments",
+      "fields": [
+        {
+          "name": "post",
+          "type": "relationship",
+          "relationTo": "posts"
+        }
+      ]
+    },
+    {
+      "slug": "media",
+      "fields": [],
+      "upload": {}
+    },
+    {
+      "slug": "cta",
+      "kind": "block",
+      "labels": {
+        "singular": "Call to action",
+        "plural": "Calls to action"
+      },
+      "fields": []
+    }
+  ]
+}

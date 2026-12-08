@@ -54,3 +54,57 @@ fn admin_roundtrip_fixtures_are_in_the_servers_compact_form() {
         assert_eq!(schema.to_compact_json(), f, "{}", f["slug"]);
     }
 }
+
+#[test]
+fn admin_add_field_fixture_is_a_schema_the_server_takes() {
+    // Add field writes each type as this fixture has it (AddField.svelte.test.ts), so every
+    // field it makes has to pass what a save runs: option types, parsing, unknown keys,
+    // shared blocks, the schema's own check, then the targets in other schemas.
+    use tachyon_core::schema::CollectionSchema;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/builder/fixtures/add-field.json"
+    );
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let inputs: Vec<&Value> = [&file["schema"]]
+        .into_iter()
+        .chain(file["others"].as_array().unwrap())
+        .collect();
+    let raw: Vec<CollectionSchema> = inputs
+        .iter()
+        .map(|v| {
+            CollectionSchema::check_option_types(v)
+                .unwrap_or_else(|e| panic!("{}: {e}", v["slug"]));
+            let schema: CollectionSchema = serde_json::from_value((*v).clone()).unwrap();
+            schema
+                .reject_unknown_options(v)
+                .unwrap_or_else(|e| panic!("{}: {e}", v["slug"]));
+            schema
+        })
+        .collect();
+    let world: Vec<CollectionSchema> = raw
+        .iter()
+        .map(|s| {
+            let expanded = s
+                .expand(|slug: &str| raw.iter().find(|r| r.slug == slug))
+                .unwrap_or_else(|e| panic!("{}: {e}", s.slug));
+            expanded
+                .check()
+                .unwrap_or_else(|e| panic!("{}: {e}", s.slug));
+            expanded
+        })
+        .collect();
+    // As the save's `check_virtuals` runs them on the saved schema, `world[0]`.
+    let lookup = |slug: &str| world.iter().find(|c| c.slug == slug);
+    world[0]
+        .check_virtual_targets(lookup)
+        .and_then(|()| world[0].check_join_targets(lookup))
+        .and_then(|()| world[0].check_link_targets(lookup))
+        .unwrap();
+    // One field of every type the picker offers, after the title and author it starts
+    // from, then Flexible content from a shared block.
+    assert_eq!(
+        file["schema"]["fields"].as_array().unwrap().len(),
+        2 + 24 + 1
+    );
+}
