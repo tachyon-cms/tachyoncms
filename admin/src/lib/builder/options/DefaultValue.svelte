@@ -30,15 +30,6 @@
   // An unticked Yes / No is no default, unless No is what's stored.
   const fallback = $derived((field.type === "boolean" || field.type === "checkbox") && stored?.default !== false ? false : undefined);
   const get = () => (radio ? (field.default ?? "") : field.default);
-  // The editor's control is described by the section's heading too: its label is the field's.
-  let box = $state<HTMLElement>();
-  $effect(() => {
-    void shown;
-    for (const el of box?.querySelectorAll("input, select, textarea") ?? []) {
-      const ids = (el.getAttribute("aria-describedby") ?? "").split(" ").filter(Boolean);
-      if (!ids.includes(heading)) el.setAttribute("aria-describedby", [heading, ...ids].join(" "));
-    }
-  });
   function put(v: unknown) {
     const empty = v === null || v === "" || (Array.isArray(v) && v.length === 0);
     draft.set(field, "default", empty ? undefined : v, fallback);
@@ -48,7 +39,8 @@
 <!-- A new shape gives a new editor, which keeps no text typed for the old one. -->
 {#key `${field.type}/${field.hasMany}/${field.dateOnly}/${field.multiple}`}
   {#if Editor}
-    <div class="editor" bind:this={box}>
+    <!-- Named by the section's heading: the editor's own label is the field's. -->
+    <div class="editor" role="group" aria-labelledby={heading}>
       <Editor field={shown} path="default" bind:value={get, put} readOnly={false} errors={[]} access={{ create: true, update: true }} />
     </div>
   {/if}

@@ -330,7 +330,7 @@ test("a field moved to another level can flip its switch, and flip it back once 
   const draft = await open(
     posts([
       { name: "title", type: "text", label: "Title" },
-      { name: "sub", type: "text", label: "Sub" },
+      { name: "sub", type: "text", label: "Sub", default: "x", unique: true },
       { name: "seo", type: "group", label: "SEO", fields: [] },
     ]),
   );
@@ -348,11 +348,14 @@ test("a field moved to another level can flip its switch, and flip it back once 
   draft.schema.fields.splice(1, 0, sub);
   await tick();
   row = await expand("Sub");
-  await fireEvent.click(row.getByRole("checkbox", { name: "Holds a list of values" }));
+  const box = row.getByRole("checkbox", { name: "Holds a list of values" });
+  box.focus();
+  await fireEvent.click(box);
+  // What the list shape dropped comes back from what's stored, so nothing changed.
   expect(sub.hasMany).toBeUndefined();
-  expect(row.queryByRole("checkbox", { name: "Holds a list of values" })).toBeNull();
-  expect(row.getByText("Holds one value")).toBeTruthy();
   expect(draft.dirty).toBe(false);
+  // The checkbox stays while the panel is open, so focus isn't lost under the pointer.
+  expect(document.activeElement).toBe(row.getByRole("checkbox", { name: "Holds a list of values" }));
 });
 
 test("a new field using a removed field's stored values keeps its switch fixed", async () => {
@@ -369,6 +372,20 @@ test("a new field using a removed field's stored values keeps its switch fixed",
   expect(row.queryByRole("checkbox", { name: "Holds a list of values" })).toBeNull();
   expect(row.getByText("Holds one value")).toBeTruthy();
   expect(row.getByText(sentence)).toBeTruthy();
+});
+
+test("a removed field of another kind stored under the name doesn't fix the switch", async () => {
+  const draft = await open(
+    posts([
+      { name: "title", type: "text", label: "Title" },
+      { name: "sub", type: "text", label: "Sub" },
+    ]),
+  );
+  draft.remove(draft.schema.fields, 1);
+  draft.schema.fields.push({ name: "sub", type: "number", label: "Count" });
+  await tick();
+  const row = await expand("Count");
+  expect(row.getByRole("checkbox", { name: "Holds a list" })).toBeTruthy();
 });
 
 test("a stored default of No and a stored 100% width survive a change undone", async () => {
@@ -430,7 +447,7 @@ test("a number setting that doesn't read says why", async () => {
 });
 
 test("Made from starts empty when the stored source isn't offered", async () => {
-  await open(
+  const draft = await open(
     posts([
       { name: "title", type: "text", label: "Title" },
       { name: "slug", type: "slug", label: "Slug", from: "gone" },
@@ -439,6 +456,9 @@ test("Made from starts empty when the stored source isn't offered", async () => 
   const pick = (await expand("Slug")).getByLabelText("Made from") as HTMLSelectElement;
   expect(pick.value).toBe("");
   expect([...pick.options].map((o) => o.value)).toEqual(["", "title"]);
+  // Choosing the empty one takes the stale source off.
+  await fireEvent.change(pick, { target: { value: "" } });
+  expect(draft.schema.fields[1].from).toBeUndefined();
 });
 
 test("the width hint, a saved Dropdown's words, and how sections are named", async () => {
@@ -452,10 +472,9 @@ test("the width hint, a saved Dropdown's words, and how sections are named", asy
   let row = await expand("Title");
   const custom = row.getByLabelText("Custom width");
   expect(document.getElementById(custom.getAttribute("aria-describedby") ?? "")?.textContent).toBe("A size like 50% or 240px");
-  // Plain groups under a heading, not landmarks; the default's editor is described by its heading.
+  // Plain groups under a heading, not landmarks; the default's editor is a group named by its heading.
   expect(row.queryByRole("region")).toBeNull();
-  const heading = row.getByRole("heading", { name: "Default value" });
-  expect(row.getByLabelText("Title", { exact: true }).getAttribute("aria-describedby")?.split(" ")).toContain(heading.id);
+  expect(within(row.getByRole("group", { name: "Default value" })).getByLabelText("Title", { exact: true })).toBeTruthy();
   row = await expand("Size");
   expect(row.getByText("One can be picked")).toBeTruthy();
   row = await expand("Sizes");

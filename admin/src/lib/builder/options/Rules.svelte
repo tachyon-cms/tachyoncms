@@ -24,9 +24,16 @@
   let { draft, field, top, stored }: { draft: Draft; field: Field; top: boolean; stored: Field | undefined } = $props();
   const key = $derived(shapeKey(field));
   const on = $derived(key ? field[key] === true : false);
+  // What's stored for it, when that's this kind: another kind's values never fit either shape.
+  const saved = $derived(stored?.type === field.type ? stored : undefined);
   // Free while nothing's stored for it, or while it differs from what is, so a flip made
-  // elsewhere can be undone (D8d, R20).
-  const free = $derived(!stored || !key || on !== (stored[key] === true));
+  // elsewhere can be undone (D8d, R20). Once shown it stays while the panel is open, so a flip
+  // back doesn't take the focused checkbox away.
+  let shown = $state(false);
+  const free = $derived(shown || !saved || !key || on !== (saved[key] === true));
+  $effect(() => {
+    if (free) shown = true;
+  });
   const lengths = $derived(field.type === "text" || field.type === "textarea");
   const list = $derived((field.type === "text" || field.type === "number") && field.hasMany === true);
 
@@ -44,11 +51,17 @@
     }
   });
 
+  const KEPT = ["default", "minRows", "maxRows", "unique", "filterable"];
   /** Turns the shape switch on or off, dropping what the other shape can't hold: the default,
-   * Min and Max items off a list, and unique and filterable on one. */
+   * Min and Max items off a list, and unique and filterable on one. Back at the stored shape,
+   * those come back as stored. */
   function reshape(value: boolean) {
     if (!key) return;
     draft.set(field, key, value, false);
+    if (saved && value === (saved[key] === true)) {
+      for (const k of KEPT) draft.set(field, k, saved[k] === undefined ? undefined : structuredClone(saved[k]));
+      return;
+    }
     draft.set(field, "default", undefined);
     if (!value) for (const k of ["minRows", "maxRows"]) draft.set(field, k, undefined);
     else if (key !== "dateOnly") for (const k of ["unique", "filterable"]) draft.set(field, k, undefined);
