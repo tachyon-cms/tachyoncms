@@ -63,7 +63,9 @@ type Opts = { signal?: AbortSignal };
 
 const base = (slug: string) => `/api/admin/collections/${encodeURIComponent(slug)}`;
 
-/** A 202's body is `{job}`; no done answer (a preview, a save, an entry, a 204) has that key. */
+/** A 202's body is `{job}`; no done answer (a preview, a save, an entry, a 204) has that key.
+ * shortcut: `queue()` in collections.rs is the only answer with a top-level `job`, and `request`
+ * hides the status; read the status instead if a done answer ever carries a `job` key. */
 const outcome = <T>(body: unknown): Outcome<T> =>
   typeof body === "object" && body !== null && "job" in body ? { job: (body as { job: JobStatus }).job } : { done: body as T };
 
@@ -93,16 +95,28 @@ export function uploadLimits(): Promise<UploadLimits> {
   return request("GET", "/api/admin/uploads");
 }
 
-export type Refusal = "confirm" | "queued" | "taken" | "stale" | "drafts" | "duplicates" | "referenced";
-const REFUSALS: readonly string[] = ["confirm", "queued", "taken", "stale", "drafts", "duplicates", "referenced"];
+const REFUSALS = ["confirm", "queued", "taken", "stale", "drafts", "duplicates", "referenced"] as const;
+export type Refusal = (typeof REFUSALS)[number];
 
 /** The kind of refusal `e` is, from its `code` only: the server's words may change, its codes don't. */
 export function refusalOf(e: unknown): Refusal | undefined {
-  return e instanceof ApiError && e.code && REFUSALS.includes(e.code) ? (e.code as Refusal) : undefined;
+  return e instanceof ApiError && (REFUSALS as readonly (string | undefined)[]).includes(e.code) ? (e.code as Refusal) : undefined;
 }
 
 /** The id of the job a 409 `queued` says is already waiting. */
 export function queuedJob(e: unknown): string | undefined {
   const id = e instanceof ApiError && e.code === "queued" ? e.extra.job : undefined;
   return typeof id === "string" ? id : undefined;
+}
+
+/** The counts a 409 `confirm` carries: a change's `Preview`, or a delete's `DeletePreview`. */
+export function previewOf(e: unknown): Preview | DeletePreview | undefined {
+  const p = refusalOf(e) === "confirm" ? (e as ApiError).extra.preview : undefined;
+  return typeof p === "object" && p !== null ? (p as Preview | DeletePreview) : undefined;
+}
+
+/** The schemas a 409 `referenced` says still depend on the one being deleted. */
+export function referrersOf(e: unknown): Referrer[] | undefined {
+  const r = refusalOf(e) === "referenced" ? (e as ApiError).extra.referrers : undefined;
+  return Array.isArray(r) ? (r as Referrer[]) : undefined;
 }

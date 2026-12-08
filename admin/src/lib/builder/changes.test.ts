@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ApiError } from "#lib/api/errors.ts";
-import { applyChange, createSchema, deletePreview, deleteSchema, previewChange, queuedJob, refusalOf, uploadLimits } from "./changes.ts";
+import { applyChange, createSchema, deletePreview, deleteSchema, previewChange, previewOf, queuedJob, referrersOf, refusalOf, uploadLimits } from "./changes.ts";
 
 const fetchMock = vi.fn<typeof fetch>();
 const answer = (body: unknown, status = 200) =>
@@ -89,4 +89,24 @@ test("queuedJob reads the job id of a queued refusal", () => {
   expect(queuedJob(new ApiError({ status: 409, title: "Conflict", code: "confirm", extra: { job: "j9" } }))).toBeUndefined();
   expect(queuedJob(new ApiError({ status: 409, title: "Conflict", code: "queued", extra: { job: 7 } }))).toBeUndefined();
   expect(queuedJob("queued")).toBeUndefined();
+});
+
+test("every refusal code maps to itself", () => {
+  for (const code of ["confirm", "queued", "taken", "stale", "drafts", "duplicates", "referenced"])
+    expect(refusalOf(new ApiError({ status: 409, title: "Conflict", code }))).toBe(code);
+});
+
+test("previewOf reads the preview of a confirm refusal only", () => {
+  const preview = { documents: 3, trashed: 0, versions: 0, files: 0, referrers: [], foldersWidened: [], foldersWidenedInTrash: [] };
+  expect(previewOf(new ApiError({ status: 409, title: "Conflict", code: "confirm", extra: { preview } }))).toEqual(preview);
+  expect(previewOf(new ApiError({ status: 409, title: "Conflict", code: "stale", extra: { preview } }))).toBeUndefined();
+  expect(previewOf(new ApiError({ status: 409, title: "Conflict", code: "confirm", extra: { preview: "x" } }))).toBeUndefined();
+  expect(previewOf(new Error("confirm"))).toBeUndefined();
+});
+
+test("referrersOf reads the referrers of a referenced refusal only", () => {
+  const referrers = [{ slug: "posts", path: "note" }, { slug: "pages", place: "access.read", message: "m" }];
+  expect(referrersOf(new ApiError({ status: 409, title: "Conflict", code: "referenced", extra: { referrers } }))).toEqual(referrers);
+  expect(referrersOf(new ApiError({ status: 409, title: "Conflict", code: "confirm", extra: { referrers } }))).toBeUndefined();
+  expect(referrersOf(new ApiError({ status: 409, title: "Conflict", code: "referenced", extra: {} }))).toBeUndefined();
 });
