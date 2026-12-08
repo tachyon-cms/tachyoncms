@@ -20,7 +20,7 @@
   import Library from "#lib/media/Library.svelte";
   import { processing, uploadOf } from "#lib/media/upload.ts";
   import Uploads from "#lib/media/Uploads.svelte";
-  import { docHref, listHref } from "#lib/nav.ts";
+  import { builderHref, docHref, listHref } from "#lib/nav.ts";
   import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, fieldAccess, session, type Problem } from "#lib/session.svelte.ts";
@@ -443,6 +443,9 @@
         <button type="button" onclick={() => uploader?.open()}>{t("media.upload")}</button>
       {:else if mayCreate}
         <a class="button" href={docHref(slug, "new")}>{t("dashboard.addNew")}</a>
+      {/if}
+      {#if session.access?.schemas}
+        <a class="button" href={builderHref(slug, { tab: "fields" })}>{t("types.editFields")}</a>
       {/if}
       {#if upload}
         <div class="views" role="group" aria-label={t("media.view")}>

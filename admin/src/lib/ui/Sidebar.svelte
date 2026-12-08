@@ -45,7 +45,8 @@
   </ul>
   {#each groups as group, i (i)}
     {#if group.name}<h2>{group.name}</h2>{/if}
-    <ul>
+    <!-- A group named "" is a last section with no heading (R16), set apart by a rule. -->
+    <ul class:apart={group.name === ""}>
       {#each group.items as item (item.href)}
         <li>
           <a href={item.href} aria-current={current(item.href)}><Icon name={item.icon as IconName} />{item.label}</a>
@@ -110,6 +111,14 @@
     margin: 0;
     padding: 0;
     list-style: none;
+  }
+  .apart {
+    margin: 1.25rem 1rem 0;
+    padding-top: 0.75rem;
+    border-top: 1px solid rgb(255 255 255 / 0.12);
+  }
+  .apart a {
+    margin: 0 -1rem;
   }
   a {
     display: flex;

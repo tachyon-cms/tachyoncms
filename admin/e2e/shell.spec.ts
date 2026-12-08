@@ -148,12 +148,14 @@ test.describe("the shell", { tag: "@cross" }, () => {
       const other = await (await newContext()).newPage();
       await signIn(other, editor, own.base);
       await expect(other.getByText("Nothing here yet. Create a collection with tachyon schema apply.")).toBeVisible();
-      await expect(other.getByRole("button", { name: "Start from the Blog starter" })).toHaveCount(0);
+      await expect(other.getByRole("button", { name: "Start from a template" })).toHaveCount(0);
+      await expect(other.getByRole("link", { name: "Create a content type" })).toHaveCount(0);
 
       await signIn(page, { email: ADMIN.email }, own.base);
-      await expect(page.getByText("Nothing here yet. Create a collection with tachyon schema apply, or start from the Blog starter.")).toBeVisible();
+      await expect(page.getByText("Nothing here yet. Create a content type or Start from a template")).toBeVisible();
+      await expect(page.getByRole("link", { name: "Create a content type" })).toHaveAttribute("href", "/admin/content-types/");
       await expectAccessible(page);
-      await page.getByRole("button", { name: "Start from the Blog starter" }).click();
+      await page.getByRole("button", { name: "Start from a template" }).click();
       // The button is gone; focus moves to the progress, and the outcome is announced.
       await expect(page.getByRole("list", { name: "Blog starter progress" })).toBeFocused();
       await expect(page.getByRole("status").filter({ hasText: "Your blog is ready to write in." })).toBeAttached();
@@ -162,7 +164,7 @@ test.describe("the shell", { tag: "@cross" }, () => {
       // The new collections show without a reload.
       await expect(glance(page).getByRole("link", { name: "0 Posts" })).toBeVisible();
       await expect(sidebar(page).getByRole("link", { name: "Posts", exact: true })).toBeVisible();
-      await expect(page.getByRole("button", { name: "Start from the Blog starter" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Start from a template" })).toHaveCount(0);
     } finally {
       await own.stop();
     }
