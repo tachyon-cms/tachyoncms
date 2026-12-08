@@ -24,7 +24,8 @@ function places(fields: Field[], level: string, label: string, out: Place[] = []
       return;
     }
     const path = f.name ? join(level, f.name) : level;
-    if (Array.isArray(f.fields)) places(f.fields, path, nameOf(f), out, f.name ? undefined : { parent: fields, at });
+    const layout = f.type === "row" || f.type === "collapsible";
+    if (Array.isArray(f.fields)) places(f.fields, path, nameOf(f), out, layout ? { parent: fields, at } : undefined);
     if (f.type !== "blocks" && f.type !== "richText") return;
     for (const b of (Array.isArray(f.blocks) ? f.blocks : []) as Obj[])
       if (typeof b.slug === "string" && Array.isArray(b.fields)) {

@@ -41,8 +41,10 @@ test("into a group is across levels and forgets the identity", () => {
   expect(levelOf(draft.schema, meta.fields as Field[])).toBe("meta");
   const into = targets(draft.schema, subtitle).other.find((t) => t.label === "After Description");
   expect(into?.level).toBe("meta");
+  draft.set(subtitle, "name", "sub");
+  expect(draft.renames()).toEqual({ subtitle: "sub" });
   expect(moveField(draft, { list: top, index: 1 }, into!)).toEqual({ across: true });
-  expect((meta.fields as Field[]).map((f) => f.name)).toEqual(["description", "subtitle"]);
+  expect((meta.fields as Field[]).map((f) => f.name)).toEqual(["description", "sub"]);
   expect(draft.identityOf(subtitle)).toBeUndefined();
   expect(draft.renames()).toEqual({});
 });
@@ -53,9 +55,42 @@ test("targets list same-level places first, others apart", () => {
   expect(same.map((t) => t.label)).toEqual(["Top of the list", "After SEO", "After Meta", "Inside SEO", "After Slug"]);
   expect(other.map((t) => t.label)).toEqual(["Inside Meta", "After Description"]);
   expect(same.every((t) => t.level === "") && other.every((t) => t.level === "meta")).toBe(true);
-  // A field can't go inside itself.
-  const meta = targets(draft.schema, draft.schema.fields[3]);
-  expect([...meta.same, ...meta.other].some((t) => t.list === draft.schema.fields[3].fields)).toBe(false);
+  // A field can't go inside itself, nor anywhere under it.
+  const nested = createDraft(
+    posts([{ name: "meta", type: "group", fields: [{ type: "collapsible", label: "More", fields: [{ name: "note", type: "text" }] }] }, { name: "title", type: "text" }]),
+  );
+  const group = nested.schema.fields[0];
+  const under = [group.fields, (group.fields as Field[])[0].fields];
+  const all = targets(nested.schema, group);
+  expect([...all.same, ...all.other].some((t) => under.includes(t.list))).toBe(false);
+  expect(all.other).toEqual([]);
+});
+
+test("each array, block type and upload node is its own level", () => {
+  const draft = createDraft(
+    posts([
+      { name: "items", type: "array", fields: [{ name: "label", type: "text" }] },
+      {
+        name: "layout",
+        type: "blocks",
+        blocks: [
+          { slug: "hero", fields: [{ name: "heading", type: "text" }] },
+          { slug: "cta", fields: [{ name: "text", type: "text" }] },
+        ],
+      },
+      { name: "body", type: "richText", upload: { collections: { media: { fields: [{ name: "caption", type: "text" }] } } } },
+    ]),
+  );
+  const [items, layout, body] = draft.schema.fields;
+  const [hero, cta] = layout.blocks as { fields: Field[] }[];
+  const media = (body.upload as { collections: { media: { fields: Field[] } } }).collections.media;
+  expect(levelOf(draft.schema, items.fields as Field[])).toBe("items");
+  expect(levelOf(draft.schema, hero.fields)).toBe("layout.hero");
+  expect(levelOf(draft.schema, cta.fields)).toBe("layout.cta");
+  expect(levelOf(draft.schema, media.fields)).toBe("body.@media");
+  const { same, other } = targets(draft.schema, hero.fields[0]);
+  expect(same).toEqual([]);
+  expect(other.filter((t) => t.list === cta.fields).map((t) => t.level)).toEqual(["layout.cta", "layout.cta"]);
 });
 
 test("a named tab is a level, an unnamed one isn't", () => {
@@ -97,4 +132,7 @@ test("stepUp at a container's top steps out; stepDown into an adjacent container
   expect(stepDown(draft.schema, meta, 0)).toBeNull();
   // stepDown next to a group passes it.
   expect(stepDown(draft.schema, top, 2)).toMatchObject({ list: top, index: 4, label: "After Meta" });
+  // A move down in the same list lands after the next field, not two past it.
+  expect(moveField(draft, { list: top, index: 0 }, stepDown(draft.schema, top, 0)!)).toEqual({ across: false });
+  expect(top.map((f) => f.name ?? f.label)).toEqual(["subtitle", "title", "SEO", "meta"]);
 });
