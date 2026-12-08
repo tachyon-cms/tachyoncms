@@ -1007,6 +1007,10 @@ async fn folders_forget_the_deleted_slug(pool: PgPool) {
         res.json["preview"]["foldersWidened"],
         json!(["Mixed", "Only"])
     );
+    assert_eq!(
+        res.json["preview"]["foldersWidenedInTrash"],
+        json!(["TrashedOnly"])
+    );
 
     let res = delete(&app, "notes?confirm=true").await;
     assert_eq!(res.status, 204, "{}", res.json);

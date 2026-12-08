@@ -287,11 +287,13 @@ pub enum DeleteError {
     #[error("other schemas depend on it")]
     Referenced(Vec<tachyon_core::Referrer>),
     /// It holds something, or folders list only it, and the caller didn't confirm.
-    /// `widened` names the folders that would then hold any collection.
+    /// `widened` names the folders that would then hold any collection; `widened_in_trash`
+    /// those in the trash that would once restored, which need no confirm of their own.
     #[error("deleting it needs confirming")]
     NeedsConfirmation {
         counts: DeleteCounts,
         widened: Vec<String>,
+        widened_in_trash: Vec<String>,
     },
     /// The stored schema isn't at the version the caller read; its plural label, else slug.
     #[error("{0} changed since it was read")]
@@ -379,7 +381,12 @@ async fn checked_in(
     let widened = crate::folders::widened_by(&mut *conn, slug, false).await?;
     let held = counts.documents + counts.trashed + counts.versions + counts.files > 0;
     if (held || !widened.is_empty()) && !confirm {
-        return Err(DeleteError::NeedsConfirmation { counts, widened });
+        let widened_in_trash = crate::folders::widened_by(&mut *conn, slug, true).await?;
+        return Err(DeleteError::NeedsConfirmation {
+            counts,
+            widened,
+            widened_in_trash,
+        });
     }
     Ok(c.id)
 }
@@ -395,6 +402,9 @@ pub async fn delete_collection_in(
     crate::unlimited(&mut *tx).await?;
     // Every schema save holds it to its commit, so none naming `slug` lands in between.
     crate::auth::lock_rule_roles(&mut *tx).await?;
+    // Before its own row: a folder's delete moving its contents takes this, then each
+    // item's collection row.
+    crate::folders::lock_tree_in(&mut *tx).await?;
     let id = checked_in(&mut *tx, slug, version, confirm).await?;
     // Documents first, the order every write locks them in; then the links into them from
     // other documents, which have no cascade of their own.

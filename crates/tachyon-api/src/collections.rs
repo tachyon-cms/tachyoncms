@@ -533,7 +533,11 @@ fn delete_error(slug: &str, e: DeleteError) -> ApiError {
                 ))),
             }
         }
-        DeleteError::NeedsConfirmation { counts, widened } => {
+        DeleteError::NeedsConfirmation {
+            counts,
+            widened,
+            widened_in_trash,
+        } => {
             let n = |n: i64, one: &str, many: &str| match n {
                 1 => format!("1 {one}"),
                 n => format!("{n} {many}"),
@@ -554,6 +558,7 @@ fn delete_error(slug: &str, e: DeleteError) -> ApiError {
             let mut preview = json!(counts);
             preview["referrers"] = json!([]);
             preview["foldersWidened"] = json!(widened);
+            preview["foldersWidenedInTrash"] = json!(widened_in_trash);
             ApiError::Coded {
                 code: "confirm",
                 extra: Some(("preview", preview)),
