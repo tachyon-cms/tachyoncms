@@ -2707,7 +2707,9 @@ impl CollectionSchema {
                 &Value::Object(dp.clone()),
                 "defaultPopulate",
             )
-            .map_err(|e| SchemaError::InvalidOption(e.to_string()).at(populate_place(&e.param)))?;
+            .map_err(|e| {
+                SchemaError::InvalidOption(e.to_string()).at(populate_place(&e.param, dp))
+            })?;
         }
         if let Some(url) = &self.url {
             self.check_url(url)?;
@@ -3255,21 +3257,19 @@ fn unknown_key(input: &Value, known: &Value, field: &str, loc: &str) -> Result<(
 }
 
 /// `defaultPopulate[seo][title]`, a select error's parameter, as the schema path
-/// `defaultPopulate.seo.title`; the option alone when a key holds a bracket or a dot, which
-/// would make the path ambiguous.
-fn populate_place(param: &str) -> String {
-    let keys = param
+/// `defaultPopulate.seo.title`. The option alone when any key sent (`dp`, at any depth)
+/// holds a bracket or a dot: `{"a][b": true}` reads back as two keys, so no split is sure.
+fn populate_place(param: &str, dp: &serde_json::Map<String, Value>) -> String {
+    fn plain(m: &serde_json::Map<String, Value>) -> bool {
+        m.iter().all(|(k, v)| {
+            !k.is_empty() && !k.contains(['[', ']', '.']) && v.as_object().is_none_or(plain)
+        })
+    }
+    match param
         .strip_prefix("defaultPopulate[")
         .and_then(|r| r.strip_suffix(']'))
-        .map(|r| r.split("][").collect::<Vec<_>>());
-    match keys {
-        Some(keys)
-            if keys
-                .iter()
-                .all(|k| !k.is_empty() && !k.contains(['[', ']', '.'])) =>
-        {
-            format!("defaultPopulate.{}", keys.join("."))
-        }
+    {
+        Some(keys) if plain(dp) => format!("defaultPopulate.{}", keys.replace("][", ".")),
         _ => "defaultPopulate".into(),
     }
 }

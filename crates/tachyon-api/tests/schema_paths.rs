@@ -438,7 +438,8 @@ async fn shared_block_references_are_refused_at_the_reference(pool: PgPool) {
         json!({"slug": "cta", "kind": "block", "fields": [cover]}),
     )
     .await;
-    // docs stops holding files behind cta's back, which no route would allow.
+    // Set by SQL: `check_upload_referrers` refuses this change through every route, and
+    // the test pins a stored state the checks didn't refuse at write time.
     sqlx::query("UPDATE collections SET schema = schema - 'upload' WHERE slug = 'docs'")
         .execute(&pool)
         .await
@@ -539,6 +540,11 @@ async fn default_populate_is_refused_at_the_key(pool: PgPool) {
     assert_eq!(
         refused_new(&app, schema(json!({"a.b": true}))).await,
         at("defaultPopulate", "defaultPopulate[a.b]: unknown field")
+    );
+    // Nor can a key holding `][` pass for two keys.
+    assert_eq!(
+        refused_new(&app, schema(json!({"a][b": true}))).await,
+        at("defaultPopulate", "defaultPopulate[a][b]: unknown field")
     );
 }
 
