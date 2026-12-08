@@ -1828,16 +1828,28 @@ async fn a_create_naming_a_collection_deleted_meanwhile_is_refused(pool: PgPool)
         json!([{"name": "author", "type": "relationship", "relationTo": "authors"}]),
         json!([{"name": "authors", "type": "join", "collection": "authors", "on": "post"}]),
     ] {
-        let p = pool.clone();
-        let new = schema(json!({"slug": "pages", "fields": fields}));
-        let err = behind_the_lock(&pool, DROP_AUTHORS, async move {
-            collections::create(&p, &new).await
-        })
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("`authors`"), "{fields}: {err:?}");
-        assert!(collections::get_by_slug(&pool, "pages").await.is_err());
-        collections::create(&pool, &authors()).await.unwrap();
+        // Both ways in: the system's own creates, and the API's schema change.
+        for through_change in [false, true] {
+            let p = pool.clone();
+            let new = schema(json!({"slug": "pages", "fields": fields}));
+            let err = behind_the_lock(&pool, DROP_AUTHORS, async move {
+                match through_change {
+                    false => collections::create(&p, &new)
+                        .await
+                        .map(drop)
+                        .map_err(|e| format!("{e:?}")),
+                    true => tachyon_db::schema_change::create(&p, &new)
+                        .await
+                        .map(drop)
+                        .map_err(|e| format!("{e:?}")),
+                }
+            })
+            .await
+            .unwrap_err();
+            assert!(err.contains("authors"), "{fields} {through_change}: {err}");
+            assert!(collections::get_by_slug(&pool, "pages").await.is_err());
+            collections::create(&pool, &authors()).await.unwrap();
+        }
     }
 }
 
@@ -1884,4 +1896,56 @@ async fn a_delete_waiting_behind_a_save_naming_it_is_refused(pool: PgPool) {
         "{err:?}"
     );
     assert!(collections::get_by_slug(&pool, "authors").await.is_ok());
+}
+
+/// A file stored for a collection while its delete waits for the row goes with it, not
+/// leaving the delete to fail on the file's foreign key.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_file_stored_while_a_delete_waits_goes_with_it(pool: PgPool) {
+    let c = collections::create(&pool, &posts(json!([]))).await.unwrap();
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO files (id, tenant_id, collection_id, storage, key, filename, mime_type,
+                            filesize, names, state)
+         VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000001', $1, 'default',
+                 'posts/x/a.png', 'a.png', 'image/png', 1, '{a.png}', 'pending')",
+    )
+    .bind(c.id)
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    let p = pool.clone();
+    let deleting =
+        tokio::spawn(async move { collections::delete_collection(&p, "posts", None, true).await });
+    let mut seen = false;
+    for _ in 0..200 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+             WHERE NOT l.granted AND a.datname = current_database()",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked > 0 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen, "the delete never waited for the file's write");
+    other.commit().await.unwrap();
+    deleting.await.unwrap().unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM files WHERE collection_id = $1")
+        .bind(c.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'file_cleanup' AND payload -> 'keys' ? 'posts/x/a.png'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 1);
 }

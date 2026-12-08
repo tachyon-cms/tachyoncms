@@ -477,7 +477,9 @@ pub async fn delete(
         state.schemas.reload(&state.pool).await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    let inline = schema_change::inline(&state.pool, &slug, None, state.inline_rows).await?;
+    // Each file is an object to queue for deletion, so files count toward the job too.
+    let inline = schema_change::inline(&state.pool, &slug, None, state.inline_rows).await?
+        && collections::delete_counts(&state.pool, &slug).await?.files <= state.inline_rows;
     if !inline {
         collections::check_delete(&state.pool, &slug, params.schema_version, params.confirm)
             .await
@@ -531,19 +533,27 @@ fn delete_error(slug: &str, e: DeleteError) -> ApiError {
                 ))),
             }
         }
-        DeleteError::NeedsConfirmation(counts) => {
+        DeleteError::NeedsConfirmation { counts, widened } => {
             let n = |n: i64, one: &str, many: &str| match n {
                 1 => format!("1 {one}"),
                 n => format!("{n} {many}"),
             };
+            let folders = match widened.len() as i64 {
+                0 => String::new(),
+                k => format!(
+                    ", and {} then hold any collection",
+                    n(k, "folder will", "folders will")
+                ),
+            };
             let detail = format!(
-                "Deleting {slug} removes {}, {} and {}. Send it again with confirm=true to go ahead.",
+                "Deleting {slug} removes {}, {} and {}{folders}. Send it again with confirm=true to go ahead.",
                 n(counts.documents + counts.trashed, "document", "documents"),
                 n(counts.versions, "version", "versions"),
                 n(counts.files, "file", "files"),
             );
             let mut preview = json!(counts);
             preview["referrers"] = json!([]);
+            preview["foldersWidened"] = json!(widened);
             ApiError::Coded {
                 code: "confirm",
                 extra: Some(("preview", preview)),
@@ -579,8 +589,10 @@ pub async fn delete_preview(
     let counts = collections::delete_counts(&state.pool, &slug).await?;
     let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
     let referrers = collections::referrers_in(&mut conn, &slug).await?;
+    let widened = tachyon_db::folders::widened_by(&mut conn, &slug).await?;
     let mut out = json!(counts);
     out["referrers"] = json!(referrers);
+    out["foldersWidened"] = json!(widened);
     Ok(Json(out))
 }
 

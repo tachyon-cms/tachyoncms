@@ -286,9 +286,13 @@ pub enum DeleteError {
     /// Other schemas depend on it (see `tachyon_core::referrers`).
     #[error("other schemas depend on it")]
     Referenced(Vec<tachyon_core::Referrer>),
-    /// It holds something, and the caller didn't confirm losing it.
+    /// It holds something, or folders list only it, and the caller didn't confirm.
+    /// `widened` names the folders that would then hold any collection.
     #[error("deleting it needs confirming")]
-    NeedsConfirmation(DeleteCounts),
+    NeedsConfirmation {
+        counts: DeleteCounts,
+        widened: Vec<String>,
+    },
     /// The stored schema isn't at the version the caller read; its plural label, else slug.
     #[error("{0} changed since it was read")]
     Stale(String),
@@ -346,13 +350,16 @@ async fn checked_in(
     let c = sqlx::query_as!(
         Collection,
         r#"SELECT id, schema AS "schema: Json<CollectionSchema>", schema_version, created_at, updated_at, builtin
-           FROM collections WHERE tenant_id = $1 AND slug = $2"#,
+           FROM collections WHERE tenant_id = $1 AND slug = $2 FOR UPDATE"#,
         DEFAULT_TENANT,
         slug,
     )
     .fetch_optional(&mut *conn)
     .await?
     .ok_or(DbError::NotFound)?;
+    // Locked above: a document or file written for it meanwhile holds the row until it
+    // commits, so this waits for it and the delete below sees it, instead of meeting it
+    // as a foreign key violation once its rows are gone.
     if c.schema.kind == CollectionKind::Block {
         return Err(DbError::Refused(format!("`{slug}` is a shared block")).into());
     }
@@ -369,9 +376,10 @@ async fn checked_in(
         return Err(DeleteError::Referenced(referrers));
     }
     let counts = delete_counts(&mut *conn, slug).await?;
+    let widened = crate::folders::widened_by(&mut *conn, slug).await?;
     let held = counts.documents + counts.trashed + counts.versions + counts.files > 0;
-    if held && !confirm {
-        return Err(DeleteError::NeedsConfirmation(counts));
+    if (held || !widened.is_empty()) && !confirm {
+        return Err(DeleteError::NeedsConfirmation { counts, widened });
     }
     Ok(c.id)
 }
