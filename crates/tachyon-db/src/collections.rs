@@ -173,3 +173,60 @@ pub async fn delete_block(pool: &PgPool, slug: &str, version: Option<i32>) -> Re
     tx.commit().await?;
     Ok(())
 }
+
+/// What deleting a collection or global would remove: its documents, those in its trash,
+/// their versions, and the stored files it holds (not those already on their way out).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct DeleteCounts {
+    pub documents: i64,
+    pub trashed: i64,
+    pub versions: i64,
+    pub files: i64,
+}
+
+/// `DeleteCounts` for `slug`; `NotFound` when no schema has it.
+pub async fn delete_counts(pool: &PgPool, slug: &str) -> Result<DeleteCounts, DbError> {
+    sqlx::query_as!(
+        DeleteCounts,
+        r#"SELECT
+             (SELECT count(*) FROM documents d
+              WHERE d.collection_id = c.id AND d.deleted_at IS NULL) AS "documents!",
+             (SELECT count(*) FROM documents d
+              WHERE d.collection_id = c.id AND d.deleted_at IS NOT NULL) AS "trashed!",
+             (SELECT count(*) FROM versions v WHERE v.collection_id = c.id) AS "versions!",
+             (SELECT count(*) FROM files f
+              WHERE f.collection_id = c.id AND f.state <> 'gone') AS "files!"
+           FROM collections c WHERE c.tenant_id = $1 AND c.slug = $2"#,
+        DEFAULT_TENANT,
+        slug
+    )
+    .fetch_optional(pool)
+    .await?
+    .ok_or(DbError::NotFound)
+}
+
+/// `tachyon_core::referrers` of `slug`, over every schema as `conn` reads it, shared blocks
+/// placed. A delete calls it in its own transaction after taking the schema lock, so no
+/// schema naming `slug` can be saved between the check and the delete.
+pub async fn referrers_in(
+    conn: &mut PgConnection,
+    slug: &str,
+) -> Result<Vec<(String, String)>, DbError> {
+    let raw: Vec<CollectionSchema> = sqlx::query_scalar!(
+        r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections
+           WHERE tenant_id = $1"#,
+        DEFAULT_TENANT,
+    )
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(|s| s.0)
+    .collect();
+    let find = |s: &str| raw.iter().find(|c| c.slug == s);
+    // Stored references were checked when stored; one that no longer expands is read as is.
+    let world: Vec<CollectionSchema> = raw
+        .iter()
+        .map(|s| s.expand(find).unwrap_or_else(|_| s.clone()))
+        .collect();
+    Ok(tachyon_core::referrers(&world, slug))
+}

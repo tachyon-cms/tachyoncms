@@ -748,6 +748,44 @@ impl SelectOption {
     }
 }
 
+/// Who depends on `slug`, as `(schema, data path)`, sorted: each other schema's
+/// `references_to(slug)`, then each other schema that names it only indirectly, such as a
+/// filter through a relationship to it, as `(schema, "")`. That's one whose virtual, join,
+/// link or access rule checks pass in `world` and fail without `slug`; roles aren't
+/// checked, since a delete doesn't change them. Shared by the delete's preview and the
+/// delete itself, which runs it again under the schema lock.
+pub fn referrers(world: &[CollectionSchema], slug: &str) -> Vec<(String, String)> {
+    let rest: Vec<&CollectionSchema> = world.iter().filter(|s| s.slug != slug).collect();
+    let mut out: Vec<(String, String)> = rest
+        .iter()
+        .flat_map(|s| {
+            s.references_to(slug)
+                .into_iter()
+                .map(|p| (s.slug.clone(), p))
+        })
+        .collect();
+    let roles: std::collections::BTreeSet<String> =
+        world.iter().flat_map(crate::access::named_roles).collect();
+    let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+    let holds = |s: &CollectionSchema, world: &[&CollectionSchema]| {
+        let lookup = |x: &str| world.iter().find(|c| c.slug == x).map(|c| (*c).clone());
+        let users = lookup("users").map(|u| u.fields).unwrap_or_default();
+        s.check_virtual_targets(lookup)
+            .and_then(|()| s.check_join_targets(lookup))
+            .and_then(|()| s.check_link_targets(lookup))
+            .and_then(|()| crate::access::check_rules(s, &users, &roles, &lookup))
+            .is_ok()
+    };
+    let all: Vec<&CollectionSchema> = world.iter().collect();
+    for s in &rest {
+        if !out.iter().any(|(r, _)| *r == s.slug) && holds(s, &all) && !holds(s, &rest) {
+            out.push((s.slug.clone(), String::new()));
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// Refuses `changed` holding no files while upload fields in `others` point at it,
 /// naming them. Its own fields are left to `check_link_targets`.
 pub fn check_upload_referrers<'a>(
@@ -2387,6 +2425,35 @@ impl CollectionSchema {
         if self.folders {
             out.push(FOLDERS);
         }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The data path of every field naming `slug`: a relationship, upload or rich text
+    /// `relationTo`, a rich text upload node, a join's `collection`, and a virtual field
+    /// whose link can reach it. Sorted, each once.
+    pub fn references_to(&self, slug: &str) -> Vec<String> {
+        let names = |k: &FieldKind| match k {
+            FieldKind::Join { collection, .. } => collection == slug,
+            FieldKind::RichText { relation_to, .. } => {
+                relation_to.iter().any(|t| t == slug) || k.upload_targets().contains(&slug)
+            }
+            k => k
+                .link()
+                .is_some_and(|l| l.relation_to.targets().contains(&slug)),
+        };
+        let mut out: Vec<String> = self
+            .fields_where(&names)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        out.extend(
+            self.virtual_fields()
+                .into_iter()
+                .filter(|v| find_field(self.data(), &v.link).is_some_and(|f| names(&f.kind)))
+                .map(|v| v.path),
+        );
         out.sort_unstable();
         out.dedup();
         out
@@ -4078,6 +4145,31 @@ mod tests {
 
     fn schema(v: Value) -> CollectionSchema {
         serde_json::from_value(v).expect("schema JSON should parse")
+    }
+
+    /// A schema already broken before the delete isn't blamed on it, and rich text upload
+    /// nodes and links inside groups are found by their data paths.
+    #[test]
+    fn referrers_name_only_what_the_delete_breaks() {
+        let world = [
+            schema(json!({"slug": "media", "upload": true, "fields": []})),
+            schema(json!({"slug": "posts", "fields": [
+                {"name": "meta", "type": "group", "fields": [
+                    {"name": "image", "type": "upload", "relationTo": "media"}
+                ]},
+                {"name": "body", "type": "richText", "upload": {"collections": {"media": {}}}}
+            ]})),
+            schema(json!({"slug": "stale", "fields": [
+                {"name": "ghosts", "type": "join", "collection": "ghosts", "on": "x"}
+            ]})),
+        ];
+        assert_eq!(
+            referrers(&world, "media"),
+            [
+                ("posts".to_owned(), "body".to_owned()),
+                ("posts".to_owned(), "meta.image".to_owned())
+            ]
+        );
     }
 
     /// A field type that holds `filterOptions` can't pair it with `$user.id`, whichever

@@ -465,6 +465,35 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What deleting the collection or global `slug` would remove, and every schema that still
+/// depends on it (see `tachyon_core::referrers`). A shared block's delete has no preview.
+pub async fn delete_preview(
+    State(state): State<AppState>,
+    principal: Principal,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&principal, Action::Schemas, "")?;
+    let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
+    if collections::get_by_slug(&state.pool, &slug)
+        .await?
+        .schema
+        .kind
+        == CollectionKind::Block
+    {
+        return Err(ApiError::NotFound);
+    }
+    let counts = collections::delete_counts(&state.pool, &slug).await?;
+    let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
+    let referrers: Vec<Value> = collections::referrers_in(&mut conn, &slug)
+        .await?
+        .into_iter()
+        .map(|(slug, path)| json!({"slug": slug, "path": path}))
+        .collect();
+    let mut out = json!(counts);
+    out["referrers"] = json!(referrers);
+    Ok(Json(out))
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ChangeRequest {
