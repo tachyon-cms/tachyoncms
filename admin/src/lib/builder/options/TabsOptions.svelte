@@ -7,7 +7,7 @@
   import { dataPaths, type Draft } from "../draft.svelte.ts";
   import { containerOf, nameOf, namesAtLevel } from "../moves.ts";
   import { bindRefs } from "../refs.ts";
-  import { apiName, reservedAt } from "../types.ts";
+  import { apiName, reservedAt, tabTitle } from "../types.ts";
   import { holdsKept } from "./write.ts";
 
   type Tab = NonNullable<Field["tabs"]>[number];
@@ -19,7 +19,7 @@
   const b = builder();
   const uid = $props.id();
   const tabs = $derived(field.tabs ?? []);
-  const titleOf = (tab: Tab, i: number) => tab.label || t("builder.settings.tabN", { n: i + 1 });
+  const titleOf = tabTitle;
   // The tab whose name is about to be given or taken, while its warning shows.
   let pending = $state<Tab | null>(null);
 
@@ -38,7 +38,6 @@
   /** Gives `tab` a name from its label, or takes it away, keeping references with their fields. */
   function apply(tab: Tab) {
     pending = null;
-    void refocus(tabs.indexOf(tab));
     const rewrite = bindRefs(draft.schema, draft.refMemory);
     if (tab.name) draft.set(tab, "name", undefined);
     else draft.set(tab, "name", apiName(tab.label ?? "", [...namesAtLevel(draft.schema, list), ...reservedAt(draft.schema, list)]));
@@ -89,7 +88,12 @@
       <div class="warn" role="status">
         {#each losing(tab) as f (f)}<p>{t("builder.moveTo.empty", { label: nameOf(f), where: whereTo(tab, i) })}</p>{/each}
         <div class="acts">
-          <button type="button" onclick={() => apply(tab)}>{t("builder.moveTo.anyway")}</button>
+          <button
+            type="button"
+            onclick={() => {
+              apply(tab);
+              void refocus(i);
+            }}>{t("builder.moveTo.anyway")}</button>
           <button
             type="button"
             class="quiet"
@@ -117,10 +121,11 @@
       type="button"
       class="link"
       disabled={tabs.length === 1 || saved}
-      aria-describedby={saved ? `${uid}-saved-${i}` : undefined}
+      aria-describedby={saved ? `${uid}-saved-${i}` : tabs.length === 1 ? `${uid}-last` : undefined}
       onclick={() => remove(i)}>{t("rows.remove", { row: title })}</button
     >
-    {#if saved}<p class="hint" id="{uid}-saved-{i}">{t("builder.settings.holdsSaved")}</p>{/if}
+    {#if saved}<p class="hint" id="{uid}-saved-{i}">{t("builder.settings.holdsSaved")}</p>
+    {:else if tabs.length === 1}<p class="hint" id="{uid}-last">{t("builder.settings.keepTab")}</p>{/if}
   </fieldset>
 {/each}
 <button type="button" class="link add" onclick={add}><span aria-hidden="true">+</span> {t("builder.settings.addTab")}</button>

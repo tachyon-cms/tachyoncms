@@ -54,7 +54,8 @@
   /** Focuses the first control of the type at `i`, else [+ Add block type]. */
   async function focusAt(i: number) {
     await tick();
-    (document.getElementById(`${uid}-first-${i}`) ?? document.getElementById(`${uid}-add`))?.focus();
+    // With Add open, its New block type is what's left to go to.
+    (document.getElementById(`${uid}-first-${i}`) ?? document.getElementById(`${uid}-add`) ?? document.getElementById(`${uid}-new`))?.focus();
   }
   async function open() {
     adding = true;
@@ -95,7 +96,9 @@
         <p>{label}</p>
         <div class="acts">
           <a id="{uid}-first-{i}" href={builderHref(block.blockRef, { tab: "fields" })}>{t("builder.settings.editIt")}</a>
-          <button type="button" class="link" disabled={last} onclick={() => remove(i)}>{t("builder.settings.removeHere")}</button>
+          <button type="button" class="link" disabled={last} aria-describedby={last ? `${uid}-last` : undefined} onclick={() => remove(i)}
+            >{t("builder.settings.removeHere")}</button
+          >
         </div>
       </div>
     {:else}
@@ -130,17 +133,24 @@
               <span>{t("builder.settings.slug")}</span>
               <input type="text" class="mono" value={String(block.slug ?? "")} oninput={(e) => draft.set(block, "slug", e.currentTarget.value.trim())} />
             </label>
-            {#if saved.includes(block.slug as string)}<p class="note">{t("builder.settings.usesStoredBlock", { name: String(block.slug) })}</p>{/if}
+            <!-- Only when no type still here has the slug: then the removed one's is what it takes. -->
+            {#if saved.includes(block.slug as string) && !blocks.some((x) => x !== block && x.slug === block.slug)}<p class="note">{t("builder.settings.usesStoredBlock", { name: String(block.slug) })}</p>{/if}
           {/if}
         </div>
         {#if half}<p class="note bad" id="{uid}-half-{i}">{t("builder.settings.labelsBoth")}</p>{/if}
-        <button type="button" class="link" disabled={last || kept} aria-describedby={kept ? `${uid}-kept-${i}` : undefined} onclick={() => remove(i)}
+        <button
+          type="button"
+          class="link"
+          disabled={last || kept}
+          aria-describedby={kept ? `${uid}-kept-${i}` : last ? `${uid}-last` : undefined}
+          onclick={() => remove(i)}
           >{t("rows.remove", { row: name })}</button
         >
         {#if kept}<p class="note" id="{uid}-kept-{i}">{t("builder.settings.holdsSaved")}</p>{/if}
       </div>
     {/if}
   {/each}
+  {#if last}<p class="note" id="{uid}-last">{t("builder.settings.keepBlock")}</p>{/if}
   {#if adding}
     <div class="adding">
       <button type="button" id="{uid}-new" class="link" onclick={() => add({ slug: free("block"), fields: [] })}>{t("builder.add.newBlock")}</button>

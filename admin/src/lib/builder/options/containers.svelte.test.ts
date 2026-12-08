@@ -529,3 +529,59 @@ test("with Uploads on but nothing with files linked, a line says how to add them
   expect(row.queryByRole("group", { name: "Images and files in the text" })).toBeNull();
   expect(row.getByText("Tick a files collection under Links and embeds may point at to add images and files")).toBeTruthy();
 });
+
+// Fix round 2.
+
+test("with Add open, removing the last type keeps focus on New block type", async () => {
+  await open(posts([{ name: "title", type: "text", label: "Title" }, body({ blocks: [{ slug: "quote", fields: [] }] })]));
+  const g = group(await expand("Body"), "Blocks in the text");
+  await fireEvent.click(g.getByRole("button", { name: "Add block type" }));
+  // A click focuses what's clicked in a browser; jsdom's doesn't.
+  const remove = g.getByRole("button", { name: "Remove Quote" });
+  remove.focus();
+  await fireEvent.click(remove);
+  await settle();
+  expect(document.activeElement).toBe(g.getByRole("button", { name: "New block type" }));
+});
+
+test("naming a tab with nothing to lose keeps focus on its checkbox", async () => {
+  await open(posts([{ name: "title", type: "text", label: "Title" }, { type: "tabs", tabs: [{ label: "One", fields: [] }] }]));
+  const one = group(await expand(/^Tabs, /), "One");
+  const box = one.getByRole("checkbox", { name: "Store fields under a name" });
+  box.focus();
+  await fireEvent.click(box);
+  await settle();
+  expect(document.activeElement).toBe(one.getByRole("checkbox", { name: "Store fields under a name" }));
+});
+
+test("a tab with a name and no label goes by its name in its settings and the list", async () => {
+  await open(posts([{ name: "title", type: "text", label: "Title" }, { type: "tabs", tabs: [{ label: "", name: "extra", fields: [] }] }]));
+  const row = await expand(/^Tabs, /);
+  expect(row.getByRole("group", { name: "extra" })).toBeTruthy();
+  expect(screen.getByRole("list", { name: "Fields in extra" })).toBeTruthy();
+});
+
+test("the last block type and the last tab say why they stay", async () => {
+  await open(
+    posts([
+      { name: "title", type: "text", label: "Title" },
+      { name: "layout", type: "blocks", label: "Layout", blocks: [{ blockRef: "cta" }] },
+      { type: "tabs", tabs: [{ label: "One", fields: [] }] },
+    ]),
+  );
+  const keep = within(group(await expand("Layout"), "Block types").getByRole("group", { name: "Shared: Call to action" })).getByRole("button", {
+    name: "Remove from here",
+  });
+  expect(describedBy(keep)).toBe("Keep at least one block type");
+  const tab = group(await expand(/^Tabs, /), "One").getByRole("button", { name: "Remove One" });
+  expect(describedBy(tab)).toBe("Keep at least one tab");
+});
+
+test("a new type sharing a slug with a type still here doesn't claim what's stored", async () => {
+  await open(posts([{ name: "title", type: "text", label: "Title" }, { name: "layout", type: "blocks", label: "Layout", blocks: [{ slug: "hero", fields: [] }] }]));
+  const g = group(await expand("Layout"), "Block types");
+  await fireEvent.click(g.getByRole("button", { name: "Add block type" }));
+  await fireEvent.click(g.getByRole("button", { name: "New block type" }));
+  await fireEvent.input(g.getByRole("textbox", { name: "Slug" }), { target: { value: "hero" } });
+  expect(g.queryByText(/^Uses what's stored under hero/)).toBeNull();
+});

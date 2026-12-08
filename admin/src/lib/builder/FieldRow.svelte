@@ -12,7 +12,7 @@
   import MoveTo from "./MoveTo.svelte";
   import FieldSettings from "./options/FieldSettings.svelte";
   import { containerOf, moveField, nameOf, namesAtLevel, stepDown, stepUp, targets, type Target } from "./moves.ts";
-  import { reservedAt, typeName } from "./types.ts";
+  import { reservedAt, tabTitle, typeName } from "./types.ts";
 
   type Obj = Record<string, unknown>;
 
@@ -223,7 +223,7 @@
     {#each field.tabs ?? [] as tab, ti (ti)}
       {#if Array.isArray(tab.fields)}
         <!-- Named as its settings name it (TabsOptions). -->
-        {@const name = tab.label || tab.name || t("builder.settings.tabN", { n: ti + 1 })}
+        {@const name = tabTitle(tab, ti)}
         <div class="sub">
           <p class="subhead">{name}</p>
           <FieldList {draft} list={tab.fields} label={name} depth={depth + 1} {selected} {onselect} />

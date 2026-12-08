@@ -250,5 +250,7 @@
   "builder.settings.labelsBoth": "Fill in both labels, or neither",
   "builder.settings.toolLinks": "Untick everything under Links and embeds may point at first",
   "builder.settings.targetFiles": "Untick {collection} under Images and files in the text first",
-  "builder.settings.filesHint": "Tick a files collection under Links and embeds may point at to add images and files"
+  "builder.settings.filesHint": "Tick a files collection under Links and embeds may point at to add images and files",
+  "builder.settings.keepBlock": "Keep at least one block type",
+  "builder.settings.keepTab": "Keep at least one tab"
 }
