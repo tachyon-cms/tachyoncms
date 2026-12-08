@@ -25,7 +25,8 @@ export const globalHref = (slug: string): ResolvedPathname => {
 /** The Content types list (D4). */
 export const typesHref = (): ResolvedPathname => resolve("content-types/");
 
-/** The create screen for a new content type of `kind` (D15). */
+/** The create screen for a new content type of `kind` (D15). Like `builderHref`, a path with
+ * a query string: compare it with `pathname + search`, never with a pathname alone. */
 export const newTypeHref = (kind: "collection" | "global" | "block"): ResolvedPathname =>
   resolve(`content-types/new/?kind=${kind}`);
 

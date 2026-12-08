@@ -532,7 +532,7 @@
   "richtext.paste.uploading": "Uploading {name} to {label}…",
   "richtext.paste.uploaded": "{name} uploaded to {label}.",
   "richtext.paste.failed": "{name} wasn't uploaded: {reason}",
-  "dashboard.emptyAdmin": "Nothing here yet. [Create a content type] or [Start from a template]",
+  "dashboard.emptyAdmin": "Nothing here yet. [Create a content type] or [start from a template].",
   "types.editFields": "Edit fields",
   "types.noPermission": "You don't have permission to change content types.",
   "builder.moveTop": "Top of the list",

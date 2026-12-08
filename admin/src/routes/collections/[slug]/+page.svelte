@@ -444,7 +444,8 @@
       {:else if mayCreate}
         <a class="button" href={docHref(slug, "new")}>{t("dashboard.addNew")}</a>
       {/if}
-      {#if session.access?.schemas}
+      <!-- Not on folders: the built-in folders collection stays out of the builder (R7). -->
+      {#if session.access?.schemas && slug !== FOLDERS}
         <a class="button" href={builderHref(slug, { tab: "fields" })}>{t("types.editFields")}</a>
       {/if}
       {#if upload}

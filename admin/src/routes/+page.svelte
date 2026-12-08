@@ -40,7 +40,7 @@
   // The empty-install text holds a command in backticks, shown as code; an Admin's holds its
   // two actions in brackets.
   const empty = t("dashboard.empty").split("`");
-  const [emptyLead, createType, or, template] = t("dashboard.emptyAdmin").split(/[[\]]/);
+  const [emptyLead, createType, or, template, end] = t("dashboard.emptyAdmin").split(/[[\]]/);
 
   // A changed content model has its own banner, with the reload that fixes it.
   const fail = (e: unknown) => {
@@ -101,15 +101,16 @@
     </div>
   {/if}
   {#if noCollections}
-    {#if offerStarter || applying}
+    {#if session.access?.schemas}
       <!-- shortcut: until step 19 the link goes to the Content types list, and until step 20
-           the template button applies the Blog starter, as it always has. -->
+           the template button applies the Blog starter, as it always has. While the starter
+           runs, neither is offered. -->
       <p>
-        {emptyLead}<a href={typesHref()}>{createType}</a>{#if !applying}{or}<button
-            class="primary"
+        {emptyLead}{#if applying}{createType}{:else}<a href={typesHref()}>{createType}</a>{/if}{#if offerStarter && !applying}{or}<button
+            class="inline"
             type="button"
             onclick={() => (applying = true)}>{template}</button
-          >{/if}
+          >{/if}{end}
       </p>
     {:else}
       <p>{#each empty as part, i (i)}{#if i % 2}<code>{part}</code>{:else}{part}{/if}{/each}</p>
@@ -167,6 +168,15 @@
   h1 {
     margin: 0 0 1rem;
     font-size: 1.5rem;
+  }
+  /* The template action reads as part of the sentence, like the link before it. */
+  .inline {
+    min-height: 1.5rem;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--c-accent);
+    text-decoration: underline;
   }
   .starter {
     max-width: 30rem;
