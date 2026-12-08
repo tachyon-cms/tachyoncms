@@ -197,5 +197,14 @@
   "builder.settings.accessRules": "Custom rules for {rules} (kept as is)",
   "builder.settings.widthHint": "A size like 50% or 240px",
   "builder.settings.manyPicked": "More than one can be picked",
-  "builder.settings.onePicked": "One can be picked"
+  "builder.settings.onePicked": "One can be picked",
+  "builder.settings.condition": "Show only when…",
+  "builder.condition.equals": "is",
+  "builder.condition.notEquals": "is not",
+  "builder.condition.in": "is one of",
+  "builder.condition.exists": "has a value",
+  "builder.condition.empty": "is empty",
+  "builder.settings.caller": "The person who creates it",
+  "builder.settings.callerAdmins": "Only Admins can change it afterwards",
+  "builder.settings.callerEditors": "Admins and Editors can change it"
 }

@@ -164,4 +164,29 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await expect(saved.getByText("Holds one value")).toHaveCount(0);
     await expectAccessible(page);
   });
+  test("Show only when… and The person who creates it are set in the Display and Default value sections", async ({ page, admin }) => {
+    const slug = await made(admin, [
+      { name: "title", type: "text", label: "Title" },
+      { name: "kind", type: "select", label: "Kind", options: ["video", "text"] },
+      { name: "link", type: "url", label: "Link" },
+      { name: "author", type: "relationship", label: "Author", relationTo: "users" },
+    ]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+    await row(page, "Link").click();
+    const link = page.locator("li.row", { has: row(page, "Link") });
+    const when = link.getByRole("group", { name: "Show only when…" });
+    await when.getByRole("combobox", { name: "Field" }).selectOption({ label: "Kind" });
+    await when.getByRole("combobox", { name: "Condition" }).selectOption({ label: "is" });
+    await when.getByRole("combobox", { name: "Value" }).selectOption("video");
+    await expect(when.getByRole("combobox", { name: "Value" })).toHaveValue("video");
+    await expectAccessible(page);
+
+    await row(page, "Author").click();
+    const author = page.locator("li.row", { has: row(page, "Author") });
+    await author.getByRole("checkbox", { name: "The person who creates it" }).check();
+    await expect(author.getByRole("radio", { name: "Only Admins can change it afterwards" })).toBeChecked();
+    await author.getByRole("radio", { name: "Admins and Editors can change it" }).check();
+    await expectAccessible(page);
+  });
 });

@@ -18,10 +18,37 @@ const BUILT_IN: &[&str] = &["users", "folders"];
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_admins_check_fixtures_match_the_server(pool: PgPool) {
+    run_cases(
+        pool,
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../admin/src/lib/builder/fixtures/schema-checks.json"
+        ),
+    )
+    .await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_admins_creator_presets_are_rules_the_server_takes(pool: PgPool) {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../admin/src/lib/builder/fixtures/schema-checks.json"
+        "/../../admin/src/lib/builder/fixtures/caller-default.json"
     );
+    run_cases(pool, path).await;
+    // Stored as written, so a draft holding a preset reads clean once saved.
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in file["cases"].as_array().unwrap() {
+        if case["expected"].is_null() {
+            let schema: tachyon_core::schema::CollectionSchema =
+                serde_json::from_value(case["schema"].clone()).unwrap();
+            assert_eq!(schema.to_compact_json(), case["schema"], "{}", case["name"]);
+        }
+    }
+}
+
+/// Sends each case of the fixture at `path` as the admin would, and fails listing every case
+/// whose answer isn't the one it expects.
+async fn run_cases(pool: PgPool, path: &str) {
     let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = file["cases"].as_array().unwrap();
     assert!(!cases.is_empty());

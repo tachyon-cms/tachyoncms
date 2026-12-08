@@ -795,7 +795,8 @@ const uploadTargets = (f: Field): string[] => (f.type === "upload" ? targetsOf(f
  * `where`, a default's value, duplicates, a taken slug) is left to the server's preview.
  *
  * shortcut: not mirrored, so only the server's preview refuses them:
- * - `$user.id` defaults (none on a global or on users);
+ * - `$user.id` defaults (none on a global or on users), which Default value offers only
+ *   where the server takes them;
  * - `defaultPopulate` and preview URL placeholders, which renaming or removing a field can
  *   break even though the builder doesn't edit them;
  * - response headers and the server's storage limits;

@@ -4,11 +4,12 @@
   import type { Field } from "#lib/session.svelte.ts";
   import type { Draft } from "../draft.svelte.ts";
   import Check from "./Check.svelte";
+  import Condition from "./Condition.svelte";
   import { setAdmin } from "./write.ts";
 
-  // Display (D8): Width, "Show in the sidebar" (top level only), Hidden, Read-only. Show only
-  // when… joins it in 13.2.
-  let { draft, field, top, stored }: { draft: Draft; field: Field; top: boolean; stored: Field | undefined } = $props();
+  // Display (D8): Width, "Show in the sidebar" (top level only), Hidden, Read-only, Show only
+  // when… (`at`: the field's level, as `levelOf` gives it).
+  let { draft, field, top, at, stored }: { draft: Draft; field: Field; top: boolean; at: string; stored: Field | undefined } = $props();
   const uid = $props.id();
   const admin = $derived((field.admin ?? {}) as Record<string, unknown>);
   const PRESETS = ["25%", "33%", "50%", "66%", "75%", "100%"];
@@ -50,6 +51,7 @@
 {/if}
 <Check label={t("builder.settings.hidden")} checked={admin.hidden === true} onchange={(on) => setAdmin(draft, field, "hidden", on, false)} />
 <Check label={t("builder.settings.readOnly")} checked={admin.readOnly === true} onchange={(on) => setAdmin(draft, field, "readOnly", on, false)} />
+<Condition {draft} {field} {at} />
 
 <style>
   .width {

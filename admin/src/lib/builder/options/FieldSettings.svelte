@@ -1,11 +1,12 @@
 <script lang="ts" module>
   import "#lib/builder/text.ts";
   import type { Field } from "#lib/session.svelte.ts";
+  import DefaultValue, { CALLER, presetOf, takesCaller, takesDefault } from "./DefaultValue.svelte";
 
   /** Whether Basics has anything for `f`: a row and tabs have no label, name or value. */
   const hasBasics = (f: Field) => f.type !== "row" && f.type !== "tabs";
   /** Whether the Advanced section has anything for `f`. */
-  export const hasAdvanced = (f: Field) => Object.keys((f.access ?? {}) as object).length > 0;
+  export const hasAdvanced = (f: Field) => Object.keys((f.access ?? {}) as object).length > 0 && !(f.default === CALLER && presetOf(f));
 </script>
 
 <script lang="ts">
@@ -15,7 +16,6 @@
   import { levelOf } from "../moves.ts";
   import Advanced from "./Advanced.svelte";
   import Basics from "./Basics.svelte";
-  import DefaultValue, { takesDefault } from "./DefaultValue.svelte";
   import Display from "./Display.svelte";
   import Rules, { hasRules } from "./Rules.svelte";
   import { storedOf } from "./write.ts";
@@ -28,12 +28,14 @@
   // What a save keeps for it, which some settings compare against (D8d).
   const stored = $derived(storedOf(draft, b, field));
   // The document's own level: not inside a group, a list or a shared block.
-  const top = $derived(draft.schema.kind !== "block" && levelOf(draft.schema, list) === "");
+  const at = $derived(levelOf(draft.schema, list));
+  const top = $derived(draft.schema.kind !== "block" && at === "");
+  const caller = $derived(takesCaller(draft.schema, field, top));
   const sections = $derived(
     [
       hasBasics(field) && { id: "basics", title: t("builder.settings.basics") },
       hasRules(field, top) && { id: "rules", title: t("builder.settings.rules") },
-      takesDefault(field) && { id: "default", title: t("builder.settings.default") },
+      (takesDefault(field) || caller) && { id: "default", title: t("builder.settings.default") },
       { id: "display", title: t("builder.settings.display") },
       hasAdvanced(field) && { id: "advanced", title: t("builder.settings.advanced") },
     ].filter((s) => !!s),
@@ -49,9 +51,9 @@
       {:else if s.id === "rules"}
         <Rules {draft} {field} {top} {stored} />
       {:else if s.id === "default"}
-        <DefaultValue {draft} {field} {stored} heading="{uid}-{s.id}" />
+        <DefaultValue {draft} {field} {stored} {caller} heading="{uid}-{s.id}" />
       {:else if s.id === "display"}
-        <Display {draft} {field} {top} {stored} />
+        <Display {draft} {field} {top} {at} {stored} />
       {:else}
         <Advanced {field} />
       {/if}

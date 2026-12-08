@@ -8,6 +8,7 @@ import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import Builder from "../Builder.svelte";
 import type { Draft } from "../draft.svelte.ts";
 import roundtrip from "../fixtures/roundtrip.json";
+import callerDefault from "../fixtures/caller-default.json";
 import settings from "../fixtures/settings.json";
 import { changeTypes, keysLost } from "../types.ts";
 
@@ -479,4 +480,127 @@ test("the width hint, a saved Dropdown's words, and how sections are named", asy
   expect(row.getByText("One can be picked")).toBeTruthy();
   row = await expand("Sizes");
   expect(row.getByText("More than one can be picked")).toBeTruthy();
+});
+
+test("Show only when… writes exactly admin.condition, and follows its target's rename", async () => {
+  const draft = await open(
+    posts([
+      { name: "title", type: "text", label: "Title" },
+      { name: "kind", type: "select", label: "Kind", options: ["video", "text"] },
+      { name: "items", type: "array", label: "Items", fields: [{ name: "label", type: "text", label: "Label" }] },
+      { name: "url", type: "url", label: "URL" },
+    ]),
+  );
+  const start = $state.snapshot(draft.schema.fields[3]) as Field;
+  const field = () => $state.snapshot(draft.schema.fields[3]) as Field;
+  const row = await expand("URL");
+  const group = row.getByRole("group", { name: "Show only when…" });
+  const target = within(group).getByRole("combobox", { name: "Field" }) as HTMLSelectElement;
+  // Fields with a value, not this one, not a list's rows from outside it.
+  expect([...target.options].map((o) => o.value)).toEqual(["", "title", "kind", "items"]);
+  const step = async (run: () => Promise<unknown>, condition: unknown) => {
+    const before = field();
+    await run();
+    await tick();
+    expect(changed(before, field())).toEqual(["admin.condition"]);
+    expect((field().admin as { condition?: unknown } | undefined)?.condition).toEqual(condition);
+  };
+  await step(() => fireEvent.change(target, { target: { value: "kind" } }), { field: "kind", exists: true });
+  const op = () => within(group).getByRole("combobox", { name: "Condition" }) as HTMLSelectElement;
+  expect([...op().options].map((o) => o.text)).toEqual(["is", "is not", "is one of", "has a value", "is empty"]);
+  await step(() => fireEvent.change(op(), { target: { value: "equals" } }), { field: "kind", equals: null });
+  await step(() => fireEvent.change(within(group).getByRole("combobox", { name: "Value" }), { target: { value: "video" } }), {
+    field: "kind",
+    equals: "video",
+  });
+  await step(() => fireEvent.change(op(), { target: { value: "notEquals" } }), { field: "kind", notEquals: "video" });
+  await step(() => fireEvent.change(op(), { target: { value: "in" } }), { field: "kind", in: ["video"] });
+  await step(() => fireEvent.change(op(), { target: { value: "empty" } }), { field: "kind", exists: false });
+  // A list offers only has a value / is empty.
+  await step(() => fireEvent.change(target, { target: { value: "items" } }), { field: "items", exists: true });
+  expect([...op().options].map((o) => o.text)).toEqual(["has a value", "is empty"]);
+  await step(() => fireEvent.change(target, { target: { value: "kind" } }), { field: "kind", exists: true });
+
+  // Renaming the target carries the condition with it.
+  const kind = await expand("Kind");
+  await fireEvent.click(kind.getByRole("button", { name: "Change" }));
+  await fireEvent.change(kind.getByRole("textbox", { name: "Name in the API" }), { target: { value: "format" } });
+  expect((field().admin as { condition?: unknown } | undefined)?.condition).toEqual({ field: "format", exists: true });
+
+  // Back to none, and the field is as it was.
+  await expand("URL");
+  await fireEvent.change(within(rowOf("URL")).getByRole("combobox", { name: "Field" }), { target: { value: "" } });
+  expect(field()).toEqual(start);
+});
+
+test("a removed target flags the condition", async () => {
+  const draft = await open(
+    posts([
+      { name: "title", type: "text", label: "Title" },
+      { name: "kind", type: "select", label: "Kind", options: ["video"] },
+      { name: "url", type: "url", label: "URL", admin: { condition: { field: "kind", equals: "video" } } },
+    ]),
+  );
+  const flag = "Fix this: Show this only when a field it can reach has a value: not itself, a group, or a field in another list";
+  expect(within(rowOf("URL")).queryByText(flag)).toBeNull();
+  draft.remove(draft.schema.fields, 1);
+  await tick();
+  expect(within(rowOf("URL")).getByText(flag)).toBeTruthy();
+  // The stored path stays on show, picked, until it's changed.
+  const target = (await expand("URL")).getByRole("combobox", { name: "Field" }) as HTMLSelectElement;
+  expect(target.value).toBe("kind");
+});
+
+test("the two creator presets write the spec's rules", async () => {
+  const [admins, editors] = callerDefault.cases.map((c) => c.schema.fields[1] as Field);
+  const draft = await open(posts([{ name: "title", type: "text", label: "Title" }]));
+  const start: Field = { name: "author", type: "relationship", label: "Author", relationTo: "users" };
+  draft.schema.fields.push(structuredClone(start));
+  await tick();
+  const field = () => $state.snapshot(draft.schema.fields[1]) as Field;
+  const row = await expand("Author");
+  const creator = row.getByRole("checkbox", { name: "The person who creates it" });
+  await fireEvent.click(creator);
+  expect(changed(start, field()).sort()).toEqual(["access", "default"]);
+  expect(field()).toEqual(admins);
+  expect((row.getByRole("radio", { name: "Only Admins can change it afterwards" }) as HTMLInputElement).checked).toBe(true);
+  await fireEvent.click(row.getByRole("radio", { name: "Admins and Editors can change it" }));
+  expect(changed(admins, field())).toEqual(["access"]);
+  expect(field()).toEqual(editors);
+  await fireEvent.click(row.getByRole("radio", { name: "Only Admins can change it afterwards" }));
+  expect(field()).toEqual(admins);
+  // The rules are the preset's, so Advanced has nothing to add.
+  expect(row.queryByRole("heading", { name: "Advanced" })).toBeNull();
+  await fireEvent.click(creator);
+  expect(field()).toEqual(start);
+});
+
+test("The person who creates it is offered only where the server takes it", async () => {
+  const author = (more: Partial<Field> = {}): Field => ({ name: "author", type: "relationship", label: "Author", relationTo: "users", ...more });
+  const offered = async (schema: Schema, label = "Author") => {
+    await open(schema);
+    const there = !!(await expand(label)).queryByRole("checkbox", { name: "The person who creates it" });
+    cleanup();
+    return there;
+  };
+  expect(await offered(posts([author()]))).toBe(true);
+  expect(await offered({ slug: "site", kind: "global", labels: { singular: "Site" }, fields: [author()] })).toBe(false);
+  expect(await offered({ slug: "users", kind: "collection", labels: { singular: "User", plural: "Users" }, fields: [{ name: "name", type: "text" }, author()] })).toBe(false);
+  expect(await offered(posts([author({ filterOptions: { role: { equals: "author" } } })]))).toBe(false);
+  expect(await offered(posts([author({ hasMany: true })]))).toBe(false);
+  expect(await offered(posts([author({ relationTo: ["users"] })]))).toBe(false);
+  expect(await offered(posts([{ name: "meta", type: "group", label: "Meta", fields: [author()] }]), "Author")).toBe(false);
+  // Other rules there aren't the builder's to replace (R4).
+  expect(await offered(posts([author({ access: { read: true } })]))).toBe(false);
+});
+
+test("a stored creator field with other rules shows them read-only", async () => {
+  const draft = await open(posts([{ name: "author", type: "relationship", label: "Author", relationTo: "users", default: "$user.id", access: { create: { role: "author" }, update: false } }]));
+  const row = await expand("Author");
+  const section = row.getByRole("group", { name: "Default value" });
+  expect(within(section).getByText("The person who creates it")).toBeTruthy();
+  expect(within(section).getByText("Custom rules for create, update (kept as is)")).toBeTruthy();
+  expect(within(section).queryByRole("checkbox")).toBeNull();
+  expect(within(section).queryByRole("radio")).toBeNull();
+  expect(draft.dirty).toBe(false);
 });
