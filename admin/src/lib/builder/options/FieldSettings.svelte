@@ -1,12 +1,12 @@
 <script lang="ts" module>
   import "#lib/builder/text.ts";
   import type { Field } from "#lib/session.svelte.ts";
-  import DefaultValue, { CALLER, presetOf, takesCaller, takesDefault } from "./DefaultValue.svelte";
+  import DefaultValue, { CALLER, takesCaller, takesDefault } from "./DefaultValue.svelte";
 
   /** Whether Basics has anything for `f`: a row and tabs have no label, name or value. */
   const hasBasics = (f: Field) => f.type !== "row" && f.type !== "tabs";
   /** Whether the Advanced section has anything for `f`. */
-  export const hasAdvanced = (f: Field) => Object.keys((f.access ?? {}) as object).length > 0 && !(f.default === CALLER && presetOf(f));
+  const hasAdvanced = (f: Field) => Object.keys((f.access ?? {}) as object).length > 0;
 </script>
 
 <script lang="ts">
@@ -37,7 +37,8 @@
       hasRules(field, top) && { id: "rules", title: t("builder.settings.rules") },
       (takesDefault(field) || caller) && { id: "default", title: t("builder.settings.default") },
       { id: "display", title: t("builder.settings.display") },
-      hasAdvanced(field) && { id: "advanced", title: t("builder.settings.advanced") },
+      // Default value shows a creator field's rules, so they aren't shown twice.
+      hasAdvanced(field) && !(caller && field.default === CALLER) && { id: "advanced", title: t("builder.settings.advanced") },
     ].filter((s) => !!s),
   );
 </script>

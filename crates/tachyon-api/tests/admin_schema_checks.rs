@@ -34,21 +34,21 @@ async fn the_admins_creator_presets_are_rules_the_server_takes(pool: PgPool) {
         env!("CARGO_MANIFEST_DIR"),
         "/../../admin/src/lib/builder/fixtures/caller-default.json"
     );
-    run_cases(pool, path).await;
     // Stored as written, so a draft holding a preset reads clean once saved.
-    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    for case in file["cases"].as_array().unwrap() {
+    let answers = run_cases(pool, path).await;
+    assert_eq!(answers.len(), 3);
+    for (case, answer) in answers {
         if case["expected"].is_null() {
-            let schema: tachyon_core::schema::CollectionSchema =
-                serde_json::from_value(case["schema"].clone()).unwrap();
-            assert_eq!(schema.to_compact_json(), case["schema"], "{}", case["name"]);
+            assert_eq!(answer["schema"], case["schema"], "{}", case["name"]);
         }
     }
 }
 
 /// Sends each case of the fixture at `path` as the admin would, and fails listing every case
-/// whose answer isn't the one it expects.
-async fn run_cases(pool: PgPool, path: &str) {
+/// whose answer isn't the one it expects. Answers each case with the server's reply, its
+/// slugs back as the fixture wrote them.
+async fn run_cases(pool: PgPool, path: &str) -> Vec<(Value, Value)> {
+    let mut answers = Vec::new();
     let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = file["cases"].as_array().unwrap();
     assert!(!cases.is_empty());
@@ -134,6 +134,13 @@ async fn run_cases(pool: PgPool, path: &str) {
                 .await
             }
         };
+        answers.push((
+            case.clone(),
+            match suffix.is_empty() {
+                true => res.json.clone(),
+                false => serde_json::from_str(&res.json.to_string().replace(&suffix, "")).unwrap(),
+            },
+        ));
         let expected = &case["expected"];
         let status = res.status.as_u16();
         // The server names the slugs it was sent, which carry the suffix.
@@ -177,4 +184,5 @@ async fn run_cases(pool: PgPool, path: &str) {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    answers
 }

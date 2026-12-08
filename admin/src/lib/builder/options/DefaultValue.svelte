@@ -41,10 +41,11 @@
   let { draft, field, stored, heading, caller }: { draft: Draft; field: Field; stored: Field | undefined; heading: string; caller: boolean } = $props();
   const uid = $props.id();
   const preset = $derived(presetOf(field));
-  // On, it takes the stored preset back if there was one, else only Admins.
+  // Off takes only the default: the rules stay, so who may set the field never widens unseen.
+  // On keeps a preset already there, else takes the stored one back, else only Admins.
   function setCaller(on: boolean) {
     draft.set(field, "default", on ? CALLER : undefined);
-    draft.set(field, "access", on ? structuredClone(PRESETS[(stored?.default === CALLER && presetOf(stored)) || "admins"]) : undefined);
+    if (on && !preset) draft.set(field, "access", structuredClone(PRESETS[(stored?.default === CALLER && presetOf(stored)) || "admins"]));
   }
   const radio = $derived(field.type === "radio");
   // What the editor sees: the field without what would hide, lock or require it. A radio gets

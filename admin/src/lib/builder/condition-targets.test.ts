@@ -1,6 +1,8 @@
 import { expect, test } from "vitest";
 import type { Field, Schema } from "#lib/session.svelte.ts";
+import { checkSchema } from "./checks.ts";
 import { conditionTargets } from "./condition-targets.ts";
+import { levelOf } from "./moves.ts";
 
 const ALL = ["equals", "notEquals", "in", "exists"];
 
@@ -64,7 +66,7 @@ test("targets leave out groups, this field and its children", () => {
 test("inside a list only the same row's fields are offered", () => {
   const s = page();
   const label = field(s, "items", "label");
-  expect(paths(s, label, "items")).toEqual(["title", "seo.metaTitle", "kind", "extra.note", "items", "items.subs", "layout", "body"]);
+  expect(paths(s, label, "items")).toEqual(["title", "seo.metaTitle", "kind", "extra.note", "items.subs", "layout", "body"]);
   const x = field(s, "items", "subs", "x");
   expect(paths(s, x, "items.subs")).toContain("items.label");
   // A block type reaches its own fields only; another type's stay out.
@@ -73,10 +75,14 @@ test("inside a list only the same row's fields are offered", () => {
   expect(there).toContain("layout.style");
   expect(there).not.toContain("layout.by");
   expect(there).not.toContain("items.label");
+  // The lists around a field aren't offered: inside a row they always have a value.
+  expect(there).not.toContain("layout");
+  expect(paths(s, x, "items.subs")).not.toContain("items");
+  expect(paths(s, x, "items.subs")).not.toContain("items.subs");
   // An upload node's fields are reached from inside that node.
   expect(paths(s, field(s, "title"), "")).not.toContain("body.caption");
   const caption = (s.fields[6].upload as { collections: { media: { fields: Field[] } } }).collections.media.fields[0];
-  expect(paths(s, caption, "body.@media")).toEqual(["title", "seo.metaTitle", "kind", "extra.note", "items", "layout", "body"]);
+  expect(paths(s, caption, "body.@media")).toEqual(["title", "seo.metaTitle", "kind", "extra.note", "items", "layout"]);
 });
 
 test("lists and rich text offer only has a value / is empty", () => {
@@ -89,4 +95,51 @@ test("lists and rich text offer only has a value / is empty", () => {
   expect(ops["seo.metaTitle"]).toEqual(ALL);
   // Is one of needs an editor that holds several; a textarea's doesn't.
   expect(ops["extra.note"]).toEqual(["equals", "notEquals", "exists"]);
+});
+
+test("a field holding a list of values offers only has a value / is empty", () => {
+  const s: Schema = {
+    slug: "posts",
+    fields: [
+      { name: "title", type: "text" },
+      { name: "tags", type: "text", hasMany: true },
+      { name: "scores", type: "number", hasMany: true },
+      { name: "sizes", type: "select", options: ["s"], multiple: true },
+      { name: "people", type: "relationship", relationTo: "users", hasMany: true },
+      { name: "files", type: "upload", relationTo: "media", hasMany: true },
+    ],
+  };
+  const ops = Object.fromEntries(conditionTargets(s, s.fields[0], "").map((x) => [x.path, x.ops]));
+  for (const p of ["tags", "scores", "sizes", "people", "files"]) expect(ops[p], p).toEqual(["exists"]);
+});
+
+test("every target and test offered is a condition the checks take", () => {
+  const message = "Show this only when a field it can reach has a value: not itself, a group, or a field in another list";
+  // Each field or layout field of the page with the list it sits in.
+  const all = (list: Field[], out: [Field, Field[]][] = []): [Field, Field[]][] => {
+    for (const f of list) {
+      out.push([f, list]);
+      if (f.fields) all(f.fields, out);
+      for (const tab of f.tabs ?? []) all(tab.fields, out);
+      for (const b of (f.blocks ?? []) as { fields?: Field[] }[]) if (b.fields) all(b.fields, out);
+      for (const n of Object.values((f.upload as { collections?: Record<string, { fields: Field[] }> } | undefined)?.collections ?? {})) all(n.fields, out);
+    }
+    return out;
+  };
+  const base = page();
+  const count = all(base.fields).length;
+  let tried = 0;
+  for (let i = 0; i < count; i++) {
+    const probe = page();
+    const [f, list] = all(probe.fields)[i];
+    for (const t of conditionTargets(probe, f, levelOf(probe, list)))
+      for (const op of t.ops) {
+        f.admin = { condition: { field: t.path, ...(op === "exists" ? { exists: true } : op === "in" ? { in: [] } : { [op]: null }) } };
+        const errors = checkSchema(probe, [{ id: "pages", schemaVersion: 1, schema: probe, builtin: false, dataOnly: [] }]);
+        expect(errors.filter((e) => e.message === message), `${f.name ?? f.type} → ${t.path} ${op}`).toEqual([]);
+        tried++;
+      }
+    delete f.admin;
+  }
+  expect(tried).toBeGreaterThan(100);
 });

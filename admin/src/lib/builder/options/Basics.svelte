@@ -52,6 +52,8 @@
   function retype(to: string) {
     for (const key of keysLost(field.type, to)) draft.set(field, key, undefined);
     if (!PLACEHOLDER.includes(to)) setAdmin(draft, field, "placeholder", undefined);
+    // "The person who creates it" is a users link's alone; its rules stay, as unticking keeps them.
+    if (field.default === "$user.id") draft.set(field, "default", undefined);
     draft.set(field, "type", to);
   }
 

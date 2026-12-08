@@ -181,12 +181,23 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await when.getByRole("combobox", { name: "Value" }).selectOption("video");
     await expect(when.getByRole("combobox", { name: "Value" })).toHaveValue("video");
     await expectAccessible(page);
+    // Closed and opened again, the row reads the condition back from the draft.
+    await row(page, "Link").click();
+    await row(page, "Link").click();
+    await expect(when.getByRole("combobox", { name: "Field" })).toHaveValue("kind");
+    await expect(when.getByRole("combobox", { name: "Condition" })).toHaveValue("equals");
+    await expect(when.getByRole("combobox", { name: "Value" })).toHaveValue("video");
+    await expect(link.getByText(/^Fix this:/)).toHaveCount(0);
 
     await row(page, "Author").click();
     const author = page.locator("li.row", { has: row(page, "Author") });
     await author.getByRole("checkbox", { name: "The person who creates it" }).check();
     await expect(author.getByRole("radio", { name: "Only Admins can change it afterwards" })).toBeChecked();
     await author.getByRole("radio", { name: "Admins and Editors can change it" }).check();
+    await expect(author.getByRole("radio", { name: "Admins and Editors can change it" })).toBeChecked();
+    await expect(author.getByRole("radio", { name: "Only Admins can change it afterwards" })).not.toBeChecked();
+    // The rules show in Default value alone, not again under Advanced.
+    await expect(author.getByRole("heading", { name: "Advanced" })).toHaveCount(0);
     await expectAccessible(page);
   });
 });

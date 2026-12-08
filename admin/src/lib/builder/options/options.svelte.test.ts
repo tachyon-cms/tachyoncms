@@ -249,8 +249,8 @@ test("Change type offers only shape-keeping kinds", async () => {
   expect(changeTypes({ name: "a", type: "relationship", relationTo: ["media", "posts"] }, world)).toEqual([]);
   expect(changeTypes({ name: "a", type: "upload", relationTo: "media" }, world)).toEqual(["relationship"]);
   expect(changeTypes({ name: "a", type: "text", virtual: "author.name" }, world)).toEqual([]);
-  // The server takes "$user.id" only on a single relationship to users.
-  expect(changeTypes({ name: "a", type: "relationship", relationTo: "media", default: "$user.id" }, world)).toEqual([]);
+  // A type change drops "$user.id", which only a users link takes (Basics clears it).
+  expect(changeTypes({ name: "a", type: "relationship", relationTo: "media", default: "$user.id" }, world)).toEqual(["upload"]);
   expect(keysLost("upload", "relationship")).toEqual(["displayPreview"]);
   expect(keysLost("text", "textarea")).toEqual(["hasMany", "minRows", "maxRows"]);
 
@@ -508,7 +508,11 @@ test("Show only when… writes exactly admin.condition, and follows its target's
   await step(() => fireEvent.change(target, { target: { value: "kind" } }), { field: "kind", exists: true });
   const op = () => within(group).getByRole("combobox", { name: "Condition" }) as HTMLSelectElement;
   expect([...op().options].map((o) => o.text)).toEqual(["is", "is not", "is one of", "has a value", "is empty"]);
-  await step(() => fireEvent.change(op(), { target: { value: "equals" } }), { field: "kind", equals: null });
+  // "is" with nothing typed yet keeps "has a value": no `equals: null` by accident.
+  await fireEvent.change(op(), { target: { value: "equals" } });
+  await tick();
+  expect((field().admin as { condition?: unknown }).condition).toEqual({ field: "kind", exists: true });
+  expect(op().value).toBe("equals");
   await step(() => fireEvent.change(within(group).getByRole("combobox", { name: "Value" }), { target: { value: "video" } }), {
     field: "kind",
     equals: "video",
@@ -571,8 +575,9 @@ test("the two creator presets write the spec's rules", async () => {
   expect(field()).toEqual(admins);
   // The rules are the preset's, so Advanced has nothing to add.
   expect(row.queryByRole("heading", { name: "Advanced" })).toBeNull();
+  // Off takes only the default: the rules stay, so who may set it never widens unseen.
   await fireEvent.click(creator);
-  expect(field()).toEqual(start);
+  expect(field()).toEqual({ ...start, access: admins.access });
 });
 
 test("The person who creates it is offered only where the server takes it", async () => {
@@ -602,5 +607,67 @@ test("a stored creator field with other rules shows them read-only", async () =>
   expect(within(section).getByText("Custom rules for create, update (kept as is)")).toBeTruthy();
   expect(within(section).queryByRole("checkbox")).toBeNull();
   expect(within(section).queryByRole("radio")).toBeNull();
+  // Shown once: Advanced leaves them to Default value.
+  expect(row.queryByRole("heading", { name: "Advanced" })).toBeNull();
   expect(draft.dirty).toBe(false);
+});
+
+test("The person who creates it: virtual, another default, and inside a row or collapsible", async () => {
+  const author = (more: Partial<Field> = {}): Field => ({ name: "author", type: "relationship", label: "Author", relationTo: "users", ...more });
+  const offered = async (schema: Schema) => {
+    await open(schema);
+    const there = !!(await expand("Author")).queryByRole("checkbox", { name: "The person who creates it" });
+    cleanup();
+    return there;
+  };
+  expect(await offered(posts([{ name: "owner", type: "relationship", label: "Owner", relationTo: "users" }, author({ virtual: "owner.manager" })]))).toBe(false);
+  expect(await offered(posts([author({ default: "6650f1c2a1b2c3d4e5f60718" })]))).toBe(false);
+  expect(await offered(posts([{ type: "row", fields: [author()] }]))).toBe(true);
+  expect(await offered(posts([{ type: "collapsible", label: "More", fields: [author()] }]))).toBe(true);
+});
+
+test("ticking again gives back a stored Editors preset", async () => {
+  const [, editors] = callerDefault.cases.map((c) => c.schema.fields[1] as Field);
+  const draft = await open(posts([structuredClone(editors)]));
+  const row = await expand("Author");
+  const creator = row.getByRole("checkbox", { name: "The person who creates it" });
+  await fireEvent.click(creator);
+  expect(draft.schema.fields[0].default).toBeUndefined();
+  expect($state.snapshot(draft.schema.fields[0].access)).toEqual(editors.access);
+  await fireEvent.click(creator);
+  expect($state.snapshot(draft.schema.fields[0])).toEqual(editors);
+  expect((row.getByRole("radio", { name: "Admins and Editors can change it" }) as HTMLInputElement).checked).toBe(true);
+  expect(draft.dirty).toBe(false);
+});
+
+test("a type change drops The person who creates it and keeps the rules", async () => {
+  const media: Schema = { slug: "media", kind: "collection", upload: true, labels: { singular: "Image", plural: "Images" }, fields: [] };
+  const access = { create: false, update: false };
+  const schema = posts([{ name: "by", type: "relationship", label: "By", relationTo: "media", default: "$user.id", access }]);
+  const draft = await open(schema, [schema, media]);
+  const row = await expand("By");
+  await fireEvent.change(row.getByLabelText("Change type"), { target: { value: "upload" } });
+  expect($state.snapshot(draft.schema.fields[0])).toEqual({ name: "by", type: "upload", label: "By", relationTo: "media", access });
+});
+
+test("conditions on nested targets follow their rename", async () => {
+  const draft = await open(
+    posts([
+      { name: "seo", type: "group", label: "SEO", fields: [{ name: "metaTitle", type: "text", label: "Meta title" }] },
+      { name: "note", type: "text", label: "Note" },
+      { name: "items", type: "array", label: "Items", fields: [{ name: "label", type: "text", label: "Label" }, { name: "extra", type: "text", label: "Extra" }] },
+    ]),
+  );
+  const cond = (f: Field) => (f.admin as { condition?: { field: string } } | undefined)?.condition?.field;
+  await fireEvent.change((await expand("Note")).getByRole("combobox", { name: "Field" }), { target: { value: "seo.metaTitle" } });
+  await fireEvent.change((await expand("Extra")).getByRole("combobox", { name: "Field" }), { target: { value: "items.label" } });
+  const meta = await expand("Meta title");
+  await fireEvent.click(meta.getByRole("button", { name: "Change" }));
+  await fireEvent.change(meta.getByRole("textbox", { name: "Name in the API" }), { target: { value: "headline" } });
+  const label = await expand("Label");
+  await fireEvent.click(label.getByRole("button", { name: "Change" }));
+  await fireEvent.change(label.getByRole("textbox", { name: "Name in the API" }), { target: { value: "caption" } });
+  const items = draft.schema.fields[2].fields as Field[];
+  expect(cond(draft.schema.fields[1])).toBe("seo.headline");
+  expect(cond(items[1])).toBe("items.caption");
 });

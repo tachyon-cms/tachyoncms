@@ -27,22 +27,34 @@
   const targets = $derived(conditionTargets(draft.schema, field, at));
   const c = $derived(conditionOf(field));
   const target = $derived(targets.find((x) => x.path === c?.field));
-  const op = $derived<Op | undefined>(
+  const stored = $derived<Op | undefined>(
     !c ? undefined : "equals" in c ? "equals" : "notEquals" in c ? "notEquals" : "in" in c ? "in" : c.exists === false ? "empty" : "exists",
   );
+  // A test picked that needs a value, while nothing's typed: the stored condition stays "has a
+  // value" until there is one, so `equals: null` is never written by accident.
+  let waiting = $state<{ field: string; op: Op }>();
+  const op = $derived(waiting && stored === "exists" && waiting.field === c?.field ? waiting.op : stored);
   const ops = $derived(target ? target.ops.flatMap((o): Op[] => (o === "exists" ? ["exists", "empty"] : [o])) : []);
   const value = $derived(c && op && op !== "exists" && op !== "empty" ? (c as Record<string, unknown>)[op] : undefined);
 
-  const write = (next: Condition | undefined) => setAdmin(draft, field, "condition", next);
+  function write(next: Condition | undefined) {
+    waiting = undefined;
+    setAdmin(draft, field, "condition", next);
+  }
   // A new target starts at "has a value", which needs nothing typed.
   const pickTarget = (path: string) => write(path ? { field: path, exists: true } : undefined);
   function pickOp(next: Op) {
     if (!c) return;
     // What's typed carries over: one value into a list of one, a list's first out of it.
     const one = Array.isArray(value) && op === "in" ? (value[0] ?? null) : (value ?? null);
-    if (next === "equals" || next === "notEquals") write({ field: c.field, [next]: one });
-    else if (next === "in") write({ field: c.field, in: Array.isArray(value) ? value : one === null ? [] : [one] });
-    else write({ field: c.field, exists: next === "exists" });
+    const list = Array.isArray(value) ? value : one === null ? [] : [one];
+    if (next === "exists" || next === "empty") write({ field: c.field, exists: next === "exists" });
+    else if (next === "in" ? !list.length : one === null) wait(c.field, next);
+    else write({ field: c.field, [next]: next === "in" ? list : one });
+  }
+  function wait(path: string, next: Op) {
+    if (stored !== "exists") setAdmin(draft, field, "condition", { field: path, exists: true });
+    waiting = { field: path, op: next };
   }
 
   // The filters' value editors, which already turn Yes / No and links into a value and back.
@@ -51,15 +63,17 @@
   const shown = $derived.by((): Field | undefined => {
     if (!target || !op || op === "exists" || op === "empty") return undefined;
     const f = editorField(target.field, filterOp);
-    // Text and numbers hold several as chips, for "is one of" or a field that holds a list.
-    return (f.type === "text" || f.type === "number") && (op === "in" || target.field.hasMany === true) ? { ...f, hasMany: true } : f;
+    // Text and numbers hold several as chips, for "is one of".
+    return (f.type === "text" || f.type === "number") && op === "in" ? { ...f, hasMany: true } : f;
   });
   const Editor = $derived(shown && editorFor(shown));
   const get = () => (target ? toEditor(target.field, filterOp, value, links) : null);
   function put(v: unknown) {
     if (!c || !target || !op) return;
     const out = fromEditor(target.field, filterOp, v);
-    write({ field: c.field, [op]: out ?? (op === "in" ? [] : null) });
+    // Emptied, it goes back to waiting for a value.
+    if (out == null || (Array.isArray(out) && !out.length)) wait(c.field, op);
+    else write({ field: c.field, [op]: out });
   }
 </script>
 
