@@ -156,12 +156,12 @@
       stored = doc;
       // Typing the create screen couldn't store: put back over what was loaded, on the
       // `updatedAt` it was sent with.
-      form = createForm(e, left && doc ? { ...doc, updatedAt: left.updatedAt } : doc, m, context.schemas, a.fields);
+      form = createForm(e, left && doc ? { ...doc, updatedAt: left.updatedAt } : doc, m, () => context.schemas, a.fields);
       if (left) {
         form.values = structuredClone(left.values);
         // Nothing differs from what's stored: the save landed after all (its answer was
         // lost), so the stored `updatedAt` is the one to go on.
-        if (!form.dirty) form = createForm(e, doc, m, context.schemas, a.fields);
+        if (!form.dirty) form = createForm(e, doc, m, () => context.schemas, a.fields);
       }
       Object.assign(context, { mode: m, links: form.links, fields: e.schema.fields });
       if (created) void arrived(left, published);
@@ -374,7 +374,7 @@
   /** Shows the stored document in place of what was typed: the choice to take theirs. */
   function reload(doc: Obj) {
     if (!entry) return;
-    form = createForm(entry, doc, "edit", context.schemas, access?.fields);
+    form = createForm(entry, doc, "edit", () => context.schemas, access?.fields);
     context.links = form.links;
     stored = doc;
     if (doc.status !== "published" || legacy || !can(slug, "readDrafts")) diff = null;

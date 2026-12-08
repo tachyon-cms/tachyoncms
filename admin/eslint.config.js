@@ -25,15 +25,16 @@ const markup = [
 // The form draws from the schema list its context holds (D10), which the builder's editor view
 // fills with a draft; a read of the session's would draw the stored schemas instead.
 const sessionSchemas = [
-  {
-    selector: 'MemberExpression[object.name="session"][property.name="schemas"]',
-    message: "Read the schema list from the form's context (formContext().schemas), or take it as an argument.",
-  },
-  {
-    selector: 'VariableDeclarator[init.name="session"] > ObjectPattern > Property[key.name="schemas"]',
-    message: "Read the schema list from the form's context (formContext().schemas), or take it as an argument.",
-  },
-];
+  'MemberExpression[object.name="session"][property.name="schemas"]',
+  'MemberExpression[object.name="session"][property.value="schemas"]',
+  // Destructured, in a declaration or an assignment.
+  ':matches(VariableDeclarator[init.name="session"], AssignmentExpression[right.name="session"]) > ObjectPattern > Property[key.name="schemas"]',
+  // An alias would read it unseen.
+  ':matches(VariableDeclarator[init.name="session"][id.type="Identifier"], AssignmentExpression[right.name="session"][left.type="Identifier"])',
+].map((selector) => ({
+  selector,
+  message: "Read the schema list from the form's context (formContext().schemas), or take it as an argument.",
+}));
 
 const nodeOnly = ["process", "Buffer", "global", "require", "module", "__dirname", "__filename"];
 

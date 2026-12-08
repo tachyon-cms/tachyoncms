@@ -53,7 +53,7 @@ afterEach(() => {
 });
 
 test("panel never sends computed fields", async () => {
-  const form = createForm(entry(), stored, "edit", session.schemas);
+  const form = createForm(entry(), stored, "edit", () => session.schemas);
   const sent = form.beginSave();
   // A replace's answer: the server set a new file, its sizes and its address.
   const answer = {

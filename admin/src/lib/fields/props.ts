@@ -63,11 +63,14 @@ export const FORM = Symbol("form");
  * a function, since a row that moves changes its path. */
 export const LISTS = Symbol("lists");
 export const listsHere = (): (() => ListAt[]) => getContext<() => ListAt[]>(LISTS) ?? (() => []);
-/** The form's context; outside a form (a filter row), an edit with nothing known but the
- * stored schemas. */
-export const formContext = (): FormContext =>
-  // eslint-disable-next-line no-restricted-syntax -- no form around: the stored schemas are the only ones.
-  getContext<FormContext>(FORM) ?? { mode: "edit", links: new Map(), fields: [], schemas: session.schemas, invalid: new Map() };
+/** The form's context. Outside any form (tests, stray mounts), an edit with nothing known but
+ * the stored schemas; every screen sets its own. */
+export const formContext = (): FormContext => getContext<FormContext>(FORM) ?? outside();
+function outside(): FormContext {
+  if (import.meta.env.DEV) console.warn("An editor was drawn outside any form; it reads the stored schemas.");
+  // eslint-disable-next-line no-restricted-syntax -- outside any form, the stored schemas are the only ones.
+  return { mode: "edit", links: new Map(), fields: [], schemas: session.schemas, invalid: new Map() };
+}
 
 export type Option = { value: string; label: string };
 /** A select's or radio's options, each with a label (a bare value is its own). */

@@ -58,7 +58,7 @@ test.each(named)("%s opens with no content error and isn't dirty", async (_, f) 
   expect(editor.isEditable).toBe(true);
   expect(changes).toEqual([]);
   // What the editor holds reads back as the stored value, so a first edit changes only what's typed.
-  expect(canonical(normalise(editor.getJSON(), body))).toEqual(f.canonical);
+  expect(canonical(normalise(editor.getJSON(), [], body))).toEqual(f.canonical);
 });
 
 test("code with bold and with superscript opens editable, marks kept", async () => {
@@ -76,7 +76,7 @@ test("code with bold and with superscript opens editable, marks kept", async () 
   };
   const { editor, errors } = await open(doc);
   expect(errors).toEqual([]);
-  expect(canonical(normalise(editor.getJSON()))).toEqual(canonical(doc));
+  expect(canonical(normalise(editor.getJSON(), []))).toEqual(canonical(doc));
 });
 
 test("a trailing-node transaction before focus isn't dirty", async () => {
@@ -106,7 +106,7 @@ test("first typed character makes it dirty", async () => {
   await fireEvent(dom, new Event("beforeinput", { bubbles: true }));
   editor.commands.insertContentAt(2, "b");
   expect(changes).toHaveLength(1);
-  expect(canonical(normalise(changes[0]))).toEqual({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "ab" }] }] });
+  expect(canonical(normalise(changes[0], []))).toEqual({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "ab" }] }] });
 });
 
 test.each([
@@ -178,7 +178,7 @@ test("a code block language the server refuses is dropped before it's sent", asy
       { type: "codeBlock", attrs: { language: "c++" }, content: [{ type: "text", text: "2" }] },
     ],
   });
-  const sent = normalise(changes.at(-1)!);
+  const sent = normalise(changes.at(-1)!, []);
   expect(sent.content?.filter((n) => n.type === "codeBlock").map((n) => n.attrs?.language)).toEqual([undefined, "c++"]);
 });
 
@@ -359,7 +359,7 @@ const pasted = async (html: string, features?: string[]) => {
   const { editor, changes, dom } = await open({ type: "doc", content: [{ type: "paragraph" }] }, features);
   await fireEvent.focus(dom);
   editor.view.pasteHTML(html);
-  return { editor, changes, sent: () => canonical(normalise(editor.getJSON())) };
+  return { editor, changes, sent: () => canonical(normalise(editor.getJSON(), [])) };
 };
 
 test("pasted HTML keeps what the schema has and drops styles, scripts and handlers", async () => {

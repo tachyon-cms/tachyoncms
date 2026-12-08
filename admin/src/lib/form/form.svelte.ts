@@ -42,26 +42,26 @@ export type Form = {
 
 /** The form for one document (D13). Edit: `loaded` is the `depth=1` read. Create: the defaults,
  * over `loaded` when given. `fieldAccess` is the `fields` map of the access answer; without
- * it every field may be written. `schemas` is the list the form draws from: shared blocks, link
- * targets. */
+ * it every field may be written. `schemas` gives the list the form draws from (shared blocks,
+ * link targets), read on each use, so the patch follows the list when it's read again. */
 export function createForm(
   entry: SchemaEntry,
   loaded: Obj | null,
   mode: "create" | "edit",
-  schemas: SchemaEntry[],
+  schemas: () => SchemaEntry[],
   fieldAccess?: Record<string, FieldAnswers>,
 ): Form {
   const fields = [...entry.schema.fields, ...entry.dataOnly];
   const links: LinkCache = new SvelteMap();
-  const writable = (doc: Obj) => toWritable(fields, doc, links, schemas);
-  const start = mode === "create" ? applyDefaults(fields, writable(loaded ?? {}), schemas) : writable(loaded ?? {});
+  const writable = (doc: Obj) => toWritable(fields, doc, links, schemas());
+  const start = mode === "create" ? applyDefaults(fields, writable(loaded ?? {}), schemas()) : writable(loaded ?? {});
   const action = mode === "create" ? "create" : "update";
   const may = fieldAccess && ((path: string) => Object.hasOwn(fieldAccess, path) && fieldAccess[path][action] === true);
 
   let values = $state(structuredClone(start));
   let baseline = $state.raw(start);
   let updatedAt = $state(mode === "edit" && typeof loaded?.updatedAt === "string" ? loaded.updatedAt : null);
-  const patch = () => buildPatch(fields, baseline, $state.snapshot(values) as Obj, schemas, may);
+  const patch = () => buildPatch(fields, baseline, $state.snapshot(values) as Obj, schemas(), may);
   // shortcut: every change rebuilds the whole patch; revisit if long rich text lags (19.x).
   const dirty = $derived(Object.keys(patch()).length > 0);
   let latest: Obj | null = null;
@@ -69,7 +69,7 @@ export function createForm(
   /** `saved` as the new baseline. What changed since `sent` was taken keeps its change, so
    * what was typed during the save stays, and stays dirty. */
   function settle(saved: Obj, sent: Obj) {
-    values = keep(dataFields(fields), structuredClone(saved), $state.snapshot(values) as Obj, sent, schemas);
+    values = keep(dataFields(fields), structuredClone(saved), $state.snapshot(values) as Obj, sent, schemas());
     baseline = saved;
   }
 
@@ -92,7 +92,7 @@ export function createForm(
     links,
     fields,
     patch,
-    differs: (doc) => leafPaths(fields, buildPatch(fields, baseline, writable(doc), schemas)),
+    differs: (doc) => leafPaths(fields, buildPatch(fields, baseline, writable(doc), schemas())),
     rebase(at) {
       updatedAt = at;
     },

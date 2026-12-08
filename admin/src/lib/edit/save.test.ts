@@ -41,7 +41,7 @@ test("create posts then replaces the URL with the id", async () => {
       isCreateRedirect(undefined),
     ];
   });
-  const form = createForm(entry, null, "create", session.schemas);
+  const form = createForm(entry, null, "create", () => session.schemas);
   form.values.title = "Hello";
   fetchMock.mockResolvedValueOnce(json(201, { id: ID, title: "Hello", updatedAt: "2026-12-05T10:00:00.000Z" }));
   const doc = await save(form, { slug: "pages", draft: false });
@@ -58,7 +58,7 @@ test("create posts then replaces the URL with the id", async () => {
 });
 
 test("what was typed while the create was on its way is patched onto the new id", async () => {
-  const form = createForm(entry, null, "create", session.schemas);
+  const form = createForm(entry, null, "create", () => session.schemas);
   form.values.title = "Hello";
   let answer: (r: Response) => void = () => {};
   fetchMock.mockReturnValueOnce(new Promise<Response>((r) => (answer = r)));
@@ -76,7 +76,7 @@ test("what was typed while the create was on its way is patched onto the new id"
 });
 
 test("a refused follow-up patch hands what was typed to the new screen", async () => {
-  const form = createForm(entry, null, "create", session.schemas);
+  const form = createForm(entry, null, "create", () => session.schemas);
   form.values.title = "Hello";
   let answer: (r: Response) => void = () => {};
   fetchMock.mockReturnValueOnce(new Promise<Response>((r) => (answer = r)));
@@ -104,7 +104,7 @@ test("a refused follow-up patch hands what was typed to the new screen", async (
 });
 
 test("PATCH carries Tachyon-If-Updated-At and takes the answer's updatedAt", async () => {
-  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", session.schemas);
+  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);
   form.values.title = "New";
   fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "New", updatedAt: "2026-12-05T10:05:00.000Z" }));
   await save(form, { slug: "pages", id: ID, draft: false });
@@ -117,7 +117,7 @@ test("PATCH carries Tachyon-If-Updated-At and takes the answer's updatedAt", asy
 });
 
 test("a save the server never answered leaves the values and dirty as they were", async () => {
-  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", session.schemas);
+  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);
   form.values.title = "New";
   fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
   await expect(save(form, { slug: "pages", id: ID, draft: false })).rejects.toMatchObject({ status: 0 });
@@ -144,7 +144,7 @@ test("a global is read and saved at its own address", async () => {
   expect(fetchMock.mock.calls.map((c) => c[0]).sort()).toEqual(["/api/globals/site/access", "/api/globals/site?depth=1"]);
   fetchMock.mockReset();
 
-  const form = createForm(entry, { title: "Site", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", session.schemas);
+  const form = createForm(entry, { title: "Site", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);
   form.values.title = "Home";
   fetchMock.mockResolvedValueOnce(json(200, { title: "Home", updatedAt: "2026-12-05T10:05:00.000Z" }));
   await save(form, { slug: "site", draft: false, global: true });
@@ -160,7 +160,7 @@ const T0 = "2026-12-05T10:00:00.000Z";
 const T1 = "2026-12-05T10:05:00.000Z";
 
 test("publish sends the held updatedAt and takes the answer's", async () => {
-  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", session.schemas);
+  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", () => session.schemas);
   fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "Hi", status: "published", updatedAt: T1 }));
   const doc = await publish(form, { slug: "pages", id: ID });
   const [url, init] = sent(0);
@@ -170,7 +170,7 @@ test("publish sends the held updatedAt and takes the answer's", async () => {
 });
 
 test("unpublish takes the answer's updatedAt", async () => {
-  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", session.schemas);
+  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", () => session.schemas);
   fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "Hi", status: "draft", updatedAt: T1 }));
   await unpublish(form, { slug: "pages", id: ID });
   expect([sent(0)[0], sent(0)[1].method]).toEqual([`/api/pages/${ID}/unpublish`, "POST"]);
@@ -178,7 +178,7 @@ test("unpublish takes the answer's updatedAt", async () => {
 });
 
 test("scheduling puts both times and leaves the form as it is", async () => {
-  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", session.schemas);
+  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", () => session.schemas);
   form.values.title = "typed meanwhile";
   const times = { publishAt: "2030-01-01T09:00:00.000Z", unpublishAt: null };
   fetchMock.mockResolvedValueOnce(json(200, times));
@@ -203,7 +203,7 @@ test("the schedule and the diff read their routes", async () => {
 });
 
 test("publishing or unpublishing with unsaved changes is refused, so none are lost", async () => {
-  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", session.schemas);
+  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", () => session.schemas);
   form.values.title = "typed";
   await expect(unpublish(form, { slug: "pages", id: ID })).rejects.toThrow();
   await expect(publish(form, { slug: "pages", id: ID })).rejects.toThrow();
@@ -212,7 +212,7 @@ test("publishing or unpublishing with unsaved changes is refused, so none are lo
 });
 
 test("publish on create patches what was typed meanwhile and arrives announcing it", async () => {
-  const form = createForm(drafted, null, "create", session.schemas);
+  const form = createForm(drafted, null, "create", () => session.schemas);
   form.values.title = "Hello";
   fetchMock.mockResolvedValueOnce(json(201, { id: ID, title: "Hello", updatedAt: T0 }));
   fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "Hello again", updatedAt: T1 }));
@@ -228,7 +228,7 @@ test("publish on create patches what was typed meanwhile and arrives announcing 
 });
 
 test("publish on create still says published when the save after it is refused", async () => {
-  const form = createForm(drafted, null, "create", session.schemas);
+  const form = createForm(drafted, null, "create", () => session.schemas);
   form.values.title = "Hello";
   fetchMock.mockResolvedValueOnce(json(201, { id: ID, title: "Hello", updatedAt: T0 }));
   fetchMock.mockResolvedValueOnce(
@@ -250,7 +250,7 @@ test("publish on create still says published when the save after it is refused",
 });
 
 test("an autosave patches with ?autosave=true", async () => {
-  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", session.schemas);
+  const form = createForm(drafted, { id: ID, title: "Hi", updatedAt: T0 }, "edit", () => session.schemas);
   form.values.title = "typed";
   fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "typed", updatedAt: T1 }));
   await save(form, { slug: "pages", id: ID, draft: true, autosave: true });
@@ -258,7 +258,7 @@ test("an autosave patches with ?autosave=true", async () => {
 });
 
 test("a new document's first autosave posts it and reads its access", async () => {
-  const form = createForm(drafted, null, "create", session.schemas);
+  const form = createForm(drafted, null, "create", () => session.schemas);
   form.values.title = "Hello";
   fetchMock.mockResolvedValueOnce(json(201, { id: ID, title: "Hello", updatedAt: T0 }));
   fetchMock.mockResolvedValueOnce(json(200, { update: true, delete: true }));
@@ -273,7 +273,7 @@ test("a new document's first autosave posts it and reads its access", async () =
 });
 
 test("a replaced file goes as a multipart PATCH with the form's changes, on the time it holds", async () => {
-  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", session.schemas);
+  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);
   form.values.title = "New";
   const file = new File(["x"], "dog.png", { type: "image/png" });
   vi.mocked(sendFile).mockResolvedValueOnce({ id: ID, title: "New", filename: "dog.png", updatedAt: "2026-12-05T10:02:00.000Z" });
@@ -286,7 +286,7 @@ test("a replaced file goes as a multipart PATCH with the form's changes, on the 
 });
 
 test("create with a file posts it as multipart, with the fields beside it", async () => {
-  const form = createForm(entry, null, "create", session.schemas);
+  const form = createForm(entry, null, "create", () => session.schemas);
   form.values.title = "Pic";
   const file = new File(["x"], "cat.png", { type: "image/png" });
   vi.mocked(sendFile).mockResolvedValueOnce({ id: ID, title: "Pic", updatedAt: "2026-12-05T10:00:00.000Z" });
@@ -315,7 +315,7 @@ test("a replace sends none of what the server sets, and reads the draft back whe
       { name: "sizes", type: "group", ...ro, fields: [] },
     ],
   };
-  const form = createForm(files, { id: ID, alt: "A", filename: "a.png", mimeType: "image/png", filesize: 5, width: 1, height: 1, url: "/a", sizes: {}, updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", session.schemas);
+  const form = createForm(files, { id: ID, alt: "A", filename: "a.png", mimeType: "image/png", filesize: 5, width: 1, height: 1, url: "/a", sizes: {}, updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);
   Object.assign(form.values, { alt: "B", filename: "z.png", mimeType: "image/gif", filesize: 9, width: 2, height: 2, url: "/z", sizes: { x: {} } });
   // An answer without updatedAt (the caller can't read what they wrote): the draft is read back.
   vi.mocked(sendFile).mockResolvedValueOnce({ id: ID });
@@ -327,7 +327,7 @@ test("a replace sends none of what the server sets, and reads the draft back whe
 });
 
 test("an image edit is a JSON PATCH with uploadEdits and the unsaved changes, waiting for sizes", async () => {
-  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", session.schemas);
+  const form = createForm(entry, { id: ID, title: "Old", updatedAt: "2026-12-05T10:00:00.000Z" }, "edit", () => session.schemas);
   form.values.title = "New";
   fetchMock.mockResolvedValueOnce(json(200, { id: ID, title: "New", width: 200, updatedAt: "2026-12-05T10:03:00.000Z" }));
   const edits = { crop: { x: 0, y: 0, width: 200, height: 150, unit: "px" }, focalPoint: { x: 40, y: 60 } };
