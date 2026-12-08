@@ -131,6 +131,21 @@ test.describe("list filters", { tag: "@cross" }, () => {
     await expect(toggle(page)).toBeFocused();
   });
 
+  test("at 900 px a filter row reads across, and passes axe", async ({ page, admin }) => {
+    const { list } = await notes(admin, [{ title: "Alpha" }]);
+    await page.setViewportSize({ width: 900, height: 800 });
+    await signIn(page, "editor");
+    await page.goto(list);
+    await toggle(page).click();
+    const [field, condition] = [row(page, 1).getByLabel("Field"), row(page, 1).getByLabel("Condition")];
+    await expect(condition).toBeVisible();
+    // Side by side, not stacked: the rows stack only when their own box is narrow.
+    const [a, b] = [await field.boundingBox(), await condition.boundingBox()];
+    expect(Math.abs(a!.y - b!.y)).toBeLessThan(2);
+    expect(b!.x).toBeGreaterThan(a!.x + a!.width);
+    await expectAccessible(page);
+  });
+
   test("filters keep the search, go back to page 1, and Escape closes the builder", async ({ page, admin }) => {
     const { list } = await notes(
       admin,

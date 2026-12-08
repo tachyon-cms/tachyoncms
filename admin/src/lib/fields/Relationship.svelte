@@ -260,8 +260,9 @@
           />
         {/if}
         <!-- A filter picks what exists; making one belongs to the edit screen. -->
-        {#if !compact && !full && target !== "users" && can(target, "create") && form.sample}
-          <!-- Nothing is made from a sample form: the button says why it's off. -->
+        {#if !compact && !full && target !== "users" && form.sample}
+          <!-- Nothing is made from a sample form: the button says why it's off, whoever may
+               create there, since the writer may. -->
           <p class="off">
             <button type="button" disabled aria-describedby="{a.id}-off"><Icon name="plus" />{t("relationship.addNew", { label: names(target).singular })}</button>
             <span id="{a.id}-off">{form.sample.writesOff}</span>
@@ -407,20 +408,6 @@
     min-height: 1.5rem;
     margin-top: 0.375rem;
     font-size: 0.875rem;
-  }
-  .off {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.25rem 0.5rem;
-    align-items: center;
-    margin: 0.375rem 0 0;
-    color: var(--c-muted);
-    font-size: 0.875rem;
-  }
-  .off button {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.25rem;
   }
   @media (width < 600px) {
     .find {

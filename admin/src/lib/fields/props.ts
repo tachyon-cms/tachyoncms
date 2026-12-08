@@ -62,6 +62,9 @@ export type FormContext = {
   /** Drawn around each field, with its data path (a layout's is its parent's) and the field's
    * own editor to render inside. */
   frame?: Snippet<[Field, string, Snippet]>;
+  /** Each field's key in its list; without it, its index. One that follows a field as it moves
+   * keeps its editor's state with it (the builder's editor view). */
+  key?: (f: Field, i: number) => unknown;
 };
 export type FieldState = { readOnly: boolean; errors: string[]; access: { create: boolean; update: boolean } };
 export const FORM = Symbol("form");

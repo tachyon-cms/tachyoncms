@@ -444,7 +444,7 @@
     margin-left: auto;
   }
   /* Narrow: the joint and the remove button share a line, the controls stack under it. */
-  @container (max-width: 720px) {
+  @container (max-width: 36rem) {
     .row {
       grid-template-columns: minmax(0, 1fr) 2.5rem;
     }

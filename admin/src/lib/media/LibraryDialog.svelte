@@ -319,15 +319,6 @@
     margin: 0;
     font-size: 1.25rem;
   }
-  .off {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.25rem 0.5rem;
-    align-items: center;
-    margin: 0;
-    color: var(--c-muted);
-    font-size: 0.875rem;
-  }
   .head button {
     display: inline-flex;
     gap: 0.375rem;

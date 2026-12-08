@@ -164,6 +164,16 @@
     },
   });
 
+  // The Editor view tab is only for widths that have it; at others, the list shows.
+  $effect(() => {
+    if (tab !== "view" || !slug || !window.matchMedia) return;
+    const mid = window.matchMedia("(960px <= width < 1100px)");
+    const leave = () => !mid.matches && void goto(builderHref(slug, { tab: "fields" }), { replace: true, reset: false });
+    leave();
+    mid.addEventListener("change", leave);
+    return () => mid.removeEventListener("change", leave);
+  });
+
   /** "Edit field" in the editor view: its row, opened and focused, on the Fields tab. */
   async function pick(f: Field) {
     selected = f;
@@ -263,7 +273,10 @@
             <Removed {draft} />
           </div>
           {#if EditorView}
-            <EditorView {draft} world={loaded.world} baseline={loaded.entry} {selected} onselect={pick} />
+            <!-- Another draft is another sample: nothing typed for one carries to the next. -->
+            {#key loaded.draft}
+              <EditorView {draft} world={loaded.world} baseline={loaded.entry} {selected} onselect={pick} />
+            {/key}
           {/if}
         {/if}
         <p class="vh" role="status">{said}</p>
@@ -308,8 +321,15 @@
   section.split {
     max-width: none;
   }
-  .split > :global(.view) {
-    margin-top: 1.5rem;
+  @media (width < 960px) {
+    .split > :global(.view) {
+      margin-top: 1.5rem;
+    }
+  }
+  @media (width < 960px), (width >= 1100px) {
+    nav a.mid {
+      display: none;
+    }
   }
   @media (width >= 1100px) {
     section.split {
@@ -324,24 +344,12 @@
       top: 4rem;
       max-height: calc(100vh - 5rem);
       overflow-y: auto;
-      margin-top: 0;
     }
   }
   @media (960px <= width < 1100px) {
     .split:not(.viewing) > :global(.view),
     .split.viewing > .list {
       display: none;
-    }
-    .split > :global(.view) {
-      margin-top: 0;
-    }
-  }
-  nav a.mid {
-    display: none;
-  }
-  @media (960px <= width < 1100px) {
-    nav a.mid {
-      display: inline-block;
     }
   }
   .summary {

@@ -818,7 +818,7 @@
                 <!-- A box per field; the editor's own label, legend or button titles it. Hidden
                      in place, as Fields hides one, so a hidden field leaves no empty box. -->
                 {#if conditionHolds(f, [], form.values)}
-                  <section class="box">
+                  <section class="sidebox">
                     <Fields fields={[f]} path="" bind:value={form.values} />
                   </section>
                 {/if}
@@ -894,18 +894,11 @@
     flex-direction: column;
     gap: 1rem;
   }
-  .side > :global(.box) {
+  .side > :global(.sidebox) {
     margin: 0;
   }
   .side > :global(.publish) {
     order: -1;
-  }
-  .box {
-    margin: 0 0 1rem;
-    padding: 0.75rem 1rem 0;
-    border: 1px solid var(--c-line);
-    border-radius: 8px;
-    background: var(--c-surface);
   }
   @media (width < 960px) {
     .columns {

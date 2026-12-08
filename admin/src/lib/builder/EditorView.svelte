@@ -10,12 +10,13 @@
   import { clientCheck } from "#lib/form/checks.ts";
   import { conditionHolds } from "#lib/form/conditions.ts";
   import { createForm, type Form } from "#lib/form/form.svelte.ts";
-  import { defaultsToCaller, type LinkCache } from "#lib/form/values.ts";
+  import { applyDefaults, blockFields, defaultsToCaller, type LinkCache } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
   import { dataFields } from "#lib/schema/data-fields.ts";
-  import { labelOf } from "#lib/schema/labels.ts";
+  import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
   import { titleField } from "#lib/schema/title.ts";
   import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
+  import { carry } from "./carry.ts";
   import type { Draft } from "./draft.svelte.ts";
 
   // The editor view (D10): the real edit form, drawn from the draft, so the builder shows what a
@@ -36,8 +37,14 @@
   let shown = $state.raw<{ schema: Schema; live: WeakMap<object, Field> }>();
   let form = $state.raw<Form>();
   let schemas = $state.raw<SchemaEntry[]>([]);
-  // The checks run on blur, by data path, until the field is edited.
+  // The checks run on blur, by data path, until the field is edited or gone.
   const errors = new SvelteMap<string, string[]>();
+  // The kind of field each of those messages is for.
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- read only beside `errors`
+  const checked = new Map<string, string>();
+  // A key for each of the draft's fields that follows it as it moves (FormContext.key).
+  const ids = new WeakMap<object, number>();
+  let nextId = 0;
   let view = $state<HTMLElement>();
 
   const kind = $derived(draft.schema.kind ?? "collection");
@@ -53,34 +60,45 @@
     for (const [k, v] of Object.entries(copy)) pair(v, (live as Obj)[k], out);
   }
 
-  /** What was typed under `old` that still fits `now`: the same name holding the same kind. */
-  function carry(old: Field[], now: Field[], values: Obj): Obj {
-    const out: Obj = {};
-    for (const f of dataFields(now)) {
-      const o = f.name ? dataFields(old).find((x) => x.name === f.name) : undefined;
-      if (!o || o.type !== f.type || !Object.hasOwn(values, f.name!)) continue;
-      const v = values[f.name!];
-      out[f.name!] = f.type === "group" && isObj(v) ? carry(o.fields ?? [], f.fields ?? [], v) : v;
-    }
-    return out;
-  }
-
   /** The fields the form holds: a shared block's are one row of a Flexible content field. */
   const formFields = (s: Schema): Field[] =>
     s.kind === "block" ? [{ name: "sample", type: "blocks", label: labelOf(s).plural, blocks: [{ blockRef: s.slug }] }] : s.fields;
 
+  /** The field at data path `path` in `fields`, through groups and list rows. */
+  function fieldAt(fields: Field[], steps: string[], value: unknown, list: SchemaEntry[]): Field | undefined {
+    const [name, ...rest] = steps;
+    const f = dataFields(fields).find((x) => x.name === name);
+    if (!f || !rest.length) return f;
+    const v = isObj(value) ? value[name] : undefined;
+    if (f.type === "group") return fieldAt(f.fields ?? [], rest, v, list);
+    if (f.type !== "array" && f.type !== "blocks") return undefined;
+    const [i, ...more] = rest;
+    const row = Array.isArray(v) ? v[Number(i)] : undefined;
+    const inner = f.type === "array" ? f.fields : blockFields(f, isObj(row) ? row.blockType : undefined, list);
+    return more.length && inner ? fieldAt(inner, more, row, list) : undefined;
+  }
+
   function derive() {
     const schema = $state.snapshot(draft.schema) as Schema;
+    const before = schemas;
     const live = new WeakMap<object, Field>();
     pair(schema, draft.schema, live);
     const entry: SchemaEntry = { id: "draft", schemaVersion: draft.version, schema, builtin: baseline?.builtin ?? false, dataOnly: baseline?.dataOnly ?? [] };
     // The stored list, with the draft in place of what's stored for it.
     schemas = [...world.filter((e) => e.id !== baseline?.id && e.schema.slug !== schema.slug), entry];
     const fields = formFields(schema);
-    const typed = form && shown ? carry(formFields(shown.schema), fields, $state.snapshot(form.values) as Obj) : null;
+    const typed = form && shown ? carry(formFields(shown.schema), fields, $state.snapshot(form.values) as Obj, before, schemas) : null;
     const start = typed ?? (schema.kind === "block" ? { sample: [{ blockType: schema.slug }] } : null);
-    const next = createForm(schema.kind === "block" ? { ...entry, schema: { slug: "", fields }, dataOnly: [] } : entry, start, "create", () => schemas);
+    const formEntry = schema.kind === "block" ? { ...entry, schema: { slug: "", fields }, dataOnly: [] } : entry;
+    // A global is only ever edited; its first save makes it. Either way it starts from defaults.
+    const next =
+      schema.kind === "global"
+        ? createForm(formEntry, applyDefaults([...fields, ...formEntry.dataOnly], start ?? {}, schemas), "edit", () => schemas)
+        : createForm(formEntry, start, "create", () => schemas);
     for (const [k, v] of form?.links ?? []) next.links.set(k, v);
+    // A message for a field that's gone, or is another kind now, goes with it.
+    for (const path of [...errors.keys()])
+      if (fieldAt(fields, path.split("."), next.values, schemas)?.type !== checked.get(path)) errors.delete(path);
     [shown, form] = [{ schema, live }, next];
   }
 
@@ -109,13 +127,16 @@
     // Filled by the server on create, so nothing a writer types is missing.
     if (isLayout(f) || !f.name || !form || defaultsToCaller(f) || (f.type === "slug" && f.from)) return;
     const message = clientCheck(f, at(form.values, path), { draft: false });
+    checked.set(path, f.type);
     if (message) errors.set(path, [message]);
     else errors.delete(path);
   }
 
   const empty: LinkCache = new Map();
   const context: FormContext = {
-    mode: "create",
+    get mode() {
+      return shown?.schema.kind === "global" ? "edit" : "create";
+    },
     get links() {
       return form?.links ?? empty;
     },
@@ -139,6 +160,14 @@
     },
     sample: { writesOff: t("builder.view.writesOff"), join: (plural) => t("builder.view.join", { plural }) },
     frame,
+    key(f, i) {
+      const live = shown?.live.get(f);
+      if (!live) return i;
+      let id = ids.get(live);
+      if (id === undefined) ids.set(live, (id = nextId++));
+      // A field of another kind is another editor, drawn afresh.
+      return `${id}:${f.type}`;
+    },
   };
   setContext(FORM, context);
 
@@ -147,16 +176,31 @@
   const url = $derived(shown && shown.schema.kind !== "global" && shown.schema.kind !== "block" && typeof shown.schema.url === "string" ? shown.schema.url : null);
   const titleAt = $derived(shown ? columns.main.findIndex((f) => f.name === titleField(shown!.schema)) + 1 : 0);
 
-  // A row picked in the list: its field here comes into view, in this pane only.
+  /** The selected field, brought into sight: in the view's own scroll box when it has one, so
+   * the page stays where the settings are; else the page moves as little as it can. */
+  function bring() {
+    const el = view?.querySelector(".frame.selected");
+    if (!el || !view) return;
+    if (view.scrollHeight <= view.clientHeight) return el.scrollIntoView({ block: "nearest" });
+    const top = el.getBoundingClientRect().top - view.getBoundingClientRect().top + view.scrollTop - 16;
+    const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    view.scrollTo({ top, behavior: still ? "instant" : "smooth" });
+  }
+  // A row picked in the list.
   $effect(() => {
     if (!selected || !shown) return;
-    void tick().then(() => {
-      const el = view?.querySelector(".frame.selected");
-      if (!el || !view) return;
-      const top = el.getBoundingClientRect().top - view.getBoundingClientRect().top + view.scrollTop - 16;
-      const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-      view.scrollTo?.({ top, behavior: still ? "instant" : "smooth" });
+    void tick().then(bring);
+  });
+  // Shown again, as its tab opens: the selection comes into sight then.
+  $effect(() => {
+    if (!view || typeof ResizeObserver === "undefined") return;
+    let was = 0;
+    const watch = new ResizeObserver(([e]) => {
+      if (e.contentRect.height && !was) bring();
+      was = e.contentRect.height;
     });
+    watch.observe(view);
+    return () => watch.disconnect();
   });
 </script>
 
@@ -165,14 +209,14 @@
   <div class="frame" class:selected={!!row && row === selected} data-frame onfocusout={(e) => check(e, f, path)}>
     {@render editor()}
     <!-- After the field's own controls, so Tab reaches it last. -->
-    {#if row}<button type="button" class="edit" onclick={() => onselect(row)}>{t("builder.view.editField")}</button>{/if}
+    {#if row}<button type="button" class="edit" onclick={() => onselect(row)}>{t("builder.view.editField")} <span class="vh">{fieldLabel(f)}</span></button>{/if}
   </div>
 {/snippet}
 
 <section aria-label={t("builder.view.label", { name })} class="view" bind:this={view}>
   {#if shown && form}
     <!-- Says which pane this is where it sits beside or under the list. -->
-    <p class="caption" aria-hidden="true">{t("builder.tab.view")}</p>
+    <p class="hint" aria-hidden="true">{t("builder.tab.view")}</p>
     <h2>{kind === "collection" ? t("edit.addNew", { label: inline }) : label.singular}</h2>
     {#if url}
       <Fields fields={columns.main.slice(0, titleAt)} path="" bind:value={form.values} />
@@ -183,7 +227,7 @@
     {/if}
     {#each columns.sidebar as f, i (i)}
       {#if conditionHolds(f, [], form.values)}
-        <div class="box"><Fields fields={[f]} path="" bind:value={form.values} /></div>
+        <div class="sidebox"><Fields fields={[f]} path="" bind:value={form.values} /></div>
       {/if}
     {/each}
     {#if kind !== "block"}
@@ -216,19 +260,13 @@
     border-radius: 8px;
     background: var(--c-bg);
   }
-  .caption {
-    margin: 0 0 0.25rem;
-    color: var(--c-muted);
-    font-size: 0.8125rem;
-  }
   h2 {
-    margin: 0 0 1.25rem;
+    margin: 0.25rem 0 1.25rem;
     font-size: 1.25rem;
     overflow-wrap: anywhere;
   }
   .frame {
     position: relative;
-    border-radius: 4px;
   }
   .frame.selected {
     outline: 2px dashed var(--c-accent);
@@ -248,12 +286,16 @@
   .edit:focus-visible {
     opacity: 1;
   }
-  .box {
-    margin: 0 0 1rem;
-    padding: 0.75rem 1rem 0;
-    border: 1px solid var(--c-line);
-    border-radius: 8px;
-    background: var(--c-surface);
+  /* No hover on touch: always there. */
+  @media (hover: none) {
+    .edit {
+      opacity: 1;
+    }
+  }
+  /* A long label wraps short of the button. */
+  .frame > :global(.at > .field > label),
+  .frame > :global(.at > .field > fieldset > legend) {
+    padding-right: 7rem;
   }
   .sample {
     position: relative;
@@ -263,6 +305,10 @@
     min-width: 0;
   }
   /* A tag on the box's corner. */
+  .sample :global(:disabled) {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
   .sample legend {
     position: absolute;
     top: 0.75rem;
@@ -272,10 +318,5 @@
     border-radius: 999px;
     color: var(--c-muted);
     font-size: 0.8125rem;
-  }
-  @media (prefers-reduced-motion: no-preference) {
-    .edit {
-      transition: opacity 0.12s;
-    }
   }
 </style>

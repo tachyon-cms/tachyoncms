@@ -19,10 +19,11 @@
   const state = (f: Field, p: string) => context.fieldState?.(f, p) ?? { readOnly: false, errors: [], access: { create: true, update: true } };
 </script>
 
-{#each fields as f, i (i)}
+{#each fields as f, i (context.key?.(f, i) ?? i)}
   {@const Editor = editorFor(f)}
-  <!-- Hidden in place, not filtered out: the loop is keyed by index, so a shorter list would
-       hand one field's editor to the next. A hidden value stays, and is sent only if changed. -->
+  <!-- Hidden in place, not filtered out: the loop is keyed by index (unless the form keys it),
+       so a shorter list would hand one field's editor to the next. A hidden value stays, and
+       is sent only if changed. -->
   {#if Editor && (isLayout(f) || f.name) && conditionHolds(f, lists(), context.doc?.())}
     {#snippet one()}
       {#if isLayout(f)}

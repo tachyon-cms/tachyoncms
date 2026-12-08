@@ -269,7 +269,7 @@ test.describe("the builder", { tag: "@cross" }, () => {
     // Edit field comes after the field's own controls, and takes focus to its row.
     await view.getByRole("textbox", { name: "Title", exact: true }).focus();
     await tab(page);
-    await expect(page.locator(":focus")).toHaveText("Edit field");
+    await expect(page.locator(":focus")).toHaveAccessibleName("Edit field Title");
     await page.keyboard.press("Enter");
     await expect(row(page, "Title")).toBeFocused();
     await expect(row(page, "Title")).toHaveAttribute("aria-expanded", "true");
@@ -289,6 +289,14 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await page.keyboard.press("Enter");
     await expect(row(page, "Title")).toBeFocused();
     await expect(page).toHaveURL(/tab=fields/);
+
+    // Wider again, the tab gives way to the list with the view beside it.
+    await page.getByRole("link", { name: "Editor view" }).click();
+    await expect(page).toHaveURL(/tab=view/);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await expect(page).toHaveURL(/tab=fields/);
+    await expect(page.getByRole("list", { name: "Fields in Notes" })).toBeVisible();
+    await expect(view).toBeVisible();
   });
 
   test("link, join and virtual settings are set in the field's panel", async ({ page, admin }) => {
