@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import { ApiError } from "#lib/api/errors.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
@@ -98,4 +98,23 @@ test("leaving a new type nobody has touched doesn't ask", async () => {
   expect(nav.cancel).not.toHaveBeenCalled();
   expect(confirm).not.toHaveBeenCalled();
   confirm.mockRestore();
+});
+
+test("Edit field selects the row and moves focus there", async () => {
+  const entry: SchemaEntry = {
+    id: "posts",
+    schemaVersion: 1,
+    schema: { slug: "posts", labels: { singular: "Post", plural: "Posts" }, fields: [{ name: "title", type: "text", label: "Title" }] },
+    builtin: false,
+    dataOnly: [],
+  };
+  vi.mocked(request).mockImplementation(async (_m, path) => (path === "/api/admin/collections" ? { docs: [entry] } : entry) as never);
+  render(Builder, { slug: "posts" });
+  const view = await screen.findByRole("region", { name: "Editor view: how writers see Posts" });
+  const edit = await within(view).findByRole("button", { name: "Edit field" });
+  edit.focus();
+  await fireEvent.click(edit);
+  const row = screen.getByRole("button", { name: /^Title, / });
+  await vi.waitFor(() => expect(document.activeElement).toBe(row));
+  expect(row.getAttribute("aria-expanded")).toBe("true");
 });

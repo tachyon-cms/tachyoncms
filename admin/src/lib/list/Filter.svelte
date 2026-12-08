@@ -301,8 +301,10 @@
 </div>
 
 <style>
+  /* Sized by the space it's given, not the window: the builder's field panel is narrow. */
   .filters {
     margin: 0 0 1rem;
+    container-type: inline-size;
   }
   .line {
     display: flex;
@@ -442,7 +444,7 @@
     margin-left: auto;
   }
   /* Narrow: the joint and the remove button share a line, the controls stack under it. */
-  @media (max-width: 720px) {
+  @container (max-width: 720px) {
     .row {
       grid-template-columns: minmax(0, 1fr) 2.5rem;
     }

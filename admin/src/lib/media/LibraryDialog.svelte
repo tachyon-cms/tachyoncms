@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { getContext, tick } from "svelte";
   import { request } from "#lib/api/client.ts";
   import type { Query, Where } from "#lib/api/where.ts";
   import { t } from "#lib/i18n/t.ts";
@@ -7,6 +7,7 @@
   import { foldersOn, searchFields } from "#lib/list/query.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { can, errorText, fieldAccess, type Field, type Schema } from "#lib/session.svelte.ts";
+  import { FORM, type FormContext } from "#lib/fields/props.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
   import Uploads from "./Uploads.svelte";
 
@@ -35,6 +36,8 @@
   } = $props();
 
   const id = $props.id();
+  // In a form nothing is saved from (the builder's editor view), nothing is uploaded either.
+  const sample = getContext<FormContext | undefined>(FORM)?.sample;
   const slug = $derived(schema.slug);
   const label = $derived(labelOf(schema).plural);
   const inline = $derived(/^.[a-z]/.test(label) ? label.charAt(0).toLowerCase() + label.slice(1) : label);
@@ -186,7 +189,13 @@
 >
   <div class="head">
     <h2 id="{id}-title">{t("media.chooseFrom", { label: inline })}</h2>
-    {#if can(slug, "create")}
+    {#if can(slug, "create") && sample}
+      <!-- Nothing is stored from a sample form: the button says why it's off. -->
+      <p class="off">
+        <button type="button" disabled aria-describedby="{id}-off"><Icon name="plus" />{t("media.uploadNew")}</button>
+        <span id="{id}-off">{sample.writesOff}</span>
+      </p>
+    {:else if can(slug, "create")}
       <button type="button" aria-expanded={uploading} onclick={() => (uploading = !uploading)}><Icon name="plus" />{t("media.uploadNew")}</button>
     {/if}
   </div>
@@ -309,6 +318,15 @@
     flex: 1;
     margin: 0;
     font-size: 1.25rem;
+  }
+  .off {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.5rem;
+    align-items: center;
+    margin: 0;
+    color: var(--c-muted);
+    font-size: 0.875rem;
   }
   .head button {
     display: inline-flex;

@@ -32,7 +32,7 @@ export const newTypeHref = (kind: "collection" | "global" | "block"): ResolvedPa
 
 /** An existing content type's builder (D5), under `edit/` so a type called `new` can't
  * shadow the create screen. `field` is a data path in the draft (`seo.metaTitle`). */
-export const builderHref = (slug: string, q: { tab?: "fields" | "settings"; field?: string } = {}): ResolvedPathname => {
+export const builderHref = (slug: string, q: { tab?: "fields" | "settings" | "view"; field?: string } = {}): ResolvedPathname => {
   if (slug === "." || slug === "..") throw new Error(`not a content type: ${slug}`);
   const query = new URLSearchParams(Object.entries(q).filter((e): e is [string, string] => !!e[1])).toString();
   const search: "" | `?${string}` = query ? `?${query}` : "";
