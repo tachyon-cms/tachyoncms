@@ -9,6 +9,13 @@ async function made(admin: APIRequestContext, fields: unknown[]): Promise<string
   return slug;
 }
 const row = (page: Page, label: string) => page.getByRole("button", { name: new RegExp(`^${label}, `) });
+/** Scrolls the page to its top and waits till it's there. Scrolled down, the rows above an open
+ * panel sit under the sticky bar, which axe counts as overlapping targets. So axe runs
+ * unscrolled here; keyboard.spec.ts checks that focus never lands under the sticky bar. */
+async function atTop(page: Page) {
+  await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+}
 const order = (page: Page) =>
   page
     .getByRole("list", { name: "Fields in Notes" })
@@ -33,14 +40,19 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await dialog.getByRole("radio", { name: "Dropdown" }).check();
     await dialog.getByRole("button", { name: "Add field" }).click();
     // A label and choices are needed, and each says so on the field.
-    await expect(dialog.getByRole("textbox", { name: "Label" })).toBeFocused();
+    await expect(dialog.getByRole("textbox", { name: "Label", exact: true })).toBeFocused();
     await expect(dialog.getByText("Label is required")).toBeVisible();
     await expect(dialog.getByText("Choices is required")).toBeVisible();
     await expectAccessible(page);
 
-    await dialog.getByRole("textbox", { name: "Label" }).fill("Café size");
+    await dialog.getByRole("textbox", { name: "Label", exact: true }).fill("Café size");
     await expect(dialog.getByText("cafeSize", { exact: true })).toBeVisible();
-    await dialog.getByRole("textbox", { name: "Choices" }).fill("Small\nLarge");
+    await dialog.getByRole("textbox", { name: "Label Row 1" }).fill("Small");
+    await expect(dialog.getByRole("textbox", { name: "Stored value Row 1" })).toHaveValue("small");
+    await dialog.getByRole("button", { name: "Add row" }).click();
+    await expect(dialog.getByRole("textbox", { name: "Label Row 2" })).toBeFocused();
+    await dialog.getByRole("textbox", { name: "Label Row 2" }).fill("Large");
+    await expectAccessible(page);
     await dialog.getByRole("button", { name: "Add field" }).click();
     await expect(dialog).toBeHidden();
 
@@ -180,6 +192,7 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await when.getByRole("combobox", { name: "Condition" }).selectOption({ label: "is" });
     await when.getByRole("combobox", { name: "Value" }).selectOption("video");
     await expect(when.getByRole("combobox", { name: "Value" })).toHaveValue("video");
+    await atTop(page);
     await expectAccessible(page);
     // Closed and opened again, the row reads the condition back from the draft.
     await row(page, "Link").click();
@@ -198,6 +211,42 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await expect(author.getByRole("radio", { name: "Only Admins can change it afterwards" })).not.toBeChecked();
     // The rules show in Default value alone, not again under Advanced.
     await expect(author.getByRole("heading", { name: "Advanced" })).toHaveCount(0);
+    await atTop(page);
+    await expectAccessible(page);
+  });
+
+  test("link, join and virtual settings are set in the field's panel", async ({ page, admin }) => {
+    const slug = await made(admin, [
+      { name: "title", type: "text", label: "Title" },
+      { name: "topic", type: "relationship", label: "Topic", relationTo: "topics" },
+      { name: "cover", type: "upload", label: "Cover", relationTo: "photos" },
+    ]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+    await row(page, "Topic").click();
+    const topic = page.locator("li.row", { has: row(page, "Topic") });
+    await expect(topic.getByRole("group", { name: "Links to" }).getByRole("checkbox", { name: "Topics" })).toBeChecked();
+    await expect(topic.getByText("Don't see it? Create the content type first.")).toBeVisible();
+    await topic.getByRole("checkbox", { name: "Holds several links" }).check();
+    await expect(topic.getByRole("textbox", { name: "Max items" })).toBeVisible();
+    await topic.getByRole("combobox", { name: "Populate at most N levels deep" }).selectOption("2");
+    const only = topic.getByRole("group", { name: "Only offer items that match…" });
+    await only.getByRole("button", { name: "Filter" }).click();
+    await only.getByRole("textbox", { name: "Value" }).fill("News");
+    await atTop(page);
+    await expectAccessible(page);
+    await only.getByRole("button", { name: "Apply filters" }).click();
+    await expect(only.getByRole("button", { name: /^Remove filter: / })).toBeVisible();
+
+    await row(page, "Cover").click();
+    const cover = page.locator("li.row", { has: row(page, "Cover") });
+    await cover.getByRole("combobox", { name: "Show a preview" }).selectOption("false");
+    await row(page, "Title").click();
+    const title = page.locator("li.row", { has: row(page, "Title") });
+    await title.getByRole("checkbox", { name: "Value from linked content" }).check();
+    await expect(title.getByRole("combobox", { name: "Link field here" })).toHaveValue("cover");
+    await expect(title.getByRole("combobox", { name: "Field to show" })).toHaveValue("alt");
+    await atTop(page);
     await expectAccessible(page);
   });
 });

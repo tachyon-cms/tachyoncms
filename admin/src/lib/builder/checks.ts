@@ -5,8 +5,9 @@ import { dataFields } from "#lib/schema/data-fields.ts";
 import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
 
 /** A rule the draft breaks: `path` is where the server would refuse it, in the schema's JSON
- * (`fields.3.fields.1.maxLength`, `slug`), or "" when it's about another schema. */
-export type CheckError = { path: string; message: string };
+ * (`fields.3.fields.1.maxLength`, `slug`), or "" when it's about another schema; `rule` is its
+ * id in `RULES`. */
+export type CheckError = { path: string; rule: string; message: string };
 
 type Obj = Record<string, unknown>;
 
@@ -60,6 +61,7 @@ const SAY = {
   nesting: () => t("builder.check.nesting"),
   relationTarget: () => t("builder.check.relationTarget"),
   uploadTarget: () => t("builder.check.uploadTarget"),
+  filterTarget: () => t("builder.check.filterTarget"),
   joinTarget: () => t("builder.check.joinTarget"),
   virtualTarget: () => t("builder.check.virtualTarget"),
   uploadReferrers: () => t("builder.check.uploadReferrers"),
@@ -320,7 +322,7 @@ class Checker {
   readonly all = (): Located[] => located(this.fields, "fields", "");
 
   bad(rule: Rule, path: string) {
-    this.out.push({ path, message: SAY[rule]() });
+    this.out.push({ path, rule, message: SAY[rule]() });
   }
   /** Where the field at `dataPath` sits, "" for a built-in. */
   place(dataPath: string) {
@@ -850,11 +852,18 @@ export function checkSchema(schema: Schema, world: SchemaEntry[], opts: { new?: 
     const onField = found.find((f) => isLink(f) && targetsOf(f).includes(schema.slug)) ?? found[0];
     if (!onField || !isLink(onField) || !targetsOf(onField).includes(schema.slug)) c.bad("joinTarget", c.optionPlace(j.path, "on"));
   }
-  for (const { f, path } of linksOf(fields))
-    for (const slug of uploadTargets(f)) {
+  // As the server's `check_link_targets`: per field, each target holds files where it must, and
+  // can answer the field's filter.
+  for (const { f, path } of linksOf(fields)) {
+    const uploads = uploadTargets(f);
+    for (const slug of isLink(f) ? targetsOf(f) : uploads) {
       const target = own(slug);
-      if (target && !uploadOf(target)) c.bad("uploadTarget", c.optionPlace(path, f.type === "upload" ? "relationTo" : "upload.collections"));
+      if (!target) continue;
+      if (uploads.includes(slug) && !uploadOf(target)) c.bad("uploadTarget", c.optionPlace(path, f.type === "upload" ? "relationTo" : "upload.collections"));
+      else if (isLink(f) && isObj(f.filterOptions) && !answers(f.filterOptions, slug === schema.slug ? data : dataOfOther(target)))
+        c.bad("filterTarget", c.optionPlace(path, "filterOptions"));
     }
+  }
   const linking = others.filter((s) => s.kind !== "block");
   // A create has nothing pointing at it yet, and users can't be created.
   if (opts.new) return c.out;
@@ -867,6 +876,18 @@ export function checkSchema(schema: Schema, world: SchemaEntry[], opts: { new?: 
   if (schema.slug === "users") checkUsers(c, schema, data);
   missingTargets();
   return c.out;
+}
+
+/** Whether every field `where` names is one `data` has, or a column every document has.
+ * shortcut: only a path's first segment is checked; the server's preview checks the rest. */
+function answers(where: Obj, data: Field[]): boolean {
+  return Object.entries(where).every(([k, v]) =>
+    k === "and" || k === "or"
+      ? // A list of groups, or a map of them, as the server's `where` parser takes; anything
+        // else it refuses.
+        (Array.isArray(v) ? v : isObj(v) ? Object.values(v) : null)?.every((w) => !isObj(w) || answers(w, data)) === true
+      : [...DOCUMENT_COLUMNS, "_status"].includes(k.split(".")[0]) || data.some((f) => f.name === k.split(".")[0]),
+  );
 }
 
 /** The server's `check_users_schema`: setup and sign-in fill a text `name`, and the account

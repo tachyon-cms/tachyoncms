@@ -4646,6 +4646,292 @@
         "path": "fields.2.collection",
         "message": "field `kids`: collection `nope` doesn't exist"
       }
+    },
+    {
+      "name": "filterTarget: a filter naming a field one target lacks",
+      "others": [
+        {
+          "slug": "tags",
+          "fields": [
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "pages",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "related",
+            "type": "relationship",
+            "relationTo": [
+              "tags",
+              "pages"
+            ],
+            "filterOptions": {
+              "and": [
+                {
+                  "name": {
+                    "equals": "a"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.filterOptions",
+        "message": "in pages: where[and][0][name][equals]: unknown field `name`"
+      }
+    },
+    {
+      "name": "filterTarget: a filter every target can answer, inside layout too",
+      "others": [
+        {
+          "slug": "tags",
+          "fields": [
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "pages",
+          "fields": [
+            {
+              "type": "row",
+              "fields": [
+                {
+                  "name": "name",
+                  "type": "text"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "related",
+            "type": "relationship",
+            "relationTo": [
+              "tags",
+              "pages"
+            ],
+            "filterOptions": {
+              "or": [
+                {
+                  "name": {
+                    "equals": "a"
+                  }
+                },
+                {
+                  "createdAt": {
+                    "gt": "2026-01-01T00:00:00Z"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "joinTarget: a link field there inside a repeater",
+      "others": [
+        {
+          "slug": "posts",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "comments",
+          "fields": [
+            {
+              "name": "items",
+              "type": "array",
+              "fields": [
+                {
+                  "name": "post",
+                  "type": "relationship",
+                  "relationTo": "posts"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "via": "put",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "comments",
+            "type": "join",
+            "collection": "comments",
+            "on": "items.post"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "joinTarget: a link field there inside a block",
+      "others": [
+        {
+          "slug": "posts",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "comments",
+          "fields": [
+            {
+              "name": "layout",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "slug": "quote",
+                  "fields": [
+                    {
+                      "name": "about",
+                      "type": "relationship",
+                      "relationTo": "posts"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "via": "put",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "comments",
+            "type": "join",
+            "collection": "comments",
+            "on": "layout.about"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "filterTarget: a filter whose and is a map of groups",
+      "others": [
+        {
+          "slug": "tags",
+          "fields": [
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "pages",
+          "fields": [
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "related",
+            "type": "relationship",
+            "relationTo": [
+              "tags",
+              "pages"
+            ],
+            "filterOptions": {
+              "and": {
+                "0": {
+                  "name": {
+                    "equals": "a"
+                  }
+                },
+                "1": {
+                  "name": {
+                    "like": "b"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "filterTarget: a filter whose and is neither a list nor a map",
+      "others": [
+        {
+          "slug": "tags",
+          "fields": [
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "related",
+            "type": "relationship",
+            "relationTo": "tags",
+            "filterOptions": {
+              "and": "x"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.filterOptions",
+        "message": "in tags: where[and]: expected a list of condition groups like [0][title][equals]"
+      }
     }
   ]
 }

@@ -5,24 +5,28 @@
 
   /** Whether Basics has anything for `f`: a row and tabs have no label, name or value. */
   const hasBasics = (f: Field) => f.type !== "row" && f.type !== "tabs";
-  /** Whether the Advanced section has anything for `f`. */
-  const hasAdvanced = (f: Field) => Object.keys((f.access ?? {}) as object).length > 0;
 </script>
 
 <script lang="ts">
   import { t } from "#lib/i18n/t.ts";
   import { builder } from "../context.ts";
   import type { Draft } from "../draft.svelte.ts";
-  import { levelOf } from "../moves.ts";
+  import { virtualLinks, worldWith } from "../linked.ts";
+  import { inRows, levelOf } from "../moves.ts";
   import Advanced from "./Advanced.svelte";
   import Basics from "./Basics.svelte";
+  import Choices from "./Choices.svelte";
   import Display from "./Display.svelte";
+  import JoinOptions from "./JoinOptions.svelte";
+  import LinkOptions from "./LinkOptions.svelte";
+  import { offersVirtual } from "./VirtualOptions.svelte";
   import Rules, { hasRules } from "./Rules.svelte";
   import { storedOf } from "./write.ts";
 
   // A field's settings (D8): the same sections in the same order for every kind, each left out
   // when it has nothing for this one.
-  let { draft, field, list }: { draft: Draft; field: Field; list: Field[] } = $props();
+  // `errorsId`: the row's client errors (D14), which a control at fault is described by.
+  let { draft, field, list, errorsId }: { draft: Draft; field: Field; list: Field[]; errorsId?: string } = $props();
   const uid = $props.id();
   const b = builder();
   // What a save keeps for it, which some settings compare against (D8d).
@@ -31,6 +35,15 @@
   const at = $derived(levelOf(draft.schema, list));
   const top = $derived(draft.schema.kind !== "block" && at === "");
   const caller = $derived(takesCaller(draft.schema, field, top));
+  const link = $derived(field.type === "relationship" || field.type === "upload");
+  // A virtual's choices are the field's it reads (D8c).
+  const choices = $derived((field.type === "select" || field.type === "radio") && typeof field.virtual !== "string");
+  // Value from linked content, while there's a link here to read through.
+  const virtual = $derived(
+    offersVirtual(field, inRows(draft.schema, list)) &&
+      (typeof field.virtual === "string" || virtualLinks(draft.schema, worldWith(b.world, draft.schema), field).some((l) => l.readable.length)),
+  );
+  const access = $derived(Object.keys((field.access ?? {}) as object).length > 0);
   const sections = $derived(
     [
       hasBasics(field) && { id: "basics", title: t("builder.settings.basics") },
@@ -38,7 +51,7 @@
       (takesDefault(field) || caller) && { id: "default", title: t("builder.settings.default") },
       { id: "display", title: t("builder.settings.display") },
       // Default value shows a creator field's rules, so they aren't shown twice.
-      hasAdvanced(field) && !(caller && field.default === CALLER) && { id: "advanced", title: t("builder.settings.advanced") },
+      (virtual || (access && !(caller && field.default === CALLER))) && { id: "advanced", title: t("builder.settings.advanced") },
     ].filter((s) => !!s),
   );
 </script>
@@ -49,14 +62,27 @@
     <div class="controls">
       {#if s.id === "basics"}
         <Basics {draft} {field} />
+        {#if choices}
+          <!-- A select retyped to radio (or back) keeps its stored values. -->
+          <Choices
+            options={field.options}
+            stored={stored?.options}
+            errorId={errorsId && b.rulesOf(field).includes("options") ? errorsId : undefined}
+            onchange={(o) => draft.set(field, "options", o)}
+          />
+        {/if}
+        {#if link}<LinkOptions {draft} {field} {stored} part="main" />{/if}
+        {#if field.type === "join"}<JoinOptions {draft} {field} part="main" />{/if}
       {:else if s.id === "rules"}
+        {#if link}<LinkOptions {draft} {field} {stored} part="rules" />{/if}
+        {#if field.type === "join"}<JoinOptions {draft} {field} part="rules" />{/if}
         <Rules {draft} {field} {top} {stored} />
       {:else if s.id === "default"}
         <DefaultValue {draft} {field} {stored} {caller} heading="{uid}-{s.id}" />
       {:else if s.id === "display"}
         <Display {draft} {field} {top} {at} {stored} />
       {:else}
-        <Advanced {field} />
+        <Advanced {draft} {field} {virtual} />
       {/if}
     </div>
   </div>

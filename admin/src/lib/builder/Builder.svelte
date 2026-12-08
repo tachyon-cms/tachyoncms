@@ -80,6 +80,12 @@
     for (const { field, message } of checks) if (field) out.set(field, [...(out.get(field) ?? []), message]);
     return out;
   });
+  const rules = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- rebuilt whole by the $derived
+    const out = new Map<Field, string[]>();
+    for (const { field, rule } of checks) if (field) out.set(field, [...(out.get(field) ?? []), rule]);
+    return out;
+  });
   const summary = $derived(
     checks.map(({ field, message }) => (field ? { label: nameOf(field), message, target: `row-${keyOf(field)}` } : { label: "", message })),
   );
@@ -117,6 +123,7 @@
       return name;
     },
     errorsOf: (f) => errors.get(f) ?? none,
+    rulesOf: (f) => rules.get(f) ?? none,
     isKept: (f) => kept.has(f),
     renamedFrom(f) {
       const id = draft?.identityOf(f);

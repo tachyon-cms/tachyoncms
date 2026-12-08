@@ -9,6 +9,8 @@ export type BuilderContext = {
   readonly name: string;
   /** The client checks' messages for a row (D14). */
   errorsOf(f: Field): string[];
+  /** The ids of the rules those messages are for, so a control finds its own. */
+  rulesOf(f: Field): string[];
   /** Whether `f` is a stored field where it stands (D3): not new, not moved to another level. */
   isKept(f: Field): boolean;
   /** The stored name a saved field had, when it's been renamed (D13). */

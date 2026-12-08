@@ -54,7 +54,12 @@
     const rest: Field = { ...field };
     for (const k of ["required", "admin", "default", "unique", "filterable", "access"]) delete rest[k];
     const placeholder = (field.admin as Record<string, unknown> | undefined)?.placeholder;
-    const options = radio ? [{ value: "", label: t("fields.select.none") }, ...((field.options ?? []) as unknown[])] : field.options;
+    // Choices sharing a value (flagged on the row until fixed) show once: the editor keys by
+    // value. A radio's None is the empty value.
+    const all = (field.options ?? []) as unknown[];
+    const values = all.map((o) => (typeof o === "object" && o !== null ? (o as { value: unknown }).value : o));
+    const own = all.filter((_, i) => values.indexOf(values[i]) === i && !(radio && values[i] === ""));
+    const options = radio ? [{ value: "", label: t("fields.select.none") }, ...own] : field.options && own;
     return { ...rest, ...(options ? { options } : {}), ...(placeholder ? { admin: { placeholder } } : {}) };
   });
   const Editor = $derived(editorFor(shown));
