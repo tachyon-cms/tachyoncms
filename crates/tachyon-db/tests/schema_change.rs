@@ -1265,3 +1265,218 @@ async fn a_filter_follows_its_targets_renames_in_the_same_change(pool: PgPool) {
     ));
     apply_all(&pool, &saves, true).await.unwrap();
 }
+
+/// A collection `slug` with `fields`, holding one published document per value of `docs`.
+async fn holding(pool: &PgPool, slug: &str, fields: Value, docs: &[Value]) {
+    let id = collections::create(pool, &schema(json!({"slug": slug, "fields": fields})))
+        .await
+        .unwrap()
+        .id;
+    for d in docs {
+        documents::insert(
+            pool,
+            id,
+            1,
+            None,
+            &Prepared::plain(d.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_documents_with_a_value_at_a_removed_field(pool: PgPool) {
+    let docs = [
+        json!({"title": "a", "subtitle": "s"}),
+        json!({"title": "b", "subtitle": "t"}),
+        json!({"title": "c", "subtitle": "u"}),
+        json!({"title": "d", "subtitle": ""}),
+        json!({"title": "e"}),
+    ];
+    let fields = json!([{"name": "title", "type": "text"}, {"name": "subtitle", "type": "text"}]);
+    holding(&pool, "posts", fields, &docs).await;
+    let new = posts(json!([{"name": "title", "type": "text"}]));
+    let p = preview(&pool, "posts", &new, &Renames::new())
+        .await
+        .unwrap();
+    assert_eq!(p.holding["subtitle"], 3);
+    assert_eq!(serde_json::to_value(&p).unwrap()["holding"]["subtitle"], 3);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_nested_path(pool: PgPool) {
+    let seo = |fields: Value| json!([{"name": "seo", "type": "group", "fields": fields}]);
+    let docs = [
+        json!({"seo": {"title": "a", "note": "n"}}),
+        json!({"seo": {"title": "b"}}),
+        json!({"seo": {"note": "n"}}),
+    ];
+    let both = seo(json!([{"name": "title", "type": "text"}, {"name": "note", "type": "text"}]));
+    holding(&pool, "posts", both, &docs).await;
+    let new = posts(seo(json!([{"name": "note", "type": "text"}])));
+    let p = preview(&pool, "posts", &new, &Renames::new())
+        .await
+        .unwrap();
+    assert_eq!(p.holding["seo.title"], 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_an_array_childs_documents_once(pool: PgPool) {
+    let items = |fields: Value| json!([{"name": "items", "type": "array", "fields": fields}]);
+    let docs = [
+        json!({"items": [{"label": "a", "n": 1}, {"label": "b"}]}),
+        json!({"items": [{"label": "c"}]}),
+        json!({"items": [{"n": 2}]}),
+    ];
+    let both = items(json!([{"name": "label", "type": "text"}, {"name": "n", "type": "number"}]));
+    holding(&pool, "posts", both, &docs).await;
+    let new = posts(items(json!([{"name": "n", "type": "number"}])));
+    let p = preview(&pool, "posts", &new, &Renames::new())
+        .await
+        .unwrap();
+    assert_eq!(p.holding["items.label"], 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_removed_block_type(pool: PgPool) {
+    let hero = json!({"slug": "hero", "fields": [{"name": "heading", "type": "text"}]});
+    let text = json!({"slug": "text", "fields": [{"name": "body", "type": "text"}]});
+    let layout = |blocks: Value| json!([{"name": "layout", "type": "blocks", "blocks": blocks}]);
+    let docs = [
+        json!({"layout": [{"blockType": "hero", "heading": "h"}, {"blockType": "text", "body": "b"}]}),
+        json!({"layout": [{"blockType": "text", "body": "b"}]}),
+        json!({"layout": [{"blockType": "hero"}, {"blockType": "hero", "heading": "h"}]}),
+    ];
+    holding(&pool, "posts", layout(json!([hero, text.clone()])), &docs).await;
+    let new = posts(layout(json!([text])));
+    let p = preview(&pool, "posts", &new, &Renames::new())
+        .await
+        .unwrap();
+    assert_eq!(p.holding["layout.hero"], 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_only_values_that_dont_fit_a_new_type(pool: PgPool) {
+    // Two of five values fit a number field, three don't.
+    let docs = [
+        json!({"rating": 3}),
+        json!({"rating": 7}),
+        json!({"rating": "three"}),
+        json!({"rating": "x"}),
+        json!({"rating": "high"}),
+        json!({}),
+    ];
+    holding(
+        &pool,
+        "posts",
+        json!([{"name": "rating", "type": "text"}]),
+        &docs,
+    )
+    .await;
+    let new = posts(json!([{"name": "rating", "type": "number"}]));
+    let p = preview(&pool, "posts", &new, &Renames::new())
+        .await
+        .unwrap();
+    assert_eq!(p.holding["rating"], 3);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_has_many_switch(pool: PgPool) {
+    let docs = [
+        json!({"tags": "a"}),
+        json!({"tags": "b"}),
+        json!({"tags": ""}),
+        json!({}),
+    ];
+    holding(
+        &pool,
+        "posts",
+        json!([{"name": "tags", "type": "text"}]),
+        &docs,
+    )
+    .await;
+    // Renamed as well: the change names the new path, the documents the old one.
+    let new = posts(json!([{"name": "labels", "type": "text", "hasMany": true}]));
+    let renames: Renames = [("tags".to_owned(), "labels".to_owned())].into();
+    let p = preview(&pool, "posts", &new, &renames).await.unwrap();
+    assert_eq!(p.holding["labels"], 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_links_a_retarget_clears(pool: PgPool) {
+    let s = seed(&pool).await;
+    collections::create(
+        &pool,
+        &schema(json!({"slug": "tags", "fields": [{"name": "name", "type": "text"}]})),
+    )
+    .await
+    .unwrap();
+    let editor = json!({"name": "editor", "type": "relationship", "relationTo": "authors"});
+    let mut old = collections::get_by_slug(&pool, "posts")
+        .await
+        .unwrap()
+        .schema
+        .0;
+    old.fields
+        .push(serde_json::from_value(editor.clone()).unwrap());
+    apply(&pool, "posts", &old, &Renames::new(), false)
+        .await
+        .unwrap();
+    let ann = s.ann.to_string();
+    for d in [
+        json!({"editor": ann}),
+        json!({"author": ann, "editor": ann}),
+    ] {
+        documents::insert(
+            &pool,
+            s.posts,
+            2,
+            None,
+            &Prepared::plain(d.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    }
+    let new = posts(json!([
+        {"name": "title", "type": "text"},
+        {"name": "author", "type": "relationship", "relationTo": "tags"},
+        {"name": "summary", "type": "textarea"},
+        {"name": "editor", "type": "relationship", "relationTo": ["tags", "posts"]}
+    ]));
+    let p = preview(&pool, "posts", &new, &Renames::new())
+        .await
+        .unwrap();
+    assert_eq!((p.holding["author"], p.holding["editor"]), (2, 2));
+    assert_eq!(p.cleared, 3);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_is_per_reaching_schema_for_a_shared_block(pool: PgPool) {
+    let cta = |fields: Value| schema(json!({"slug": "cta", "kind": "block", "fields": fields}));
+    let text = json!([{"name": "text", "type": "text"}, {"name": "u", "type": "text"}]);
+    tachyon_db::schema_change::create(&pool, &cta(text))
+        .await
+        .unwrap();
+    let layout = json!([{"name": "layout", "type": "blocks", "blocks": [{"blockRef": "cta"}]}]);
+    let row = |text: &str| json!({"layout": [{"blockType": "cta", "text": text}]});
+    holding(
+        &pool,
+        "pages",
+        layout.clone(),
+        &[row("a"), row("b"), row("")],
+    )
+    .await;
+    holding(&pool, "landing", layout, &[row("c")]).await;
+    let p = preview(
+        &pool,
+        "cta",
+        &cta(json!([{"name": "u", "type": "text"}])),
+        &Renames::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p.collections["pages"].holding["layout.cta.text"], 2);
+    assert_eq!(p.collections["landing"].holding["layout.cta.text"], 1);
+    assert!(p.holding.is_empty(), "{:?}", p.holding);
+}

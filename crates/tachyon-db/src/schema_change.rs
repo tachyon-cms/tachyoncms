@@ -18,7 +18,8 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 use tachyon_core::access::check_rules;
 use tachyon_core::diff::{
-    Change, LinkChange, Renames, SchemaDiff, diff, filter_before_renames, migrate_document, relink,
+    Change, LinkChange, Renames, SchemaDiff, diff, error_under, filter_before_renames, holds_value,
+    migrate_document, old_path, relink,
 };
 use tachyon_core::query::{Readable, check_status, parse_filter_with};
 use tachyon_core::validate::Mode;
@@ -53,6 +54,11 @@ pub struct Preview {
     pub needs_confirmation: bool,
     /// Live documents that lose a link because its collection is no longer allowed.
     pub cleared: i64,
+    /// For each change that can lose data, the live published documents it costs, keyed by
+    /// the path the change names: a removed field's or block type's documents holding a
+    /// value, a retyped field's holding one the new type refuses, a retargeted link's
+    /// holding a link the new targets refuse. A shared block's are under `collections`.
+    pub holding: BTreeMap<String, i64>,
     pub indexes: IndexChanges,
     /// Versions the change deletes: those past a lowered `maxVersions`, or every one when
     /// `versions` goes. A version a pending job holds is kept.
@@ -502,6 +508,7 @@ impl Preview {
             duplicates: Vec::new(),
             needs_confirmation: false,
             cleared: 0,
+            holding: BTreeMap::new(),
             indexes: IndexChanges::default(),
             pruned: 0,
             holding_files: 0,
@@ -513,6 +520,7 @@ impl Preview {
 
 /// A shared block's preview: its own change, and each schema it reaches. It loses data only
 /// through those, so only they can need confirmation.
+/// `holding` stays with each of them: the same block sits at a different path in each.
 fn summarize(own: &SchemaDiff, reached: Vec<(String, Preview)>) -> Preview {
     let mut duplicates: Vec<String> = reached
         .iter()
@@ -1316,6 +1324,30 @@ async fn scan(
     // Relationships whose targets changed: links are reshaped, and dropped where their
     // collection is no longer allowed.
     let links = &p.diff.links;
+    // What each change that can lose data counts (see `Preview::holding`). A retyped field
+    // is read where documents still store it, before renames.
+    let old_data = old.data();
+    let mut removed = Vec::new();
+    let mut retyped = Vec::new();
+    for c in &p.diff.changes {
+        let path = match c {
+            Change::Removed { path, .. } => {
+                removed.push(path.clone());
+                path
+            }
+            Change::TypeChanged { path, to, .. } => {
+                retyped.push((
+                    path.clone(),
+                    old_path(&part.renames, path),
+                    *to == "virtual",
+                ));
+                path
+            }
+            Change::Retargeted { path, .. } => path,
+            _ => continue,
+        };
+        p.holding.insert(path.clone(), 0);
+    }
     let mut seen: HashMap<&str, HashSet<String>> = HashMap::new();
     let mut duplicates = BTreeSet::new();
     // A change to any `filterOptions` rechecks every filtered link: one that no longer fits
@@ -1334,13 +1366,40 @@ async fn scan(
             let Some(published) = &row.data else {
                 continue;
             };
+            for path in &removed {
+                if holds_value(old_data, published, path) {
+                    *p.holding.entry(path.clone()).or_default() += 1;
+                }
+            }
             let mut migrated = migrate_document(data, &part.renames, published);
-            if relink(data, &mut migrated, links) {
+            // One link change at a time, as `relink` runs them, to count each one's.
+            let mut dropped = false;
+            for link in links {
+                if relink(data, &mut migrated, std::slice::from_ref(link)) {
+                    dropped = true;
+                    if let Some(n) = p.holding.get_mut(&link.path) {
+                        *n += 1;
+                    }
+                }
+            }
+            if dropped {
                 p.cleared += 1;
             }
             let errors = validate_document(data, &Value::Object(Map::new()), Some(&migrated))
                 .err()
                 .unwrap_or_default();
+            // A stored value turned virtual goes whatever it is; any other, when it no
+            // longer validates. Nothing stored, nothing lost.
+            for (path, stored, gone) in &retyped {
+                let refused = || {
+                    errors
+                        .iter()
+                        .any(|e| error_under(data, &migrated, &e.path, path))
+                };
+                if (*gone || refused()) && holds_value(old_data, published, stored) {
+                    *p.holding.entry(path.clone()).or_default() += 1;
+                }
+            }
             if refilter {
                 filtered.extend(
                     relations(data, &migrated)
