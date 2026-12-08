@@ -473,8 +473,13 @@ struct ChangeRequest {
     renames: Renames,
     #[serde(default)]
     confirm: bool,
-    /// The version the caller last read; a change to one that's moved on is refused.
-    #[serde(default, rename = "schemaVersion")]
+    /// The version the caller last read; a change to one that's moved on is refused. Left
+    /// out of a job's payload when absent, so a worker from before it can still read one.
+    #[serde(
+        default,
+        rename = "schemaVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
     schema_version: Option<i32>,
 }
 
@@ -558,6 +563,24 @@ fn changed_schema(req: &ChangeRequest) -> Result<CollectionSchema, ApiError> {
     Ok(schema)
 }
 
+/// Refuses a change sent against a version that's no longer stored, before any other check
+/// and before it can be queued. The change checks again under its lock, which is what
+/// counts; this only answers early, from the database rather than the cache.
+async fn check_version(state: &AppState, slug: &str, version: Option<i32>) -> Result<(), ApiError> {
+    let Some(version) = version else {
+        return Ok(());
+    };
+    match collections::get_by_slug(&state.pool, slug).await {
+        Ok(c) if c.schema_version != version => Err(DbError::Stale {
+            label: schema_change::label_of(&c.schema),
+        }
+        .into()),
+        // A missing schema is the change's to report.
+        Ok(_) | Err(DbError::NotFound) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn change_error(e: ChangeError) -> ApiError {
     match e {
         ChangeError::NotFound => ApiError::NotFound,
@@ -599,6 +622,7 @@ pub async fn preview(
 ) -> Result<Response, ApiError> {
     authorize(&principal, Action::Schemas, "")?;
     let (slug, req, schema) = change_request(path, body)?;
+    check_version(&state, &slug, req.schema_version).await?;
     let world = saved(&state, &schema, false)?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
@@ -629,6 +653,7 @@ pub async fn update(
 ) -> Result<Response, ApiError> {
     authorize(&principal, Action::Schemas, "")?;
     let (slug, req, schema) = change_request(path, body)?;
+    check_version(&state, &slug, req.schema_version).await?;
     let world = saved(&state, &schema, false)?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
@@ -1012,6 +1037,25 @@ mod tests {
 
     use super::*;
     use crate::schemas::Schemas;
+
+    /// A job's payload written by this server is read by an older worker mid-upgrade, whose
+    /// `ChangeRequest` refuses fields it doesn't know.
+    #[test]
+    fn a_change_without_a_version_is_queued_without_one() {
+        let req = ChangeRequest {
+            schema: json!({"slug": "posts"}),
+            renames: Renames::new(),
+            confirm: false,
+            schema_version: None,
+        };
+        let payload = serde_json::to_value(&req).unwrap();
+        assert!(payload.get("schemaVersion").is_none(), "{payload}");
+        let req = ChangeRequest {
+            schema_version: Some(3),
+            ..req
+        };
+        assert_eq!(serde_json::to_value(&req).unwrap()["schemaVersion"], 3);
+    }
 
     /// An Admin, `posts` with a title, and a queued rename of it to `headline`.
     async fn queued(pool: &PgPool) -> (AppState, Uuid) {

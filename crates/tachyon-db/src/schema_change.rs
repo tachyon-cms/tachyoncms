@@ -164,7 +164,8 @@ pub enum ChangeError {
     #[error("documents would share the file names {0:?}")]
     NameClashes(Vec<String>),
     /// The stored schema isn't at the version the caller last read: someone else changed
-    /// it since. `label` is its plural label, else its slug.
+    /// it since. `label` is its plural label, else its slug. Not under `Db`, whose errors a
+    /// job retries: a stale change stays stale.
     #[error("{label} changed since it was read")]
     Stale { label: String },
     #[error(transparent)]

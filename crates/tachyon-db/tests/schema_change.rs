@@ -1305,19 +1305,23 @@ async fn a_save_committed_while_one_waits_for_the_lock_makes_it_stale(pool: PgPo
             apply(&pool, "posts", &new, &Renames::new(), false, Some(1)).await
         }
     });
+    let mut seen = false;
     for _ in 0..200 {
         let blocked: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+               AND objid = 7311002
                AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
         if blocked > 0 {
+            seen = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(seen, "the save never waited for the lock");
     assert!(!waiting.is_finished(), "the save didn't wait for the lock");
     sqlx::query("UPDATE collections SET schema_version = schema_version + 1 WHERE slug = 'posts'")
         .execute(&mut *other)

@@ -250,3 +250,114 @@ async fn no_version_behaves_as_before(pool: PgPool) {
     let res = send(&app, "DELETE", "/api/admin/collections/cta", None).await;
     assert_eq!(res.status, 204, "{}", res.json);
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_stale_change_too_big_to_run_inline_is_refused_not_queued(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    create(
+        &app,
+        "/api/admin/collections",
+        posts(json!([text("title")])),
+    )
+    .await;
+    for i in 0..2 {
+        create(&app, "/api/posts", json!({"title": format!("P{i}")})).await;
+    }
+    let first = json!({"schema": posts(json!([text("title"), text("summary")]))});
+    assert_eq!(
+        call(&app, "PUT", "/api/admin/collections/posts", first)
+            .await
+            .status,
+        200
+    );
+    let queued = with(&pool, Some(1), 0).await;
+    let body = json!({"schema": posts(json!([text("title"), text("body")])), "schemaVersion": 1});
+    for uri in [
+        "/api/admin/collections/posts",
+        "/api/admin/collections/posts/preview",
+    ] {
+        let method = if uri.ends_with("preview") {
+            "POST"
+        } else {
+            "PUT"
+        };
+        let res = call(&queued, method, uri, body.clone()).await;
+        assert_stale(&res, STALE);
+    }
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind LIKE 'schema_%'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_version_read_before_a_delete_is_stale_after_a_recreate(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let cta = |fields: Value| json!({"slug": "cta", "kind": "block", "fields": fields});
+    create(&app, "/api/admin/collections", cta(json!([text("label")]))).await;
+    let old = version(&app, "cta").await;
+    let res = send(&app, "DELETE", "/api/admin/collections/cta", None).await;
+    assert_eq!(res.status, 204, "{}", res.json);
+    create(&app, "/api/admin/collections", cta(json!([text("label")]))).await;
+
+    let body = json!({"schema": cta(json!([text("label"), text("href")])), "schemaVersion": old});
+    let res = call(&app, "PUT", "/api/admin/collections/cta", body).await;
+    assert_stale(
+        &res,
+        "cta changed since you opened it. Reload it and try again.",
+    );
+    let uri = format!("/api/admin/collections/cta?schemaVersion={old}");
+    assert_stale(
+        &send(&app, "DELETE", &uri, None).await,
+        "cta changed since you opened it. Reload it and try again.",
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_delete_with_an_empty_version_is_a_bad_request(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    create(
+        &app,
+        "/api/admin/collections",
+        json!({"slug": "cta", "kind": "block", "fields": [text("label")]}),
+    )
+    .await;
+    let res = send(
+        &app,
+        "DELETE",
+        "/api/admin/collections/cta?schemaVersion=",
+        None,
+    )
+    .await;
+    assert_problem(&res, 400);
+    assert_eq!(version(&app, "cta").await, 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn deleting_a_collection_says_why_before_its_version(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    create(
+        &app,
+        "/api/admin/collections",
+        posts(json!([text("title")])),
+    )
+    .await;
+    let res = send(
+        &app,
+        "DELETE",
+        "/api/admin/collections/posts?schemaVersion=9",
+        None,
+    )
+    .await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], Value::Null, "{}", res.json);
+    assert!(
+        res.json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("isn't a shared block"),
+        "{}",
+        res.json
+    );
+}

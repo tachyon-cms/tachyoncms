@@ -140,15 +140,15 @@ pub async fn delete_block(pool: &PgPool, slug: &str, version: Option<i32>) -> Re
         .find(|r| r.schema.slug == slug)
         .map(|r| (&r.schema.0, r.schema_version))
         .ok_or(DbError::NotFound)?;
-    if version.is_some_and(|v| v != stored) {
-        return Err(DbError::Stale {
-            label: crate::schema_change::label_of(block),
-        });
-    }
     if block.kind != CollectionKind::Block {
         return Err(DbError::Refused(format!(
             "`{slug}` isn't a shared block; collections and globals can't be deleted yet"
         )));
+    }
+    if version.is_some_and(|v| v != stored) {
+        return Err(DbError::Stale {
+            label: crate::schema_change::label_of(block),
+        });
     }
     if let Some(user) = rows
         .iter()
