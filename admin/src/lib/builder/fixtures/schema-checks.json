@@ -1,5 +1,5 @@
 {
-  "_note": "Every rule in checks.ts has a refused and an accepted case. A rule added to the server needs one here; review catches a missing one, not CI.",
+  "_note": "Every rule in checks.ts has a refused and an accepted case. A rule added to the server needs one here; review catches a missing one, not CI. A refused case gives the server's own message in expected.message, which the server's test compares; an others entry whose slug is already made is sent as a change.",
   "cases": [
     {
       "name": "slug: capitals aren't allowed",
@@ -1267,7 +1267,7 @@
       }
     },
     {
-      "name": "linkTarget: one listed twice",
+      "name": "linkTargetTwice: one listed twice",
       "schema": {
         "slug": "posts",
         "fields": [
@@ -1285,6 +1285,34 @@
         "path": "fields.0",
         "message": "field `rel`: relationTo lists `posts` twice"
       }
+    },
+    {
+      "name": "linkTargetTwice: two targets",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": [
+              "posts",
+              "authors"
+            ]
+          }
+        ]
+      },
+      "expected": null
     },
     {
       "name": "linkTarget: its own collection",
@@ -3515,6 +3543,1043 @@
             "blocks": [
               {
                 "blockRef": "hero"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "richText: upload without the upload tool",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "media"
+            ],
+            "upload": {
+              "collections": {
+                "media": {
+                  "fields": []
+                }
+              }
+            },
+            "features": [
+              "bold",
+              "link"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `body`: upload needs `upload` in features, or no features list"
+      }
+    },
+    {
+      "name": "richText: a link target that isn't a slug",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "Bad"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `body`: relationTo `Bad` isn't a valid collection slug"
+      }
+    },
+    {
+      "name": "uploadNodes: no collections",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "media"
+            ],
+            "upload": {
+              "collections": {}
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `body`: upload.collections needs at least one collection"
+      }
+    },
+    {
+      "name": "uploadNodes: a collection relationTo doesn't list",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "media"
+            ],
+            "upload": {
+              "collections": {
+                "docs": {
+                  "fields": []
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `body`: upload.collections names `docs`, which relationTo doesn't list"
+      }
+    },
+    {
+      "name": "uploadNodes: a caption on media",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "media"
+            ],
+            "upload": {
+              "collections": {
+                "media": {
+                  "fields": [
+                    {
+                      "name": "caption",
+                      "type": "text"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "fieldName: a bad name in an upload node",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "body",
+            "type": "richText",
+            "relationTo": [
+              "media"
+            ],
+            "upload": {
+              "collections": {
+                "media": {
+                  "fields": [
+                    {
+                      "name": "1x",
+                      "type": "text"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.upload.collections.media.fields.0",
+        "message": "field name `1x` must start with a letter and use only letters, digits and underscores (64 at most)"
+      }
+    },
+    {
+      "name": "join: a collection that isn't a slug",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "kids",
+            "type": "join",
+            "collection": "Bad",
+            "on": "parent"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2",
+        "message": "field `kids`: collection `Bad` isn't a valid collection slug"
+      }
+    },
+    {
+      "name": "join: an on that isn't a path",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "kids",
+            "type": "join",
+            "collection": "cats",
+            "on": "a b"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2",
+        "message": "field `kids`: on `a b` must be a field path like category or links.target"
+      }
+    },
+    {
+      "name": "virtual: inside a list",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "items",
+            "type": "array",
+            "fields": [
+              {
+                "name": "pt",
+                "type": "text",
+                "virtual": "parent.title"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2.fields.0",
+        "message": "field `pt`: virtual fields can't be inside a list yet"
+      }
+    },
+    {
+      "name": "virtual: a slug field",
+      "schema": {
+        "slug": "cats",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "cats"
+          },
+          {
+            "name": "s",
+            "type": "slug",
+            "virtual": "parent.title"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2",
+        "message": "field `s`: slug fields can't be virtual; a slug is stored so it can stay unique"
+      }
+    },
+    {
+      "name": "layout: a row with a label",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "type": "row",
+            "label": "R",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `fields.0`: row fields don't take a label"
+      }
+    },
+    {
+      "name": "layout: tabs with a label",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "type": "tabs",
+            "label": "T",
+            "tabs": [
+              {
+                "label": "A",
+                "fields": [
+                  {
+                    "name": "title",
+                    "type": "text"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `fields.0`: tabs fields don't take a label"
+      }
+    },
+    {
+      "name": "nesting: a block naming itself",
+      "schema": {
+        "slug": "loopy",
+        "kind": "block",
+        "fields": [
+          {
+            "name": "layout",
+            "type": "blocks",
+            "blocks": [
+              {
+                "blockRef": "loopy"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0.blocks.0",
+        "message": "field `layout`: shared blocks can't name each other in a loop: loopy → loopy"
+      }
+    },
+    {
+      "name": "imageSizes: a width of 0",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "imageSizes": [
+            {
+              "name": "thumb",
+              "width": 0
+            }
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.imageSizes.0.width",
+        "message": "upload.imageSizes.0.width: must be at least 1"
+      }
+    },
+    {
+      "name": "folders: the folder field retyped",
+      "schema": {
+        "slug": "posts",
+        "folders": true,
+        "fields": [
+          {
+            "name": "folder",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `folder`: is built in to collections with folders as a relationship to folders; it can take a label, admin options and access rules, not another type"
+      }
+    },
+    {
+      "name": "users: access rules",
+      "via": "put",
+      "schema": {
+        "slug": "users",
+        "access": {
+          "read": true
+        },
+        "fields": [
+          {
+            "name": "name",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "access",
+        "message": "access: rules on users aren't enforced yet, so they can't be saved; rules on its fields are"
+      }
+    },
+    {
+      "name": "users: versions",
+      "via": "put",
+      "schema": {
+        "slug": "users",
+        "versions": true,
+        "fields": [
+          {
+            "name": "name",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "versions",
+        "message": "versions: accounts change through their own routes, so users can't have versions or drafts"
+      }
+    },
+    {
+      "name": "blockOptions: access rules",
+      "schema": {
+        "slug": "hero",
+        "kind": "block",
+        "access": {
+          "read": true
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "access",
+        "message": "access: a shared block has no documents, so it takes no access rules; put rules on its fields"
+      }
+    },
+    {
+      "name": "blockOptions: defaultPopulate",
+      "schema": {
+        "slug": "hero",
+        "kind": "block",
+        "defaultPopulate": {
+          "title": true
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "defaultPopulate",
+        "message": "defaultPopulate: a shared block is never populated, so it can't have one"
+      }
+    },
+    {
+      "name": "uploadKind: users can't hold files",
+      "via": "put",
+      "schema": {
+        "slug": "users",
+        "upload": true,
+        "fields": [
+          {
+            "name": "name",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload",
+        "message": "upload: users can't hold files; make an upload collection and link to it"
+      }
+    },
+    {
+      "name": "uploadKind: a block can't hold files",
+      "schema": {
+        "slug": "hero",
+        "kind": "block",
+        "upload": true,
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload",
+        "message": "upload: a shared block has no documents to hold files"
+      }
+    },
+    {
+      "name": "compoundIndex: a computed field",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "filenameCompoundIndex": [
+            "url"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.filenameCompoundIndex.0",
+        "message": "upload.filenameCompoundIndex.0: `url` must name a stored top-level field"
+      }
+    },
+    {
+      "name": "compoundIndex: a virtual field",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "filenameCompoundIndex": [
+            "relTitle"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": "media"
+          },
+          {
+            "name": "relTitle",
+            "type": "text",
+            "virtual": "rel.title"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.filenameCompoundIndex.0",
+        "message": "upload.filenameCompoundIndex.0: `relTitle` must name a stored top-level field"
+      }
+    },
+    {
+      "name": "compoundIndex: a join field",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "filenameCompoundIndex": [
+            "kids"
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "parent",
+            "type": "relationship",
+            "relationTo": "media"
+          },
+          {
+            "name": "kids",
+            "type": "join",
+            "collection": "media",
+            "on": "parent"
+          }
+        ]
+      },
+      "expected": {
+        "path": "upload.filenameCompoundIndex.0",
+        "message": "upload.filenameCompoundIndex.0: `kids` must name a stored top-level field"
+      }
+    },
+    {
+      "name": "virtualTarget: a field inside a list",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "items",
+              "type": "array",
+              "fields": [
+                {
+                  "name": "name",
+                  "type": "text"
+                }
+              ]
+            },
+            {
+              "name": "parent",
+              "type": "relationship",
+              "relationTo": "authors"
+            },
+            {
+              "name": "parentTitle",
+              "type": "text",
+              "virtual": "parent.title"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "author",
+            "type": "relationship",
+            "relationTo": "authors"
+          },
+          {
+            "name": "n",
+            "type": "text",
+            "virtual": "author.items.name"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1.virtual",
+        "message": "field `n`: authors.items.name is inside a list, so it can't be read"
+      }
+    },
+    {
+      "name": "virtualTarget: a virtual field",
+      "others": [
+        {
+          "slug": "authors",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "items",
+              "type": "array",
+              "fields": [
+                {
+                  "name": "name",
+                  "type": "text"
+                }
+              ]
+            },
+            {
+              "name": "parent",
+              "type": "relationship",
+              "relationTo": "authors"
+            },
+            {
+              "name": "parentTitle",
+              "type": "text",
+              "virtual": "parent.title"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "author",
+            "type": "relationship",
+            "relationTo": "authors"
+          },
+          {
+            "name": "n",
+            "type": "text",
+            "virtual": "author.parentTitle"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1.virtual",
+        "message": "field `n`: authors.parentTitle is itself virtual; read the field it reads"
+      }
+    },
+    {
+      "name": "statusReferrers: drafts off while a join filters on status",
+      "via": "put",
+      "others": [
+        {
+          "slug": "feed",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "posts",
+          "versions": {
+            "drafts": true
+          },
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "feed",
+              "type": "relationship",
+              "relationTo": "feed"
+            }
+          ]
+        },
+        {
+          "slug": "feed",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            },
+            {
+              "name": "posts",
+              "type": "join",
+              "collection": "posts",
+              "on": "feed",
+              "where": {
+                "_status": {
+                  "equals": "published"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "feed",
+            "type": "relationship",
+            "relationTo": "feed"
+          }
+        ]
+      },
+      "expected": {
+        "path": "",
+        "code": "referenced",
+        "message": "posts can't turn drafts off while these filters use `_status` on it: feed.posts; change them first"
+      }
+    },
+    {
+      "name": "uploadReferrers: files off while a rich text upload node points here",
+      "via": "put",
+      "others": [
+        {
+          "slug": "media",
+          "upload": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "notes",
+          "fields": [
+            {
+              "name": "body",
+              "type": "richText",
+              "relationTo": [
+                "media"
+              ],
+              "upload": {
+                "collections": {
+                  "media": {
+                    "fields": []
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "media",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": {
+        "code": "referenced",
+        "message": "media can't stop holding files while these upload fields point at it: notes.body; change them first"
+      }
+    },
+    {
+      "name": "relationTarget: a change naming no such collection",
+      "via": "put",
+      "others": [
+        {
+          "slug": "posts",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": "nope"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1.relationTo",
+        "message": "relationTo `nope` doesn't match an existing collection"
+      }
+    },
+    {
+      "name": "options: the built-in folders list no collections yet",
+      "via": "put",
+      "builtin": true,
+      "others": [
+        {
+          "slug": "filed",
+          "folders": true,
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "folders",
+        "fields": [
+          {
+            "name": "name",
+            "type": "text",
+            "required": true
+          },
+          {
+            "name": "folder",
+            "type": "relationship",
+            "relationTo": "folders"
+          },
+          {
+            "name": "collections",
+            "type": "select",
+            "multiple": true,
+            "options": []
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "width: on a built-in upload field",
+      "schema": {
+        "slug": "media",
+        "upload": true,
+        "fields": [
+          {
+            "name": "filename",
+            "type": "text",
+            "admin": {
+              "width": "abc"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `filename`: admin.width must be a size like 50% or 240px"
+      }
+    },
+    {
+      "name": "minMax: a built-in upload field takes the built-in's lengths",
+      "schema": {
+        "slug": "media",
+        "upload": true,
+        "fields": [
+          {
+            "name": "filename",
+            "type": "text",
+            "minLength": 5,
+            "maxLength": 2
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "condition: on an image size's width",
+      "schema": {
+        "slug": "media",
+        "upload": {
+          "imageSizes": [
+            {
+              "name": "thumb",
+              "width": 100
+            }
+          ]
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "note",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "sizes.thumb.width",
+                "exists": true
+              }
+            }
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "adminText: a zero-width no-break space isn't blank",
+      "schema": {
+        "slug": "posts",
+        "admin": {
+          "group": "﻿"
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "layout: a collapsible labelled with a zero-width no-break space",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "type": "collapsible",
+            "label": "﻿",
+            "fields": [
+              {
+                "name": "title",
+                "type": "text"
               }
             ]
           }

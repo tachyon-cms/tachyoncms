@@ -37,10 +37,12 @@ const SAY = {
   options: () => t("builder.check.options"),
   slugFrom: () => t("builder.check.slugFrom"),
   linkTarget: () => t("builder.check.linkTarget"),
+  linkTargetTwice: () => t("builder.check.linkTargetTwice"),
   maxDepth: () => t("builder.check.maxDepth"),
   blocksEmpty: () => t("builder.check.blocksEmpty"),
   blockSlug: () => t("builder.check.blockSlug"),
   richText: () => t("builder.check.richText"),
+  uploadNodes: () => t("builder.check.uploadNodes"),
   join: () => t("builder.check.join"),
   virtual: () => t("builder.check.virtual"),
   layout: () => t("builder.check.layout"),
@@ -80,6 +82,16 @@ const LISTS = ["array", "blocks", "richText"];
 
 /** A field the server adds: an upload's built-ins and the folder link. */
 type BuiltIn = Field & { computed?: boolean };
+/** What's known about one stored image: a size, or one of its formats (`image_entry`). */
+const imageEntry = (): BuiltIn[] => [
+  { name: "url", type: "text", computed: true },
+  { name: "width", type: "number" },
+  { name: "height", type: "number" },
+  { name: "mimeType", type: "text" },
+  { name: "filesize", type: "number" },
+  { name: "filename", type: "text" },
+];
+const group = (name: string, fields: Field[]): Field => ({ name, type: "group", fields });
 const UPLOAD_BUILT_INS: [string, string, boolean?][] = [
   ["filename", "text"],
   ["mimeType", "text"],
@@ -105,6 +117,12 @@ const isLink = (f: Field) => f.type === "relationship" || f.type === "upload";
 const targetsOf = (f: Field): string[] => (typeof f.relationTo === "string" ? [f.relationTo] : Array.isArray(f.relationTo) ? (f.relationTo as string[]) : []);
 const optionValue = (opt: unknown) => (typeof opt === "string" ? opt : o(opt).value);
 const set = (v: unknown) => v !== undefined && v !== null;
+// Rust's `char::is_whitespace`, which its `trim` uses: JavaScript's `\s` and `trim` also take
+// U+FEFF, which Rust keeps.
+const WS = "\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+const BLANK = new RegExp(`^[${WS}]*$`);
+const UNSAFE = new RegExp(`[${WS}\\u0000-\\u001f\\u007f-\\u009f\\\\]`);
+const blank = (v: unknown) => typeof v !== "string" || BLANK.test(v);
 /** An option given and not turned off: `false` reads as absent, as the server parses it. */
 const on = (v: unknown) => set(v) && v !== false;
 
@@ -158,12 +176,23 @@ function expand(fields: Field[], world: Schema[], chain: string[]): Field[] {
 function dataOf(s: Schema, fields: Field[]): BuiltIn[] {
   const data: BuiltIn[] = dataFields(fields);
   const u = uploadOf(s);
-  const add = (f: BuiltIn) => data.some((d) => d.name === f.name) || data.push(f);
-  if (u)
+  // A field of a built-in's name keeps its label, admin options and access, and takes the
+  // built-in's type and options, as the server's `merge_built_ins` does.
+  const add = (b: BuiltIn) => {
+    const i = data.findIndex((d) => d.name === b.name);
+    if (i < 0) return data.push({ ...b, builtin: true });
+    const { label, admin, access } = data[i];
+    data[i] = { ...b, ...(label === undefined ? {} : { label }), ...(admin === undefined ? {} : { admin }), ...(access === undefined ? {} : { access }) };
+  };
+  if (u) {
+    const sizes = (Array.isArray(u.imageSizes) ? (u.imageSizes as Obj[]) : []).map((size) =>
+      group(String(size.name ?? ""), [...imageEntry(), group("formats", [group("avif", imageEntry()), group("webp", imageEntry())])]),
+    );
     for (const [name, type, computed] of UPLOAD_BUILT_INS)
       if (u.focalPoint !== false || (name !== "focalX" && name !== "focalY"))
-        add({ name, type, ...(type === "group" ? { fields: [] } : {}), builtin: true, computed });
-  if (s.folders === true) add({ name: "folder", type: "relationship", relationTo: "folders", builtin: true });
+        add({ name, type, ...(name === "sizes" ? { fields: sizes } : {}), ...(computed ? { computed } : {}) });
+  }
+  if (s.folders === true) add({ name: "folder", type: "relationship", relationTo: "folders" });
   return data;
 }
 
@@ -409,7 +438,7 @@ class Checker {
       const text = admin[key];
       if (typeof text !== "string") continue;
       // eslint-disable-next-line no-control-regex
-      if (!text.trim() || /[\u0000-\u001f\u007f-\u009f]/.test(text) || [...text].length > max) return this.bad("adminText", `admin.${key}`);
+      if (blank(text) || /[\u0000-\u001f\u007f-\u009f]/.test(text) || [...text].length > max) return this.bad("adminText", `admin.${key}`);
     }
     this.checkAdminNames(admin, data);
     const p = o(admin.pagination);
@@ -472,7 +501,6 @@ class Checker {
     const inside = dataFields([f]).map((d) => join(prefix, d.name ?? ""));
     const admin = checkAdmin(f.admin, root, inside, within);
     if (admin) return this.bad(admin, here);
-    const blank = (l: unknown) => typeof l !== "string" || !l.trim();
     const wrong =
       !!f.name ||
       f.required === true ||
@@ -524,7 +552,8 @@ class Checker {
     if (isLink(f)) {
       if ((num(f.maxDepth) ?? 0) > 5) return bad("maxDepth");
       const targets = targetsOf(f);
-      if (!targets.length || targets.some((x, i) => !isIdentifier(x, false) || targets.indexOf(x) < i)) return bad("linkTarget");
+      if (!targets.length || targets.some((x) => !isIdentifier(x, false))) return bad("linkTarget");
+      if (targets.some((x, i) => targets.indexOf(x) < i)) return bad("linkTargetTwice");
     }
     if (f.type === "group") this.checkFields(locatedData(f.fields ?? [], `${loc}.fields`), "nested", root, path, inList, within);
     if (f.type === "array") this.checkFields(locatedData(f.fields ?? [], `${loc}.fields`), "nested", root, path, true, within);
@@ -579,9 +608,9 @@ class Checker {
     if (relationTo.some((x, i) => !isIdentifier(x, false) || relationTo.indexOf(x) < i)) return "richText";
     if (upload) {
       const nodes = uploadNodes(f);
-      if (!nodes.length) return "richText";
+      if (!nodes.length) return "uploadNodes";
       for (const [c, fields] of nodes) {
-        if (!relationTo.includes(c)) return "richText";
+        if (!relationTo.includes(c)) return "uploadNodes";
         this.checkFields(locatedData(fields, `${loc}.upload.collections.${c}.fields`), "nested", root, path, true, [...within, [path, `@${c}`]]);
       }
     }
@@ -729,8 +758,7 @@ function fillUrl(template: string, value: (name: string) => string): string | un
 }
 
 function safeHref(href: string): boolean {
-  // eslint-disable-next-line no-control-regex
-  if (/[\s\u0000-\u001f\u007f-\u009f\\]/.test(href)) return false;
+  if (UNSAFE.test(href)) return false;
   return ["http://", "https://", "mailto:", "tel:", "#"].some((p) => href.slice(0, p.length).toLowerCase() === p) || (href.startsWith("/") && !href.startsWith("//"));
 }
 
@@ -752,15 +780,23 @@ function namesStatus(group: unknown): boolean {
 const linksOf = (fields: Field[]) => located(fields, "fields", "").filter((l) => isLink(l.f) || l.f.type === "richText");
 const uploadTargets = (f: Field): string[] => (f.type === "upload" ? targetsOf(f) : f.type === "richText" ? uploadNodes(f).map(([c]) => c) : []);
 
-/** The server's checks for `schema`, as a create or a change would meet them, against the
- * other schemas in `world`: every error the admin can see, in the order the server checks,
- * so the first is the one the server would answer with. `builtin` is the system's own
- * `folders`. What needs the database or the roles (access rules, filters and `where`, a
- * default's value, duplicates, a taken slug) is left to the server's preview.
+/** The server's checks for `schema`, as a create (`new`) or a change would meet them,
+ * against the other schemas in `world`: every error the admin can see, in the order the
+ * server checks, so the first is the one the server would answer with. `builtin` is the
+ * system's own `folders`. What needs the database or the roles (access rules, filters and
+ * `where`, a default's value, duplicates, a taken slug) is left to the server's preview.
  *
- * shortcut: `$user.id` defaults, `defaultPopulate`, preview URLs and response headers aren't
- * mirrored; the builder doesn't edit them yet. Mirror them when it does. */
-export function checkSchema(schema: Schema, world: SchemaEntry[], opts: { builtin?: boolean } = {}): CheckError[] {
+ * shortcut: not mirrored, so only the server's preview refuses them:
+ * - `$user.id` defaults (none on a global or on users);
+ * - `defaultPopulate` and preview URL placeholders, which renaming or removing a field can
+ *   break even though the builder doesn't edit them;
+ * - response headers and the server's storage limits;
+ * - `check_folders_schema`, since folders stay out of the builder (R7);
+ * - other schemas a change breaks (`check_dependents`).
+ * Order differs where the server stops at the first error and this goes on: after a bad
+ * slug, a shared block's options, or an upload rule, the server checks nothing more, while
+ * the rest here still runs. Mirror these when the builder edits them. */
+export function checkSchema(schema: Schema, world: SchemaEntry[], opts: { new?: boolean; builtin?: boolean } = {}): CheckError[] {
   const others = world.map((e) => e.schema).filter((s) => s.slug !== schema.slug);
   // The schemas a link can reach: shared blocks never are.
   const own = (slug: string) => (slug === schema.slug ? schema : others.find((s) => s.slug === slug && s.kind !== "block"));
@@ -775,14 +811,17 @@ export function checkSchema(schema: Schema, world: SchemaEntry[], opts: { builti
   const data = c.data();
   const dataOfOther = (s: Schema) => dataOf(s, expand(s.fields, shared, []));
   const all = located(fields, "fields", "");
-  // Each link target is a collection. The folder link's target is the server's to make.
-  const targets = [...new Set(all.flatMap(({ f }) => (isLink(f) || f.type === "richText" ? targetsOf(f) : [])))].sort();
-  for (const target of targets) {
-    const found = own(target);
-    const ok = target === schema.slug ? kind(schema) !== "block" : !!found && kind(found) === "collection";
-    const l = all.find(({ f }) => (isLink(f) || f.type === "richText") && targetsOf(f).includes(target));
-    if (!ok && l) c.bad("relationTarget", l.shared ? l.loc : `${l.loc}.relationTo`);
-  }
+  const missingTargets = () => {
+    // Each link target is a collection. The folder link's target is the server's to make.
+    const targets = [...new Set(all.flatMap(({ f }) => (isLink(f) || f.type === "richText" ? targetsOf(f) : [])))].sort();
+    for (const target of targets) {
+      const found = own(target);
+      const ok = target === schema.slug ? kind(schema) !== "block" : !!found && kind(found) === "collection";
+      const l = all.find(({ f }) => (isLink(f) || f.type === "richText") && targetsOf(f).includes(target));
+      if (!ok && l) c.bad("relationTarget", l.shared ? l.loc : `${l.loc}.relationTo`);
+    }
+  };
+  if (opts.new) missingTargets();
   for (const v of virtualFields(data))
     for (const slug of targetsOf(v.link)) {
       const target = own(slug);
@@ -808,6 +847,8 @@ export function checkSchema(schema: Schema, world: SchemaEntry[], opts: { builti
       if (target && !uploadOf(target)) c.bad("uploadTarget", c.optionPlace(path, f.type === "upload" ? "relationTo" : "upload.collections"));
     }
   const linking = others.filter((s) => s.kind !== "block");
+  // A create has nothing pointing at it yet, and users can't be created.
+  if (opts.new) return c.out;
   if (!uploadOf(schema) && linking.some((s) => linksOf(expand(s.fields, shared, [])).some(({ f }) => uploadTargets(f).includes(schema.slug))))
     c.bad("uploadReferrers", "");
   const filtersStatus = (s: Schema) =>
@@ -815,6 +856,7 @@ export function checkSchema(schema: Schema, world: SchemaEntry[], opts: { builti
     linksOf(expand(s.fields, shared, [])).some(({ f }) => isLink(f) && targetsOf(f).includes(schema.slug) && namesStatus(f.filterOptions));
   if (!draftsOf(schema) && linking.some(filtersStatus)) c.bad("statusReferrers", "");
   if (schema.slug === "users") checkUsers(c, schema, data);
+  missingTargets();
   return c.out;
 }
 

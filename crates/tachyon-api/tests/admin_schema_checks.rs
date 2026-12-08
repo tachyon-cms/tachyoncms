@@ -13,8 +13,8 @@ use sqlx::PgPool;
 /// Rules about the slug itself: their cases keep the slug they were written with.
 const SLUG_RULES: &[&str] = &["slug", "reservedSlug"];
 
-/// `users` is built in, so it's never renamed.
-const USERS: &str = "users";
+/// Built in, so never renamed.
+const BUILT_IN: &[&str] = &["users", "folders"];
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn the_admins_check_fixtures_match_the_server(pool: PgPool) {
@@ -40,7 +40,7 @@ async fn the_admins_check_fixtures_match_the_server(pool: PgPool) {
             .iter()
             .chain([&case["schema"]])
             .map(|s| s["slug"].as_str().unwrap().to_owned())
-            .filter(|s| s != USERS)
+            .filter(|s| !BUILT_IN.contains(&s.as_str()))
             .collect();
         let renamed = |s: &Value| {
             let mut s = s.clone();
@@ -51,19 +51,41 @@ async fn the_admins_check_fixtures_match_the_server(pool: PgPool) {
             }
             s
         };
+        // An entry whose slug is already made is a change to it, so a later one can add
+        // what needs the others first, such as a join.
+        let mut made: Vec<String> = Vec::new();
+        let mut setup_failed = false;
         for other in &others {
-            let res = send(
-                &app,
-                "POST",
-                "/api/admin/collections",
-                Some(&renamed(other).to_string()),
-            )
-            .await;
-            assert_eq!(
-                res.status, 201,
-                "{name}: creating {}: {}",
-                other["slug"], res.json
-            );
+            let other = renamed(other);
+            let slug = other["slug"].as_str().unwrap().to_owned();
+            let res = match made.contains(&slug) {
+                true => {
+                    let uri = format!("/api/admin/collections/{slug}");
+                    let body = json!({"schema": other, "confirm": true});
+                    send(&app, "PUT", &uri, Some(&body.to_string())).await
+                }
+                false => {
+                    send(
+                        &app,
+                        "POST",
+                        "/api/admin/collections",
+                        Some(&other.to_string()),
+                    )
+                    .await
+                }
+            };
+            if !res.status.is_success() {
+                failures.push(format!(
+                    "{name}: making {slug}: {} {}",
+                    res.status, res.json
+                ));
+                setup_failed = true;
+                break;
+            }
+            made.push(slug);
+        }
+        if setup_failed {
+            continue;
         }
         let schema = renamed(&case["schema"]);
         let res = match case["via"].as_str() {
@@ -97,7 +119,10 @@ async fn the_admins_check_fixtures_match_the_server(pool: PgPool) {
         };
         let got = match status {
             422 => (
-                res.json["errors"][0]["path"].as_str().map(str::to_owned),
+                // An upload node's path names its collection, which carries the suffix too.
+                res.json["errors"][0]["path"]
+                    .as_str()
+                    .map(|_| unsuffixed(&res.json["errors"][0]["path"])),
                 unsuffixed(&res.json["errors"][0]["message"]),
             ),
             _ => (None, unsuffixed(&res.json["detail"])),
