@@ -4586,6 +4586,66 @@
         ]
       },
       "expected": null
+    },
+    {
+      "name": "linkTargetTwice: a repeat before a bad slug",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": [
+              "posts",
+              "posts",
+              "Bad"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.0",
+        "message": "field `rel`: relationTo lists `posts` twice"
+      }
+    },
+    {
+      "name": "joinTarget: a change naming no such collection and a bad join",
+      "via": "put",
+      "others": [
+        {
+          "slug": "posts",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "rel",
+            "type": "relationship",
+            "relationTo": "nope"
+          },
+          {
+            "name": "kids",
+            "type": "join",
+            "collection": "nope",
+            "on": "rel"
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.2.collection",
+        "message": "field `kids`: collection `nope` doesn't exist"
+      }
     }
   ]
 }

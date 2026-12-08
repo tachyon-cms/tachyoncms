@@ -552,8 +552,12 @@ class Checker {
     if (isLink(f)) {
       if ((num(f.maxDepth) ?? 0) > 5) return bad("maxDepth");
       const targets = targetsOf(f);
-      if (!targets.length || targets.some((x) => !isIdentifier(x, false))) return bad("linkTarget");
-      if (targets.some((x, i) => targets.indexOf(x) < i)) return bad("linkTargetTwice");
+      if (!targets.length) return bad("linkTarget");
+      // One walk, as the server's: whichever fault comes first decides.
+      for (const [i, x] of targets.entries()) {
+        if (!isIdentifier(x, false)) return bad("linkTarget");
+        if (targets.indexOf(x) < i) return bad("linkTargetTwice");
+      }
     }
     if (f.type === "group") this.checkFields(locatedData(f.fields ?? [], `${loc}.fields`), "nested", root, path, inList, within);
     if (f.type === "array") this.checkFields(locatedData(f.fields ?? [], `${loc}.fields`), "nested", root, path, true, within);
