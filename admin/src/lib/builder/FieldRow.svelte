@@ -205,17 +205,19 @@
           >
         </li>
         <li><button type="button" onclick={duplicate}>{t("builder.duplicate")}</button></li>
-        <li>
-          <button
-            type="button"
-            onclick={() => {
-              setMenu(false);
-              moving = true;
-            }}>{t("builder.moveTo")}</button
-          >
-        </li>
-        <!-- Users' name stays: setup and sign-in fill it (D9). -->
-        {#if !accountName(draft.schema, list, field)}<li><button type="button" class="danger" onclick={remove}>{t("builder.delete")}</button></li>{/if}
+        <!-- Users' name stays where it is: setup and sign-in fill it (D9). -->
+        {#if !accountName(draft.schema, list, field)}
+          <li>
+            <button
+              type="button"
+              onclick={() => {
+                setMenu(false);
+                moving = true;
+              }}>{t("builder.moveTo")}</button
+            >
+          </li>
+          <li><button type="button" class="danger" onclick={remove}>{t("builder.delete")}</button></li>
+        {/if}
       </ul>
     </div>
   </div>

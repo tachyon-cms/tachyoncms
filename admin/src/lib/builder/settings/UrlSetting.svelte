@@ -37,6 +37,7 @@
 <div class="sentence">
   <input
     bind:this={input}
+    id="setting-url"
     type="text"
     size="32"
     aria-label={label}
@@ -45,7 +46,7 @@
     aria-describedby={errors.length ? `${uid}-why` : undefined}
     oninput={(e) => write(e.currentTarget.value)}
   />
-  <label for="{uid}-insert">{t("richtext.tool.insert")}</label>
+  <label for="{uid}-insert">{t("builder.settings.insert")}</label>
   <select id="{uid}-insert" onchange={insert}>
     <option value=""></option>
     {#each fields as f (f.name)}<option value={f.name}>{fieldLabel(f)}</option>{/each}

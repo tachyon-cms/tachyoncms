@@ -25,30 +25,36 @@
   const write = (next: { drafts?: unknown; maxVersions?: number } | undefined) =>
     draft.set(s, "versions", next && { drafts: next.drafts ?? drafts, maxVersions: next.maxVersions ?? keep });
 
-  // What's typed, shown while it doesn't read or still matches what's stored; a value from
-  // elsewhere (an undo) replaces it.
-  let seconds = $state("");
-  let kept = $state("");
+  // What's typed, shown while it doesn't read, is empty, or still matches what's stored; a
+  // value from elsewhere (an undo) replaces it. Nothing typed yet: `null`.
+  let seconds = $state<string | null>(null);
+  let kept = $state<string | null>(null);
   const secondsText = $derived.by(() => {
-    const n = parseNumber(seconds);
-    return seconds && (n === null || Math.round(n * 1000) === interval) ? seconds : interval === undefined ? "" : String(interval / 1000);
+    const n = seconds === null ? null : parseNumber(seconds);
+    const typed = seconds !== null && (!seconds.trim() || n === null || Math.round(n * 1000) === interval);
+    return typed ? (seconds as string) : interval === undefined ? "" : String(interval / 1000);
   });
   const keptText = $derived.by(() => {
-    const n = count(kept);
-    return kept && (n === null || n === keep) ? kept : String(keep);
+    const n = kept === null ? null : count(kept);
+    return kept !== null && (n === null || n === undefined || n === keep) ? kept : String(keep);
   });
   const badSeconds = $derived(!!secondsText.trim() && parseNumber(secondsText) === null);
   const badKept = $derived(count(keptText) === null);
   const autosaveErrors = $derived(errorsAt("versions.drafts.autosave"));
   const draftErrors = $derived(errorsAt(null, "statusReferrers"));
-  // Each sentence either side of its control, and whole with a gap for the control's own name.
+  // Each sentence either side of its control. The checkbox is named by the whole sentence with
+  // the value in it, the control with a gap there: `aria-labelledby` over the parts crashes
+  // Firefox under axe.
   const autosave = $derived(t("builder.settings.autosave", { n: "\u0000" }).split("\u0000"));
   const versions = $derived(t("builder.settings.keepVersions", { n: "\u0000", singular }).split("\u0000"));
-  const autosaveGap = $derived(t("builder.settings.autosave", { n: "…" }));
-  const versionsGap = $derived(t("builder.settings.keepVersions", { n: "…", singular }));
+  const gap = t("builder.settings.gap");
+  const DRAFTS = "setting-versions.drafts";
+  const SECONDS = "setting-versions.drafts.autosave.interval";
+  const KEEP = "setting-versions.maxVersions";
 </script>
 
 <Check
+  id={DRAFTS}
   label={t("builder.settings.drafts")}
   checked={drafts !== false}
   describedby={draftErrors.length ? `${uid}-drafts` : undefined}
@@ -60,49 +66,50 @@
     <label
       ><input
         type="checkbox"
-        aria-label={t("builder.settings.autosave", { n: secondsText || "…" })}
+        aria-label={t("builder.settings.autosave", { n: secondsText || gap })}
         checked={interval !== undefined}
         onchange={(e) => write({ drafts: e.currentTarget.checked ? { autosave: { interval: 2000 } } : true })}
       />{autosave[0]}</label
     >
     <input
+      id={SECONDS}
       type="text"
       size="4"
       inputmode="decimal"
-      aria-label={autosaveGap}
+      aria-label={t("builder.settings.autosave", { n: gap })}
       disabled={interval === undefined}
       value={secondsText}
       aria-invalid={badSeconds || autosaveErrors.length ? "true" : undefined}
       aria-describedby={badSeconds || autosaveErrors.length ? `${uid}-seconds` : undefined}
       oninput={(e) => {
         seconds = e.currentTarget.value;
-        const n = parseNumber(seconds);
+        const n = seconds.trim() ? parseNumber(seconds) : null;
         if (n !== null) write({ drafts: { autosave: { interval: Math.round(n * 1000) } } });
       }}
     />
     <span>{autosave[1]}</span>
   </div>
   {#if badSeconds || autosaveErrors.length}
-    <p class="field-error" id="{uid}-seconds">
-      {badSeconds ? t("fields.error", { label: autosaveGap, message: t("check.number") }) : autosaveErrors.join(" ")}
-    </p>
+    <p class="field-error" id="{uid}-seconds">{badSeconds ? t("check.number") : autosaveErrors.join(" ")}</p>
   {/if}
 {/if}
 <div class="sentence">
   <label
     ><input
       type="checkbox"
-      aria-label={t("builder.settings.keepVersions", { n: keptText, singular })}
+      aria-label={t("builder.settings.keepVersions", { n: keptText || gap, singular })}
       checked={!!v}
       disabled={drafts !== false}
+      aria-describedby={drafts !== false ? DRAFTS : undefined}
       onchange={(e) => write(e.currentTarget.checked ? { drafts: false, maxVersions: 100 } : undefined)}
     />{versions[0]}</label
   >
   <input
+    id={KEEP}
     type="text"
     size="4"
     inputmode="numeric"
-    aria-label={versionsGap}
+    aria-label={t("builder.settings.keepVersions", { n: gap, singular })}
     disabled={!v}
     value={keptText}
     aria-invalid={badKept ? "true" : undefined}
@@ -110,9 +117,9 @@
     oninput={(e) => {
       kept = e.currentTarget.value;
       const n = count(kept);
-      if (n !== null) write({ maxVersions: n ?? 100 });
+      if (typeof n === "number") write({ maxVersions: n });
     }}
   />
   <span>{versions[1]}</span>
 </div>
-{#if badKept}<p class="field-error" id="{uid}-kept">{t("fields.error", { label: versionsGap, message: t("check.integer") })}</p>{/if}
+{#if badKept}<p class="field-error" id="{uid}-kept">{t("check.integer")}</p>{/if}

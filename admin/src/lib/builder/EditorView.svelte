@@ -28,7 +28,8 @@
     baseline,
     selected,
     onselect,
-  }: { draft: Draft; world: SchemaEntry[]; baseline: SchemaEntry | null; selected: Field | null; onselect: (f: Field) => void } = $props();
+    hidden = false,
+  }: { draft: Draft; world: SchemaEntry[]; baseline: SchemaEntry | null; selected: Field | null; onselect: (f: Field) => void; hidden?: boolean } = $props();
 
   type Obj = Record<string, unknown>;
   const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -226,7 +227,8 @@
   </div>
 {/snippet}
 
-<section aria-label={t("builder.view.label", { name })} class="view" bind:this={view}>
+<!-- Hidden, not gone, on the Settings tab: what's typed in the sample stays. -->
+<section aria-label={t("builder.view.label", { name })} class="view" {hidden} bind:this={view}>
   {#if shown && form}
     <!-- Says which pane this is where it sits beside or under the list. -->
     <p class="hint" aria-hidden="true">{t("builder.tab.view")}</p>

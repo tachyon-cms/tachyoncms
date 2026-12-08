@@ -2,7 +2,7 @@
   import "#lib/builder/text.ts";
   import { t } from "#lib/i18n/t.ts";
   import { builderHref } from "#lib/nav.ts";
-  import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
+  import { fieldLabel, humanise, labelOf } from "#lib/schema/labels.ts";
   import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
   import type { Draft } from "../draft.svelte.ts";
 
@@ -13,8 +13,10 @@
   let { draft, world, readOnly = false }: { draft: Draft; world: SchemaEntry[]; readOnly?: boolean } = $props();
   const uid = $props.id();
   const s = $derived(draft.schema);
-  // Users' built-in names are shown as the admin calls them.
-  const labels = $derived((readOnly ? labelOf(s) : (s.labels ?? {})) as Labels);
+  // Users' built-in names, each falling back to the slug as words, never to the other one.
+  const labels = $derived(
+    (readOnly ? { singular: s.labels?.singular || humanise(s.slug), plural: s.labels?.plural || humanise(s.slug) } : (s.labels ?? {})) as Labels,
+  );
   const half = $derived(s.labels && !readOnly ? (!labels.singular ? "singular" : !labels.plural ? "plural" : undefined) : undefined);
 
   function relabel(key: "singular" | "plural", text: string) {
@@ -78,6 +80,6 @@
 {#if usedIn.length}
   <p class="hint">
     <span>{t("builder.settings.usedIn")}</span>
-    {#each usedIn as u, i (u.key)}{#if i}, {/if}<a href={builderHref(u.slug, { tab: "fields" })}>{t("builder.settings.usedAt", { type: u.name, field: u.field })}</a>{/each}
+    {#each usedIn as u, i (u.key)}{#if i}{t("builder.settings.listSep")}{/if}<a href={builderHref(u.slug, { tab: "fields" })}>{t("builder.settings.usedAt", { type: u.name, field: u.field })}</a>{/each}
   </p>
 {/if}

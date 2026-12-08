@@ -21,6 +21,7 @@ const SAY = {
   publishedAt: () => t("builder.check.publishedAt"),
   blockOptions: () => t("builder.check.blockOptions"),
   autosave: () => t("builder.check.autosave"),
+  defaultPopulate: () => t("builder.check.defaultPopulate"),
   adminText: () => t("builder.check.adminText"),
   pagination: () => t("builder.check.pagination"),
   joinOnGlobal: () => t("builder.check.joinOnGlobal"),
@@ -371,6 +372,7 @@ class Checker {
       const j = joinFields(data)[0];
       if (j) this.bad("joinOnGlobal", this.place(j.path));
     }
+    if (isObj(s.defaultPopulate)) this.checkPopulate(s.defaultPopulate, data);
     if (typeof s.url === "string") this.checkUrl(s.url, data);
     if (isObj(s.admin)) this.checkCollectionAdmin(s.admin, data);
     const interval = num(o(o(o(s.versions).drafts).autosave).interval);
@@ -417,6 +419,24 @@ class Checker {
     const s = this.schema;
     if (kind(s) !== "collection" || s.slug === "folders") return this.bad("folders", "folders");
     if (dataFields(this.fields).some((f) => f.name === "folder" && (f.type !== "relationship" || set(f.virtual)))) this.bad("folders", this.place("folder"));
+  }
+
+  /** The server's `parse_select` on `defaultPopulate`, at the top level: each key a data field
+   * or a column every document has, and `true` and `false` never mixed, at any depth. */
+  checkPopulate(dp: Obj, data: BuiltIn[]) {
+    const columns = [...DOCUMENT_COLUMNS, ...(draftsOf(this.schema) ? ["publishedAt"] : [])];
+    // A key the server can't place reads as the whole option, as its `populate_place` does.
+    const plain = (m: Obj): boolean => Object.entries(m).every(([k, v]) => k !== "" && !/[[\].]/.test(k) && (!isObj(v) || plain(v)));
+    for (const k of Object.keys(dp))
+      if (!columns.includes(k) && !data.some((f) => f.name === k)) return this.bad("defaultPopulate", plain(dp) ? `defaultPopulate.${k}` : "defaultPopulate");
+    const modes = new Set<boolean>();
+    const walk = (m: Obj) => {
+      for (const v of Object.values(m))
+        if (isObj(v)) walk(v);
+        else if (typeof v === "boolean" || v === "true" || v === "false") modes.add(v === true || v === "true");
+    };
+    walk(dp);
+    if (modes.size > 1) this.bad("defaultPopulate", "defaultPopulate");
   }
 
   /** A top-level stored text or slug field a url can be filled from. */
@@ -799,8 +819,11 @@ const uploadTargets = (f: Field): string[] => (f.type === "upload" ? targetsOf(f
  * shortcut: not mirrored, so only the server's preview refuses them:
  * - `$user.id` defaults (none on a global or on users), which Default value offers only
  *   where the server takes them;
- * - `defaultPopulate` and preview URL placeholders, which renaming or removing a field can
- *   break even though the builder doesn't edit them;
+ * - preview URL placeholders, which renaming or removing a field can break even though the
+ *   builder doesn't edit them;
+ * - `defaultPopulate` below the top level: what a selection inside a group or blocks names,
+ *   and its values' types, which When linked keeps as stored;
+ * - `defaultPopulate` on a global, which the Settings tab doesn't offer;
  * - response headers and the server's storage limits;
  * - `check_folders_schema`, since folders stay out of the builder (R7);
  * - other schemas a change breaks (`check_dependents`).

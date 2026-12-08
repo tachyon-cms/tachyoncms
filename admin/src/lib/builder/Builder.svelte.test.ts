@@ -143,3 +143,17 @@ test("another content type starts the editor view afresh", async () => {
   expect(within(next).getByRole("heading", { name: "Add new page" })).toBeTruthy();
   expect((within(next).getByLabelText("Title") as HTMLInputElement).value).toBe("");
 });
+
+test("a type-level error is named by its Settings section and links to its control", async () => {
+  const entry: SchemaEntry = {
+    id: "posts",
+    schemaVersion: 1,
+    schema: { slug: "posts", url: "blog/{title}", fields: [{ name: "title", type: "text", label: "Title" }] },
+    builtin: false,
+    dataOnly: [],
+  };
+  vi.mocked(request).mockImplementation(async (_m, path) => (path === "/api/admin/collections" ? { docs: [entry] } : entry) as never);
+  render(Builder, { slug: "posts" });
+  const link = await screen.findByRole("link", { name: /^Permalink: Start the URL/ });
+  expect(link.getAttribute("href")).toBe("#setting-url");
+});

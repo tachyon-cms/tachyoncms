@@ -399,9 +399,15 @@ test.describe("the builder", { tag: "@cross" }, () => {
     const slug = await made(admin, [
       { name: "title", type: "text", label: "Title" },
       { name: "slug", type: "slug", label: "Slug", from: "title" },
+      { name: "kind", type: "radio", label: "Kind", options: ["video", "text"] },
     ]);
     await signIn(page, "admin");
-    await page.goto(`/admin/content-types/edit/${slug}/?tab=settings`);
+    // What's typed in the sample stays while the Settings tab is open.
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+    const view = page.getByRole("region", { name: "Editor view: how writers see Notes" });
+    await view.getByRole("textbox", { name: "Title", exact: true }).fill("Kept");
+    const tabs = page.getByRole("navigation", { name: "Edit fields" });
+    await tabs.getByRole("link", { name: "Settings" }).click();
     const settings = page.getByRole("region", { name: "Settings" });
     await expect(settings.getByRole("heading", { name: "Names", level: 2 })).toBeVisible();
     await expect(settings.getByText(`Slug: ${slug} (fixed)`)).toBeVisible();
@@ -418,7 +424,7 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await permalink.fill("memos/");
     await expect(permalink).toHaveAttribute("aria-invalid", "true");
     await permalink.fill("/memos/");
-    await settings.getByRole("combobox", { name: "Insert" }).selectOption({ label: "Slug" });
+    await settings.getByRole("combobox", { name: "insert:" }).selectOption({ label: "Slug" });
     await expect(permalink).toHaveValue("/memos/{slug}");
     await expect(permalink).toBeFocused();
     await expect(permalink).not.toHaveAttribute("aria-invalid", "true");
@@ -431,16 +437,27 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await atTop(page);
     await expectAccessible(page);
 
-    // Back on Fields, the editor view draws what the settings say.
-    const tabs = page.getByRole("navigation", { name: "Edit fields" });
+    // Back on Fields, the editor view draws what the settings say, and kept what was typed.
     await tabs.getByRole("link", { name: "Fields" }).click();
-    const view = page.getByRole("region", { name: "Editor view: how writers see Notes" });
     await expect(view.getByRole("heading", { name: "Add new memo" })).toBeVisible();
+    await expect(view.getByRole("textbox", { name: "Title", exact: true })).toHaveValue("Kept");
+    // The Settings tab's styles leave step 1's editors alone: radios still stack.
+    const [a, b] = [await view.getByRole("radio", { name: "video" }).boundingBox(), await view.getByRole("radio", { name: "text" }).boundingBox()];
+    expect(b!.y).toBeGreaterThan(a!.y + a!.height / 2);
     await expect(view.getByRole("group", { name: "sample only" }).getByRole("button", { name: "Save draft" })).toBeDisabled();
     await expect(view.getByText("Permalink:")).toBeVisible();
     // And the draft kept them through the switch.
     await tabs.getByRole("link", { name: "Settings" }).click();
     await expect(settings.getByRole("textbox", { name: "Permalink" })).toHaveValue("/memos/{slug}");
     await expect(settings.getByRole("textbox", { name: /^Save drafts automatically every/ })).toHaveValue("3");
+
+    // A type-level error from the Fields tab leads to its control, named by its section.
+    await settings.getByRole("textbox", { name: "Permalink" }).fill("memos");
+    await tabs.getByRole("link", { name: "Fields" }).click();
+    await page.getByRole("link", { name: /^Permalink: Start the URL/ }).click();
+    await expect(page).toHaveURL(/\?tab=settings$/);
+    await expect(settings.getByRole("textbox", { name: "Permalink" })).toBeFocused();
+    await atTop(page);
+    await expectAccessible(page);
   });
 });

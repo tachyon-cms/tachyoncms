@@ -11,7 +11,8 @@
   "builder.check.url": "Start the URL with /, #, http:// or https://, and fill it only from top-level text or slug fields",
   "builder.check.publishedAt": "Rename this field: publishedAt is taken once drafts are on",
   "builder.check.blockOptions": "Take this setting off: a reusable block has no documents of its own",
-  "builder.check.autosave": "Set autosave between 100 and 600000 milliseconds",
+  "builder.check.autosave": "Set autosave between 0.1 and 600 seconds",
+  "builder.check.defaultPopulate": "Populate only fields this content type has, all ticked or all left out",
   "builder.check.adminText": "Fill this in without control characters: 100 characters at most for a group, 500 for a description",
   "builder.check.pagination": "Use page sizes from 1 to 100, and pick the default from among them",
   "builder.check.joinOnGlobal": "Remove this join: nothing can link to a settings page",
@@ -272,7 +273,6 @@
   "builder.settings.titleField": "Title field",
   "builder.settings.columns": "Columns",
   "builder.settings.searchIn": "Search looks in",
-  "builder.settings.offer": "offer",
   "builder.settings.sidebarHeading": "Sidebar heading",
   "builder.settings.description": "Description",
   "builder.settings.hideSidebar": "Hide from the sidebar",
@@ -280,9 +280,13 @@
   "builder.settings.populates": "Other content that links here gets:",
   "builder.settings.customSelection": "plus a custom selection inside {fields}",
   "builder.settings.inFolders": "Let writers file {plural} in folders",
-  "builder.settings.typeRules": "Custom rules: {rules} (edited in step 3)",
+  "builder.settings.typeRules": "Custom rules: {rules} (edited in step 3) · Admins can do everything",
   "builder.settings.admins": "Admins can do everything",
   "builder.settings.noPreview": "Not set (the preview pane comes in v0.9.0)",
   "builder.settings.usedIn": "Used in:",
-  "builder.settings.usedAt": "{type} › {field}"
+  "builder.settings.usedAt": "{type} › {field}",
+  "builder.settings.listSep": ", ",
+  "builder.settings.pageSizes": "Show {n} per page, offer {sizes}",
+  "builder.settings.insert": "insert:",
+  "builder.settings.gap": "…"
 }

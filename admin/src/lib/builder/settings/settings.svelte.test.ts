@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { tick } from "svelte";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import { createDraft, type Draft } from "../draft.svelte.ts";
 import roundtrip from "../fixtures/roundtrip.json";
@@ -47,25 +47,25 @@ const ACTS: Act[] = [
   ["drafts", "versions", () => fireEvent.click(box("Drafts: save work before it's published"))],
   ["autosave", "versions", () => fireEvent.click(box(/^Save drafts automatically every/))],
   ["versions kept", "versions", (on) => type(/^Keep the last .* versions of each article/, on ? "20" : "100")],
-  ["title field", "admin", (on) => choose("Title field", on ? "headline" : "")],
-  ["columns", "admin", () => fireEvent.click(inGroup("Columns").getByRole("checkbox", { name: "Headline" }))],
-  ["status column", "admin", () => fireEvent.click(inGroup("Columns").getByRole("checkbox", { name: "Status" }))],
-  ["search", "admin", () => fireEvent.click(inGroup("Search looks in").getByRole("checkbox", { name: "Headline" }))],
-  ["search more", "admin", () => fireEvent.click(inGroup("Search looks in").getByRole("checkbox", { name: "Summary" }))],
-  ["page sizes", "admin", (on) => type("offer", on ? "10, 25, 50" : "")],
+  ["title field", "admin.useAsTitle", (on) => choose("Title field", on ? "headline" : "")],
+  ["columns", "admin.defaultColumns", () => fireEvent.click(inGroup("Columns").getByRole("checkbox", { name: "Headline" }))],
+  ["status column", "admin.defaultColumns", () => fireEvent.click(inGroup("Columns").getByRole("checkbox", { name: "Status" }))],
+  ["search", "admin.listSearchableFields", () => fireEvent.click(inGroup("Search looks in").getByRole("checkbox", { name: "Headline" }))],
+  ["search more", "admin.listSearchableFields", () => fireEvent.click(inGroup("Search looks in").getByRole("checkbox", { name: "Summary" }))],
+  ["page sizes", "admin.pagination.limits", (on) => type("per page, offer", on ? "10, 25, 50" : "")],
   // The size the list falls back to stores nothing.
-  ["default page size", "admin", (on) => choose("Show", on ? "25" : "10")],
-  ["sidebar heading", "admin", (on) => type("Sidebar heading", on ? "Content" : "")],
-  ["description", "admin", (on) => type("Description", on ? "Articles on the blog." : "")],
-  ["hidden", "admin", () => fireEvent.click(box("Hide from the sidebar"))],
-  ["api link", "admin", () => fireEvent.click(box("Hide the API link on edit screens"))],
+  ["default page size", "admin.pagination.defaultLimit", (on) => choose("Show", on ? "25" : "10")],
+  ["sidebar heading", "admin.group", (on) => type("Sidebar heading", on ? "Content" : "")],
+  ["description", "admin.description", (on) => type("Description", on ? "Articles on the blog." : "")],
+  ["hidden", "admin.hidden", () => fireEvent.click(box("Hide from the sidebar"))],
+  ["api link", "admin.hideAPIURL", () => fireEvent.click(box("Hide the API link on edit screens"))],
   [
     "permalink",
     "url",
     async (on) => {
       if (!on) return type("Permalink", "");
       await type("Permalink", "/blog/");
-      await choose("Insert", "slug");
+      await choose("insert:", "slug");
     },
   ],
   ["when linked", "defaultPopulate", () => fireEvent.click(inGroup("Other content that links here gets:").getByRole("checkbox", { name: "Title" }))],
@@ -75,9 +75,14 @@ const ACTS: Act[] = [
 
 test("each setting writes exactly its keys, and every one back leaves none", async () => {
   const draft = open(posts(), settings.others as unknown as Schema[]);
-  const keysChanged = (a: object, b: object) => {
+  // Down into `admin` and its `pagination`, so each act shows the one key it wrote there.
+  const keysChanged = (a: object, b: object, at = ""): string[] => {
     const all = new Set([...Object.keys(a), ...Object.keys(b)]) as Set<keyof typeof a>;
-    return [...all].filter((k) => JSON.stringify(a[k]) !== JSON.stringify(b[k]));
+    return [...all].flatMap((k) => {
+      const path = `${at}${String(k)}`;
+      if (JSON.stringify(a[k]) === JSON.stringify(b[k])) return [];
+      return path === "admin" || path === "admin.pagination" ? keysChanged(a[k] ?? {}, b[k] ?? {}, `${path}.`) : [path];
+    });
   };
   for (const [what, key, run] of ACTS) {
     const before = own(draft);
@@ -105,10 +110,16 @@ test("autosave seconds are stored as milliseconds", async () => {
   // Past 600 seconds the server refuses it, and says so where it's typed.
   await type(/^Save drafts automatically every/, "601");
   expect(text(/^Save drafts automatically every/).getAttribute("aria-invalid")).toBe("true");
-  expect(screen.getByText("Set autosave between 100 and 600000 milliseconds")).toBeTruthy();
-  // Something that isn't a number writes nothing.
+  // In seconds, as it's typed here.
+  expect(screen.getAllByText("Set autosave between 0.1 and 600 seconds").length).toBeGreaterThan(0);
+  // Something that isn't a number writes nothing, and its own line says why.
   await type(/^Save drafts automatically every/, "two");
   expect(draft.schema.versions).toEqual({ drafts: { autosave: { interval: 601000 } }, maxVersions: 100 });
+  expect(screen.getByText("expected a number")).toBeTruthy();
+  // Cleared, it writes nothing and stays cleared.
+  await type(/^Save drafts automatically every/, "");
+  expect(draft.schema.versions).toEqual({ drafts: { autosave: { interval: 601000 } }, maxVersions: 100 });
+  expect((text(/^Save drafts automatically every/) as HTMLInputElement).value).toBe("");
 });
 
 test("both editing options off removes versions", async () => {
@@ -131,7 +142,7 @@ test("the default page size must be among the offered sizes", async () => {
   const show = () => screen.getByRole("combobox", { name: "Show" }) as HTMLSelectElement;
   expect([...show().options].map((o) => o.value)).toEqual(["10", "25", "50"]);
   expect(show().value).toBe("25");
-  await type("offer", "10, 20");
+  await type("per page, offer", "10, 20");
   expect(draft.schema.admin?.pagination).toEqual({ defaultLimit: 25, limits: [10, 20] });
   // The stored default stays on offer, marked, until another is picked.
   expect(show().getAttribute("aria-invalid")).toBe("true");
@@ -141,8 +152,9 @@ test("the default page size must be among the offered sizes", async () => {
   expect([...show().options].map((o) => o.value)).toEqual(["10", "20"]);
   expect(show().getAttribute("aria-invalid")).toBeNull();
   // A size that isn't a whole number writes nothing, and says so.
-  await type("offer", "10, x");
-  expect(text("offer").getAttribute("aria-invalid")).toBe("true");
+  await type("per page, offer", "10, x");
+  expect(text("per page, offer").getAttribute("aria-invalid")).toBe("true");
+  expect(screen.getByText("expected a whole number")).toBeTruthy();
   expect(draft.schema.admin?.pagination).toEqual({ defaultLimit: 20, limits: [10, 20] });
 });
 
@@ -227,9 +239,10 @@ test("access and preview URLs ride along untouched", async () => {
   const access = { read: true, update: { role: "admin" } };
   const admin = { preview: { url: "/preview/{slug}" }, group: "Content" };
   const draft = open(posts({ access, admin }));
-  expect(screen.getByText("Custom rules: read, update (edited in step 3)")).toBeTruthy();
-  expect(screen.getByText("Admins can do everything")).toBeTruthy();
-  expect(screen.getByText("/preview/{slug}")).toBeTruthy();
+  const rules = screen.getByText((_, el) => el?.tagName === "P" && el.textContent === "Custom rules: read, update (edited in step 3) · Admins can do everything");
+  expect([...rules.querySelectorAll("code")].map((c) => c.textContent)).toEqual(["read", "update"]);
+  const preview = screen.getByText((_, el) => el?.tagName === "P" && el.textContent === "preview.url /preview/{slug}");
+  expect(preview.querySelector("code")?.textContent).toBe("preview.url");
   await type("Sidebar heading", "Blog");
   expect(draft.compact().access).toEqual(access);
   expect(draft.compact().admin).toEqual({ preview: { url: "/preview/{slug}" }, group: "Blog" });
@@ -298,7 +311,7 @@ test("the permalink is checked as it's typed", async () => {
   expect(screen.getByText("Start the URL with /, #, http:// or https://, and fill it only from top-level text or slug fields")).toBeTruthy();
   await type("Permalink", "/blog/{slug}");
   expect(text("Permalink").getAttribute("aria-invalid")).toBeNull();
-  const insert = [...(screen.getByRole("combobox", { name: "Insert" }) as HTMLSelectElement).options].map((o) => o.value);
+  const insert = [...(screen.getByRole("combobox", { name: "insert:" }) as HTMLSelectElement).options].map((o) => o.value);
   expect(insert).toEqual(["", "title", "headline", "slug"]);
   expect(draft.schema.url).toBe("/blog/{slug}");
 });
@@ -317,4 +330,62 @@ test("two fields of one name are offered once", () => {
   open(posts({ fields: twice }));
   expect(screen.getAllByRole("option", { name: "Title" })).toHaveLength(2);
   expect(inGroup("Columns").getAllByRole("checkbox", { name: "Title" })).toHaveLength(1);
+});
+
+test("an emptied Keep the last N writes nothing and keeps what's typed", async () => {
+  const draft = open(posts({ versions: { drafts: false, maxVersions: 20 } }));
+  const keep = () => text(/^Keep the last\b.*versions of each post/) as HTMLInputElement;
+  await fireEvent.input(keep(), { target: { value: "" } });
+  expect(keep().value).toBe("");
+  expect(draft.schema.versions).toEqual({ drafts: false, maxVersions: 20 });
+  await fireEvent.input(keep(), { target: { value: "5" } });
+  expect(draft.schema.versions).toEqual({ drafts: false, maxVersions: 5 });
+});
+
+test("Keep the last N, held on by drafts, is described by Drafts", () => {
+  open(posts({ versions: { drafts: true, maxVersions: 100 } }));
+  const keep = box(/^Keep the last/);
+  expect(keep.getAttribute("aria-describedby")).toBe(box("Drafts: save work before it's published").id);
+});
+
+test("a selection naming no field, or mixing true and false, is flagged under When linked", async () => {
+  const draft = open(posts({ defaultPopulate: { title: true } }));
+  draft.set(draft.schema.defaultPopulate as Record<string, unknown>, "nope", true);
+  await tick();
+  expect(screen.getByText("Populate only fields this content type has, all ticked or all left out")).toBeTruthy();
+});
+
+test("a selection that leaves fields out is shown, not edited", () => {
+  const draft = open(posts({ defaultPopulate: { summary: false } }));
+  const g = inGroup("Other content that links here gets:");
+  const title = g.getByRole("checkbox", { name: "Title" }) as HTMLInputElement;
+  const summary = g.getByRole("checkbox", { name: "Summary" }) as HTMLInputElement;
+  expect([title.checked, summary.checked]).toEqual([true, false]);
+  expect(title.disabled && summary.disabled).toBe(true);
+  expect(draft.dirty).toBe(false);
+});
+
+test("a preview with no URL still counts as set", () => {
+  open(posts({ admin: { livePreview: { breakpoints: [{ name: "phone", label: "Phone", width: 375, height: 667 }] } } }));
+  expect(screen.queryByText("Not set (the preview pane comes in v0.9.0)")).toBeNull();
+  expect(screen.getByText("livePreview.breakpoints")).toBeTruthy();
+});
+
+test("users' singular falls back to its own name, never the plural", () => {
+  open({ ...users, labels: { plural: "People" } } as Schema);
+  expect((text("Plural") as HTMLInputElement).value).toBe("People");
+  expect((text("Singular") as HTMLInputElement).value).not.toBe("People");
+});
+
+test("a check's path focuses its control, or the nearest one above it", async () => {
+  const done = vi.fn();
+  const entries = [posts()].map(entryOf);
+  const draft = createDraft(entries[0]);
+  const view = render(SettingsTab, { draft, world: entries, focusOn: "url", onfocused: done });
+  await vi.waitFor(() => expect(document.activeElement).toBe(text("Permalink")));
+  expect(done).toHaveBeenCalled();
+  await view.rerender({ focusOn: "admin.defaultColumns.1" });
+  await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("group", { name: "Columns" })));
+  await view.rerender({ focusOn: "versions.drafts" });
+  await vi.waitFor(() => expect(document.activeElement).toBe(box("Drafts: save work before it's published")));
 });

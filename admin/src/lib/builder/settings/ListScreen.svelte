@@ -103,6 +103,8 @@
     return offer && (n === null || String(n) === String(pagination.limits)) ? offer : (pagination.limits ?? []).join(", ");
   });
   const badOffer = $derived(readSizes(offerText) === null);
+  // D9's "Show [10] per page, offer [10, 20, 50, 100]", either side of each control.
+  const sizeWords = $derived(t("builder.settings.pageSizes", { n: "\u0000", sizes: "\u0000" }).split("\u0000"));
   const limitErrors = $derived(errorsAt("admin.pagination.limits"));
   const titleErrors = $derived(errorsAt("admin.useAsTitle"));
   const columnErrors = $derived(errorsAt("admin.defaultColumns"));
@@ -123,6 +125,7 @@
   <label>
     {t("builder.settings.titleField")}
     <select
+      id="setting-admin.useAsTitle"
       value={title}
       aria-invalid={titleErrors.length ? "true" : undefined}
       aria-describedby={titleErrors.length ? `${uid}-title` : undefined}
@@ -135,9 +138,9 @@
   </label>
   {@render fault(`${uid}-title`, titleErrors)}
 
-  <fieldset class="plain" aria-describedby={columnErrors.length ? `${uid}-columns` : undefined}>
+  <fieldset class="plain" id="setting-admin.defaultColumns" tabindex="-1" aria-describedby={columnErrors.length ? `${uid}-columns` : undefined}>
     <legend>{t("builder.settings.columns")}</legend>
-    <ul class="checks">
+    <ul class="ticks">
       {#each columnNames as name (name)}
         {@const i = ticked.indexOf(name)}
         <li>
@@ -161,9 +164,9 @@
   </fieldset>
   {@render fault(`${uid}-columns`, columnErrors)}
 
-  <fieldset class="plain" aria-describedby={searchErrors.length ? `${uid}-search` : undefined}>
+  <fieldset class="plain" id="setting-admin.listSearchableFields" tabindex="-1" aria-describedby={searchErrors.length ? `${uid}-search` : undefined}>
     <legend>{t("builder.settings.searchIn")}</legend>
-    <ul class="checks">
+    <ul class="ticks">
       {#each searchNames as name (name)}
         <li><Check label={labelOf(name)} value={name} checked={search.includes(name)} onchange={(on) => put("listSearchableFields", toggle(search, name, on))} /></li>
       {/each}
@@ -172,9 +175,9 @@
   {@render fault(`${uid}-search`, searchErrors)}
 
   <div class="sentence">
-    <label for="{uid}-show">{t("list.show")}</label>
+    <label for="setting-admin.pagination.defaultLimit">{sizeWords[0].trim()}</label>
     <select
-      id="{uid}-show"
+      id="setting-admin.pagination.defaultLimit"
       value={String(sizes.defaultLimit)}
       aria-invalid={defaultErrors.length ? "true" : undefined}
       aria-describedby={defaultErrors.length ? `${uid}-pages` : undefined}
@@ -187,10 +190,9 @@
     >
       {#each shown as n (n)}<option value={String(n)}>{n}</option>{/each}
     </select>
-    <span>{t("list.perPage")}</span>
-    <label for="{uid}-offer">{t("builder.settings.offer")}</label>
+    <label for="setting-admin.pagination.limits">{sizeWords[1].trim()}</label>
     <input
-      id="{uid}-offer"
+      id="setting-admin.pagination.limits"
       type="text"
       size="12"
       inputmode="numeric"
@@ -206,7 +208,7 @@
   </div>
   {@render fault(
     `${uid}-pages`,
-    badOffer ? [t("fields.error", { label: t("builder.settings.offer"), message: t("check.integer") })] : [...defaultErrors, ...limitErrors],
+    badOffer ? [t("check.integer")] : [...defaultErrors, ...limitErrors],
   )}
 {/if}
 
@@ -215,6 +217,7 @@
   <label>
     {label}
     <input
+      id="setting-admin.{key}"
       type="text"
       value={textOf(key)}
       aria-invalid={errors.length ? "true" : undefined}
@@ -226,5 +229,5 @@
 {/snippet}
 {@render text("group", t("builder.settings.sidebarHeading"))}
 {@render text("description", t("builder.settings.description"))}
-<Check label={t("builder.settings.hideSidebar")} checked={admin.hidden === true} onchange={(on) => flag("hidden", on)} />
-<Check label={t("builder.settings.hideApi")} checked={admin.hideAPIURL === true} onchange={(on) => flag("hideAPIURL", on)} />
+<Check id="setting-admin.hidden" label={t("builder.settings.hideSidebar")} checked={admin.hidden === true} onchange={(on) => flag("hidden", on)} />
+<Check id="setting-admin.hideAPIURL" label={t("builder.settings.hideApi")} checked={admin.hideAPIURL === true} onchange={(on) => flag("hideAPIURL", on)} />

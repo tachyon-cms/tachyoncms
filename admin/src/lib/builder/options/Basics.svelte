@@ -13,7 +13,7 @@
 
   // Basics (D8): Label, the name in the API with its [Change] (D13), Required, Help text,
   // Placeholder, Change type, and the few settings a scalar kind has besides its rules.
-  // `fixedType`: users' name, which keeps its kind (D9).
+  // `fixedType`: users' name, which keeps its kind and its name (D9).
   let { draft, field, fixedType = false }: { draft: Draft; field: Field; fixedType?: boolean } = $props();
   const b = builder();
   const uid = $props.id();
@@ -86,7 +86,7 @@
   {:else}
     <p class="name">
       {t("builder.add.nameIs")} <code>{field.name}</code>
-      <button type="button" class="link" onclick={change}>{t("builder.add.change")}</button>
+      {#if !fixedType}<button type="button" class="link" onclick={change}>{t("builder.add.change")}</button>{/if}
     </p>
   {/if}
 {/if}

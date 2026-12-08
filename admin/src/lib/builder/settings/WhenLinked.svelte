@@ -6,14 +6,21 @@
   import type { Draft } from "../draft.svelte.ts";
   import Check from "../options/Check.svelte";
 
+  type Obj = Record<string, unknown>;
+  const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+
   // When linked (D9): `defaultPopulate` as `{field: true}` for each ticked top-level field, none
-  // ticked removing it. A stored selection deeper than that is kept as it is and named.
-  let { draft }: { draft: Draft } = $props();
+  // ticked removing it. A stored selection deeper than that is kept as it is and named. One that
+  // leaves fields out (any `false`) reads the other way round, so it's shown, not edited.
+  let { draft, errors }: { draft: Draft; errors: string[] } = $props();
+  const uid = $props.id();
   const s = $derived(draft.schema);
-  const chosen = $derived((s.defaultPopulate ?? {}) as Record<string, unknown>);
+  const chosen = $derived((s.defaultPopulate ?? {}) as Obj);
   const top = $derived(dataFields(s.fields).filter((f) => !!f.name));
   const label = (name: string) => fieldLabel(top.find((f) => f.name === name) ?? { name: humanise(name) });
-  const custom = $derived(Object.keys(chosen).filter((k) => chosen[k] !== true));
+  const excludes = (m: Obj): boolean => Object.values(m).some((v) => v === false || v === "false" || (isObj(v) && excludes(v)));
+  const readOnly = $derived(excludes(chosen));
+  const custom = $derived(Object.keys(chosen).filter((k) => isObj(chosen[k])));
   // The fields, then names it holds that are no field now, so they can be taken off.
   const names = $derived(
     [...top.map((f) => f.name as string), ...Object.keys(chosen)].filter((n, i, all) => !custom.includes(n) && all.indexOf(n) === i),
@@ -27,12 +34,26 @@
   }
 </script>
 
-<fieldset class="plain">
+<fieldset
+  class="plain"
+  id="setting-defaultPopulate"
+  tabindex="-1"
+  aria-describedby={errors.length ? `${uid}-why` : undefined}
+>
   <legend>{t("builder.settings.populates")}</legend>
-  <ul class="checks">
+  <ul class="ticks">
     {#each names as name (name)}
-      <li><Check label={label(name)} value={name} checked={chosen[name] === true} onchange={(on) => tickName(name, on)} /></li>
+      <li>
+        <Check
+          label={label(name)}
+          value={name}
+          checked={readOnly ? chosen[name] !== false && chosen[name] !== "false" : chosen[name] === true || chosen[name] === "true"}
+          disabled={readOnly}
+          onchange={(on) => tickName(name, on)}
+        />
+      </li>
     {/each}
   </ul>
 </fieldset>
-{#if custom.length}<p class="hint">{t("builder.settings.customSelection", { fields: custom.map(label).join(", ") })}</p>{/if}
+{#if custom.length}<p class="hint">{t("builder.settings.customSelection", { fields: custom.map(label).join(t("builder.settings.listSep")) })}</p>{/if}
+{#if errors.length}<p class="field-error" id="{uid}-why">{errors.join(" ")}</p>{/if}

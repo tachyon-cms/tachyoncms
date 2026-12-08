@@ -9,7 +9,7 @@
   import { t } from "#lib/i18n/t.ts";
   import { builderHref, typesHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
-  import { errorText, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
+  import { errorText, type Field, type Problem, type Schema, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
   import { checkSchema } from "./checks.ts";
@@ -98,8 +98,36 @@
     for (const { field, rule } of checks) if (field) out.set(field, [...(out.get(field) ?? []), rule]);
     return out;
   });
+  // A type-level error is under its Settings section, named by it; one about nothing the tabs
+  // draw (a block's options) is said as is.
+  const REFERRERS: Record<string, string> = { statusReferrers: "versions.drafts", uploadReferrers: "upload" };
+  // The sections each kind's Settings tab draws (SettingsTab).
+  const sectionsOf = (s: Schema): string[] =>
+    s.kind === "block"
+      ? ["labels"]
+      : s.slug === "users"
+        ? ["labels", "admin"]
+        : s.kind === "global"
+          ? ["labels", "versions", "admin"]
+          : ["labels", "versions", "admin", "url", "defaultPopulate", "folders"];
+  const sectionOf = (path: string) =>
+    draft &&
+    sectionsOf(draft.schema).includes(path.split(".")[0]) &&
+    ({
+      labels: t("builder.settings.names"),
+      versions: t("builder.settings.editing"),
+      admin: t("builder.settings.listScreen"),
+      url: t("builder.settings.permalink"),
+      defaultPopulate: t("builder.settings.whenLinked"),
+      folders: t("builder.settings.folders"),
+    })[path.split(".")[0]];
   const summary = $derived(
-    checks.map(({ field, message }) => (field ? { label: nameOf(field), message, target: `row-${keyOf(field)}` } : { label: "", message })),
+    checks.map(({ field, message, path, rule }) => {
+      if (field) return { label: nameOf(field), message, target: `row-${keyOf(field)}` };
+      const at = path || REFERRERS[rule] || "";
+      const section = sectionOf(at);
+      return section ? { label: section, message, target: `setting-${at}` } : { label: "", message };
+    }),
   );
   const renames = $derived(draft?.renames() ?? {});
   const kept = $derived(draft?.kept() ?? new Set<object>());
@@ -188,7 +216,14 @@
     void focus(f, "toggle");
   }
 
-  function reveal(target: string) {
+  // A type-level error's control on the Settings tab (D17), focused once the tab has drawn it.
+  let focusing = $state<string | null>(null);
+  async function reveal(target: string) {
+    if (target.startsWith("setting-")) {
+      focusing = target.slice("setting-".length);
+      if (tab !== "settings" && slug) await goto(builderHref(slug, { tab: "settings" }), { reset: false });
+      return;
+    }
     const f = byKey.get(Number(target.replace("row-", "")));
     if (f) void pick(f);
   }
@@ -272,19 +307,21 @@
             <div id="builder-errors" class="summary"><ErrorSummary items={summary} onreveal={reveal} /></div>
           {/if}
         {/snippet}
-        {#if tab === "settings" && loaded}
-          {@render errorSummary()}
-          {#if SettingsTab}<SettingsTab {draft} world={loaded.world} />{/if}
-        {:else if loaded}
-          <div class="list">
+        {#if loaded}
+          {#if tab === "settings"}
             {@render errorSummary()}
-            <FieldList {draft} list={draft.schema.fields} label={name} depth={0} {selected} onselect={(f) => (selected = f)} />
-            <Removed {draft} />
-          </div>
+            {#if SettingsTab}<SettingsTab {draft} world={loaded.world} focusOn={focusing} onfocused={() => (focusing = null)} />{/if}
+          {:else}
+            <div class="list">
+              {@render errorSummary()}
+              <FieldList {draft} list={draft.schema.fields} label={name} depth={0} {selected} onselect={(f) => (selected = f)} />
+              <Removed {draft} />
+            </div>
+          {/if}
           {#if EditorView}
             <!-- Another draft is another sample: nothing typed for one carries to the next. -->
             {#key loaded.draft}
-              <EditorView {draft} world={loaded.world} baseline={loaded.entry} {selected} onselect={pick} />
+              <EditorView {draft} world={loaded.world} baseline={loaded.entry} {selected} onselect={pick} hidden={tab === "settings"} />
             {/key}
           {/if}
         {/if}

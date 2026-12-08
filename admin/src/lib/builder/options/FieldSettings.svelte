@@ -44,6 +44,7 @@
   const choices = $derived((field.type === "select" || field.type === "radio") && typeof field.virtual !== "string");
   // Value from linked content, while there's a link here to read through.
   const virtual = $derived(
+    !accountName(draft.schema, list, field) &&
     offersVirtual(field, inRows(draft.schema, list)) &&
       (typeof field.virtual === "string" || virtualLinks(draft.schema, worldWith(b.world, draft.schema), field).some((l) => l.readable.length)),
   );
@@ -120,10 +121,11 @@
     min-width: 0;
     overflow-wrap: anywhere;
   }
-  :global(.section label) {
+  /* Only the section's own controls: step 1's editors in Default value keep their look. */
+  :global(.section > div > label) {
     margin: 0;
   }
-  :global(.section label > :is(input, select)) {
+  :global(.section > div > label > :is(input, select)) {
     display: block;
     max-width: 32rem;
   }
@@ -139,6 +141,7 @@
     display: flex;
     gap: 0.5rem;
     align-items: center;
+    margin: 0;
     font-weight: 400;
   }
   :global(.sentence input),
@@ -154,7 +157,7 @@
   :global(.sentence.sub) {
     padding-left: 1.625rem;
   }
-  :global(ul.checks) {
+  :global(ul.ticks) {
     display: flex;
     flex-wrap: wrap;
     gap: 0.25rem 1.25rem;
@@ -162,7 +165,7 @@
     padding: 0;
     list-style: none;
   }
-  :global(ul.checks li) {
+  :global(ul.ticks li) {
     display: flex;
     align-items: center;
   }
