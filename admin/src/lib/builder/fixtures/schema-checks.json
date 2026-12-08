@@ -4751,6 +4751,156 @@
         ]
       },
       "expected": null
+    },
+    {
+      "name": "joinTarget: a link field there inside a repeater",
+      "others": [
+        {
+          "slug": "posts",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "comments",
+          "fields": [
+            {
+              "name": "items",
+              "type": "array",
+              "fields": [
+                {
+                  "name": "post",
+                  "type": "relationship",
+                  "relationTo": "posts"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "via": "put",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "comments",
+            "type": "join",
+            "collection": "comments",
+            "on": "items.post"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "joinTarget: a link field there inside a block",
+      "others": [
+        {
+          "slug": "posts",
+          "fields": [
+            {
+              "name": "title",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "comments",
+          "fields": [
+            {
+              "name": "layout",
+              "type": "blocks",
+              "blocks": [
+                {
+                  "slug": "quote",
+                  "fields": [
+                    {
+                      "name": "about",
+                      "type": "relationship",
+                      "relationTo": "posts"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "via": "put",
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "comments",
+            "type": "join",
+            "collection": "comments",
+            "on": "layout.about"
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "filterTarget: a filter whose and is a map of groups",
+      "others": [
+        {
+          "slug": "tags",
+          "fields": [
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "slug": "pages",
+          "fields": [
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "schema": {
+        "slug": "posts",
+        "fields": [
+          {
+            "name": "related",
+            "type": "relationship",
+            "relationTo": [
+              "tags",
+              "pages"
+            ],
+            "filterOptions": {
+              "and": {
+                "0": {
+                  "name": {
+                    "equals": "a"
+                  }
+                },
+                "1": {
+                  "name": {
+                    "like": "b"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expected": null
     }
   ]
 }

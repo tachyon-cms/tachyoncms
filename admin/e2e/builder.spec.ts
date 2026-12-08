@@ -10,7 +10,8 @@ async function made(admin: APIRequestContext, fields: unknown[]): Promise<string
 }
 const row = (page: Page, label: string) => page.getByRole("button", { name: new RegExp(`^${label}, `) });
 /** Scrolls the page to its top and waits till it's there. Scrolled down, the rows above an open
- * panel sit under the sticky bar, which axe counts as overlapping targets. */
+ * panel sit under the sticky bar, which axe counts as overlapping targets. So axe runs
+ * unscrolled here; keyboard.spec.ts checks that focus never lands under the sticky bar. */
 async function atTop(page: Page) {
   await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);

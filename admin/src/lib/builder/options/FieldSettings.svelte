@@ -67,7 +67,7 @@
           <Choices
             options={field.options}
             stored={stored?.options}
-            errorId={errorsId && b.errorsOf(field).includes(t("builder.check.options")) ? errorsId : undefined}
+            errorId={errorsId && b.rulesOf(field).includes("options") ? errorsId : undefined}
             onchange={(o) => draft.set(field, "options", o)}
           />
         {/if}

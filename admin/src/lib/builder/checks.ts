@@ -5,8 +5,9 @@ import { dataFields } from "#lib/schema/data-fields.ts";
 import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
 
 /** A rule the draft breaks: `path` is where the server would refuse it, in the schema's JSON
- * (`fields.3.fields.1.maxLength`, `slug`), or "" when it's about another schema. */
-export type CheckError = { path: string; message: string };
+ * (`fields.3.fields.1.maxLength`, `slug`), or "" when it's about another schema; `rule` is its
+ * id in `RULES`. */
+export type CheckError = { path: string; rule: string; message: string };
 
 type Obj = Record<string, unknown>;
 
@@ -321,7 +322,7 @@ class Checker {
   readonly all = (): Located[] => located(this.fields, "fields", "");
 
   bad(rule: Rule, path: string) {
-    this.out.push({ path, message: SAY[rule]() });
+    this.out.push({ path, rule, message: SAY[rule]() });
   }
   /** Where the field at `dataPath` sits, "" for a built-in. */
   place(dataPath: string) {
@@ -882,7 +883,8 @@ export function checkSchema(schema: Schema, world: SchemaEntry[], opts: { new?: 
 function answers(where: Obj, data: Field[]): boolean {
   return Object.entries(where).every(([k, v]) =>
     k === "and" || k === "or"
-      ? Array.isArray(v) && v.every((w) => !isObj(w) || answers(w, data))
+      ? // A list of groups, or a map of them, as the server's `where` parser takes both.
+        (Array.isArray(v) ? v : isObj(v) ? Object.values(v) : []).every((w) => !isObj(w) || answers(w, data))
       : [...DOCUMENT_COLUMNS, "_status"].includes(k.split(".")[0]) || data.some((f) => f.name === k.split(".")[0]),
   );
 }

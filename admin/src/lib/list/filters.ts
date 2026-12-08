@@ -113,7 +113,9 @@ export function forServer(rows: Row[], fields: Field[]): Row[] {
 }
 
 /** `rows` as `forServer` sent them, read back: "after" the day following a picked day is
- * after the day picked. */
+ * after the day picked. shortcut: a `gt` at local midnight is always read as shifted, so one
+ * stored by hand at midnight, or saved in another timezone, reads a day off; storing the day
+ * picked beside the value would make it exact. */
 export function fromServer(rows: Row[], fields: Field[]): Row[] {
   return rows.map((r) => {
     const f = fields.find((x) => x.name === r.field);

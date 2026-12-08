@@ -37,3 +37,21 @@ test("a virtual can read an upload's built-in fields", () => {
   const [link] = virtualLinks(posts, [entry(posts), entry(media, builtIns)]);
   expect(link.readable.map(([p]) => p)).toEqual(["alt", "filename", "filesize"]);
 });
+
+test("block types sharing a link's name give its path once", () => {
+  const pages: Schema = {
+    slug: "pages",
+    fields: [
+      {
+        name: "layout",
+        type: "blocks",
+        blocks: [
+          { slug: "hero", fields: [{ name: "target", type: "relationship", relationTo: "posts" }] },
+          { slug: "cta", fields: [{ name: "target", type: "relationship", relationTo: "posts" }] },
+        ],
+      },
+    ],
+  };
+  const [[, on]] = joinSources([entry(pages)], "posts");
+  expect(on.map(([p]) => p)).toEqual(["layout.target"]);
+});

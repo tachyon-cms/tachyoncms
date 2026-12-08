@@ -49,7 +49,11 @@ export function joinSources(world: SchemaEntry[], slug: string): [SchemaEntry, [
   if (!slug) return [];
   return world
     .filter((e) => isCollection(e.schema))
-    .map((e) => [e, everyPath(e.schema.fields, world).filter(([, f]) => isLink(f) && targetsOf(f).includes(slug))] as [SchemaEntry, [string, Field][]])
+    .map((e) => {
+      // Block types sharing a field name give one path, as the server reads it.
+      const on = everyPath(e.schema.fields, world).filter(([p, f], i, all) => isLink(f) && targetsOf(f).includes(slug) && all.findIndex(([q]) => q === p) === i);
+      return [e, on] as [SchemaEntry, [string, Field][]];
+    })
     .filter(([, on]) => on.length);
 }
 
