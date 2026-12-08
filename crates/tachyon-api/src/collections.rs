@@ -474,21 +474,18 @@ pub async fn delete_preview(
 ) -> Result<Json<Value>, ApiError> {
     authorize(&principal, Action::Schemas, "")?;
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    if collections::get_by_slug(&state.pool, &slug)
-        .await?
-        .schema
-        .kind
-        == CollectionKind::Block
-    {
+    let c = collections::get_by_slug(&state.pool, &slug).await?;
+    if c.schema.kind == CollectionKind::Block {
         return Err(ApiError::NotFound);
+    }
+    if c.is_folders() || slug == tachyon_db::auth::USERS {
+        return Err(ApiError::Conflict(format!(
+            "{slug} is built in and can't be deleted."
+        )));
     }
     let counts = collections::delete_counts(&state.pool, &slug).await?;
     let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
-    let referrers: Vec<Value> = collections::referrers_in(&mut conn, &slug)
-        .await?
-        .into_iter()
-        .map(|(slug, path)| json!({"slug": slug, "path": path}))
-        .collect();
+    let referrers = collections::referrers_in(&mut conn, &slug).await?;
     let mut out = json!(counts);
     out["referrers"] = json!(referrers);
     Ok(Json(out))

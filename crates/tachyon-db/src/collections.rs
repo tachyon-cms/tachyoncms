@@ -211,7 +211,7 @@ pub async fn delete_counts(pool: &PgPool, slug: &str) -> Result<DeleteCounts, Db
 pub async fn referrers_in(
     conn: &mut PgConnection,
     slug: &str,
-) -> Result<Vec<(String, String)>, DbError> {
+) -> Result<Vec<tachyon_core::Referrer>, DbError> {
     let raw: Vec<CollectionSchema> = sqlx::query_scalar!(
         r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections
            WHERE tenant_id = $1"#,

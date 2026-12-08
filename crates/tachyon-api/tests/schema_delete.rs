@@ -197,14 +197,18 @@ async fn delete_preview_lists_each_referrer(pool: PgPool) {
 
     let res = preview(&app, "products").await;
     assert_eq!(res.status, 200, "{}", res.json);
+    let mut referrers = res.json["referrers"].clone();
+    // The message is the filter check's own; only that there is one matters here.
+    let message = referrers[4]["message"].take();
+    assert!(message.is_string(), "{}", res.json);
     assert_eq!(
-        res.json["referrers"],
+        referrers,
         json!([
             {"slug": "notes", "path": "links"},
             {"slug": "pages", "path": "featured"},
             {"slug": "posts", "path": "product"},
             {"slug": "posts", "path": "productTitle"},
-            {"slug": "reviews", "path": "fields.1.where"}
+            {"slug": "reviews", "place": "fields.1.where", "message": null}
         ])
     );
 }
@@ -237,4 +241,23 @@ async fn delete_preview_needs_the_schemas_ability(pool: PgPool) {
     assert_problem(&preview(&editor, "nothing").await, 403);
     let anon = tachyon_api::router(pool.clone()).await.unwrap();
     assert_problem(&preview(&anon, "notes").await, 401);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn delete_preview_of_a_built_in_collection_is_refused(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    schema(
+        &app,
+        json!({"slug": "notes", "folders": true, "fields": [{"name": "body", "type": "text"}]}),
+    )
+    .await;
+    for slug in ["users", "folders"] {
+        let res = preview(&app, slug).await;
+        assert_problem(&res, 409);
+        assert_eq!(
+            res.json["detail"],
+            format!("{slug} is built in and can't be deleted.")
+        );
+    }
 }
