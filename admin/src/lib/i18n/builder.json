@@ -252,5 +252,11 @@
   "builder.settings.targetFiles": "Untick {collection} under Images and files in the text first",
   "builder.settings.filesHint": "Tick a files collection under Links and embeds may point at to add images and files",
   "builder.settings.keepBlock": "Keep at least one block type",
-  "builder.settings.keepTab": "Keep at least one tab"
+  "builder.settings.keepTab": "Keep at least one tab",
+  "builder.tab.view": "Editor view",
+  "builder.view.label": "Editor view: how writers see {name}",
+  "builder.view.sampleOnly": "sample only",
+  "builder.view.writesOff": "Works on real posts",
+  "builder.view.join": "Lists the {plural} that link here, once saved",
+  "builder.view.editField": "Edit field"
 }

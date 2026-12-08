@@ -31,7 +31,9 @@
   }
   /* The child's width is its column here, not also a limit inside it, whatever frames it. */
   .row > :global(*),
-  .row > :global(.at) > :global(*) {
+  .row > :global(.at) > :global(*),
+  .row > :global([data-frame]) > :global(*),
+  .row > :global([data-frame]) > :global(.at) > :global(*) {
     max-width: none !important;
   }
   @media (width < 600px) {

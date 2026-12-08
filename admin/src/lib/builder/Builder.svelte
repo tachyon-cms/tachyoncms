@@ -1,7 +1,7 @@
 <script lang="ts">
   import "./text.ts";
   import { tick } from "svelte";
-  import { beforeNavigate } from "$app/navigation";
+  import { beforeNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
   import { request } from "#lib/api/client.ts";
   import { canonicalJson } from "#lib/form/canonical.ts";
@@ -24,12 +24,19 @@
   let { slug, kind = "collection" }: { slug?: string; kind?: "collection" | "global" | "block" } = $props();
 
   // The draft, and every schema for link targets, shared blocks and dependents (D3).
-  let loaded = $state<{ draft: Draft; world: SchemaEntry[] }>();
+  let loaded = $state<{ draft: Draft; world: SchemaEntry[]; entry: SchemaEntry | null }>();
   const draft = $derived(loaded?.draft);
   let failed = $state<Problem | null>(null);
   let missing = $state(false);
 
-  const tab = $derived(page.url.searchParams.get("tab") === "settings" ? "settings" : "fields");
+  const tab = $derived.by(() => {
+    const asked = page.url.searchParams.get("tab");
+    return asked === "settings" || asked === "view" ? asked : "fields";
+  });
+  // The editor view draws step 1's editors, so it loads on its own, off the builder's own code.
+  // Not {#await}: that would add the await block to the runtime every route, sign-in too, loads.
+  let EditorView = $state<typeof import("./EditorView.svelte").default>();
+  void import("./EditorView.svelte").then((m) => (EditorView = m.default));
   const name = $derived.by(() => {
     if (!draft) return "";
     const { singular, plural } = labelOf(draft.schema);
@@ -157,6 +164,24 @@
     },
   });
 
+  // The Editor view tab is only for widths that have it; at others, the list shows.
+  $effect(() => {
+    if (tab !== "view" || !slug || !window.matchMedia) return;
+    const mid = window.matchMedia("(960px <= width < 1100px)");
+    const leave = () => !mid.matches && void goto(builderHref(slug, { tab: "fields" }), { replace: true, reset: false });
+    leave();
+    mid.addEventListener("change", leave);
+    return () => mid.removeEventListener("change", leave);
+  });
+
+  /** "Edit field" in the editor view: its row, opened and focused, on the Fields tab. */
+  async function pick(f: Field) {
+    selected = f;
+    // Focus stays put through the move, rather than resetting to the page, till the row takes it.
+    if (tab === "view" && slug) await goto(builderHref(slug, { tab: "fields" }), { reset: false });
+    void focus(f, "toggle");
+  }
+
   function reveal(target: string) {
     const f = byKey.get(Number(target.replace("row-", "")));
     if (!f) return;
@@ -178,8 +203,12 @@
     if (!confirm(t("builder.leave", { name }))) nav.cancel();
   });
 
+  // The slug as a value: the prop reads the page's params, which every navigation replaces, so
+  // switching tabs would otherwise load the draft again and drop its changes.
+  const at = $derived(slug);
   // Fresh, not the page-load copy (D3): another Admin may have saved since.
   $effect(() => {
+    const slug = at;
     const stop = new AbortController();
     const signal = stop.signal;
     Promise.all([
@@ -189,7 +218,7 @@
       ([entry, list]) => {
         const made = entry ? createDraft(entry) : createDraft(null, { slug: "", kind, fields: [] });
         fresh = canonicalJson(made.compact());
-        loaded = { draft: made, world: list.docs };
+        loaded = { draft: made, world: list.docs, entry };
       },
       (e) => {
         if (stop.signal.aborted) return;
@@ -220,6 +249,8 @@
         <nav aria-label={t("types.editFields")}>
           <a href={builderHref(slug, { tab: "fields" })} aria-current={tab === "fields" ? "page" : undefined}>{t("builder.tab.fields")}</a>
           <a href={builderHref(slug, { tab: "settings" })} aria-current={tab === "settings" ? "page" : undefined}>{t("builder.tab.settings")}</a>
+          <!-- Only between 960 and 1100 px: wider, the view sits beside the list; narrower, under it. -->
+          <a class="mid" href={builderHref(slug, { tab: "view" })} aria-current={tab === "view" ? "page" : undefined}>{t("builder.tab.view")}</a>
         </nav>
         <!-- shortcut: Review and save only refuses while a check fails; step 18 brings the review it opens. -->
         <button type="button" class="primary" disabled={checks.length > 0} aria-describedby={checks.length ? "builder-errors" : undefined}
@@ -227,13 +258,26 @@
         >
       </div>
       <!-- shortcut: step 17 fills Settings. -->
-      <section aria-label={tab === "settings" ? t("builder.tab.settings") : t("builder.tab.fields")} bind:this={root}>
-        {#if tab === "fields" && loaded}
-          {#if summary.length}
-            <div id="builder-errors" class="summary"><ErrorSummary items={summary} onreveal={reveal} /></div>
+      <section
+        aria-label={tab === "settings" ? t("builder.tab.settings") : tab === "view" ? t("builder.tab.view") : t("builder.tab.fields")}
+        class:split={tab !== "settings"}
+        class:viewing={tab === "view"}
+        bind:this={root}
+      >
+        {#if tab !== "settings" && loaded}
+          <div class="list">
+            {#if summary.length}
+              <div id="builder-errors" class="summary"><ErrorSummary items={summary} onreveal={reveal} /></div>
+            {/if}
+            <FieldList {draft} list={draft.schema.fields} label={name} depth={0} {selected} onselect={(f) => (selected = f)} />
+            <Removed {draft} />
+          </div>
+          {#if EditorView}
+            <!-- Another draft is another sample: nothing typed for one carries to the next. -->
+            {#key loaded.draft}
+              <EditorView {draft} world={loaded.world} baseline={loaded.entry} {selected} onselect={pick} />
+            {/key}
           {/if}
-          <FieldList {draft} list={draft.schema.fields} label={name} depth={0} {selected} onselect={(f) => (selected = f)} />
-          <Removed {draft} />
         {/if}
         <p class="vh" role="status">{said}</p>
       </section>
@@ -271,6 +315,42 @@
   section {
     max-width: 60rem;
     padding-top: 1rem;
+  }
+  /* The list and the editor view (D5): side by side from 1100 px, the view a tab of its own
+     down to 960 px, and stacked below that. */
+  section.split {
+    max-width: none;
+  }
+  @media (width < 960px) {
+    .split > :global(.view) {
+      margin-top: 1.5rem;
+    }
+  }
+  @media (width < 960px), (width >= 1100px) {
+    nav a.mid {
+      display: none;
+    }
+  }
+  @media (width >= 1100px) {
+    section.split {
+      display: grid;
+      grid-template-columns: 35rem minmax(0, 1fr);
+      gap: 1.5rem;
+      align-items: start;
+    }
+    /* Under the top bar, scrolling on its own, so it stays beside whichever row is open. */
+    .split > :global(.view) {
+      position: sticky;
+      top: 4rem;
+      max-height: calc(100vh - 5rem);
+      overflow-y: auto;
+    }
+  }
+  @media (960px <= width < 1100px) {
+    .split:not(.viewing) > :global(.view),
+    .split.viewing > .list {
+      display: none;
+    }
   }
   .summary {
     margin-bottom: 0.5rem;
