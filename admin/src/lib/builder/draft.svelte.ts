@@ -21,8 +21,11 @@ export type Draft = {
   forget(f: Field): void;
   /** Old path to new name, for every loaded field whose name changed (D3). */
   renames(): Record<string, string>;
-  /** Writes `target[key]`, or removes it when `value` is `undefined` or the server's default
-   * (`fallback`), with each parent object that leaves empty. */
+  /** Writes `target[key]`, or removes it when `value` is `undefined` or equals `fallback`. Pass
+   * `fallback` only where the server's compact form leaves a default out: a field's keys holding
+   * `false` or `null`, and a field's `admin`. A field's, tab's or block's `admin` left empty goes
+   * too; any other object stays, since an empty `upload` or `versions` means on. A value
+   * replaces what's there, so `set(f, "admin", {…})` must carry the keys `f.admin` had. */
   set(target: Obj, key: string, value: unknown, fallback?: unknown): void;
   /** A copy of `f` with no identity: a new field. */
   duplicate(f: Field): Field;
@@ -31,6 +34,9 @@ export type Draft = {
   removed: Removed[];
   /** Takes `entry` as the loaded schema: the new draft, baseline and version. */
   rebase(entry: SchemaEntry): void;
+  /** Takes `entry` as the baseline and version, keeping this draft. A field whose old path
+   * isn't in theirs loses its identity, so it reviews as an add and theirs as a removal. */
+  adopt(entry: SchemaEntry): void;
   /** The draft as the server's compact form would store it. */
   compact(): Schema;
 };
@@ -61,6 +67,32 @@ function walk(fields: Field[], prefix: string, visit: (f: Obj, path: string) => 
       if (typeof b.slug === "string" && Array.isArray(b.fields)) walk(b.fields as Field[], join(path, b.slug), visit);
     const nodes = isObj(f.upload) && isObj(f.upload.collections) ? f.upload.collections : {};
     for (const [c, n] of Object.entries(nodes)) if (isObj(n) && Array.isArray(n.fields)) walk(n.fields as Field[], join(path, `@${c}`), visit);
+  }
+}
+
+/** Calls `visit` with each field or tab whose identity still counts: it sits under the parent
+ * its old path names (`oldPrefix`, in old names). One moved to another data level is new there,
+ * and so is everything under it. */
+function walkOld(fields: Field[], oldPrefix: string | null, visit: (f: Obj, id: Identity) => void) {
+  const at = (f: Obj, prefix: string | null) => {
+    const id = identities.get(f);
+    if (!f.name || !id || prefix === null || id.originPath !== join(prefix, id.originPath.split(".").at(-1) as string)) return null;
+    visit(f, id);
+    return id.originPath;
+  };
+  for (const f of fields) {
+    if (f.type === "tabs") {
+      for (const tab of f.tabs ?? []) walkOld(tab.fields ?? [], tab.name ? at(tab, oldPrefix) : oldPrefix, visit);
+      continue;
+    }
+    const old = f.name ? at(f, oldPrefix) : oldPrefix;
+    if (Array.isArray(f.fields)) walkOld(f.fields, old, visit);
+    if (f.type !== "blocks" && f.type !== "richText") continue;
+    const under = (key: string) => (old === null ? null : join(old, key));
+    for (const b of (Array.isArray(f.blocks) ? f.blocks : []) as Obj[])
+      if (typeof b.slug === "string" && Array.isArray(b.fields)) walkOld(b.fields as Field[], under(b.slug), visit);
+    const nodes = isObj(f.upload) && isObj(f.upload.collections) ? f.upload.collections : {};
+    for (const [c, n] of Object.entries(nodes)) if (isObj(n) && Array.isArray(n.fields)) walkOld(n.fields as Field[], under(`@${c}`), visit);
   }
 }
 
@@ -121,11 +153,17 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
   const source = entry?.schema ?? fresh;
   if (!source) throw new Error("createDraft needs an entry or a fresh schema");
   let schema = $state(structuredClone(source));
-  let baseline = $state.raw(entry ? structuredClone(entry.schema) : null);
+  // A fresh schema carries its own `kind`: the server writes the default one, compact() doesn't.
+  let baseline = $state.raw<Schema | null>(null);
+  // `baseline` compacted, as `dirty` compares it; `null` while there's nothing saved to lose to.
+  let baselineJson = $state.raw<string | null>(null);
+  const setBaseline = (b: Schema | null) => {
+    baseline = b;
+    baselineJson = b ? canonicalJson(compacted(b)) : null;
+  };
+  setBaseline(entry ? structuredClone(entry.schema) : null);
   let version = $state(entry?.schemaVersion ?? 0);
   const removed: Removed[] = $state([]);
-  // A content type not created yet is clean while it's as it started.
-  const start = canonicalJson(compacted(source));
   const identify = () => walk(schema.fields, "", (f, path) => identities.set(f, { originPath: path }));
   identify();
 
@@ -140,7 +178,7 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
       return baseline;
     },
     set baseline(b) {
-      baseline = b;
+      setBaseline(b);
     },
     get version() {
       return version;
@@ -149,16 +187,14 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
       version = v;
     },
     get dirty() {
-      return canonicalJson(this.compact()) !== (baseline ? canonicalJson(compacted(baseline)) : start);
+      return baselineJson === null || canonicalJson(this.compact()) !== baselineJson;
     },
     identityOf: (f) => identities.get(f),
     forget: (f) => void identities.delete(f),
     renames() {
       const out: Record<string, string> = {};
-      // Keyed by the identity's path, in old names all the way down, as the server reads them.
-      walk(schema.fields, "", (f) => {
-        const id = identities.get(f);
-        if (id && f.name !== id.originPath.split(".").at(-1)) out[id.originPath] = f.name as string;
+      walkOld(schema.fields, "", (f, id) => {
+        if (f.name !== id.originPath.split(".").at(-1)) out[id.originPath] = f.name as string;
       });
       return out;
     },
@@ -167,15 +203,12 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
         target[key] = value;
         return;
       }
+      const links = chain(schema, target);
+      if (!links) throw new Error("set: the target isn't part of this draft");
       delete target[key];
-      const links = chain(schema, target) ?? [];
-      // Up from `target`: an object left empty goes, until a list (a field, a tab) or the schema.
-      for (let i = links.length - 1, obj: object = target; i >= 0; i--) {
-        const [parent, k] = links[i];
-        if (Array.isArray(parent) || Object.keys(obj).length > 0) break;
-        delete (parent as Obj)[k as string];
-        obj = parent;
-      }
+      // A field's, tab's or block's `admin` left empty: the server's compact form drops it.
+      const [owner, k] = links.at(-1) ?? [];
+      if (k === "admin" && owner !== schema && Object.keys(target).length === 0) delete (owner as Obj).admin;
     },
     duplicate: (f) => $state.snapshot(f) as Field,
     remove(list, index) {
@@ -193,10 +226,25 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
     },
     rebase(e) {
       schema = structuredClone(e.schema);
-      baseline = structuredClone(e.schema);
+      setBaseline(structuredClone(e.schema));
       version = e.schemaVersion;
       removed.length = 0;
       identify();
+    },
+    adopt(e) {
+      setBaseline(structuredClone(e.schema));
+      version = e.schemaVersion;
+      const theirs: string[] = [];
+      walk(e.schema.fields, "", (_, path) => theirs.push(path));
+      const forgetGone = (f: Obj) => {
+        const id = identities.get(f);
+        if (id && !theirs.includes(id.originPath)) identities.delete(f);
+      };
+      walk(schema.fields, "", forgetGone);
+      for (const r of removed) {
+        forgetGone(r.field);
+        walk([r.field], "", forgetGone);
+      }
     },
     compact: () => compacted($state.snapshot(schema) as Schema),
   };

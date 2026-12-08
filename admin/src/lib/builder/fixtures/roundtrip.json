@@ -2,31 +2,96 @@
   {
     "slug": "posts",
     "kind": "collection",
-    "labels": { "singular": "Post", "plural": "Posts" },
-    "defaultPopulate": { "title": true, "slug": true },
+    "labels": {
+      "singular": "Post",
+      "plural": "Posts"
+    },
+    "defaultPopulate": {
+      "title": true,
+      "slug": true
+    },
     "access": {
       "read": true,
-      "create": { "signedIn": true },
-      "update": { "or": [{ "role": "admin" }, { "author": { "equals": "$user.id" } }] },
-      "delete": { "role": "admin" },
-      "readDrafts": { "and": [{ "signedIn": true }, { "role": "editor" }] },
+      "create": {
+        "signedIn": true
+      },
+      "update": {
+        "or": [
+          {
+            "role": "admin"
+          },
+          {
+            "author": {
+              "equals": "$user.id"
+            }
+          }
+        ]
+      },
+      "delete": {
+        "role": "admin"
+      },
+      "readDrafts": {
+        "and": [
+          {
+            "signedIn": true
+          },
+          {
+            "role": "editor"
+          }
+        ]
+      },
       "readVersions": false,
-      "publish": { "role": "editor" }
+      "publish": {
+        "role": "editor"
+      }
     },
     "url": "/blog/{slug}",
-    "versions": { "drafts": { "autosave": { "interval": 2000 } }, "maxVersions": 20 },
+    "versions": {
+      "drafts": {
+        "autosave": {
+          "interval": 2000
+        }
+      },
+      "maxVersions": 20
+    },
     "folders": true,
     "admin": {
       "useAsTitle": "title",
-      "defaultColumns": ["title", "status"],
-      "listSearchableFields": ["title", "summary"],
+      "defaultColumns": [
+        "title",
+        "status"
+      ],
+      "listSearchableFields": [
+        "title",
+        "summary"
+      ],
       "group": "Content",
       "description": "Articles on the blog.",
       "hidden": false,
       "hideAPIURL": true,
-      "pagination": { "defaultLimit": 25, "limits": [10, 25, 50] },
-      "preview": { "url": "/preview/{slug}", "shareUrl": "/share/{slug}" },
-      "livePreview": { "url": "/live/{slug}", "breakpoints": [{ "name": "phone", "width": 375, "height": 667 }] }
+      "pagination": {
+        "defaultLimit": 25,
+        "limits": [
+          10,
+          25,
+          50
+        ]
+      },
+      "preview": {
+        "url": "/preview/{slug}",
+        "shareUrl": "/share/{slug}"
+      },
+      "livePreview": {
+        "url": "/live/{slug}",
+        "breakpoints": [
+          {
+            "name": "phone",
+            "label": "Phone",
+            "width": 375,
+            "height": 667
+          }
+        ]
+      }
     },
     "fields": [
       {
@@ -39,85 +104,343 @@
         "default": "Untitled",
         "minLength": 3,
         "maxLength": 120,
-        "access": { "read": true, "create": { "signedIn": true }, "update": { "role": "editor" } },
-        "admin": { "description": "Shown as the headline.", "placeholder": "A title", "position": "sidebar", "width": "50%" }
+        "access": {
+          "read": true,
+          "create": {
+            "signedIn": true
+          },
+          "update": {
+            "role": "editor"
+          }
+        },
+        "admin": {
+          "description": "Shown as the headline.",
+          "placeholder": "A title",
+          "position": "sidebar",
+          "width": "50%"
+        }
       },
-      { "name": "tags", "type": "text", "hasMany": true, "minRows": 1, "maxRows": 5 },
-      { "name": "slug", "type": "slug", "from": "title", "unique": true },
-      { "name": "summary", "type": "textarea", "minLength": 10, "maxLength": 300, "admin": { "readOnly": true, "hidden": true } },
-      { "name": "rating", "type": "number", "min": 0, "max": 5, "integer": true },
-      { "name": "scores", "type": "number", "hasMany": true, "minRows": 0, "maxRows": 3 },
-      { "name": "featured", "type": "checkbox", "default": false },
-      { "name": "pinned", "type": "boolean" },
-      { "name": "publishOn", "type": "date", "dateOnly": true },
-      { "name": "contact", "type": "email" },
-      { "name": "site", "type": "url" },
-      { "name": "where", "type": "point" },
-      { "name": "extra", "type": "json", "default": { "x": null, "y": false } },
+      {
+        "name": "tags",
+        "type": "text",
+        "hasMany": true,
+        "minRows": 1,
+        "maxRows": 5
+      },
+      {
+        "name": "slug",
+        "type": "slug",
+        "from": "title",
+        "unique": true
+      },
+      {
+        "name": "summary",
+        "type": "textarea",
+        "minLength": 10,
+        "maxLength": 300,
+        "admin": {
+          "readOnly": true,
+          "hidden": true
+        }
+      },
+      {
+        "name": "rating",
+        "type": "number",
+        "min": 0.5,
+        "max": 4.5
+      },
+      {
+        "name": "count",
+        "type": "number",
+        "integer": true
+      },
+      {
+        "name": "scores",
+        "type": "number",
+        "hasMany": true,
+        "minRows": 0,
+        "maxRows": 3
+      },
+      {
+        "name": "featured",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "name": "pinned",
+        "type": "boolean"
+      },
+      {
+        "name": "publishOn",
+        "type": "date",
+        "dateOnly": true
+      },
+      {
+        "name": "contact",
+        "type": "email"
+      },
+      {
+        "name": "site",
+        "type": "url"
+      },
+      {
+        "name": "where",
+        "type": "point"
+      },
+      {
+        "name": "extra",
+        "type": "json",
+        "default": {
+          "x": null,
+          "y": false
+        }
+      },
       {
         "name": "kind",
         "type": "select",
-        "options": ["news", { "label": "Opinion", "value": "opinion" }],
+        "options": [
+          "news",
+          {
+            "label": "Opinion",
+            "value": "opinion"
+          }
+        ],
         "multiple": true,
-        "admin": { "condition": { "field": "featured", "equals": true } }
+        "admin": {
+          "condition": {
+            "field": "featured",
+            "equals": true
+          }
+        }
       },
-      { "name": "tone", "type": "radio", "options": ["calm", "loud"], "admin": { "condition": { "field": "kind", "in": ["news"] } } },
-      { "name": "snippet", "type": "code", "language": "rust", "admin": { "condition": { "field": "tags", "exists": true } } },
+      {
+        "name": "tone",
+        "type": "radio",
+        "options": [
+          "calm",
+          "loud"
+        ],
+        "admin": {
+          "condition": {
+            "field": "kind",
+            "in": [
+              "news"
+            ]
+          }
+        }
+      },
+      {
+        "name": "snippet",
+        "type": "code",
+        "language": "rust",
+        "admin": {
+          "condition": {
+            "field": "tags",
+            "exists": true
+          }
+        }
+      },
       {
         "name": "author",
         "type": "relationship",
         "relationTo": "users",
         "default": "$user.id",
         "maxDepth": 2,
-        "access": { "create": false, "update": false }
+        "access": {
+          "create": false,
+          "update": false
+        }
       },
       {
         "name": "related",
         "type": "relationship",
-        "relationTo": ["posts", "pages"],
+        "relationTo": [
+          "posts",
+          "pages"
+        ],
         "hasMany": true,
         "minRows": 1,
         "maxRows": 4,
-        "filterOptions": { "title": { "exists": true } }
+        "filterOptions": {
+          "title": {
+            "exists": true
+          }
+        }
       },
-      { "name": "cover", "type": "upload", "relationTo": "media", "displayPreview": true },
-      { "name": "authorName", "type": "text", "virtual": "author.name" },
+      {
+        "name": "cover",
+        "type": "upload",
+        "relationTo": "media",
+        "displayPreview": true
+      },
+      {
+        "name": "authorName",
+        "type": "text",
+        "virtual": "author.name"
+      },
       {
         "name": "comments",
         "type": "join",
         "collection": "comments",
         "on": "post",
-        "where": { "approved": { "equals": true } },
+        "where": {
+          "approved": {
+            "equals": true
+          }
+        },
         "defaultLimit": 10,
         "defaultSort": "-createdAt"
       },
-      { "name": "seo", "type": "group", "fields": [{ "name": "title", "type": "text" }, { "name": "image", "type": "upload", "relationTo": "media" }] },
-      { "name": "items", "type": "array", "minRows": 1, "maxRows": 10, "fields": [{ "name": "label", "type": "text", "admin": { "condition": { "field": "items.value", "notEquals": "" } } }, { "name": "value", "type": "text" }] },
+      {
+        "name": "seo",
+        "type": "group",
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "image",
+            "type": "upload",
+            "relationTo": "media"
+          }
+        ]
+      },
+      {
+        "name": "items",
+        "type": "array",
+        "minRows": 1,
+        "maxRows": 10,
+        "fields": [
+          {
+            "name": "label",
+            "type": "text",
+            "admin": {
+              "condition": {
+                "field": "items.value",
+                "notEquals": ""
+              }
+            }
+          },
+          {
+            "name": "value",
+            "type": "text"
+          }
+        ]
+      },
       {
         "name": "layout",
         "type": "blocks",
         "minRows": 0,
         "maxRows": 20,
         "blocks": [
-          { "slug": "hero", "labels": { "singular": "Hero", "plural": "Heroes" }, "fields": [{ "name": "heading", "type": "text" }] },
-          { "blockRef": "callout" }
+          {
+            "slug": "hero",
+            "labels": {
+              "singular": "Hero",
+              "plural": "Heroes"
+            },
+            "fields": [
+              {
+                "name": "heading",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "blockRef": "callout"
+          }
         ]
       },
       {
         "name": "body",
         "type": "richText",
-        "features": ["bold", "italic", "link", "heading", "block", "upload", "relationship"],
-        "relationTo": ["posts", "media"],
-        "blocks": [{ "slug": "quote", "fields": [{ "name": "text", "type": "textarea" }] }],
-        "upload": { "collections": { "media": { "fields": [{ "name": "caption", "type": "text" }] } } }
+        "features": [
+          "bold",
+          "italic",
+          "link",
+          "heading",
+          "block",
+          "upload",
+          "relationship"
+        ],
+        "relationTo": [
+          "posts",
+          "media"
+        ],
+        "blocks": [
+          {
+            "slug": "quote",
+            "fields": [
+              {
+                "name": "text",
+                "type": "textarea"
+              }
+            ]
+          }
+        ],
+        "upload": {
+          "collections": {
+            "media": {
+              "fields": [
+                {
+                  "name": "caption",
+                  "type": "text"
+                }
+              ]
+            }
+          }
+        }
       },
-      { "type": "row", "fields": [{ "name": "left", "type": "text", "admin": { "width": "240px" } }, { "name": "right", "type": "text" }] },
-      { "type": "collapsible", "label": "More", "initiallyCollapsed": true, "fields": [{ "name": "note", "type": "textarea" }] },
+      {
+        "type": "row",
+        "fields": [
+          {
+            "name": "left",
+            "type": "text",
+            "admin": {
+              "width": "240px"
+            }
+          },
+          {
+            "name": "right",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "type": "collapsible",
+        "label": "More",
+        "initiallyCollapsed": true,
+        "fields": [
+          {
+            "name": "note",
+            "type": "textarea"
+          }
+        ]
+      },
       {
         "type": "tabs",
         "tabs": [
-          { "label": "Main", "fields": [{ "name": "lede", "type": "text" }] },
-          { "name": "meta", "label": "Meta", "fields": [{ "name": "keywords", "type": "text" }] }
+          {
+            "label": "Main",
+            "fields": [
+              {
+                "name": "lede",
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "name": "meta",
+            "label": "Meta",
+            "fields": [
+              {
+                "name": "keywords",
+                "type": "text"
+              }
+            ]
+          }
         ]
       }
     ]
@@ -125,24 +448,59 @@
   {
     "slug": "site",
     "kind": "global",
-    "labels": { "singular": "Site", "plural": "Site" },
-    "access": { "read": true, "update": { "role": "admin" } },
-    "versions": true,
-    "admin": { "group": "Settings" },
-    "fields": [{ "name": "name", "type": "text", "required": true }]
+    "labels": {
+      "singular": "Site",
+      "plural": "Site"
+    },
+    "access": {
+      "read": true,
+      "update": {
+        "role": "admin"
+      }
+    },
+    "versions": {
+      "drafts": false,
+      "maxVersions": 100
+    },
+    "admin": {
+      "group": "Settings"
+    },
+    "fields": [
+      {
+        "name": "name",
+        "type": "text",
+        "required": true
+      }
+    ]
   },
   {
     "slug": "callout",
     "kind": "block",
-    "labels": { "singular": "Callout", "plural": "Callouts" },
-    "fields": [{ "name": "heading", "type": "text" }, { "name": "target", "type": "relationship", "relationTo": "posts" }]
+    "labels": {
+      "singular": "Callout",
+      "plural": "Callouts"
+    },
+    "fields": [
+      {
+        "name": "heading",
+        "type": "text"
+      },
+      {
+        "name": "target",
+        "type": "relationship",
+        "relationTo": "posts"
+      }
+    ]
   },
   {
     "slug": "media",
     "kind": "collection",
     "upload": {
       "storage": "default",
-      "mimeTypes": ["image/*", "application/pdf"],
+      "mimeTypes": [
+        "image/*",
+        "application/pdf"
+      ],
       "filesizeLimit": 10485760,
       "imageSizes": [
         {
@@ -152,33 +510,209 @@
           "fit": "cover",
           "position": "centre",
           "withoutEnlargement": true,
-          "formatOptions": { "format": "webp", "options": { "quality": 80 } },
-          "crop": true
+          "formatOptions": {
+            "format": "webp",
+            "options": {
+              "quality": 80,
+              "effort": null,
+              "lossless": false,
+              "progressive": false
+            }
+          },
+          "crop": "centre"
         },
-        { "name": "wide", "width": 1600 }
+        {
+          "name": "wide",
+          "width": 1600,
+          "crop": null,
+          "fit": "cover",
+          "formatOptions": null,
+          "height": null,
+          "withoutEnlargement": null
+        }
       ],
       "adminThumbnail": "thumb",
       "crop": false,
       "focalPoint": false,
-      "formatOptions": { "format": "avif", "options": { "quality": 60, "lossless": false, "effort": 4, "progressive": true } },
-      "resizeOptions": { "width": 2400 },
-      "trimOptions": { "threshold": 10 },
+      "formatOptions": {
+        "format": "avif",
+        "options": {
+          "quality": 60,
+          "lossless": false,
+          "effort": 4,
+          "progressive": true
+        }
+      },
+      "resizeOptions": {
+        "width": 2400,
+        "fit": "cover",
+        "height": null,
+        "position": "centre",
+        "withoutEnlargement": null
+      },
+      "trimOptions": {
+        "threshold": 10,
+        "background": null
+      },
       "withMetadata": true,
-      "constructorOptions": { "limitInputPixels": 40000000, "failOn": "error" },
+      "constructorOptions": {
+        "limitInputPixels": 40000000,
+        "failOn": "error"
+      },
       "staticDir": "media",
       "disableLocalStorage": false,
       "filesRequiredOnCreate": false,
-      "filenameCompoundIndex": ["filename", "alt"],
-      "pasteURL": { "allowList": [{ "hostname": "images.example.com" }] },
-      "skipSafeFetch": [{ "hostname": "intranet" }],
+      "filenameCompoundIndex": [
+        "filename",
+        "alt"
+      ],
+      "pasteURL": {
+        "allowList": [
+          {
+            "hostname": "images.example.com",
+            "pathname": null,
+            "port": null,
+            "protocol": null,
+            "search": null
+          }
+        ]
+      },
+      "skipSafeFetch": [
+        {
+          "hostname": "intranet",
+          "pathname": null,
+          "port": null,
+          "protocol": null,
+          "search": null
+        }
+      ],
       "allowRestrictedFileTypes": true,
       "bulkUpload": true,
       "displayPreview": true,
       "hideFileInputOnCreate": true,
       "hideRemoveFile": true,
       "cacheTags": false,
-      "modifyResponseHeaders": { "Cache-Control": "public, max-age=60" }
+      "modifyResponseHeaders": {
+        "Cache-Control": "public, max-age=60"
+      }
     },
-    "fields": [{ "name": "alt", "type": "text", "required": true }]
+    "fields": [
+      {
+        "name": "alt",
+        "type": "text",
+        "required": true
+      }
+    ]
+  },
+  {
+    "slug": "files",
+    "kind": "collection",
+    "upload": true,
+    "fields": [
+      {
+        "name": "alt",
+        "type": "text"
+      }
+    ]
+  },
+  {
+    "slug": "notes",
+    "kind": "collection",
+    "versions": {
+      "drafts": true,
+      "maxVersions": 100
+    },
+    "fields": [
+      {
+        "name": "title",
+        "type": "text"
+      }
+    ]
+  },
+  {
+    "slug": "clips",
+    "kind": "collection",
+    "upload": {
+      "pasteURL": true,
+      "skipSafeFetch": true,
+      "adminThumbnail": null,
+      "allowRestrictedFileTypes": false,
+      "bulkUpload": false,
+      "cacheTags": false,
+      "constructorOptions": null,
+      "crop": true,
+      "disableLocalStorage": false,
+      "displayPreview": false,
+      "filenameCompoundIndex": null,
+      "filesRequiredOnCreate": true,
+      "filesizeLimit": null,
+      "focalPoint": true,
+      "formatOptions": null,
+      "hideFileInputOnCreate": false,
+      "hideRemoveFile": false,
+      "imageSizes": [],
+      "mimeTypes": [],
+      "modifyResponseHeaders": {},
+      "resizeOptions": null,
+      "staticDir": null,
+      "storage": "default",
+      "trimOptions": null,
+      "withMetadata": false
+    },
+    "fields": []
+  },
+  {
+    "slug": "scans",
+    "kind": "collection",
+    "upload": {
+      "pasteURL": false,
+      "adminThumbnail": null,
+      "allowRestrictedFileTypes": false,
+      "bulkUpload": false,
+      "cacheTags": false,
+      "constructorOptions": null,
+      "crop": true,
+      "disableLocalStorage": false,
+      "displayPreview": false,
+      "filenameCompoundIndex": null,
+      "filesRequiredOnCreate": true,
+      "filesizeLimit": null,
+      "focalPoint": true,
+      "formatOptions": null,
+      "hideFileInputOnCreate": false,
+      "hideRemoveFile": false,
+      "imageSizes": [],
+      "mimeTypes": [],
+      "modifyResponseHeaders": {},
+      "resizeOptions": null,
+      "skipSafeFetch": false,
+      "staticDir": null,
+      "storage": "default",
+      "trimOptions": null,
+      "withMetadata": false
+    },
+    "fields": []
+  },
+  {
+    "slug": "users",
+    "kind": "collection",
+    "admin": {
+      "useAsTitle": "name"
+    },
+    "fields": [
+      {
+        "name": "name",
+        "type": "text",
+        "required": true
+      },
+      {
+        "name": "role",
+        "type": "select",
+        "options": [
+          "admin",
+          "editor"
+        ]
+      }
+    ]
   }
 ]

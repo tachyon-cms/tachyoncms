@@ -19,6 +19,9 @@ test("every fixture round-trips byte-identical untouched", () => {
     expect(draft.dirty, schema.slug).toBe(false);
     expect(draft.renames(), schema.slug).toEqual({});
   }
+  // These are in the server's compact form (a Rust test checks it), so compacting changes nothing.
+  for (const schema of roundtrip as unknown as Schema[])
+    expect(canonicalJson(createDraft(entry(schema)).compact()), schema.slug).toBe(canonicalJson(schema));
 });
 
 test("set drops a key that returns to its default", () => {
@@ -41,13 +44,33 @@ test("set removes a parent left empty", () => {
   expect("admin" in f).toBe(false);
   expect(draft.dirty).toBe(false);
 
-  const m = createDraft(entry({ slug: "media", fields: [], upload: { constructorOptions: { failOn: "error" } } }));
-  const constructorOptions = (m.schema.upload as { constructorOptions: Record<string, unknown> }).constructorOptions;
-  m.set(constructorOptions, "failOn", "warning");
-  expect(m.dirty).toBe(true);
-  m.set(constructorOptions, "failOn", undefined);
-  expect("upload" in m.schema).toBe(false);
-  expect(m.compact()).toEqual({ slug: "media", fields: [] });
+  const tab = { label: "A", admin: { description: "x" }, fields: [] };
+  const t = createDraft(posts([{ type: "tabs", tabs: [tab] }]));
+  const added = (t.schema.fields[0].tabs ?? [])[0] as Record<string, unknown>;
+  t.set(added.admin as Record<string, unknown>, "description", undefined);
+  expect("admin" in added).toBe(false);
+});
+
+test("an emptied upload or versions stays, since empty there means on", () => {
+  const m = createDraft(entry({ slug: "media", fields: [], upload: true }));
+  m.set(m.schema, "upload", { withMetadata: true });
+  m.set(m.schema.upload as Record<string, unknown>, "withMetadata", false, false);
+  expect(m.schema.upload).toEqual({});
+  const c = createDraft(entry({ slug: "media", fields: [], upload: { constructorOptions: { failOn: "error" } } }));
+  const constructorOptions = (c.schema.upload as { constructorOptions: Record<string, unknown> }).constructorOptions;
+  c.set(constructorOptions, "failOn", undefined);
+  expect(c.schema.upload).toEqual({ constructorOptions: {} });
+
+  const v = createDraft(entry({ slug: "posts", fields: [], versions: { maxVersions: 20 } }));
+  v.set(v.schema.versions as Record<string, unknown>, "maxVersions", 100);
+  expect(v.schema.versions).toEqual({ maxVersions: 100 });
+  v.set(v.schema.versions as Record<string, unknown>, "maxVersions", undefined);
+  expect(v.schema.versions).toEqual({});
+});
+
+test("set on an object outside the draft throws", () => {
+  const draft = createDraft(posts([{ name: "title", type: "text" }]));
+  expect(() => draft.set({ a: 1 }, "a", undefined)).toThrow();
 });
 
 test("a set that doesn't empty its parent keeps it", () => {
@@ -210,9 +233,9 @@ test("new and duplicated fields have no identity", () => {
   const fresh = createDraft(null, { slug: "", kind: "collection", fields: [] });
   expect(fresh.baseline).toBeNull();
   expect(fresh.version).toBe(0);
-  expect(fresh.dirty).toBe(false);
-  fresh.schema.fields.push({ name: "title", type: "text" });
+  // Not saved yet, so there's something to lose from the start.
   expect(fresh.dirty).toBe(true);
+  fresh.schema.fields.push({ name: "title", type: "text" });
   expect(fresh.identityOf(fresh.schema.fields[0])).toBeUndefined();
 });
 
@@ -249,6 +272,68 @@ test("rebase makes an entry the new baseline and version", () => {
   expect(draft.dirty).toBe(false);
   expect(draft.renames()).toEqual({});
   expect(draft.identityOf(draft.schema.fields[0])).toEqual({ originPath: "strapline" });
+});
+
+test("a field moved to another data level and renamed is new there", () => {
+  const draft = createDraft(
+    posts([
+      { name: "title", type: "text" },
+      { name: "seo", type: "group", fields: [{ name: "image", type: "text" }] },
+    ]),
+  );
+  const title = draft.schema.fields.splice(0, 1)[0];
+  (draft.schema.fields[0].fields as Field[]).push(title);
+  draft.set(title, "name", "headline");
+  // Out of the group too: its old parent is gone from its path, so its children are new as well.
+  const seo = draft.schema.fields[0];
+  draft.set(seo, "name", "meta");
+  expect(draft.renames()).toEqual({ seo: "meta" });
+  draft.schema.fields.push({ name: "wrap", type: "group", fields: [draft.schema.fields.splice(0, 1)[0]] });
+  draft.set((seo.fields as Field[])[0], "name", "picture");
+  expect(draft.renames()).toEqual({});
+});
+
+test("a named tab made unnamed moves its fields up a level", () => {
+  const tabs = (): Field[] => [{ type: "tabs", tabs: [{ name: "meta", label: "Meta", fields: [{ name: "keywords", type: "text" }] }] }];
+  const draft = createDraft(posts(tabs()));
+  const meta = (draft.schema.fields[0].tabs ?? [])[0];
+  draft.set(meta, "name", undefined);
+  expect(draft.renames()).toEqual({});
+  draft.set(meta.fields[0], "name", "terms");
+  expect(draft.renames()).toEqual({});
+});
+
+test("a field removed and one added under its name is not a rename", () => {
+  const draft = createDraft(posts([{ name: "subtitle", type: "text" }]));
+  draft.remove(draft.schema.fields, 0);
+  draft.schema.fields.push({ name: "subtitle", type: "textarea" });
+  expect(draft.identityOf(draft.schema.fields[0])).toBeUndefined();
+  expect(draft.renames()).toEqual({});
+});
+
+test("adopting their version forgets identities whose path they removed", () => {
+  const draft = createDraft(
+    posts([
+      { name: "subtitle", type: "text" },
+      { name: "summary", type: "text" },
+      { name: "gone", type: "text" },
+    ]),
+  );
+  const [subtitle, summary] = draft.schema.fields;
+  draft.set(subtitle, "name", "lede");
+  draft.set(subtitle, "required", true);
+  draft.set(summary, "name", "excerpt");
+  const removed = draft.remove(draft.schema.fields, 2);
+  // They renamed subtitle to strapline and saved first.
+  const theirs = { slug: "posts", kind: "collection" as const, fields: [{ name: "strapline", type: "text" }, { name: "summary", type: "text" }] };
+  draft.adopt(entry(theirs, 5));
+  expect(draft.version).toBe(5);
+  expect(draft.baseline).toEqual(theirs);
+  expect(draft.renames()).toEqual({ summary: "excerpt" });
+  expect(draft.identityOf(subtitle)).toBeUndefined();
+  expect(draft.identityOf(removed.field)).toBeUndefined();
+  expect(draft.schema.fields.map((f) => f.name)).toEqual(["lede", "excerpt"]);
+  expect(draft.dirty).toBe(true);
 });
 
 test("compact drops what the server's compact form drops", () => {
