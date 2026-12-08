@@ -6,6 +6,8 @@
 //! job worker instead: the route answers 202 with the job, which `GET /api/admin/jobs/{id}`
 //! reports on until it holds what the route would have answered.
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
@@ -316,6 +318,24 @@ fn shown(
     Ok(Some(out))
 }
 
+/// `entry` with its schema's pending job, if it has one, so the builder can hold the schema
+/// read-only until the job ends. Only Schemas holders get it: the job is an Admin's change.
+fn with_pending(
+    mut entry: Value,
+    slug: &str,
+    pending: &HashMap<String, jobs::PendingSchemaJob>,
+) -> Value {
+    if let Some(s) = pending.get(slug) {
+        entry["pendingJob"] = json!({
+            "id": s.id,
+            "kind": s.kind,
+            "state": s.state,
+            "runAt": s.run_at.format(&Rfc3339).ok(),
+        });
+    }
+    entry
+}
+
 /// `to_json` for a schema `shown` gave.
 fn shown_json((c, data_only): &Shown) -> Value {
     let mut v = entry_json(c, data_only);
@@ -332,7 +352,12 @@ pub async fn list(
 ) -> Result<Json<Value>, ApiError> {
     let all = collections::list(&state.pool).await?;
     let docs: Vec<Value> = match shown(&principal, &access, &all)? {
-        None => all.iter().map(to_json).collect(),
+        None => {
+            let pending = jobs::pending_schema_jobs(&state.pool).await?;
+            all.iter()
+                .map(|c| with_pending(to_json(c), &c.schema.slug, &pending))
+                .collect()
+        }
         Some(shown) => shown.iter().map(shown_json).collect(),
     };
     Ok(Json(json!({ "docs": docs })))
@@ -437,7 +462,10 @@ pub async fn get_one(
             .cloned()
     };
     Ok(Json(match shown(&principal, &access, &all)? {
-        None => to_json(&found(&all)?),
+        None => {
+            let pending = jobs::pending_schema_jobs(&state.pool).await?;
+            with_pending(to_json(&found(&all)?), &slug, &pending)
+        }
         Some(shown) => {
             let entry = shown.into_iter().find(|(c, _)| c.schema.slug == slug);
             shown_json(&entry.ok_or(ApiError::NotFound)?)
