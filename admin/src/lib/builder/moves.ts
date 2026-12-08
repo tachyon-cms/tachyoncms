@@ -7,15 +7,16 @@ export type Target = { list: Field[]; index: number; level: string; label: strin
 
 type Obj = Record<string, unknown>;
 /** A field list, its data level, the name of what holds it, and, when that's a layout container
- * (a row, a collapsible, an unnamed tab), the list and index of the field that is. */
-type Place = { list: Field[]; level: string; label: string; parent?: Field[]; at?: number };
+ * (a row, a collapsible, an unnamed tab), the list and index of the field that is. `block` marks
+ * a block type's own fields. */
+type Place = { list: Field[]; level: string; label: string; parent?: Field[]; at?: number; block?: boolean };
 
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 const join = (prefix: string, name: string) => (prefix ? `${prefix}.${name}` : name);
 const nameOf = (f: Field) => f.label ?? f.name ?? f.type;
 
 /** Every field list under `fields`, in document order, as the server's data paths see them. */
-function places(fields: Field[], level: string, label: string, out: Place[] = [], parent?: Pick<Place, "parent" | "at">): Place[] {
+function places(fields: Field[], level: string, label: string, out: Place[] = [], parent?: Pick<Place, "parent" | "at" | "block">): Place[] {
   out.push({ list: fields, level, label, ...parent });
   fields.forEach((f, at) => {
     if (f.type === "tabs") {
@@ -30,7 +31,7 @@ function places(fields: Field[], level: string, label: string, out: Place[] = []
     for (const b of (Array.isArray(f.blocks) ? f.blocks : []) as Obj[])
       if (typeof b.slug === "string" && Array.isArray(b.fields)) {
         const labels = isObj(b.labels) ? b.labels : {};
-        places(b.fields as Field[], join(path, b.slug), (labels.singular as string | undefined) ?? b.slug, out);
+        places(b.fields as Field[], join(path, b.slug), (labels.singular as string | undefined) ?? b.slug, out, { block: true });
       }
     const nodes = isObj(f.upload) && isObj(f.upload.collections) ? f.upload.collections : {};
     for (const [c, n] of Object.entries(nodes)) if (isObj(n) && Array.isArray(n.fields)) places(n.fields as Field[], join(path, `@${c}`), c, out);
@@ -55,6 +56,12 @@ function target(schema: Schema, p: Place, index: number): Target {
 /** The data path prefix of `list`'s fields: `""` at the top, `seo`, `layout.hero`, `body.@media`. */
 export function levelOf(schema: Schema, list: Field[]): string {
   return find(schema, list).level;
+}
+
+/** Whether `list` holds a block row's fields: a block type's, or a layout container's inside one. */
+export function inBlockRow(schema: Schema, list: Field[]): boolean {
+  const level = levelOf(schema, list);
+  return all(schema).some((p) => p.block && p.level === level);
 }
 
 /** Every place `field` can go but where it is: in its own data level (`same`), and in the others,

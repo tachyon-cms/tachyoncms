@@ -7,7 +7,9 @@
   import { labelOf } from "#lib/schema/labels.ts";
   import { errorText, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
+  import AddField from "./AddField.svelte";
   import { createDraft, type Draft } from "./draft.svelte.ts";
+  import { namesAt, reservedAt } from "./types.ts";
 
   // The page both `new/` and `edit/[slug]/` mount: with a slug, the stored type; without, a
   // fresh one of `kind` that step 19's create flow saves (pre-flight M13).
@@ -18,6 +20,7 @@
   const draft = $derived(loaded?.draft);
   let failed = $state<Problem | null>(null);
   let missing = $state(false);
+  let adding = $state(false);
 
   const tab = $derived(page.url.searchParams.get("tab") === "settings" ? "settings" : "fields");
   const name = $derived.by(() => {
@@ -61,8 +64,28 @@
         <a href={builderHref(slug, { tab: "fields" })} aria-current={tab === "fields" ? "page" : undefined}>{t("builder.tab.fields")}</a>
         <a href={builderHref(slug, { tab: "settings" })} aria-current={tab === "settings" ? "page" : undefined}>{t("builder.tab.settings")}</a>
       </nav>
-      <!-- shortcut: the tabs are empty; step 12 fills Fields from `loaded`, step 17 Settings. -->
-      <section aria-label={tab === "settings" ? t("builder.tab.settings") : t("builder.tab.fields")}></section>
+      <!-- shortcut: Fields has only Add field until step 12.2's field list; step 17 fills Settings. -->
+      <section aria-label={tab === "settings" ? t("builder.tab.settings") : t("builder.tab.fields")}>
+        {#if tab === "fields" && loaded}
+          {@const fields = draft.schema.fields}
+          <button type="button" class="add" onclick={() => (adding = true)}><span aria-hidden="true">+</span> {t("builder.add.submit")}</button>
+          {#if adding}
+            <AddField
+              place={{ top: draft.schema.kind !== "block", inList: draft.schema.kind === "block", global: draft.schema.kind === "global" }}
+              world={loaded.world}
+              taken={[...namesAt(fields), ...reservedAt(draft.schema, fields)]}
+              to={name}
+              schema={draft.schema}
+              list={fields}
+              onadd={(f) => {
+                fields.push(f);
+                adding = false;
+              }}
+              onclose={() => (adding = false)}
+            />
+          {/if}
+        {/if}
+      </section>
     {/if}
   {/if}
 </main>
@@ -91,6 +114,9 @@
   }
   nav a:hover {
     color: var(--c-text);
+  }
+  .add {
+    margin-top: 1rem;
   }
   nav a[aria-current="page"] {
     color: var(--c-text);

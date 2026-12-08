@@ -1,0 +1,175 @@
+import { t } from "#lib/i18n/t.ts";
+import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
+import { ACCOUNT_KEYS, BLOCK_ROW_KEYS, RESERVED_FIELD_NAMES, builtInNames } from "./checks.ts";
+import { inBlockRow, levelOf } from "./moves.ts";
+
+export type Family = "basic" | "choices" | "content" | "layout" | "advanced";
+/** A type the picker offers: the stored `kind`, or for `virtual` a stored field reading through a
+ * link, whose kind follows what it reads (D8c). */
+export type TypeChoice = { id: string; kind: string; family: Family; virtual?: boolean };
+/** Where a new field goes: the document's own level, inside an array or block row, on a global. */
+export type Place = { top: boolean; inList: boolean; global: boolean };
+
+const family = (f: Family, ids: string): TypeChoice[] => ids.split(" ").map((id) => ({ id, kind: id, family: f }));
+/** Every type, in D7's order. */
+export const TYPES: TypeChoice[] = [
+  ...family("basic", "text textarea number boolean date email url slug"),
+  ...family("choices", "select radio"),
+  ...family("content", "richText upload relationship group array blocks"),
+  ...family("layout", "row collapsible tabs"),
+  ...family("advanced", "code json point join"),
+  { id: "virtual", kind: "text", family: "advanced", virtual: true },
+];
+
+// Literal keys, so the key scan sees each one.
+const NAME: Record<string, () => string> = {
+  text: () => t("builder.type.text"),
+  textarea: () => t("builder.type.textarea"),
+  number: () => t("builder.type.number"),
+  boolean: () => t("builder.type.boolean"),
+  date: () => t("builder.type.date"),
+  email: () => t("builder.type.email"),
+  url: () => t("builder.type.url"),
+  slug: () => t("builder.type.slug"),
+  select: () => t("builder.type.select"),
+  radio: () => t("builder.type.radio"),
+  richText: () => t("builder.type.richText"),
+  upload: () => t("builder.type.upload"),
+  relationship: () => t("builder.type.relationship"),
+  group: () => t("builder.type.group"),
+  array: () => t("builder.type.array"),
+  blocks: () => t("builder.type.blocks"),
+  row: () => t("builder.type.row"),
+  collapsible: () => t("builder.type.collapsible"),
+  tabs: () => t("builder.type.tabs"),
+  code: () => t("builder.type.code"),
+  json: () => t("builder.type.json"),
+  point: () => t("builder.type.point"),
+  join: () => t("builder.type.join"),
+  virtual: () => t("builder.type.virtual"),
+};
+const HINT: Record<string, () => string> = {
+  text: () => t("builder.typeHint.text"),
+  textarea: () => t("builder.typeHint.textarea"),
+  number: () => t("builder.typeHint.number"),
+  boolean: () => t("builder.typeHint.boolean"),
+  date: () => t("builder.typeHint.date"),
+  email: () => t("builder.typeHint.email"),
+  url: () => t("builder.typeHint.url"),
+  slug: () => t("builder.typeHint.slug"),
+  select: () => t("builder.typeHint.select"),
+  radio: () => t("builder.typeHint.radio"),
+  richText: () => t("builder.typeHint.richText"),
+  upload: () => t("builder.typeHint.upload"),
+  relationship: () => t("builder.typeHint.relationship"),
+  group: () => t("builder.typeHint.group"),
+  array: () => t("builder.typeHint.array"),
+  blocks: () => t("builder.typeHint.blocks"),
+  row: () => t("builder.typeHint.row"),
+  collapsible: () => t("builder.typeHint.collapsible"),
+  tabs: () => t("builder.typeHint.tabs"),
+  code: () => t("builder.typeHint.code"),
+  json: () => t("builder.typeHint.json"),
+  point: () => t("builder.typeHint.point"),
+  join: () => t("builder.typeHint.join"),
+  virtual: () => t("builder.typeHint.virtual"),
+};
+const FAMILY: Record<Family, () => string> = {
+  basic: () => t("builder.family.basic"),
+  choices: () => t("builder.family.choices"),
+  content: () => t("builder.family.content"),
+  layout: () => t("builder.family.layout"),
+  advanced: () => t("builder.family.advanced"),
+};
+/** The picker's words for a type: its name and one line on what it holds. */
+export const choiceName = (c: TypeChoice) => NAME[c.id]();
+export const choiceHint = (c: TypeChoice) => HINT[c.id]();
+export const familyName = (f: Family) => FAMILY[f]();
+
+/** The field's type in words, as the list shows it: "Paragraph text". */
+export function typeName(f: Field): string {
+  const id = typeof f.virtual === "string" ? "virtual" : f.type === "checkbox" ? "boolean" : f.type;
+  return Object.hasOwn(NAME, id) ? NAME[id]() : f.type;
+}
+
+const collections = (world: SchemaEntry[]) => world.filter((e) => (e.schema.kind ?? "collection") === "collection");
+const holdsFiles = (s: Schema) => s.upload === true || (typeof s.upload === "object" && s.upload !== null);
+
+/** The types the server takes at `place` (D7); Image or file stays, off, with the reason. */
+export function offered(place: Place, world: SchemaEntry[]): { choice: TypeChoice; reason?: string }[] {
+  const linkable = collections(world);
+  return TYPES.filter(({ id }) => {
+    if (id === "slug") return place.top;
+    if (id === "join") return !place.inList && !place.global;
+    if (id === "virtual") return !place.inList;
+    if (id === "relationship") return linkable.length > 0;
+    return true;
+  }).map((choice) =>
+    choice.id === "upload" && !linkable.some((e) => holdsFiles(e.schema)) ? { choice, reason: t("builder.add.noFiles") } : { choice },
+  );
+}
+
+/** The names the server keeps for itself at `list`'s level (pass them to `apiName` with the
+ * siblings' names). */
+export function reservedAt(schema: Schema, list: Field[]): string[] {
+  if (schema.kind === "block" ? levelOf(schema, list) === "" : inBlockRow(schema, list)) return [...BLOCK_ROW_KEYS];
+  if (levelOf(schema, list) !== "") return [];
+  const out = [...RESERVED_FIELD_NAMES];
+  if (schema.versions?.drafts) out.push("publishedAt");
+  if (holdsFiles(schema)) out.push("uploadEdits");
+  if (schema.slug === "users") out.push(...ACCOUNT_KEYS);
+  for (const name of builtInNames(schema)) if (!out.includes(name)) out.push(name);
+  return out;
+}
+
+/** The names at `list`'s data level, through rows, collapsibles and unnamed tabs; a named tab
+ * counts as one name. */
+export function namesAt(list: Field[]): string[] {
+  return list.flatMap((f): string[] => {
+    if (f.type === "row" || f.type === "collapsible") return namesAt(f.fields ?? []);
+    if (f.type === "tabs") return (f.tabs ?? []).flatMap((tab) => (tab.name ? [tab.name] : namesAt(tab.fields ?? [])));
+    return f.name ? [f.name] : [];
+  });
+}
+
+const MAX = 64;
+/** A name from `label`: its letters and digits camelCased, accents folded, `field` when nothing's
+ * left or it would start with a digit, 64 characters at most, and numbered past `taken`. */
+export function apiName(label: string, taken: string[] = []): string {
+  const words = label.normalize("NFD").match(/[A-Za-z0-9]+/g) ?? [];
+  const cap = (w: string) => w.charAt(0).toUpperCase() + w.slice(1);
+  let base = words.map((w, i) => (i ? cap(w.toLowerCase()) : w.toLowerCase())).join("");
+  if (!base) base = "field";
+  else if (/^\d/.test(base)) base = `field${base}`;
+  base = base.slice(0, MAX);
+  if (!taken.includes(base)) return base;
+  for (let n = 2; ; n++) {
+    const name = `${base.slice(0, MAX - String(n).length)}${n}`;
+    if (!taken.includes(name)) return name;
+  }
+}
+
+/** The options the Add field dialog asks for (D7's short forms), as the keys they write. */
+export function shortForm(choice: TypeChoice): string[] {
+  if (choice.virtual) return ["virtual"];
+  switch (choice.kind) {
+    case "select":
+    case "radio":
+      return ["options"];
+    case "relationship":
+    case "upload":
+      return ["relationTo"];
+    case "slug":
+      return ["from"];
+    case "blocks":
+      return ["blocks"];
+    case "tabs":
+      return ["tabs"];
+    case "collapsible":
+      return ["label"];
+    case "join":
+      return ["collection", "on"];
+    default:
+      return [];
+  }
+}

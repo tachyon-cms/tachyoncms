@@ -72,10 +72,10 @@ export const RULES: readonly string[] = Object.keys(SAY);
 
 // The server's own lists (tachyon-core schema.rs, uploads.rs; tachyon-db auth.rs).
 const RESERVED_SLUGS = ["access", "admin", "auth", "blocks", "globals", "search", "graphql", "plugins", "setup", "upload-instructions", "publish-batch"];
-const RESERVED_FIELD_NAMES = ["id", "createdAt", "updatedAt", "status"];
-const BLOCK_ROW_KEYS = ["id", "blockType"];
+export const RESERVED_FIELD_NAMES = ["id", "createdAt", "updatedAt", "status"];
+export const BLOCK_ROW_KEYS = ["id", "blockType"];
 const DOCUMENT_COLUMNS = ["id", "createdAt", "updatedAt", "status"];
-const ACCOUNT_KEYS = ["email", "role", "password", "currentPassword"];
+export const ACCOUNT_KEYS = ["email", "role", "password", "currentPassword"];
 const MAX_BLOCK_NESTING = 8;
 const LAYOUT = ["row", "collapsible", "tabs"];
 const LISTS = ["array", "blocks", "richText"];
@@ -195,6 +195,9 @@ function dataOf(s: Schema, fields: Field[]): BuiltIn[] {
   if (s.folders === true) add({ name: "folder", type: "relationship", relationTo: "folders" });
   return data;
 }
+
+/** The names the server adds at the top of `s`: an upload's built-ins and the folder link. */
+export const builtInNames = (s: Schema): string[] => dataOf(s, []).map((f) => f.name ?? "");
 
 /** A rich text field's upload nodes and their fields, by collection in sorted order, as the
  * server keeps them. */
