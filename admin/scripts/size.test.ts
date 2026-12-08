@@ -107,5 +107,55 @@ test("no budget is above its ceiling", () => {
 test("the CLI prints each measure against its budget", () => {
   const out = execFileSync("node", [cli, fixture({ "index.html": modulepreload("_app/x.js"), "_app/x.js": "let a = 1;" })], { encoding: "utf8" });
   expect(out).toMatch(/^sign-in JS: 0\.0 KB gzip, budget 67 KB, ceiling 100 KB$/m);
-  expect(out.trim().split("\n")).toHaveLength(4);
+  expect(out.trim().split("\n")).toHaveLength(5);
+});
+
+const app = (dictionary: string) => ({
+  "index.html": modulepreload("_app/immutable/entry/app.a.js"),
+  "_app/immutable/entry/app.a.js": `import"../chunks/start.js";const dictionary={${dictionary}};`,
+  "_app/immutable/chunks/start.js": random(10 * 1024),
+});
+
+test("the builder route is measured on its own", () => {
+  const m = measure(
+    fixture({
+      ...app('"/":[2],"/sign-in":[4],"/content-types/edit/[slug]":[7,[0,5]]'),
+      "_app/immutable/nodes/4.b.js": 'import"../chunks/start.js";',
+      "_app/immutable/nodes/7.c.js": 'import"../chunks/builder.js";import"../chunks/start.js";import("../chunks/lazy.js");',
+      "_app/immutable/chunks/builder.js": random(20 * 1024),
+      "_app/immutable/chunks/lazy.js": random(30 * 1024),
+    }),
+  );
+  expect(m.builder).toBeGreaterThan(20 * 1024);
+  expect(m.builder).toBeLessThan(21 * 1024);
+});
+
+test("a chunk shared with the edit screen isn't the builder's", () => {
+  const m = measure(
+    fixture({
+      ...app('"/":[2],"/sign-in":[4],"/collections/[slug]/[id]":[3],"/content-types/new":[6],"/content-types/edit/[slug]":[7]'),
+      "_app/immutable/nodes/3.a.js": 'import"../chunks/shared.js";',
+      "_app/immutable/nodes/4.b.js": "",
+      // The create route mounts the same builder, so what it shares with it still counts.
+      "_app/immutable/nodes/6.d.js": 'import"../chunks/builder.js";',
+      "_app/immutable/nodes/7.c.js": 'import"../chunks/builder.js";import"../chunks/shared.js";',
+      "_app/immutable/chunks/builder.js": random(20 * 1024),
+      "_app/immutable/chunks/shared.js": random(40 * 1024),
+    }),
+  );
+  expect(m.builder).toBeGreaterThan(20 * 1024);
+  expect(m.builder).toBeLessThan(21 * 1024);
+});
+
+test("an over-budget builder route fails, and an app.js with no builder route fails", () => {
+  const big = measure(
+    fixture({
+      ...app('"/sign-in":[4],"/content-types/edit/[slug]":[7]'),
+      "_app/immutable/nodes/4.b.js": "",
+      "_app/immutable/nodes/7.c.js": random(46 * 1024),
+    }),
+  );
+  expect(overBudget(big).join("\n")).toMatch(/builder route is .* over its 45 KB budget/);
+  const none = measure(fixture({ ...app('"/sign-in":[4]'), "_app/immutable/nodes/4.b.js": "" }));
+  expect(overBudget(none)).toEqual(["app.js names no /content-types/edit/[slug] route, so the builder route could not be measured."]);
 });

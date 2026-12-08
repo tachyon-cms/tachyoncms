@@ -30,7 +30,7 @@ test("an empty install opens on setup, and setup signs you in", { tag: "@cross" 
     await page.getByRole("button", { name: "Finish setup" }).click();
     await expect(page).toHaveURL(`${base}/admin/`);
     await expect(accountMenu(page)).toBeVisible();
-    await expect(page.getByRole("button", { name: "Start from the Blog starter" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "start from a template" })).toBeVisible();
 
     // Done once: from now on setup sends a newcomer to sign in.
     const other = await (await newContext()).newPage();

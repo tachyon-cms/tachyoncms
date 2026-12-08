@@ -52,6 +52,10 @@ export function screenOf(expr, file) {
   if (/sign-in/.test(text)) return "sign-in";
   if (/\/setup\//.test(text)) return "setup";
   if (/\/globals\//.test(text)) return "global";
+  // Before the collections patterns: `edit/new/` is a content type called `new`, not create.
+  if (/\/content-types\/edit\//.test(text)) return "builder";
+  if (/\/content-types\/new\//.test(text)) return "content type create";
+  if (/\/content-types\//.test(text)) return "content types";
   const upload = UPLOAD_SLUGS.test(text) || (/\$\{slug\}/.test(text) && /\bslug\s*=\s*await\s+pics\(/.test(file));
   if (/\/collections\/[^/`"']+\/new\//.test(text)) return upload ? "file create screen" : "create screen";
   if (/\/collections\/[^/`"']+\/(?!new\/)[^/?`"']+\//.test(text)) return upload ? "file edit screen" : "edit screen";

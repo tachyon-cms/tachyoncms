@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { docHref, globalHref, navItems } from "./nav.ts";
+import { builderHref, docHref, globalHref, navItems, newTypeHref, typesHref } from "./nav.ts";
 import type { Access, Schema, SchemaEntry } from "./session.svelte.ts";
 
 const entry = (schema: Partial<Schema> & { slug: string }, builtin = false): SchemaEntry => ({
@@ -81,7 +81,7 @@ test("hidden, blocks, builtin and unreadable are left out", () => {
     schemas: true,
     users: true,
   };
-  expect(navItems(schemas, access).map((i) => i.href)).toEqual(["/admin/collections/posts/"]);
+  expect(navItems(schemas, access).map((i) => i.href)).toEqual(["/admin/collections/posts/", "/admin/content-types/"]);
   expect(navItems(schemas, null)).toEqual([]);
 });
 
@@ -95,4 +95,23 @@ test("docHref keeps the id inside one segment", () => {
   expect(docHref("posts", "0193a5b2")).toBe("/admin/collections/posts/0193a5b2/");
   expect(docHref("a/b", "x?y")).toBe("/admin/collections/a%2Fb/x%3Fy/");
   for (const bad of ["..", "."]) expect(() => docHref("posts", bad)).toThrow("not a document id");
+});
+
+test("Content types is last, in a section of its own, for schemas holders", () => {
+  const schemas = [entry({ slug: "posts" }), entry({ slug: "site", kind: "global" })];
+  const access: Access = { collections: readable("posts"), globals: readable("site"), schemas: true, users: false };
+  expect(navItems(schemas, access).at(-1)).toEqual({ href: "/admin/content-types/", label: "Content types", icon: "blocks", group: "" });
+  const items = navItems(schemas, { ...access, schemas: false });
+  expect(items.map((i) => i.label)).toEqual(["Posts", "Site"]);
+});
+
+test("builderHref puts the builder under edit/", () => {
+  expect(typesHref()).toBe("/admin/content-types/");
+  expect(builderHref("new")).toBe("/admin/content-types/edit/new/");
+  expect(builderHref("posts", { tab: "fields" })).toBe("/admin/content-types/edit/posts/?tab=fields");
+  expect(builderHref("a/b", { tab: "settings", field: "seo.metaTitle" })).toBe(
+    "/admin/content-types/edit/a%2Fb/?tab=settings&field=seo.metaTitle",
+  );
+  for (const bad of ["..", "."]) expect(() => builderHref(bad)).toThrow("not a content type");
+  expect(newTypeHref("block")).toBe("/admin/content-types/new/?kind=block");
 });
