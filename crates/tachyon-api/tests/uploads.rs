@@ -2092,3 +2092,58 @@ async fn upload_limits_hold_no_storage_internals(pool: PgPool) {
         assert_eq!(keys(s), ["local", "name"]);
     }
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn upload_limits_name_a_remote_storage_without_leaking_it(pool: PgPool) {
+    use tachyon_media::storage::{Adapter, Storage};
+    let d = dirs();
+    let root = d.root.join("recognisable-root-dir");
+    std::fs::create_dir_all(&root).unwrap();
+    let s3 = StorageConfig {
+        adapter: Adapter::S3 {
+            bucket: "secret-bucket".into(),
+            endpoint: Some("http://leak.example".parse().unwrap()),
+            region: Some("eu-west-2".into()),
+        },
+        ..StorageConfig::local("unused")
+    };
+    // Throwaway keys: nothing here reaches the network.
+    let keys = |var: &str| {
+        let var = var.to_ascii_lowercase();
+        (var.ends_with("access_key_id") || var.ends_with("secret_access_key"))
+            .then(|| "dummy-key-value".to_owned())
+    };
+    let storages = Storages(std::collections::HashMap::from([
+        (
+            "default".to_owned(),
+            Arc::new(Storage::open("default", &StorageConfig::local(&root)).unwrap()),
+        ),
+        (
+            "s3".to_owned(),
+            Arc::new(Storage::open_with("s3", &s3, keys).unwrap()),
+        ),
+    ]));
+    let mut o = options(&d, 0);
+    o.uploads.storages = Arc::new(storages);
+    let app = tachyon_api::router_with(pool.clone(), o).await.unwrap();
+    let body = json!({"email": ADMIN, "name": "Ada", "password": PASSWORD});
+    send(&app, "POST", "/api/setup", Some(&body.to_string())).await;
+    let app = signed_in(app, ADMIN).await;
+    let got = ok(&app, "GET", "/api/admin/uploads", None).await;
+    assert_eq!(
+        got["storages"],
+        json!([
+            {"name": "default", "local": true},
+            {"name": "s3", "local": false}
+        ])
+    );
+    let text = got.to_string();
+    for secret in [
+        "secret-bucket",
+        "leak.example",
+        "recognisable-root-dir",
+        "dummy-key-value",
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+}
