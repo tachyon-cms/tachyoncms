@@ -169,6 +169,11 @@ pub enum ChangeError {
     /// no `confirm` overrides it.
     #[error("documents would share the file names {0:?}")]
     NameClashes(Vec<String>),
+    /// The stored schema isn't at the version the caller last read: someone else changed
+    /// it since. `label` is its plural label, else its slug. Not under `Db`, whose errors a
+    /// job retries: a stale change stays stale.
+    #[error("{label} changed since it was read")]
+    Stale { label: String },
     #[error(transparent)]
     Db(#[from] DbError),
 }
@@ -187,6 +192,17 @@ pub struct Save<'a> {
     pub schema: &'a CollectionSchema,
     pub renames: &'a Renames,
     pub new: bool,
+    /// The `schema_version` the caller last read, refused as stale when the stored row is
+    /// at another; `None` doesn't check.
+    pub version: Option<i32>,
+}
+
+/// How a stale refusal names a schema: its plural label, else its slug.
+pub fn label_of(schema: &CollectionSchema) -> String {
+    match &schema.labels {
+        Some(l) if !l.plural.is_empty() => l.plural.clone(),
+        _ => schema.slug.clone(),
+    }
 }
 
 /// What a save did, or would do.
@@ -202,12 +218,14 @@ pub async fn preview(
     slug: &str,
     new: &CollectionSchema,
     renames: &Renames,
+    version: Option<i32>,
 ) -> Result<Preview, ChangeError> {
     let save = Save {
         slug,
         schema: new,
         renames,
         new: false,
+        version,
     };
     let mut out = run(pool, &[save], None).await?;
     Ok(out.remove(0).preview)
@@ -219,12 +237,14 @@ pub async fn apply(
     new: &CollectionSchema,
     renames: &Renames,
     confirm: bool,
+    version: Option<i32>,
 ) -> Result<(Collection, Preview), ChangeError> {
     let save = Save {
         slug,
         schema: new,
         renames,
         new: false,
+        version,
     };
     let o = run(pool, &[save], Some(confirm)).await?.remove(0);
     Ok((o.collection, o.preview))
@@ -239,12 +259,14 @@ pub async fn apply_in(
     new: &CollectionSchema,
     renames: &Renames,
     confirm: bool,
+    version: Option<i32>,
 ) -> Result<(Collection, Preview), ChangeError> {
     let save = Save {
         slug,
         schema: new,
         renames,
         new: false,
+        version,
     };
     let o = run_in(conn, &[save], Some(confirm), &HashMap::new())
         .await?
@@ -392,6 +414,7 @@ pub async fn create(pool: &PgPool, schema: &CollectionSchema) -> Result<Collecti
         schema,
         renames: &Renames::new(),
         new: true,
+        version: None,
     };
     Ok(run(pool, &[save], Some(true)).await?.remove(0).collection)
 }
@@ -408,6 +431,7 @@ pub async fn create_in(
         schema,
         renames: &Renames::new(),
         new: true,
+        version: None,
     };
     Ok(run_in(conn, &[save], Some(true), &built.ids)
         .await?
@@ -553,7 +577,7 @@ async fn run(
         let mut tx = pool.begin().await?;
         return run_in(&mut tx, saves, None, &HashMap::new()).await;
     }
-    let owned: Vec<(String, CollectionSchema, Renames, bool)> = saves
+    let owned: Vec<(String, CollectionSchema, Renames, bool, Option<i32>)> = saves
         .iter()
         .map(|s| {
             (
@@ -561,6 +585,7 @@ async fn run(
                 s.schema.clone(),
                 s.renames.clone(),
                 s.new,
+                s.version,
             )
         })
         .collect();
@@ -568,11 +593,12 @@ async fn run(
     let change = tokio::spawn(async move {
         let saves: Vec<Save> = owned
             .iter()
-            .map(|(slug, schema, renames, new)| Save {
+            .map(|(slug, schema, renames, new, version)| Save {
                 slug,
                 schema,
                 renames,
                 new: *new,
+                version: *version,
             })
             .collect();
         let built = prebuild(&pool, &saves).await?;
@@ -828,7 +854,7 @@ async fn run_in(
         })
     };
     let breaks = |slug: &str, e: SchemaError| {
-        ChangeError::Invalid(SchemaError::InvalidChange(format!(
+        ChangeError::Invalid(SchemaError::Breaks(format!(
             "this change would break {slug}: {e}"
         )))
     };
@@ -866,10 +892,12 @@ async fn run_in(
         if let Some(s) = saves.iter().find(|s| s.schema.folders && !built_in) {
             // A conflict however many saves there are, so not through `own`.
             let taken = crate::folders::TAKEN;
-            return Err(ChangeError::Invalid(SchemaError::Referenced(match named {
-                true => format!("{}: {taken}", s.slug),
-                false => taken.into(),
-            })));
+            return Err(ChangeError::Invalid(SchemaError::FoldersTaken(
+                match named {
+                    true => format!("{}: {taken}", s.slug),
+                    false => taken.into(),
+                },
+            )));
         }
     }
     let stored = sqlx::query_as!(
@@ -902,6 +930,15 @@ async fn run_in(
                 }
             }
         });
+    }
+    // Read after R42's lock for a write, which every schema save holds to its commit, so
+    // a save that committed while this one waited for it is seen here.
+    for (s, c) in saves.iter().zip(&current) {
+        if s.version.is_some_and(|v| !s.new && v != c.schema_version) {
+            return Err(ChangeError::Stale {
+                label: label_of(&c.schema),
+            });
+        }
     }
     // A `folders` its owner made is theirs to change.
     for (s, c) in saves.iter().zip(&current) {
@@ -999,9 +1036,12 @@ async fn run_in(
                 .into_iter()
                 .find(|t| !targets.contains_key(*t) && !own_target(t))
             {
-                return Err(fail(SchemaError::InvalidChange(format!(
-                    "relationTo `{t}` doesn't match an existing collection"
-                ))));
+                return Err(fail(
+                    SchemaError::InvalidChange(format!(
+                        "relationTo `{t}` doesn't match an existing collection"
+                    ))
+                    .at(schema.relation_target_path(t).unwrap_or_default()),
+                ));
             }
         }
         schema
@@ -1982,6 +2022,7 @@ mod tests {
             schema: &unique,
             renames: &Renames::new(),
             new: false,
+            version: None,
         };
         let built = prebuild(&pool, &[save]).await.unwrap();
         // The commit's answer was lost, and it isn't visible yet: the first reconcile goes

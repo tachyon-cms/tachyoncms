@@ -176,6 +176,7 @@ async fn relations_are_kept_per_copy(pool: PgPool) {
         &posts(json!({"drafts": true}), fields(json!("authors"))),
         &Renames::new(),
         false,
+        None,
     )
     .await
     .unwrap();
@@ -252,7 +253,9 @@ async fn schema_change_rewrites_every_copy(pool: PgPool) {
             {"name": "author", "type": "relationship", "relationTo": "authors"}
         ]),
     );
-    apply(&pool, "posts", &new, &renamed, true).await.unwrap();
+    apply(&pool, "posts", &new, &renamed, true, None)
+        .await
+        .unwrap();
 
     let (published, draft) = copies(&pool, live).await;
     assert_eq!(
@@ -300,7 +303,7 @@ async fn schema_change_rewrites_every_copy(pool: PgPool) {
             {"name": "author", "type": "relationship", "relationTo": "editors"}
         ]),
     );
-    apply(&pool, "posts", &retargeted, &Renames::new(), true)
+    apply(&pool, "posts", &retargeted, &Renames::new(), true, None)
         .await
         .unwrap();
     let (published, draft) = copies(&pool, live).await;
@@ -321,6 +324,7 @@ async fn turning_drafts_on_seeds_drafts(pool: PgPool) {
         &posts(json!({"drafts": true}), fields(json!("authors"))),
         &Renames::new(),
         false,
+        None,
     )
     .await
     .unwrap();
@@ -369,7 +373,7 @@ async fn turning_drafts_off_is_refused_with_pending_drafts(pool: PgPool) {
 
     let off = posts(json!({"drafts": false}), fields(json!("authors")));
     // `confirm` makes no difference: there's no way to turn drafts off without losing work.
-    let refused = apply(&pool, "posts", &off, &Renames::new(), true).await;
+    let refused = apply(&pool, "posts", &off, &Renames::new(), true, None).await;
     match refused {
         Err(ChangeError::PendingDrafts(message)) => assert_eq!(
             message,
@@ -385,7 +389,7 @@ async fn turning_drafts_off_is_refused_with_pending_drafts(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    apply(&pool, "posts", &off, &Renames::new(), false)
+    apply(&pool, "posts", &off, &Renames::new(), false, None)
         .await
         .unwrap();
     for doc in docs {
@@ -432,6 +436,7 @@ async fn pruning_versions_needs_confirm(pool: PgPool) {
             &posts(json!({"maxVersions": max}), fields(json!("authors"))),
             &Renames::new(),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -439,12 +444,12 @@ async fn pruning_versions_needs_confirm(pool: PgPool) {
     }
 
     let two = posts(json!({"maxVersions": 2}), fields(json!("authors")));
-    match apply(&pool, "posts", &two, &Renames::new(), false).await {
+    match apply(&pool, "posts", &two, &Renames::new(), false, None).await {
         Err(ChangeError::NeedsConfirmation(p)) => assert_eq!(p.pruned, 1),
         other => panic!("{other:?}"),
     }
     assert_eq!(versions_of(&pool, a).await.len(), 4);
-    apply(&pool, "posts", &two, &Renames::new(), true)
+    apply(&pool, "posts", &two, &Renames::new(), true, None)
         .await
         .unwrap();
     let kept: Vec<Value> = versions_of(&pool, a)
@@ -457,11 +462,11 @@ async fn pruning_versions_needs_confirm(pool: PgPool) {
 
     // Turning versions off deletes every one but the held.
     let none = posts(json!(null), fields(json!("authors")));
-    match apply(&pool, "posts", &none, &Renames::new(), false).await {
+    match apply(&pool, "posts", &none, &Renames::new(), false, None).await {
         Err(ChangeError::NeedsConfirmation(p)) => assert_eq!(p.pruned, 3),
         other => panic!("{other:?}"),
     }
-    apply(&pool, "posts", &none, &Renames::new(), true)
+    apply(&pool, "posts", &none, &Renames::new(), true, None)
         .await
         .unwrap();
     assert_eq!(versions_of(&pool, a).await.len(), 1);
@@ -540,7 +545,7 @@ async fn pruning_preview_only_reads(pool: PgPool) {
         .await
         .unwrap();
     let two = posts(json!({"maxVersions": 2}), fields(json!("authors")));
-    let p = tachyon_db::schema_change::preview(&replica, "posts", &two, &Renames::new())
+    let p = tachyon_db::schema_change::preview(&replica, "posts", &two, &Renames::new(), None)
         .await
         .unwrap();
     assert_eq!(p.pruned, 1);

@@ -808,7 +808,7 @@ pub fn check_status_referrers<'a>(
     }
     // Collections come in no set order; the message shouldn't change with it.
     referrers.sort_unstable();
-    Err(SchemaError::InvalidChange(format!(
+    Err(SchemaError::Breaks(format!(
         "{slug} can't turn drafts off while these filters use `_status` on it: {}; change them first",
         referrers.join(", ")
     )))
@@ -873,12 +873,23 @@ impl std::fmt::Display for RelationTo {
 }
 
 /// One kind of row in a `blocks` field.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockDef {
     pub slug: String,
     #[serde(default)]
     pub labels: Option<Labels>,
     pub fields: Vec<Field>,
+    /// Expanded from a shared block (`expand`): its fields aren't in this schema's JSON, so
+    /// an error inside it is located at the reference.
+    #[serde(skip)]
+    pub(crate) shared: bool,
+}
+
+// `shared` says where an error is located, not what the schema is.
+impl PartialEq for BlockDef {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.slug, &self.labels, &self.fields) == (&other.slug, &other.labels, &other.fields)
+    }
 }
 
 /// What editors call one row of a block, and several.
@@ -1014,21 +1025,7 @@ fn flatten(fields: &[Field]) -> Vec<Field> {
             FieldKind::Tabs { tabs } => {
                 for tab in tabs {
                     match &tab.name {
-                        Some(name) => out.push(Field {
-                            name: name.clone(),
-                            label: Some(tab.label.clone()),
-                            required: false,
-                            default: None,
-                            unique: false,
-                            filterable: false,
-                            admin: Admin::default(),
-                            virtual_path: None,
-                            computed: false,
-                            access: None,
-                            kind: FieldKind::Group {
-                                fields: flatten(&tab.fields),
-                            },
-                        }),
+                        Some(name) => out.push(tab_group(name, tab, flatten(&tab.fields))),
                         None => out.extend(flatten(&tab.fields)),
                     }
                 }
@@ -1062,6 +1059,125 @@ fn flatten(fields: &[Field]) -> Vec<Field> {
         }
     }
     out
+}
+
+/// A named tab as the group of `fields` it holds data as.
+fn tab_group(name: &str, tab: &Tab, fields: Vec<Field>) -> Field {
+    Field {
+        name: name.to_owned(),
+        label: Some(tab.label.clone()),
+        required: false,
+        default: None,
+        unique: false,
+        filterable: false,
+        admin: Admin::default(),
+        virtual_path: None,
+        computed: false,
+        access: None,
+        kind: FieldKind::Group { fields },
+    }
+}
+
+/// The data fields `data_fields` gives for `fields`, one level deep, each with its place in
+/// the schema's JSON (`loc` is the list's own): `fields.2.fields.1` inside the row at
+/// `fields.2`. A named tab is a group at its tab (`fields.4.tabs.1`) whose fields are still
+/// laid out, so each level is located as it's reached.
+fn located_data<'a>(fields: &'a [Field], loc: &str) -> Vec<(Cow<'a, Field>, String)> {
+    let mut out = Vec::new();
+    for (i, f) in fields.iter().enumerate() {
+        let here = format!("{loc}.{i}");
+        match &f.kind {
+            FieldKind::Row { fields } | FieldKind::Collapsible { fields, .. } => {
+                out.extend(located_data(fields, &format!("{here}.fields")))
+            }
+            FieldKind::Tabs { tabs } => {
+                for (t, tab) in tabs.iter().enumerate() {
+                    let at = format!("{here}.tabs.{t}");
+                    match &tab.name {
+                        Some(name) => {
+                            out.push((Cow::Owned(tab_group(name, tab, tab.fields.clone())), at))
+                        }
+                        None => out.extend(located_data(&tab.fields, &format!("{at}.fields"))),
+                    }
+                }
+            }
+            _ => out.push((Cow::Borrowed(f), here)),
+        }
+    }
+    out
+}
+
+/// Every data field at any depth with its place in the schema's JSON and its data path as
+/// `upload_links` gives it (through groups, lists, block types and upload nodes, as
+/// `body.@media.alt`). Inside a shared block every field's place is the reference
+/// (`fields.1.blocks.1`), marked `true`, since its fields aren't in the JSON.
+/// A field, its place in the schema's JSON, its data path, and whether it's inside a
+/// shared block (so its place is the reference).
+type Located<'a> = (&'a Field, String, String, bool);
+
+fn located_paths<'a>(fields: &'a [Field], loc: &str, prefix: &str, out: &mut Vec<Located<'a>>) {
+    for (i, f) in fields.iter().enumerate() {
+        let here = format!("{loc}.{i}");
+        match &f.kind {
+            FieldKind::Row { fields } | FieldKind::Collapsible { fields, .. } => {
+                located_paths(fields, &format!("{here}.fields"), prefix, out)
+            }
+            FieldKind::Tabs { tabs } => {
+                for (t, tab) in tabs.iter().enumerate() {
+                    let prefix = match &tab.name {
+                        Some(name) => join(prefix, name),
+                        None => prefix.to_owned(),
+                    };
+                    located_paths(
+                        &tab.fields,
+                        &format!("{here}.tabs.{t}.fields"),
+                        &prefix,
+                        out,
+                    );
+                }
+            }
+            kind => {
+                let path = join(prefix, &f.name);
+                out.push((f, here.clone(), path.clone(), false));
+                match kind {
+                    FieldKind::Group { fields } | FieldKind::Array { fields, .. } => {
+                        located_paths(fields, &format!("{here}.fields"), &path, out)
+                    }
+                    FieldKind::Blocks { blocks, .. } | FieldKind::RichText { blocks, .. } => {
+                        for (b, block) in blocks.iter().enumerate() {
+                            let Some(block) = block.def() else { continue };
+                            let start = out.len();
+                            located_paths(
+                                &block.fields,
+                                &format!("{here}.blocks.{b}.fields"),
+                                &join(&path, &block.slug),
+                                out,
+                            );
+                            if block.shared {
+                                for (_, loc, _, shared) in &mut out[start..] {
+                                    (*loc, *shared) = (format!("{here}.blocks.{b}"), true);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if let FieldKind::RichText {
+                    upload: Some(u), ..
+                } = kind
+                {
+                    for (c, node) in &u.collections {
+                        located_paths(
+                            &node.fields,
+                            &format!("{here}.upload.collections.{c}.fields"),
+                            &join(&path, &upload_node_key(c)),
+                            out,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Built-in fields (see `CollectionSchema::data_only`) as a schema's JSON has fields, each
@@ -1348,9 +1464,12 @@ fn check_layout(
     for (i, f) in fields.iter().enumerate() {
         let here = format!("{loc}.{i}");
         if f.kind.is_layout() {
-            let invalid = |message: String| SchemaError::InvalidField {
-                field: here.clone(),
-                message,
+            let invalid = |message: String| {
+                SchemaError::InvalidField {
+                    field: here.clone(),
+                    message,
+                }
+                .at(here.as_str())
             };
             let inside: Vec<String> = data_fields(std::slice::from_ref(f))
                 .iter()
@@ -1405,7 +1524,8 @@ fn check_layout(
                         &format!("{here}.blocks.{b}.fields"),
                         &path,
                         &enter(within, &path, &block.slug),
-                    )?;
+                    )
+                    .map_err(|e| shared_at(e, block, &format!("{here}.blocks.{b}")))?;
                 }
                 if let FieldKind::RichText {
                     upload: Some(u), ..
@@ -1577,9 +1697,66 @@ pub enum SchemaError {
     /// fields at a collection that no longer holds files. A conflict, not a bad request.
     #[error("{0}")]
     Referenced(String),
-    /// A problem at a path in the schema, such as `fields.cover.relationTo`.
+    /// Folders turned on while a collection of the owner's has the slug `folders`. A
+    /// conflict, but not with other schemas' references.
+    #[error("{0}")]
+    FoldersTaken(String),
+    /// The change would break another schema that reads from it, such as a join on a field
+    /// it removes or a filter on its `_status`; says which and how.
+    #[error("{0}")]
+    Breaks(String),
+    /// A problem at a path in the schema, such as `fields.0.relationTo`.
     #[error("{path}: {message}")]
     At { path: String, message: String },
+    /// `source`, about the part of the schema at `path` (`fields.1.fields.0.maxLength`), so
+    /// an editor can show it there. It reads as `source` does.
+    // Raw, so thiserror doesn't take it as the cause: a chain would say it twice.
+    #[error("{}", .r#source)]
+    Located {
+        path: String,
+        r#source: Box<SchemaError>,
+    },
+}
+
+impl SchemaError {
+    /// The error without its place in the schema.
+    pub fn into_unlocated(self) -> SchemaError {
+        match self {
+            Self::Located { source, .. } => source.into_unlocated(),
+            e => e,
+        }
+    }
+
+    /// Where in the schema's JSON it is (`fields.1.fields.0`), if known.
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Located { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    /// This error at `path`, unless it's already located or `path` is empty (a built-in
+    /// field, which has no place in the schema).
+    pub fn at(self, path: impl Into<String>) -> SchemaError {
+        let path = path.into();
+        match self {
+            Self::Located { .. } => self,
+            _ if path.is_empty() => self,
+            e => Self::Located {
+                path,
+                source: Box::new(e),
+            },
+        }
+    }
+}
+
+/// `e`, found inside `block`, at `reference` (`fields.1.blocks.1`) if `block` is a shared
+/// one: its fields aren't in the schema's JSON.
+pub(crate) fn shared_at(e: SchemaError, block: &BlockDef, reference: &str) -> SchemaError {
+    match block.shared {
+        true => e.into_unlocated().at(reference),
+        false => e,
+    }
 }
 
 impl FieldKind {
@@ -1962,10 +2139,19 @@ impl CollectionSchema {
         lookup: impl Fn(&str) -> Option<S>,
     ) -> Result<(), SchemaError> {
         for j in self.join_fields() {
-            let invalid = |message: String| SchemaError::InvalidField {
-                field: j.name.clone(),
-                message,
+            // At the option it's about, such as `fields.2.on`.
+            let at = |option: &str| {
+                let name = j.name.clone();
+                let path = self.option_place(&j.path, option);
+                move |message: String| {
+                    SchemaError::InvalidField {
+                        field: name.clone(),
+                        message,
+                    }
+                    .at(path.as_str())
+                }
             };
+            let invalid = at("collection");
             let found = if j.collection == self.slug {
                 None
             } else {
@@ -1988,6 +2174,7 @@ impl CollectionSchema {
                 )));
             }
             let slug = &j.collection;
+            let invalid = at("on");
             // Inside blocks, several block types may have the path: any one linking here will do.
             let found = fields_at(target.data(), &j.on);
             let links_here = |f: &&Field| {
@@ -2016,6 +2203,7 @@ impl CollectionSchema {
                 )));
             }
             if let Some(w) = &j.r#where {
+                let invalid = at("where");
                 // Globals can't be linked to, so a filter never reaches one.
                 let reach = |slug: &str| {
                     if slug == self.slug {
@@ -2039,7 +2227,7 @@ impl CollectionSchema {
             }
             if let Some(sort) = &j.sort {
                 crate::query::parse_sort(target.data(), sort)
-                    .map_err(|e| invalid(e.to_string()))?;
+                    .map_err(|e| at("defaultSort")(e.to_string()))?;
             }
         }
         Ok(())
@@ -2077,9 +2265,13 @@ impl CollectionSchema {
     ) -> Result<(), SchemaError> {
         for v in self.virtual_fields() {
             let field = find_field(self.data(), &v.path).expect("virtual_fields found it");
-            let invalid = |message: String| SchemaError::InvalidField {
-                field: field.name.clone(),
-                message,
+            let place = self.option_place(&v.path, "virtual");
+            let invalid = |message: String| {
+                SchemaError::InvalidField {
+                    field: field.name.clone(),
+                    message,
+                }
+                .at(place.as_str())
             };
             let Some(Link { relation_to, .. }) =
                 find_field(self.data(), &v.link).and_then(|f| f.kind.link())
@@ -2290,13 +2482,16 @@ impl CollectionSchema {
                     None if slug == self.slug => self,
                     None => continue,
                 };
+                // The message names the field by its data path, as it always has; the error
+                // is located by its place in the schema.
                 if target.upload.is_none() && uploads.contains(&slug) {
                     return Err(SchemaError::At {
                         path: format!("fields.{path}.{option}"),
                         message: format!(
                             "`{slug}` doesn't hold files; {what} only to collections with upload on"
                         ),
-                    });
+                    }
+                    .at(self.option_place(&path, option)));
                 }
                 let Some(w) = filter_options else { continue };
                 let reach = |slug: &str| {
@@ -2308,9 +2503,12 @@ impl CollectionSchema {
                             .filter(|s| s.kind == CollectionKind::Collection)
                     }
                 };
-                let at = |message: String| SchemaError::At {
-                    path: format!("fields.{path}.filterOptions"),
-                    message: format!("in {slug}: {message}"),
+                let at = |message: String| {
+                    SchemaError::At {
+                        path: format!("fields.{path}.filterOptions"),
+                        message: format!("in {slug}: {message}"),
+                    }
+                    .at(self.option_place(&path, "filterOptions"))
                 };
                 let filter = crate::query::parse_filter_with(
                     target.data(),
@@ -2324,6 +2522,70 @@ impl CollectionSchema {
         Ok(())
     }
 
+    /// Where the field at a data path (as `upload_links` gives it, or a top-level name) sits
+    /// in this schema's JSON, such as `fields.1.fields.0`; the first, if several do. `None`
+    /// for a built-in field the schema doesn't list.
+    pub fn field_path(&self, data_path: &str) -> Option<String> {
+        let mut all = Vec::new();
+        located_paths(&self.fields, "fields", "", &mut all);
+        all.into_iter()
+            .find(|(_, _, p, _)| p == data_path)
+            .map(|(_, loc, _, _)| loc)
+    }
+
+    /// `field_path`, or "" (no place) for a built-in field.
+    fn place(&self, data_path: &str) -> String {
+        self.field_path(data_path).unwrap_or_default()
+    }
+
+    /// Where the option `option` of the field at `data_path` sits (`fields.0.relationTo`):
+    /// the shared block's reference for a field inside one, "" for a built-in field.
+    fn option_place(&self, data_path: &str, option: &str) -> String {
+        let mut all = Vec::new();
+        located_paths(&self.fields, "fields", "", &mut all);
+        match all.into_iter().find(|(_, _, p, _)| p == data_path) {
+            Some((_, loc, _, true)) => loc,
+            Some((_, loc, _, false)) => format!("{loc}.{option}"),
+            None => String::new(),
+        }
+    }
+
+    /// Where the first field naming `target` in its `relationTo` sits, as
+    /// `fields.0.relationTo`, or `folders` for the folder field that option builds in.
+    pub fn relation_target_path(&self, target: &str) -> Option<String> {
+        let mut all = Vec::new();
+        located_paths(&self.fields, "fields", "", &mut all);
+        all.into_iter()
+            .find(|(f, _, _, _)| match &f.kind {
+                FieldKind::RichText { relation_to, .. } => relation_to.iter().any(|t| t == target),
+                kind => kind
+                    .link()
+                    .is_some_and(|l| l.relation_to.targets().contains(&target)),
+            })
+            .map(|(_, loc, _, shared)| match shared {
+                true => loc,
+                false => format!("{loc}.relationTo"),
+            })
+            .or_else(|| (self.folders && target == FOLDERS).then(|| "folders".into()))
+    }
+
+    /// `data`, the top level of `self.data()`, as `check_fields` takes it: each field the
+    /// schema lists at its place, built-ins with none. One the schema lists but `data`
+    /// changed (an upload built-in it gave a label) is checked as `data` has it.
+    fn located<'a>(&'a self, data: &'a [Field]) -> Vec<(Cow<'a, Field>, String)> {
+        let own = located_data(&self.fields, "fields");
+        data.iter()
+            .enumerate()
+            .map(|(i, d)| match own.get(i) {
+                Some((f, loc)) if data_fields(std::slice::from_ref(f.as_ref()))[0] == *d => {
+                    (f.clone(), loc.clone())
+                }
+                Some((f, loc)) if f.name == d.name => (Cow::Borrowed(d), loc.clone()),
+                _ => (Cow::Borrowed(d), String::new()),
+            })
+            .collect()
+    }
+
     /// Checks the schema is usable before it's stored.
     pub fn check(&self) -> Result<(), SchemaError> {
         self.check_as(false)
@@ -2331,13 +2593,33 @@ impl CollectionSchema {
 
     /// `check`, for the system's own folders collection when `builtin`: not for one of
     /// the same slug its owner made before folders were built in.
+    ///
+    /// The rules, in the order they run, each refusal located where it applies (see
+    /// `SchemaError::path`), which an editor checking the same rules mirrors:
+    /// - the slug isn't reserved and is an identifier (at `slug`);
+    /// - `upload`: only on a collection other than users; no field takes `uploadEdits` or
+    ///   retypes a built-in upload field (at the field); then the upload options;
+    /// - `folders`: only on a collection (at `folders`), not on folders itself; a `folder`
+    ///   field stays a stored relationship (at the field);
+    /// - `url` only on a collection;
+    /// - with drafts, no field is called `publishedAt` (at the field);
+    /// - a shared block takes no `admin`, `versions`, `access` or `defaultPopulate`;
+    /// - layout fields' own rules (`check_layout`, at the layout field);
+    /// - every data field's rules (`check_fields`, at the field or its option);
+    /// - no `$user.id` default on a global or users, and no join on a global (at the field);
+    /// - `defaultPopulate` not on a global, and naming fields there are;
+    /// - the `url` template, `admin` options and the autosave interval.
+    ///
+    /// Rules that read other collections are `check_join_targets`,
+    /// `check_virtual_targets` and `check_link_targets`; unknown keys are
+    /// `reject_unknown_options`.
     pub fn check_as(&self, builtin: bool) -> Result<(), SchemaError> {
         // Reserved first: `upload-instructions` isn't a valid slug either, but reserved says why.
         if RESERVED_SLUGS.contains(&self.slug.as_str()) {
-            return Err(SchemaError::ReservedSlug(self.slug.clone()));
+            return Err(SchemaError::ReservedSlug(self.slug.clone()).at("slug"));
         }
         if !is_identifier(&self.slug, false) {
-            return Err(SchemaError::InvalidSlug(self.slug.clone()));
+            return Err(SchemaError::InvalidSlug(self.slug.clone()).at("slug"));
         }
         if let Some(u) = &self.upload {
             self.check_upload(u)?;
@@ -2354,7 +2636,7 @@ impl CollectionSchema {
         if self.drafts()
             && let Some(f) = data.iter().find(|f| f.name == DRAFTS_RESERVED_FIELD_NAME)
         {
-            return Err(SchemaError::ReservedFieldName(f.name.clone()));
+            return Err(SchemaError::ReservedFieldName(f.name.clone()).at(self.place(&f.name)));
         }
         if self.kind == CollectionKind::Block {
             if self.admin.is_some() {
@@ -2379,7 +2661,7 @@ impl CollectionSchema {
                 ));
             }
             check_layout(&self.fields, data, "fields", "", &[])?;
-            return check_fields(data, Level::BlockRow, data, "", true, &[]);
+            return check_fields(&self.located(data), Level::BlockRow, data, "", true, &[]);
         }
         check_layout(&self.fields, data, "fields", "", &[])?;
         // The system folders list the collections filed in them, which may be none yet.
@@ -2399,7 +2681,7 @@ impl CollectionSchema {
             }
             _ => data,
         };
-        check_fields(data, Level::Top, data, "", false, &[])?;
+        check_fields(&self.located(data), Level::Top, data, "", false, &[])?;
         // Neither is created through the content API, which is what fills it.
         if (self.kind == CollectionKind::Global || self.slug == "users")
             && let Some(f) = data.iter().find(|f| f.defaults_to_caller())
@@ -2409,7 +2691,8 @@ impl CollectionSchema {
                 message: format!(
                     "default: `{CALLER_DEFAULT}` names whoever creates the document, so it fits only a collection's own documents, not a global's or a user's"
                 ),
-            });
+            }
+            .at(self.place(&f.name)));
         }
         if self.kind == CollectionKind::Global
             && let Some(j) = self.join_fields().first()
@@ -2417,7 +2700,8 @@ impl CollectionSchema {
             return Err(SchemaError::InvalidField {
                 field: j.name.clone(),
                 message: "globals can't have join fields, since nothing links to a global".into(),
-            });
+            }
+            .at(self.place(&j.path)));
         }
         if self.default_populate.is_some() && self.kind == CollectionKind::Global {
             return Err(SchemaError::InvalidOption(
@@ -2431,7 +2715,9 @@ impl CollectionSchema {
                 &Value::Object(dp.clone()),
                 "defaultPopulate",
             )
-            .map_err(|e| SchemaError::InvalidOption(e.to_string()))?;
+            .map_err(|e| {
+                SchemaError::InvalidOption(e.to_string()).at(populate_place(&e.param, dp))
+            })?;
         }
         if let Some(url) = &self.url {
             self.check_url(url)?;
@@ -2453,7 +2739,8 @@ impl CollectionSchema {
             return Err(SchemaError::UnknownOption {
                 field: String::new(),
                 option: "folders".into(),
-            });
+            }
+            .at("folders"));
         }
         if self.slug == FOLDERS {
             return Err(SchemaError::InvalidOption(
@@ -2466,7 +2753,8 @@ impl CollectionSchema {
             return Err(SchemaError::InvalidField {
                 field: f.name.clone(),
                 message: "is built in to collections with folders as a relationship to folders; it can take a label, admin options and access rules, not another type".into(),
-            });
+            }
+            .at(self.place(&f.name)));
         }
         Ok(())
     }
@@ -2484,7 +2772,7 @@ impl CollectionSchema {
         for f in data_fields(&self.fields).iter() {
             // A write's `uploadEdits` edits the file, so no field can take it.
             if f.name == crate::uploads::UPLOAD_EDITS {
-                return Err(SchemaError::ReservedFieldName(f.name.clone()));
+                return Err(SchemaError::ReservedFieldName(f.name.clone()).at(self.place(&f.name)));
             }
             if let Some(kind) = crate::uploads::built_in_kind(u, &f.name)
                 && (f.kind.name() != kind || f.virtual_path.is_some())
@@ -2494,10 +2782,12 @@ impl CollectionSchema {
                     message: format!(
                         "is built in to upload collections as a {kind} field; it can take a label, admin options and access rules, not another type"
                     ),
-                });
+                }
+                .at(self.place(&f.name)));
             }
         }
-        crate::uploads::check(u, self.data()).map_err(SchemaError::InvalidOption)
+        crate::uploads::check(u, self.data()).map_err(SchemaError::InvalidOption)?;
+        crate::uploads::check_headers(u)
     }
 
     fn check_url(&self, url: &str) -> Result<(), SchemaError> {
@@ -2802,7 +3092,7 @@ impl CollectionSchema {
         // small and this runs per save and per cache reload.
         let mut fields = self.fields.clone();
         let mut out: Vec<String> = Vec::new();
-        visit_fields(&mut fields, "", "", &mut |f, _, _| {
+        visit_fields(&mut fields, "", "", "fields", &mut |f, _, _, _| {
             if let FieldKind::Blocks { blocks, .. } | FieldKind::RichText { blocks, .. } = &f.kind {
                 for b in blocks {
                     if let BlockSource::Ref(slug) = b
@@ -2857,7 +3147,17 @@ impl CollectionSchema {
     pub fn check_option_types(input: &Value) -> Result<(), SchemaError> {
         let bad = |m: &str| Err(SchemaError::InvalidOption(m.into()));
         if let Some(u) = input.get("upload") {
-            crate::uploads::check_raw(u).map_err(SchemaError::InvalidOption)?;
+            crate::uploads::check_raw(u).map_err(|m| {
+                // A header's error starts with its name, the author's own text, so it's
+                // located at the option rather than read back out of the message.
+                let headers = m.starts_with(crate::uploads::HEADERS);
+                let e = SchemaError::InvalidOption(m);
+                if headers {
+                    e.at(crate::uploads::HEADERS)
+                } else {
+                    e
+                }
+            })?;
         }
         let versions = match input.get("versions") {
             None | Some(Value::Null | Value::Bool(_)) => return Ok(()),
@@ -2935,7 +3235,7 @@ impl CollectionSchema {
             }
         }
         known["admin"] = admin;
-        unknown_key(input, &known, "")?;
+        unknown_key(input, &known, "", "")?;
         for option in ["versions", "upload", "admin"] {
             if let Some(v) = input.get(option) {
                 unknown_deep(v, &known[option], option)?;
@@ -2945,16 +3245,41 @@ impl CollectionSchema {
     }
 }
 
-fn unknown_key(input: &Value, known: &Value, field: &str) -> Result<(), SchemaError> {
+/// Refuses a key of `input` that `known` lacks, located at the key: `{loc}.{key}`, or the
+/// key alone at the top.
+fn unknown_key(input: &Value, known: &Value, field: &str, loc: &str) -> Result<(), SchemaError> {
     if let (Value::Object(input), Value::Object(known)) = (input, known)
         && let Some(option) = input.keys().find(|k| !known.contains_key(*k))
     {
+        let path = match loc {
+            "" => option.clone(),
+            loc => format!("{loc}.{option}"),
+        };
         return Err(SchemaError::UnknownOption {
             field: field.into(),
             option: option.clone(),
-        });
+        }
+        .at(path));
     }
     Ok(())
+}
+
+/// `defaultPopulate[seo][title]`, a select error's parameter, as the schema path
+/// `defaultPopulate.seo.title`. The option alone when any key sent (`dp`, at any depth)
+/// holds a bracket or a dot: `{"a][b": true}` reads back as two keys, so no split is sure.
+fn populate_place(param: &str, dp: &serde_json::Map<String, Value>) -> String {
+    fn plain(m: &serde_json::Map<String, Value>) -> bool {
+        m.iter().all(|(k, v)| {
+            !k.is_empty() && !k.contains(['[', ']', '.']) && v.as_object().is_none_or(plain)
+        })
+    }
+    match param
+        .strip_prefix("defaultPopulate[")
+        .and_then(|r| r.strip_suffix(']'))
+    {
+        Some(keys) if plain(dp) => format!("defaultPopulate.{}", keys.replace("][", ".")),
+        _ => "defaultPopulate".into(),
+    }
 }
 
 /// `unknown_key` at every depth of a collection option such as `versions`, named by its
@@ -2972,9 +3297,10 @@ fn unknown_deep(input: &Value, known: &Value, path: &str) -> Result<(), SchemaEr
     };
     for (k, v) in input {
         let Some(known) = known.get(k) else {
-            return Err(SchemaError::InvalidOption(format!(
-                "{path}: unknown option `{k}`"
-            )));
+            return Err(
+                SchemaError::InvalidOption(format!("{path}: unknown option `{k}`"))
+                    .at(format!("{path}.{k}")),
+            );
         };
         unknown_deep(v, known, &format!("{path}.{k}"))?;
     }
@@ -3002,10 +3328,11 @@ fn unknown_in_fields(
             return Err(SchemaError::InvalidField {
                 field: label,
                 message: CALLER_FILTER.into(),
-            });
+            }
+            .at(here));
         }
         let known = serde_json::to_value(f).expect("fields always serialize");
-        unknown_key(raw, &known, &label)?;
+        unknown_key(raw, &known, &label, &here)?;
         // Nested objects that parsing could also drop keys from: admin, its condition
         // (which holds exactly one test), and labelled options.
         let mut nested = vec![
@@ -3027,10 +3354,13 @@ fn unknown_in_fields(
             if let (Some(Value::Object(r)), Some(Value::Object(k))) = (raw_part, known_part)
                 && let Some(option) = r.keys().find(|key| !k.contains_key(*key))
             {
+                let option = format!("{prefix}.{option}");
+                let path = format!("{here}.{option}");
                 return Err(SchemaError::UnknownOption {
                     field: label.clone(),
-                    option: format!("{prefix}.{option}"),
-                });
+                    option,
+                }
+                .at(path));
             }
         }
         match &f.kind {
@@ -3058,10 +3388,13 @@ fn unknown_in_fields(
                             if let (Some(Value::Object(r)), Some(Value::Object(k))) = (r, k)
                                 && let Some(option) = r.keys().find(|key| !k.contains_key(*key))
                             {
+                                let option = format!("blocks.{b}.{part}{option}");
+                                let path = format!("{here}.{option}");
                                 return Err(SchemaError::UnknownOption {
                                     field: label.clone(),
-                                    option: format!("blocks.{b}.{part}{option}"),
-                                });
+                                    option,
+                                }
+                                .at(path));
                             }
                         }
                         if let Some(block) = block.def() {
@@ -3096,10 +3429,13 @@ fn unknown_in_fields(
                         if let (Value::Object(r), Value::Object(k)) = (raw_tab, known_tab)
                             && let Some(option) = r.keys().find(|key| !k.contains_key(*key))
                         {
+                            let option = format!("tabs.{t}.{option}");
+                            let path = format!("{here}.{option}");
                             return Err(SchemaError::UnknownOption {
                                 field: label.clone(),
-                                option: format!("tabs.{t}.{option}"),
-                            });
+                                option,
+                            }
+                            .at(path));
                         }
                         unknown_in_fields(
                             &tab.fields,
@@ -3122,41 +3458,59 @@ pub const MAX_BLOCK_NESTING: usize = 8;
 /// groups, lists, layout fields, inline block types, not references, and rich text's upload
 /// nodes) with the data path
 /// of the list it sits in (`layout`, block types not named) and its schema-change path
-/// (`layout.hero`, see `diff::Renames`). `visit` runs before a field's insides are walked,
-/// so it may replace them.
-type Visit<'v> = dyn FnMut(&mut Field, &str, &str) -> Result<(), SchemaError> + 'v;
+/// (`layout.hero`, see `diff::Renames`), and its place in the schema's JSON under `loc`
+/// (`fields.1.blocks.0.fields.2`). `visit` runs before a field's insides are walked, so it
+/// may replace them.
+type Visit<'v> = dyn FnMut(&mut Field, &str, &str, &str) -> Result<(), SchemaError> + 'v;
 
 fn visit_fields(
     fields: &mut [Field],
     data: &str,
     change: &str,
+    loc: &str,
     visit: &mut Visit,
 ) -> Result<(), SchemaError> {
-    for f in fields {
-        visit(f, data, change)?;
+    for (i, f) in fields.iter_mut().enumerate() {
+        let here = format!("{loc}.{i}");
+        visit(f, data, change, &here)?;
         let (inner_data, inner_change) = (join(data, &f.name), join(change, &f.name));
+        let inside = format!("{here}.fields");
         match &mut f.kind {
             FieldKind::Group { fields } | FieldKind::Array { fields, .. } => {
-                visit_fields(fields, &inner_data, &inner_change, visit)?
+                visit_fields(fields, &inner_data, &inner_change, &inside, visit)?
             }
             FieldKind::Row { fields } | FieldKind::Collapsible { fields, .. } => {
-                visit_fields(fields, data, change, visit)?
+                visit_fields(fields, data, change, &inside, visit)?
             }
             FieldKind::Tabs { tabs } => {
-                for tab in tabs {
+                for (t, tab) in tabs.iter_mut().enumerate() {
                     let (d, c) = match &tab.name {
                         Some(name) => (join(data, name), join(change, name)),
                         None => (data.to_owned(), change.to_owned()),
                     };
-                    visit_fields(&mut tab.fields, &d, &c, visit)?;
+                    let loc = format!("{here}.tabs.{t}.fields");
+                    visit_fields(&mut tab.fields, &d, &c, &loc, visit)?;
                 }
             }
-            kind => {
-                for (key, fields) in kind.node_types_mut() {
-                    let c = join(&inner_change, &key);
-                    visit_fields(fields, &inner_data, &c, visit)?;
+            FieldKind::Blocks { blocks, .. } | FieldKind::RichText { blocks, .. } => {
+                for (b, block) in blocks.iter_mut().enumerate() {
+                    let Some(def) = block.def_mut() else { continue };
+                    let c = join(&inner_change, &def.slug);
+                    let loc = format!("{here}.blocks.{b}.fields");
+                    visit_fields(&mut def.fields, &inner_data, &c, &loc, visit)?;
+                }
+                if let FieldKind::RichText {
+                    upload: Some(u), ..
+                } = &mut f.kind
+                {
+                    for (key, node) in u.collections.iter_mut() {
+                        let c = join(&inner_change, &upload_node_key(key));
+                        let loc = format!("{here}.upload.collections.{key}.fields");
+                        visit_fields(&mut node.fields, &inner_data, &c, &loc, visit)?;
+                    }
                 }
             }
+            _ => {}
         }
     }
     Ok(())
@@ -3164,7 +3518,8 @@ fn visit_fields(
 
 /// Replaces each reference in `fields` (under schema-change path `change`) with its
 /// definition, expanded in turn. `chain` holds the shared blocks being expanded, outermost
-/// first.
+/// first. A refusal is located at the outermost reference (`fields.1.blocks.1`), the only
+/// one in the JSON being saved.
 fn expand_fields<S: Borrow<CollectionSchema>>(
     fields: &mut [Field],
     change: &str,
@@ -3172,62 +3527,75 @@ fn expand_fields<S: Borrow<CollectionSchema>>(
     chain: &mut Vec<String>,
     placed: &mut Vec<(String, String)>,
 ) -> Result<(), SchemaError> {
-    visit_fields(fields, "", change, &mut |f, data, change| {
-        let (data, change) = (join(data, &f.name), join(change, &f.name));
-        let name = f.name.clone();
-        let (FieldKind::Blocks { blocks, .. } | FieldKind::RichText { blocks, .. }) = &mut f.kind
-        else {
-            return Ok(());
-        };
-        for b in blocks.iter_mut() {
-            let BlockSource::Ref(slug) = b else { continue };
-            let slug = slug.clone();
-            let invalid = |message: String| SchemaError::InvalidField {
-                field: name.clone(),
-                message,
+    visit_fields(
+        fields,
+        "",
+        change,
+        "fields",
+        &mut |f, data, change, here| {
+            let (data, change) = (join(data, &f.name), join(change, &f.name));
+            let name = f.name.clone();
+            let (FieldKind::Blocks { blocks, .. } | FieldKind::RichText { blocks, .. }) =
+                &mut f.kind
+            else {
+                return Ok(());
             };
-            let path = |chain: &[String]| {
-                let mut all = chain.to_vec();
-                all.push(slug.clone());
-                all.join(" → ")
-            };
-            if let Some(start) = chain.iter().position(|c| *c == slug) {
-                return Err(invalid(format!(
-                    "shared blocks can't name each other in a loop: {}",
-                    path(&chain[start..])
-                )));
-            }
-            if chain.len() >= MAX_BLOCK_NESTING {
-                return Err(invalid(format!(
-                    "shared blocks can nest at most {MAX_BLOCK_NESTING} deep: {}",
-                    path(chain)
-                )));
-            }
-            let found = lookup(&slug)
-                .filter(|s| s.borrow().kind == CollectionKind::Block)
-                .ok_or_else(|| {
-                    invalid(format!("blockRef `{slug}` doesn't match a shared block"))
-                })?;
-            let found = found.borrow();
-            let mut inner = found.fields.clone();
-            chain.push(slug.clone());
-            expand_fields(&mut inner, &join(&change, &slug), lookup, chain, placed)?;
-            chain.pop();
-            visit_fields(&mut inner, "", "", &mut |f, _, _| {
-                if let Some(c) = &mut f.admin.condition {
-                    c.field = join(&data, &c.field);
+            for (i, b) in blocks.iter_mut().enumerate() {
+                let BlockSource::Ref(slug) = b else { continue };
+                let slug = slug.clone();
+                let reference = format!("{here}.blocks.{i}");
+                let invalid = |message: String| {
+                    SchemaError::InvalidField {
+                        field: name.clone(),
+                        message,
+                    }
+                    .at(reference.as_str())
+                };
+                let path = |chain: &[String]| {
+                    let mut all = chain.to_vec();
+                    all.push(slug.clone());
+                    all.join(" → ")
+                };
+                if let Some(start) = chain.iter().position(|c| *c == slug) {
+                    return Err(invalid(format!(
+                        "shared blocks can't name each other in a loop: {}",
+                        path(&chain[start..])
+                    )));
                 }
-                Ok(())
-            })?;
-            placed.push((change.clone(), slug.clone()));
-            *b = BlockSource::Inline(BlockDef {
-                slug,
-                labels: found.labels.clone(),
-                fields: inner,
-            });
-        }
-        Ok(())
-    })
+                if chain.len() >= MAX_BLOCK_NESTING {
+                    return Err(invalid(format!(
+                        "shared blocks can nest at most {MAX_BLOCK_NESTING} deep: {}",
+                        path(chain)
+                    )));
+                }
+                let found = lookup(&slug)
+                    .filter(|s| s.borrow().kind == CollectionKind::Block)
+                    .ok_or_else(|| {
+                        invalid(format!("blockRef `{slug}` doesn't match a shared block"))
+                    })?;
+                let found = found.borrow();
+                let mut inner = found.fields.clone();
+                chain.push(slug.clone());
+                expand_fields(&mut inner, &join(&change, &slug), lookup, chain, placed)
+                    .map_err(|e| e.into_unlocated().at(reference.as_str()))?;
+                chain.pop();
+                visit_fields(&mut inner, "", "", "fields", &mut |f, _, _, _| {
+                    if let Some(c) = &mut f.admin.condition {
+                        c.field = join(&data, &c.field);
+                    }
+                    Ok(())
+                })?;
+                placed.push((change.clone(), slug.clone()));
+                *b = BlockSource::Inline(BlockDef {
+                    slug,
+                    labels: found.labels.clone(),
+                    fields: inner,
+                    shared: true,
+                });
+            }
+            Ok(())
+        },
+    )
 }
 
 /// The block types a field sits in: each enclosing `blocks` field's data path, with the
@@ -3323,8 +3691,32 @@ enum Level {
     BlockRow,
 }
 
+/// The data rules, on `fields` as `located_data` gives them: an error about a field is
+/// located at its place, or at its option for a pair out of order (`.maxLength`).
 fn check_fields(
-    fields: &[Field],
+    fields: &[(Cow<'_, Field>, String)],
+    level: Level,
+    root: &[Field],
+    prefix: &str,
+    in_list: bool,
+    within: Within,
+) -> Result<(), SchemaError> {
+    let mut seen = HashSet::new();
+    for (f, loc) in fields {
+        check_field(
+            f, loc, fields, &mut seen, level, root, prefix, in_list, within,
+        )
+        .map_err(|e| e.at(loc.as_str()))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_field<'f>(
+    f: &'f Field,
+    loc: &str,
+    fields: &[(Cow<'_, Field>, String)],
+    seen: &mut HashSet<&'f str>,
     level: Level,
     root: &[Field],
     prefix: &str,
@@ -3332,339 +3724,347 @@ fn check_fields(
     within: Within,
 ) -> Result<(), SchemaError> {
     let top_level = level == Level::Top;
-    let mut seen = HashSet::new();
-    for f in fields {
-        if !is_identifier(&f.name, true) {
-            return Err(SchemaError::InvalidFieldName(f.name.clone()));
-        }
-        let reserved = match level {
-            Level::Top => RESERVED_FIELD_NAMES,
-            Level::Nested => &[],
-            Level::BlockRow => BLOCK_ROW_KEYS,
+    if !is_identifier(&f.name, true) {
+        return Err(SchemaError::InvalidFieldName(f.name.clone()));
+    }
+    let reserved = match level {
+        Level::Top => RESERVED_FIELD_NAMES,
+        Level::Nested => &[],
+        Level::BlockRow => BLOCK_ROW_KEYS,
+    };
+    if reserved.contains(&f.name.as_str()) {
+        return Err(SchemaError::ReservedFieldName(f.name.clone()));
+    }
+    if !seen.insert(f.name.as_str()) {
+        return Err(SchemaError::DuplicateField(f.name.clone()));
+    }
+    let invalid = |message: String| SchemaError::InvalidField {
+        field: f.name.clone(),
+        message,
+    };
+    // A min greater than its max, at the max.
+    let pair = |max: &str, message: &str| invalid(message.into()).at(format!("{loc}.{max}"));
+    let indexed = f.unique || f.filterable || matches!(f.kind, FieldKind::Slug { .. });
+    if indexed && !top_level {
+        return Err(invalid(
+            "unique, filterable and slug fields must be at the top level".into(),
+        ));
+    }
+    if (f.unique || f.filterable) && !f.kind.is_indexable() {
+        let what = match &f.kind {
+            kind if kind.link().is_some_and(|l| l.relation_to.is_polymorphic()) => {
+                format!("{} fields with several targets", f.kind.name())
+            }
+            FieldKind::Select { .. } => "select fields with multiple values".to_owned(),
+            FieldKind::Relationship { .. }
+            | FieldKind::Upload { .. }
+            | FieldKind::Text { .. }
+            | FieldKind::Number { .. } => {
+                format!("{} fields with multiple values", f.kind.name())
+            }
+            _ => format!("{} fields", f.kind.name()),
         };
-        if reserved.contains(&f.name.as_str()) {
-            return Err(SchemaError::ReservedFieldName(f.name.clone()));
+        return Err(invalid(format!("{what} can't be unique or filterable")));
+    }
+    match &f.kind {
+        FieldKind::Text {
+            min_length: Some(a),
+            max_length: Some(b),
+            ..
+        } if a > b => {
+            return Err(pair("maxLength", "minLength is greater than maxLength"));
         }
-        if !seen.insert(f.name.as_str()) {
-            return Err(SchemaError::DuplicateField(f.name.clone()));
+        FieldKind::Number {
+            min: Some(a),
+            max: Some(b),
+            ..
+        } if a > b => {
+            return Err(pair("max", "min is greater than max"));
         }
-        let invalid = |message: String| SchemaError::InvalidField {
-            field: f.name.clone(),
-            message,
-        };
-        let indexed = f.unique || f.filterable || matches!(f.kind, FieldKind::Slug { .. });
-        if indexed && !top_level {
-            return Err(invalid(
-                "unique, filterable and slug fields must be at the top level".into(),
-            ));
+        FieldKind::Text {
+            has_many,
+            min_rows,
+            max_rows,
+            ..
         }
-        if (f.unique || f.filterable) && !f.kind.is_indexable() {
-            let what = match &f.kind {
-                kind if kind.link().is_some_and(|l| l.relation_to.is_polymorphic()) => {
-                    format!("{} fields with several targets", f.kind.name())
-                }
-                FieldKind::Select { .. } => "select fields with multiple values".to_owned(),
-                FieldKind::Relationship { .. }
-                | FieldKind::Upload { .. }
-                | FieldKind::Text { .. }
-                | FieldKind::Number { .. } => {
-                    format!("{} fields with multiple values", f.kind.name())
-                }
-                _ => format!("{} fields", f.kind.name()),
-            };
-            return Err(invalid(format!("{what} can't be unique or filterable")));
+        | FieldKind::Number {
+            has_many,
+            min_rows,
+            max_rows,
+            ..
+        } if (min_rows.is_some() || max_rows.is_some())
+            && (!has_many || min_rows > max_rows && max_rows.is_some()) =>
+        {
+            return Err(if *has_many {
+                pair("maxRows", "minRows is greater than maxRows")
+            } else {
+                invalid("minRows and maxRows only apply with hasMany".into())
+            });
         }
-        match &f.kind {
-            FieldKind::Text {
-                min_length: Some(a),
-                max_length: Some(b),
-                ..
-            } if a > b => {
-                return Err(invalid("minLength is greater than maxLength".into()));
-            }
-            FieldKind::Number {
-                min: Some(a),
-                max: Some(b),
-                ..
-            } if a > b => {
-                return Err(invalid("min is greater than max".into()));
-            }
-            FieldKind::Text {
-                has_many,
-                min_rows,
-                max_rows,
-                ..
-            }
-            | FieldKind::Number {
-                has_many,
-                min_rows,
-                max_rows,
-                ..
-            } if (min_rows.is_some() || max_rows.is_some())
-                && (!has_many || min_rows > max_rows && max_rows.is_some()) =>
-            {
-                return Err(invalid(if *has_many {
-                    "minRows is greater than maxRows".into()
-                } else {
-                    "minRows and maxRows only apply with hasMany".into()
-                }));
-            }
-            FieldKind::Select { options, .. } | FieldKind::Radio { options } => {
-                if options.is_empty() {
-                    return Err(invalid(format!(
-                        "{} needs at least one option",
-                        f.kind.name()
-                    )));
-                }
-                let mut values = HashSet::new();
-                if let Some(dup) = options
-                    .iter()
-                    .map(SelectOption::value)
-                    .find(|v| !values.insert(*v))
-                {
-                    return Err(invalid(format!(
-                        "option values must be unique; `{dup}` appears twice"
-                    )));
-                }
-            }
-            FieldKind::Textarea {
-                min_length: Some(a),
-                max_length: Some(b),
-            } if a > b => {
-                return Err(invalid("minLength is greater than maxLength".into()));
-            }
-            FieldKind::Array {
-                min_rows: Some(a),
-                max_rows: Some(b),
-                ..
-            } if a > b => {
-                return Err(invalid("minRows is greater than maxRows".into()));
-            }
-            FieldKind::Blocks {
-                min_rows: Some(a),
-                max_rows: Some(b),
-                ..
-            } if a > b => {
-                return Err(invalid("minRows is greater than maxRows".into()));
-            }
-            FieldKind::Slug { from: Some(source) }
-                if !fields.iter().any(|s| {
-                    &s.name == source
-                        && matches!(
-                            s.kind,
-                            FieldKind::Text {
-                                has_many: false,
-                                ..
-                            }
-                        )
-                }) =>
-            {
+        FieldKind::Select { options, .. } | FieldKind::Radio { options } => {
+            if options.is_empty() {
                 return Err(invalid(format!(
-                    "from must name a top-level text field, not `{source}`"
+                    "{} needs at least one option",
+                    f.kind.name()
                 )));
             }
-            kind if kind.link().is_some_and(|l| {
-                (l.min_rows.is_some() || l.max_rows.is_some())
-                    && (!l.has_many || l.min_rows > l.max_rows && l.max_rows.is_some())
-            }) =>
+            let mut values = HashSet::new();
+            if let Some(dup) = options
+                .iter()
+                .map(SelectOption::value)
+                .find(|v| !values.insert(*v))
             {
-                return Err(invalid(if kind.link().is_some_and(|l| l.has_many) {
-                    "minRows is greater than maxRows".into()
-                } else {
-                    "minRows and maxRows only apply with hasMany".into()
-                }));
+                return Err(invalid(format!(
+                    "option values must be unique; `{dup}` appears twice"
+                )));
             }
-            kind if kind.link().and_then(|l| l.max_depth).is_some_and(|d| d > 5) => {
-                return Err(invalid("maxDepth can be at most 5".into()));
+        }
+        FieldKind::Textarea {
+            min_length: Some(a),
+            max_length: Some(b),
+        } if a > b => {
+            return Err(pair("maxLength", "minLength is greater than maxLength"));
+        }
+        FieldKind::Array {
+            min_rows: Some(a),
+            max_rows: Some(b),
+            ..
+        } if a > b => {
+            return Err(pair("maxRows", "minRows is greater than maxRows"));
+        }
+        FieldKind::Blocks {
+            min_rows: Some(a),
+            max_rows: Some(b),
+            ..
+        } if a > b => {
+            return Err(pair("maxRows", "minRows is greater than maxRows"));
+        }
+        FieldKind::Slug { from: Some(source) }
+            if !fields.iter().any(|(s, _)| {
+                &s.name == source
+                    && matches!(
+                        s.kind,
+                        FieldKind::Text {
+                            has_many: false,
+                            ..
+                        }
+                    )
+            }) =>
+        {
+            return Err(invalid(format!(
+                "from must name a top-level text field, not `{source}`"
+            )));
+        }
+        kind if kind.link().is_some_and(|l| {
+            (l.min_rows.is_some() || l.max_rows.is_some())
+                && (!l.has_many || l.min_rows > l.max_rows && l.max_rows.is_some())
+        }) =>
+        {
+            return Err(if kind.link().is_some_and(|l| l.has_many) {
+                pair("maxRows", "minRows is greater than maxRows")
+            } else {
+                invalid("minRows and maxRows only apply with hasMany".into())
+            });
+        }
+        kind if kind.link().and_then(|l| l.max_depth).is_some_and(|d| d > 5) => {
+            return Err(invalid("maxDepth can be at most 5".into()));
+        }
+        FieldKind::Relationship { relation_to, .. } | FieldKind::Upload { relation_to, .. } => {
+            let targets = relation_to.targets();
+            if targets.is_empty() {
+                return Err(invalid("relationTo needs at least one collection".into()));
             }
-            FieldKind::Relationship { relation_to, .. } | FieldKind::Upload { relation_to, .. } => {
-                let targets = relation_to.targets();
-                if targets.is_empty() {
-                    return Err(invalid("relationTo needs at least one collection".into()));
+            let mut seen = HashSet::new();
+            for t in targets {
+                if !is_identifier(t, false) {
+                    return Err(invalid(format!(
+                        "relationTo `{t}` isn't a valid collection slug"
+                    )));
                 }
+                if !seen.insert(t) {
+                    return Err(invalid(format!("relationTo lists `{t}` twice")));
+                }
+            }
+        }
+        FieldKind::Group { fields } => check_fields(
+            &located_data(fields, &format!("{loc}.fields")),
+            Level::Nested,
+            root,
+            &join(prefix, &f.name),
+            in_list,
+            within,
+        )?,
+        FieldKind::Array { fields, .. } => check_fields(
+            &located_data(fields, &format!("{loc}.fields")),
+            Level::Nested,
+            root,
+            &join(prefix, &f.name),
+            true,
+            within,
+        )?,
+        FieldKind::Blocks { blocks, .. } if blocks.is_empty() => {
+            return Err(invalid("blocks needs at least one block type".into()));
+        }
+        FieldKind::RichText {
+            features,
+            relation_to,
+            blocks,
+            upload,
+        } => {
+            if let Some(features) = features {
                 let mut seen = HashSet::new();
-                for t in targets {
-                    if !is_identifier(t, false) {
-                        return Err(invalid(format!(
-                            "relationTo `{t}` isn't a valid collection slug"
-                        )));
-                    }
-                    if !seen.insert(t) {
-                        return Err(invalid(format!("relationTo lists `{t}` twice")));
-                    }
+                if let Some(twice) = features.iter().find(|f| !seen.insert(**f)) {
+                    let name = serde_json::to_value(twice).expect("features serialize");
+                    return Err(invalid(format!(
+                        "features lists `{}` twice",
+                        name.as_str().unwrap_or_default()
+                    )));
                 }
-            }
-            FieldKind::Group { fields } => check_fields(
-                fields,
-                Level::Nested,
-                root,
-                &join(prefix, &f.name),
-                in_list,
-                within,
-            )?,
-            FieldKind::Array { fields, .. } => check_fields(
-                fields,
-                Level::Nested,
-                root,
-                &join(prefix, &f.name),
-                true,
-                within,
-            )?,
-            FieldKind::Blocks { blocks, .. } if blocks.is_empty() => {
-                return Err(invalid("blocks needs at least one block type".into()));
-            }
-            FieldKind::RichText {
-                features,
-                relation_to,
-                blocks,
-                upload,
-            } => {
-                if let Some(features) = features {
-                    let mut seen = HashSet::new();
-                    if let Some(twice) = features.iter().find(|f| !seen.insert(**f)) {
-                        let name = serde_json::to_value(twice).expect("features serialize");
-                        return Err(invalid(format!(
-                            "features lists `{}` twice",
-                            name.as_str().unwrap_or_default()
-                        )));
-                    }
-                    // Settings no editor could use are refused rather than left to puzzle.
-                    use crate::richtext::Feature as F;
-                    if !blocks.is_empty() && !features.contains(&F::Block) {
-                        return Err(invalid(
-                            "blocks needs `block` in features, or no features list".into(),
-                        ));
-                    }
-                    if upload.is_some() && !features.contains(&F::Upload) {
-                        return Err(invalid(
-                            "upload needs `upload` in features, or no features list".into(),
-                        ));
-                    }
-                    if !relation_to.is_empty()
-                        && !features
-                            .iter()
-                            .any(|f| matches!(f, F::Link | F::Relationship | F::Upload))
-                    {
-                        return Err(invalid(
+                // Settings no editor could use are refused rather than left to puzzle.
+                use crate::richtext::Feature as F;
+                if !blocks.is_empty() && !features.contains(&F::Block) {
+                    return Err(invalid(
+                        "blocks needs `block` in features, or no features list".into(),
+                    ));
+                }
+                if upload.is_some() && !features.contains(&F::Upload) {
+                    return Err(invalid(
+                        "upload needs `upload` in features, or no features list".into(),
+                    ));
+                }
+                if !relation_to.is_empty()
+                    && !features
+                        .iter()
+                        .any(|f| matches!(f, F::Link | F::Relationship | F::Upload))
+                {
+                    return Err(invalid(
                             "relationTo needs `link`, `relationship` or `upload` in features, or no features list"
                                 .into(),
                         ));
-                    }
-                }
-                let mut seen = HashSet::new();
-                for t in relation_to {
-                    if !is_identifier(t, false) {
-                        return Err(invalid(format!(
-                            "relationTo `{t}` isn't a valid collection slug"
-                        )));
-                    }
-                    if !seen.insert(t) {
-                        return Err(invalid(format!("relationTo lists `{t}` twice")));
-                    }
-                }
-                if let Some(u) = upload {
-                    if u.collections.is_empty() {
-                        return Err(invalid(
-                            "upload.collections needs at least one collection".into(),
-                        ));
-                    }
-                    for (slug, node) in &u.collections {
-                        if !relation_to.contains(slug) {
-                            return Err(invalid(format!(
-                                "upload.collections names `{slug}`, which relationTo doesn't list"
-                            )));
-                        }
-                        // As a block node's fields: named by the field's path, inside
-                        // the node's type.
-                        let path = join(prefix, &f.name);
-                        let within = enter(within, &path, &upload_node_key(slug));
-                        check_fields(&node.fields, Level::Nested, root, &path, true, &within)?;
-                    }
                 }
             }
-            _ => {}
-        }
-        // A block node in rich text holds its fields as a block row does.
-        let blocks = f.kind.block_sources();
-        if !blocks.is_empty() {
-            let mut slugs = HashSet::new();
-            for block in blocks {
-                let slug = block.slug();
-                if !is_identifier(slug, false) {
+            let mut seen = HashSet::new();
+            for t in relation_to {
+                if !is_identifier(t, false) {
                     return Err(invalid(format!(
-                        "block slug `{slug}` must start with a lowercase letter and use only lowercase letters, digits and underscores (64 at most)"
+                        "relationTo `{t}` isn't a valid collection slug"
                     )));
                 }
-                if !slugs.insert(slug) {
-                    return Err(invalid(format!("block `{slug}` is defined more than once")));
+                if !seen.insert(t) {
+                    return Err(invalid(format!("relationTo lists `{t}` twice")));
                 }
-                // A shared block was checked when it was saved; `expand` checks it fits.
-                let Some(block) = block.def() else { continue };
-                let path = join(prefix, &f.name);
-                check_fields(
-                    &block.fields,
-                    Level::BlockRow,
-                    root,
-                    &path,
-                    true,
-                    &enter(within, &path, &block.slug),
-                )?;
+            }
+            if let Some(u) = upload {
+                if u.collections.is_empty() {
+                    return Err(invalid(
+                        "upload.collections needs at least one collection".into(),
+                    ));
+                }
+                for (slug, node) in &u.collections {
+                    if !relation_to.contains(slug) {
+                        return Err(invalid(format!(
+                            "upload.collections names `{slug}`, which relationTo doesn't list"
+                        )));
+                    }
+                    // As a block node's fields: named by the field's path, inside
+                    // the node's type.
+                    let path = join(prefix, &f.name);
+                    let within = enter(within, &path, &upload_node_key(slug));
+                    check_fields(
+                        &located_data(
+                            &node.fields,
+                            &format!("{loc}.upload.collections.{slug}.fields"),
+                        ),
+                        Level::Nested,
+                        root,
+                        &path,
+                        true,
+                        &within,
+                    )?;
+                }
             }
         }
-        if let FieldKind::Join {
-            collection,
-            on,
-            default_limit,
-            ..
-        } = &f.kind
+        _ => {}
+    }
+    // A block node in rich text holds its fields as a block row does.
+    let blocks = f.kind.block_sources();
+    if !blocks.is_empty() {
+        let mut slugs = HashSet::new();
+        for (b, block) in blocks.iter().enumerate() {
+            let slug = block.slug();
+            if !is_identifier(slug, false) {
+                return Err(invalid(format!(
+                    "block slug `{slug}` must start with a lowercase letter and use only lowercase letters, digits and underscores (64 at most)"
+                )));
+            }
+            if !slugs.insert(slug) {
+                return Err(invalid(format!("block `{slug}` is defined more than once")));
+            }
+            // A shared block was checked when it was saved; `expand` checks it fits.
+            let Some(block) = block.def() else { continue };
+            let path = join(prefix, &f.name);
+            check_fields(
+                &located_data(&block.fields, &format!("{loc}.blocks.{b}.fields")),
+                Level::BlockRow,
+                root,
+                &path,
+                true,
+                &enter(within, &path, &block.slug),
+            )
+            .map_err(|e| shared_at(e, block, &format!("{loc}.blocks.{b}")))?;
+        }
+    }
+    if let FieldKind::Join {
+        collection,
+        on,
+        default_limit,
+        ..
+    } = &f.kind
+    {
+        if in_list {
+            return Err(invalid("join fields can't be inside a list".into()));
+        }
+        if f.required || f.unique || f.filterable || f.default.is_some() || f.virtual_path.is_some()
         {
-            if in_list {
-                return Err(invalid("join fields can't be inside a list".into()));
-            }
-            if f.required
-                || f.unique
-                || f.filterable
-                || f.default.is_some()
-                || f.virtual_path.is_some()
-            {
-                return Err(invalid(
-                    "join fields can't be required, unique, filterable, virtual or have a default"
-                        .into(),
-                ));
-            }
-            if default_limit.is_some_and(|l| !(1..=100).contains(&l)) {
-                return Err(invalid("defaultLimit must be between 1 and 100".into()));
-            }
-            if !is_identifier(collection, false) {
-                return Err(invalid(format!(
-                    "collection `{collection}` isn't a valid collection slug"
-                )));
-            }
-            if !on.split('.').all(|s| is_identifier(s, true)) {
-                return Err(invalid(format!(
-                    "on `{on}` must be a field path like category or links.target"
-                )));
-            }
+            return Err(invalid(
+                "join fields can't be required, unique, filterable, virtual or have a default"
+                    .into(),
+            ));
         }
-        if let Some(path) = &f.virtual_path {
-            check_virtual(f, path, root, in_list).map_err(invalid)?;
+        if default_limit.is_some_and(|l| !(1..=100).contains(&l)) {
+            return Err(invalid("defaultLimit must be between 1 and 100".into()));
         }
-        check_admin(&f.admin, root, &[join(prefix, &f.name)], false, within).map_err(invalid)?;
-        if f.default.as_ref().and_then(Value::as_str) == Some(CALLER_DEFAULT) {
-            check_caller_default(f, top_level).map_err(invalid)?;
-        } else if let Some(default) = &f.default {
-            let mut errors = crate::validate::Errors::all();
-            crate::validate::check_value(
-                f,
-                default,
-                &f.name,
-                &mut errors,
-                None,
-                crate::validate::Mode::Full,
-            );
-            if let Some(e) = errors.iter().next() {
-                return Err(invalid(format!("default: {}", e.message)));
-            }
+        if !is_identifier(collection, false) {
+            return Err(invalid(format!(
+                "collection `{collection}` isn't a valid collection slug"
+            )));
+        }
+        if !on.split('.').all(|s| is_identifier(s, true)) {
+            return Err(invalid(format!(
+                "on `{on}` must be a field path like category or links.target"
+            )));
+        }
+    }
+    if let Some(path) = &f.virtual_path {
+        check_virtual(f, path, root, in_list).map_err(invalid)?;
+    }
+    check_admin(&f.admin, root, &[join(prefix, &f.name)], false, within).map_err(invalid)?;
+    if f.default.as_ref().and_then(Value::as_str) == Some(CALLER_DEFAULT) {
+        check_caller_default(f, top_level).map_err(invalid)?;
+    } else if let Some(default) = &f.default {
+        let mut errors = crate::validate::Errors::all();
+        // A default is checked against the field's data shape, its layout dissolved.
+        let flat = data_fields(std::slice::from_ref(f));
+        crate::validate::check_value(
+            &flat[0],
+            default,
+            &f.name,
+            &mut errors,
+            None,
+            crate::validate::Mode::Full,
+        );
+        if let Some(e) = errors.iter().next() {
+            return Err(invalid(format!("default: {}", e.message)));
         }
     }
     Ok(())
@@ -3695,7 +4095,9 @@ mod tests {
             "default": "$user.id", "filterOptions": {"role": {"equals": "author"}}
         }]});
         assert_eq!(
-            schema(raw.clone()).reject_unknown_options(&raw),
+            schema(raw.clone())
+                .reject_unknown_options(&raw)
+                .map_err(SchemaError::into_unlocated),
             Err(SchemaError::InvalidField {
                 field: "author".into(),
                 message: CALLER_FILTER.into()
@@ -4163,7 +4565,9 @@ mod tests {
                 Some(option) => {
                     let parsed = schema(raw.clone());
                     assert_eq!(
-                        parsed.reject_unknown_options(&raw),
+                        parsed
+                            .reject_unknown_options(&raw)
+                            .map_err(SchemaError::into_unlocated),
                         Err(SchemaError::UnknownOption {
                             field: "t".into(),
                             option: option.into()
@@ -4280,7 +4684,7 @@ mod tests {
         for slug in ["Posts", "1posts", "", "my-posts", long.as_str()] {
             let s = schema(json!({"slug": slug, "fields": []}));
             assert_eq!(
-                s.check(),
+                s.check().map_err(SchemaError::into_unlocated),
                 Err(SchemaError::InvalidSlug(slug.to_owned())),
                 "{slug}"
             );
@@ -4290,11 +4694,17 @@ mod tests {
     #[test]
     fn rejects_reserved_slug() {
         let s = schema(json!({"slug": "admin", "fields": []}));
-        assert_eq!(s.check(), Err(SchemaError::ReservedSlug("admin".into())));
+        assert_eq!(
+            s.check().map_err(SchemaError::into_unlocated),
+            Err(SchemaError::ReservedSlug("admin".into()))
+        );
         // `/api/access` answers what the caller may do, for collections and globals alike.
         for kind in ["collection", "global"] {
             let s = schema(json!({"slug": "access", "kind": kind, "fields": []}));
-            assert_eq!(s.check(), Err(SchemaError::ReservedSlug("access".into())));
+            assert_eq!(
+                s.check().map_err(SchemaError::into_unlocated),
+                Err(SchemaError::ReservedSlug("access".into()))
+            );
         }
     }
 
@@ -4302,7 +4712,7 @@ mod tests {
     fn reserved_field_names_only_apply_at_top_level() {
         let top = schema(json!({"slug": "posts", "fields": [{"name": "id", "type": "text"}]}));
         assert_eq!(
-            top.check(),
+            top.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::ReservedFieldName("id".into()))
         );
         let nested = schema(json!({"slug": "posts", "fields": [
@@ -4320,7 +4730,7 @@ mod tests {
         let drafts =
             schema(json!({"slug": "posts", "versions": {"drafts": true}, "fields": fields}));
         assert_eq!(
-            drafts.check(),
+            drafts.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::ReservedFieldName("publishedAt".into()))
         );
         let nested = schema(
@@ -4336,14 +4746,14 @@ mod tests {
         let bad =
             schema(json!({"slug": "posts", "fields": [{"name": "my-title", "type": "text"}]}));
         assert_eq!(
-            bad.check(),
+            bad.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::InvalidFieldName("my-title".into()))
         );
         let dup = schema(json!({"slug": "posts", "fields": [
             {"name": "title", "type": "text"}, {"name": "title", "type": "textarea"}
         ]}));
         assert_eq!(
-            dup.check(),
+            dup.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::DuplicateField("title".into()))
         );
     }
@@ -4355,7 +4765,8 @@ mod tests {
         ]});
         let s = schema(input.clone());
         assert_eq!(
-            s.reject_unknown_options(&input),
+            s.reject_unknown_options(&input)
+                .map_err(SchemaError::into_unlocated),
             Err(SchemaError::UnknownOption {
                 field: "t".into(),
                 option: "maxLenght".into()
@@ -4363,7 +4774,9 @@ mod tests {
         );
         let top = json!({"slug": "posts", "lables": {}, "fields": []});
         assert_eq!(
-            schema(top.clone()).reject_unknown_options(&top),
+            schema(top.clone())
+                .reject_unknown_options(&top)
+                .map_err(SchemaError::into_unlocated),
             Err(SchemaError::UnknownOption {
                 field: String::new(),
                 option: "lables".into()
@@ -4402,7 +4815,7 @@ mod tests {
             let name = field["name"].as_str().unwrap().to_owned();
             let s = schema(json!({"slug": "posts", "fields": [field]}));
             assert_eq!(
-                s.check(),
+                s.check().map_err(SchemaError::into_unlocated),
                 Err(SchemaError::InvalidField {
                     field: name,
                     message: message.into()
@@ -4457,7 +4870,7 @@ mod tests {
             let name = field["name"].as_str().unwrap().to_owned();
             let s = schema(json!({"slug": "posts", "fields": [field]}));
             assert_eq!(
-                s.check(),
+                s.check().map_err(SchemaError::into_unlocated),
                 Err(SchemaError::InvalidField {
                     field: name,
                     message: message.into()
@@ -4468,7 +4881,7 @@ mod tests {
             {"name": "seo", "type": "group", "fields": [{"name": "t", "type": "text", "unique": true}]}
         ]}));
         assert_eq!(
-            nested.check(),
+            nested.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::InvalidField {
                 field: "t".into(),
                 message: "unique, filterable and slug fields must be at the top level".into(),
@@ -4482,7 +4895,7 @@ mod tests {
             json!({"slug": "posts", "fields": [{"name": "slug", "type": "slug", "from": "nope"}]}),
         );
         assert_eq!(
-            bad_from.check(),
+            bad_from.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::InvalidField {
                 field: "slug".into(),
                 message: "from must name a top-level text field, not `nope`".into(),
@@ -4492,7 +4905,7 @@ mod tests {
             {"name": "author", "type": "relationship", "relationTo": "Authors!"}
         ]}));
         assert_eq!(
-            bad_target.check(),
+            bad_target.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::InvalidField {
                 field: "author".into(),
                 message: "relationTo `Authors!` isn't a valid collection slug".into(),
@@ -4526,7 +4939,9 @@ mod tests {
 
         let typo = json!({"slug": "posts", "fields": [{"name": "t", "type": "text", "admin": {"descripton": "x"}}]});
         assert_eq!(
-            schema(typo.clone()).reject_unknown_options(&typo),
+            schema(typo.clone())
+                .reject_unknown_options(&typo)
+                .map_err(SchemaError::into_unlocated),
             Err(SchemaError::UnknownOption {
                 field: "t".into(),
                 option: "admin.descripton".into()
@@ -4537,7 +4952,7 @@ mod tests {
             {"name": "t", "type": "text", "admin": {"condition": {"field": "nope", "exists": true}}}
         ]}));
         assert_eq!(
-            dangling.check(),
+            dangling.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::InvalidField {
                 field: "t".into(),
                 message: "admin.condition refers to `nope`, which isn't a field".into()
@@ -4547,7 +4962,7 @@ mod tests {
             {"name": "t", "type": "text", "admin": {"width": "half"}}
         ]}));
         assert_eq!(
-            bad_width.check(),
+            bad_width.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::InvalidField {
                 field: "t".into(),
                 message: "admin.width must be a size like 50% or 240px".into()
@@ -4588,7 +5003,7 @@ mod tests {
             json!({"slug": "posts", "fields": [{"name": "r", "type": "radio", "options": ["a", {"label": "A", "value": "a"}]}]}),
         );
         assert_eq!(
-            dup.check(),
+            dup.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::InvalidField {
                 field: "r".into(),
                 message: "option values must be unique; `a` appears twice".into()
@@ -4601,7 +5016,7 @@ mod tests {
             json!({"slug": "posts", "fields": [{"name": "tags", "type": "text", "hasMany": true, "filterable": true}]}),
         );
         assert_eq!(
-            s.check(),
+            s.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::InvalidField {
                 field: "tags".into(),
                 message: "text fields with multiple values can't be unique or filterable".into()
@@ -4629,7 +5044,9 @@ mod tests {
             let name = field["name"].as_str().unwrap().to_owned();
             let input = json!({"slug": "posts", "fields": [field]});
             assert_eq!(
-                schema(input.clone()).reject_unknown_options(&input),
+                schema(input.clone())
+                    .reject_unknown_options(&input)
+                    .map_err(SchemaError::into_unlocated),
                 Err(SchemaError::UnknownOption {
                     field: name,
                     option: option.into()
@@ -4661,7 +5078,7 @@ mod tests {
         ] {
             let s = schema(json!({"slug": "posts", "fields": [field]}));
             assert_eq!(
-                s.check(),
+                s.check().map_err(SchemaError::into_unlocated),
                 Err(SchemaError::InvalidField {
                     field: "t".into(),
                     message: message.into()
@@ -4673,7 +5090,7 @@ mod tests {
             {"name": "slug", "type": "slug", "from": "tags"}
         ]}));
         assert_eq!(
-            slug_from_list.check(),
+            slug_from_list.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::InvalidField {
                 field: "slug".into(),
                 message: "from must name a top-level text field, not `tags`".into()
@@ -4778,7 +5195,7 @@ mod tests {
         for (fields, field, message) in cases {
             let s = schema(json!({"slug": "posts", "fields": fields}));
             assert_eq!(
-                s.check(),
+                s.check().map_err(SchemaError::into_unlocated),
                 Err(SchemaError::InvalidField {
                     field: field.into(),
                     message: message.into()
@@ -4791,7 +5208,7 @@ mod tests {
             {"type": "row", "fields": [{"name": "title", "type": "text"}]}
         ]}));
         assert_eq!(
-            clash.check(),
+            clash.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::DuplicateField("title".into()))
         );
         let same_name_in_named_tabs = schema(
@@ -4825,7 +5242,9 @@ mod tests {
         for (field, name, option) in cases {
             let input = json!({"slug": "posts", "fields": [field]});
             assert_eq!(
-                schema(input.clone()).reject_unknown_options(&input),
+                schema(input.clone())
+                    .reject_unknown_options(&input)
+                    .map_err(SchemaError::into_unlocated),
                 Err(SchemaError::UnknownOption {
                     field: name.into(),
                     option: option.into()
@@ -4848,7 +5267,7 @@ mod tests {
         ] {
             let s = schema(json!({"slug": "posts", "fields": [field]}));
             assert_eq!(
-                s.check(),
+                s.check().map_err(SchemaError::into_unlocated),
                 Err(SchemaError::InvalidField {
                     field: "fields.0".into(),
                     message: message.into()
@@ -4886,7 +5305,7 @@ mod tests {
                 json!({"slug": "menus", "fields": [{"name": "link", "type": "relationship", "relationTo": rel}]}),
             );
             assert_eq!(
-                bad.check(),
+                bad.check().map_err(SchemaError::into_unlocated),
                 Err(SchemaError::InvalidField {
                     field: "link".into(),
                     message: message.into()
@@ -4897,7 +5316,7 @@ mod tests {
             {"name": "link", "type": "relationship", "relationTo": ["posts", "pages"], "filterable": true}
         ]}));
         assert_eq!(
-            indexed.check(),
+            indexed.check().map_err(SchemaError::into_unlocated),
             Err(SchemaError::InvalidField {
                 field: "link".into(),
                 message: "relationship fields with several targets can't be unique or filterable"
@@ -5776,7 +6195,9 @@ mod tests {
             let mut input = blocks_schema();
             input["fields"][1]["blocks"] = json!([raw]);
             assert_eq!(
-                schema(input.clone()).reject_unknown_options(&input),
+                schema(input.clone())
+                    .reject_unknown_options(&input)
+                    .map_err(SchemaError::into_unlocated),
                 Err(SchemaError::UnknownOption {
                     field: field.into(),
                     option: option.into()
@@ -5917,7 +6338,7 @@ mod tests {
         ]}));
         assert_eq!(
             check_status_referrers(&off, [&categories, &picks, &plain, &off]),
-            Err(SchemaError::InvalidChange(
+            Err(SchemaError::Breaks(
                 "posts can't turn drafts off while these filters use `_status` on it: categories.g.posts, picks.post; change them first".into()
             ))
         );
@@ -5950,7 +6371,7 @@ mod tests {
         let (a, b) = (pick("apples"), pick("pears"));
         assert_eq!(
             check_status_referrers(&posts, [&b, &a]),
-            Err(SchemaError::InvalidChange(
+            Err(SchemaError::Breaks(
                 "posts can't turn drafts off while these filters use `_status` on it: apples.post, pears.post; change them first".into()
             ))
         );
@@ -5963,7 +6384,10 @@ mod tests {
         let lookup = |slug: &str| [&media, &tags].into_iter().find(|s| s.slug == slug);
         let with = |field: Value| schema(json!({"slug": "posts", "fields": [field]}));
         let at = |s: CollectionSchema| match s.check_link_targets(lookup) {
-            Err(SchemaError::At { path, message }) => (path, message),
+            Err(e @ SchemaError::Located { .. }) => match e.into_unlocated() {
+                SchemaError::At { path, message } => (path, message),
+                other => panic!("{other:?}"),
+            },
             other => panic!("{other:?}"),
         };
         assert_eq!(
@@ -6008,7 +6432,8 @@ mod tests {
         // Checked against each target of a polymorphic link.
         let s = with(json!(["tags", "pages"]), json!({"name": {"like": "a"}}));
         assert_eq!(
-            s.check_link_targets(lookup),
+            s.check_link_targets(lookup)
+                .map_err(SchemaError::into_unlocated),
             Err(SchemaError::At {
                 path: "fields.l.filterOptions".into(),
                 message: "in pages: where[name][like]: unknown field `name`".into(),
@@ -6587,7 +7012,8 @@ mod tests {
             let name = f["name"].as_str().unwrap().to_owned();
             let err = schema(json!({"slug": "media", "upload": true, "fields": [f]}))
                 .check()
-                .unwrap_err();
+                .unwrap_err()
+                .into_unlocated();
             assert!(
                 matches!(&err, SchemaError::InvalidField { field, message }
                 if *field == name && message.contains("built in to upload collections")),
@@ -6610,7 +7036,9 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            schema(json!({"slug": "upload-instructions", "fields": []})).check(),
+            schema(json!({"slug": "upload-instructions", "fields": []}))
+                .check()
+                .map_err(SchemaError::into_unlocated),
             Err(SchemaError::ReservedSlug("upload-instructions".into()))
         );
         assert!(!RESERVED_SLUGS.contains(&"folders"));
@@ -6643,7 +7071,7 @@ mod tests {
         let retyped = schema(json!({"slug": "posts", "folders": true, "fields": [
             {"name": "folder", "type": "text"}]}));
         assert!(
-            matches!(retyped.check(), Err(SchemaError::InvalidField { ref field, .. }) if field == "folder"),
+            matches!(retyped.check().map_err(SchemaError::into_unlocated), Err(SchemaError::InvalidField { ref field, .. }) if field == "folder"),
             "{:?}",
             retyped.check()
         );
@@ -6654,7 +7082,7 @@ mod tests {
                 {"name": "title", "type": "text"}]}),
             );
             assert_eq!(
-                s.check(),
+                s.check().map_err(SchemaError::into_unlocated),
                 Err(SchemaError::UnknownOption {
                     field: String::new(),
                     option: "folders".into()
@@ -6876,6 +7304,372 @@ mod tests {
             schema(input.clone())
                 .reject_unknown_options(&input)
                 .is_err()
+        );
+    }
+
+    fn place_of(e: SchemaError) -> String {
+        e.path()
+            .unwrap_or_else(|| panic!("no path on {e:?}"))
+            .to_owned()
+    }
+
+    #[test]
+    fn located_errors_display_as_before() {
+        let inner = SchemaError::InvalidField {
+            field: "subtitle".into(),
+            message: "minLength is greater than maxLength".into(),
+        };
+        let e = SchemaError::Located {
+            path: "fields.3".into(),
+            source: Box::new(SchemaError::InvalidField {
+                field: "subtitle".into(),
+                message: "minLength is greater than maxLength".into(),
+            }),
+        };
+        assert_eq!(
+            e.to_string(),
+            "field `subtitle`: minLength is greater than maxLength"
+        );
+        assert_eq!(e.path(), Some("fields.3"));
+        // Not a cause of itself, so a chain of errors doesn't say it twice.
+        assert!(std::error::Error::source(&e).is_none());
+        assert_eq!(e.into_unlocated(), inner);
+        assert_eq!(SchemaError::InvalidSlug("Bad".into()).path(), None);
+    }
+
+    #[test]
+    fn a_field_inside_a_row_is_located_by_its_place_in_the_row() {
+        let s = schema(json!({"slug": "posts", "fields": [
+            {"name": "title", "type": "text"},
+            {"type": "row", "fields": [
+                {"name": "a", "type": "text"},
+                {"name": "b", "type": "text", "minLength": 5, "maxLength": 2}
+            ]}
+        ]}));
+        let e = s.check().unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "field `b`: minLength is greater than maxLength"
+        );
+        assert_eq!(e.path(), Some("fields.1.fields.1.maxLength"));
+        // An unnamed tab's fields sit at its place; a named tab's inside it, as a group's.
+        let s = schema(json!({"slug": "posts", "fields": [
+            {"type": "tabs", "tabs": [
+                {"label": "One", "fields": [{"name": "a", "type": "text"}]},
+                {"label": "Two", "fields": [{"name": "n", "type": "number", "min": 3, "max": 1}]}
+            ]}
+        ]}));
+        assert_eq!(
+            place_of(s.check().unwrap_err()),
+            "fields.0.tabs.1.fields.0.max"
+        );
+        let s = schema(json!({"slug": "posts", "fields": [
+            {"type": "tabs", "tabs": [
+                {"label": "Meta", "name": "meta", "fields": [
+                    {"type": "row", "fields": [{"name": "1x", "type": "text"}]}
+                ]}
+            ]}
+        ]}));
+        assert_eq!(
+            place_of(s.check().unwrap_err()),
+            "fields.0.tabs.0.fields.0.fields.0"
+        );
+        let s = schema(json!({"slug": "posts", "fields": [
+            {"name": "g", "type": "group", "fields": [
+                {"name": "list", "type": "array", "minRows": 3, "maxRows": 1, "fields": [
+                    {"name": "x", "type": "text"}
+                ]}
+            ]}
+        ]}));
+        assert_eq!(
+            place_of(s.check().unwrap_err()),
+            "fields.0.fields.0.maxRows"
+        );
+        // A layout field's own rule, at the layout field.
+        let s = schema(json!({"slug": "posts", "fields": [
+            {"name": "t", "type": "text"},
+            {"type": "row", "label": "No", "fields": []}
+        ]}));
+        let e = s.check().unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "field `fields.1`: row fields don't take a label"
+        );
+        assert_eq!(e.path(), Some("fields.1"));
+    }
+
+    #[test]
+    fn block_type_and_upload_node_fields_are_located() {
+        let s = schema(json!({"slug": "pages", "fields": [
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "hero", "fields": [{"name": "title", "type": "text"}]},
+                {"slug": "cta", "fields": [{"name": "id", "type": "text"}]}
+            ]}
+        ]}));
+        let e = s.check().unwrap_err();
+        assert_eq!(e.to_string(), "field name `id` is reserved");
+        assert_eq!(e.path(), Some("fields.0.blocks.1.fields.0"));
+        let s = schema(json!({"slug": "pages", "fields": [
+            {"name": "body", "type": "richText", "relationTo": ["media"], "upload": {
+                "collections": {"media": {"fields": [
+                    {"name": "caption", "type": "text", "unique": true}
+                ]}}
+            }}
+        ]}));
+        assert_eq!(
+            place_of(s.check().unwrap_err()),
+            "fields.0.upload.collections.media.fields.0"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_is_located_at_its_second_place() {
+        let s = schema(json!({"slug": "posts", "fields": [
+            {"name": "a", "type": "text"},
+            {"name": "b", "type": "text"},
+            {"name": "a", "type": "text"}
+        ]}));
+        let e = s.check().unwrap_err();
+        assert_eq!(e.path(), Some("fields.2"));
+        assert_eq!(e.into_unlocated(), SchemaError::DuplicateField("a".into()));
+    }
+
+    #[test]
+    fn an_unknown_option_is_located_at_the_option() {
+        let input = json!({"slug": "posts", "fields": [
+            {"name": "t", "type": "text"},
+            {"name": "x", "type": "text", "nmae": 1}
+        ]});
+        let e = schema(input.clone())
+            .reject_unknown_options(&input)
+            .unwrap_err();
+        assert_eq!(e.to_string(), "field `x`: unknown option `nmae`");
+        assert_eq!(e.path(), Some("fields.1.nmae"));
+        let input = json!({"slug": "posts", "fields": [], "colour": "red"});
+        let e = schema(input.clone())
+            .reject_unknown_options(&input)
+            .unwrap_err();
+        assert_eq!(e.path(), Some("colour"));
+        let global =
+            schema(json!({"slug": "site", "kind": "global", "folders": true, "fields": []}));
+        let e = global.check().unwrap_err();
+        assert_eq!(e.to_string(), "field ``: unknown option `folders`");
+        assert_eq!(e.path(), Some("folders"));
+    }
+
+    #[test]
+    fn slug_errors_are_located_at_slug() {
+        for slug in ["Bad", "blocks"] {
+            let e = schema(json!({"slug": slug, "fields": []}))
+                .check()
+                .unwrap_err();
+            assert_eq!(e.path(), Some("slug"), "{slug}");
+        }
+        let e = schema(json!({"slug": "Bad", "fields": []}))
+            .check()
+            .unwrap_err();
+        assert_eq!(e.into_unlocated(), SchemaError::InvalidSlug("Bad".into()));
+    }
+
+    #[test]
+    fn check_as_and_upload_field_errors_are_located() {
+        let s = schema(
+            json!({"slug": "posts", "versions": {"drafts": true}, "fields": [
+                {"name": "t", "type": "text"},
+                {"type": "row", "fields": [{"name": "publishedAt", "type": "date"}]}
+            ]}),
+        );
+        let e = s.check().unwrap_err();
+        assert_eq!(e.to_string(), "field name `publishedAt` is reserved");
+        assert_eq!(e.path(), Some("fields.1.fields.0"));
+        let s = schema(json!({"slug": "site", "kind": "global", "fields": [
+            {"name": "t", "type": "text"},
+            {"name": "meta", "type": "group", "fields": [
+                {"name": "posts", "type": "join", "collection": "posts", "on": "site"}
+            ]}
+        ]}));
+        assert_eq!(place_of(s.check().unwrap_err()), "fields.1.fields.0");
+        let s = schema(json!({"slug": "media", "upload": true, "fields": [
+            {"name": "alt", "type": "text"},
+            {"name": "filesize", "type": "text"}
+        ]}));
+        let e = s.check().unwrap_err();
+        assert!(
+            e.to_string().contains("is built in to upload collections"),
+            "{e}"
+        );
+        assert_eq!(e.path(), Some("fields.1"));
+    }
+
+    #[test]
+    fn link_target_errors_use_index_paths() {
+        let pages = schema(json!({"slug": "pages", "fields": [
+            {"name": "t", "type": "text"},
+            {"name": "g", "type": "group", "fields": [
+                {"name": "cover", "type": "upload", "relationTo": "docs"}
+            ]}
+        ]}));
+        let plain = schema(json!({"slug": "docs", "fields": []}));
+        let e = pages
+            .check_link_targets(|s: &str| (s == "docs").then_some(&plain))
+            .unwrap_err();
+        assert_eq!(e.path(), Some("fields.1.fields.0.relationTo"));
+        // World checks of the saved schema: joins and virtual fields, at their option.
+        let posts = schema(json!({"slug": "posts", "fields": [
+            {"name": "t", "type": "text"},
+            {"type": "row", "fields": [
+                {"name": "related", "type": "join", "collection": "nope", "on": "post"}
+            ]}
+        ]}));
+        let none = |_: &str| None::<CollectionSchema>;
+        assert_eq!(
+            place_of(posts.check_join_targets(none).unwrap_err()),
+            "fields.1.fields.0.collection"
+        );
+        let posts = schema(json!({"slug": "posts", "fields": [
+            {"name": "related", "type": "join", "collection": "posts", "on": "nothing"}
+        ]}));
+        assert_eq!(
+            place_of(posts.check_join_targets(none).unwrap_err()),
+            "fields.0.on"
+        );
+        let posts = schema(json!({"slug": "posts", "fields": [
+            {"name": "author", "type": "relationship", "relationTo": "posts"},
+            {"type": "row", "fields": [
+                {"name": "authorName", "type": "text", "virtual": "author.missing"}
+            ]}
+        ]}));
+        assert_eq!(
+            place_of(posts.check_virtual_targets(none).unwrap_err()),
+            "fields.1.fields.0.virtual"
+        );
+        assert_eq!(
+            posts.relation_target_path("posts").as_deref(),
+            Some("fields.0.relationTo")
+        );
+    }
+
+    /// A page whose `layout` (at `fields.1`) offers an inline `hero` and the shared `cta`.
+    fn page_with_cta(cta_fields: Value) -> (CollectionSchema, Vec<CollectionSchema>) {
+        let page = schema(json!({"slug": "pages", "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "hero", "fields": [{"name": "h", "type": "text"}]},
+                {"blockRef": "cta"}
+            ]}
+        ]}));
+        let world = vec![
+            schema(json!({"slug": "cta", "kind": "block", "fields": cta_fields})),
+            schema(json!({"slug": "docs", "fields": []})),
+        ];
+        (page, world)
+    }
+
+    #[test]
+    fn errors_inside_a_shared_block_land_on_its_reference() {
+        let (page, world) =
+            page_with_cta(json!([{"name": "cover", "type": "upload", "relationTo": "docs"}]));
+        let lookup = |s: &str| world.iter().find(|c| c.slug == s);
+        let page = page.expand(lookup).unwrap();
+        let e = page.check_link_targets(lookup).unwrap_err();
+        assert_eq!(e.path(), Some("fields.1.blocks.1"));
+        assert_eq!(
+            e.to_string(),
+            "fields.layout.cta.cover.relationTo: `docs` doesn't hold files; an upload field links only to collections with upload on"
+        );
+        assert_eq!(
+            page.relation_target_path("docs").as_deref(),
+            Some("fields.1.blocks.1")
+        );
+        let (page, world) =
+            page_with_cta(json!([{"name": "n", "type": "number", "min": 3, "max": 1}]));
+        let page = page
+            .expand(|s: &str| world.iter().find(|c| c.slug == s))
+            .unwrap();
+        let e = page.check().unwrap_err();
+        assert_eq!(e.to_string(), "field `n`: min is greater than max");
+        assert_eq!(e.path(), Some("fields.1.blocks.1"));
+    }
+
+    #[test]
+    fn a_bad_shared_block_reference_is_located_at_the_outermost_one() {
+        let (page, _) = page_with_cta(json!([]));
+        let none = |_: &str| None::<CollectionSchema>;
+        let e = page.expand(none).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "field `layout`: blockRef `cta` doesn't match a shared block"
+        );
+        assert_eq!(e.path(), Some("fields.1.blocks.1"));
+        // cta → other → cta.
+        let (page, _) = page_with_cta(json!([]));
+        let world = [
+            schema(json!({"slug": "cta", "kind": "block", "fields": [
+                {"name": "inner", "type": "blocks", "blocks": [{"blockRef": "other"}]}
+            ]})),
+            schema(json!({"slug": "other", "kind": "block", "fields": [
+                {"name": "back", "type": "blocks", "blocks": [{"blockRef": "cta"}]}
+            ]})),
+        ];
+        let e = page
+            .expand(|s: &str| world.iter().find(|c| c.slug == s))
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("in a loop: cta → other → cta"),
+            "{e}"
+        );
+        assert_eq!(e.path(), Some("fields.1.blocks.1"));
+        // cta → b1 → … → b8, one too deep.
+        let mut world = vec![schema(json!({"slug": "cta", "kind": "block", "fields": [
+            {"name": "inner", "type": "blocks", "blocks": [{"blockRef": "b1"}]}
+        ]}))];
+        for i in 1..=MAX_BLOCK_NESTING {
+            world.push(schema(json!({"slug": format!("b{i}"), "kind": "block", "fields": [
+                {"name": "inner", "type": "blocks", "blocks": [{"blockRef": format!("b{}", i + 1)}]}
+            ]})));
+        }
+        let e = page
+            .expand(|s: &str| world.iter().find(|c| c.slug == s))
+            .unwrap_err();
+        assert!(e.to_string().contains("can nest at most"), "{e}");
+        assert_eq!(e.path(), Some("fields.1.blocks.1"));
+    }
+
+    #[test]
+    fn nested_unknown_options_are_located_at_the_option() {
+        let at = |field: Value| {
+            let input = json!({"slug": "posts", "fields": [field]});
+            schema(input.clone())
+                .reject_unknown_options(&input)
+                .unwrap_err()
+                .path()
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            at(json!({"name": "t", "type": "text", "admin": {"condition": {"field": "t", "equals": "a", "bogus": 1}}})).as_deref(),
+            Some("fields.0.admin.condition.bogus")
+        );
+        assert_eq!(
+            at(json!({"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "hero", "icon": "x", "fields": []}
+            ]}))
+            .as_deref(),
+            Some("fields.0.blocks.0.icon")
+        );
+        assert_eq!(
+            at(json!({"type": "tabs", "tabs": [
+                {"label": "A", "fields": []},
+                {"label": "B", "fields": [{"name": "x", "type": "text", "nmae": 1}]}
+            ]}))
+            .as_deref(),
+            Some("fields.0.tabs.1.fields.0.nmae")
+        );
+        assert_eq!(
+            at(json!({"name": "body", "type": "richText", "relationTo": ["media"], "upload": {
+                "collections": {"media": {"fields": [{"name": "alt", "type": "text", "nmae": 1}]}}
+            }}))
+            .as_deref(),
+            Some("fields.0.upload.collections.media.fields.0.nmae")
         );
     }
 }

@@ -2372,4 +2372,22 @@ mod tests {
             "body.quote.by"
         ));
     }
+
+    #[test]
+    fn a_block_type_swapped_for_a_reference_to_it_changes_nothing() {
+        let fields = json!([{"name": "label", "type": "text"}]);
+        let cta = schema(json!({"slug": "cta", "kind": "block", "fields": fields}));
+        let l = |s: &str| (s == "cta").then_some(&cta);
+        let page = |block: Value| {
+            schema(json!({"slug": "pages", "fields": [
+                {"name": "layout", "type": "blocks", "blocks": [block]}
+            ]}))
+        };
+        let inline = page(json!({"slug": "cta", "fields": fields}))
+            .expand(l)
+            .unwrap();
+        let reffed = page(json!({"blockRef": "cta"})).expand(l).unwrap();
+        assert!(diff(&inline, &reffed, &Renames::new()).unwrap().is_empty());
+        assert!(diff(&reffed, &inline, &Renames::new()).unwrap().is_empty());
+    }
 }

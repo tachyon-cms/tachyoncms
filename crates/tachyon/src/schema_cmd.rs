@@ -300,6 +300,7 @@ pub async fn run(
             schema: s,
             renames: renames.get(&s.slug).unwrap_or(&none),
             new: is_new(&s.slug),
+            version: None,
         })
         .collect();
     let refused = |e: ChangeError| -> anyhow::Error {
@@ -565,10 +566,11 @@ mod tests {
             schema,
             renames: &none,
             new: true,
+            version: None,
         };
         let saves = [save("tags", &tags), save("notes", &notes)];
         match schema_change::preview_all(&pool, &saves).await {
-            Err(ChangeError::Invalid(tachyon_core::SchemaError::Referenced(m))) => {
+            Err(ChangeError::Invalid(tachyon_core::SchemaError::FoldersTaken(m))) => {
                 assert_eq!(m, format!("notes: {}", tachyon_db::folders::TAKEN));
             }
             other => panic!("{:?}", other.map(|_| ())),

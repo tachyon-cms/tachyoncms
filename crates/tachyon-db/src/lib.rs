@@ -83,6 +83,14 @@ pub enum DbError {
     /// A change the rules don't allow, explained in a sentence for the person making it.
     #[error("{0}")]
     Refused(String),
+    /// A schema other schemas use, such as a shared block a collection names, explained in
+    /// a sentence.
+    #[error("{0}")]
+    SchemaInUse(String),
+    /// The stored schema isn't at the version the caller last read. `label` is its plural
+    /// label, else its slug.
+    #[error("{label} changed since it was read")]
+    Stale { label: String },
     /// The collection's schema changed after the caller validated against it.
     #[error("schema changed")]
     SchemaChanged,

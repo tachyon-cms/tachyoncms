@@ -78,6 +78,13 @@ pub enum ApiError {
         documents: Vec<usize>,
         error: Box<ApiError>,
     },
+    /// `inner`, answered with `code`, a machine word a client acts on, and an extra key
+    /// beside it, such as the queued job's ID.
+    Coded {
+        code: &'static str,
+        extra: Option<(&'static str, serde_json::Value)>,
+        inner: Box<ApiError>,
+    },
 }
 
 /// `errors` as sent, logged or kept: at most `MAX_ERRORS` and a word that more were left
@@ -111,6 +118,11 @@ impl From<DbError> for ApiError {
                 Self::Forbidden("An access rule doesn't let you change this document.".into())
             }
             DbError::IdTaken => Self::Conflict(ID_TAKEN.into()),
+            DbError::SchemaInUse(why) => Self::Conflict(why).coded("referenced"),
+            DbError::Stale { label } => Self::Conflict(format!(
+                "{label} changed since you opened it. Reload it and try again."
+            ))
+            .coded("stale"),
             DbError::SchemaChanged => Self::Conflict(
                 "This collection's fields just changed. Reload and try again.".into(),
             ),
@@ -136,12 +148,32 @@ impl From<DbError> for ApiError {
 }
 
 impl ApiError {
+    /// This error answered with `code`.
+    pub(crate) fn coded(self, code: &'static str) -> Self {
+        Self::Coded {
+            code,
+            extra: None,
+            inner: Box::new(self),
+        }
+    }
+
     /// The status and problem+json body this error answers with.
     pub(crate) fn problem(self) -> (StatusCode, serde_json::Value) {
-        if let Self::InBatch { documents, error } = self {
-            let (status, mut body) = error.problem();
-            body["documents"] = json!(documents);
-            return (status, body);
+        match self {
+            Self::InBatch { documents, error } => {
+                let (status, mut body) = error.problem();
+                body["documents"] = json!(documents);
+                return (status, body);
+            }
+            Self::Coded { code, extra, inner } => {
+                let (status, mut body) = inner.problem();
+                body["code"] = code.into();
+                if let Some((key, value)) = extra {
+                    body[key] = value;
+                }
+                return (status, body);
+            }
+            _ => {}
         }
         let mut extra = None;
         // A machine word for refusals a client acts on, so it never matches message text.
@@ -149,6 +181,7 @@ impl ApiError {
         let mut hidden_n = None;
         let (status, title, detail, errors) = match self {
             Self::NeedsConfirmation { detail, preview } => {
+                code = Some("confirm");
                 extra = Some(("preview", preview));
                 (
                     StatusCode::CONFLICT,
@@ -258,7 +291,7 @@ impl ApiError {
                     Some(capped(e)),
                 )
             }
-            Self::InBatch { .. } => unreachable!("answered above"),
+            Self::InBatch { .. } | Self::Coded { .. } => unreachable!("answered above"),
             Self::Unchanged => {
                 tracing::error!("an unchanged update reached the client");
                 (
