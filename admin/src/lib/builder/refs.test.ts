@@ -1,6 +1,16 @@
-import { expect, test } from "vitest";
+import { beforeEach, expect, test } from "vitest";
 import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
-import { followRename, readersOf } from "./refs.ts";
+import type { RefMemory } from "./draft.svelte.ts";
+import { bindRefs, readersOf } from "./refs.ts";
+
+// As FieldRow renames: bind, set the name, rewrite. One memory per test, as one per draft.
+let memory: RefMemory = new WeakMap();
+beforeEach(() => (memory = new WeakMap()));
+function rename(schema: Schema, field: Field, name: string) {
+  const rewrite = bindRefs(schema, memory);
+  field.name = name;
+  rewrite();
+}
 
 const entry = (schema: Schema): SchemaEntry => ({ id: schema.slug, schemaVersion: 1, schema, builtin: false, dataOnly: [] });
 
@@ -20,19 +30,15 @@ test("conditions, a slug's from, a join's on and a virtual's link follow a renam
     ],
   };
   const f = schema.fields;
-  f[0].name = "heading";
-  followRename(schema, f[0], "title");
+  rename(schema, f[0], "heading");
   expect(f[1].from).toBe("heading");
   expect((f[8].admin as { condition: { field: string } }).condition.field).toBe("heading");
-  f[2].name = "writer";
-  followRename(schema, f[2], "author");
+  rename(schema, f[2], "writer");
   expect(f[3].virtual).toBe("writer.name");
-  f[4].name = "up";
-  followRename(schema, f[4], "parent");
+  rename(schema, f[4], "up");
   expect(f[5].on).toBe("up");
   // A group's rename carries the paths under it.
-  f[6].name = "meta";
-  followRename(schema, f[6], "seo");
+  rename(schema, f[6], "meta");
   expect(((f[7].fields as Field[])[0].admin as { condition: { field: string } }).condition.field).toBe("meta.image");
 });
 
@@ -69,8 +75,7 @@ test("a name only like the old one, and a virtual reading it elsewhere, are left
       { name: "comments", type: "join", collection: "comments", on: "title" },
     ],
   };
-  schema.fields[0].name = "heading";
-  followRename(schema, schema.fields[0], "title");
+  rename(schema, schema.fields[0], "heading");
   expect(cond(schema.fields[4])).toBe("titles");
   expect(schema.fields[3].virtual).toBe("author.title");
   // A join into another collection names a path there, not here.
@@ -88,10 +93,8 @@ test("while another field beside it holds the old or new name, nothing follows",
     ],
   };
   const a = schema.fields[0];
-  a.name = "b";
-  followRename(schema, a, "a");
-  a.name = "a";
-  followRename(schema, a, "b");
+  rename(schema, a, "b");
+  rename(schema, a, "a");
   expect(cond(schema.fields[2])).toBe("b");
   expect(cond(schema.fields[3])).toBe("a");
 });
@@ -111,8 +114,7 @@ test("a rename inside a block type follows only within that type", () => {
     ],
   };
   const [hero, quote] = schema.fields[0].blocks as { fields: Field[] }[];
-  hero.fields[0].name = "title";
-  followRename(schema, hero.fields[0], "heading");
+  rename(schema, hero.fields[0], "title");
   expect(cond(hero.fields[1])).toBe("layout.title");
   expect(cond(quote.fields[1])).toBe("layout.heading");
 });
@@ -128,14 +130,12 @@ test("a top-level rename carries the title, columns, search and URL", () => {
       { name: "group", type: "group", fields: [{ name: "slug", type: "text" }] },
     ],
   };
-  schema.fields[0].name = "path";
-  followRename(schema, schema.fields[0], "slug");
+  rename(schema, schema.fields[0], "path");
   expect(schema.url).toBe("/blog/{path}/{slugs}");
   expect(schema.admin).toEqual({ useAsTitle: "path", defaultColumns: ["path", "slugs"], listSearchableFields: ["slugs", "path"] });
   // A nested field of that name isn't one of them.
   const inner = (schema.fields[2].fields as Field[])[0];
-  inner.name = "other";
-  followRename(schema, inner, "slug");
+  rename(schema, inner, "other");
   expect(schema.admin).toEqual({ useAsTitle: "path", defaultColumns: ["path", "slugs"], listSearchableFields: ["slugs", "path"] });
 });
 
@@ -183,10 +183,8 @@ test("a two-step swap leaves each reference with the field it named", () => {
   };
   const [a, b, slug, x, y] = schema.fields;
   // a takes b's name, then the old b takes a's.
-  a.name = "b";
-  followRename(schema, a, "a");
-  b.name = "a";
-  followRename(schema, b, "b");
+  rename(schema, a, "b");
+  rename(schema, b, "a");
   expect(cond(x)).toBe("b");
   expect(slug.from).toBe("b");
   expect(cond(y)).toBe("a");
@@ -203,4 +201,65 @@ test("a field named role or signedIn is read in a rule", () => {
   posts.access = { update: { or: [{ role: ["admin", "editor"] }, { signedIn: false }] } };
   expect(readersOf([entry(posts)], posts, "role")).toEqual([]);
   expect(readersOf([entry(posts)], posts, "signedIn")).toEqual([]);
+});
+
+test("names rotated through each other keep each reference on its field", () => {
+  const schema: Schema = {
+    slug: "posts",
+    fields: [
+      { name: "a", type: "text" },
+      { name: "b", type: "text" },
+      { name: "c", type: "text" },
+      { name: "xa", type: "text", admin: { condition: { field: "a", exists: true } } },
+      { name: "xb", type: "text", admin: { condition: { field: "b", exists: true } } },
+      { name: "xc", type: "text", admin: { condition: { field: "c", exists: true } } },
+    ],
+  };
+  const [a, b, c, xa, xb, xc] = schema.fields;
+  rename(schema, a, "b");
+  rename(schema, b, "c");
+  rename(schema, c, "a");
+  expect([cond(xa), cond(xb), cond(xc)]).toEqual(["b", "c", "a"]);
+});
+
+test("a reference edited in place while a name is shared isn't pulled back", () => {
+  const schema: Schema = {
+    slug: "posts",
+    fields: [
+      { name: "a", type: "text" },
+      { name: "b", type: "text" },
+      { name: "c", type: "text" },
+      { name: "x", type: "text", admin: { condition: { field: "c", exists: true } } },
+    ],
+  };
+  const [a, , c, x] = schema.fields;
+  rename(schema, a, "b");
+  // Pointed at "b" by hand while two fields share it: what it meant before (c) no longer applies,
+  // even once c takes that name too.
+  (x.admin as { condition: { field: string } }).condition.field = "b";
+  rename(schema, c, "b");
+  rename(schema, c, "z");
+  expect(cond(x)).toBe("b");
+});
+
+test("an index-keyed entry that shifted isn't bound by its old place", () => {
+  const schema: Schema = {
+    slug: "posts",
+    admin: { defaultColumns: ["c", "a", "b"] },
+    fields: [
+      { name: "a", type: "text" },
+      { name: "b", type: "text" },
+      { name: "c", type: "text" },
+    ],
+  };
+  const [a, , c] = schema.fields;
+  const admin = schema.admin as { defaultColumns: string[] };
+  rename(schema, a, "b");
+  expect(admin.defaultColumns).toEqual(["c", "b", "b"]);
+  // The first column goes: each entry moves up one place.
+  admin.defaultColumns.shift();
+  // The first place remembered c; it holds b's column now, so c renamed through b isn't followed.
+  rename(schema, c, "b");
+  rename(schema, c, "z");
+  expect(admin.defaultColumns).toEqual(["b", "b"]);
 });

@@ -10,6 +10,10 @@ export type Identity = { originPath: string };
  * back. */
 export type Removed = { field: Field; list: Field[]; index: number; prev: Field | null; next: Field | null };
 
+/** What each reference in the schema was last bound to (`bindRefs`), by the object holding it
+ * and its key there: its text then and the field it named. */
+export type RefMemory = WeakMap<object, Map<string, { text: string; field: Field }>>;
+
 export type Draft = {
   /** The stored JSON, edited in place. */
   schema: Schema;
@@ -40,6 +44,8 @@ export type Draft = {
   remove(list: Field[], index: number): Removed;
   restore(r: Removed): void;
   removed: Removed[];
+  /** This draft's reference memory for renames; a rebase starts it afresh. */
+  readonly refMemory: RefMemory;
   /** Takes `entry` as the loaded schema: the new draft, baseline and version. */
   rebase(entry: SchemaEntry): void;
   /** Takes `entry` as the baseline and version, keeping this draft. A field whose old path
@@ -181,6 +187,7 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
   setBaseline(entry ? structuredClone(entry.schema) : null);
   let version = $state(entry?.schemaVersion ?? 0);
   const removed: Removed[] = $state([]);
+  let refMemory: RefMemory = new WeakMap();
   const identify = () => walk(schema.fields, "", (f, path) => identities.set(f, { originPath: path }));
   identify();
 
@@ -279,11 +286,15 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
     get removed() {
       return removed;
     },
+    get refMemory() {
+      return refMemory;
+    },
     rebase(e) {
       schema = structuredClone(e.schema);
       setBaseline(structuredClone(e.schema));
       version = e.schemaVersion;
       removed.length = 0;
+      refMemory = new WeakMap();
       identify();
     },
     adopt(e) {

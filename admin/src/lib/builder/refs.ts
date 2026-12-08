@@ -2,6 +2,7 @@ import "./text.ts";
 import { t } from "#lib/i18n/t.ts";
 import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
 import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
+import type { RefMemory } from "./draft.svelte.ts";
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -35,16 +36,15 @@ const targetsOf = (f: Field): string[] => (typeof f.relationTo === "string" ? [f
 /** A reference held at `holder[key]` (or a `{name}` in a URL), bound to the field it names and
  * what follows that field in the path (a virtual's read through the link). */
 type Binding = { obj: Field; rest: string[] };
-// What each reference was last bound to, so one left ambiguous by a rename (two fields beside
-// each other named alike, for a moment) still knows which field it meant.
-const remembered = new WeakMap<object, Map<string, Field>>();
 
 /** Binds every reference `schema` makes to one of its own fields (D13): conditions, a slug's
  * `from`, a join here's `on`, a virtual's link, the list's title, columns and search, and the
  * URL's `{name}`. Returns what rewrites each to its field's path then: call it after a rename,
  * and references follow the field itself, not its old name. A reference inside a block type
- * binds to fields of that type, or outside any block. */
-export function bindRefs(schema: Schema): () => void {
+ * binds to fields of that type, or outside any block. A reference left naming two fields at once
+ * (a rename to a sibling's name, for a moment) takes the field `memory` says it was last bound
+ * to, while its text is still what it was then. */
+export function bindRefs(schema: Schema, memory: RefMemory): () => void {
   const index: { f: Field; path: string; blocks: string }[] = [];
   each(schema.fields, (f, path, _d, blocks) => {
     if (f.name) index.push({ f, path, blocks });
@@ -58,7 +58,9 @@ export function bindRefs(schema: Schema): () => void {
       if (!found.length) continue;
       // The innermost block type's field, when one inside and one outside share the path.
       const deepest = found.filter((e) => e.blocks.length === Math.max(...found.map((x) => x.blocks.length)));
-      const before = remembered.get(holder)?.get(key);
+      // Edited since, or now another entry in a shifted list: what it meant then doesn't apply.
+      const then = memory.get(holder)?.get(key);
+      const before = then?.text === ref ? then.field : undefined;
       const obj = deepest.length === 1 ? deepest[0].f : deepest.find((e) => e.f === before)?.f;
       if (obj) writes.push({ holder, key, bound: { obj, rest: steps.slice(k) }, write });
       return;
@@ -92,22 +94,13 @@ export function bindRefs(schema: Schema): () => void {
       const path = now.get(bound.obj);
       // Removed, or nameless for now: the reference stays as written.
       if (path === undefined) continue;
-      write([path, ...bound.rest].join("."));
-      if (!remembered.has(holder)) remembered.set(holder, new Map());
-      remembered.get(holder)!.set(key, bound.obj);
+      const text = [path, ...bound.rest].join(".");
+      write(text);
+      if (!memory.has(holder)) memory.set(holder, new Map());
+      memory.get(holder)!.set(key, { text, field: bound.obj });
     }
     if (url.length) schema.url = url.join("");
   };
-}
-
-/** After `field` was renamed from `from`, points what names it inside `schema` at the new name:
- * `bindRefs` with the old name in place. */
-export function followRename(schema: Schema, field: Field, from: string) {
-  const name = field.name;
-  field.name = from;
-  const rewrite = bindRefs(schema);
-  field.name = name;
-  rewrite();
 }
 
 /** The field paths a stored rule or `where` names, at any depth of `and` and `or`. */

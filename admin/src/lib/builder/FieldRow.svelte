@@ -129,7 +129,7 @@
   });
   function rename(e: Event & { currentTarget: HTMLInputElement }) {
     // Each reference is bound to the field it names first, then follows that field's new path.
-    const rewrite = bindRefs(draft.schema);
+    const rewrite = bindRefs(draft.schema, draft.refMemory);
     draft.set(field, "name", e.currentTarget.value.trim());
     rewrite();
   }
