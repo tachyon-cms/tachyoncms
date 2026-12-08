@@ -1697,6 +1697,10 @@ pub enum SchemaError {
     /// fields at a collection that no longer holds files. A conflict, not a bad request.
     #[error("{0}")]
     Referenced(String),
+    /// Folders turned on while a collection of the owner's has the slug `folders`. A
+    /// conflict, but not with other schemas' references.
+    #[error("{0}")]
+    FoldersTaken(String),
     /// A problem at a path in the schema, such as `fields.0.relationTo`.
     #[error("{path}: {message}")]
     At { path: String, message: String },

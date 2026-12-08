@@ -146,7 +146,7 @@ pub async fn delete_block(pool: &PgPool, slug: &str) -> Result<(), DbError> {
         .iter()
         .find(|s| s.block_refs().iter().any(|r| r == slug))
     {
-        return Err(DbError::Refused(format!(
+        return Err(DbError::SchemaInUse(format!(
             "{} uses the shared block `{slug}`; remove it there first",
             user.slug
         )));

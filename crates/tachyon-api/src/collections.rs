@@ -72,8 +72,11 @@ fn schema_error(e: SchemaError) -> ApiError {
         SchemaError::Located { path, source } => (Some(path), source.into_unlocated()),
         e => (None, e),
     };
-    if let SchemaError::Referenced(m) = e {
-        return ApiError::Conflict(m);
+    match e {
+        SchemaError::Referenced(m) => return ApiError::Conflict(m).coded("referenced"),
+        // About the owner's own `folders`, which no schema refers to.
+        SchemaError::FoldersTaken(m) => return ApiError::Conflict(m),
+        _ => {}
     }
     ApiError::Validation(vec![match e {
         SchemaError::At { path, message } => FieldError {
@@ -384,7 +387,10 @@ async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(),
     // decides under its lock.
     match collections::get_by_slug(&state.pool, &schema.slug).await {
         Ok(c) if c.is_folders() => {}
-        Ok(_) => return Err(DbError::Conflict(format!("collection `{}`", schema.slug)).into()),
+        Ok(_) => {
+            let taken = DbError::Conflict(format!("collection `{}`", schema.slug));
+            return Err(ApiError::from(taken).coded("taken"));
+        }
         Err(DbError::NotFound) => {}
         Err(e) => return Err(e.into()),
     }
@@ -484,6 +490,7 @@ fn check_dependents(world: &[CollectionSchema]) -> Result<(), ApiError> {
                     "this change would break {}: {e}",
                     other.slug
                 )))
+                .coded("referenced")
             })?;
     }
     Ok(())
@@ -510,6 +517,7 @@ async fn check_rules(state: &AppState, world: &[CollectionSchema]) -> Result<(),
                 "this change would break {}: {e}",
                 other.slug
             )))
+            .coded("referenced")
         })?;
     }
     Ok(())
@@ -546,12 +554,13 @@ fn change_error(e: ChangeError) -> ApiError {
                     message: "has duplicate values; make them unique first".into(),
                 })
                 .collect(),
-        ),
+        )
+        .coded("duplicates"),
         ChangeError::NeedsConfirmation(p) => ApiError::NeedsConfirmation {
             detail: p.confirmation_scope().what(),
             preview: json!(*p),
         },
-        ChangeError::PendingDrafts(message) => ApiError::Conflict(message),
+        ChangeError::PendingDrafts(message) => ApiError::Conflict(message).coded("drafts"),
         ChangeError::NameClashes(names) => {
             let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
             ApiError::Conflict(format!(
@@ -559,6 +568,8 @@ fn change_error(e: ChangeError) -> ApiError {
                 names.join(", ")
             ))
         }
+        // Only a create meets a taken slug.
+        ChangeError::Db(e @ DbError::Conflict(_)) => ApiError::from(e).coded("taken"),
         ChangeError::Db(e) => e.into(),
     }
 }
@@ -690,9 +701,13 @@ async fn queue(
 }
 
 fn already_queued(slug: &str, job: Uuid) -> ApiError {
-    ApiError::Conflict(format!(
-        "a change to `{slug}` is already queued; wait for job {job}"
-    ))
+    ApiError::Coded {
+        code: "queued",
+        extra: Some(("job", json!(job))),
+        inner: Box::new(ApiError::Conflict(format!(
+            "a change to `{slug}` is already queued; wait for job {job}"
+        ))),
+    }
 }
 
 /// A job as its route shows it. One that failed with no answer kept, such as one whose
