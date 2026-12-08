@@ -68,3 +68,34 @@ test("names link to the builder; globals, users and failed counts show a dash", 
   expect(cells("Users")[2].textContent).toBe("–");
   expect(calls()).not.toContain("/api/users");
 });
+
+test("a job whose poll fails is followed again, and its end reloads the list", async () => {
+  let polls = 0;
+  vi.mocked(request).mockImplementation(async (_m, path) => {
+    if (path === "/api/admin/collections") return { docs: [entry("pages", polls < 3 ? { pendingJob: job("b") } : {})] };
+    if (path === "/api/admin/jobs/b") {
+      polls++;
+      if (polls === 1) throw new Error("down");
+      return { ...job("b"), state: polls === 3 ? "done" : "running", attempts: 1, finishedAt: null, result: null };
+    }
+    return { totalDocs: 3 };
+  });
+  render(TypesList);
+  for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(1000);
+  expect(calls().filter((p) => p === "/api/admin/jobs/b")).toHaveLength(3);
+  expect(calls().filter((p) => p === "/api/admin/collections")).toHaveLength(3);
+  expect(screen.queryByText(/Changing…/)).toBeNull();
+});
+
+test("a change that started before today shows its date", async () => {
+  const runAt = new Date(Date.now() - 86_400_000).toISOString();
+  vi.mocked(request).mockImplementation(async (_m, path) => {
+    if (path === "/api/admin/collections") return { docs: [entry("pages", { pendingJob: { ...job("c"), runAt } })] };
+    if (path === "/api/admin/jobs/c") return new Promise(() => {});
+    return { totalDocs: 3 };
+  });
+  render(TypesList);
+  await vi.advanceTimersByTimeAsync(0);
+  const date = new Intl.DateTimeFormat("en", { dateStyle: "medium" }).format(new Date(runAt));
+  expect(screen.getByText(/Changing…/).textContent).toContain(date);
+});

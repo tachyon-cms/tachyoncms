@@ -53,15 +53,21 @@
       // A finished change can alter the list, so it's read again once each running one ends.
       for (const r of rows)
         if (r.pending && !followed.has(r.pending.id)) {
-          followed.add(r.pending.id);
-          follow(r.pending.id, { signal })
+          const id = r.pending.id;
+          followed.add(id);
+          // Ended or failed: forget it, so the reload follows it again if it's still running.
+          follow(id, { signal })
             .catch(() => undefined)
-            .then(() => (signal.aborted ? undefined : load(signal)));
+            .then(() => {
+              followed.delete(id);
+              if (!signal.aborted) void load(signal);
+            });
         }
       await eachLimited(
         rows.filter((r) => counted.has(r.slug)),
         8,
         async (r) => {
+          if (mine !== run) return;
           const answer = await request<{ totalDocs: number }>("GET", `/api/${encodeURIComponent(r.slug)}`, {
             query: { count: true, limit: 1, select: { id: true } },
             signal,
@@ -96,7 +102,7 @@
 <main>
   <div class="head">
     <h1>{t("nav.contentTypes")}</h1>
-    <div class="add" bind:this={menu} onfocusout={(e) => open && !menu?.contains(e.relatedTarget as Node | null) && close(false)}>
+    <div class="add" bind:this={menu} onfocusout={(e) => open && e.relatedTarget instanceof Node && !menu?.contains(e.relatedTarget) && close(false)}>
       <button type="button" class="primary" aria-expanded={open} aria-controls="add-type" bind:this={toggle} onclick={() => (open = !open)}>
         {t("dashboard.addNew")}<span aria-hidden="true" class="caret">▾</span>
       </button>
