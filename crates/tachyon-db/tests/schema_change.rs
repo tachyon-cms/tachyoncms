@@ -1747,3 +1747,27 @@ async fn holding_counts_a_nested_retarget(pool: PgPool) {
         .unwrap();
     assert_eq!((p.holding["items.author"], p.cleared), (2, 2));
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_draft_losing_a_link_counts_as_cleared(pool: PgPool) {
+    for slug in ["authors", "tags"] {
+        holding(&pool, slug, json!([{"name": "name", "type": "text"}]), &[]).await;
+    }
+    let author = |to: &str| json!([{"name": "author", "type": "relationship", "relationTo": to}]);
+    let id = Uuid::now_v7().to_string();
+    holding(&pool, "posts", author("authors"), &[json!({"author": id})]).await;
+    sqlx::query("UPDATE documents SET draft = published, published = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let p = preview(
+        &pool,
+        "posts",
+        &posts(author("tags")),
+        &Renames::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!((p.holding["author"], p.cleared), (1, 1));
+}

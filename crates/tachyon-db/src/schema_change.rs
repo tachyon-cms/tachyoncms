@@ -51,7 +51,8 @@ pub struct Preview {
     /// Unique fields whose values aren't unique across live documents.
     pub duplicates: Vec<String>,
     pub needs_confirmation: bool,
-    /// Live documents that lose a link because its collection is no longer allowed.
+    /// Live documents that lose a link because its collection is no longer allowed, in
+    /// their published copy, their draft, or both.
     pub cleared: i64,
     /// For each change that can lose data, the live documents it costs, keyed by the path
     /// the change names: a removed field's or block type's documents holding a value, a
@@ -1404,11 +1405,12 @@ async fn scan(
             lost.fill(false);
             // A draft loses what its next publish would; one the same as the published copy
             // loses nothing more.
+            let mut draft_dropped = false;
             if !losses.is_empty()
                 && let Some(draft) = &row.draft
                 && row.data.as_ref() != Some(draft)
             {
-                check_copy(part, links, &losses, draft, Mode::Draft, &mut lost);
+                draft_dropped = check_copy(part, links, &losses, draft, Mode::Draft, &mut lost).2;
             }
             let checked_copy = row
                 .data
@@ -1419,13 +1421,15 @@ async fn scan(
                     *n += 1;
                 }
             }
-            // A draft is checked when it's published, and drafts needn't be unique.
-            let Some((migrated, errors, dropped)) = checked_copy else {
-                continue;
-            };
-            if dropped {
+            // A document loses a link when either copy does, as `holding` counts it.
+            let dropped = checked_copy.as_ref().is_some_and(|(_, _, d)| *d);
+            if dropped || draft_dropped {
                 p.cleared += 1;
             }
+            // A draft is checked when it's published, and drafts needn't be unique.
+            let Some((migrated, errors, _)) = checked_copy else {
+                continue;
+            };
             if refilter {
                 filtered.extend(
                     relations(data, &migrated)
