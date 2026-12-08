@@ -532,5 +532,8 @@
   "richtext.paste.uploaded": "{name} uploaded to {label}.",
   "richtext.paste.failed": "{name} wasn't uploaded: {reason}",
   "dashboard.emptyAdmin": "Nothing here yet. Create a collection with `tachyon schema apply`, or start from the Blog starter.",
-  "dashboard.starter": "Start from the Blog starter"
+  "dashboard.starter": "Start from the Blog starter",
+  "builder.moveTop": "Top of the list",
+  "builder.moveInside": "Inside {label}",
+  "builder.moveAfter": "After {label}"
 }
