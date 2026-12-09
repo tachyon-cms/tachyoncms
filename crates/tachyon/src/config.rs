@@ -89,11 +89,17 @@ impl Default for AuthSettings {
 pub struct JobsSettings {
     /// Workers running scheduled work on this server; 0 leaves it to other servers.
     pub workers: usize,
+    /// Rows a schema change scans inside its request; a bigger one runs as a job. A very large
+    /// value keeps every change inline, so big changes hold the request open.
+    pub schema_inline_rows: i64,
 }
 
 impl Default for JobsSettings {
     fn default() -> Self {
-        Self { workers: 2 }
+        Self {
+            workers: 2,
+            schema_inline_rows: 2000,
+        }
     }
 }
 
@@ -628,6 +634,7 @@ impl Config {
                     .into(),
             );
         }
+        self.schema_inline_rows()?;
         Ok(())
     }
 
@@ -679,6 +686,16 @@ impl Config {
             breach_check: a.breach_check,
             breach_check_url: a.breach_check_url.clone(),
         })
+    }
+
+    /// Rows a schema change may scan inside its request, at least 1.
+    pub fn schema_inline_rows(&self) -> Result<i64, String> {
+        match self.jobs.schema_inline_rows {
+            n if n < 1 => Err(format!(
+                "jobs.schema_inline_rows is {n}; it has to be 1 or more"
+            )),
+            n => Ok(n),
+        }
     }
 
     /// The job workers the API runs with, given the database pool's size. A worker running a
@@ -1355,6 +1372,57 @@ mod tests {
             assert!(Config::load(None)?.public_url.is_some());
             Ok(())
         });
+    }
+
+    #[test]
+    fn schema_inline_rows_defaults_to_2000_and_loads() {
+        assert_eq!(load("").schema_inline_rows(), Ok(2000));
+        assert_eq!(
+            load("[jobs]\nschema_inline_rows = 5").schema_inline_rows(),
+            Ok(5)
+        );
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            jail.create_file("tachyon.toml", "[jobs]\nschema_inline_rows = 5\n")?;
+            jail.set_env("TACHYON_JOBS__SCHEMA_INLINE_ROWS", "7");
+            assert_eq!(Config::load(None)?.schema_inline_rows(), Ok(7));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn schema_inline_rows_of_zero_is_refused_with_its_range() {
+        for n in [0, -3] {
+            assert_eq!(
+                load(&format!("[jobs]\nschema_inline_rows = {n}")).schema_inline_rows(),
+                Err(format!(
+                    "jobs.schema_inline_rows is {n}; it has to be 1 or more"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn schema_inline_rows_of_one_is_accepted_and_a_string_is_refused() {
+        assert_eq!(
+            load("[jobs]\nschema_inline_rows = 1").schema_inline_rows(),
+            Ok(1)
+        );
+        Jail::expect_with(|jail| {
+            jail.set_env("TACHYON_DATABASE_URL", "postgres://env");
+            jail.create_file("tachyon.toml", "[jobs]\nschema_inline_rows = \"x\"\n")?;
+            let err = Config::load(None).unwrap_err().to_string();
+            assert!(err.contains("expected i64"), "{err}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn serving_refuses_a_bad_schema_inline_rows_before_connecting() {
+        let err = load("[jobs]\nschema_inline_rows = 0")
+            .check_serve()
+            .unwrap_err();
+        assert!(err.contains("jobs.schema_inline_rows is 0"), "{err}");
     }
 
     #[test]
