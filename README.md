@@ -17,7 +17,7 @@
 A headless CMS written in Rust. One binary, one Postgres database, and an API generated from the content types you define.
 
 > [!WARNING]
-> TachyonCMS is pre-alpha. The core content API, sign-in, access rules, drafts, publishing, uploads, live preview's server side and content as files work today. The admin is on `main` and ships in v0.5.0. GraphQL doesn't exist yet. Don't put it on a public network. Watch the repo to follow along, or jump in.
+> TachyonCMS is pre-alpha. The core content API, sign-in, access rules, drafts, publishing, uploads, live preview's server side and content as files work today. Since v0.5.0, so does the admin, though not all of it yet: there's no screen yet for users, your own account, the trash, version history or the live preview pane. GraphQL doesn't exist yet. Don't put it on a public network. Watch the repo to follow along, or jump in.
 
 The full documentation, with a step-by-step tutorial and a complete API reference, is at **[docs.tachyoncms.com](https://docs.tachyoncms.com)**.
 
@@ -33,11 +33,12 @@ We think you can have both. Here's what we're building toward:
 
 ## What works today
 
+- Open `/admin/` and you get an editing screen shaped like WordPress: a menu down the left, lists with status tabs, search and bulk actions, and an edit screen with a publish box on the right and the permalink under the title. Drafts, scheduling, autosave, a rich text editor and a media library with focal point and crop come with it, and so does a warning when someone else saved while you were typing. A fresh install's setup wizard makes your Admin account and can hand you a Blog to start from. It's built into the binary, it works from the keyboard, and every button follows what the server would let you do. Users, your own account, the trash and version history are still API-only for now, you define content types over the API, and the live preview pane comes later.
 - Define collections and their fields over the API: text (one value or a list), textarea, number (one or a list), checkbox, date, email, URL, select and radio (with labels), slug, relationship (to one collection or several), code, map points you can search by distance (`near` returns the nearest first and pages with `page`), JSON, groups and repeatable arrays, arranged in rows, collapsible sections and tabs that shape the editing screen without changing your data. Every field can carry admin hints such as a description, a placeholder, a sidebar position or a condition for when it shows.
 - Sign in with a session cookie or a bearer token, or use scoped API keys. Four roles (Admin, Editor, Author, Viewer) decide who can change what, and you can add your own.
-- Access rules in the schema narrow that per collection, global and field: published posts for everyone, drafts for their authors, a salary field for HR. `GET /api/access` tells each caller what they may do.
+- Access rules in the schema narrow that per collection, global and field: published posts for everyone, drafts for their authors, a salary field for HR. `GET /api/access` tells each caller what they may do, and `GET /api/{collection}/{id}/access` or `GET /api/globals/{slug}/access` answers for one document, with every `"conditional"` settled.
 - Create, read, update and delete documents, with validation errors that tell you exactly which field is wrong (`seo.title`, `links.0.url`).
-- Send only what changed. An update to `seo.title` leaves the rest of `seo` alone, lists are replaced whole, and `null` clears a field wherever it sits (inside a `json` field it's just a value).
+- Send only what changed. An update to `seo.title` leaves the rest of `seo` alone, lists are replaced whole, and `null` clears a field wherever it sits (inside a `json` field it's just a value). Worried about overwriting someone? Send the `updatedAt` you last read as `Tachyon-If-Updated-At`, and if the document changed since, you get a `409` with `code: "stale"` and nothing is written.
 - Date fields are stored in UTC to the millisecond, and `createdAt` and `updatedAt` to the microsecond, so what you filter on is exactly what was saved. Copy a timestamp out of a read, filter on it, and you get that document back.
 - Paginated lists, newest first.
 - Errors in the standard [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) format, each with a request ID you can find in the logs.
@@ -48,7 +49,7 @@ We think you can have both. Here's what we're building toward:
 - Virtual fields show a value from a linked document without storing it: a field with `"virtual": "author.name"` reads the author's name on every read, and you can filter on it like any other field.
 - Join fields list the documents that link to this one. Give a category `{"type": "join", "collection": "posts", "on": "category"}` and every read shows its posts, newest first. Page, sort, filter and count them per request with `joins[posts][limit]=5&joins[posts][sort]=-title`, or switch them off with `joins=false`. One join field loads at most 1,000 documents for a whole page, so on a page of 100 each gets up to 10, and `hasNextPage` tells you when there are more. A join inside a group goes by its path, `joins[meta.recent]` or `joins[meta][recent]`.
 - Build pages from blocks, and write long-form text as rich text, in JSON or Markdown. Read it back as JSON, HTML, Markdown or plain text with `?format=`. [Pages and rich text](#pages-and-rich-text) shows how.
-- Write in drafts and publish when you're ready, now or at a set time. Every document can keep its history, show what changed between any two versions and go back to one, and a deleted document waits in the trash until you restore it or delete it for good. [Drafts, versions and publishing](#drafts-versions-and-publishing) shows how.
+- Write in drafts and publish when you're ready, now or at a set time, and find what's where with `where[_status][equals]=scheduled` (or `draft`, or `published`). Every document can keep its history, show what changed between any two versions and go back to one, and a deleted document waits in the trash until you restore it or delete it for good. [Drafts, versions and publishing](#drafts-versions-and-publishing) shows how.
 - Upload images and files into any collection you like, get each image back resized in AVIF and WebP, crop it, paste it from a URL, and keep it on disk, S3, R2, Azure or Google Cloud Storage. Files answer to the same access rules as everything else. [Uploads and the media library](#uploads-and-the-media-library) shows how.
 - See a draft on your own site before it's live, redraw the page as unsaved changes come in, and send a share link to someone with no account. [Live preview](#live-preview) shows how.
 - Keep content as Markdown in Git. `tachyon content push` puts a folder of Markdown and JSON on a server, images included, and publishes it from CI if you ask; `tachyon content pull` writes a server back out as the same files. [Pushing and pulling content](#pushing-and-pulling-content) shows how.
@@ -67,7 +68,7 @@ docker run -d --name tachyon-db --network tachyon \
 docker run --rm --network tachyon -p 127.0.0.1:3000:3000 \
   -e TACHYON_DATABASE_URL=postgres://tachyon:tachyon@tachyon-db:5432/tachyon \
   -e TACHYON_PUBLIC_URL=http://localhost:3000 \
-  ghcr.io/tachyon-cms/tachyoncms:v0.4.0
+  ghcr.io/tachyon-cms/tachyoncms:v0.5.0
 ```
 
 ### From a release
@@ -75,8 +76,8 @@ docker run --rm --network tachyon -p 127.0.0.1:3000:3000 \
 Download the archive for your platform from the [latest release](https://github.com/tachyon-cms/tachyoncms/releases). There are Linux builds (x86_64 and arm64, static) and macOS builds (Intel and Apple silicon). Then point it at a Postgres database:
 
 ```bash
-tar xzf tachyon_0.4.0_*.tar.gz
-TACHYON_DATABASE_URL=postgres://user:pass@localhost:5432/tachyon ./tachyon_0.4.0_*/tachyon serve
+tar xzf tachyon_0.5.0_*.tar.gz
+TACHYON_DATABASE_URL=postgres://user:pass@localhost:5432/tachyon ./tachyon_0.5.0_*/tachyon serve
 ```
 
 The release notes show how to check a download's signature with cosign.
@@ -85,7 +86,7 @@ Putting a connection pooler such as PgBouncer in front of Postgres? Use session 
 
 ### From source
 
-You'll need Rust (stable), Docker, and [`sqlx-cli`](https://crates.io/crates/sqlx-cli) if you plan to change queries.
+You'll need Rust (stable), Node 22.23.4 (the version in `admin/.nvmrc`), Docker, and [`sqlx-cli`](https://crates.io/crates/sqlx-cli) if you plan to change queries.
 
 ```bash
 git clone https://github.com/tachyon-cms/tachyoncms.git
@@ -93,8 +94,11 @@ cd tachyoncms
 cp .env.example .env
 docker compose up -d
 set -a; source .env; set +a
+npm --prefix admin ci && npm --prefix admin run build
 SQLX_OFFLINE=true cargo run -p tachyon -- serve
 ```
+
+The `npm` line builds the admin, which then goes into the binary. Skip it and everything still compiles, but `/admin/` answers with a `503` placeholder page, "The admin isn't in this build", and `tachyon --version` says `admin: not built` on its second line.
 
 `SQLX_OFFLINE=true` builds against the query data checked into the repo. Without it, sqlx checks every query against the database you just started, which stays empty until the server's first run migrates it, so the build fails.
 
@@ -102,9 +106,9 @@ The server listens on `127.0.0.1:3000`. Until someone runs setup it logs `setup 
 
 ### First run
 
-Built from `main`? Open [localhost:3000/admin/](http://localhost:3000/admin/). The setup wizard makes your Admin account, then offers to start you with a Blog: posts, pages, categories, media and site settings. Or start with nothing and add your own content types. The admin ships in v0.5.0, so with the v0.4.0 image or release above, use the API below.
+Open [localhost:3000/admin/](http://localhost:3000/admin/). The setup wizard makes your Admin account, then offers to start you with a Blog: posts, pages, categories, media and site settings. Or start with nothing and define your own content types over the API, as below.
 
-Over the API, create the first Admin. This works once; after that, setup refuses.
+Setting up from a script? Over the API, create the first Admin. This works once; after that, setup refuses.
 
 ```bash
 curl -X POST localhost:3000/api/setup \
@@ -228,7 +232,7 @@ Nobody signed in means nobody to name, so the field stays empty, and so does eve
 - Field rules can only use roles, sign-in and `true`/`false` for now. A field you can't read is left out of every response, populated and joined documents included. Filtering, sorting, `select` or `populate` on it gets the same 400 as a field that doesn't exist, and sending it in a write you're not allowed gets exactly what a key naming no field gets, so nobody can learn it's there: a 422, `null` included, except that a `null` inside a new list row or a group not yet stored sets nothing, whatever it names, and the write goes through. A virtual field over something you can't read, such as `author.salary`, counts as a field you can't read. A field you can read but not write is a 403 that names it. A field with only a `read` rule is out of reach for writes too, to anyone it hides from: nobody overwrites what they can't see. Want a write-only field, like a contact form's email? Give it its own `create` or `update` rule and that rule decides. Replacing a group or list that holds a field you can't write, without sending that field, is a 403 too, naming the group or list.
 - API keys stay narrowed by their scopes on top of every rule.
 
-**What am I allowed to do?** `GET /api/access` answers for whoever asks, so an admin screen can hide the buttons that would fail. Here's an Author under the blog rules above, trimmed to one field and one global:
+**What am I allowed to do?** `GET /api/access` answers for whoever asks, so the admin hides the buttons that would fail. Here's an Author under the blog rules above, trimmed to one field and one global:
 
 ```json
 {
@@ -247,6 +251,8 @@ Nobody signed in means nobody to name, so the field stays empty, and so does eve
 ```
 
 A collection or global answers `true`, `false` or `"conditional"`. Conditional means it depends on the document: the rule is a filter, or your role only reaches documents you created. It stays conditional even when every document stored today would pass, because it's an answer about the rules, not the data. Field rules don't depend on the document, so a field answers `true` or `false`, and never allows more than its collection: when you can't update the collection at all, you can't update its fields either. Fields go by their dotted path (`seo.title`, and `links.url` for a field in every row of a list). `schemas` and `users` say whether you may change content types and manage users. Under `collections.users`, `read` is about profiles as links show them, while `update` is about the account routes, where you change only your own unless you manage users. Anything you can't do at all is left out, so a missing collection, global or field means no.
+
+A button can't do much with "conditional", though. Ask about one document instead, at `GET /api/posts/{id}/access` or `GET /api/globals/{slug}/access`, and you get the same shape with every `"conditional"` settled to `true` or `false` for that document. That's how the admin knows whether an Author may edit this post before they try. A document you can't read is a 404, as if it weren't there.
 
 **Checked when you save a schema.** Both the API and `tachyon schema apply` refuse a rule with bad syntax, a role that doesn't exist, a `$user` value that isn't `id`, `role` or a `users` profile field, a filter field or operator that doesn't exist, a `$user` field that doesn't store one value or a list of them (a virtual, join, group or JSON field, say), a list-valued `$user` field with anything but `in` or `not_in`, a filter in a create rule or a field rule, `create` or `delete` on a global, or a rule on a layout field (a row, collapsible or unnamed tab holds no data, so the rule goes on the fields inside). The error names the rule and what's wrong with it. A change that would break a rule somewhere else is refused too, such as removing a profile field another collection's rule reads as `$user.team` (which, while a rule reads it, only an Admin sets freely, unless the field's own update rule says otherwise). So is deleting a role that a rule names; change the rule first.
 
@@ -476,7 +482,7 @@ API keys have a third kind of scope. `posts:read` reads what's published and not
 
 #### Live preview
 
-> This is the server half, share links and the front-end packages. The admin's preview pane comes with the admin, and so do the helpers for your site's preview route.
+> This is the server half, share links and the front-end packages. The admin shipped in v0.5.0 without its preview pane, which comes later ([#285](https://github.com/tachyon-cms/tachyoncms/issues/285)), and so do the helpers for your site's preview route.
 
 A draft is only half reviewed until you've seen it on the page. Tell the schema where a document lives on your site, and the server will hand the admin a link to it:
 
@@ -525,7 +531,7 @@ Your site can't read a draft on its own. So ask with `{"previewToken": true}` as
 
 That's all it holds, and it mints no live preview token. Leave `previewToken` out and no read token is minted. Only the live preview token is, and only when there's a live preview URL to use it with. `previewToken` is `null` when there's no preview URL to use it with, and asking for it with `rotate` is a 400.
 
-The token never goes in a URL. Whoever asked for it opens `preview` in a new window and hands the token over by `postMessage`, which is what the admin's Preview button will do once the preview pane lands. A URL gets forwarded, pasted into chat and kept in history and logs; a message to one window doesn't. Your preview page passes it to your server, which reads the draft with it:
+The token never goes in a URL. Whoever asked for it opens `preview` in a new window and hands the token over by `postMessage`, which is what the admin's Preview button will do once the preview pane lands ([#285](https://github.com/tachyon-cms/tachyoncms/issues/285)). A URL gets forwarded, pasted into chat and kept in history and logs; a message to one window doesn't. Your preview page passes it to your server, which reads the draft with it:
 
 ```bash
 curl 'localhost:3000/api/posts/0196f0b2-...?draft=true&depth=1' \
@@ -651,6 +657,10 @@ subscribe({
 ```
 
 Each change goes through `POST .../live-preview` with the populate token, so what you get back is what reading the draft would give you if it were saved: links populated, read rules applied. Nothing is written and no hooks run, and a value a save would refuse is just left out. Messages count only when they come from `serverURL`'s origin, and from the window that frames or opened your page. `serverURL` is that origin and nothing more; a path prefix for the API goes in `apiRoute`. The token lives in memory, never in a URL or storage. A change that lands before the token waits for it, and an expired token waits for the next one. Once there's a token, typing is debounced, and a newer change cancels the request still out. If your site reads drafts on its own server instead, `RefreshRouteOnSave` (React) calls your `refresh` after each create, save, autosave, publish or delete.
+
+#### Also changed since v0.4.0
+
+`GET /` and `GET /admin` now redirect to `/admin/`, which belongs to the admin. A `409` with `code: "stale"` says "This document changed since you read it." where it used to talk about the draft, which is why you match on `code` and never the text. The cross-site `403`, a cookie-signed write from an origin that isn't `public_url` or in `allowed_origins`, carries `code: "origin"`, and no other `403` does. Doing it by hand now beats the schedule: publishing a document cancels its pending scheduled publish in the same step, even when `skipUnchanged` finds nothing to write, and unpublishing cancels both sides. `PUT …/schedule` refuses an unpublish due at or before the publish with a `422`, and an unpublish job that finds nothing live finishes as `done` instead of failing. Email addresses with two dots in a row, a dot at the start or end of either part, or a local part over 64 bytes are refused in `email` fields, setup, creating a user and changing a user's email. Sign-in doesn't check, so nobody is locked out, but a document already holding one is refused on its next save until you fix it. And the first save of rich text from the admin can change its stored JSON without changing what a reader sees: runs with the same marks merge, marks can change order, and attributes such as a numbered list's `start` appear. Compare stored rich text byte for byte, or cache HTML by its exact string, and you'll see one change per document. The [v0.5.0 release notes](https://github.com/tachyon-cms/tachyoncms/releases/tag/v0.5.0) have the rest.
 
 #### Also changed since v0.3.0
 
@@ -819,11 +829,11 @@ The [content as files](https://docs.tachyoncms.com/content-files) docs walk thro
 
 ## Roadmap
 
-Done: content types, validation and REST CRUD; filters, sorting, relationships and globals; sign-in, sessions, API keys and access rules; rich text and blocks; drafts, versions, scheduled publishing and the trash; uploads, image sizes and the media library; live preview's server side, share links and the packages for your site; pushing and pulling content as Markdown and files. v0.4.0 ships all of it as signed binaries and a Docker image.
+Done: content types, validation and REST CRUD; filters, sorting, relationships and globals; sign-in, sessions, API keys and access rules; rich text and blocks; drafts, versions, scheduled publishing and the trash; uploads, image sizes and the media library; live preview's server side, share links and the packages for your site; pushing and pulling content as Markdown and files; and the admin, from the setup wizard to the publish box, with lists, drafts, scheduling, rich text and the media library. v0.5.0 ships all of it as signed binaries and a Docker image.
 
 Next, in this order, with no dates:
 
-1. The admin, as easy as WordPress for the people who publish, uploads and the live preview pane included
+1. The rest of the admin: users and roles, history, trash and the live preview pane
 2. Authoring tools: bulk import
 
 After that: localization and full-text search, GraphQL and OpenAPI, passkeys, two-factor and single sign-on, WebAssembly plugins and webhooks, a WordPress importer, a Helm chart and published benchmarks. [Discussion #35](https://github.com/tachyon-cms/tachyoncms/discussions/35) has the reasoning, and the polls in [#38](https://github.com/tachyon-cms/tachyoncms/discussions/38) and [#39](https://github.com/tachyon-cms/tachyoncms/discussions/39) can change the order.
@@ -831,9 +841,12 @@ After that: localization and full-text search, GraphQL and OpenAPI, passkeys, tw
 ## Project layout
 
 ```
+admin                 the admin app (SvelteKit)
 crates/tachyon-core   content model and validation (no I/O)
 crates/tachyon-db     Postgres migrations and queries
+crates/tachyon-media  file storage
 crates/tachyon-api    the HTTP API
+crates/tachyon-admin  the admin, embedded in the binary
 crates/tachyon        the binary
 ```
 
