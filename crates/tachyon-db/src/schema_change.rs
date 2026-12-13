@@ -820,7 +820,7 @@ async fn run_in(
         })
     };
     let breaks = |slug: &str, e: SchemaError| {
-        ChangeError::Invalid(SchemaError::InvalidChange(format!(
+        ChangeError::Invalid(SchemaError::Breaks(format!(
             "this change would break {slug}: {e}"
         )))
     };
@@ -858,10 +858,12 @@ async fn run_in(
         if let Some(s) = saves.iter().find(|s| s.schema.folders && !built_in) {
             // A conflict however many saves there are, so not through `own`.
             let taken = crate::folders::TAKEN;
-            return Err(ChangeError::Invalid(SchemaError::Referenced(match named {
-                true => format!("{}: {taken}", s.slug),
-                false => taken.into(),
-            })));
+            return Err(ChangeError::Invalid(SchemaError::FoldersTaken(
+                match named {
+                    true => format!("{}: {taken}", s.slug),
+                    false => taken.into(),
+                },
+            )));
         }
     }
     let stored = sqlx::query_as!(

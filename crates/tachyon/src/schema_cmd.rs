@@ -568,7 +568,7 @@ mod tests {
         };
         let saves = [save("tags", &tags), save("notes", &notes)];
         match schema_change::preview_all(&pool, &saves).await {
-            Err(ChangeError::Invalid(tachyon_core::SchemaError::Referenced(m))) => {
+            Err(ChangeError::Invalid(tachyon_core::SchemaError::FoldersTaken(m))) => {
                 assert_eq!(m, format!("notes: {}", tachyon_db::folders::TAKEN));
             }
             other => panic!("{:?}", other.map(|_| ())),

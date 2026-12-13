@@ -11,10 +11,7 @@ export const BLOG = blog.collections as Schema[];
 export type StepState = "waiting" | "working" | "made" | "skipped" | "failed" | "stopped";
 export type StarterResult = { made: string[]; skipped: string[]; error?: ApiError; failed?: string; aborted?: boolean };
 type Options = { signal?: AbortSignal; pollMs?: number; polls?: number };
-type Job = { id: string; state: string; result?: { status?: number; problem?: { title?: string; detail?: string; errors?: ApiError["errors"] } } };
-
-// The server's words for a slug that's taken (`DbError::Conflict`); it gives a 409 no code.
-const TAKEN = /^collection `[^`]+` already exists$/;
+type Job = { id: string; state: string; result?: { status?: number; problem?: { title?: string; detail?: string; code?: string; errors?: ApiError["errors"] } } };
 
 /** Waits for a queued create (`GET /api/admin/jobs/{id}`) for up to `polls` checks. Throws the
  * job's problem if it failed, or says it's still going if the wait runs out. */
@@ -26,14 +23,14 @@ async function settled(id: string, { signal, pollMs = 1000, polls = 60 }: Option
     if (job.state === "done") return;
     if (job.state === "failed" || job.state === "cancelled") {
       const p = job.result?.problem ?? {};
-      throw new ApiError({ status: job.result?.status ?? 500, title: p.title ?? t("starter.jobFailed"), detail: p.detail, errors: p.errors });
+      throw new ApiError({ status: job.result?.status ?? 500, title: p.title ?? t("starter.jobFailed"), detail: p.detail, code: p.code, errors: p.errors });
     }
   }
   throw new ApiError({ status: 0, title: t("starter.jobFailed"), detail: t("starter.stillRunning", { id }) });
 }
 
 /** Makes each schema with `POST /api/admin/collections`, one at a time and in order. A 409
- * saying the slug is taken skips that entry and reports it; any other error stops there,
+ * with code `taken` skips that entry and reports it; any other error stops there,
  * leaving what was made. A create the server queues counts once its job is done. `onStep`
  * hears each entry's progress; after `signal` aborts nothing more is sent or reported. */
 export async function applyStarter(
@@ -52,7 +49,7 @@ export async function applyStarter(
       if (answer?.job) await settled(answer.job.id, opts);
     } catch (e) {
       if (signal?.aborted) return { ...result, aborted: true };
-      if (e instanceof ApiError && e.status === 409 && TAKEN.test(e.detail)) {
+      if (e instanceof ApiError && e.status === 409 && e.code === "taken") {
         result.skipped.push(entry.slug);
         onStep?.(entry.slug, "skipped");
         continue;
