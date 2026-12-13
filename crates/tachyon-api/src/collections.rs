@@ -2,7 +2,7 @@
 //! them whole. Anyone else signed in, or a key without the admin scope, reads each schema
 //! as they can read its documents (see `shown`).
 //!
-//! A change or preview too big to finish inside its request (over `INLINE_ROWS`) runs on a
+//! A change or preview too big to finish inside its request (over `[jobs] schema_inline_rows`) runs on a
 //! job worker instead: the route answers 202 with the job, which `GET /api/admin/jobs/{id}`
 //! reports on until it holds what the route would have answered.
 
@@ -38,8 +38,8 @@ use crate::{ApiError, AppState, UploadLimits};
 use tachyon_media::storage::check_prefix;
 
 /// The most rows (documents, trashed ones included, and their versions) a schema change or
-/// preview scans inside its request; a bigger one runs on a job worker.
-// shortcut: a constant, not a setting; make it one under `[jobs]` if anyone asks.
+/// preview scans inside its request; a bigger one runs on a job worker. The default for
+/// `[jobs] schema_inline_rows`.
 pub(crate) const INLINE_ROWS: i64 = 2_000;
 
 /// The jobs a change and a preview too big for their request become.
