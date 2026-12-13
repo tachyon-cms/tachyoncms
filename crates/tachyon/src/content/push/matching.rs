@@ -282,34 +282,34 @@ pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Re
     // read_document always names a document in a slug collection
     let slug = input.slug.as_deref().ok_or("the file names no slug")?;
     let list = format!(
-        "{base}?where[{}][equals]={}&depth=0&limit=2",
+        "{base}?where[{}][equals]={}&depth=0&limit={MAX_IN}",
         field.name,
         encode(slug)
     );
-    // Two hits already decide, so one page of two is enough.
-    match page(client, &format!("{list}{}", draft_param(r)))
-        .await?
-        .0
-        .as_slice()
-    {
-        [doc] => {
-            let found = doc["id"].as_str().unwrap_or_default();
-            // A draft list falls back to the published copy where the draft is hidden: that
-            // document is named by its `id`, as below, never matched by slug.
-            if r.drafts
-                && r.access["readDrafts"] != true
-                && find(
-                    client,
-                    &format!("{base}/{}?depth=0&draft=true", seg(found)?),
-                )
+    // A draft list falls back to the published copy where the draft is hidden: such a hit
+    // isn't this slug's draft, so it's left to the published check below. Two hits that
+    // are drafts decide.
+    // shortcut: one page; past MAX_IN hidden hits sharing a slug, a second draft is missed.
+    let (listed, _) = page(client, &format!("{list}{}", draft_param(r))).await?;
+    let mut hits = Vec::new();
+    for doc in listed {
+        if hits.len() == 2 {
+            break;
+        }
+        let id = doc["id"].as_str().unwrap_or_default();
+        if r.drafts
+            && r.access["readDrafts"] != true
+            && find(client, &format!("{base}/{}?depth=0&draft=true", seg(id)?))
                 .await?
                 .is_none()
-            {
-                return Err(format!(
-                    "published as {slug} on {found}, whose draft is hidden from this key; push with `id:` to pick it"
-                )
-                .into());
-            }
+        {
+            continue;
+        }
+        hits.push(doc);
+    }
+    match hits.as_slice() {
+        [doc] => {
+            let found = doc["id"].as_str().unwrap_or_default();
             let said = (input.id.filter(|was| was.to_string() != found))
                 .map(|_| format!("matched by slug; its id here is {found}"));
             return existing(doc.clone(), said);
@@ -927,6 +927,51 @@ mod tests {
                 "published as hello-world on {id}, whose draft is now hello-there; push with `id:` to pick it"
             )
         );
+        admin.close().await;
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_slug_never_matches_a_draft_hidden_from_the_key(pool: sqlx::PgPool) {
+        let (port, admin) = support::serve(pool).await;
+        // Drafts read only where the title is open.
+        let notes = json!({"slug": "notes", "versions": {"drafts": true},
+            "access": {"readDrafts": {"title": "open"}},
+            "fields": [{"name": "title", "type": "text"}, {"name": "slug", "type": "slug"}]});
+        support::apply_schema(&admin, notes).await;
+        let publish = async |id: &str| {
+            let at = format!("/api/notes/{id}/publish");
+            let (status, res) = admin.send(Method::POST, &at, None).await;
+            assert_eq!(status, 200, "{res}");
+        };
+        // Published as `alone`, its draft hidden.
+        let alone = make(&admin, "notes", json!({"title": "shut", "slug": "alone"})).await;
+        publish(&alone).await;
+        // `shared`: one draft the key reads, and a published copy whose hidden draft has
+        // moved on to another slug.
+        let open = make(&admin, "notes", json!({"title": "open", "slug": "shared"})).await;
+        let moved = make(&admin, "notes", json!({"title": "shut", "slug": "shared"})).await;
+        publish(&moved).await;
+        let rename = json!({"slug": "elsewhere"});
+        let at = format!("/api/notes/{moved}");
+        let (status, res) = admin.send(Method::PATCH, &at, Some(rename)).await;
+        assert_eq!(status, 200, "{res}");
+        let key = editor_key(&admin, &["notes:read:drafts"]).await;
+        let (client, site) = connect(port, &key).await;
+
+        let inputs = [
+            input(&site, "notes", "notes/alone.md", "---\ntitle: shut\n---\n"),
+            input(&site, "notes", "notes/shared.md", "---\ntitle: open\n---\n"),
+        ];
+        let found = match_all(&client, &site, &inputs).await.unwrap();
+        assert_eq!(
+            failed(&found[0]),
+            format!(
+                "published as alone on {alone}, whose draft is hidden from this key; push with `id:` to pick it"
+            )
+        );
+        let (id, stored, _, said) = existing(&found[1]);
+        assert_eq!((id.as_str(), said), (open.as_str(), None));
+        assert_eq!(stored["title"], "open");
         admin.close().await;
     }
 

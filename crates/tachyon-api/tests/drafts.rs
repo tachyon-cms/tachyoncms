@@ -253,6 +253,95 @@ async fn an_authors_draft_list_shows_others_published_posts(pool: PgPool) {
         ["A pub next", "B live", "A draft"],
         "{recent}"
     );
+
+    // The trash still reads one copy, theirs alone.
+    for (app, id) in [(&author, &mine), (&other, &live)] {
+        let res = call(app, "DELETE", &format!("/api/posts/{id}"), None).await;
+        assert_eq!(res.status, 204, "{}", res.json);
+    }
+    let trash = ok(&author, "GET", "/api/posts/trash?count=true", None).await;
+    assert_eq!(titles(&trash), ["A pub next"], "{trash}");
+    assert_eq!(trash["totalDocs"], 1, "{trash}");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_mixed_list_never_shows_through_a_hidden_draft(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    collection(
+        &admin,
+        json!({"slug": "posts", "versions": {"drafts": true},
+        "access": {"readDrafts": {"visibility": "public"}},
+        "fields": [
+            {"name": "title", "type": "text"},
+            {"name": "n", "type": "number"},
+            {"name": "at", "type": "point"},
+            {"name": "visibility", "type": "select", "options": ["public", "private"]}
+        ]}),
+    )
+    .await;
+    let editor = app_as(&pool, "editor@example.com", "editor").await;
+    let post = async |body: Value| id_of(&ok(&admin, "POST", "/api/posts", Some(body)).await);
+    // Live and public, with a newer private draft far away.
+    let live = post(json!({"title": "Live", "n": 1, "at": [0, 0], "visibility": "public"})).await;
+    ok(&admin, "POST", &format!("/api/posts/{live}/publish"), None).await;
+    let hidden = json!({"title": "Secret", "n": 99, "at": [50, 50], "visibility": "private"});
+    ok(&admin, "PATCH", &format!("/api/posts/{live}"), Some(hidden)).await;
+    // Never published, and its rule comes out NULL: no visibility at all.
+    post(json!({"title": "Ghost", "n": 50, "at": [60, 60]})).await;
+    // A draft they may read.
+    post(json!({"title": "Open", "n": 5, "at": [1, 1], "visibility": "public"})).await;
+
+    let list = |query: &str| {
+        let uri = format!("/api/posts?draft=true&count=true&{query}");
+        let editor = &editor;
+        async move { ok(editor, "GET", &uri, None).await }
+    };
+    // Nothing a hidden draft holds is found, nor counted.
+    for query in [
+        "where[title][equals]=Secret",
+        "where[title][like]=ecre",
+        "where[n][equals]=99",
+        "where[visibility][equals]=private",
+        "where[title][equals]=Ghost",
+        "where[n][equals]=50",
+        "where[visibility][exists]=false",
+        "where[at][near]=50,50,1000",
+        "where[at][near]=60,60,1000",
+    ] {
+        let found = list(query).await;
+        assert_eq!(found["docs"], json!([]), "{query}: {found}");
+        assert_eq!(found["totalDocs"], 0, "{query}: {found}");
+        // Each would find a draft: an Admin reads them all.
+        let uri = format!("/api/posts?draft=true&count=true&{query}");
+        let all = ok(&admin, "GET", &uri, None).await;
+        assert_eq!(all["totalDocs"], 1, "{query}: {all}");
+    }
+    // What's published is what's sorted and found.
+    let sorted = list("sort=-n").await;
+    assert_eq!(titles(&sorted), ["Open", "Live"], "{sorted}");
+    assert_eq!(sorted["totalDocs"], 2);
+    let near = list("where[at][near]=0,0").await;
+    assert_eq!(titles(&near), ["Live", "Open"], "nearest first: {near}");
+    let near = list("where[at][near]=0,0,1000").await;
+    assert_eq!(titles(&near), ["Live"], "{near}");
+    assert_eq!(near["totalDocs"], 1);
+
+    // `updatedAt` is the published copy's, not its hidden draft's.
+    let published = ok(&editor, "GET", &format!("/api/posts/{live}"), None).await;
+    let draft = ok(
+        &admin,
+        "GET",
+        &format!("/api/posts/{live}?draft=true"),
+        None,
+    )
+    .await;
+    assert_ne!(published["updatedAt"], draft["updatedAt"]);
+    for (at, want) in [(&published, vec!["Live"]), (&draft, vec![])] {
+        let at = at["updatedAt"].as_str().unwrap().replace('+', "%2B");
+        let found = list(&format!("where[updatedAt][equals]={at}")).await;
+        assert_eq!(titles(&found), want, "{at}: {found}");
+        assert_eq!(found["totalDocs"], want.len(), "{at}: {found}");
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
