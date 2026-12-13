@@ -12,7 +12,7 @@ body:
     attributes:
       label: Version or commit
       description: Output of `tachyon --version`, or the commit you built.
-      placeholder: v0.4.0, or main @ a1b2c3d
+      placeholder: v0.5.0, or main @ a1b2c3d
     validations:
       required: true
   - type: input
