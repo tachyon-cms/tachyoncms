@@ -871,7 +871,7 @@ async fn relationship_row_limits_and_filter_options_bind_writes(pool: PgPool) {
     .await;
     assert_problem(&res, 422);
     assert_eq!(
-        res.json["errors"][0]["path"], "fields.t.filterOptions",
+        res.json["errors"][0]["path"], "fields.0.filterOptions",
         "{}",
         res.json
     );

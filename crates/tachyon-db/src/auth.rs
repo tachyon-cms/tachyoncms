@@ -50,7 +50,8 @@ pub fn check_users_schema(schema: &CollectionSchema) -> Result<(), tachyon_core:
         return Err(SchemaError::InvalidField {
             field: f.name.clone(),
             message: "users keep email, role and password in their account, so a field can't use that name".into(),
-        });
+        }
+        .at(schema.field_path(&f.name).unwrap_or_default()));
     }
     let named = schema.data().iter().any(|f| {
         f.name == "name"
@@ -67,7 +68,8 @@ pub fn check_users_schema(schema: &CollectionSchema) -> Result<(), tachyon_core:
         return Err(SchemaError::InvalidField {
             field: "name".into(),
             message: "users need a text field called name, which setup and sign-in fill".into(),
-        });
+        }
+        .at("fields"));
     }
     Ok(())
 }
@@ -1823,5 +1825,28 @@ mod tests {
                 .to_string(),
             "versions: accounts change through their own routes, so users can't have versions or drafts"
         );
+    }
+
+    #[test]
+    fn users_schema_errors_are_located() {
+        let users = |fields: Value| -> CollectionSchema {
+            serde_json::from_value(json!({"slug": "users", "fields": fields})).unwrap()
+        };
+        let e = check_users_schema(&users(json!([
+            {"name": "name", "type": "text"},
+            {"type": "row", "fields": [{"name": "role", "type": "text"}]}
+        ])))
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "field `role`: users keep email, role and password in their account, so a field can't use that name"
+        );
+        assert_eq!(e.path(), Some("fields.1.fields.0"));
+        let e = check_users_schema(&users(json!([]))).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "field `name`: users need a text field called name, which setup and sign-in fill"
+        );
+        assert_eq!(e.path(), Some("fields"));
     }
 }
