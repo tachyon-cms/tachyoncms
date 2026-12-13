@@ -169,6 +169,92 @@ async fn drafts_are_private_until_published(pool: PgPool) {
     assert_eq!(ok(&editor, "GET", &draft_one, None).await["title"], "Next");
 }
 
+/// The titles of a list's documents, in order.
+fn titles(list: &Value) -> Vec<&str> {
+    list["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["title"].as_str().unwrap())
+        .collect()
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_authors_draft_list_shows_others_published_posts(pool: PgPool) {
+    let _admin = blog(&pool).await;
+    let author = app_as(&pool, "author@example.com", "author").await;
+    let other = app_as(&pool, "other@example.com", "author").await;
+    let post = async |app: &Router, title: &str| {
+        let body = json!({ "title": title });
+        id_of(&ok(app, "POST", "/api/posts", Some(body)).await)
+    };
+    // Their own draft, never published.
+    post(&author, "A draft").await;
+    // Someone else's live post, with a newer draft they can't read.
+    let live = post(&other, "B live").await;
+    publish(&pool, &live).await;
+    // Someone else's draft, never published: never theirs to see.
+    post(&other, "B secret").await;
+    // Their own live post, with a newer draft they can read.
+    let mine = post(&author, "A pub").await;
+    publish(&pool, &mine).await;
+    let edit = Some(json!({"title": "A pub next"}));
+    ok(&author, "PATCH", &format!("/api/posts/{mine}"), edit).await;
+    let edit = Some(json!({"title": "B next"}));
+    ok(&other, "PATCH", &format!("/api/posts/{live}"), edit).await;
+
+    // Each document once: the draft where they may read it, else what's published.
+    let uri = "/api/posts?draft=true&sort=title&count=true";
+    let list = ok(&author, "GET", uri, None).await;
+    assert_eq!(titles(&list), ["A draft", "A pub next", "B live"], "{list}");
+    assert_eq!(list["totalDocs"], 3, "{list}");
+    assert_eq!(list["docs"][2]["status"], "published", "{list}");
+
+    // Paged over the combined set, by number and by cursor.
+    let uri = "/api/posts?draft=true&sort=title&limit=2&count=true";
+    let first = ok(&author, "GET", uri, None).await;
+    assert_eq!(titles(&first), ["A draft", "A pub next"], "{first}");
+    assert_eq!(first["totalDocs"], 3);
+    assert_eq!(first["hasNextPage"], true);
+    let uri = "/api/posts?draft=true&sort=title&limit=2&page=2";
+    let second = ok(&author, "GET", uri, None).await;
+    assert_eq!(titles(&second), ["B live"], "{second}");
+    assert_eq!(second["hasNextPage"], false);
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let uri = format!("/api/posts?draft=true&sort=title&limit=2&after={cursor}");
+    let after = ok(&author, "GET", &uri, None).await;
+    assert_eq!(titles(&after), ["B live"], "{after}");
+
+    // A filter judges the copy each document is read in.
+    for (title, found) in [
+        ("B live", vec!["B live"]),
+        ("B next", vec![]),
+        ("B secret", vec![]),
+        ("A pub", vec![]),
+        ("A pub next", vec!["A pub next"]),
+    ] {
+        let uri = format!("/api/posts?draft=true&count=true&where[title][equals]={title}")
+            .replace(' ', "%20");
+        let list = ok(&author, "GET", &uri, None).await;
+        assert_eq!(titles(&list), found, "{title}: {list}");
+        assert_eq!(list["totalDocs"], found.len(), "{title}: {list}");
+    }
+
+    // The dashboard's "Recently edited": the published copy's time, not its hidden draft's.
+    let recent = ok(
+        &author,
+        "GET",
+        "/api/posts?draft=true&sort=-updatedAt",
+        None,
+    )
+    .await;
+    assert_eq!(
+        titles(&recent),
+        ["A pub next", "B live", "A draft"],
+        "{recent}"
+    );
+}
+
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_read_drafts_key_reads_drafts_and_nothing_more(pool: PgPool) {
     let admin = blog(&pool).await;
@@ -369,9 +455,16 @@ async fn rules_follow_the_copy_read(pool: PgPool) {
     );
     let draft = ok(&editor, "GET", &format!("{other}?draft=true"), None).await;
     assert_eq!(draft["visibility"], "public");
-    let list = ok(&editor, "GET", "/api/posts?draft=true", None).await;
-    assert_eq!(list["docs"].as_array().unwrap().len(), 1, "{list}");
-    assert_eq!(list["docs"][0]["id"], private_live);
+    // A list reads each document as its draft where that's readable, else as what's live.
+    let list = ok(&editor, "GET", "/api/posts?draft=true&sort=createdAt", None).await;
+    assert_eq!(list["docs"].as_array().unwrap().len(), 2, "{list}");
+    assert_eq!(list["docs"][0]["id"], public_live);
+    assert_eq!(
+        list["docs"][0]["visibility"], "public",
+        "the live copy: {list}"
+    );
+    assert_eq!(list["docs"][1]["id"], private_live);
+    assert_eq!(list["docs"][1]["visibility"], "public", "the draft: {list}");
     // A write is guarded by the draft it changes: refused when only what's live can be
     // read, and hidden when neither can.
     let neither = id_of(&ok(&admin, "POST", "/api/posts", Some(post("private"))).await);
@@ -733,7 +826,8 @@ async fn own_only_draft_reads_agree_everywhere(pool: PgPool) {
         t
     };
     for (name, want) in [
-        ("Own", vec!["to-own"]),
+        // Their published post, as it's live; their draft never.
+        ("Own", vec!["their-live", "to-own"]),
         ("Live", vec!["to-live"]),
         ("Live%20draft", vec![]),
         ("Hidden", vec![]),

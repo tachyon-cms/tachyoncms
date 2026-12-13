@@ -564,8 +564,7 @@ fn list_query(filter: Option<&Filter>, copy: DocCopy, owner: Option<Uuid>) -> Li
         offset: 0,
         after: None,
         count: true,
-        copy,
-        owner,
+        read: Box::leak(Box::new(readable(copy, owner))),
     }
 }
 

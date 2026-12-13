@@ -294,6 +294,22 @@ pub(super) async fn match_one(client: &Client, site: &Site, input: &Input) -> Re
     {
         [doc] => {
             let found = doc["id"].as_str().unwrap_or_default();
+            // A draft list falls back to the published copy where the draft is hidden: that
+            // document is named by its `id`, as below, never matched by slug.
+            if r.drafts
+                && r.access["readDrafts"] != true
+                && find(
+                    client,
+                    &format!("{base}/{}?depth=0&draft=true", seg(found)?),
+                )
+                .await?
+                .is_none()
+            {
+                return Err(format!(
+                    "published as {slug} on {found}, whose draft is hidden from this key; push with `id:` to pick it"
+                )
+                .into());
+            }
             let said = (input.id.filter(|was| was.to_string() != found))
                 .map(|_| format!("matched by slug; its id here is {found}"));
             return existing(doc.clone(), said);

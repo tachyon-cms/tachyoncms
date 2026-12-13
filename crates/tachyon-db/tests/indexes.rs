@@ -4,7 +4,7 @@ use tachyon_core::CollectionSchema;
 use tachyon_core::query::{DocCopy, ValueKind, parse_filter, parse_query};
 use tachyon_db::documents::{self, Prepared};
 use tachyon_db::indexes::{IndexKind, index_name, reconcile_indexes};
-use tachyon_db::query::{self, ListQuery};
+use tachyon_db::query::{self, ListQuery, Readable};
 use tachyon_db::{DbError, collections};
 
 fn schema(price: Value) -> CollectionSchema {
@@ -370,8 +370,12 @@ async fn the_draft_hash_lookup_uses_its_index(pool: PgPool) {
                 offset: 0,
                 after: None,
                 count: false,
-                copy,
-                owner: None,
+                read: &Readable {
+                    filter: None,
+                    copy,
+                    owner: None,
+                    otherwise: None,
+                },
             };
             let lines = query::explain_list(&mut conn, c.id, &q).await.unwrap();
             for field in fields {
