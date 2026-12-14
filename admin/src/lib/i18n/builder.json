@@ -490,5 +490,7 @@
   "builder.create.submit": "Create and add fields",
   "builder.create.taken": "There's already a content type called {slug}.",
   "builder.create.titleField": "Title",
-  "builder.create.primary": "Create {name}"
+  "builder.create.primary": "Create {name}",
+  "builder.review.what.labelHelp": "label and help text",
+  "builder.review.what.labelDisplay": "label and display settings"
 }

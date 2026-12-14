@@ -419,3 +419,17 @@ test("an emptied Keep the last N or autosave gets its stored value back on blur"
   await fireEvent.blur(seconds);
   expect(seconds.value).toBe("3");
 });
+
+test("a type not saved yet has its slug editable, checked as typed", async () => {
+  const entries = [entryOf(posts())];
+  const draft = createDraft(null, { slug: "products", kind: "collection", labels: { singular: "Product", plural: "Products" }, fields: [] });
+  render(SettingsTab, { draft, world: entries });
+  expect(screen.queryByText(/\(fixed\)$/)).toBeNull();
+  await type("Slug", "posts");
+  expect(draft.schema.slug).toBe("posts");
+  expect(screen.getByText("There's already a content type called posts.")).toBeTruthy();
+  expect(text("Slug").getAttribute("aria-invalid")).toBe("true");
+  await type("Slug", "goods");
+  expect(draft.schema.slug).toBe("goods");
+  expect(screen.queryByText(/already a content type/)).toBeNull();
+});

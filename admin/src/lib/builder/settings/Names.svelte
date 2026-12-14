@@ -5,6 +5,7 @@
   import { fieldLabel, humanise, labelOf } from "#lib/schema/labels.ts";
   import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
   import type { Draft } from "../draft.svelte.ts";
+  import { slugProblem } from "../save.ts";
 
   type Labels = { singular?: string; plural?: string };
 
@@ -17,6 +18,8 @@
   const labels = $derived(
     (readOnly ? { singular: s.labels?.singular ?? humanise(s.slug), plural: s.labels?.plural ?? humanise(s.slug) } : (s.labels ?? {})) as Labels,
   );
+  // Not stored yet: the slug can still change, as when the server says it's taken (D15).
+  const slugError = $derived(draft.baseline ? undefined : slugProblem(s.slug, world));
   const half = $derived(s.labels && !readOnly ? (!labels.singular ? "singular" : !labels.plural ? "plural" : undefined) : undefined);
 
   function relabel(key: "singular" | "plural", text: string) {
@@ -77,7 +80,25 @@
   /></label>
 </div>
 {#if half}<p class="field-error" id="{uid}-half">{t("builder.settings.labelsBoth")}</p>{/if}
-<p class="hint">{t("builder.settings.slugFixed", { slug: s.slug })}</p>
+{#if draft.baseline}
+  <p class="hint">{t("builder.settings.slugFixed", { slug: s.slug })}</p>
+{:else}
+  <label
+    >{t("builder.create.slug")}
+    <input
+      id="setting-slug"
+      type="text"
+      spellcheck="false"
+      autocapitalize="off"
+      value={s.slug}
+      aria-invalid={slugError ? "true" : undefined}
+      aria-describedby="{uid}-slug-hint{slugError ? ` ${uid}-slug` : ''}"
+      oninput={(e) => draft.set(s, "slug", e.currentTarget.value)}
+    /></label
+  >
+  {#if slugError}<p class="field-error" id="{uid}-slug">{slugError}</p>{/if}
+  <p class="hint" id="{uid}-slug-hint">{t("builder.create.slugHint")}</p>
+{/if}
 {#if readOnly}<p class="hint">{t("types.what.builtin")}</p>{/if}
 {#if usedIn.length}
   <p class="hint">

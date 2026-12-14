@@ -127,7 +127,12 @@ test("a rename that also changes only the label is said once, by the rename line
   expect(r.safe).toEqual([]);
   // More than the label changed: that still has its own line.
   const more = { ...ctx, draft: posts([{ name: "priceUsd", type: "number", label: "Price (USD)", min: 0 }]) };
-  expect(texts(reviewOf(preview(both), more).safe)).toEqual(["Price: label and options change. No stored values change."]);
+  // The rename line names the new label, so the other line says only what's left.
+  expect(texts(reviewOf(preview(both), more).safe)).toEqual(["Price: options change. No stored values change."]);
+  const help = { ...ctx, draft: posts([{ name: "priceUsd", type: "number", label: "Price (USD)", admin: { description: "In US dollars" } }]) };
+  const r2 = reviewOf(preview(both), help);
+  expect(texts(r2.touching)).toEqual(["Price is renamed to Price (USD). What's in it moves with it."]);
+  expect(texts(r2.safe)).toEqual(["Price: help text change. No stored values change."]);
 });
 
 test("typeChanged to another kind", () => {
@@ -241,6 +246,9 @@ test("optionsChanged with nothing invalid names what changed", () => {
   expect(optionsWhat(f({}), f({ maxLength: 9 }))).toBe("options");
   expect(optionsWhat(f({}), f({ label: "Y", required: true }))).toBe("label and options");
   expect(optionsWhat(f({}), f({ admin: { width: "50%" } }))).toBe("display settings");
+  // The label with help text or display settings names both.
+  expect(optionsWhat(f({}), f({ label: "Y", admin: { description: "Shown under it" } }))).toBe("label and help text");
+  expect(optionsWhat(f({}), f({ label: "Y", admin: { width: "50%" } }))).toBe("label and display settings");
   // A block type's labels are its label.
   const b = (singular: string) => ({ slug: "hero", labels: { singular }, fields: [] }) as unknown as Field;
   expect(optionsWhat(b("Hero"), b("Banner"))).toBe("label");

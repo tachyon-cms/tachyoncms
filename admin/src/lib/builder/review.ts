@@ -92,7 +92,7 @@ const targetsOf = (relationTo: unknown, world: Schema[]): string | undefined => 
   return slugs.length ? slugs.map((slug) => nameOf(slug, world)).join(", ") : undefined;
 };
 
-type What = "label" | "help" | "options" | "labelOptions" | "display";
+type What = "label" | "help" | "options" | "labelOptions" | "display" | "labelHelp" | "labelDisplay";
 /** Which of R21's five things the draft changed on a field or block type. */
 function whatChanged(before: Field, after: Field): What {
   // What the server compares beyond the label and `admin`; nested fields are their own changes.
@@ -102,11 +102,14 @@ function whatChanged(before: Field, after: Field): What {
   const adminOf = (f: Field) => (isObj(f.admin) ? f.admin : {});
   const label = !same(before.label ?? before.labels, after.label ?? after.labels);
   if (!same(strip(before), strip(after))) return label ? "labelOptions" : "options";
-  if (label) return "label";
   const { description: a, ...restA } = adminOf(before);
   const { description: b, ...restB } = adminOf(after);
-  return !same(a, b) && same(restA, restB) ? "help" : "display";
+  const display = same(adminOf(before), adminOf(after)) ? undefined : !same(a, b) && same(restA, restB) ? "help" : "display";
+  if (!label) return display ?? "display";
+  return display === "help" ? "labelHelp" : display ? "labelDisplay" : "label";
 }
+/** What's left once a rename line has named the new label. */
+const WITHOUT_LABEL: Record<What, What | null> = { label: null, labelOptions: "options", labelHelp: "help", labelDisplay: "display", help: "help", options: "options", display: "display" };
 
 // Literal keys, so the key scan sees each one.
 const WHAT: Record<What, () => string> = {
@@ -114,6 +117,8 @@ const WHAT: Record<What, () => string> = {
   help: () => t("builder.review.what.help"),
   options: () => t("builder.review.what.options"),
   labelOptions: () => t("builder.review.what.labelOptions"),
+  labelHelp: () => t("builder.review.what.labelHelp"),
+  labelDisplay: () => t("builder.review.what.labelDisplay"),
   display: () => t("builder.review.what.display"),
 };
 
@@ -297,9 +302,10 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
         const field = known(c.path);
         const old = before(oldPath(c.path))?.field as Field | undefined;
         const now = after(c.path);
-        const what: What = old && now ? whatChanged(old, now.field as Field) : "options";
+        const changed: What = old && now ? whatChanged(old, now.field as Field) : "options";
         // A renamed field's new label is already in its rename line.
-        if (what === "label" && renames.some((r) => r.to === c.path)) break;
+        const what = renames.some((r) => r.to === c.path) ? WITHOUT_LABEL[changed] : changed;
+        if (!what) break;
         const data = now?.data ?? c.path;
         const examples = p.examples.filter((e) => e.errors.some((x) => under(x.path, data)));
         // Only a change to the rules can leave values invalid. Examples are capped, so while

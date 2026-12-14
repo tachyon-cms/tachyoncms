@@ -102,9 +102,8 @@
   {/if}
   {#if noCollections}
     {#if session.access?.schemas}
-      <!-- shortcut: until step 19 the link goes to the Content types list, and until step 20
-           the template button applies the Blog starter, as it always has. While the starter
-           runs, neither is offered. -->
+      <!-- shortcut: until step 20 the template button applies the Blog starter, as it always
+           has. While the starter runs, neither is offered. -->
       <p>
         {emptyLead}{#if applying}{createType}{:else}<a href={newTypeHref("collection")}>{createType}</a>{/if}{#if offerStarter && !applying}{or}<button
             class="inline"

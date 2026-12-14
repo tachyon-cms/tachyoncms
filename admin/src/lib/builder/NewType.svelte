@@ -15,7 +15,8 @@
   const one = $derived(kind === "global");
   const what = $derived(kind === "global" ? t("types.add.global") : kind === "block" ? t("types.add.block") : t("types.add.collection"));
   const slug = $derived(typed ?? slugOf(plural));
-  const problem = $derived(slug ? slugProblem(slug, world) : undefined);
+  // Said once there's a name or a typed slug: a disabled button always has its reason shown.
+  const problem = $derived(plural.trim() || typed ? slugProblem(slug, world) : undefined);
   const ready = $derived(!!plural.trim() && (one || !!singular.trim()) && !!slug && !problem);
 
   function submit(e: SubmitEvent) {
@@ -46,7 +47,7 @@
     value={slug}
     aria-invalid={problem ? "true" : undefined}
     aria-describedby="{uid}-slug-hint{problem ? ` ${uid}-slug-error` : ''}"
-    oninput={(e) => (typed = e.currentTarget.value)}
+    oninput={(e) => (typed = e.currentTarget.value || null)}
   />
   {#if problem}<p class="field-error" id="{uid}-slug-error">{problem}</p>{/if}
   <p class="hint" id="{uid}-slug-hint">{t("builder.create.slugHint")}</p>

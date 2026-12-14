@@ -453,3 +453,32 @@ test("leaving a new type after its names form asks, though nothing else changed"
   expect(nav.cancel).toHaveBeenCalled();
   confirm.mockRestore();
 });
+
+test("the names form says why it can't go on, and a cleared slug is derived again", async () => {
+  at.url = new URL("https://x.test/admin/content-types/new/?kind=collection");
+  vi.mocked(request).mockResolvedValue({ docs: [] });
+  render(Builder, { kind: "collection" });
+  const plural = await screen.findByRole("textbox", { name: "Plural name" });
+  const slug = screen.getByRole("textbox", { name: "Slug" }) as HTMLInputElement;
+  const go = screen.getByRole("button", { name: "Create and add fields" });
+  // A name with no letters to make a slug from says so.
+  await fireEvent.input(plural, { target: { value: "日本語" } });
+  expect(slug.value).toBe("");
+  expect(screen.getByText(/^Start the slug with a lowercase letter/)).toBeTruthy();
+  expect(go.hasAttribute("disabled")).toBe(true);
+  // Both names are needed for a collection.
+  await fireEvent.input(plural, { target: { value: "Products" } });
+  expect(go.hasAttribute("disabled")).toBe(true);
+  await fireEvent.input(screen.getByRole("textbox", { name: "Singular name" }), { target: { value: "Product" } });
+  expect(go.hasAttribute("disabled")).toBe(false);
+  // Typed over, then cleared: the name's slug again.
+  await fireEvent.input(slug, { target: { value: "goods" } });
+  expect(slug.value).toBe("goods");
+  await fireEvent.input(slug, { target: { value: "" } });
+  expect(slug.value).toBe("products");
+  // On new/, the tabs stay on new/ until it's saved.
+  await fireEvent.click(go);
+  await screen.findByRole("heading", { level: 1, name: "Products › Edit fields" });
+  expect(screen.getByRole("link", { name: "Settings" }).getAttribute("href")).toBe("/admin/content-types/new/?kind=collection&tab=settings");
+  expect(screen.getByRole("link", { name: "Fields" }).getAttribute("href")).toBe("/admin/content-types/new/?kind=collection&tab=fields");
+});

@@ -30,6 +30,17 @@ const body = (draft: Draft) => ({ schema: draft.compact(), renames: draft.rename
 /** What a review was of: a save sends only the draft its review was for (R18). */
 export const fingerprint = (draft: Draft): string => canonicalJson(body(draft));
 
+/** Whether `stored` holds everything that was `sent`: each sent value equal, deep, with extra
+ * keys the server filled in (upload and size defaults, `maxVersions`) allowed. A flag sent as
+ * `true` or `{}` the server may store expanded, or the other way round. */
+export function storedAsSent(sent: unknown, stored: unknown): boolean {
+  const obj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  if (sent === true || (obj(sent) && !Object.keys(sent).length)) return stored === true || obj(stored);
+  if (Array.isArray(sent)) return Array.isArray(stored) && sent.length === stored.length && sent.every((v, i) => storedAsSent(v, stored[i]));
+  if (obj(sent)) return obj(stored) && Object.entries(sent).every(([k, v]) => storedAsSent(v, stored[k]));
+  return sent === stored;
+}
+
 /** A done answer, or a 202's job followed to its result. */
 async function run<T>(outcome: Promise<Outcome<T>>, h: Hooks): Promise<T> {
   const o = await outcome;
@@ -105,7 +116,7 @@ export async function confirmSave(draft: Draft, slug: string, preview: Preview, 
     const job = stored?.pendingJob;
     // Only a change job can be this save; a preview's would never say it landed.
     if (job?.kind === "schema_change") stored = (await run<{ collection: SchemaEntry }>(Promise.resolve({ job: job as JobStatus }), h)).collection;
-    if (stored?.schemaVersion !== sent + 1 || canonicalJson(stored.schema) !== canonicalJson(draft.compact())) throw networkError();
+    if (stored?.schemaVersion !== sent + 1 || !storedAsSent(draft.compact(), stored.schema)) throw networkError();
     entry = stored;
   }
   draft.rebase(entry);
@@ -182,7 +193,8 @@ export async function createFlow(draft: Draft, h: Hooks = {}): Promise<SchemaEnt
     // The create may have landed: created only if the server holds exactly this draft.
     const slug = draft.schema.slug;
     const stored = await request<SchemaEntry>("GET", entryPath(slug), { signal: h.signal }).catch(() => undefined);
-    if (!stored || canonicalJson(stored.schema) !== canonicalJson(draft.compact())) throw networkError();
+    // Not the version: a new row starts above every version a deleted one held, not at 1.
+    if (!stored || !storedAsSent(draft.compact(), stored.schema)) throw networkError();
     entry = stored;
   }
   draft.rebase(entry);
