@@ -355,6 +355,7 @@ test("compact drops what the server's compact form drops", () => {
       { name: "", type: "row", fields: [{ name: "x", type: "text", unique: null }] },
       { name: "body", type: "richText", relationTo: [], blocks: [] },
       { type: "tabs", tabs: [{ name: null, label: "A", fields: [] }] } as unknown as Field,
+      { name: "cover", type: "upload", relationTo: "media", hasMany: false, displayPreview: false },
     ]),
   );
   expect(draft.compact().fields).toEqual([
@@ -362,6 +363,8 @@ test("compact drops what the server's compact form drops", () => {
     { type: "row", fields: [{ name: "x", type: "text" }] },
     { name: "body", type: "richText" },
     { type: "tabs", tabs: [{ label: "A", fields: [] }] },
+    // A preview turned off overrides the collection's, so it stays.
+    { name: "cover", type: "upload", relationTo: "media", displayPreview: false },
   ]);
 });
 

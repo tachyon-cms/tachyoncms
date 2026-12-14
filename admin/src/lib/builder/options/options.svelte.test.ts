@@ -172,7 +172,8 @@ test.each(KINDS)("%s settings write exactly their keys", async (name, acts) => {
 });
 
 test("the settings fixture keeps every scalar kind", () => {
-  expect(fixture.map((f) => f.name)).toEqual(["title", ...Object.keys(START)]);
+  // The choice and link kinds after them are links.svelte.test.ts's.
+  expect(fixture.slice(0, Object.keys(START).length + 1).map((f) => f.name)).toEqual(["title", ...Object.keys(START)]);
 });
 
 test("mounting every section over each roundtrip field leaves the draft clean", async () => {

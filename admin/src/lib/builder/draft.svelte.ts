@@ -131,15 +131,16 @@ function chain(root: unknown, target: object): [Obj | unknown[], string | number
   return null;
 }
 
-/** As the server's `compact_fields` (schema.rs): drops `null`, `false`, an empty `name`, an
- * empty rich text `relationTo` or `blocks`, admin options at their default, an empty `admin`. */
+/** As the server's `compact_fields` (schema.rs): drops `null`, `false` (but a preview turned
+ * off), an empty `name`, an empty rich text `relationTo` or `blocks`, admin options at their
+ * default, an empty `admin`. */
 function compactFields(fields: unknown) {
   if (!Array.isArray(fields)) return;
   for (const f of fields) {
     if (!isObj(f)) continue;
     for (const [key, v] of Object.entries(f)) {
       const keep =
-        key === "default" || key === "options"
+        key === "default" || key === "options" || key === "displayPreview"
           ? v !== null
           : key === "relationTo" || key === "blocks"
             ? !Array.isArray(v) || v.length > 0

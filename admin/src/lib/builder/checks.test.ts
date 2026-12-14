@@ -84,3 +84,8 @@ test("a rule refused deep inside is still reported after an earlier field's", ()
   expect(checkSchema(schema, []).map((e) => e.path)).toEqual(["fields.0.maxLength", "fields.1.fields.0.max"]);
   expect(checkSchema(schema, [])[0].message).toBe("Max length must be at least Min length");
 });
+
+test("each error names its rule, so a control can find its own without reading the words", () => {
+  const schema: Schema = { slug: "posts", fields: [{ name: "size", type: "select", options: ["a", "a"] }] };
+  expect(checkSchema(schema, [entryOf(schema)])).toEqual([{ path: "fields.0", rule: "options", message: texts["builder.check.options"] }]);
+});

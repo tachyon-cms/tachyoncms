@@ -10,7 +10,7 @@
   export const offersIndex = (f: Field, top: boolean) => top && typeof f.virtual !== "string" && indexable(f);
   /** Whether the Rules section has anything for `f`. */
   export const hasRules = (f: Field, top: boolean) =>
-    typeof f.virtual !== "string" && (["text", "textarea", "number"].includes(f.type) || !!shapeKey(f) || offersIndex(f, top));
+    typeof f.virtual !== "string" && (["text", "textarea", "number", "relationship", "upload", "join"].includes(f.type) || !!shapeKey(f) || offersIndex(f, top));
 </script>
 
 <script lang="ts">

@@ -1,5 +1,5 @@
 {
-  "_": "Every scalar kind with each setting its settings form writes, set away from its default (options.svelte.test.ts edits each field to this; admin_fixtures.rs runs the server's save checks on it and compares it with the stored form, hence 0.0 and 100.0).",
+  "_": "Every scalar kind, then the choice and link kinds, with each setting its settings form writes, set away from its default (options.svelte.test.ts and options/links.svelte.test.ts edit each field to this; admin_fixtures.rs runs the server's save checks on it, with the others it links to, and compares it with the stored form, hence 0.0 and 100.0).",
   "schema": {
     "slug": "posts",
     "kind": "collection",
@@ -303,8 +303,277 @@
           "hidden": true,
           "readOnly": true
         }
+      },
+      {
+        "name": "choice",
+        "type": "select",
+        "label": "Choice",
+        "options": [
+          {
+            "label": "Small",
+            "value": "Small"
+          },
+          {
+            "label": "Large",
+            "value": "big"
+          },
+          {
+            "label": "Extra large",
+            "value": "extra_large"
+          }
+        ],
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true,
+          "placeholder": "Type it"
+        },
+        "required": true
+      },
+      {
+        "name": "pick",
+        "type": "radio",
+        "label": "Pick",
+        "options": [
+          {
+            "label": "Navy",
+            "value": "Blue"
+          },
+          {
+            "label": "Red",
+            "value": "Red"
+          }
+        ],
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        },
+        "required": true
+      },
+      {
+        "name": "related",
+        "type": "relationship",
+        "label": "Related",
+        "relationTo": [
+          "authors",
+          "editors"
+        ],
+        "hasMany": true,
+        "minRows": 1,
+        "maxRows": 3,
+        "maxDepth": 2,
+        "filterOptions": {
+          "and": [
+            {
+              "name": {
+                "equals": "a"
+              }
+            }
+          ]
+        },
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        },
+        "required": true
+      },
+      {
+        "name": "cover",
+        "type": "upload",
+        "label": "Cover",
+        "relationTo": [
+          "media",
+          "files"
+        ],
+        "displayPreview": false,
+        "maxDepth": 1,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        },
+        "required": true,
+        "hasMany": true,
+        "minRows": 1,
+        "maxRows": 2
+      },
+      {
+        "name": "owner",
+        "type": "relationship",
+        "label": "Owner",
+        "relationTo": "authors",
+        "unique": true,
+        "filterable": true,
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        },
+        "required": true
+      },
+      {
+        "name": "comments",
+        "type": "join",
+        "label": "Comments",
+        "collection": "reviews",
+        "on": "parent",
+        "defaultLimit": 10,
+        "defaultSort": "-rating",
+        "where": {
+          "and": [
+            {
+              "rating": {
+                "gt": 3
+              }
+            }
+          ]
+        },
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
+      },
+      {
+        "name": "byline",
+        "type": "number",
+        "label": "Byline",
+        "virtual": "owner.rank",
+        "admin": {
+          "description": "Shown under it",
+          "width": "50%",
+          "position": "sidebar",
+          "hidden": true,
+          "readOnly": true
+        }
       }
     ]
   },
-  "others": []
+  "others": [
+    {
+      "slug": "authors",
+      "fields": [
+        {
+          "name": "name",
+          "type": "text"
+        },
+        {
+          "name": "bio",
+          "type": "text"
+        },
+        {
+          "name": "rank",
+          "type": "number"
+        }
+      ]
+    },
+    {
+      "slug": "editors",
+      "fields": [
+        {
+          "type": "row",
+          "fields": [
+            {
+              "name": "name",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "media",
+      "upload": true,
+      "fields": [
+        {
+          "name": "alt",
+          "type": "text"
+        },
+        {
+          "name": "caption",
+          "type": "text"
+        },
+        {
+          "name": "tone",
+          "type": "select",
+          "options": [
+            "warm",
+            "cool"
+          ]
+        },
+        {
+          "name": "snippet",
+          "type": "code",
+          "language": "css"
+        }
+      ]
+    },
+    {
+      "slug": "files",
+      "upload": true,
+      "fields": [
+        {
+          "name": "alt",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "slug": "comments",
+      "fields": [
+        {
+          "name": "post",
+          "type": "relationship",
+          "relationTo": "posts"
+        },
+        {
+          "name": "parent",
+          "type": "relationship",
+          "relationTo": "posts"
+        },
+        {
+          "name": "author",
+          "type": "relationship",
+          "relationTo": "authors"
+        },
+        {
+          "name": "rating",
+          "type": "number"
+        }
+      ]
+    },
+    {
+      "slug": "reviews",
+      "fields": [
+        {
+          "name": "post",
+          "type": "relationship",
+          "relationTo": "posts"
+        },
+        {
+          "name": "parent",
+          "type": "relationship",
+          "relationTo": "posts"
+        },
+        {
+          "name": "rating",
+          "type": "number"
+        }
+      ]
+    }
+  ]
 }

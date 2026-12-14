@@ -1,8 +1,8 @@
 <script lang="ts">
-  let { label, checked, onchange }: { label: string; checked: boolean; onchange: (on: boolean) => void } = $props();
+  let { label, checked, value, onchange }: { label: string; checked: boolean; value?: string; onchange: (on: boolean) => void } = $props();
 </script>
 
-<label class="check"><input type="checkbox" {checked} onchange={(e) => onchange(e.currentTarget.checked)} /> {label}</label>
+<label class="check"><input type="checkbox" {value} {checked} onchange={(e) => onchange(e.currentTarget.checked)} /> {label}</label>
 
 <style>
   .check {
