@@ -75,15 +75,14 @@ test.describe("layout, conditions and errors", { tag: "@cross" }, () => {
     await field(page, "Kind").selectOption("plain");
     await expect(field(page, "Needed")).toHaveValue("kept");
 
-    // A required field a condition hides isn't checked here, but the server still refuses it
-    // (#454): its error is listed by label, with nothing to link to.
+    // A required field a condition hides isn't checked here, and the server doesn't refuse
+    // it either (#454): the save goes through with Needed left empty.
     await field(page, "Needed").fill("");
     await field(page, "Kind").selectOption("fancy");
     await field(page, "Title").fill(uniqueTitle("Fancy"));
     await save(page).click();
-    await expect(summary(page)).toBeFocused();
-    await expect(summary(page).getByRole("listitem")).toHaveText([/^Needed: /]);
-    await expect(summary(page).getByRole("link")).toHaveCount(0);
+    await expect(page.getByRole("status").filter({ hasText: "Saved." })).toBeVisible();
+    await expect(summary(page)).toHaveCount(0);
   });
 
   test("sidebar-positioned fields sit under the publish box, save and reload", async ({ page }) => {

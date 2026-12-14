@@ -20,16 +20,16 @@ use crate::documents::{Document, Reference};
 use crate::{DEFAULT_TENANT, DbError};
 
 pub struct ListQuery<'a> {
+    /// The query's own filter, judged on the copy each document is read in.
     pub filter: Option<&'a Filter>,
     pub sort: Option<&'a Sort>,
     pub limit: i64,
     pub offset: i64,
     pub after: Option<&'a Cursor>,
     pub count: bool,
-    /// The copy read, filtered and returned.
-    pub copy: DocCopy,
-    /// Only documents this user created (own-only rights).
-    pub owner: Option<Uuid>,
+    /// How the caller reads the documents: the copy read, filtered and returned, with its
+    /// read filter and owner, and for each document it can't reach, its `otherwise`.
+    pub read: &'a Readable,
 }
 
 #[derive(Debug)]
@@ -151,10 +151,6 @@ impl Base {
             depth: 0,
         }
     }
-}
-
-fn expr(copy: DocCopy, target: &Target) -> String {
-    expr_in(target, &Base::top(copy))
 }
 
 /// ` AND` the row (columns prefixed with `columns`) has `copy` to read and, with an
@@ -618,12 +614,8 @@ fn push_cond(qb: &mut QueryBuilder<Postgres>, c: &Cond, base: &Base) {
     }
 }
 
-/// Built-in columns are NOT NULL, so they skip NULLS LAST and can use the plain indexes.
-fn order_by(copy: DocCopy, sort: Option<&Sort>) -> String {
-    order_by_in(&Base::top(copy), sort)
-}
-
-/// `order_by`, of the JSON `base` names.
+/// `ORDER BY` `sort` read from the JSON `base` names. Built-in columns are NOT NULL, so
+/// they skip NULLS LAST and can use the plain indexes.
 fn order_by_in(base: &Base, sort: Option<&Sort>) -> String {
     let Some(s) = sort else {
         return "id DESC".into();
@@ -637,28 +629,55 @@ fn order_by_in(base: &Base, sort: Option<&Sort>) -> String {
     }
 }
 
-/// Where one collection's live documents (its trashed ones, with `trashed`) are read in
-/// `copy`, by `owner` when given, and matching `filter`.
+/// Where one collection's live documents (its trashed ones, with `trashed`) are read as
+/// `read` says, and match `filter`.
 struct Scope<'a> {
     collection_id: Uuid,
-    copy: DocCopy,
-    owner: Option<Uuid>,
+    read: &'a Readable,
     filter: Option<&'a Filter>,
     trashed: bool,
 }
 
-fn push_where(qb: &mut QueryBuilder<Postgres>, s: &Scope<'_>) {
-    qb.push(" WHERE tenant_id = ").push_bind(DEFAULT_TENANT);
-    // A literal (not a bind) so the planner can match per-collection partial indexes.
-    qb.push(format!(
-        " AND collection_id = '{}' AND deleted_at IS {}NULL",
-        s.collection_id,
-        if s.trashed { "NOT " } else { "" }
-    ));
-    push_copy(qb, "", s.copy, s.owner);
+impl Scope<'_> {
+    /// Whether each document is read in its own copy (`read.otherwise`). Never in the
+    /// trash, which reads one copy.
+    fn mixed(&self) -> bool {
+        self.read.otherwise.is_some() && !self.trashed
+    }
+
+    /// What the filter and sort read: the copy read, or each document's own as `data`.
+    fn base(&self) -> Base {
+        match self.mixed() {
+            true => Base {
+                json: "data".into(),
+                columns: String::new(),
+                depth: 0,
+            },
+            false => Base::top(self.read.copy),
+        }
+    }
+}
+
+/// ` FROM … WHERE …`: the documents `s` reaches.
+fn push_from(qb: &mut QueryBuilder<Postgres>, s: &Scope<'_>) {
+    if s.mixed() {
+        qb.push(" FROM ");
+        push_source(qb, s.collection_id, s.read);
+        qb.push(" WHERE TRUE");
+    } else {
+        qb.push(" FROM documents WHERE tenant_id = ")
+            .push_bind(DEFAULT_TENANT);
+        // A literal (not a bind) so the planner can match per-collection partial indexes.
+        qb.push(format!(
+            " AND collection_id = '{}' AND deleted_at IS {}NULL",
+            s.collection_id,
+            if s.trashed { "NOT " } else { "" }
+        ));
+        push_readable(qb, "", 0, s.read);
+    }
     if let Some(f) = s.filter {
         qb.push(" AND ");
-        push_filter(qb, s.copy, f);
+        push_filter_in(qb, f, &s.base());
     }
 }
 
@@ -707,8 +726,8 @@ async fn list_from(
     }
 
     let total = if q.count {
-        let mut qb = QueryBuilder::<Postgres>::new("SELECT count(*) FROM documents");
-        push_where(&mut qb, &scope);
+        let mut qb = QueryBuilder::<Postgres>::new("SELECT count(*)");
+        push_from(&mut qb, &scope);
         Some(qb.build_query_scalar::<i64>().fetch_one(pool).await?)
     } else {
         None
@@ -738,9 +757,15 @@ fn list_select<'q>(
     q: &ListQuery<'q>,
     trash: Option<bool>,
 ) -> Result<(QueryBuilder<Postgres>, Scope<'q>, bool), DbError> {
-    let trashed = trash.is_some();
+    let scope = Scope {
+        collection_id,
+        read: q.read,
+        filter: q.filter,
+        trashed: trash.is_some(),
+    };
+    let base = scope.base();
     let (sort_expr, descending) = match q.sort {
-        Some(s) => (expr(q.copy, &s.target), s.descending),
+        Some(s) => (expr_in(&s.target, &base), s.descending),
         None => ("id".to_owned(), true),
     };
 
@@ -757,20 +782,16 @@ fn list_select<'q>(
         ));
     }
 
-    let scope = Scope {
-        collection_id,
-        copy: q.copy,
-        owner: q.owner,
-        filter: q.filter,
-        trashed,
+    // Mixed, each row's own copy comes as `data`, with that copy's `updated_at`.
+    let (updated, data) = match scope.mixed() {
+        true => ("updated_at", "data"),
+        false => (updated_at(q.read.copy), q.read.copy.as_str()),
     };
     let mut qb = QueryBuilder::<Postgres>::new(format!(
-        "{prefix}SELECT id, status, created_at, {}, {PUBLISHED_AT}, deleted_at, {} AS data \
-         FROM documents",
-        updated_at(q.copy),
-        q.copy.as_str()
+        "{prefix}SELECT id, status, created_at, {updated}, {PUBLISHED_AT}, deleted_at, \
+         {data} AS data"
     ));
-    push_where(&mut qb, &scope);
+    push_from(&mut qb, &scope);
     if let Some(cursor) = q.after {
         qb.push(" AND ");
         push_after(&mut qb, q.sort, &sort_expr, descending, cursor);
@@ -778,17 +799,17 @@ fn list_select<'q>(
     match near {
         Some((path, lng, lat)) => {
             qb.push(" ORDER BY ");
-            push_distance(&mut qb, q.copy.as_str(), path, lng, lat);
+            push_distance(&mut qb, &base.json, path, lng, lat);
             qb.push(" ASC NULLS LAST, id DESC LIMIT ");
         }
-        None if trashed && q.sort.is_none() => {
+        None if scope.trashed && q.sort.is_none() => {
             let direction = if trash == Some(true) { "ASC" } else { "DESC" };
             qb.push(format!(
                 " ORDER BY deleted_at {direction}, id {direction} LIMIT "
             ));
         }
         None => {
-            qb.push(format!(" ORDER BY {} LIMIT ", order_by(q.copy, q.sort)));
+            qb.push(format!(" ORDER BY {} LIMIT ", order_by_in(&base, q.sort)));
         }
     }
     // One extra row says whether another page follows, without a separate count.
@@ -843,7 +864,7 @@ fn push_source(qb: &mut QueryBuilder<Postgres>, collection_id: Uuid, read: &Read
         }
         let (copy, updated) = (way.copy.as_str(), updated_at(way.copy));
         qb.push(format!(
-            "SELECT id, status, created_at, {updated}, published_at, draft, \
+            "SELECT id, status, created_at, {updated}, published_at, deleted_at, draft, \
              {copy} AS data, '{copy}'::text AS copy FROM documents WHERE tenant_id = "
         ))
         .push_bind(DEFAULT_TENANT)
@@ -1281,7 +1302,7 @@ pub async fn lock_trash_in(
     id: Option<Uuid>,
 ) -> Result<Vec<Uuid>, DbError> {
     crate::documents::check_schema(&mut *conn, collection_id, schema_version).await?;
-    let mut qb = QueryBuilder::<Postgres>::new("SELECT id FROM documents");
+    let mut qb = QueryBuilder::<Postgres>::new("SELECT id");
     push_trash_where(&mut qb, collection_id, read, id);
     qb.push(" ORDER BY id FOR UPDATE");
     Ok(qb.build_query_scalar().fetch_all(conn).await?)
@@ -1296,7 +1317,7 @@ pub async fn in_trash(
     id: Uuid,
 ) -> Result<bool, DbError> {
     let mut qb = QueryBuilder::<Postgres>::new("SELECT EXISTS (");
-    qb.push("SELECT id FROM documents");
+    qb.push("SELECT id");
     push_trash_where(&mut qb, collection_id, read, Some(id));
     qb.push(")");
     Ok(qb.build_query_scalar().fetch_one(conn).await?)
@@ -1308,13 +1329,12 @@ fn push_trash_where(
     read: &Readable,
     id: Option<Uuid>,
 ) {
-    push_where(
+    push_from(
         qb,
         &Scope {
             collection_id,
-            copy: read.copy,
-            owner: read.owner,
-            filter: read.filter.as_ref(),
+            read,
+            filter: None,
             trashed: true,
         },
     );
@@ -1433,13 +1453,13 @@ mod tests {
     #[test]
     fn built_in_sorts_match_their_indexes() {
         // NOT NULL columns get no NULLS LAST, so Postgres can walk the (…, id DESC) index.
-        assert_eq!(order_by(DocCopy::Published, None), "id DESC");
+        assert_eq!(order_by_in(&Base::top(DocCopy::Published), None), "id DESC");
         let created = Sort {
             target: Target::CreatedAt,
             descending: false,
         };
         assert_eq!(
-            order_by(DocCopy::Published, Some(&created)),
+            order_by_in(&Base::top(DocCopy::Published), Some(&created)),
             "created_at ASC, id DESC"
         );
         let price = Sort {
@@ -1450,7 +1470,7 @@ mod tests {
             descending: true,
         };
         assert_eq!(
-            order_by(DocCopy::Published, Some(&price)),
+            order_by_in(&Base::top(DocCopy::Published), Some(&price)),
             "(CASE WHEN jsonb_typeof(published #> '{price}') = 'number' THEN (published #>> '{price}')::numeric END) DESC NULLS LAST, id DESC"
         );
     }

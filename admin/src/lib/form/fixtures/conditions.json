@@ -2558,7 +2558,7 @@
             "type": "upload",
             "attrs": {
               "relationTo": "media",
-              "value": "x",
+              "value": "00000000-0000-4000-8000-000000000001",
               "fields": {}
             }
           },
@@ -2566,7 +2566,7 @@
             "type": "upload",
             "attrs": {
               "relationTo": "media",
-              "value": "y",
+              "value": "00000000-0000-4000-8000-000000000002",
               "fields": {
                 "caption": "Hi"
               }
@@ -2629,7 +2629,7 @@
             "type": "upload",
             "attrs": {
               "relationTo": "media",
-              "value": "x",
+              "value": "00000000-0000-4000-8000-000000000001",
               "fields": {}
             }
           },
@@ -2637,7 +2637,7 @@
             "type": "upload",
             "attrs": {
               "relationTo": "media",
-              "value": "y",
+              "value": "00000000-0000-4000-8000-000000000002",
               "fields": {
                 "caption": "Hi"
               }

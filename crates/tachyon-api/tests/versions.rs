@@ -187,9 +187,9 @@ async fn publish_validates_and_checks_unique(pool: PgPool) {
     let publish = format!("/api/posts/{}/publish", id_of(&post));
     let res = call(&admin, "POST", &publish, None).await;
     assert_problem(&res, 422);
-    let missing = res.json["errors"].clone();
-    assert_eq!(missing[0]["path"], "author", "{}", res.json);
-    // Published, but under a read rule the Editor fails; the Admin may publish it.
+    assert_eq!(res.json["errors"][0]["path"], "author", "{}", res.json);
+    // Published, but under a read rule the Editor fails: the Editor publishes it all the
+    // same, since it was already there and isn't theirs (#329), and so may the Admin.
     ok(
         &admin,
         "POST",
@@ -210,9 +210,7 @@ async fn publish_validates_and_checks_unique(pool: PgPool) {
     .await;
     // Signed in after the change, so its schemas have it.
     let editor = app_as(&pool, "editor@example.com", "editor").await;
-    let res = call(&editor, "POST", &publish, None).await;
-    assert_problem(&res, 422);
-    assert_eq!(res.json["errors"], missing, "hidden reads as missing");
+    ok(&editor, "POST", &publish, None).await;
     let published = ok(&admin, "POST", &publish, None).await;
     assert_eq!(published["author"]["name"], "D", "{published}");
 }
