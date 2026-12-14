@@ -8,13 +8,15 @@
   // written, empty removes it, and anything else is marked, with why, until fixed. `error`: the
   // caller's own reason a value that reads isn't taken.
   let {
+    id: given,
     label,
     value,
     whole = false,
     error = "",
     onwrite,
-  }: { label: string; value: unknown; whole?: boolean; error?: string; onwrite: (n: number | undefined) => void } = $props();
-  const id = $props.id();
+  }: { id?: string; label: string; value: unknown; whole?: boolean; error?: string; onwrite: (n: number | undefined) => void } = $props();
+  const own = $props.id();
+  const id = $derived(given ?? own);
   const show = (v: unknown) => (typeof v === "number" ? String(v) : "");
   let text = $state(untrack(() => show(value)));
   // A value from elsewhere (an undo, a type change) replaces what's typed.

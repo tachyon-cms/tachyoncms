@@ -315,7 +315,7 @@
   "builder.files.fit.cover": "Fill the box, cropping",
   "builder.files.fit.contain": "Fit inside, with bars",
   "builder.files.fit.fill": "Stretch to the box",
-  "builder.files.fit.inside": "Fit inside the box",
+  "builder.files.fit.inside": "Shrink to fit inside, no bars",
   "builder.files.fit.outside": "Cover the box, no crop",
   "builder.files.position": "Crop position",
   "builder.files.position.default": "Focal point, else centre",
@@ -356,5 +356,6 @@
   "builder.files.unique": "Unique file names per",
   "builder.files.storage": "Storage",
   "builder.files.local": "Store files in local storage",
-  "builder.files.staticDir": "Folder in storage"
+  "builder.files.staticDir": "Folder in storage",
+  "builder.files.any": "Any"
 }

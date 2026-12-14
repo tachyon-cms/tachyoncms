@@ -32,10 +32,11 @@ beforeAll(() => {
 afterEach(cleanup);
 
 const entryOf = (schema: Schema): SchemaEntry => ({ id: schema.slug, schemaVersion: 3, schema, builtin: false, dataOnly: [] });
-async function open(schema: Schema, world: Schema[] = []): Promise<Draft> {
+let view: ReturnType<typeof render<typeof SettingsTab>>;
+async function open(schema: Schema, world: Schema[] = [], focusOn: string | null = null): Promise<Draft> {
   const entries = [schema, ...world.filter((w) => w.slug !== schema.slug)].map(entryOf);
   const draft = createDraft(entries[0]);
-  render(SettingsTab, { draft, world: entries });
+  view = render(SettingsTab, { draft, world: entries, focusOn });
   // The server's limits arrive.
   await new Promise((r) => setTimeout(r));
   await tick();
@@ -87,7 +88,7 @@ test("largest file can't pass the server's limit", async () => {
   const decode = files().getByRole("textbox", { name: "Decode limit (pixels)" });
   await fireEvent.input(decode, { target: { value: "200000000" } });
   expect(draft.compact().upload).toBe(true);
-  expect(files().getByText("Up to 100000000 pixels, this server's limit")).toBeTruthy();
+  expect(files().getByText("Up to 100,000,000 pixels, this server's limit")).toBeTruthy();
   await fireEvent.input(decode, { target: { value: "5000" } });
   expect(upload(draft).constructorOptions).toEqual({ limitInputPixels: 5000 });
 });
@@ -102,7 +103,7 @@ test("the three guard options are read-only when set and absent otherwise", asyn
   expect(line.textContent).toContain("allowRestrictedFileTypes");
   expect(line.textContent).toContain("modifyResponseHeaders");
   // Never a control.
-  for (const name of [/skip/i, /restricted/i, /header/i]) expect(files().queryByRole("checkbox", { name })).toBeNull();
+  for (const name of [/safe ?fetch/i, /restricted/i, /header/i]) expect(files().queryByRole("checkbox", { name })).toBeNull();
   expect(files().queryAllByRole("textbox", { name: /header/i })).toEqual([]);
   expect(draft.dirty).toBe(false);
 });
@@ -199,4 +200,178 @@ test("a full stored upload mounts clean and edits in place", async () => {
   await fireEvent.click(files().getByRole("checkbox", { name: "Bulk upload" }));
   await fireEvent.click(files().getByRole("checkbox", { name: "Bulk upload" }));
   expect(draft.dirty).toBe(false);
+});
+
+// Fix round 1.
+const box = (name: string) => files().getByRole("checkbox", { name });
+const roundtripMedia = () => (roundtrip as unknown as Schema[]).find((s) => s.slug === "media")!;
+
+test("Trim turns on in an object upload, and back on keeps the stored threshold", async () => {
+  const draft = await open(media({ bulkUpload: true }));
+  await fireEvent.click(box("Trim plain borders"));
+  expect(upload(draft).trimOptions).toEqual({});
+  expect(box("Trim plain borders")).toHaveProperty("checked", true);
+  cleanup();
+  const stored = await open(roundtripMedia(), roundtrip as unknown as Schema[]);
+  await fireEvent.click(box("Trim plain borders"));
+  expect(upload(stored).trimOptions ?? null).toBeNull();
+  await fireEvent.click(box("Trim plain borders"));
+  expect(upload(stored).trimOptions).toEqual({ threshold: 10, background: null });
+  expect(stored.dirty).toBe(false);
+});
+
+test("Any takes every type, and clears the list", async () => {
+  const draft = await open(media({ mimeTypes: ["image/*", "text/csv"] }));
+  expect(box("Any")).toHaveProperty("checked", false);
+  await fireEvent.click(box("Any"));
+  expect(draft.compact().upload).toEqual({});
+  expect(box("Any")).toHaveProperty("checked", true);
+  expect(box("Images")).toHaveProperty("checked", false);
+});
+
+test("a local storage puts local storage back on", async () => {
+  const draft = await open(media());
+  const storage = files().getByRole("combobox", { name: "Storage" });
+  await fireEvent.change(storage, { target: { value: "s3" } });
+  await fireEvent.click(box("Store files in local storage"));
+  expect(upload(draft).disableLocalStorage).toBe(true);
+  await fireEvent.change(storage, { target: { value: "default" } });
+  expect(draft.compact().upload).toBe(true);
+  expect(box("Store files in local storage")).toHaveProperty("checked", true);
+  expect(box("Store files in local storage")).toHaveProperty("disabled", true);
+});
+
+test("an image size's error marks its input, and the summary's path focuses it", async () => {
+  await open(media({ imageSizes: [{ name: "Bad Name", width: 10 }] }), [], "upload.imageSizes.0.name");
+  const name = within(files().getByRole("group", { name: "Size 1" })).getByRole("textbox", { name: "Name" });
+  expect(name.getAttribute("aria-invalid")).toBe("true");
+  expect(document.getElementById(name.getAttribute("aria-describedby")!)?.textContent).toMatch(/\S/);
+  expect(document.activeElement).toBe(name);
+});
+
+test("each upload control a server refusal names takes focus by its path", async () => {
+  const cases: [string, () => HTMLElement][] = [
+    ["upload.storage", () => files().getByRole("combobox", { name: "Storage" })],
+    ["upload.staticDir", () => files().getByRole("textbox", { name: "Folder in storage" })],
+    ["upload.pasteURL.allowList.0.hostname", () => files().getByRole("textbox", { name: "Hosts" })],
+    ["upload.mimeTypes.0", () => files().getByRole("group", { name: "Allowed types" })],
+    ["upload.imageSizes.0.width", () => within(files().getByRole("group", { name: "Size 1" })).getByRole("textbox", { name: "Width" })],
+    ["upload.imageSizes.0", () => files().getByRole("group", { name: "Size 1" })],
+  ];
+  for (const [path, el] of cases) {
+    await open(media({ pasteURL: { allowList: [{ hostname: "a.example" }] }, imageSizes: [{ name: "a", width: 1 }] }), [], path);
+    expect(document.activeElement, path).toBe(el());
+    cleanup();
+  }
+});
+
+test("the thumbnail and the held box are marked when in error", async () => {
+  await open(media({ adminThumbnail: "nope" }));
+  expect(files().getByRole("combobox", { name: "Thumbnail size" }).getAttribute("aria-invalid")).toBe("true");
+  cleanup();
+  const pages = { slug: "pages", kind: "collection", fields: [{ name: "hero", type: "upload", relationTo: "media" }] } as Schema;
+  await open(media(), [pages]);
+  await fireEvent.click(box("Hold files"));
+  expect(box("Hold files").getAttribute("aria-invalid")).toBe("true");
+});
+
+test("largest file keeps what's typed, and a small stored limit isn't 0", async () => {
+  const draft = await open(media());
+  const largest = files().getByRole("textbox", { name: "Largest file (MB)" });
+  for (const v of ["1", "1.", "1.2", "1.25"]) await fireEvent.input(largest, { target: { value: v } });
+  await tick();
+  expect(largest).toHaveProperty("value", "1.25");
+  expect(upload(draft).filesizeLimit).toBe(Math.round(1.25 * 1024 * 1024));
+  cleanup();
+  await open(media({ filesizeLimit: 1000 }));
+  expect(Number((files().getByRole("textbox", { name: "Largest file (MB)" }) as HTMLInputElement).value)).toBeGreaterThan(0);
+});
+
+test("stored false and null come back when put back", async () => {
+  const draft = await open(roundtripMedia(), roundtrip as unknown as Schema[]);
+  await fireEvent.click(box("Cache tags"));
+  expect(upload(draft).cacheTags).toBe(true);
+  await fireEvent.click(box("Cache tags"));
+  expect(draft.dirty).toBe(false);
+  const wide = within(files().getByRole("group", { name: "Size 2" }));
+  await fireEvent.click(wide.getByRole("checkbox", { name: "Don't enlarge" }));
+  await fireEvent.click(wide.getByRole("checkbox", { name: "Don't enlarge" }));
+  expect(draft.dirty).toBe(false);
+});
+
+test("every flag writes into an object upload and back", async () => {
+  const draft = await open(media({ storage: "default" }));
+  for (const [name, key, want] of [
+    ["Let writers crop images", "crop", false],
+    ["Let writers set a focal point", "focalPoint", false],
+    ["Keep image metadata", "withMetadata", true],
+    ["Writers must add a file when creating", "filesRequiredOnCreate", false],
+    ["Bulk upload", "bulkUpload", true],
+    ["Show a preview", "displayPreview", true],
+    ["Hide the file input on create", "hideFileInputOnCreate", true],
+    ["Hide “Replace file”", "hideRemoveFile", true],
+    ["Cache tags", "cacheTags", true],
+  ] as const) {
+    await fireEvent.click(box(name));
+    expect(upload(draft)[key], key).toBe(want);
+    await fireEvent.click(box(name));
+    expect(draft.dirty, key).toBe(false);
+  }
+});
+
+test("a rich text upload node pointing here keeps files on", async () => {
+  const posts = {
+    slug: "posts",
+    kind: "collection",
+    labels: { plural: "Posts", singular: "Post" },
+    fields: [{ name: "body", type: "richText", relationTo: ["media"], upload: { collections: { media: { fields: [] } } } }],
+  } as Schema;
+  const draft = await open(media(), [posts]);
+  await fireEvent.click(box("Hold files"));
+  expect(draft.compact().upload).toBe(true);
+  expect(files().getByRole("link", { name: "Posts › Body" })).toBeTruthy();
+});
+
+test("a stored storage the server doesn't list stays on offer", async () => {
+  await open(media({ storage: "old" }));
+  const storage = files().getByRole("combobox", { name: "Storage" });
+  expect(within(storage).getAllByRole("option").map((o) => o.textContent)).toEqual(["old", "default", "s3"]);
+  expect(storage).toHaveProperty("value", "old");
+});
+
+test("turning files back on brings back what was set before turning off", async () => {
+  const draft = await open(media());
+  await fireEvent.click(box("Cache tags"));
+  await fireEvent.click(box("Hold files"));
+  expect(draft.compact().upload).toBeUndefined();
+  await fireEvent.click(box("Hold files"));
+  await fireEvent.click(within(screen.getByRole("dialog", { name: "Hold files?" })).getByRole("button", { name: "Hold files" }));
+  expect(upload(draft).cacheTags).toBe(true);
+});
+
+test("unique file names offer the built-ins the server takes", async () => {
+  const draft = await open(media());
+  await fireEvent.click(within(files().getByRole("group", { name: "Unique file names per" })).getByRole("checkbox", { name: "Filename" }));
+  expect(upload(draft).filenameCompoundIndex).toEqual(["filename"]);
+});
+
+test("the refusal goes once nothing points here", async () => {
+  const pages = { slug: "pages", kind: "collection", fields: [{ name: "hero", type: "upload", relationTo: "media" }] } as Schema;
+  const draft = await open(media(), [pages]);
+  await fireEvent.click(box("Hold files"));
+  expect(box("Hold files").getAttribute("aria-describedby")).toBeTruthy();
+  await view.rerender({ draft, world: [entryOf(draft.schema)] });
+  expect(box("Hold files").getAttribute("aria-describedby")).toBeNull();
+  expect(files().queryByText(/Files stay on/)).toBeNull();
+});
+
+test("removing a size leaves the next one its own stored form", async () => {
+  const draft = await open(roundtripMedia(), roundtrip as unknown as Schema[]);
+  await fireEvent.click(files().getByRole("button", { name: "Remove size 1" }));
+  const wide = within(files().getByRole("group", { name: "Size 1" }));
+  await fireEvent.click(wide.getByRole("checkbox", { name: "Don't enlarge" }));
+  await fireEvent.click(wide.getByRole("checkbox", { name: "Don't enlarge" }));
+  const sizes = upload(draft).imageSizes as Record<string, unknown>[];
+  expect(sizes[0].name).toBe("wide");
+  expect("withoutEnlargement" in sizes[0] && sizes[0].withoutEnlargement === null).toBe(true);
 });

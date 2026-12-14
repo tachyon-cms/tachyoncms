@@ -200,6 +200,11 @@ function dataOf(s: Schema, fields: Field[]): BuiltIn[] {
   return data;
 }
 
+/** The top-level names a file name index may take (`check` in uploads.rs): stored fields and
+ * the upload built-ins, not computed, virtual or join ones. */
+export const storedNames = (s: Schema): BuiltIn[] =>
+  dataOf(s, s.fields).filter((f) => !!f.name && !f.computed && !set(f.virtual) && f.type !== "join");
+
 /** The names the server adds at the top of `s`: an upload's built-ins and the folder link. */
 export const builtInNames = (s: Schema): string[] => dataOf(s, []).map((f) => f.name ?? "");
 

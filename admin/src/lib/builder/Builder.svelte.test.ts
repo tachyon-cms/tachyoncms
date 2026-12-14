@@ -157,3 +157,18 @@ test("a type-level error is named by its Settings section and links to its contr
   const link = await screen.findByRole("link", { name: /^Permalink: Start the URL/ });
   expect(link.getAttribute("href")).toBe("#setting-url");
 });
+
+test("upload fields pointing at a type without files link to its Hold files box", async () => {
+  const media: SchemaEntry = { id: "media", schemaVersion: 1, schema: { slug: "media", fields: [] }, builtin: false, dataOnly: [] };
+  const pages: SchemaEntry = {
+    id: "pages",
+    schemaVersion: 1,
+    schema: { slug: "pages", fields: [{ name: "hero", type: "upload", relationTo: "media" }] },
+    builtin: false,
+    dataOnly: [],
+  };
+  vi.mocked(request).mockImplementation(async (_m, path) => (path === "/api/admin/collections" ? { docs: [media, pages] } : media) as never);
+  render(Builder, { slug: "media" });
+  const link = await screen.findByRole("link", { name: /^Files: Keep files on/ });
+  expect(link.getAttribute("href")).toBe("#setting-upload");
+});
