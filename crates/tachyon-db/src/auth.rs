@@ -1311,6 +1311,18 @@ pub async fn create_share_link(
             return Ok(Minted::Stale);
         }
     }
+    // The collection's row before its document, the order every write and a collection's
+    // delete take them; a collection deleted meanwhile leaves no document to share.
+    let collection = sqlx::query_scalar!(
+        r#"SELECT 1 AS "one!" FROM collections WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE"#,
+        DEFAULT_TENANT,
+        new.collection_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if collection.is_none() {
+        return Ok(Minted::Gone);
+    }
     let live = sqlx::query_scalar!(
         r#"SELECT EXISTS (SELECT 1 FROM accounts
                           WHERE tenant_id = $1 AND user_id = $2 AND role = $3)
@@ -1336,8 +1348,8 @@ pub async fn create_share_link(
     }
     let id = Uuid::now_v7();
     // shortcut: concurrent mints by one user can overrun MAX_SHARES by their concurrency; take a per-user advisory lock if that ever matters.
-    // This locks the document before its collection (the FK check), against every write's
-    // order; safe only while collections and globals can't be deleted.
+    // The collection's row is held above, so the document's lock and the insert's foreign
+    // key check below come after it, in every write's order.
     let row = sqlx::query!(
         r#"WITH doc AS (
              SELECT d.id FROM documents d
