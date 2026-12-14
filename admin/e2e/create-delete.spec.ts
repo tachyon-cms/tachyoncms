@@ -1,7 +1,10 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { APIRequestContext, Locator, Page } from "@playwright/test";
 import { expect, expectAccessible, signIn, test } from "./fixtures.ts";
+import { stored } from "./media.ts";
 
-// Creating content types in the admin (D15), against the real server. Each test picks slugs of
+// Creating and deleting content types in the admin (D15, D16), against the real server. Each test picks slugs of
 // its own, so browser projects and repeats running at once don't meet.
 
 const id = () => `${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
@@ -192,6 +195,139 @@ test.describe("creating content types", () => {
       expect(made.status(), await made.text()).toBe(201);
     } finally {
       await drop(admin, [global, block, pages]);
+    }
+  });
+});
+
+/** Makes `schema` through the API. */
+async function make(admin: APIRequestContext, schema: Record<string, unknown>) {
+  const res = await admin.post("/api/admin/collections", { data: schema });
+  expect(res.status(), await res.text()).toBe(201);
+}
+/** The objects the default storage holds for `slug`, at any depth. */
+const objects = (slug: string): string[] => {
+  try {
+    return readdirSync(join(process.env.TACHYON_E2E_UPLOADS!, slug), { recursive: true, withFileTypes: true })
+      .filter((e) => e.isFile())
+      .map((e) => e.name);
+  } catch {
+    return [];
+  }
+};
+const settings = (page: Page, slug: string) => page.goto(`/admin/content-types/edit/${slug}/?tab=settings`);
+
+test.describe("deleting content types", () => {
+  test("deleting a block in use is refused with links", async ({ page, admin }) => {
+    const [block, pages] = [`cta_${id()}`, `pages_${id()}`];
+    try {
+      await make(admin, { slug: block, kind: "block", labels: { singular: "Call to action", plural: "Calls to action" }, fields: [{ name: "heading", type: "text" }] });
+      await make(admin, {
+        slug: pages,
+        labels: { singular: "Landing page", plural: "Landing pages" },
+        admin: { hidden: true },
+        fields: [{ name: "layout", type: "blocks", label: "Layout", blocks: [{ blockRef: block }] }],
+      });
+      await signIn(page, "admin");
+      await settings(page, block);
+      const zone = page.getByRole("group", { name: "Danger zone" });
+      await expect(zone.getByText("Used in Landing pages › Layout. Remove it there first.")).toBeVisible();
+      await expect(zone.getByRole("link", { name: "Landing pages › Layout" })).toHaveAttribute("href", `/admin/content-types/edit/${pages}/?tab=fields`);
+      await expect(zone.getByRole("button", { name: "Delete this block" })).toHaveCount(0);
+      await expectAccessible(page);
+
+      // Once nothing uses it, it goes after a confirm.
+      await drop(admin, [pages]);
+      await settings(page, block);
+      await zone.getByRole("button", { name: "Delete this block" }).click();
+      const d = page.getByRole("dialog", { name: "Delete Call to action?" });
+      await expectAccessible(page);
+      await d.getByRole("button", { name: "Delete Call to action" }).click();
+      await expect(page).toHaveURL(/\/admin\/content-types\/$/);
+      await expect(page.getByText("Deleted Call to action.")).toBeVisible();
+      expect((await admin.get(`/api/admin/collections/${block}`)).status()).toBe(404);
+    } finally {
+      await drop(admin, [block, pages]);
+    }
+  });
+
+  test("a collection with documents and files is deleted after typing its name", { tag: "@cross" }, async ({ page, admin }) => {
+    const slug = `goods_${id()}`;
+    try {
+      await make(admin, {
+        slug,
+        labels: { singular: "Product", plural: "Products" },
+        versions: { drafts: true },
+        upload: { mimeTypes: ["image/*"] },
+        fields: [{ name: "title", type: "text" }],
+      });
+      const made = [];
+      for (const name of ["a.png", "b.png", "c.png"]) made.push(await stored(admin, slug, name, { title: name }));
+      const edit = await admin.patch(`/api/${slug}/${made[0].id}`, { data: { title: "A again" } });
+      expect(edit.ok(), await edit.text()).toBe(true);
+      const trashed = await admin.delete(`/api/${slug}/${made[2].id}`);
+      expect(trashed.ok(), await trashed.text()).toBe(true);
+      expect(objects(slug).length).toBeGreaterThan(0);
+
+      await signIn(page, "admin");
+      await expect(sidebar(page).locator(`a[href="/admin/collections/${slug}/"]`)).toHaveText("Products");
+      await settings(page, slug);
+      await page.getByRole("group", { name: "Danger zone" }).getByRole("button", { name: "Delete Products…" }).click();
+      const d = page.getByRole("dialog", { name: "Delete Products?" });
+      await expect(d.getByText(/^3 products \(1 in the Trash\), with \d+ old versions$/)).toBeVisible();
+      await expect(d.getByText("3 files they hold")).toBeVisible();
+      await expect(d.getByText(`Products disappears from the sidebar and the API (/api/${slug})`)).toBeVisible();
+      await expect(d.getByRole("button", { name: "Download the 2 live products as JSON" })).toBeVisible();
+      await expectAccessible(page);
+
+      const download = page.waitForEvent("download");
+      await d.getByRole("button", { name: "Download the 2 live products as JSON" }).click();
+      const file = await (await download).path();
+      expect((JSON.parse(readFileSync(file, "utf8")) as unknown[]).length).toBe(2);
+
+      const box = d.getByRole("textbox", { name: 'Type "Products" to confirm' });
+      await box.fill("Product");
+      await d.getByRole("button", { name: "Delete Products and everything in it" }).click();
+      await expect(d.getByText('Type "Products" exactly to delete it.')).toBeVisible();
+      await expect(box).toBeFocused();
+      expect((await admin.get(`/api/admin/collections/${slug}`)).status()).toBe(200);
+      await box.fill("Products");
+      await d.getByRole("button", { name: "Delete Products and everything in it" }).click();
+
+      await expect(page).toHaveURL(/\/admin\/content-types\/$/);
+      await expect(page.getByText("Deleted Products.")).toBeVisible();
+      await expect(sidebar(page).locator(`a[href="/admin/collections/${slug}/"]`)).toHaveCount(0);
+      expect((await admin.get(`/api/admin/collections/${slug}`)).status()).toBe(404);
+      await expect.poll(() => objects(slug), { timeout: 30_000 }).toEqual([]);
+    } finally {
+      await drop(admin, [slug]);
+    }
+  });
+
+  test("a collection another links to can't be deleted", async ({ page, admin }) => {
+    const [target, posts] = [`goods_${id()}`, `posts_${id()}`];
+    try {
+      await make(admin, { slug: target, labels: { singular: "Product", plural: "Products" }, admin: { hidden: true }, fields: [{ name: "title", type: "text" }] });
+      await make(admin, {
+        slug: posts,
+        labels: { singular: "Post", plural: "Posts" },
+        admin: { hidden: true },
+        fields: [{ name: "product", type: "relationship", relationTo: target, label: "Product" }],
+      });
+      await signIn(page, "admin");
+      await settings(page, target);
+      await page.getByRole("group", { name: "Danger zone" }).getByRole("button", { name: "Delete Products…" }).click();
+      const d = page.getByRole("dialog", { name: "Delete Products?" });
+      await expect(d.getByText("Posts › Product links here. Change it first.")).toBeVisible();
+      await expect(d.getByRole("link", { name: "Posts › Product" })).toHaveAttribute("href", `/admin/content-types/edit/${posts}/?tab=fields`);
+      await expect(d.getByRole("button", { name: /^Delete Products/ })).toHaveCount(0);
+      await expect(d.getByRole("textbox")).toHaveCount(0);
+      await expectAccessible(page);
+      await d.getByRole("button", { name: "Cancel" }).click();
+      await expect(d).toBeHidden();
+      await expect(page.getByRole("button", { name: "Delete Products…" })).toBeFocused();
+      expect((await admin.get(`/api/admin/collections/${target}`)).status()).toBe(200);
+    } finally {
+      await drop(admin, [target, posts]);
     }
   });
 });

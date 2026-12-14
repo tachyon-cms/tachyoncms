@@ -200,7 +200,7 @@ test("users shows only Names read-only, List screen and Fields", () => {
 
 test("a global has no permalink, link or folder settings, nor a list's columns", () => {
   open({ slug: "site", kind: "global", labels: { singular: "Site", plural: "Site" }, fields: [{ name: "name", type: "text" }] });
-  expect(screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent)).toEqual(["Names", "Editing", "List screen", "Access", "Preview"]);
+  expect(screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent)).toEqual(["Names", "Editing", "List screen", "Access", "Preview", "Danger zone"]);
   expect(screen.queryByRole("group", { name: "Columns" })).toBeNull();
   expect(screen.queryByRole("combobox", { name: "Title field" })).toBeNull();
   expect(screen.getByRole("textbox", { name: "Sidebar heading" })).toBeTruthy();
@@ -228,11 +228,29 @@ test("a shared block shows where it's used", () => {
   };
   const postsUsing: Schema = { slug: "posts", labels: { singular: "Post", plural: "Posts" }, fields: [{ name: "content", type: "richText", label: "Content", blocks: [{ blockRef: "cta" }] }] };
   open(cta, [pages, postsUsing, { slug: "notes", fields: [] }]);
-  expect(screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent)).toEqual(["Names"]);
-  const links = screen.getAllByRole("link");
+  expect(screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent)).toEqual(["Names", "Danger zone"]);
+  const links = within(screen.getByRole("group", { name: "Names" })).getAllByRole("link");
   expect(links.map((a) => a.textContent)).toEqual(["Pages › Layout", "Pages › Aside", "Pages › Extra", "Posts › Content"]);
   expect(links[0].getAttribute("href")).toBe("/admin/content-types/edit/pages/?tab=fields");
   expect(screen.getByText("Used in:")).toBeTruthy();
+  // In use, it can't be deleted: the Danger zone says where to take it out instead.
+  const danger = screen.getByRole("group", { name: "Danger zone" });
+  expect(danger.querySelector("p")?.textContent?.trim()).toBe("Used in Pages › Layout, Pages › Aside, Pages › Extra, Posts › Content. Remove it there first.");
+  expect(within(danger).queryByRole("button")).toBeNull();
+});
+
+test("an unused shared block offers its delete; users, folders and a new type don't", () => {
+  open({ slug: "cta", kind: "block", labels: { singular: "Call to action", plural: "Calls to action" }, fields: [] });
+  expect(within(screen.getByRole("group", { name: "Danger zone" })).getByRole("button", { name: "Delete this block" })).toBeTruthy();
+  cleanup();
+  open(users);
+  expect(screen.queryByRole("group", { name: "Danger zone" })).toBeNull();
+  cleanup();
+  open({ slug: "folders", labels: { singular: "Folder", plural: "Folders" }, fields: [] });
+  expect(screen.queryByRole("group", { name: "Danger zone" })).toBeNull();
+  cleanup();
+  render(SettingsTab, { draft: createDraft(null, posts()), world: [] });
+  expect(screen.queryByRole("group", { name: "Danger zone" })).toBeNull();
 });
 
 test("access and preview URLs ride along untouched", async () => {

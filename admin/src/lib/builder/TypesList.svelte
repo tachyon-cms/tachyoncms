@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { goto } from "$app/navigation";
+  import { page } from "$app/state";
   import { SvelteSet } from "svelte/reactivity";
   import { request } from "#lib/api/client.ts";
   import { follow } from "#lib/api/jobs.ts";
@@ -29,6 +31,17 @@
   // Each load's number; an answer to an older one is dropped.
   let run = 0;
   let failed = $state<Problem | null>(null);
+  // A content type deleted on its way here (D16): read once, then taken off the history entry,
+  // so Back to it later doesn't say it again.
+  let deleted = $state("");
+  $effect(() => {
+    const said = page.state.deleted;
+    if (!said) return;
+    deleted = said;
+    // Same address, so `resolve` has nothing to add.
+    // eslint-disable-next-line svelte/no-navigation-without-resolve
+    void goto(page.url.href, { shallow: true, replace: true, state: {} });
+  });
   let open = $state(false);
   let menu = $state<HTMLElement>();
   let toggle = $state<HTMLButtonElement>();
@@ -114,6 +127,7 @@
     </div>
   </div>
 
+  {#if deleted}<Banner tone="info" text={deleted} />{/if}
   {#if failed}
     <Banner text={failed.text} requestId={failed.requestId} />
   {:else}

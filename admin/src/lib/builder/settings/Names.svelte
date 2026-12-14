@@ -2,10 +2,11 @@
   import "#lib/builder/text.ts";
   import { t } from "#lib/i18n/t.ts";
   import { builderHref } from "#lib/nav.ts";
-  import { fieldLabel, humanise, labelOf } from "#lib/schema/labels.ts";
-  import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
+  import { humanise } from "#lib/schema/labels.ts";
+  import type { SchemaEntry } from "#lib/session.svelte.ts";
   import type { Draft } from "../draft.svelte.ts";
   import { slugProblem } from "../save.ts";
+  import { blockUses } from "../types-list.ts";
 
   type Labels = { singular?: string; plural?: string };
 
@@ -27,32 +28,7 @@
     draft.set(s, "labels", next.singular || next.plural ? next : undefined);
   }
 
-  /** Each blocks or rich text field under `fields` offering `slug`, with its data path, once. */
-  function places(fields: Field[], slug: string, prefix = ""): [string, Field][] {
-    return fields.flatMap((f): [string, Field][] => {
-      const path = f.name ? `${prefix}${f.name}` : prefix.replace(/\.$/, "");
-      const at = f.name ? `${path}.` : prefix;
-      const blocks = (Array.isArray(f.blocks) ? f.blocks : []) as { blockRef?: string; fields?: Field[] }[];
-      return [
-        ...(blocks.some((b) => b.blockRef === slug) ? [[path, f] as [string, Field]] : []),
-        ...places(f.fields ?? [], slug, at),
-        ...(f.tabs ?? []).flatMap((tab) => places(tab.fields ?? [], slug, tab.name ? `${prefix}${tab.name}.` : prefix)),
-        ...blocks.flatMap((b) => places(b.fields ?? [], slug, at)),
-      ];
-    });
-  }
-  const usedIn = $derived(
-    s.kind === "block"
-      ? world
-          .filter((e) => e.schema.slug !== s.slug)
-          .flatMap((e) => {
-            const type = labelOf(e.schema);
-            const name = e.schema.kind === "global" || e.schema.kind === "block" ? type.singular : type.plural;
-            return places(e.schema.fields, s.slug).map(([path, f]) => ({ key: `${e.schema.slug}:${path}`, slug: e.schema.slug, name, field: fieldLabel(f) }));
-          })
-          .filter((u, i, all) => all.findIndex((x) => x.key === u.key) === i)
-      : [],
-  );
+  const usedIn = $derived(s.kind === "block" ? blockUses(world, s.slug) : []);
 </script>
 
 <div class="sentence">
