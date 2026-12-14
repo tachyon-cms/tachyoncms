@@ -1,8 +1,9 @@
 import type { APIRequestContext, Page } from "@playwright/test";
 import { expect, signIn, test } from "./fixtures.ts";
 
-// Render budgets (spec, Performance budgets): an edit screen with 50 fields under 200 ms and a
-// list of 100 rows under 100 ms, failing only above twice that, so a busy CI runner doesn't
+// Render budgets (spec, Performance budgets): an edit screen with 50 fields under 200 ms, a
+// list of 100 rows under 100 ms, the builder with 100 fields under 200 ms and its editor view
+// after a keystroke under 50 ms, failing only above twice that, so a busy CI runner doesn't
 // flap it. Chromium only: the targets are set on CI's Chromium, and the other engines' timings
 // under the same load would say nothing about them.
 test.skip(({ browserName }) => browserName !== "chromium", "render budgets are measured on Chromium");
@@ -96,4 +97,54 @@ test("a list of 100 rows mounts in under 200 ms", async ({ page, admin }) => {
   const ms = await medianRender(page, `/admin/collections/${slug}/`, "tbody tr", 100);
   console.log(`100-row list: ${ms.toFixed(1)} ms (median of ${RUNS})`);
   expect(ms).toBeLessThan(200);
+});
+
+/** A collection of 100 fields of five kinds, each with a label. */
+const hundred = () => {
+  const kinds = [{ type: "text" }, { type: "textarea" }, { type: "number" }, { type: "checkbox" }, { type: "select", options: ["one", "two"] }];
+  return Array.from({ length: 100 }, (_, i) => ({ name: `field${i + 1}`, label: `Field ${i + 1}`, ...kinds[i % kinds.length] }));
+};
+const VIEW = 'section[aria-label^="Editor view"]';
+
+test("the builder with 100 fields opens under 200 ms", async ({ page, admin }) => {
+  const slug = await collection(admin, { admin: { hidden: true }, fields: hundred() });
+  await signIn(page, "admin");
+  // Open means the list and the editor view, its 100 controls drawn.
+  const ms = await medianRender(page, `/admin/content-types/edit/${slug}/?tab=fields`, `${VIEW} :is(input, textarea, select)[id]`, 100);
+  console.log(`100-field builder: ${ms.toFixed(1)} ms (median of ${RUNS})`);
+  expect(ms).toBeLessThan(400);
+});
+
+test("a keystroke in a field's settings updates the editor view under 50 ms", async ({ page, admin }) => {
+  const slug = await collection(admin, { admin: { hidden: true }, fields: hundred() });
+  await signIn(page, "admin");
+  await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+  await expect(page.locator(`${VIEW} :is(input, textarea, select)[id]`)).toHaveCount(100);
+  await page.getByRole("button", { name: /^Field 1, / }).click();
+  await page.locator("li.row", { has: page.getByRole("button", { name: /^Field 1, / }) }).getByRole("textbox", { name: "Label", exact: true }).focus();
+  const times: number[] = [];
+  for (let i = 1; i <= RUNS; i++)
+    times.push(
+      await page.evaluate(
+        async ([view, i]) => {
+          const input = document.activeElement as HTMLInputElement;
+          const want = `Field 1${"x".repeat(i)}`;
+          const start = performance.now();
+          input.value += "x";
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          await new Promise<void>((done) => {
+            const look = () =>
+              [...document.querySelectorAll(`${view} label`)].some((l) => l.textContent?.startsWith(want)) ? requestAnimationFrame(() => done()) : requestAnimationFrame(look);
+            look();
+          });
+          // The view waits 150 ms after typing stops (D10); the budget is what follows.
+          return performance.now() - start - 150;
+        },
+        [VIEW, i] as const,
+      ),
+    );
+  times.sort((a, b) => a - b);
+  const ms = times[Math.floor(RUNS / 2)];
+  console.log(`editor view after a keystroke: ${ms.toFixed(1)} ms past the pause (median of ${RUNS})`);
+  expect(ms).toBeLessThan(100);
 });

@@ -1395,6 +1395,7 @@ async fn rules_and_the_roles_they_name_stay_in_step(pool: PgPool) {
         &schema("posts", "ghost"),
         &Default::default(),
         false,
+        None,
     )
     .await;
     // The change rechecks every rule under the lock, roles included.
@@ -1415,6 +1416,7 @@ async fn rules_and_the_roles_they_name_stay_in_step(pool: PgPool) {
         &schema("posts", "editor"),
         &Default::default(),
         false,
+        None,
     )
     .await
     .unwrap();
@@ -1907,4 +1909,88 @@ async fn another_tenants_links_are_out_of_reach(pool: PgPool) {
     share_row(&pool, ada, None, x, c, "adax", "1 hour").await;
     assert_eq!(auth::revoke_shares(&pool, &by_ada).await.unwrap(), 1);
     assert_eq!(prefixes(&pool).await, ["tenant2x"]);
+}
+
+/// A collection's delete locks its row, then its documents. A share mint takes the row
+/// first too, before the document, so the two can't each hold what the other waits for.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_share_mint_waits_for_a_collection_being_deleted_before_its_document(pool: PgPool) {
+    let ada = account(&pool, "ada@example.com", "editor").await;
+    let s = auth::create_session(&pool, ada, "hash", b"token", &limits(), None, None)
+        .await
+        .unwrap();
+    let schema =
+        serde_json::from_value(serde_json::json!({"slug": "posts", "fields": []})).unwrap();
+    let posts = tachyon_db::collections::create(&pool, &schema)
+        .await
+        .unwrap();
+    let doc = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+         VALUES ($1, '00000000-0000-0000-0000-000000000001', $2, 'published', '{}')",
+    )
+    .bind(doc)
+    .bind(posts.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut delete = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM collections WHERE id = $1 FOR UPDATE")
+        .bind(posts.id)
+        .execute(&mut *delete)
+        .await
+        .unwrap();
+    let minting = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            auth::create_share_link(
+                &pool,
+                &NewShare {
+                    user_id: ada,
+                    role: "editor",
+                    via: ShareVia::Session(s),
+                    collection_id: posts.id,
+                    document_id: doc,
+                    prefix: "wait0001",
+                    token_hash: b"h",
+                    expires_in: Duration::from_secs(900),
+                    note: None,
+                },
+                &limits(),
+            )
+            .await
+        }
+    });
+    let mut seen = false;
+    for _ in 0..200 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+             WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple')
+               AND a.datname = current_database()",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked > 0 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen, "the mint never waited for the collection");
+    // The delete goes on to its documents: the mint holds none while it waits.
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(doc)
+        .execute(&mut *other)
+        .await
+        .expect("the mint holds the document while it waits for its collection");
+    other.rollback().await.unwrap();
+    sqlx::query("DELETE FROM collections WHERE id = $1")
+        .bind(posts.id)
+        .execute(&mut *delete)
+        .await
+        .unwrap();
+    delete.commit().await.unwrap();
+    assert!(matches!(minting.await.unwrap(), Ok(Minted::Gone)));
 }

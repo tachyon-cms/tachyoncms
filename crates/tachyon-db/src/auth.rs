@@ -50,7 +50,8 @@ pub fn check_users_schema(schema: &CollectionSchema) -> Result<(), tachyon_core:
         return Err(SchemaError::InvalidField {
             field: f.name.clone(),
             message: "users keep email, role and password in their account, so a field can't use that name".into(),
-        });
+        }
+        .at(schema.field_path(&f.name).unwrap_or_default()));
     }
     let named = schema.data().iter().any(|f| {
         f.name == "name"
@@ -67,7 +68,8 @@ pub fn check_users_schema(schema: &CollectionSchema) -> Result<(), tachyon_core:
         return Err(SchemaError::InvalidField {
             field: "name".into(),
             message: "users need a text field called name, which setup and sign-in fill".into(),
-        });
+        }
+        .at("fields"));
     }
     Ok(())
 }
@@ -1309,6 +1311,18 @@ pub async fn create_share_link(
             return Ok(Minted::Stale);
         }
     }
+    // The collection's row before its document, the order every write and a collection's
+    // delete take them; a collection deleted meanwhile leaves no document to share.
+    let collection = sqlx::query_scalar!(
+        r#"SELECT 1 AS "one!" FROM collections WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE"#,
+        DEFAULT_TENANT,
+        new.collection_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if collection.is_none() {
+        return Ok(Minted::Gone);
+    }
     let live = sqlx::query_scalar!(
         r#"SELECT EXISTS (SELECT 1 FROM accounts
                           WHERE tenant_id = $1 AND user_id = $2 AND role = $3)
@@ -1334,8 +1348,8 @@ pub async fn create_share_link(
     }
     let id = Uuid::now_v7();
     // shortcut: concurrent mints by one user can overrun MAX_SHARES by their concurrency; take a per-user advisory lock if that ever matters.
-    // This locks the document before its collection (the FK check), against every write's
-    // order; safe only while collections and globals can't be deleted.
+    // The collection's row is held above, so the document's lock and the insert's foreign
+    // key check below come after it, in every write's order.
     let row = sqlx::query!(
         r#"WITH doc AS (
              SELECT d.id FROM documents d
@@ -1823,5 +1837,28 @@ mod tests {
                 .to_string(),
             "versions: accounts change through their own routes, so users can't have versions or drafts"
         );
+    }
+
+    #[test]
+    fn users_schema_errors_are_located() {
+        let users = |fields: Value| -> CollectionSchema {
+            serde_json::from_value(json!({"slug": "users", "fields": fields})).unwrap()
+        };
+        let e = check_users_schema(&users(json!([
+            {"name": "name", "type": "text"},
+            {"type": "row", "fields": [{"name": "role", "type": "text"}]}
+        ])))
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "field `role`: users keep email, role and password in their account, so a field can't use that name"
+        );
+        assert_eq!(e.path(), Some("fields.1.fields.0"));
+        let e = check_users_schema(&users(json!([]))).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "field `name`: users need a text field called name, which setup and sign-in fill"
+        );
+        assert_eq!(e.path(), Some("fields"));
     }
 }

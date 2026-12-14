@@ -33,7 +33,7 @@ test("each entry is posted on its own, in order", async () => {
 
 test("a 409 is skipped and reported; another error stops", async () => {
   fetchMock
-    .mockResolvedValueOnce(answer(409, { title: "Conflict", detail: "collection `a` already exists" }))
+    .mockResolvedValueOnce(answer(409, { title: "Conflict", code: "taken", detail: "collection `a` already exists" }))
     .mockResolvedValueOnce(answer(422, { title: "Invalid", errors: [{ path: "fields.0", message: "bad" }] }))
     .mockResolvedValueOnce(answer(201, {}));
   const seen: string[] = [];
@@ -49,7 +49,7 @@ test("a 409 is skipped and reported; another error stops", async () => {
 
 test("a second apply skips every entry", async () => {
   fetchMock.mockImplementation(async (_url, init) =>
-    answer(409, { title: "Conflict", detail: `collection \`${JSON.parse(String(init?.body)).slug}\` already exists` }),
+    answer(409, { title: "Conflict", code: "taken", detail: `collection \`${JSON.parse(String(init?.body)).slug}\` already exists` }),
   );
   expect(await applyStarter(entries)).toEqual({ made: [], skipped: ["a", "b", "c"] });
 });
@@ -146,4 +146,24 @@ test("an abort while waiting on a queued create stops the polling", async () => 
   // One poll, then nothing: no more checks and no next entry.
   expect(fetchMock).toHaveBeenCalledTimes(2);
   expect(seen).toEqual(["a:working"]);
+});
+
+test("a 409 with code taken skips the entry", async () => {
+  fetchMock.mockResolvedValueOnce(answer(409, { title: "Conflict", code: "taken", detail: "collection `posts` already exists" }));
+  expect(await applyStarter([{ slug: "posts", fields: [] }])).toEqual({ made: [], skipped: ["posts"] });
+});
+
+test("a 409 that isn't taken stops there", async () => {
+  fetchMock.mockResolvedValueOnce(answer(409, { title: "Conflict", detail: "collection `posts` already exists" }));
+  const result = await applyStarter([{ slug: "posts", fields: [] }]);
+  expect(result.skipped).toEqual([]);
+  expect(result.failed).toBe("posts");
+});
+
+test("a queued create whose job fails as taken is skipped", async () => {
+  fetchMock
+    .mockResolvedValueOnce(answer(202, { job: { id: "j1", state: "queued" } }))
+    .mockResolvedValueOnce(job("failed", { status: 409, problem: { title: "Conflict", status: 409, code: "taken", detail: "collection `posts` already exists" } }));
+  const result = await applyStarter([{ slug: "posts", fields: [] }], undefined, { pollMs: 0 });
+  expect(result).toEqual({ made: [], skipped: ["posts"] });
 });

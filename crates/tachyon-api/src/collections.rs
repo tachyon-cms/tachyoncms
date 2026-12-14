@@ -2,13 +2,15 @@
 //! them whole. Anyone else signed in, or a key without the admin scope, reads each schema
 //! as they can read its documents (see `shown`).
 //!
-//! A change or preview too big to finish inside its request (over `INLINE_ROWS`) runs on a
+//! A change or preview too big to finish inside its request (over `[jobs] schema_inline_rows`) runs on a
 //! job worker instead: the route answers 202 with the job, which `GET /api/admin/jobs/{id}`
 //! reports on until it holds what the route would have answered.
 
+use std::collections::HashMap;
+
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection};
-use axum::extract::{Path, State};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,7 @@ use tachyon_core::{
     check_status_referrers, check_upload_referrers, explain_parse_error,
 };
 use tachyon_db::DbError;
-use tachyon_db::collections::{self, Collection};
+use tachyon_db::collections::{self, Collection, DeleteError};
 use tachyon_db::indexes::reconcile_indexes;
 use tachyon_db::jobs::{self, Job, NewJob};
 use tachyon_db::schema_change::{self, ChangeError, Prebuilt, Save};
@@ -38,8 +40,8 @@ use crate::{ApiError, AppState, UploadLimits};
 use tachyon_media::storage::check_prefix;
 
 /// The most rows (documents, trashed ones included, and their versions) a schema change or
-/// preview scans inside its request; a bigger one runs on a job worker.
-// shortcut: a constant, not a setting; make it one under `[jobs]` if anyone asks.
+/// preview scans inside its request; a bigger one runs on a job worker. The default for
+/// `[jobs] schema_inline_rows`.
 pub(crate) const INLINE_ROWS: i64 = 2_000;
 
 /// The jobs a change and a preview too big for their request become.
@@ -47,6 +49,8 @@ pub(crate) const SCHEMA_CHANGE: &str = "schema_change";
 pub(crate) const SCHEMA_PREVIEW: &str = "schema_preview";
 /// A new collection whose indexes take too long to build inside its request.
 pub(crate) const SCHEMA_CREATE: &str = "schema_create";
+/// A collection or global whose delete scans too many rows for its request.
+pub(crate) const SCHEMA_DELETE: &str = "schema_delete";
 
 /// A schema as the routes answer it, beside what's worked out on read and never stored or
 /// taken back: `builtin`, for the system's own collections, and `dataOnly`, the fields only
@@ -65,17 +69,49 @@ fn entry_json(c: &Collection, data_only: &[Field]) -> Value {
     })
 }
 
+/// Answers `e` at its place in the schema sent (`fields.1.fields.0.maxLength`), or at no
+/// path when it's about another schema or has no place.
 fn schema_error(e: SchemaError) -> ApiError {
-    if let SchemaError::Referenced(m) = e {
-        return ApiError::Conflict(m);
+    let (place, e) = match e {
+        SchemaError::Located { path, source } => (Some(path), source.into_unlocated()),
+        e => (None, e),
+    };
+    match e {
+        SchemaError::Referenced(m) => return ApiError::Conflict(m).coded("referenced"),
+        // About the owner's own `folders`, which no schema refers to.
+        SchemaError::FoldersTaken(m) => return ApiError::Conflict(m),
+        _ => {}
     }
-    ApiError::Validation(vec![match e {
-        SchemaError::At { path, message } => FieldError { path, message },
+    let breaks = matches!(e, SchemaError::Breaks(_));
+    let refused = ApiError::Validation(vec![match e {
+        SchemaError::At { path, message } => FieldError {
+            path: place.unwrap_or(path),
+            message,
+        },
+        // Its message starts with the option's path (`url: ...`); a prefix with a space is
+        // a sentence, not a path.
+        // shortcut: assumes no author-typed key sits in the prefix; locate an error at its
+        // source (as header names are) when one does.
+        SchemaError::InvalidOption(message) => FieldError {
+            path: place.unwrap_or_else(|| {
+                message
+                    .split_once(": ")
+                    .map(|(p, _)| p)
+                    .filter(|p| !p.contains(' '))
+                    .unwrap_or_default()
+                    .to_owned()
+            }),
+            message,
+        },
         e => FieldError {
-            path: String::new(),
+            path: place.unwrap_or_default(),
             message: e.to_string(),
         },
-    }])
+    }]);
+    match breaks {
+        true => refused.coded("referenced"),
+        false => refused,
+    }
 }
 
 /// Parses a schema, refusing unknown keys. Check it with `saved`, once its shared blocks are
@@ -282,6 +318,24 @@ fn shown(
     Ok(Some(out))
 }
 
+/// `entry` with its schema's pending job, if it has one, so the builder can hold the schema
+/// read-only until the job ends. Only Schemas holders get it: the job is an Admin's change.
+fn with_pending(
+    mut entry: Value,
+    slug: &str,
+    pending: &HashMap<String, jobs::PendingSchemaJob>,
+) -> Value {
+    if let Some(s) = pending.get(slug) {
+        entry["pendingJob"] = json!({
+            "id": s.id,
+            "kind": s.kind,
+            "state": s.state,
+            "runAt": s.run_at.format(&Rfc3339).ok(),
+        });
+    }
+    entry
+}
+
 /// `to_json` for a schema `shown` gave.
 fn shown_json((c, data_only): &Shown) -> Value {
     let mut v = entry_json(c, data_only);
@@ -298,10 +352,35 @@ pub async fn list(
 ) -> Result<Json<Value>, ApiError> {
     let all = collections::list(&state.pool).await?;
     let docs: Vec<Value> = match shown(&principal, &access, &all)? {
-        None => all.iter().map(to_json).collect(),
+        None => {
+            let pending = jobs::pending_schema_jobs(&state.pool).await?;
+            all.iter()
+                .map(|c| with_pending(to_json(c), &c.schema.slug, &pending))
+                .collect()
+        }
         Some(shown) => shown.iter().map(shown_json).collect(),
     };
     Ok(Json(json!({ "docs": docs })))
+}
+
+/// The storage names and upload limits the builder offers, for callers who change schemas.
+/// Names and limits only: nothing of a storage's adapter, keys or URLs.
+pub async fn upload_limits(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&principal, Action::Schemas, "")?;
+    let limits = state.media.limits();
+    let storages: Vec<Value> = limits
+        .storages
+        .iter()
+        .map(|(name, local)| json!({ "name": name, "local": local }))
+        .collect();
+    Ok(Json(json!({
+        "storages": storages,
+        "maxFileSize": state.media.max_file_size,
+        "maxPixels": limits.max_pixels,
+    })))
 }
 
 pub async fn create(
@@ -318,6 +397,7 @@ pub async fn create(
         schema: body,
         renames: Renames::new(),
         confirm: false,
+        schema_version: None,
     };
     let queued = queue(
         &state,
@@ -360,7 +440,10 @@ async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(),
     // decides under its lock.
     match collections::get_by_slug(&state.pool, &schema.slug).await {
         Ok(c) if c.is_folders() => {}
-        Ok(_) => return Err(DbError::Conflict(format!("collection `{}`", schema.slug)).into()),
+        Ok(_) => {
+            let taken = DbError::Conflict(format!("collection `{}`", schema.slug));
+            return Err(ApiError::from(taken).coded("taken"));
+        }
         Err(DbError::NotFound) => {}
         Err(e) => return Err(e.into()),
     }
@@ -371,9 +454,12 @@ async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(),
                 .iter()
                 .any(|c| c.slug == target && c.kind == CollectionKind::Collection);
         if !ok {
-            return Err(schema_error(SchemaError::InvalidChange(format!(
-                "relationTo `{target}` doesn't match an existing collection"
-            ))));
+            return Err(schema_error(
+                SchemaError::InvalidChange(format!(
+                    "relationTo `{target}` doesn't match an existing collection"
+                ))
+                .at(world[0].relation_target_path(target).unwrap_or_default()),
+            ));
         }
     }
     check_virtuals(&world)?;
@@ -396,7 +482,10 @@ pub async fn get_one(
             .cloned()
     };
     Ok(Json(match shown(&principal, &access, &all)? {
-        None => to_json(&found(&all)?),
+        None => {
+            let pending = jobs::pending_schema_jobs(&state.pool).await?;
+            with_pending(to_json(&found(&all)?), &slug, &pending)
+        }
         Some(shown) => {
             let entry = shown.into_iter().find(|(c, _)| c.schema.slug == slug);
             shown_json(&entry.ok_or(ApiError::NotFound)?)
@@ -404,17 +493,163 @@ pub async fn get_one(
     }))
 }
 
-/// Deletes a shared block that no schema names. Collections and globals can't be deleted yet.
+#[derive(Deserialize, Serialize)]
+pub struct DeleteParams {
+    /// The version the caller last read; a delete of one that's moved on is refused.
+    #[serde(
+        default,
+        rename = "schemaVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    schema_version: Option<i32>,
+    /// Goes ahead though the collection or global holds documents, versions or files.
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// Deletes a shared block that no schema names, or a collection or global no other schema
+/// depends on, with everything it holds (see `collections::delete_collection`). One too big
+/// for its request is checked, then queued as a `schema_delete` job.
 pub async fn delete(
     State(state): State<AppState>,
     principal: Principal,
     path: Result<Path<String>, PathRejection>,
-) -> Result<StatusCode, ApiError> {
+    query: Result<Query<DeleteParams>, QueryRejection>,
+) -> Result<Response, ApiError> {
     authorize(&principal, Action::Schemas, "")?;
     let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
-    collections::delete_block(&state.pool, &slug).await?;
+    let Query(params) = query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    let c = collections::get_by_slug(&state.pool, &slug).await?;
+    if c.schema.kind == CollectionKind::Block {
+        collections::delete_block(&state.pool, &slug, params.schema_version).await?;
+        state.schemas.reload(&state.pool).await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    // Each file is an object to queue for deletion, so files count toward the job too.
+    let inline = schema_change::inline(&state.pool, &slug, None, state.inline_rows).await?
+        && collections::delete_counts(&state.pool, &slug).await?.files <= state.inline_rows;
+    if !inline {
+        collections::check_delete(&state.pool, &slug, params.schema_version, params.confirm)
+            .await
+            .map_err(|e| delete_error(&slug, e))?;
+    }
+    if let Some(queued) = queue(&state, &principal, SCHEMA_DELETE, &slug, &params, inline).await? {
+        return Ok(queued);
+    }
+    let room = state.schemas.write().await?;
+    let (pool, at) = (state.pool.clone(), slug.clone());
+    in_room(room, async move {
+        collections::delete_collection(&pool, &at, params.schema_version, params.confirm)
+            .await
+            .map_err(|e| delete_error(&at, e))
+    })
+    .await?;
+    tidy_after_delete(&state, &slug).await;
     state.schemas.reload(&state.pool).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Drops the indexes a deleted collection had; logged, as startup drops them again.
+async fn tidy_after_delete(state: &AppState, slug: &str) {
+    if let Err(error) = tachyon_db::indexes::drop_orphans(&state.pool).await {
+        tracing::warn!(%error, collection = slug, "couldn't drop a deleted collection's indexes; startup will retry");
+    }
+}
+
+/// What a refused delete of `slug` answers.
+fn delete_error(slug: &str, e: DeleteError) -> ApiError {
+    match e {
+        DeleteError::Referenced(referrers) => {
+            let why: Vec<String> = referrers
+                .iter()
+                .map(|r| match (&r.path, &r.message) {
+                    (p, _) if !p.is_empty() => format!("{}.{p} links here", r.slug),
+                    (_, Some(m)) if r.broken => format!("{} is already broken: {m}", r.slug),
+                    (_, _) if r.broken => format!("{} is already broken", r.slug),
+                    _ => match &r.place {
+                        Some(place) => format!("{} links here through {place}", r.slug),
+                        None => format!("{} links here", r.slug),
+                    },
+                })
+                .collect();
+            ApiError::Coded {
+                code: "referenced",
+                extra: Some(("referrers", json!(referrers))),
+                inner: Box::new(ApiError::Conflict(format!(
+                    "{slug} can't be deleted while other schemas depend on it: {}. Change those first.",
+                    why.join("; ")
+                ))),
+            }
+        }
+        DeleteError::NeedsConfirmation {
+            counts,
+            widened,
+            widened_in_trash,
+        } => {
+            let n = |n: i64, one: &str, many: &str| match n {
+                1 => format!("1 {one}"),
+                n => format!("{n} {many}"),
+            };
+            let folders = match widened.len() as i64 {
+                0 => String::new(),
+                k => format!(
+                    ", and {} then hold any collection",
+                    n(k, "folder will", "folders will")
+                ),
+            };
+            let detail = format!(
+                "Deleting {slug} removes {}, {} and {}{folders}. Send it again with confirm=true to go ahead.",
+                n(counts.documents + counts.trashed, "document", "documents"),
+                n(counts.versions, "version", "versions"),
+                n(counts.files, "file", "files"),
+            );
+            let mut preview = json!(counts);
+            preview["referrers"] = json!([]);
+            preview["foldersWidened"] = json!(widened);
+            preview["foldersWidenedInTrash"] = json!(widened_in_trash);
+            ApiError::Coded {
+                code: "confirm",
+                extra: Some(("preview", preview)),
+                inner: Box::new(ApiError::Conflict(detail)),
+            }
+        }
+        DeleteError::Stale(label) => DbError::Stale { label }.into(),
+        DeleteError::Builtin => {
+            ApiError::Conflict(format!("{slug} is built in and can't be deleted."))
+        }
+        DeleteError::Db(e) => e.into(),
+    }
+}
+
+/// What deleting the collection or global `slug` would remove, and every schema that still
+/// depends on it (see `tachyon_core::referrers`). A shared block's delete has no preview.
+pub async fn delete_preview(
+    State(state): State<AppState>,
+    principal: Principal,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&principal, Action::Schemas, "")?;
+    let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
+    let c = collections::get_by_slug(&state.pool, &slug).await?;
+    if c.schema.kind == CollectionKind::Block {
+        return Err(ApiError::NotFound);
+    }
+    if c.is_folders() || slug == tachyon_db::auth::USERS {
+        return Err(ApiError::Conflict(format!(
+            "{slug} is built in and can't be deleted."
+        )));
+    }
+    let counts = collections::delete_counts(&state.pool, &slug).await?;
+    let mut conn = state.pool.acquire().await.map_err(DbError::from)?;
+    let referrers = collections::referrers_in(&mut conn, &slug).await?;
+    let widened = tachyon_db::folders::widened_by(&mut conn, &slug, false).await?;
+    // Apart, and needing no confirm: restoring one is when it would hold anything.
+    let in_trash = tachyon_db::folders::widened_by(&mut conn, &slug, true).await?;
+    let mut out = json!(counts);
+    out["referrers"] = json!(referrers);
+    out["foldersWidened"] = json!(widened);
+    out["foldersWidenedInTrash"] = json!(in_trash);
+    Ok(Json(out))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -425,6 +660,14 @@ struct ChangeRequest {
     renames: Renames,
     #[serde(default)]
     confirm: bool,
+    /// The version the caller last read; a change to one that's moved on is refused. Left
+    /// out of a job's payload when absent, so a worker from before it can still read one.
+    #[serde(
+        default,
+        rename = "schemaVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    schema_version: Option<i32>,
 }
 
 /// A schema in `world` (see `Schemas::with_saved`) by slug.
@@ -453,7 +696,7 @@ fn check_dependents(world: &[CollectionSchema]) -> Result<(), ApiError> {
             .and_then(|()| other.check_join_targets(&lookup))
             .and_then(|()| other.check_link_targets(&lookup))
             .map_err(|e| {
-                schema_error(SchemaError::InvalidChange(format!(
+                schema_error(SchemaError::Breaks(format!(
                     "this change would break {}: {e}",
                     other.slug
                 )))
@@ -479,7 +722,7 @@ async fn check_rules(state: &AppState, world: &[CollectionSchema]) -> Result<(),
     access::check_rules(&world[0], &users, &roles, &lookup).map_err(schema_error)?;
     for other in &world[1..] {
         access::check_rules(other, &users, &roles, &lookup).map_err(|e| {
-            schema_error(SchemaError::InvalidChange(format!(
+            schema_error(SchemaError::Breaks(format!(
                 "this change would break {}: {e}",
                 other.slug
             )))
@@ -507,6 +750,24 @@ fn changed_schema(req: &ChangeRequest) -> Result<CollectionSchema, ApiError> {
     Ok(schema)
 }
 
+/// Refuses a change sent against a version that's no longer stored, before any other check
+/// and before it can be queued. The change checks again under its lock, which is what
+/// counts; this only answers early, from the database rather than the cache.
+async fn check_version(state: &AppState, slug: &str, version: Option<i32>) -> Result<(), ApiError> {
+    let Some(version) = version else {
+        return Ok(());
+    };
+    match collections::get_by_slug(&state.pool, slug).await {
+        Ok(c) if c.schema_version != version => Err(DbError::Stale {
+            label: schema_change::label_of(&c.schema),
+        }
+        .into()),
+        // A missing schema is the change's to report.
+        Ok(_) | Err(DbError::NotFound) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn change_error(e: ChangeError) -> ApiError {
     match e {
         ChangeError::NotFound => ApiError::NotFound,
@@ -519,12 +780,13 @@ fn change_error(e: ChangeError) -> ApiError {
                     message: "has duplicate values; make them unique first".into(),
                 })
                 .collect(),
-        ),
+        )
+        .coded("duplicates"),
         ChangeError::NeedsConfirmation(p) => ApiError::NeedsConfirmation {
             detail: p.confirmation_scope().what(),
             preview: json!(*p),
         },
-        ChangeError::PendingDrafts(message) => ApiError::Conflict(message),
+        ChangeError::PendingDrafts(message) => ApiError::Conflict(message).coded("drafts"),
         ChangeError::NameClashes(names) => {
             let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
             ApiError::Conflict(format!(
@@ -532,6 +794,9 @@ fn change_error(e: ChangeError) -> ApiError {
                 names.join(", ")
             ))
         }
+        // Only a create meets a taken slug.
+        ChangeError::Db(e @ DbError::Conflict(_)) => ApiError::from(e).coded("taken"),
+        ChangeError::Stale { label } => DbError::Stale { label }.into(),
         ChangeError::Db(e) => e.into(),
     }
 }
@@ -544,6 +809,7 @@ pub async fn preview(
 ) -> Result<Response, ApiError> {
     authorize(&principal, Action::Schemas, "")?;
     let (slug, req, schema) = change_request(path, body)?;
+    check_version(&state, &slug, req.schema_version).await?;
     let world = saved(&state, &schema, false)?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
@@ -554,9 +820,15 @@ pub async fn preview(
     if let Some(queued) = queue(&state, &principal, SCHEMA_PREVIEW, &slug, &req, inline).await? {
         return Ok(queued);
     }
-    let p = schema_change::preview(&state.pool, &slug, &schema, &req.renames)
-        .await
-        .map_err(change_error)?;
+    let p = schema_change::preview(
+        &state.pool,
+        &slug,
+        &schema,
+        &req.renames,
+        req.schema_version,
+    )
+    .await
+    .map_err(change_error)?;
     Ok(Json(json!(p)).into_response())
 }
 
@@ -568,6 +840,7 @@ pub async fn update(
 ) -> Result<Response, ApiError> {
     authorize(&principal, Action::Schemas, "")?;
     let (slug, req, schema) = change_request(path, body)?;
+    check_version(&state, &slug, req.schema_version).await?;
     let world = saved(&state, &schema, false)?;
     check_virtuals(&world)?;
     check_upload_referrers(&world[0], &world[1..]).map_err(schema_error)?;
@@ -580,14 +853,15 @@ pub async fn update(
         return Ok(queued);
     }
     let room = state.schemas.write().await?;
-    let (pool, at, new, renames) = (
+    let (pool, at, new, renames, version) = (
         state.pool.clone(),
         slug.clone(),
         schema.clone(),
         req.renames.clone(),
+        req.schema_version,
     );
     let (c, p, indexed) = in_room(room, async move {
-        let (c, p) = schema_change::apply(&pool, &at, &new, &renames, req.confirm)
+        let (c, p) = schema_change::apply(&pool, &at, &new, &renames, req.confirm, version)
             .await
             .map_err(change_error)?;
         let indexed = reconcile_indexes(&pool, c.id).await;
@@ -609,7 +883,7 @@ async fn queue(
     principal: &Principal,
     kind: &str,
     slug: &str,
-    req: &ChangeRequest,
+    req: &impl Serialize,
     inline: bool,
 ) -> Result<Option<Response>, ApiError> {
     let key = format!("schema:{slug}");
@@ -663,9 +937,13 @@ async fn queue(
 }
 
 fn already_queued(slug: &str, job: Uuid) -> ApiError {
-    ApiError::Conflict(format!(
-        "a change to `{slug}` is already queued; wait for job {job}"
-    ))
+    ApiError::Coded {
+        code: "queued",
+        extra: Some(("job", json!(job))),
+        inner: Box::new(ApiError::Conflict(format!(
+            "a change to `{slug}` is already queued; wait for job {job}"
+        ))),
+    }
 }
 
 /// A job as its route shows it. One that failed with no answer kept, such as one whose
@@ -713,7 +991,10 @@ pub async fn job(
     let Path(id) = path.map_err(|_| ApiError::NotFound)?;
     let id: Uuid = id.parse().map_err(|_| ApiError::NotFound)?;
     match jobs::status(&state.pool, id).await? {
-        Some(s) if [SCHEMA_CHANGE, SCHEMA_PREVIEW, SCHEMA_CREATE].contains(&s.kind.as_str()) => {
+        Some(s)
+            if [SCHEMA_CHANGE, SCHEMA_PREVIEW, SCHEMA_CREATE, SCHEMA_DELETE]
+                .contains(&s.kind.as_str()) =>
+        {
             Ok(Json(job_json(&s)?))
         }
         _ => Err(ApiError::NotFound),
@@ -735,10 +1016,18 @@ fn fault(e: &ApiError) -> bool {
 /// without a request ID, there being no request.
 fn failed(job: &Job, e: ApiError, retry: bool) -> JobError {
     // Logged and kept: as long as the answer, at most.
-    let e = match e {
-        ApiError::Validation(errors) => ApiError::Validation(crate::error::capped(errors)),
-        e => e,
-    };
+    fn cap(e: ApiError) -> ApiError {
+        match e {
+            ApiError::Validation(errors) => ApiError::Validation(crate::error::capped(errors)),
+            ApiError::Coded { code, extra, inner } => ApiError::Coded {
+                code,
+                extra,
+                inner: Box::new(cap(*inner)),
+            },
+            e => e,
+        }
+    }
+    let e = cap(e);
     let error = format!("{e:?}");
     if retry && job.attempts < job.max_attempts {
         return JobError::Retry(error);
@@ -771,6 +1060,9 @@ pub(crate) async fn run_job(state: &AppState, job: &Job) -> Result<(), JobError>
 }
 
 async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
+    if job.kind == SCHEMA_DELETE {
+        return run_delete(state, job).await;
+    }
     let (Some(slug), Ok(req)) = (
         job.payload["slug"].as_str(),
         ChangeRequest::deserialize(&job.payload["request"]),
@@ -794,17 +1086,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
         failed(job, change_error(e), retry)
     };
     let db = |e: DbError| failed(job, e.into(), true);
-    let user = job
-        .created_by
-        .ok_or_else(|| JobError::Permanent("nobody queued it".into()))?;
-    let principal = Principal::for_job(state, user, job.key_id)
-        .await
-        .map_err(api)?
-        .ok_or_else(|| {
-            let why = "whoever queued this change was removed, or the API key they used was revoked or has expired";
-            failed(job, ApiError::Forbidden(why.into()), false)
-        })?;
-    authorize(&principal, Action::Schemas, "").map_err(api)?;
+    may_still_change_schemas(state, job).await?;
     let schema = changed_schema(&req).map_err(api)?;
     let creating = job.kind == SCHEMA_CREATE;
     if creating {
@@ -831,6 +1113,7 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
                 schema: &schema,
                 renames: &req.renames,
                 new: creating,
+                version: req.schema_version,
             };
             schema_change::prebuild(&state.pool, &[save])
                 .await
@@ -840,9 +1123,15 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
     let mut committing = false;
     let committed = async {
         let (mut tx, result, changed) = if job.kind == SCHEMA_PREVIEW {
-            let p = schema_change::preview(&state.pool, slug, &schema, &req.renames)
-                .await
-                .map_err(change)?;
+            let p = schema_change::preview(
+                &state.pool,
+                slug,
+                &schema,
+                &req.renames,
+                req.schema_version,
+            )
+            .await
+            .map_err(change)?;
             if leased.lost() {
                 return Ok(None);
             }
@@ -856,9 +1145,16 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
             (tx, to_json(&c), Some(c.id))
         } else {
             let mut tx = state.pool.begin().await.map_err(|e| db(e.into()))?;
-            let (c, p) = schema_change::apply_in(&mut tx, slug, &schema, &req.renames, req.confirm)
-                .await
-                .map_err(change)?;
+            let (c, p) = schema_change::apply_in(
+                &mut tx,
+                slug,
+                &schema,
+                &req.renames,
+                req.confirm,
+                req.schema_version,
+            )
+            .await
+            .map_err(change)?;
             let result = json!({ "collection": to_json(&c), "preview": p });
             (tx, result, Some(c.id))
         };
@@ -912,6 +1208,73 @@ async fn run_job_in(state: &AppState, job: &Job) -> Result<(), JobError> {
     Ok(())
 }
 
+/// Fails `job` unless whoever queued it may still change schemas.
+async fn may_still_change_schemas(state: &AppState, job: &Job) -> Result<(), JobError> {
+    let api = |e: ApiError| {
+        let retry = fault(&e);
+        failed(job, e, retry)
+    };
+    let user = job
+        .created_by
+        .ok_or_else(|| JobError::Permanent("nobody queued it".into()))?;
+    let principal = Principal::for_job(state, user, job.key_id)
+        .await
+        .map_err(api)?
+        .ok_or_else(|| {
+            let why = "whoever queued this change was removed, or the API key they used was revoked or has expired";
+            failed(job, ApiError::Forbidden(why.into()), false)
+        })?;
+    authorize(&principal, Action::Schemas, "").map_err(api)?;
+    Ok(())
+}
+
+/// Runs a queued delete as whoever queued it is now, its checks made again under the lock,
+/// completing the job in the delete's own transaction, as `run_job_in` runs a change.
+async fn run_delete(state: &AppState, job: &Job) -> Result<(), JobError> {
+    let (Some(slug), Ok(params)) = (
+        job.payload["slug"].as_str(),
+        DeleteParams::deserialize(&job.payload["request"]),
+    ) else {
+        return Err(JobError::Permanent(
+            "the job's payload isn't a schema delete".into(),
+        ));
+    };
+    let leased = keep_leased(state, job, LEASE).await?;
+    if leased.lost() {
+        return Ok(());
+    }
+    may_still_change_schemas(state, job).await?;
+    let refused = |e: DeleteError| {
+        let e = delete_error(slug, e);
+        let retry = fault(&e);
+        failed(job, e, retry)
+    };
+    let db = |e: sqlx::Error| failed(job, DbError::from(e).into(), true);
+    let mut tx = state.pool.begin().await.map_err(db)?;
+    collections::delete_collection_in(&mut tx, slug, params.schema_version, params.confirm)
+        .await
+        .map_err(refused)?;
+    drop(leased);
+    if !jobs::complete_in(&mut tx, job)
+        .await
+        .map_err(|e| failed(job, e.into(), true))?
+    {
+        // Taken over: that run is the one that counts.
+        tx.rollback().await.map_err(db)?;
+        return Ok(());
+    }
+    tx.commit().await.map_err(db)?;
+    tidy_after_delete(state, slug).await;
+    if let Err(error) = state.schemas.reload(&state.pool).await {
+        tracing::warn!(
+            ?error,
+            collection = slug,
+            "couldn't reload schemas after a delete"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -924,6 +1287,25 @@ mod tests {
 
     use super::*;
     use crate::schemas::Schemas;
+
+    /// A job's payload written by this server is read by an older worker mid-upgrade, whose
+    /// `ChangeRequest` refuses fields it doesn't know.
+    #[test]
+    fn a_change_without_a_version_is_queued_without_one() {
+        let req = ChangeRequest {
+            schema: json!({"slug": "posts"}),
+            renames: Renames::new(),
+            confirm: false,
+            schema_version: None,
+        };
+        let payload = serde_json::to_value(&req).unwrap();
+        assert!(payload.get("schemaVersion").is_none(), "{payload}");
+        let req = ChangeRequest {
+            schema_version: Some(3),
+            ..req
+        };
+        assert_eq!(serde_json::to_value(&req).unwrap()["schemaVersion"], 3);
+    }
 
     /// An Admin, `posts` with a title, and a queued rename of it to `headline`.
     async fn queued(pool: &PgPool) -> (AppState, Uuid) {
@@ -1122,5 +1504,57 @@ mod tests {
         assert_eq!(version(&pool).await, 2, "the change went in once");
         let done = jobs::status(&pool, id).await.unwrap().unwrap();
         assert_eq!((done.state.as_str(), done.attempts), ("done", 2));
+    }
+
+    #[test]
+    fn the_folders_slug_clash_has_no_code() {
+        let e = schema_error(SchemaError::FoldersTaken(tachyon_db::folders::TAKEN.into()));
+        let (status, body) = e.problem();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["detail"], tachyon_db::folders::TAKEN);
+        assert!(body.get("code").is_none(), "{body}");
+    }
+
+    #[test]
+    fn a_slug_taken_inside_the_change_says_taken() {
+        let e = change_error(ChangeError::Db(DbError::Conflict("collection `x`".into())));
+        let (status, body) = e.problem();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "taken");
+        assert_eq!(body["detail"], "collection `x` already exists");
+    }
+
+    #[test]
+    fn a_failed_job_keeps_a_coded_refusal_capped() {
+        let max = tachyon_core::validate::MAX_ERRORS;
+        let errors = (0..max + 50)
+            .map(|i| FieldError {
+                path: format!("f{i}"),
+                message: "has duplicate values; make them unique first".into(),
+            })
+            .collect();
+        let job = Job {
+            id: Uuid::nil(),
+            kind: SCHEMA_CHANGE.into(),
+            document_id: None,
+            collection_id: None,
+            payload: json!({}),
+            attempts: 1,
+            max_attempts: 1,
+            created_by: None,
+            key_id: None,
+            run_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let e = ApiError::Validation(errors).coded("duplicates");
+        let JobError::Failed { error, result } = failed(&job, e, false) else {
+            panic!("not failed");
+        };
+        assert_eq!(result["problem"]["code"], "duplicates");
+        assert_eq!(
+            result["problem"]["errors"].as_array().unwrap().len(),
+            max + 1
+        );
+        // What's logged and kept is capped as the answer is.
+        assert!(!error.contains(&format!("f{}", max + 49)), "{error}");
     }
 }

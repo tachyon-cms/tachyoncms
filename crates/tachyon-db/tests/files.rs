@@ -537,6 +537,7 @@ async fn schema_changes_keep_file_references(pool: PgPool) {
         &images(json!({"maxVersions": 10})),
         &Renames::new(),
         true,
+        None,
     )
     .await
     .unwrap();
@@ -545,7 +546,7 @@ async fn schema_changes_keep_file_references(pool: PgPool) {
 
     // Drafts on: the draft starts with the published copy's file.
     let on = images(json!({"drafts": true, "maxVersions": 10}));
-    apply(&pool, "images", &on, &Renames::new(), true)
+    apply(&pool, "images", &on, &Renames::new(), true, None)
         .await
         .unwrap();
     assert_eq!(doc_files(&pool, doc).await, (Some(b), Some(b)));
@@ -553,7 +554,7 @@ async fn schema_changes_keep_file_references(pool: PgPool) {
     // Pruning past a lower limit releases what only the dropped versions held.
     assert_eq!(state(&pool, a).await, "live");
     let one = images(json!({"drafts": true, "maxVersions": 1}));
-    apply(&pool, "images", &one, &Renames::new(), true)
+    apply(&pool, "images", &one, &Renames::new(), true, None)
         .await
         .unwrap();
     assert_eq!(state(&pool, a).await, "gone");
@@ -602,9 +603,16 @@ async fn a_changed_compound_index_scopes_old_files_again(pool: PgPool) {
     };
 
     // Without the index, every file shares one scope: a new upload is numbered against it.
-    apply(&pool, "images", &images(json!(true)), &Renames::new(), true)
-        .await
-        .unwrap();
+    apply(
+        &pool,
+        "images",
+        &images(json!(true)),
+        &Renames::new(),
+        true,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(scope().await, "");
     let c = collections::get_by_slug(&pool, "images").await.unwrap();
     assert_eq!(
@@ -614,7 +622,7 @@ async fn a_changed_compound_index_scopes_old_files_again(pool: PgPool) {
 
     // With it back, the file's scope is its document's values again.
     let back = images(json!({"filenameCompoundIndex": ["alt"]}));
-    apply(&pool, "images", &back, &Renames::new(), true)
+    apply(&pool, "images", &back, &Renames::new(), true, None)
         .await
         .unwrap();
     assert_eq!(scope().await, r#"["x"]"#);
@@ -673,11 +681,11 @@ async fn a_compound_index_cant_merge_two_files_of_one_name(pool: PgPool) {
     let narrow = images(json!({"filenameCompoundIndex": ["alt"]}));
     for to in [&narrow, &images(json!(true))] {
         // The preview says so before anything is applied.
-        let p = tachyon_db::schema_change::preview(&pool, "images", to, &Renames::new())
+        let p = tachyon_db::schema_change::preview(&pool, "images", to, &Renames::new(), None)
             .await
             .unwrap();
         assert_eq!(p.name_clashes, ["a.png"]);
-        let refused = apply(&pool, "images", to, &Renames::new(), true).await;
+        let refused = apply(&pool, "images", to, &Renames::new(), true, None).await;
         match refused {
             // Its own kind of refusal: no retry would change the answer.
             Err(ChangeError::NameClashes(names)) => assert_eq!(names, ["a.png"]),
@@ -688,7 +696,7 @@ async fn a_compound_index_cant_merge_two_files_of_one_name(pool: PgPool) {
 
     // A trashed document's file is renumbered when it comes back, so it doesn't clash.
     documents::delete(&pool, c.id, docs[1].0).await.unwrap();
-    apply(&pool, "images", &narrow, &Renames::new(), true)
+    apply(&pool, "images", &narrow, &Renames::new(), true, None)
         .await
         .unwrap();
     let scope: String = sqlx::query_scalar("SELECT scope FROM files WHERE id = $1")
@@ -743,10 +751,15 @@ async fn a_compound_index_cant_merge_a_documents_original_with_its_own_size(pool
     set_draft_file(&pool, &c, doc, b.id).await;
 
     // One scope, and the route would serve the draft's original for the published size.
-    let p =
-        tachyon_db::schema_change::preview(&pool, "images", &images(json!(true)), &Renames::new())
-            .await
-            .unwrap();
+    let p = tachyon_db::schema_change::preview(
+        &pool,
+        "images",
+        &images(json!(true)),
+        &Renames::new(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(p.name_clashes, ["b.png"]);
 }
 
@@ -887,7 +900,7 @@ async fn a_draft_with_another_file_is_pending(pool: PgPool) {
         "fields": [{"name": "alt", "type": "text"}]
     }))
     .unwrap();
-    let refused = apply(&pool, "images", &off, &Renames::new(), true).await;
+    let refused = apply(&pool, "images", &off, &Renames::new(), true, None).await;
     assert!(
         matches!(refused, Err(ChangeError::PendingDrafts(_))),
         "{refused:?}"
@@ -1542,6 +1555,7 @@ async fn a_walk_batch_waits_out_a_removal(pool: PgPool) {
         &off,
         &tachyon_core::diff::Renames::new(),
         true,
+        None,
     )
     .await
     .unwrap();
@@ -1656,4 +1670,67 @@ async fn a_key_cleanup_already_running_doesnt_stand_for_a_new_one(pool: PgPool) 
     .await
     .unwrap();
     assert_eq!(queued, 1);
+}
+
+/// Backends of this test's database waiting for a row lock, and whether any of them holds
+/// a lock on `files`.
+async fn waiting_on_a_row(pool: &PgPool) -> Option<bool> {
+    sqlx::query_scalar(
+        "SELECT bool_or(EXISTS (SELECT 1 FROM pg_locks h
+                                WHERE h.pid = l.pid AND h.granted
+                                  AND h.relation = 'files'::regclass))
+         FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+         WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple')
+           AND a.datname = current_database()",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A delete locks its collection's row, then the files' rows. An issue takes the collection
+/// row first too, before any file, so the two can't each hold what the other waits for.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_issue_waits_for_a_collection_being_deleted_before_locking_files(pool: PgPool) {
+    let c = seed(&pool).await;
+    let mut delete = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM collections WHERE id = $1 FOR UPDATE")
+        .bind(c.id)
+        .execute(&mut *delete)
+        .await
+        .unwrap();
+    let issuing = tokio::spawn({
+        let (pool, c) = (pool.clone(), c.clone());
+        async move {
+            let f = NewFile {
+                issued_to: Some((Uuid::now_v7(), None)),
+                ..new_file(&c, "a.png", "", Some(Uuid::now_v7()))
+            };
+            files::issue(&pool, &f, "_staging/x", |id, name| {
+                Ok(format!("images/{id}/{name}"))
+            })
+            .await
+        }
+    });
+    let mut holds_files = None;
+    for _ in 0..200 {
+        holds_files = waiting_on_a_row(&pool).await;
+        if holds_files.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        holds_files,
+        Some(false),
+        "the issue waited holding files, or never waited"
+    );
+    // Deleted meanwhile: the issue finds no collection.
+    sqlx::query("DELETE FROM collections WHERE id = $1")
+        .bind(c.id)
+        .execute(&mut *delete)
+        .await
+        .unwrap();
+    delete.commit().await.unwrap();
+    assert!(matches!(issuing.await.unwrap(), Err(DbError::NotFound)));
 }

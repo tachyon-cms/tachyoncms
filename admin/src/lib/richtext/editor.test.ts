@@ -5,7 +5,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { autosaver } from "#lib/edit/autosave.ts";
 import { renderField } from "#lib/fields/test-utils.svelte.ts";
 import { buildPatch } from "#lib/form/patch.ts";
-import type { Field } from "#lib/session.svelte.ts";
+import { type Field, session } from "#lib/session.svelte.ts";
 import { createEditor, load, stripStyles } from "./editor.ts";
 import field from "./field.json";
 import { isAllowedUri, linkMark } from "./link.ts";
@@ -58,7 +58,7 @@ test.each(named)("%s opens with no content error and isn't dirty", async (_, f) 
   expect(editor.isEditable).toBe(true);
   expect(changes).toEqual([]);
   // What the editor holds reads back as the stored value, so a first edit changes only what's typed.
-  expect(canonical(normalise(editor.getJSON(), body))).toEqual(f.canonical);
+  expect(canonical(normalise(editor.getJSON(), [], body))).toEqual(f.canonical);
 });
 
 test("code with bold and with superscript opens editable, marks kept", async () => {
@@ -76,7 +76,7 @@ test("code with bold and with superscript opens editable, marks kept", async () 
   };
   const { editor, errors } = await open(doc);
   expect(errors).toEqual([]);
-  expect(canonical(normalise(editor.getJSON()))).toEqual(canonical(doc));
+  expect(canonical(normalise(editor.getJSON(), []))).toEqual(canonical(doc));
 });
 
 test("a trailing-node transaction before focus isn't dirty", async () => {
@@ -106,7 +106,7 @@ test("first typed character makes it dirty", async () => {
   await fireEvent(dom, new Event("beforeinput", { bubbles: true }));
   editor.commands.insertContentAt(2, "b");
   expect(changes).toHaveLength(1);
-  expect(canonical(normalise(changes[0]))).toEqual({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "ab" }] }] });
+  expect(canonical(normalise(changes[0], []))).toEqual({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "ab" }] }] });
 });
 
 test.each([
@@ -178,7 +178,7 @@ test("a code block language the server refuses is dropped before it's sent", asy
       { type: "codeBlock", attrs: { language: "c++" }, content: [{ type: "text", text: "2" }] },
     ],
   });
-  const sent = normalise(changes.at(-1)!);
+  const sent = normalise(changes.at(-1)!, []);
   expect(sent.content?.filter((n) => n.type === "codeBlock").map((n) => n.attrs?.language)).toEqual([undefined, "c++"]);
 });
 
@@ -249,7 +249,7 @@ test.each(named)("%s: three autosave intervals write nothing", async (_, f) => {
   const box = await screen.findByRole("textbox", { name: "Thing" });
   vi.useFakeTimers();
   const send = vi.fn(async () => {});
-  const form = { get dirty() { return Object.keys(buildPatch([{ ...body, name: "f" }], { f: f.stored }, { f: r.emitted() })).length > 0; } };
+  const form = { get dirty() { return Object.keys(buildPatch([{ ...body, name: "f" }], { f: f.stored }, { f: r.emitted() }, session.schemas)).length > 0; } };
   const a = autosaver(form, 2000, send);
   // Opened, looked at and left: focus, a stray transaction, blur.
   await fireEvent.focus(box);
@@ -359,7 +359,7 @@ const pasted = async (html: string, features?: string[]) => {
   const { editor, changes, dom } = await open({ type: "doc", content: [{ type: "paragraph" }] }, features);
   await fireEvent.focus(dom);
   editor.view.pasteHTML(html);
-  return { editor, changes, sent: () => canonical(normalise(editor.getJSON())) };
+  return { editor, changes, sent: () => canonical(normalise(editor.getJSON(), [])) };
 };
 
 test("pasted HTML keeps what the schema has and drops styles, scripts and handlers", async () => {
@@ -454,7 +454,7 @@ test("a final empty paragraph after a list isn't stored, and an edit undone is c
   editor.commands.insertContentAt(3, "b");
   expect(r.emitted()).toEqual({ type: "doc", content: [{ type: "bulletList", content: [{ type: "listItem", content: [para("ba")] }] }] });
   editor.commands.undo();
-  expect(buildPatch([{ ...body, name: "f" }], { f: stored }, { f: r.emitted() })).toEqual({});
+  expect(buildPatch([{ ...body, name: "f" }], { f: stored }, { f: r.emitted() }, session.schemas)).toEqual({});
 });
 
 test("a stored doc ending in a list and an empty paragraph is clean again after an edit is undone", async () => {
@@ -464,9 +464,9 @@ test("a stored doc ending in a list and an empty paragraph is clean again after 
   await fireEvent.focus(box);
   const editor = (box as HTMLElement & { editor?: Editor }).editor!;
   editor.commands.insertContentAt(3, "b");
-  expect(buildPatch([{ ...body, name: "f" }], { f: stored }, { f: r.emitted() })).not.toEqual({});
+  expect(buildPatch([{ ...body, name: "f" }], { f: stored }, { f: r.emitted() }, session.schemas)).not.toEqual({});
   editor.commands.undo();
-  expect(buildPatch([{ ...body, name: "f" }], { f: stored }, { f: r.emitted() })).toEqual({});
+  expect(buildPatch([{ ...body, name: "f" }], { f: stored }, { f: r.emitted() }, session.schemas)).toEqual({});
 });
 
 test("a style tag split around another one doesn't survive the paste strip", () => {

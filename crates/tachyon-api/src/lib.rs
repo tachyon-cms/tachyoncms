@@ -252,7 +252,12 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
             "/api/admin/collections/{slug}/preview",
             post(collections::preview),
         )
+        .route(
+            "/api/admin/collections/{slug}/delete-preview",
+            post(collections::delete_preview),
+        )
         .route("/api/admin/jobs/{id}", get(collections::job))
+        .route("/api/admin/uploads", get(collections::upload_limits))
         .route("/api/access", get(access::report))
         .route(
             "/api/globals/{slug}",
@@ -398,6 +403,11 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         uploads: state.media.timeout,
     };
     let routes = routes
+        // Innermost, so a write run again keeps the caller resolved once.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            folders::retry_stale,
+        ))
         .layer(axum::middleware::from_fn_with_state(limits, anonymous_wait))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
