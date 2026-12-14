@@ -244,7 +244,9 @@
         {#if view.is === "checking"}<div class="buttons"><button type="button" onclick={cancel}>{t("builder.review.back")}</button></div>{/if}
       {:else if view.is === "review"}
         {@const v = view}
-        <div class="body">{@render sections(view.review)}</div>
+        <!-- No scroll box of its own: one holding only text can't be scrolled by keyboard. The
+             modal scrolls instead, and its buttons are focusable. -->
+        <div>{@render sections(view.review)}</div>
         <div class="buttons">
           <button type="button" onclick={close}>{t("builder.review.back")}</button>
           <button type="button" class="primary" onclick={() => save(v)}>{view.review.primary}</button>
@@ -301,10 +303,6 @@
 {/if}
 
 <style>
-  .body {
-    max-height: min(60vh, 36rem);
-    overflow-y: auto;
-  }
   p {
     margin: 0;
     overflow-wrap: anywhere;
