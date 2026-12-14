@@ -73,3 +73,21 @@ async fn admin_condition_fixtures_are_accepted_schemas(pool: PgPool) {
         }
     }
 }
+
+#[test]
+fn admin_roundtrip_fixtures_are_in_the_servers_compact_form() {
+    // The builder's draft is clean only if what it loaded is what the server stores, so each
+    // fixture has to come back from `to_compact_json` unchanged.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/builder/fixtures/roundtrip.json"
+    );
+    let fixtures: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert!(!fixtures.is_empty());
+    for f in fixtures {
+        let schema: tachyon_core::schema::CollectionSchema =
+            serde_json::from_value(f.clone()).unwrap();
+        assert_eq!(schema.to_compact_json(), f, "{}", f["slug"]);
+    }
+}
