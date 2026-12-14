@@ -91,9 +91,10 @@ pub enum DbError {
     /// label, else its slug.
     #[error("{label} changed since it was read")]
     Stale { label: String },
-    /// The collection's schema changed after the caller validated against it.
+    /// The collection's schema changed after the caller validated against it; carries the
+    /// collection's ID.
     #[error("schema changed")]
-    SchemaChanged,
+    SchemaChanged(Uuid),
     /// A client's id for a new document that's taken: in use, retired, a collection's, nil
     /// or max. Which of those is never said.
     #[error("id taken")]

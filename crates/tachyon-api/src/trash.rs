@@ -21,7 +21,7 @@ use tachyon_db::versions::record_version;
 use tachyon_db::{DbError, DocCopy};
 use uuid::Uuid;
 
-use crate::access::{Access, both};
+use crate::access::Access;
 use crate::documents::{collection, mode_for, parse_id, respond, shaped, unique_error};
 use crate::params::{no_params, trash_params};
 use crate::populate::{
@@ -46,20 +46,18 @@ pub async fn list(
     access.permit(Action::Read, &c)?;
     let read = access.trash_readable(&c)?;
     let p = trash_params(raw.as_deref(), &c, &access)?;
-    let filter = both(p.filter, read.filter);
     let page = p.page.unwrap_or(1);
     let offset = (page - 1)
         .checked_mul(p.limit)
         .ok_or_else(|| ApiError::BadRequest("page is too large".into()))?;
     let q = ListQuery {
-        filter: filter.as_ref(),
+        filter: p.filter.as_ref(),
         sort: p.sort.as_ref(),
         limit: p.limit,
         offset,
         after: None,
         count: p.count,
-        copy: read.copy,
-        owner: read.owner,
+        read: &read,
     };
     let found = query::list_trash(&state.pool, c.id, &q, p.oldest_first).await?;
     let mut docs = found

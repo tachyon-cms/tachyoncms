@@ -1803,3 +1803,71 @@ async fn each_copy_is_judged_as_itself(pool: PgPool) {
         }
     }
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn folder_writes_outlast_a_collection_added_elsewhere(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    // What another server's new collection does to the folders, minus its NOTIFY, so this
+    // server's cache stays behind. Bumped before every write, as the listener's startup
+    // reload can still land after the first bump.
+    let bump = || async {
+        sqlx::query(
+            "UPDATE collections SET schema_version = schema_version + 1 WHERE slug = 'folders'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    for n in 0..10 {
+        bump().await;
+        let made = call(
+            &app,
+            "POST",
+            "/api/folders",
+            json!({"name": format!("F{n}")}),
+        )
+        .await;
+        assert_eq!(made.status, 201, "create {n}: {}", made.json);
+        let uri = format!("/api/folders/{}", id(&made.json));
+        bump().await;
+        let renamed = call(&app, "PATCH", &uri, json!({"name": format!("G{n}")})).await;
+        assert_eq!(renamed.status, 200, "update {n}: {}", renamed.json);
+        assert_eq!(renamed.json["name"], format!("G{n}"));
+        bump().await;
+        let gone = call(&app, "DELETE", &uri, Value::Null).await;
+        assert!(gone.status.is_success(), "delete {n}: {}", gone.json);
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn folders_name_a_collection_added_elsewhere(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    // What another server's new collection does to the folders' options, minus its NOTIFY,
+    // so this server's cache stays behind. A new slug each round, as the listener's startup
+    // reload can still land after the first.
+    for n in 0..10 {
+        let slug = format!("pages{n}");
+        sqlx::query(
+            "UPDATE collections SET schema = jsonb_set(schema, '{fields}', (
+                 SELECT jsonb_agg(CASE WHEN f->>'name' = 'collections'
+                     THEN jsonb_set(f, '{options}', (f->'options') || to_jsonb($1::text))
+                     ELSE f END ORDER BY i)
+                 FROM jsonb_array_elements(schema->'fields') WITH ORDINALITY AS t(f, i))),
+               schema_version = schema_version + 1
+             WHERE slug = 'folders'",
+        )
+        .bind(&slug)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let body = json!({"name": format!("F{n}"), "collections": [slug]});
+        let made = call(&app, "POST", "/api/folders", body).await;
+        assert_eq!(made.status, 201, "{slug}: {}", made.json);
+    }
+    let body = json!({"name": "Nope", "collections": ["nowhere"]});
+    let refused = call(&app, "POST", "/api/folders", body).await;
+    assert_eq!(refused.status, 422, "{}", refused.json);
+    assert_eq!(error_path(&refused), "collections");
+}
