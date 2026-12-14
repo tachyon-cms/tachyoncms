@@ -82,7 +82,7 @@
           "type": "array",
           "fields": [
             { "name": "label", "type": "text" },
-            { "name": "link", "type": "url" }
+            { "name": "link", "type": "relationship", "relationTo": "docs" }
           ]
         }
       ]

@@ -2,6 +2,8 @@ import { expect, test } from "vitest";
 import e2eSchemas from "../../../e2e/schema.json";
 import builder from "#lib/i18n/builder.json";
 import blog from "#lib/setup/blog.json";
+import business from "#lib/setup/business.json";
+import docs from "#lib/setup/docs.json";
 import type { Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import { checkSchema, RULES } from "./checks.ts";
 import fixture from "./fixtures/schema-checks.json";
@@ -46,10 +48,10 @@ test("every message is a builder.check key", () => {
   expect(texts.size).toBe(RULES.length);
 });
 
-// Both are applied whole by the server: the starter on setup, the e2e schema before each run.
-test("the Blog starter and the e2e schema raise nothing", () => {
+// All are applied whole by the server: the starters on setup, the e2e schema before each run.
+test("the starters and the e2e schema raise nothing", () => {
   const users: Schema = { slug: "users", fields: [{ name: "name", type: "text" }] };
-  for (const set of [blog.collections, e2eSchemas] as unknown as Schema[][]) {
+  for (const set of [blog.collections, business.collections, docs.collections, e2eSchemas] as unknown as Schema[][]) {
     const world = [users, ...set].map(entryOf);
     for (const schema of set) expect(checkSchema(schema, world), schema.slug).toEqual([]);
   }

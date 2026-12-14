@@ -173,9 +173,7 @@ async fn the_blog_starter_applies_to_a_fresh_database(pool: PgPool) {
     let category = ok(&app, "POST", "/api/categories", json!({"title": "News"})).await;
     assert_eq!(category["slug"], "news");
     let page = ok(&app, "POST", "/api/pages", json!({"title": "About"})).await;
-    let about = format!("/api/pages/{}/publish", page["id"].as_str().unwrap());
-    let res = send(&app, "POST", &about, None).await;
-    assert!(res.status.is_success(), "publish the page: {}", res.json);
+    publish(&app, "pages", &page).await;
     let content = json!({"type": "doc", "content": [
         {"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Hello"}]},
         {"type": "paragraph", "content": [
@@ -199,9 +197,8 @@ async fn the_blog_starter_applies_to_a_fresh_database(pool: PgPool) {
     )
     .await;
     assert_eq!(post["slug"], "hello-world");
+    publish(&app, "posts", &post).await;
     let id = post["id"].as_str().unwrap();
-    let res = send(&app, "POST", &format!("/api/posts/{id}/publish"), None).await;
-    assert!(res.status.is_success(), "publish: {}", res.json);
     let published = ok(
         &app,
         "GET",
@@ -222,24 +219,13 @@ async fn the_blog_starter_applies_to_a_fresh_database(pool: PgPool) {
     assert_eq!(site["siteTitle"], "My blog");
 }
 
-#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn applying_the_blog_starter_again_is_a_conflict_for_every_entry(pool: PgPool) {
+/// The admin skips a 409 with code `taken` and goes on, so every entry of a starter applied
+/// again must answer that, not 422.
+async fn applying_again_is_taken_for_every_entry(pool: PgPool, file: &str) {
     let base = tempfile::tempdir().unwrap();
     let app = admin(&pool, base.path()).await;
-    let entries = starter("blog.json");
-    for entry in &entries {
-        let res = send(
-            &app,
-            "POST",
-            "/api/admin/collections",
-            Some(&entry.to_string()),
-        )
-        .await;
-        assert_eq!(res.status, 201, "{}: {}", entry["slug"], res.json);
-    }
-    // The admin skips a 409 with code `taken` and goes on, so every entry must answer
-    // that, not 422.
-    for entry in &entries {
+    apply(&app, file).await;
+    for entry in starter(file) {
         let res = send(
             &app,
             "POST",
@@ -250,6 +236,22 @@ async fn applying_the_blog_starter_again_is_a_conflict_for_every_entry(pool: PgP
         assert_eq!(res.status, 409, "{}: {}", entry["slug"], res.json);
         assert_eq!(res.json["code"], "taken", "{}: {}", entry["slug"], res.json);
     }
+}
+
+// One database each: the starters share slugs, so they can't be applied side by side.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn applying_the_blog_starter_again_is_a_conflict_for_every_entry(pool: PgPool) {
+    applying_again_is_taken_for_every_entry(pool, "blog.json").await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn applying_the_business_starter_again_is_a_conflict_for_every_entry(pool: PgPool) {
+    applying_again_is_taken_for_every_entry(pool, "business.json").await;
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn applying_the_docs_starter_again_is_a_conflict_for_every_entry(pool: PgPool) {
+    applying_again_is_taken_for_every_entry(pool, "docs.json").await;
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -302,7 +304,7 @@ async fn the_business_starter_applies_and_takes_a_document_in_each_entry(pool: P
             "title": "Home",
             "layout": [
                 {"blockType": "hero", "heading": "Gardens", "text": "Made for you.", "image": image,
-                 "buttonLabel": "See services", "buttonLink": "https://example.com/services"},
+                 "buttonLabel": "See services", "buttonLink": "/services"},
                 {"blockType": "text", "content": rich("Welcome.")},
                 {"blockType": "features", "heading": "Why us", "items": [
                     {"title": "Local", "text": "Down the road.", "image": image}
@@ -402,6 +404,18 @@ async fn the_docs_starter_applies_and_takes_a_document_in_each_entry(pool: PgPoo
     .await;
     assert_eq!(doc["slug"], "install");
     publish(&app, "docs", &doc).await;
+    let stored = ok(
+        &app,
+        "GET",
+        &format!("/api/docs/{}?depth=0", doc["id"].as_str().unwrap()),
+        json!(null),
+    )
+    .await;
+    let nodes = &stored["content"]["content"];
+    assert_eq!(nodes[1]["attrs"]["fields"]["caption"], "The installer");
+    assert_eq!(nodes[2]["attrs"]["blockType"], "callout");
+    assert_eq!(nodes[2]["attrs"]["fields"]["kind"], "tip");
+    assert_eq!(nodes[2]["attrs"]["fields"]["text"], "Back up first.");
 
     let site = ok(
         &app,
@@ -415,10 +429,10 @@ async fn the_docs_starter_applies_and_takes_a_document_in_each_entry(pool: PgPoo
         &app,
         "PATCH",
         "/api/globals/docs_nav",
-        json!({"header": [{"label": "Home", "link": "https://example.com/"}]}),
+        json!({"header": [{"label": "Install", "link": doc["id"]}]}),
     )
     .await;
-    assert_eq!(nav["header"][0]["link"], "https://example.com/");
+    assert_eq!(nav["header"][0]["link"]["id"], doc["id"]);
 }
 
 /// The slugs two templates share: what the Content types screen names when it refuses

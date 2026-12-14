@@ -21,7 +21,7 @@
         { "name": "text", "type": "textarea" },
         { "name": "image", "type": "upload", "relationTo": "media" },
         { "name": "buttonLabel", "type": "text" },
-        { "name": "buttonLink", "type": "url" }
+        { "name": "buttonLink", "type": "text" }
       ]
     },
     {
@@ -32,7 +32,7 @@
         { "name": "heading", "type": "text", "required": true },
         { "name": "text", "type": "textarea" },
         { "name": "buttonLabel", "type": "text", "required": true },
-        { "name": "buttonLink", "type": "url", "required": true }
+        { "name": "buttonLink", "type": "text", "required": true }
       ]
     },
     {
