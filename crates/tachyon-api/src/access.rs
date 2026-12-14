@@ -1026,6 +1026,17 @@ impl Access {
         })
     }
 
+    /// `linked`, drafts and all, whatever this request works on: every document a save of
+    /// a draft could link to, so one outside it is one the caller couldn't have added.
+    pub(crate) fn linked_as_draft(&self) -> HashMap<Uuid, Readable> {
+        self.schemas
+            .all()
+            .iter()
+            .filter(|c| c.schema.kind == CollectionKind::Collection)
+            .filter_map(|c| Some((c.id, self.linked_in(c, !self.is_share())?)))
+            .collect()
+    }
+
     /// Each collection, globals too, as the caller reads it in one copy: drafts where they
     /// may read them there (`drafts`), else published. A global can link to a document, so
     /// it can be one of that document's references.
