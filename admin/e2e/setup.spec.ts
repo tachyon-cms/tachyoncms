@@ -1,14 +1,6 @@
-import type { Page } from "@playwright/test";
-import { ADMIN, BASE, PASSWORD, accountMenu, apiAs, expect, expectAccessible, ownInstall, signIn, signOut, test } from "./fixtures.ts";
+import { ADMIN, BASE, PASSWORD, accountMenu, apiAs, createAccount, expect, expectAccessible, ownInstall, signIn, signOut, test } from "./fixtures.ts";
 import { png } from "./media.ts";
 
-/** Fills in and sends step 1 of the wizard. */
-async function createAccount(page: Page) {
-  await page.getByLabel("Name").fill(ADMIN.name);
-  await page.getByLabel("Email").fill(ADMIN.email);
-  await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
-  await page.getByRole("button", { name: "Create account" }).click();
-}
 
 // The `setup` project runs this first, on the shared server, and its Admin is the one every
 // other test signs in with. Any other project gets an empty install of its own.
@@ -25,12 +17,13 @@ test("an empty install opens on setup, and setup signs you in", { tag: "@cross" 
     // Step 2: the install has nothing of its own yet. The shared one gets schema.json next.
     await expect(page.getByRole("heading", { name: "Start with" })).toBeFocused();
     await expect(page.getByRole("radio", { name: /^Blog/ })).toBeChecked();
+    for (const name of ["Business", "Docs", "Nothing"]) await expect(page.getByRole("radio", { name: new RegExp(`^${name}`) })).not.toBeChecked();
     await expectAccessible(page);
     await page.getByRole("radio", { name: /^Nothing/ }).check();
     await page.getByRole("button", { name: "Finish setup" }).click();
     await expect(page).toHaveURL(`${base}/admin/`);
     await expect(accountMenu(page)).toBeVisible();
-    await expect(page.getByRole("button", { name: "start from a template" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "start from a template" })).toHaveAttribute("href", "/admin/content-types/?template");
 
     // Done once: from now on setup sends a newcomer to sign in.
     const other = await (await newContext()).newPage();
@@ -190,3 +183,4 @@ test("the WordPress test: setup, the Blog starter, an image, a post with links, 
     await own.stop();
   }
 });
+

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { applyStarter, BLOG, ownsNothing } from "./starter.ts";
+import { applyStarter, ownsNothing } from "./starter.ts";
+import { TEMPLATES } from "./templates.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
 
 const fetchMock = vi.fn<typeof fetch>();
@@ -18,7 +19,7 @@ afterEach(() => {
 const entries = [{ slug: "a", fields: [] }, { slug: "b", fields: [] }, { slug: "c", fields: [] }];
 
 test("the Blog starter is media, categories, pages, posts and the site global, in that order", () => {
-  expect(BLOG.map((e) => e.slug)).toEqual(["media", "categories", "pages", "posts", "site"]);
+  expect(TEMPLATES[0].entries.map((e) => e.slug)).toEqual(["media", "categories", "pages", "posts", "site"]);
 });
 
 test("each entry is posted on its own, in order", async () => {
@@ -166,4 +167,77 @@ test("a queued create whose job fails as taken is skipped", async () => {
     .mockResolvedValueOnce(job("failed", { status: 409, problem: { title: "Conflict", status: 409, code: "taken", detail: "collection `posts` already exists" } }));
   const result = await applyStarter([{ slug: "posts", fields: [] }], undefined, { pollMs: 0 });
   expect(result).toEqual({ made: [], skipped: ["posts"] });
+});
+
+test("a resumed run sends only what the last one didn't make, and keeps its outcomes", async () => {
+  fetchMock.mockImplementation(async () => answer(201, {}));
+  const seen: string[] = [];
+  const result = await applyStarter(entries, (slug, state) => seen.push(`${slug}:${state}`), {
+    // `a` was made by this run's first try, so it isn't a clash.
+    existing: [],
+    resume: { made: ["a"], skipped: ["b"] },
+  });
+  expect(result).toEqual({ made: ["a", "c"], skipped: ["b"] });
+  expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).slug)).toEqual(["c"]);
+  expect(seen).toEqual(["a:made", "b:skipped", "c:working", "c:made"]);
+});
+
+const taken409 = (slug: string) => answer(409, { title: "Conflict", code: "taken", detail: `collection \`${slug}\` already exists` });
+
+test("with `existing` given, a taken entry mid-apply stops there and reports what was made", async () => {
+  fetchMock.mockResolvedValueOnce(answer(201, {})).mockResolvedValueOnce(taken409("b"));
+  const result = await applyStarter(entries, undefined, { existing: [] });
+  expect(result.made).toEqual(["a"]);
+  expect(result.skipped).toEqual([]);
+  expect(result.failed).toBe("b");
+  expect(result.error?.code).toBe("taken");
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+const stored = (slug: string, schema: object) => answer(200, { id: slug, schemaVersion: 1, builtin: false, dataOnly: [], schema });
+
+test("on resume, the entry whose last try failed and is now taken as sent counts as made", async () => {
+  const sent = [{ slug: "a", fields: [] }, { slug: "b", labels: { singular: "B", plural: "Bs" }, fields: [{ name: "t", type: "text" }] }, { slug: "c", fields: [] }];
+  fetchMock
+    .mockResolvedValueOnce(taken409("b"))
+    // What the server stored, with a default it filled in.
+    .mockResolvedValueOnce(stored("b", { ...sent[1], admin: { hidden: false } }))
+    .mockResolvedValueOnce(answer(201, {}));
+  const seen: string[] = [];
+  const result = await applyStarter(sent, (slug, state) => seen.push(`${slug}:${state}`), {
+    existing: [],
+    resume: { made: ["a"], skipped: [], failed: "b" },
+  });
+  expect(result).toEqual({ made: ["a", "b", "c"], skipped: [] });
+  expect(fetchMock.mock.calls.map(([url, init]) => `${init?.method ?? "GET"} ${url}`)).toEqual([
+    "POST /api/admin/collections",
+    "GET /api/admin/collections/b",
+    "POST /api/admin/collections",
+  ]);
+  expect(seen).toEqual(["a:made", "b:working", "b:made", "c:working", "c:made"]);
+});
+
+test("on resume, a taken entry stored differently from the template is reported, not counted", async () => {
+  fetchMock.mockResolvedValueOnce(taken409("b")).mockResolvedValueOnce(stored("b", { slug: "b", fields: [{ name: "other", type: "text" }] }));
+  const result = await applyStarter(entries, undefined, { existing: [], resume: { made: ["a"], skipped: [], failed: "b" } });
+  expect(result.made).toEqual(["a"]);
+  expect(result.failed).toBe("b");
+  expect(result.error?.code).toBe("taken");
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+test("leaving while the stored schema is read sends and reports nothing more", async () => {
+  const stop = new AbortController();
+  fetchMock.mockResolvedValueOnce(taken409("b")).mockImplementationOnce(async () => {
+    stop.abort();
+    throw new DOMException("aborted", "AbortError");
+  });
+  const seen: string[] = [];
+  const result = await applyStarter(entries, (slug, state) => seen.push(`${slug}:${state}`), {
+    signal: stop.signal,
+    resume: { made: ["a"], skipped: [], failed: "b" },
+  });
+  expect(result.aborted).toBe(true);
+  expect(seen).toEqual(["a:made", "b:working"]);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
 });

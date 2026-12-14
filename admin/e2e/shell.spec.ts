@@ -133,7 +133,7 @@ test.describe("the shell", { tag: "@cross" }, () => {
     await expect(page.getByRole("heading", { name: "Dashboard", level: 1 })).toBeVisible();
   });
 
-  test("an Admin with only a global is offered to create a content type, not the starter", async ({ page }) => {
+  test("an Admin with only a global is offered both actions", async ({ page }) => {
     const own = await ownInstall();
     try {
       const anon = await request.newContext({ baseURL: own.base, ignoreHTTPSErrors: true, extraHTTPHeaders: { origin: own.base } });
@@ -148,17 +148,18 @@ test.describe("the shell", { tag: "@cross" }, () => {
       await admin.dispose();
 
       await signIn(page, { email: ADMIN.email }, own.base);
-      await expect(page.getByText("Nothing here yet. Create a content type.")).toBeVisible();
+      // D2: a global isn't a collection, so the empty state and both its actions stay.
+      await expect(page.getByText("Nothing here yet. Create a content type or start from a template.")).toBeVisible();
       await expect(page.getByRole("link", { name: "Create a content type" })).toHaveAttribute("href", "/admin/content-types/new/?kind=collection");
       await expect(page.getByText("tachyon schema apply")).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "start from a template" })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "start from a template" })).toHaveAttribute("href", "/admin/content-types/?template");
       await expectAccessible(page);
     } finally {
       await own.stop();
     }
   });
 
-  test("an Admin on an empty install sees the starter button; an Editor doesn't", async ({ page, newContext }) => {
+  test("an Admin on an empty install sees the template link; an Editor doesn't", async ({ page, newContext }) => {
     test.setTimeout(60_000);
     const own = await ownInstall();
     try {
@@ -173,25 +174,14 @@ test.describe("the shell", { tag: "@cross" }, () => {
       const other = await (await newContext()).newPage();
       await signIn(other, editor, own.base);
       await expect(other.getByText("Nothing here yet. Create a collection with tachyon schema apply.")).toBeVisible();
-      await expect(other.getByRole("button", { name: "start from a template" })).toHaveCount(0);
+      await expect(other.getByRole("link", { name: "start from a template" })).toHaveCount(0);
       await expect(other.getByRole("link", { name: "Create a content type" })).toHaveCount(0);
 
       await signIn(page, { email: ADMIN.email }, own.base);
       await expect(page.getByText("Nothing here yet. Create a content type or start from a template.")).toBeVisible();
       await expect(page.getByRole("link", { name: "Create a content type" })).toHaveAttribute("href", "/admin/content-types/new/?kind=collection");
       await expectAccessible(page);
-      await page.getByRole("button", { name: "start from a template" }).click();
-      // While the starter runs, there's nothing to create a content type from yet.
-      await expect(page.getByRole("link", { name: "Create a content type" })).toHaveCount(0);
-      // The button is gone; focus moves to the progress, and the outcome is announced.
-      await expect(page.getByRole("list", { name: "Blog starter progress" })).toBeFocused();
-      await expect(page.getByRole("status").filter({ hasText: "Your blog is ready to write in." })).toBeAttached();
-      await expect(page.locator("p.done")).toHaveText("Your blog is ready to write in.");
-      await expectAccessible(page);
-      // The new collections show without a reload.
-      await expect(glance(page).getByRole("link", { name: "0 Posts" })).toBeVisible();
-      await expect(sidebar(page).getByRole("link", { name: "Posts", exact: true })).toBeVisible();
-      await expect(page.getByRole("button", { name: "start from a template" })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "start from a template" })).toHaveAttribute("href", "/admin/content-types/?template");
     } finally {
       await own.stop();
     }

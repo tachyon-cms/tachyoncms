@@ -492,5 +492,11 @@
   "builder.create.titleField": "Title",
   "builder.create.primary": "Create {name}",
   "builder.review.what.labelHelp": "label and help text",
-  "builder.review.what.labelDisplay": "label and display settings"
+  "builder.review.what.labelDisplay": "label and display settings",
+  "builder.templates.open": "Start from a template",
+  "builder.templates.adds": "Adds {list}.",
+  "builder.templates.add": "Add {name}",
+  "builder.templates.addShort": "Add",
+  "builder.templates.close": "Close",
+  "builder.templates.checking": "Checking what this site has…"
 }

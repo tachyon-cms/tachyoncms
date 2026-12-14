@@ -1,0 +1,212 @@
+{
+  "collections": [
+    {
+      "slug": "media",
+      "labels": { "singular": "Media file", "plural": "Media" },
+      "admin": { "useAsTitle": "alt", "defaultColumns": ["alt", "updatedAt"] },
+      "upload": {
+        "mimeTypes": ["image/*"],
+        "focalPoint": true,
+        "imageSizes": [{ "name": "thumbnail", "width": 300, "height": 300 }],
+        "adminThumbnail": "thumbnail"
+      },
+      "fields": [{ "name": "alt", "type": "text", "label": "Alt text", "required": true }]
+    },
+    {
+      "slug": "hero",
+      "kind": "block",
+      "labels": { "singular": "Hero", "plural": "Heroes" },
+      "fields": [
+        { "name": "heading", "type": "text", "required": true },
+        { "name": "text", "type": "textarea" },
+        { "name": "image", "type": "upload", "relationTo": "media" },
+        { "name": "buttonLabel", "type": "text" },
+        { "name": "buttonLink", "type": "text" }
+      ]
+    },
+    {
+      "slug": "cta",
+      "kind": "block",
+      "labels": { "singular": "Call to action", "plural": "Calls to action" },
+      "fields": [
+        { "name": "heading", "type": "text", "required": true },
+        { "name": "text", "type": "textarea" },
+        { "name": "buttonLabel", "type": "text", "required": true },
+        { "name": "buttonLink", "type": "text", "required": true }
+      ]
+    },
+    {
+      "slug": "services",
+      "labels": { "singular": "Service", "plural": "Services" },
+      "url": "/services/{slug}",
+      "admin": { "useAsTitle": "title", "defaultColumns": ["title", "price", "status", "updatedAt"], "group": "Company" },
+      "versions": { "drafts": true },
+      "fields": [
+        { "name": "title", "type": "text", "required": true },
+        { "name": "slug", "type": "slug", "from": "title" },
+        { "name": "summary", "type": "textarea" },
+        { "name": "image", "type": "upload", "relationTo": "media" },
+        { "name": "description", "type": "richText" },
+        { "name": "price", "type": "text" }
+      ]
+    },
+    {
+      "slug": "team",
+      "labels": { "singular": "Team member", "plural": "Team" },
+      "admin": { "useAsTitle": "name", "defaultColumns": ["name", "jobTitle", "order"], "group": "Company" },
+      "fields": [
+        { "name": "name", "type": "text", "required": true },
+        { "name": "jobTitle", "type": "text" },
+        { "name": "photo", "type": "upload", "relationTo": "media" },
+        { "name": "bio", "type": "textarea" },
+        { "name": "order", "type": "number", "integer": true, "admin": { "position": "sidebar" } }
+      ]
+    },
+    {
+      "slug": "testimonials",
+      "labels": { "singular": "Testimonial", "plural": "Testimonials" },
+      "admin": { "useAsTitle": "name", "defaultColumns": ["name", "company", "updatedAt"], "group": "Company" },
+      "fields": [
+        { "name": "quote", "type": "textarea", "required": true },
+        { "name": "name", "type": "text", "required": true },
+        { "name": "company", "type": "text" },
+        { "name": "photo", "type": "upload", "relationTo": "media" }
+      ]
+    },
+    {
+      "slug": "pages",
+      "labels": { "singular": "Page", "plural": "Pages" },
+      "url": "/{slug}",
+      "admin": { "useAsTitle": "title", "defaultColumns": ["title", "slug", "status", "updatedAt"] },
+      "versions": { "drafts": { "autosave": { "interval": 2000 } } },
+      "fields": [
+        { "name": "title", "type": "text", "required": true },
+        { "name": "slug", "type": "slug", "from": "title" },
+        {
+          "type": "tabs",
+          "tabs": [
+            {
+              "label": "Content",
+              "fields": [
+                {
+                  "name": "layout",
+                  "type": "blocks",
+                  "blocks": [
+                    { "blockRef": "hero" },
+                    {
+                      "slug": "text",
+                      "labels": { "singular": "Text", "plural": "Text" },
+                      "fields": [{ "name": "content", "type": "richText" }]
+                    },
+                    {
+                      "slug": "features",
+                      "labels": { "singular": "Features", "plural": "Features" },
+                      "fields": [
+                        { "name": "heading", "type": "text" },
+                        {
+                          "name": "items",
+                          "type": "array",
+                          "fields": [
+                            { "name": "title", "type": "text" },
+                            { "name": "text", "type": "text" },
+                            { "name": "image", "type": "upload", "relationTo": "media" }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "slug": "testimonials",
+                      "labels": { "singular": "Testimonials", "plural": "Testimonials" },
+                      "fields": [
+                        { "name": "heading", "type": "text" },
+                        { "name": "items", "type": "relationship", "relationTo": "testimonials", "hasMany": true }
+                      ]
+                    },
+                    { "blockRef": "cta" }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "seo",
+              "label": "SEO",
+              "fields": [
+                { "name": "title", "type": "text", "maxLength": 60 },
+                { "name": "description", "type": "textarea", "maxLength": 160 },
+                { "name": "image", "type": "upload", "relationTo": "media" }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "site",
+      "kind": "global",
+      "labels": { "singular": "Site", "plural": "Site" },
+      "admin": { "group": "Settings" },
+      "fields": [
+        { "name": "siteName", "type": "text" },
+        { "name": "logo", "type": "upload", "relationTo": "media" },
+        {
+          "name": "contact",
+          "type": "group",
+          "fields": [
+            { "name": "email", "type": "email" },
+            { "name": "phone", "type": "text" },
+            { "name": "address", "type": "textarea" }
+          ]
+        },
+        {
+          "name": "openingHours",
+          "type": "array",
+          "fields": [
+            { "name": "days", "type": "text" },
+            { "name": "hours", "type": "text" }
+          ]
+        },
+        {
+          "name": "social",
+          "type": "array",
+          "fields": [
+            {
+              "name": "network",
+              "type": "select",
+              "options": [
+                { "label": "Facebook", "value": "facebook" },
+                { "label": "Instagram", "value": "instagram" },
+                { "label": "LinkedIn", "value": "linkedin" },
+                { "label": "X", "value": "x" },
+                { "label": "YouTube", "value": "youtube" }
+              ]
+            },
+            { "name": "url", "type": "url" }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "navigation",
+      "kind": "global",
+      "labels": { "singular": "Navigation", "plural": "Navigation" },
+      "fields": [
+        {
+          "name": "header",
+          "type": "array",
+          "fields": [
+            { "name": "label", "type": "text" },
+            { "name": "page", "type": "relationship", "relationTo": "pages" }
+          ]
+        },
+        {
+          "name": "footer",
+          "type": "array",
+          "fields": [
+            { "name": "label", "type": "text" },
+            { "name": "page", "type": "relationship", "relationTo": "pages" }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -5,6 +5,7 @@ import { follow, type JobState, type JobStatus } from "#lib/api/jobs.ts";
 import { canonicalJson } from "#lib/form/canonical.ts";
 import { LOCALE, t } from "#lib/i18n/t.ts";
 import { fieldLabel } from "#lib/schema/labels.ts";
+import { storedAsSent } from "#lib/schema/stored.ts";
 import { titleField, titleOf } from "#lib/schema/title.ts";
 import { announceSchemas, loadSession, session, type Field, type Schema, type SchemaEntry } from "#lib/session.svelte.ts";
 import { applyChange, createSchema, previewChange, refusalOf, type Outcome, type Preview } from "./changes.ts";
@@ -30,14 +31,8 @@ const body = (draft: Draft) => ({ schema: draft.compact(), renames: draft.rename
 /** What a review was of: a save sends only the draft its review was for (R18). */
 export const fingerprint = (draft: Draft): string => canonicalJson(body(draft));
 
-/** Whether `stored` holds everything that was `sent`: each sent value equal, deep, with extra
- * keys the server filled in (upload and size defaults, `maxVersions`) allowed. */
-export function storedAsSent(sent: unknown, stored: unknown): boolean {
-  const obj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-  if (Array.isArray(sent)) return Array.isArray(stored) && sent.length === stored.length && sent.every((v, i) => storedAsSent(v, stored[i]));
-  if (obj(sent)) return obj(stored) && Object.entries(sent).every(([k, v]) => storedAsSent(v, stored[k]));
-  return sent === stored;
-}
+// Kept out of this module so the setup starter can use it without the builder's text.
+export { storedAsSent };
 
 /** A done answer, or a 202's job followed to its result. */
 async function run<T>(outcome: Promise<Outcome<T>>, h: Hooks): Promise<T> {

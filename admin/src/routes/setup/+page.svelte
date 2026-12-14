@@ -10,6 +10,7 @@
   import Password from "#lib/ui/Password.svelte";
   import Starter from "#lib/setup/Starter.svelte";
   import { ownsNothing } from "#lib/setup/starter.ts";
+  import type { Template } from "#lib/setup/templates.ts";
 
   const fields = ["name", "email", "password"] as const;
   let tryAnyway = $state(false);
@@ -19,12 +20,18 @@
   let done = $state(false);
   let busy = $state(false);
   let summary = $state<HTMLElement>();
-  // Step 2 (D19): what the new install starts with. `attempt` remounts the starter to try again.
+  // Step 2 (D19): what the new install starts with; the starter offers its own Try again.
   let step = $state(1);
-  let start = $state<"blog" | "nothing">("blog");
-  let applying = $state(false);
-  let attempt = $state(0);
+  let start = $state<Template["id"] | "nothing">("blog");
+  // The chosen template, loaded on Finish so the wizard doesn't carry all three.
+  let template = $state<Template>();
   let heading = $state<HTMLElement>();
+  const choices = [
+    ["blog", t("setup.blog"), t("setup.blogHint")],
+    ["business", t("setup.business"), t("setup.businessHint")],
+    ["docs", t("setup.docs"), t("setup.docsHint")],
+    ["nothing", t("setup.nothing"), t("setup.nothingHint")],
+  ] as const;
 
   const fieldError = (name: string) => errors.find((e) => e.path === name)?.message;
   const label = (path: string) =>
@@ -39,10 +46,20 @@
   const dashboard = () => goto(resolve("/"), { replaceState: true });
   const code = (text: string) => text.split("`");
 
-  function finish(e: SubmitEvent) {
+  async function finish(e: SubmitEvent) {
     e.preventDefault();
-    if (start === "blog") applying = true;
-    else void dashboard();
+    if (start === "nothing") return void dashboard();
+    const id = start;
+    busy = true;
+    error = undefined;
+    try {
+      template = (await import("#lib/setup/templates.ts")).TEMPLATES.find((t) => t.id === id);
+    } catch (err) {
+      // An old tab after a deploy, or offline: the choice stays, to finish again.
+      error = errorText(err);
+    } finally {
+      busy = false;
+    }
   }
 
   async function submit(e: SubmitEvent) {
@@ -100,21 +117,16 @@
 <main>
   {#if step === 2}
     <h1 tabindex="-1" bind:this={heading} id="start-heading">{t("setup.startTitle")}</h1>
-    {#if applying}
-      {#key attempt}
-        <Starter>
-          {#snippet children(r)}
-            <div class="actions">
-              {#if r.error}<button type="button" onclick={() => attempt++}>{t("errors.retry")}</button>{/if}
-              <button class="primary" type="button" onclick={dashboard}>{t("starter.toDashboard")}</button>
-            </div>
-          {/snippet}
-        </Starter>
-      {/key}
+    {#if template}
+      <Starter {template}>
+        <div class="actions">
+          <button class="primary" type="button" onclick={dashboard}>{t("starter.toDashboard")}</button>
+        </div>
+      </Starter>
     {:else}
       <form method="post" onsubmit={finish}>
         <div class="choices" role="radiogroup" aria-labelledby="start-heading">
-          {#each [["blog", t("setup.blog"), t("setup.blogHint")], ["nothing", t("setup.nothing"), t("setup.nothingHint")]] as [value, name, hint] (value)}
+          {#each choices as [value, name, hint] (value)}
             <label class="choice">
               <input type="radio" name="start" {value} bind:group={start} aria-describedby="{value}-hint" />
               <span class="choice-name">{name}</span>
@@ -122,7 +134,8 @@
             </label>
           {/each}
         </div>
-        <button class="primary" type="submit">{t("setup.finish")}</button>
+        {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
+        <button class="primary" type="submit" disabled={busy}>{t("setup.finish")}</button>
       </form>
     {/if}
   {:else}

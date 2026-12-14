@@ -4,20 +4,18 @@
   import { request } from "#lib/api/client.ts";
   import { ago } from "#lib/i18n/ago.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { docHref, listHref, navItems, newTypeHref } from "#lib/nav.ts";
+  import { docHref, listHref, navItems, newTypeHref, templatesHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, session, type Problem, type Schema } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
-  import Starter from "#lib/setup/Starter.svelte";
-  import { ownsNothing } from "#lib/setup/starter.ts";
 
   type Doc = { id: string; updatedAt: string } & Record<string, unknown>;
   type Recent = { href: ResolvedPathname; title: string; type: string; updatedAt: string };
 
   // Only the first 8 sidebar collections the user can read, so a large install doesn't send
   // dozens of requests; the sidebar reaches the rest (D10).
-  // Derived, so the panels fill in once the Blog starter has made its collections.
+  // Derived, so the panels follow the session as its schemas change.
   const shown = $derived(
     navItems(session.schemas, session.access)
       .map((item) => session.schemas.find((e) => listHref(e.schema.slug) === item.href)?.schema)
@@ -28,11 +26,6 @@
   // The install hint is for an install with no collections of its own, not for a user who can
   // read none of them.
   const noCollections = $derived(!session.schemas.some((e) => !e.builtin && (e.schema.kind ?? "collection") === "collection"));
-  // The starter is offered only to who may change schemas (an Admin), on an install with
-  // nothing of its own.
-  const offerStarter = $derived(!!session.access?.schemas && ownsNothing(session.schemas));
-  let applying = $state(false);
-  let attempt = $state(0);
   const number = new Intl.NumberFormat("en");
   let counts = $state<Record<string, number>>({});
   let recent = $state<Recent[]>();
@@ -88,28 +81,11 @@
 <main>
   <h1>{t("dashboard.heading")}</h1>
   {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
-  {#if applying}
-    <!-- Kept up after it ends, so what was skipped or what failed stays on screen. -->
-    <div class="starter">
-      {#key attempt}
-        <Starter onended={() => !noCollections && load()}>
-          {#snippet children(r)}
-            {#if r.error}<button type="button" onclick={() => attempt++}>{t("errors.retry")}</button>{/if}
-          {/snippet}
-        </Starter>
-      {/key}
-    </div>
-  {/if}
   {#if noCollections}
     {#if session.access?.schemas}
-      <!-- shortcut: until step 20 the template button applies the Blog starter, as it always
-           has. While the starter runs, neither is offered. -->
+      <!-- The template link opens the Content types screen's template dialog (D2, D4). -->
       <p>
-        {emptyLead}{#if applying}{createType}{:else}<a href={newTypeHref("collection")}>{createType}</a>{/if}{#if offerStarter && !applying}{or}<button
-            class="inline"
-            type="button"
-            onclick={() => (applying = true)}>{template}</button
-          >{/if}{end}
+        {emptyLead}<a href={newTypeHref("collection")}>{createType}</a>{or}<a href={templatesHref()}>{template}</a>{end}
       </p>
     {:else}
       <p>{#each empty as part, i (i)}{#if i % 2}<code>{part}</code>{:else}{part}{/if}{/each}</p>
@@ -167,19 +143,6 @@
   h1 {
     margin: 0 0 1rem;
     font-size: 1.5rem;
-  }
-  /* The template action reads as part of the sentence, like the link before it. */
-  .inline {
-    min-height: 1.5rem;
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--c-accent);
-    text-decoration: underline;
-  }
-  .starter {
-    max-width: 30rem;
-    margin-bottom: 1rem;
   }
   .panels {
     display: grid;

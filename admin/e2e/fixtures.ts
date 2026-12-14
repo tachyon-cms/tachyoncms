@@ -160,3 +160,11 @@ export async function ownInstall(opts: { lockoutAttempts?: number | null; env?: 
     },
   };
 }
+
+/** Fills in and sends step 1 of the setup wizard. */
+export async function createAccount(page: Page): Promise<void> {
+  await page.getByLabel("Name").fill(ADMIN.name);
+  await page.getByLabel("Email").fill(ADMIN.email);
+  await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+  await page.getByRole("button", { name: "Create account" }).click();
+}

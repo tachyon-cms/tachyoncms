@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { goto } from "$app/navigation";
+  import { onMount, tick } from "svelte";
+  import { goto, replaceState } from "$app/navigation";
   import { page } from "$app/state";
   import { SvelteSet } from "svelte/reactivity";
   import { request } from "#lib/api/client.ts";
   import { follow } from "#lib/api/jobs.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { builderHref, newTypeHref } from "#lib/nav.ts";
+  import { builderHref, newTypeHref, typesHref } from "#lib/nav.ts";
   import { errorText, session, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import Table from "#lib/ui/Table.svelte";
@@ -42,6 +42,25 @@
     // eslint-disable-next-line svelte/no-navigation-without-resolve
     void goto(page.url.href, { shallow: true, replace: true, state: {} });
   });
+  // The template dialog (D4), loaded when first opened so this screen doesn't carry the
+  // templates; the dashboard's link opens it with `?template`. It reads the schemas itself.
+  let Templates = $state<typeof import("./Templates.svelte").default>();
+  let templates = $state(false);
+  let templateButton = $state<HTMLButtonElement>();
+  let stop: AbortController | undefined;
+  async function showTemplates() {
+    Templates ??= (await import("./Templates.svelte")).default;
+    templates = true;
+  }
+  async function hideTemplates(changed: boolean) {
+    templates = false;
+    // Once the modal is gone: until then the page behind it is inert.
+    await tick();
+    templateButton?.focus();
+    // Taken off the address, so a reload doesn't open it again.
+    if (page.url.searchParams.has("template")) replaceState(typesHref(), {});
+    if (changed && stop) void load(stop.signal);
+  }
   let open = $state(false);
   let menu = $state<HTMLElement>();
   let toggle = $state<HTMLButtonElement>();
@@ -96,9 +115,10 @@
   }
 
   onMount(() => {
-    const stop = new AbortController();
+    stop = new AbortController();
     void load(stop.signal);
-    return () => stop.abort();
+    if (page.url.searchParams.has("template")) void showTemplates();
+    return () => stop?.abort();
   });
 
   function close(focus: boolean) {
@@ -125,7 +145,9 @@
         <li><a href={newTypeHref("block")}>{t("types.add.block")}</a></li>
       </ul>
     </div>
+    <button type="button" bind:this={templateButton} onclick={showTemplates}>{t("types.template")}</button>
   </div>
+  {#if templates && Templates}<Templates onclose={hideTemplates} />{/if}
 
   {#if deleted}<Banner tone="info" text={deleted} />{/if}
   {#if failed}

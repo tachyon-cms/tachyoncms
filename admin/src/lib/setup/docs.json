@@ -1,0 +1,91 @@
+{
+  "collections": [
+    {
+      "slug": "media",
+      "labels": { "singular": "Media file", "plural": "Media" },
+      "admin": { "useAsTitle": "alt", "defaultColumns": ["alt", "updatedAt"] },
+      "upload": {
+        "mimeTypes": ["image/*"],
+        "focalPoint": true,
+        "imageSizes": [{ "name": "thumbnail", "width": 300, "height": 300 }],
+        "adminThumbnail": "thumbnail"
+      },
+      "fields": [{ "name": "alt", "type": "text", "label": "Alt text", "required": true }]
+    },
+    {
+      "slug": "sections",
+      "labels": { "singular": "Section", "plural": "Sections" },
+      "admin": { "useAsTitle": "title", "defaultColumns": ["title", "slug", "order"] },
+      "fields": [
+        { "name": "title", "type": "text", "required": true },
+        { "name": "slug", "type": "slug", "from": "title" },
+        { "name": "description", "type": "textarea" },
+        { "name": "order", "type": "number", "integer": true }
+      ]
+    },
+    {
+      "slug": "docs",
+      "labels": { "singular": "Doc", "plural": "Docs" },
+      "url": "/docs/{slug}",
+      "admin": { "useAsTitle": "title", "defaultColumns": ["title", "section", "status", "updatedAt"] },
+      "versions": { "drafts": { "autosave": { "interval": 2000 } } },
+      "fields": [
+        { "name": "title", "type": "text", "required": true },
+        { "name": "slug", "type": "slug", "from": "title" },
+        { "name": "summary", "type": "textarea" },
+        {
+          "name": "content",
+          "type": "richText",
+          "relationTo": ["docs", "media"],
+          "upload": { "collections": { "media": { "fields": [{ "name": "caption", "type": "text" }] } } },
+          "blocks": [
+            {
+              "slug": "callout",
+              "labels": { "singular": "Callout", "plural": "Callouts" },
+              "fields": [
+                {
+                  "name": "kind",
+                  "type": "select",
+                  "options": [
+                    { "label": "Note", "value": "note" },
+                    { "label": "Tip", "value": "tip" },
+                    { "label": "Warning", "value": "warning" }
+                  ]
+                },
+                { "name": "text", "type": "textarea", "required": true }
+              ]
+            }
+          ]
+        },
+        { "name": "section", "type": "relationship", "relationTo": "sections", "admin": { "position": "sidebar" } },
+        { "name": "parent", "type": "relationship", "relationTo": "docs", "admin": { "position": "sidebar" } },
+        { "name": "order", "type": "number", "integer": true, "admin": { "position": "sidebar" } }
+      ]
+    },
+    {
+      "slug": "site",
+      "kind": "global",
+      "labels": { "singular": "Site", "plural": "Site" },
+      "fields": [
+        { "name": "siteTitle", "type": "text" },
+        { "name": "description", "type": "textarea" },
+        { "name": "logo", "type": "upload", "relationTo": "media" }
+      ]
+    },
+    {
+      "slug": "docs_nav",
+      "kind": "global",
+      "labels": { "singular": "Docs navigation", "plural": "Docs navigation" },
+      "fields": [
+        {
+          "name": "header",
+          "type": "array",
+          "fields": [
+            { "name": "label", "type": "text" },
+            { "name": "link", "type": "relationship", "relationTo": "docs" }
+          ]
+        }
+      ]
+    }
+  ]
+}
