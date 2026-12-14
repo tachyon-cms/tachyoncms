@@ -394,4 +394,97 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await tabs.getByRole("button", { name: "Add tab" }).click();
     await expect(tabs.getByRole("group", { name: "Tab 2" }).getByRole("textbox", { name: "Label" })).toBeFocused();
   });
+
+  test("the Settings tab writes the type's own options, and the editor view follows them", async ({ page, admin }) => {
+    const slug = await made(admin, [
+      { name: "title", type: "text", label: "Title" },
+      { name: "slug", type: "slug", label: "Slug", from: "title" },
+      { name: "kind", type: "radio", label: "Kind", options: ["video", "text"] },
+    ]);
+    await signIn(page, "admin");
+    // What's typed in the sample stays while the Settings tab is open.
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+    const view = page.getByRole("region", { name: "Editor view: how writers see Notes" });
+    await view.getByRole("textbox", { name: "Title", exact: true }).fill("Kept");
+    const tabs = page.getByRole("navigation", { name: "Edit fields" });
+    await tabs.getByRole("link", { name: "Settings" }).click();
+    const settings = page.getByRole("region", { name: "Settings" });
+    await expect(settings.getByRole("heading", { name: "Names", level: 2 })).toBeVisible();
+    await expect(settings.getByText(`Slug: ${slug} (fixed)`)).toBeVisible();
+    await expect(settings.getByRole("checkbox", { name: "Hide from the sidebar" })).toBeChecked();
+    await atTop(page);
+    await expectAccessible(page);
+
+    await settings.getByRole("textbox", { name: "Singular" }).fill("Memo");
+    await settings.getByRole("checkbox", { name: "Drafts: save work before it's published" }).check();
+    await settings.getByRole("checkbox", { name: /^Save drafts automatically every/ }).check();
+    await settings.getByRole("textbox", { name: /^Save drafts automatically every/ }).fill("3");
+    // The permalink is checked as it's typed, and the picker puts a field where the cursor is.
+    const permalink = settings.getByRole("textbox", { name: "Permalink" });
+    await permalink.fill("memos/");
+    await expect(permalink).toHaveAttribute("aria-invalid", "true");
+    await permalink.fill("/memos/");
+    await settings.getByRole("combobox", { name: "insert:" }).selectOption({ label: "Slug" });
+    await expect(permalink).toHaveValue("/memos/{slug}");
+    await expect(permalink).toBeFocused();
+    await expect(permalink).not.toHaveAttribute("aria-invalid", "true");
+    // Columns move by their buttons, and focus stays on the one pressed.
+    const columns = settings.getByRole("group", { name: "Columns" });
+    await columns.getByRole("checkbox", { name: "Title" }).check();
+    await columns.getByRole("checkbox", { name: "Updated" }).check();
+    await columns.getByRole("button", { name: "Move Updated up" }).click();
+    await expect(columns.getByRole("button", { name: "Move Updated down" })).toBeFocused();
+    await atTop(page);
+    await expectAccessible(page);
+
+    // Back on Fields, the editor view draws what the settings say, and kept what was typed.
+    await tabs.getByRole("link", { name: "Fields" }).click();
+    await expect(view.getByRole("heading", { name: "Add new memo" })).toBeVisible();
+    await expect(view.getByRole("textbox", { name: "Title", exact: true })).toHaveValue("Kept");
+    // The Settings tab's styles leave step 1's editors alone: radios still stack.
+    const [a, b] = [await view.getByRole("radio", { name: "video" }).boundingBox(), await view.getByRole("radio", { name: "text" }).boundingBox()];
+    expect(b!.y).toBeGreaterThan(a!.y + a!.height / 2);
+    await expect(view.getByRole("group", { name: "sample only" }).getByRole("button", { name: "Save draft" })).toBeDisabled();
+    await expect(view.getByText("Permalink:")).toBeVisible();
+    // And the draft kept them through the switch.
+    await tabs.getByRole("link", { name: "Settings" }).click();
+    await expect(settings.getByRole("textbox", { name: "Permalink" })).toHaveValue("/memos/{slug}");
+    await expect(settings.getByRole("textbox", { name: /^Save drafts automatically every/ })).toHaveValue("3");
+
+    // A type-level error from the Fields tab leads to its control, named by its section.
+    await settings.getByRole("textbox", { name: "Permalink" }).fill("memos");
+    await tabs.getByRole("link", { name: "Fields" }).click();
+    await page.getByRole("link", { name: /^Permalink: Start the URL/ }).click();
+    await expect(page).toHaveURL(/\?tab=settings$/);
+    await expect(settings.getByRole("textbox", { name: "Permalink" })).toBeFocused();
+    await atTop(page);
+    await expectAccessible(page);
+  });
+
+  test("Files asks before it's turned on, and the largest file stays within the server's limit", async ({ page, admin }) => {
+    const slug = await made(admin, [{ name: "alt", type: "text", label: "Alt" }]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=settings`);
+    const files = page.getByRole("group", { name: "Files" });
+    const hold = files.getByRole("checkbox", { name: "Hold files" });
+    // It stays off till the question's answered, so it's clicked, not checked.
+    await hold.click();
+    await expect(hold).not.toBeChecked();
+    const ask = page.getByRole("dialog", { name: "Hold files?" });
+    await expect(ask).toContainText("Each note gets a file upload, and the media library shows it.");
+    await expectAccessible(page);
+    await ask.getByRole("button", { name: "Hold files" }).click();
+    await expect(hold).toBeChecked();
+    await expect(hold).toBeFocused();
+
+    const largest = files.getByRole("textbox", { name: "Largest file (MB)" });
+    await largest.fill("1000000");
+    await expect(largest).toHaveAttribute("aria-invalid", "true");
+    await expect(files.getByText(/^Up to .* MB, this server's limit$/)).toBeVisible();
+    await largest.fill("5");
+    await expect(largest).not.toHaveAttribute("aria-invalid", "true");
+    await expect(files.getByRole("combobox", { name: "Storage" })).toHaveValue("default");
+    await atTop(page);
+    await expectAccessible(page);
+  });
 });

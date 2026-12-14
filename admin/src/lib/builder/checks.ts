@@ -21,6 +21,7 @@ const SAY = {
   publishedAt: () => t("builder.check.publishedAt"),
   blockOptions: () => t("builder.check.blockOptions"),
   autosave: () => t("builder.check.autosave"),
+  defaultPopulate: () => t("builder.check.defaultPopulate"),
   adminText: () => t("builder.check.adminText"),
   pagination: () => t("builder.check.pagination"),
   joinOnGlobal: () => t("builder.check.joinOnGlobal"),
@@ -199,6 +200,11 @@ function dataOf(s: Schema, fields: Field[]): BuiltIn[] {
   return data;
 }
 
+/** The top-level names a file name index may take (`check` in uploads.rs): stored fields and
+ * the upload built-ins, not computed, virtual or join ones. */
+export const storedNames = (s: Schema): BuiltIn[] =>
+  dataOf(s, s.fields).filter((f) => !!f.name && !f.computed && !set(f.virtual) && f.type !== "join");
+
 /** The names the server adds at the top of `s`: an upload's built-ins and the folder link. */
 export const builtInNames = (s: Schema): string[] => dataOf(s, []).map((f) => f.name ?? "");
 
@@ -371,6 +377,7 @@ class Checker {
       const j = joinFields(data)[0];
       if (j) this.bad("joinOnGlobal", this.place(j.path));
     }
+    if (isObj(s.defaultPopulate)) this.checkPopulate(s.defaultPopulate, data);
     if (typeof s.url === "string") this.checkUrl(s.url, data);
     if (isObj(s.admin)) this.checkCollectionAdmin(s.admin, data);
     const interval = num(o(o(o(s.versions).drafts).autosave).interval);
@@ -417,6 +424,24 @@ class Checker {
     const s = this.schema;
     if (kind(s) !== "collection" || s.slug === "folders") return this.bad("folders", "folders");
     if (dataFields(this.fields).some((f) => f.name === "folder" && (f.type !== "relationship" || set(f.virtual)))) this.bad("folders", this.place("folder"));
+  }
+
+  /** The server's `parse_select` on `defaultPopulate`, at the top level: each key a data field
+   * or a column every document has, and `true` and `false` never mixed, at any depth. */
+  checkPopulate(dp: Obj, data: BuiltIn[]) {
+    const columns = [...DOCUMENT_COLUMNS, ...(draftsOf(this.schema) ? ["publishedAt"] : [])];
+    // A key the server can't place reads as the whole option, as its `populate_place` does.
+    const plain = (m: Obj): boolean => Object.entries(m).every(([k, v]) => k !== "" && !/[[\].]/.test(k) && (!isObj(v) || plain(v)));
+    for (const k of Object.keys(dp))
+      if (!columns.includes(k) && !data.some((f) => f.name === k)) return this.bad("defaultPopulate", plain(dp) ? `defaultPopulate.${k}` : "defaultPopulate");
+    const modes = new Set<boolean>();
+    const walk = (m: Obj) => {
+      for (const v of Object.values(m))
+        if (isObj(v)) walk(v);
+        else if (typeof v === "boolean" || v === "true" || v === "false") modes.add(v === true || v === "true");
+    };
+    walk(dp);
+    if (modes.size > 1) this.bad("defaultPopulate", "defaultPopulate");
   }
 
   /** A top-level stored text or slug field a url can be filled from. */
@@ -790,6 +815,19 @@ function namesStatus(group: unknown): boolean {
 const linksOf = (fields: Field[]) => located(fields, "fields", "").filter((l) => isLink(l.f) || l.f.type === "richText");
 const uploadTargets = (f: Field): string[] => (f.type === "upload" ? targetsOf(f) : f.type === "richText" ? uploadNodes(f).map(([c]) => c) : []);
 
+/** The upload and rich text fields in other content types that take files from `slug`, each
+ * with its schema and data path: what keeps it holding files (`check_upload_referrers`). */
+export function uploadReferrers(slug: string, schemas: Schema[]): { schema: Schema; path: string; f: Field }[] {
+  const shared = schemas.filter((s) => s.kind === "block");
+  return schemas
+    .filter((s) => s.kind !== "block" && s.slug !== slug)
+    .flatMap((schema) =>
+      linksOf(expand(schema.fields, shared, []))
+        .filter(({ f }) => uploadTargets(f).includes(slug))
+        .map(({ f, path }) => ({ schema, path, f })),
+    );
+}
+
 /** The server's checks for `schema`, as a create (`new`) or a change would meet them,
  * against the other schemas in `world`: every error the admin can see, in the order the
  * server checks, so the first is the one the server would answer with. `builtin` is the
@@ -799,8 +837,11 @@ const uploadTargets = (f: Field): string[] => (f.type === "upload" ? targetsOf(f
  * shortcut: not mirrored, so only the server's preview refuses them:
  * - `$user.id` defaults (none on a global or on users), which Default value offers only
  *   where the server takes them;
- * - `defaultPopulate` and preview URL placeholders, which renaming or removing a field can
- *   break even though the builder doesn't edit them;
+ * - preview URL placeholders, which renaming or removing a field can break even though the
+ *   builder doesn't edit them;
+ * - `defaultPopulate` below the top level: what a selection inside a group or blocks names,
+ *   and its values' types, which When linked keeps as stored;
+ * - `defaultPopulate` on a global, which the Settings tab doesn't offer;
  * - response headers and the server's storage limits;
  * - `check_folders_schema`, since folders stay out of the builder (R7);
  * - other schemas a change breaks (`check_dependents`).
@@ -867,8 +908,7 @@ export function checkSchema(schema: Schema, world: SchemaEntry[], opts: { new?: 
   const linking = others.filter((s) => s.kind !== "block");
   // A create has nothing pointing at it yet, and users can't be created.
   if (opts.new) return c.out;
-  if (!uploadOf(schema) && linking.some((s) => linksOf(expand(s.fields, shared, [])).some(({ f }) => uploadTargets(f).includes(schema.slug))))
-    c.bad("uploadReferrers", "");
+  if (!uploadOf(schema) && uploadReferrers(schema.slug, others).length) c.bad("uploadReferrers", "");
   const filtersStatus = (s: Schema) =>
     joinFields(dataOfOther(s)).some((j) => j.f.collection === schema.slug && namesStatus(j.f.where)) ||
     linksOf(expand(s.fields, shared, [])).some(({ f }) => isLink(f) && targetsOf(f).includes(schema.slug) && namesStatus(f.filterOptions));

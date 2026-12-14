@@ -152,10 +152,10 @@ test("an over-budget builder route fails, and an app.js with no builder route fa
     fixture({
       ...app('"/sign-in":[4],"/content-types/edit/[slug]":[7]'),
       "_app/immutable/nodes/4.b.js": "",
-      "_app/immutable/nodes/7.c.js": random(46 * 1024),
+      "_app/immutable/nodes/7.c.js": random(51 * 1024),
     }),
   );
-  expect(overBudget(big).join("\n")).toMatch(/builder route is .* over its 45 KB budget/);
+  expect(overBudget(big).join("\n")).toMatch(/builder route is .* over its 50 KB budget/);
   const none = measure(fixture({ ...app('"/sign-in":[4]'), "_app/immutable/nodes/4.b.js": "" }));
   expect(overBudget(none)).toEqual(["app.js names no /content-types/edit/[slug] route, so the builder route could not be measured."]);
 });

@@ -201,7 +201,8 @@
     display: flex;
     gap: 0.125rem;
   }
-  .icon {
+  /* Shared with the Settings tab's lists. */
+  :global(button.icon) {
     display: inline-flex;
     justify-content: center;
     align-items: center;
@@ -212,11 +213,11 @@
     background: none;
     color: var(--c-muted);
   }
-  .icon:hover:not(:disabled) {
+  :global(button.icon:hover:not(:disabled)) {
     border-color: var(--c-border);
     color: var(--c-text);
   }
-  .icon:disabled {
+  :global(button.icon:disabled) {
     opacity: 0.35;
   }
   .add {

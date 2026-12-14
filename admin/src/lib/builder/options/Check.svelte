@@ -1,15 +1,16 @@
 <script lang="ts">
   let {
+    id,
     label,
     checked,
     value,
     disabled,
     describedby,
     onchange,
-  }: { label: string; checked: boolean; value?: string; disabled?: boolean; describedby?: string; onchange: (on: boolean) => void } = $props();
+  }: { id?: string; label: string; checked: boolean; value?: string; disabled?: boolean; describedby?: string; onchange: (on: boolean) => void } = $props();
 </script>
 
-<label class="check"><input type="checkbox" {value} {checked} {disabled} aria-describedby={describedby} onchange={(e) => onchange(e.currentTarget.checked)} /> {label}</label>
+<label class="check"><input {id} type="checkbox" {value} {checked} {disabled} aria-describedby={describedby} onchange={(e) => onchange(e.currentTarget.checked)} /> {label}</label>
 
 <style>
   .check {

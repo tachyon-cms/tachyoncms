@@ -17,6 +17,7 @@
   import { createDraft, type Draft } from "./draft.svelte.ts";
   import FieldList from "./FieldList.svelte";
   import { nameOf } from "./moves.ts";
+  import { sectionIds, sectionOf, sectionTitle } from "./types.ts";
   import Removed from "./Removed.svelte";
 
   // The page both `new/` and `edit/[slug]/` mount: with a slug, the stored type; without, a
@@ -37,6 +38,11 @@
   // Not {#await}: that would add the await block to the runtime every route, sign-in too, loads.
   let EditorView = $state<typeof import("./EditorView.svelte").default>();
   void import("./EditorView.svelte").then((m) => (EditorView = m.default));
+  // The Settings tab too, off the builder's own code, once it's asked for.
+  let SettingsTab = $state<typeof import("./settings/SettingsTab.svelte").default>();
+  $effect(() => {
+    if (tab === "settings" && !SettingsTab) void import("./settings/SettingsTab.svelte").then((m) => (SettingsTab = m.default));
+  });
   const name = $derived.by(() => {
     if (!draft) return "";
     const { singular, plural } = labelOf(draft.schema);
@@ -93,8 +99,20 @@
     for (const { field, rule } of checks) if (field) out.set(field, [...(out.get(field) ?? []), rule]);
     return out;
   });
+  // A type-level error is under its Settings section, named by it; one about nothing the tabs
+  // draw (a block's options) is said as is.
+  const REFERRERS: Record<string, string> = { statusReferrers: "versions.drafts", uploadReferrers: "upload" };
+  const sectionOfError = (path: string) => {
+    const id = draft && sectionOf(path);
+    return id && sectionIds(draft.schema).includes(id) ? sectionTitle(id) : undefined;
+  };
   const summary = $derived(
-    checks.map(({ field, message }) => (field ? { label: nameOf(field), message, target: `row-${keyOf(field)}` } : { label: "", message })),
+    checks.map(({ field, message, path, rule }) => {
+      if (field) return { label: nameOf(field), message, target: `row-${keyOf(field)}` };
+      const at = path || REFERRERS[rule] || "";
+      const section = sectionOfError(at);
+      return section ? { label: section, message, target: `setting-${at}` } : { label: "", message };
+    }),
   );
   const renames = $derived(draft?.renames() ?? {});
   const kept = $derived(draft?.kept() ?? new Set<object>());
@@ -174,19 +192,25 @@
     return () => mid.removeEventListener("change", leave);
   });
 
-  /** "Edit field" in the editor view: its row, opened and focused, on the Fields tab. */
+  /** "Edit field" in the editor view, or a field's error from the Settings tab: its row, opened
+   * and focused, on the Fields tab. */
   async function pick(f: Field) {
     selected = f;
     // Focus stays put through the move, rather than resetting to the page, till the row takes it.
-    if (tab === "view" && slug) await goto(builderHref(slug, { tab: "fields" }), { reset: false });
+    if (tab !== "fields" && slug) await goto(builderHref(slug, { tab: "fields" }), { reset: false });
     void focus(f, "toggle");
   }
 
-  function reveal(target: string) {
+  // A type-level error's control on the Settings tab (D17), focused once the tab has drawn it.
+  let focusing = $state<string | null>(null);
+  async function reveal(target: string) {
+    if (target.startsWith("setting-")) {
+      focusing = target.slice("setting-".length);
+      if (tab !== "settings" && slug) await goto(builderHref(slug, { tab: "settings" }), { reset: false });
+      return;
+    }
     const f = byKey.get(Number(target.replace("row-", "")));
-    if (!f) return;
-    selected = f;
-    void focus(f, "toggle");
+    if (f) void pick(f);
   }
 
   // Leaving with changes asks first (D3), as an entry's editor does.
@@ -257,25 +281,32 @@
           >{t("builder.review")}</button
         >
       </div>
-      <!-- shortcut: step 17 fills Settings. -->
       <section
         aria-label={tab === "settings" ? t("builder.tab.settings") : tab === "view" ? t("builder.tab.view") : t("builder.tab.fields")}
         class:split={tab !== "settings"}
         class:viewing={tab === "view"}
         bind:this={root}
       >
-        {#if tab !== "settings" && loaded}
-          <div class="list">
-            {#if summary.length}
-              <div id="builder-errors" class="summary"><ErrorSummary items={summary} onreveal={reveal} /></div>
-            {/if}
-            <FieldList {draft} list={draft.schema.fields} label={name} depth={0} {selected} onselect={(f) => (selected = f)} />
-            <Removed {draft} />
-          </div>
+        {#snippet errorSummary()}
+          {#if summary.length}
+            <div id="builder-errors" class="summary"><ErrorSummary items={summary} onreveal={reveal} /></div>
+          {/if}
+        {/snippet}
+        {#if loaded}
+          {#if tab === "settings"}
+            {@render errorSummary()}
+            {#if SettingsTab}<SettingsTab {draft} world={loaded.world} focusOn={focusing} onfocused={() => (focusing = null)} />{/if}
+          {:else}
+            <div class="list">
+              {@render errorSummary()}
+              <FieldList {draft} list={draft.schema.fields} label={name} depth={0} {selected} onselect={(f) => (selected = f)} />
+              <Removed {draft} />
+            </div>
+          {/if}
           {#if EditorView}
             <!-- Another draft is another sample: nothing typed for one carries to the next. -->
             {#key loaded.draft}
-              <EditorView {draft} world={loaded.world} baseline={loaded.entry} {selected} onselect={pick} />
+              <EditorView {draft} world={loaded.world} baseline={loaded.entry} {selected} onselect={pick} hidden={tab === "settings"} />
             {/key}
           {/if}
         {/if}

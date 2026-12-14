@@ -18,6 +18,7 @@
   import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
   import { carry } from "./carry.ts";
   import type { Draft } from "./draft.svelte.ts";
+  import { inSentence } from "./types.ts";
 
   // The editor view (D10): the real edit form, drawn from the draft, so the builder shows what a
   // writer will see. Reads are real; nothing typed here is ever sent.
@@ -27,7 +28,8 @@
     baseline,
     selected,
     onselect,
-  }: { draft: Draft; world: SchemaEntry[]; baseline: SchemaEntry | null; selected: Field | null; onselect: (f: Field) => void } = $props();
+    hidden = false,
+  }: { draft: Draft; world: SchemaEntry[]; baseline: SchemaEntry | null; selected: Field | null; onselect: (f: Field) => void; hidden?: boolean } = $props();
 
   type Obj = Record<string, unknown>;
   const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -50,8 +52,7 @@
   const kind = $derived(draft.schema.kind ?? "collection");
   const label = $derived(labelOf(draft.schema));
   const name = $derived(kind === "collection" ? label.plural : label.singular);
-  // In a sentence: "Add new post", but "Add new FAQ".
-  const inline = $derived(/^.[a-z]/.test(label.singular) ? label.singular.charAt(0).toLowerCase() + label.singular.slice(1) : label.singular);
+  const inline = $derived(inSentence(label.singular));
 
   /** Pairs each object in `copy` with the one at the same place in `live`. */
   function pair(copy: unknown, live: unknown, out: WeakMap<object, Field>) {
@@ -115,12 +116,17 @@
     [shown, form] = [{ schema, live }, next];
   }
 
-  // Drawn at once, then again at each pause of 150 ms in the draft's changes.
+  // Drawn at once, then again at each pause of 150 ms in the draft's changes. Hidden, it
+  // draws nothing, and draws at once when shown again.
   let drawn = false;
   $effect(() => {
     // Every key of the draft, so any change runs this.
     JSON.stringify(draft.schema);
     void [world, baseline, draft.version];
+    if (hidden) {
+      drawn = false;
+      return;
+    }
     if (!drawn) {
       drawn = true;
       untrack(derive);
@@ -226,7 +232,8 @@
   </div>
 {/snippet}
 
-<section aria-label={t("builder.view.label", { name })} class="view" bind:this={view}>
+<!-- Hidden, not gone, on the Settings tab: what's typed in the sample stays. -->
+<section aria-label={t("builder.view.label", { name })} class="view" {hidden} bind:this={view}>
   {#if shown && form}
     <!-- Says which pane this is where it sits beside or under the list. -->
     <p class="hint" aria-hidden="true">{t("builder.tab.view")}</p>

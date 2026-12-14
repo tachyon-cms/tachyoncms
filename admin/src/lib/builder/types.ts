@@ -4,6 +4,9 @@ import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import { ACCOUNT_KEYS, BLOCK_ROW_KEYS, RESERVED_FIELD_NAMES, builtInNames } from "./checks.ts";
 import { inBlockRow, levelOf } from "./moves.ts";
 
+/** A label inside a sentence: "Add new post", but "Add new FAQ". */
+export const inSentence = (label: string): string => (/^.[a-z]/.test(label) ? label.charAt(0).toLowerCase() + label.slice(1) : label);
+
 /** What a tab goes by in its settings and the field list: its label, its name, else its place. */
 export const tabTitle = (tab: { label?: string; name?: string }, i: number): string => tab.label || tab.name || t("builder.settings.tabN", { n: i + 1 });
 
@@ -112,6 +115,9 @@ export function offered(place: Place, world: SchemaEntry[]): { choice: TypeChoic
     choice.id === "upload" && !linkable.some((e) => holdsFiles(e.schema)) ? { choice, reason: t("builder.add.noFiles") } : { choice },
   );
 }
+
+/** Users' `name`, which setup and sign-in fill: it can't be removed or retyped (D9). */
+export const accountName = (schema: Schema, list: Field[], f: Field): boolean => schema.slug === "users" && f.name === "name" && levelOf(schema, list) === "";
 
 /** The names the server keeps for itself at `list`'s level (pass them to `apiName` with the
  * siblings' names). */
@@ -233,4 +239,45 @@ export function changeTypes(f: Field, world: SchemaEntry[]): string[] {
     default:
       return [];
   }
+}
+
+// The Settings tab's sections (D9), shared with the builder's error summary, which names a
+// type-level error by its section and links to it.
+
+/** The sections `s`'s Settings tab draws, in order. Users get Names and List screen; a shared
+ * block only Names. */
+export function sectionIds(s: Schema): string[] {
+  const kind = s.kind ?? "collection";
+  if (kind === "block") return ["names"];
+  if (s.slug === "users") return ["names", "list"];
+  const collection = kind === "collection";
+  return [
+    "names",
+    "editing",
+    "list",
+    ...(collection ? ["url", "linked", "files"] : []),
+    ...(collection && s.slug !== "folders" ? ["folders"] : []),
+    "access",
+    "preview",
+  ];
+}
+
+export const sectionTitle = (id: string): string =>
+  (({
+    names: () => t("builder.settings.names"),
+    editing: () => t("builder.settings.editing"),
+    list: () => t("builder.settings.listScreen"),
+    url: () => t("builder.settings.permalink"),
+    linked: () => t("builder.settings.whenLinked"),
+    files: () => t("builder.settings.files"),
+    folders: () => t("builder.settings.folders"),
+    access: () => t("builder.settings.access"),
+    preview: () => t("builder.settings.previewPane"),
+  }) as Record<string, () => string>)[id]?.() ?? "";
+
+/** The section a check's path is under. */
+export function sectionOf(path: string): string | undefined {
+  const [head, key] = path.split(".");
+  if (head === "admin" && (key === "preview" || key === "livePreview")) return "preview";
+  return ({ labels: "names", versions: "editing", admin: "list", url: "url", defaultPopulate: "linked", upload: "files", folders: "folders" } as Record<string, string>)[head];
 }

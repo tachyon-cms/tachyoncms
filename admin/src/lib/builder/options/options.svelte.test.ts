@@ -674,3 +674,32 @@ test("conditions on nested targets follow their rename", async () => {
   expect(cond(draft.schema.fields[1])).toBe("seo.headline");
   expect(cond(items[1])).toBe("items.caption");
 });
+
+test("users' name can't be removed or retyped; another of its fields can", async () => {
+  const users: Schema = {
+    slug: "users",
+    kind: "collection",
+    fields: [
+      { name: "name", type: "text", label: "Name", required: true },
+      { name: "bio", type: "text", label: "Bio" },
+      { name: "manager", type: "relationship", label: "Manager", relationTo: "users" },
+    ],
+  };
+  await open(users);
+  const name = await expand("Name");
+  expect(name.queryByRole("combobox", { name: "Change type" })).toBeNull();
+  expect(name.queryByText(/add a new field and remove this one/)).toBeNull();
+  // Nor renamed, moved or read through a link.
+  expect(name.queryByRole("button", { name: "Change" })).toBeNull();
+  expect(name.queryByRole("checkbox", { name: "Value from linked content" })).toBeNull();
+  await fireEvent.click(name.getByRole("button", { name: "More: Name" }));
+  expect(name.queryByRole("button", { name: "Delete" })).toBeNull();
+  expect(name.queryByRole("button", { name: "Move to…" })).toBeNull();
+  const bio = await expand("Bio");
+  expect(bio.getByRole("combobox", { name: "Change type" })).toBeTruthy();
+  expect(bio.getByRole("button", { name: "Change" })).toBeTruthy();
+  expect(bio.getByRole("checkbox", { name: "Value from linked content" })).toBeTruthy();
+  await fireEvent.click(bio.getByRole("button", { name: "More: Bio" }));
+  expect(bio.getByRole("button", { name: "Delete" })).toBeTruthy();
+  expect(bio.getByRole("button", { name: "Move to…" })).toBeTruthy();
+});

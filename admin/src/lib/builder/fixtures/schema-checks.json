@@ -445,6 +445,126 @@
       "expected": null
     },
     {
+      "name": "defaultPopulate: a field that isn't there",
+      "schema": {
+        "slug": "posts",
+        "defaultPopulate": {
+          "title": true,
+          "nope": true
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "meta",
+            "type": "group",
+            "fields": [
+              {
+                "name": "note",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "defaultPopulate.nope",
+        "message": "defaultPopulate[nope]: unknown field"
+      }
+    },
+    {
+      "name": "defaultPopulate: true and false mixed",
+      "schema": {
+        "slug": "posts",
+        "defaultPopulate": {
+          "title": true,
+          "meta": {
+            "note": false
+          }
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "meta",
+            "type": "group",
+            "fields": [
+              {
+                "name": "note",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "path": "defaultPopulate",
+        "message": "defaultPopulate: use either true or false throughout, not both"
+      }
+    },
+    {
+      "name": "defaultPopulate: fields, built-ins and a selection inside",
+      "schema": {
+        "slug": "posts",
+        "defaultPopulate": {
+          "title": true,
+          "id": true,
+          "updatedAt": true,
+          "meta": {
+            "note": true
+          }
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "meta",
+            "type": "group",
+            "fields": [
+              {
+                "name": "note",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "defaultPopulate: all false leaves fields out",
+      "schema": {
+        "slug": "posts",
+        "defaultPopulate": {
+          "title": false,
+          "status": false
+        },
+        "fields": [
+          {
+            "name": "title",
+            "type": "text"
+          },
+          {
+            "name": "meta",
+            "type": "group",
+            "fields": [
+              {
+                "name": "note",
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
       "name": "joinOnGlobal: nothing links to a global",
       "schema": {
         "slug": "site",
