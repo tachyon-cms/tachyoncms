@@ -329,6 +329,7 @@ fn why(e: ApiError) -> JobError {
             .join("; "),
         ApiError::NotFound => "document deleted".into(),
         ApiError::Unique(constraint) => format!("a value must be unique ({constraint})"),
+        ApiError::SchemaChanged(_) => crate::error::SCHEMA_CHANGED.into(),
         ApiError::Forbidden(d)
         | ApiError::Unauthorized(d)
         | ApiError::BadRequest(d)
@@ -340,7 +341,7 @@ fn why(e: ApiError) -> JobError {
 /// `why`, for a database error: a schema change or a database fault runs again.
 fn db(e: DbError) -> JobError {
     match e {
-        DbError::SchemaChanged | DbError::Sqlx(_) => JobError::Retry(e.to_string()),
+        DbError::SchemaChanged(_) | DbError::Sqlx(_) => JobError::Retry(e.to_string()),
         e => why(e.into()),
     }
 }
@@ -598,7 +599,7 @@ mod tests {
     #[test]
     fn database_faults_and_schema_changes_run_again() {
         for e in [
-            DbError::SchemaChanged,
+            DbError::SchemaChanged(Uuid::nil()),
             DbError::Sqlx(sqlx::Error::PoolTimedOut),
         ] {
             assert!(matches!(db(e), JobError::Retry(_)));
@@ -643,7 +644,7 @@ mod tests {
             JobError::Retry(_)
         ));
         assert!(matches!(
-            published(&c, DbError::SchemaChanged),
+            published(&c, DbError::SchemaChanged(Uuid::nil())),
             JobError::Retry(_)
         ));
     }

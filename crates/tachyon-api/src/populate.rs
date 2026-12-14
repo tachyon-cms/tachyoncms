@@ -538,8 +538,9 @@ pub(crate) async fn filtered_links_with(
 
 /// Refuses every link in `next`, about to be published in `conn`'s transaction, to a
 /// document with no published copy the caller may read: a draft may link to drafts,
-/// what's published may not. A hidden target and a missing one get the same error. Then
-/// `filtered_links`, every field sent.
+/// what's published may not. A hidden target and a missing one get the same error. A link
+/// the caller can't read at all stays, as `unseen_links` says. Then `filtered_links`,
+/// every field sent.
 ///
 /// Whether a target is readable isn't held by a lock. A target trashed meanwhile can't
 /// slip through: `sync_relations` re-checks every target under `FOR KEY SHARE`, which
@@ -570,8 +571,74 @@ pub(crate) async fn published_links(
         .into_iter()
         .map(|(collection_id, doc)| (doc.id, collection_id))
         .collect();
-    vouched_links(access, c, next, &Held::new(), &vouched)?;
+    let kept = unseen_links(conn, state, access, next, &vouched).await?;
+    vouched_links(access, c, next, &kept, &vouched)?;
     filtered_links(conn, state, access, c, &next.data, Sent::All, &linkable).await
+}
+
+/// The links in `next`, a stored draft about to be published, that `vouched` left out,
+/// that the caller can't read even as a draft, and whose target is live: kept, as a save
+/// keeps what's already in a document. `check_links` refuses such a link to whoever adds
+/// it, so the caller didn't, and refusing it would tell them it's there. One they can read
+/// is checked as ever. One to a document with no published copy is refused as a missing
+/// link, as a save refuses one to a document that's gone: what's live links only to what's
+/// live, whoever publishes. Nor are kept links judged by `filterOptions`, as on a save.
+///
+/// That refusal tells the publisher one thing about a document they can't read: whether
+/// it's live. It's accepted. Keeping such a link whatever its target would put links to
+/// unpublished drafts in published copies, showing anyone their IDs, and with a UUIDv7
+/// the time each was made. The publisher already sees the ID in their own read of the
+/// draft, and can't test IDs of their choosing, since a link they add is checked in full.
+/// For a scheduled publish, "already there" is "in the draft when it was scheduled": the
+/// job publishes that snapshot.
+async fn unseen_links(
+    conn: &mut PgConnection,
+    state: &AppState,
+    access: &Access,
+    next: &Prepared,
+    vouched: &Vouched,
+) -> Result<Held, ApiError> {
+    let mut ids: Vec<Uuid> = next
+        .relations
+        .iter()
+        .filter(|r| !vouched.contains(&(r.id, r.collection_id)))
+        .map(|r| r.id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(Held::new());
+    }
+    let mut read = access.linked_as_draft();
+    if let Some(users) = state.schemas.get(tachyon_db::auth::USERS) {
+        read.insert(users.id, Readable::published(None));
+    }
+    let seen: HashSet<Uuid> = query::get_many_matching(&mut *conn, &ids, &read, None)
+        .await?
+        .into_iter()
+        .map(|(_, doc)| doc.id)
+        .collect();
+    ids.retain(|id| !seen.contains(id));
+    if ids.is_empty() {
+        return Ok(Held::new());
+    }
+    let anyone: HashMap<Uuid, Readable> = state
+        .schemas
+        .all()
+        .iter()
+        .map(|c| (c.id, Readable::published(None)))
+        .collect();
+    let live: HashSet<(Uuid, Uuid)> = query::get_many_matching(&mut *conn, &ids, &anyone, None)
+        .await?
+        .into_iter()
+        .map(|(collection_id, doc)| (doc.id, collection_id))
+        .collect();
+    Ok(next
+        .relations
+        .iter()
+        .filter(|r| ids.binary_search(&r.id).is_ok() && live.contains(&(r.id, r.collection_id)))
+        .map(|r| (r.field.clone(), r.id))
+        .collect())
 }
 
 /// `check_links`' answer applied to the document as locked for the write: a link added

@@ -2431,6 +2431,13 @@ async fn select_and_populate_name_nothing_the_caller_cant_read(pool: PgPool) {
     )
     .await;
     let viewer = signed_in(visitor(&pool).await, "vic@example.com").await;
+    // `s.editor` is its own API instance, which hears of `payroll` only when the change
+    // reaches it; one started now has it from the start.
+    let editor = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "eve@example.com",
+    )
+    .await;
     let one = format!("/api/posts/{}", s.p1);
     // Each pair reads the same: one names something hidden, the other something that isn't
     // there at all.
@@ -2477,7 +2484,7 @@ async fn select_and_populate_name_nothing_the_caller_cant_read(pool: PgPool) {
         }
         let hidden = query.replace("{}", hidden);
         // Editors may name what they can read.
-        let res = get(&s.editor, &format!("{one}?{hidden}")).await;
+        let res = get(&editor, &format!("{one}?{hidden}")).await;
         assert_eq!(res.status, 200, "{hidden}: {}", res.json);
     }
 }

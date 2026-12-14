@@ -1,7 +1,7 @@
 //! Markdown in: GitHub-flavoured Markdown, with the extensions `to_markdown` writes
 //! (`:::block{…}` directives, `::ref{…}`, `doc:` links and `<u>`), read into rich text.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
@@ -347,6 +347,8 @@ struct Reader<'s, 'k> {
     starts: Vec<usize>,
     /// The lines holding a directive, each with where its colons start, until it's read.
     directives: HashMap<usize, usize>,
+    /// The directive lines the parser reads inside a list item.
+    listed: HashSet<usize>,
     root: &'k FieldKind,
     stack: Vec<Frame<'k>>,
     /// The marks on text read now, the outermost first.
@@ -415,6 +417,7 @@ impl<'s, 'k> Reader<'s, 'k> {
             src,
             starts,
             directives: HashMap::new(),
+            listed: HashSet::new(),
             root,
             stack: vec![Frame {
                 line: 1,
@@ -443,20 +446,25 @@ impl<'s, 'k> Reader<'s, 'k> {
         let mut found = Vec::new();
         for (n, &start) in self.starts.iter().enumerate() {
             let end = self.starts.get(n + 1).copied().unwrap_or(self.src.len());
-            let Some(at) = directive_at(&self.src[start..end]).map(|i| start + i) else {
+            let Some(offset) = directive_at(&self.src[start..end]) else {
                 continue;
             };
+            let at = start + offset;
             let colons = out[at..].iter().take_while(|&&b| b == b':').count();
             out[at] = b'#';
             out[at + 1..at + colons].fill(b' ');
             found.push((n + 1, at, colons));
         }
         let patched = String::from_utf8(out).expect("only ASCII colons were replaced");
-        let verbatim: Vec<Range<usize>> = Parser::new_ext(&patched, options())
-            .into_offset_iter()
-            .filter(|(e, _)| matches!(e, Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock)))
-            .map(|(_, r)| r)
-            .collect();
+        let mut verbatim: Vec<Range<usize>> = Vec::new();
+        let mut items: Vec<Range<usize>> = Vec::new();
+        for (e, r) in Parser::new_ext(&patched, options()).into_offset_iter() {
+            match e {
+                Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => verbatim.push(r),
+                Event::Start(Tag::Item) => items.push(r),
+                _ => {}
+            }
+        }
         // Lines in code and HTML blocks are put back as they were.
         let mut out = patched.into_bytes();
         for (line, at, colons) in found {
@@ -466,6 +474,9 @@ impl<'s, 'k> Reader<'s, 'k> {
                 out[at..at + colons].fill(b':');
             } else {
                 self.directives.insert(line, at);
+                if items.iter().any(|r| r.contains(&at)) {
+                    self.listed.insert(line);
+                }
             }
         }
         String::from_utf8(out).expect("only ASCII colons were replaced")
@@ -522,10 +533,15 @@ impl<'s, 'k> Reader<'s, 'k> {
             }
         }
         if let Some(&line) = self.directives.keys().min() {
-            return Err((
-                line,
-                "a directive must start its own line, indented less than four spaces".into(),
-            ));
+            // Where the parser put it, not how the line looks: four spaces in, a marker
+            // after a paragraph is the paragraph's text, and under an item it's a nested one.
+            let msg = if self.listed.contains(&line) {
+                "a directive can't sit inside a list item; put it on its own line, outside the list"
+                    .into()
+            } else {
+                "a directive must start its own line, indented less than four spaces".into()
+            };
+            return Err((line, msg));
         }
         if let Some(Frame {
             line,
@@ -1261,8 +1277,7 @@ fn list(
     Ok(n)
 }
 
-/// Where a line's directive starts, past any quote markers, list markers and task boxes,
-/// however many: the first of at least two colons.
+/// Where a line's directive starts, past any quote markers, list markers and task boxes.
 fn directive_at(line: &str) -> Option<usize> {
     let b = line.as_bytes();
     let skip = |mut i: usize| {
@@ -1283,7 +1298,11 @@ fn directive_at(line: &str) -> Option<usize> {
         let marker = match b.get(i) {
             Some(b'-' | b'+' | b'*') => 1,
             _ if listed && boxed => 3,
-            _ if digits > 0 && b.get(i + digits).is_some_and(|c| b".)".contains(c)) => digits + 1,
+            _ if (1..=9).contains(&digits)
+                && b.get(i + digits).is_some_and(|c| b".)".contains(c)) =>
+            {
+                digits + 1
+            }
             _ => 0,
         };
         match b.get(i + marker) {
@@ -1303,7 +1322,7 @@ fn attributes(s: &str) -> Option<Vec<(String, String)>> {
     let mut chars = s.strip_prefix('{')?.chars().peekable();
     let mut out: Vec<(String, String)> = Vec::new();
     // Keys so far, so a repeat is found without scanning `out` each time.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     loop {
         while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
         match chars.next()? {
@@ -1580,6 +1599,17 @@ mod tests {
     }
 
     #[test]
+    fn ten_digits_and_a_dot_are_text_not_a_list_before_a_directive() {
+        // A list number has nine digits at most, so this isn't an item: the line is a
+        // paragraph and its `::video{…}` is text, not a directive in a list.
+        let src = "1234567890. ::video{url=\"x\"}";
+        assert_eq!(
+            from_markdown(src, &body().kind),
+            Ok(doc(json!([para(json!([t(src)]))])))
+        );
+    }
+
+    #[test]
     fn markdown_refuses_with_line_numbers() {
         let html = "raw HTML isn't allowed; the only tags are <u>…</u> and <br>";
         let scheme = "links must start with http://, https://, mailto:, tel:, / or #";
@@ -1683,6 +1713,38 @@ mod tests {
                 "",
                 "line 2: a directive must start its own line, indented less than four spaces"
                     .into(),
+            ),
+            // #49: the directive sits inside a task item, so it never reaches the parser
+            // as a block; the message names the list rather than claiming the line isn't
+            // the directive's own.
+            (
+                &b,
+                "- [ ] ::video{url=\"x\"}",
+                "",
+                "line 1: a directive can't sit inside a list item; put it on its own line, outside the list".into(),
+            ),
+            (
+                &b,
+                "* [x] ::video{url=\"x\"}",
+                "",
+                "line 1: a directive can't sit inside a list item; put it on its own line, outside the list".into(),
+            ),
+            // A list marker four spaces in doesn't start an item after a paragraph: the
+            // line is the paragraph's, so the message is the indent's, not the list's.
+            (
+                &b,
+                "text\n    - ::video{url=\"x\"}",
+                "",
+                "line 2: a directive must start its own line, indented less than four spaces"
+                    .into(),
+            ),
+            // Four spaces in under an item is a nested item (here a task's): the list's
+            // message.
+            (
+                &b,
+                "- a\n    - [ ] ::video{url=\"x\"}",
+                "",
+                "line 2: a directive can't sit inside a list item; put it on its own line, outside the list".into(),
             ),
             (
                 &b,

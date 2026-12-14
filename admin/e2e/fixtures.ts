@@ -65,6 +65,12 @@ export const test = base.extend<Fixtures & { csp: string[] }, WorkerFixtures>({
     await watchCsp(context, csp);
     await use(context);
   },
+  // A route handler still running when the test ends (a list that keeps polling, say) meets a
+  // closed page; what it throws then says nothing about the test, so it's dropped.
+  page: async ({ page }, use) => {
+    await use(page);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  },
   newContext: async (
     { browser, csp, contextOptions, baseURL, ignoreHTTPSErrors, viewport, userAgent, deviceScaleFactor, isMobile, hasTouch, locale },
     use,
