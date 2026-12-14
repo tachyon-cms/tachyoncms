@@ -58,3 +58,7 @@ test("every file using the builder's text loads it first", () => {
   }
   expect(late).toEqual([]);
 });
+
+test("no builder text points writers at a plan step", () => {
+  for (const text of [...Object.values(builder), ...Object.values(deleting)]) expect(text).not.toMatch(/\bsteps?\b/i);
+});

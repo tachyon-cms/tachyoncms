@@ -257,7 +257,7 @@ test("access and preview URLs ride along untouched", async () => {
   const access = { read: true, update: { role: "admin" } };
   const admin = { preview: { url: "/preview/{slug}" }, group: "Content" };
   const draft = open(posts({ access, admin }));
-  const rules = screen.getByText((_, el) => el?.tagName === "P" && el.textContent === "Custom rules: read, update (edited in step 3) · Admins can do everything");
+  const rules = screen.getByText((_, el) => el?.tagName === "P" && el.textContent === "Custom rules: read, update, set in the schema file · Admins can do everything");
   expect([...rules.querySelectorAll("code")].map((c) => c.textContent)).toEqual(["read", "update"]);
   const preview = screen.getByText((_, el) => el?.tagName === "P" && el.textContent === "preview.url /preview/{slug}");
   expect(preview.querySelector("code")?.textContent).toBe("preview.url");
