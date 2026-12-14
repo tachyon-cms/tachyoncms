@@ -25,12 +25,13 @@ test("an empty install opens on setup, and setup signs you in", { tag: "@cross" 
     // Step 2: the install has nothing of its own yet. The shared one gets schema.json next.
     await expect(page.getByRole("heading", { name: "Start with" })).toBeFocused();
     await expect(page.getByRole("radio", { name: /^Blog/ })).toBeChecked();
+    for (const name of ["Business", "Docs", "Nothing"]) await expect(page.getByRole("radio", { name: new RegExp(`^${name}`) })).not.toBeChecked();
     await expectAccessible(page);
     await page.getByRole("radio", { name: /^Nothing/ }).check();
     await page.getByRole("button", { name: "Finish setup" }).click();
     await expect(page).toHaveURL(`${base}/admin/`);
     await expect(accountMenu(page)).toBeVisible();
-    await expect(page.getByRole("button", { name: "start from a template" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "start from a template" })).toHaveAttribute("href", "/admin/content-types/?template");
 
     // Done once: from now on setup sends a newcomer to sign in.
     const other = await (await newContext()).newPage();
@@ -190,3 +191,33 @@ test("the WordPress test: setup, the Blog starter, an image, a post with links, 
     await own.stop();
   }
 });
+
+// D19: the other two starters, each on an install of its own, made in order and in the menu.
+for (const [name, done, labels] of [
+  ["Business", "Your business site is ready to fill in.", ["Media", "Heroes", "Calls to action", "Services", "Team", "Testimonials", "Pages", "Site", "Navigation"]],
+  ["Docs", "Your docs are ready to write in.", ["Media", "Sections", "Docs", "Site", "Docs navigation"]],
+] as const) {
+  test(`setup with ${name}`, async ({ page }) => {
+    test.setTimeout(90_000);
+    const own = await ownInstall();
+    try {
+      await page.goto(`${own.base}/admin/`);
+      await createAccount(page);
+      await expect(page.getByRole("heading", { name: "Start with" })).toBeFocused();
+      await page.getByRole("radio", { name: new RegExp(`^${name}`) }).check();
+      await page.getByRole("button", { name: "Finish setup" }).click();
+      const progress = page.getByRole("list", { name: `${name} starter progress` });
+      await expect(progress).toBeFocused();
+      await expect(page.locator("p.done")).toHaveText(done);
+      for (const label of labels) await expect(progress.getByRole("listitem").filter({ hasText: label }).first()).toContainText("Added");
+      await expectAccessible(page);
+      await page.getByRole("button", { name: "Go to the dashboard" }).click();
+      await expect(page).toHaveURL(`${own.base}/admin/`);
+      const sidebar = page.getByRole("navigation", { name: "Main" });
+      for (const label of name === "Business" ? ["Services", "Pages", "Media"] : ["Docs", "Sections", "Media"])
+        await expect(sidebar.getByRole("link", { name: label, exact: true })).toBeVisible();
+    } finally {
+      await own.stop();
+    }
+  });
+}

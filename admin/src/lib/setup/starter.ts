@@ -1,25 +1,38 @@
 import { request } from "#lib/api/client.ts";
 import { ApiError } from "#lib/api/errors.ts";
 import { settled } from "#lib/api/jobs.ts";
+import { t } from "#lib/i18n/t.ts";
 import type { Schema, SchemaEntry } from "#lib/session.svelte.ts";
-import blog from "./blog.json";
+import type { Template } from "./templates.ts";
 
-/** The Blog starter's schemas, in `tachyon schema export` format, each after what it links to. */
-export const BLOG = blog.collections as Schema[];
+/** A template's name, as setup offers it. */
+export const templateName = (id: Template["id"]): string =>
+  ({ blog: t("setup.blog"), business: t("setup.business"), docs: t("setup.docs") })[id];
 
 /** An entry's progress; "stopped" is one never sent because an earlier one failed. */
 export type StepState = "waiting" | "working" | "made" | "skipped" | "failed" | "stopped";
-export type StarterResult = { made: string[]; skipped: string[]; error?: ApiError; failed?: string; aborted?: boolean };
-type Options = { signal?: AbortSignal; pollMs?: number; polls?: number };
+export type StarterResult = {
+  made: string[];
+  skipped: string[];
+  error?: ApiError;
+  failed?: string;
+  aborted?: boolean;
+  /** The slugs that already exist, when the template was refused whole and nothing was sent. */
+  refused?: string[];
+};
+type Options = { existing?: SchemaEntry[]; signal?: AbortSignal; pollMs?: number; polls?: number };
 /** Makes each schema with `POST /api/admin/collections`, one at a time and in order. A 409
  * with code `taken` skips that entry and reports it; any other error stops there,
  * leaving what was made. A create the server queues counts once its job is done. `onStep`
- * hears each entry's progress; after `signal` aborts nothing more is sent or reported. */
+ * hears each entry's progress; after `signal` aborts nothing more is sent or reported. When any
+ * slug is already in `existing`, nothing is sent: the result names them in `refused` (R23). */
 export async function applyStarter(
   entries: Schema[],
   onStep?: (slug: string, state: StepState) => void,
   opts: Options = {},
 ): Promise<StarterResult> {
+  const refused = taken(entries, opts.existing ?? []);
+  if (refused.length) return { made: [], skipped: [], refused };
   const result: StarterResult = { made: [], skipped: [] };
   const { signal } = opts;
   for (const entry of entries) {
@@ -45,6 +58,15 @@ export async function applyStarter(
     onStep?.(entry.slug, "made");
   }
   return result;
+}
+
+/** "media, pages and site", as the refusal names them: en-GB, so no comma before "and". */
+export const andList = (items: string[]): string => new Intl.ListFormat("en-GB", { type: "conjunction" }).format(items);
+
+/** The slugs of `entries` that `schemas` already has, sorted. */
+export function taken(entries: Schema[], schemas: SchemaEntry[]): string[] {
+  const have = new Set(schemas.map((e) => e.schema.slug));
+  return entries.map((e) => e.slug).filter((slug) => have.has(slug)).sort();
 }
 
 /** Whether the install has no collections or globals of its own: built-ins and shared blocks

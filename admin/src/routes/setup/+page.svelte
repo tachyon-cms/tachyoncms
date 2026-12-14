@@ -10,6 +10,7 @@
   import Password from "#lib/ui/Password.svelte";
   import Starter from "#lib/setup/Starter.svelte";
   import { ownsNothing } from "#lib/setup/starter.ts";
+  import type { Template } from "#lib/setup/templates.ts";
 
   const fields = ["name", "email", "password"] as const;
   let tryAnyway = $state(false);
@@ -21,10 +22,17 @@
   let summary = $state<HTMLElement>();
   // Step 2 (D19): what the new install starts with. `attempt` remounts the starter to try again.
   let step = $state(1);
-  let start = $state<"blog" | "nothing">("blog");
-  let applying = $state(false);
+  let start = $state<Template["id"] | "nothing">("blog");
+  // The chosen template, loaded on Finish so the wizard doesn't carry all three.
+  let template = $state<Template>();
   let attempt = $state(0);
   let heading = $state<HTMLElement>();
+  const choices = [
+    ["blog", t("setup.blog"), t("setup.blogHint")],
+    ["business", t("setup.business"), t("setup.businessHint")],
+    ["docs", t("setup.docs"), t("setup.docsHint")],
+    ["nothing", t("setup.nothing"), t("setup.nothingHint")],
+  ] as const;
 
   const fieldError = (name: string) => errors.find((e) => e.path === name)?.message;
   const label = (path: string) =>
@@ -39,10 +47,11 @@
   const dashboard = () => goto(resolve("/"), { replaceState: true });
   const code = (text: string) => text.split("`");
 
-  function finish(e: SubmitEvent) {
+  async function finish(e: SubmitEvent) {
     e.preventDefault();
-    if (start === "blog") applying = true;
-    else void dashboard();
+    if (start === "nothing") return void dashboard();
+    const id = start;
+    template = (await import("#lib/setup/templates.ts")).TEMPLATES.find((t) => t.id === id);
   }
 
   async function submit(e: SubmitEvent) {
@@ -100,9 +109,9 @@
 <main>
   {#if step === 2}
     <h1 tabindex="-1" bind:this={heading} id="start-heading">{t("setup.startTitle")}</h1>
-    {#if applying}
+    {#if template}
       {#key attempt}
-        <Starter>
+        <Starter {template}>
           {#snippet children(r)}
             <div class="actions">
               {#if r.error}<button type="button" onclick={() => attempt++}>{t("errors.retry")}</button>{/if}
@@ -114,7 +123,7 @@
     {:else}
       <form method="post" onsubmit={finish}>
         <div class="choices" role="radiogroup" aria-labelledby="start-heading">
-          {#each [["blog", t("setup.blog"), t("setup.blogHint")], ["nothing", t("setup.nothing"), t("setup.nothingHint")]] as [value, name, hint] (value)}
+          {#each choices as [value, name, hint] (value)}
             <label class="choice">
               <input type="radio" name="start" {value} bind:group={start} aria-describedby="{value}-hint" />
               <span class="choice-name">{name}</span>

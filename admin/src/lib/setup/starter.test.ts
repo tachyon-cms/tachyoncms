@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { applyStarter, BLOG, ownsNothing } from "./starter.ts";
+import { applyStarter, ownsNothing } from "./starter.ts";
+import { TEMPLATES } from "./templates.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
 
 const fetchMock = vi.fn<typeof fetch>();
@@ -18,7 +19,7 @@ afterEach(() => {
 const entries = [{ slug: "a", fields: [] }, { slug: "b", fields: [] }, { slug: "c", fields: [] }];
 
 test("the Blog starter is media, categories, pages, posts and the site global, in that order", () => {
-  expect(BLOG.map((e) => e.slug)).toEqual(["media", "categories", "pages", "posts", "site"]);
+  expect(TEMPLATES[0].entries.map((e) => e.slug)).toEqual(["media", "categories", "pages", "posts", "site"]);
 });
 
 test("each entry is posted on its own, in order", async () => {

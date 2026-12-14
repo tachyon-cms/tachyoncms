@@ -109,4 +109,49 @@ test.describe("content types", { tag: "@cross" }, () => {
       await own.stop();
     }
   });
+
+  // R23: a template whose content types already exist is refused whole, and nothing is sent.
+  test("on a Blog install the template dialog refuses Business and sends nothing", async ({ page }) => {
+    test.setTimeout(90_000);
+    const own = await ownInstall();
+    try {
+      const anon = await request.newContext({ baseURL: own.base, ignoreHTTPSErrors: true, extraHTTPHeaders: { origin: own.base } });
+      const made = await anon.post("/api/setup", { data: { ...ADMIN, password: PASSWORD } });
+      expect(made.status(), await made.text()).toBe(201);
+      await anon.dispose();
+
+      // The dashboard's link opens the dialog on the Content types screen; Blog goes on from there.
+      await signIn(page, { email: ADMIN.email }, own.base);
+      await page.getByRole("link", { name: "start from a template" }).click();
+      await expect(page).toHaveURL(/\/admin\/content-types\/\?template$/);
+      let dialog = page.getByRole("dialog", { name: "Start from a template" });
+      await expect(dialog.getByRole("group", { name: "Business" })).toContainText("Services");
+      await expectAccessible(page);
+      await dialog.getByRole("button", { name: "Add Blog" }).click();
+      await expect(dialog.getByRole("list", { name: "Blog starter progress" })).toBeFocused();
+      await expect(dialog.locator("p.done")).toHaveText("Your blog is ready to write in.");
+      await dialog.getByRole("button", { name: "Close" }).click();
+      await expect(dialog).toHaveCount(0);
+      await expect(typeRow(page, "Posts")).toBeVisible();
+      // The sidebar has them without a reload.
+      await expect(sidebar(page).getByRole("link", { name: "Posts", exact: true })).toBeVisible();
+
+      const posts: string[] = [];
+      page.on("request", (r) => r.method() === "POST" && r.url().includes("/api/admin/collections") && posts.push(r.url()));
+      await page.getByRole("button", { name: "Start from a template" }).click();
+      dialog = page.getByRole("dialog", { name: "Start from a template" });
+      const business = dialog.getByRole("group", { name: "Business" });
+      await expect(business).toContainText(
+        "Business can't be added: this site already has media, pages and site. Templates are for a fresh site, or one without those content types.",
+      );
+      await expect(business.getByRole("button")).toHaveCount(0);
+      await expect(dialog.getByRole("button", { name: /^Add / })).toHaveCount(0);
+      await expectAccessible(page);
+      await dialog.getByRole("button", { name: "Close" }).click();
+      await expect(page.getByRole("button", { name: "Start from a template" })).toBeFocused();
+      expect(posts).toEqual([]);
+    } finally {
+      await own.stop();
+    }
+  });
 });
