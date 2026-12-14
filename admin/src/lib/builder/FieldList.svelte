@@ -48,6 +48,7 @@
       b.focus(added, "label");
     }}
     onclose={() => (adding = false)}
+    locked={b.locked}
   />
 {/if}
 

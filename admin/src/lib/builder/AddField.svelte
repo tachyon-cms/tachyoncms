@@ -22,6 +22,7 @@
     list,
     onadd,
     onclose,
+    locked = false,
   }: {
     place: { top: boolean; inList: boolean; global: boolean };
     world: SchemaEntry[];
@@ -35,6 +36,8 @@
     list: Field[];
     onadd: (f: Field) => void;
     onclose: () => void;
+    /** A change started running while this was open: the add is refused, with the reason. */
+    locked?: boolean;
   } = $props();
   const uid = $props.id();
 
@@ -157,6 +160,7 @@
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
+    if (locked) return;
     tried = true;
     const first = Object.keys(errors)[0];
     if (!first) return onadd(build());
@@ -319,8 +323,10 @@
       {/if}
     </div>
 
+    <!-- The button stays enabled-looking and refuses with this reason, as the delete confirm does. -->
+    {#if locked}<p class="field-error" id="{uid}-locked" role="alert">{t("builder.add.locked")}</p>{/if}
     <div class="dialog-actions">
-      <button type="submit" class="primary">{t("builder.add.submit")}</button>
+      <button type="submit" class="primary" aria-describedby={locked ? `${uid}-locked` : undefined}>{t("builder.add.submit")}</button>
       <button type="button" onclick={onclose}>{t("session.cancel")}</button>
     </div>
   </form>

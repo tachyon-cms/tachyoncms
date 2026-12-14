@@ -360,3 +360,31 @@ test("a running change's follow, cut short by another type, doesn't load again",
   expect(vi.mocked(request).mock.calls.filter(([, p]) => p === "/api/admin/collections/pages")).toHaveLength(1);
   vi.useRealTimers();
 });
+
+test("the Settings tab is held read-only while a change runs", async () => {
+  at.url = new URL("https://x.test/admin/content-types/edit/posts/?tab=settings");
+  const running = twoFields({ pendingJob: { id: "j1", kind: "schema_change", state: "running", runAt: "2026-12-08T10:42:00Z" } });
+  vi.mocked(request).mockImplementation(async (_m, path) => (path === "/api/admin/collections" ? { docs: [running] } : path.startsWith("/api/admin/jobs/") ? new Promise(() => {}) : running) as never);
+  render(Builder, { slug: "posts" });
+  const singular = await screen.findByRole("textbox", { name: "Singular" });
+  expect(singular.matches(":disabled")).toBe(true);
+});
+
+test("an Add field dialog open when a change starts running refuses the add", async () => {
+  const job = { id: "j1", kind: "schema_preview", state: "queued", attempts: 0, runAt: "2026-12-08T10:42:00Z", finishedAt: null, result: null };
+  dialogs();
+  const entry = twoFields();
+  vi.mocked(request).mockImplementation(async (m, path) => {
+    if (m === "POST") return { job } as never;
+    if (path.startsWith("/api/admin/jobs/")) return new Promise(() => {}) as never;
+    return (path === "/api/admin/collections" ? { docs: [entry] } : entry) as never;
+  });
+  render(Builder, { slug: "posts" });
+  await fireEvent.click(await screen.findByRole("button", { name: /^Title, / }));
+  await fireEvent.input(screen.getByRole("textbox", { name: "Label" }), { target: { value: "Heading" } });
+  await fireEvent.click(screen.getAllByRole("button", { name: "Add field" }).at(-1)!);
+  const adding = screen.getByRole("dialog", { name: "Add a field to Posts" });
+  // jsdom doesn't make the page inert behind a modal, so the review can start underneath it.
+  await fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
+  expect(await within(adding).findByRole("alert")).toBeTruthy();
+});
