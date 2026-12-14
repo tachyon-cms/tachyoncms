@@ -280,7 +280,7 @@
   "builder.settings.populates": "Other content that links here gets:",
   "builder.settings.customSelection": "plus a custom selection inside {fields}",
   "builder.settings.inFolders": "Let writers file {plural} in folders",
-  "builder.settings.typeRules": "Custom rules: {rules} (edited in step 3) · Admins can do everything",
+  "builder.settings.typeRules": "Custom rules: {rules}, set in the schema file · Admins can do everything",
   "builder.settings.admins": "Admins can do everything",
   "builder.settings.noPreview": "Not set (the preview pane comes in v0.9.0)",
   "builder.settings.usedIn": "Used in:",
