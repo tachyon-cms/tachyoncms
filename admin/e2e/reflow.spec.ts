@@ -1,5 +1,5 @@
 import type { APIRequestContext } from "@playwright/test";
-import { everyKind, expect, expectAccessible, ownInstall, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
+import { createAccount, everyKind, expect, expectAccessible, ownInstall, signIn, tab, test, uniqueTitle } from "./fixtures.ts";
 import { png } from "./media.ts";
 
 // Reflow (WCAG 1.4.10): at 320 CSS px wide no screen scrolls sideways. A list's table may
@@ -215,9 +215,25 @@ test.describe("320 px reflow", { tag: "@cross" }, () => {
     await everyControlReachable(page, "dialog[open]");
   });
 
+  // On an install of its own: the shared server's list holds every type the suite has made by
+  // then, and tabbing through hundreds of rows outlasts the test on Firefox.
   test("the content types list and its template dialog", async ({ page }) => {
-    await signIn(page, "admin");
-    await page.goto("/admin/content-types/");
+    test.setTimeout(90_000);
+    const own = await ownInstall();
+    try {
+      await page.goto(`${own.base}/admin/`);
+      await createAccount(page);
+      await page.getByRole("radio", { name: /^Blog/ }).check();
+      await page.getByRole("button", { name: "Finish setup" }).click();
+      await expect(page.locator("p.done")).toBeVisible();
+      await page.goto(`${own.base}/admin/content-types/`);
+      await reachableTypes(page);
+    } finally {
+      await own.stop();
+    }
+  });
+
+  async function reachableTypes(page: import("@playwright/test").Page) {
     await expect(page.getByRole("table")).toBeVisible();
     await noSidewaysScroll(page);
     await page.getByRole("button", { name: "Add new" }).press("Enter");
@@ -228,7 +244,7 @@ test.describe("320 px reflow", { tag: "@cross" }, () => {
     await expect(page.getByRole("dialog", { name: "Start from a template" })).toBeVisible();
     await noSidewaysScroll(page);
     await everyControlReachable(page, "dialog[open]");
-  });
+  }
 
   test("the new content type form", async ({ page }) => {
     await signIn(page, "admin");
