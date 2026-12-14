@@ -5,7 +5,7 @@
   import { goto } from "$app/navigation";
   import { request } from "#lib/api/client.ts";
   import { ApiError, networkError } from "#lib/api/errors.ts";
-  import { follow, type JobStatus } from "#lib/api/jobs.ts";
+  import { follow, type JobState, type JobStatus } from "#lib/api/jobs.ts";
   import { t } from "#lib/i18n/t.ts";
   import { builderHref, typesHref } from "#lib/nav.ts";
   import { fieldLabel, humanise, labelOf } from "#lib/schema/labels.ts";
@@ -37,6 +37,8 @@
   let referrers = $state<Referrer[]>([]);
   let problem = $state<Problem>();
   let busy = $state<false | "deleting" | "job">(false);
+  // A queued delete's state, as the review dialog shows a queued save's.
+  let jobState = $state<JobState>();
   let typed = $state("");
   let mismatch = $state(false);
   let downloading = $state(false);
@@ -75,7 +77,13 @@
     return t("builder.settings.usedAt", { type, field: f ? fieldLabel(f) : humanise(r.path.split(".").at(-1) ?? r.path) });
   }
   // Once per type and place: a referrer the server lists twice (by path and by check) is one link.
-  const places = $derived(referrers.map((r) => ({ slug: r.slug, text: place(r) })).filter((p, i, all) => all.findIndex((x) => x.text === p.text) === i));
+  // One named indirectly (an access rule, a join's filter) carries the server's words for what
+  // it is, as its type's name alone doesn't say what to change.
+  const places = $derived(
+    referrers
+      .map((r) => ({ slug: r.slug, text: place(r), note: !r.path && r.message ? r.message : undefined }))
+      .filter((p, i, all) => all.findIndex((x) => x.text === p.text && x.note === p.note) === i),
+  );
   // The sentence around the links, split where each goes.
   const why = $derived(
     t("builder.delete.referrers", { count: places.length })
@@ -152,7 +160,8 @@
       }
       if ("job" in out) {
         busy = "job";
-        await follow(out.job.id, { signal: stop.signal });
+        jobState = out.job.state;
+        await follow(out.job.id, { signal: stop.signal, onState: (s) => (jobState = s) });
       }
       await loadSession();
       announceSchemas();
@@ -180,14 +189,17 @@
       <p role="status">{t("builder.delete.checking")}</p>
     {:else if busy}
       <p role="status">{t("builder.delete.deleting", { name })}</p>
-      {#if busy === "job"}<p>{t("builder.delete.big")}</p>{/if}
+      {#if busy === "job"}
+        <p>{t("builder.delete.big")}</p>
+        <p class="small" role="status">{jobState === "queued" ? t("builder.review.state.queued") : t("builder.review.state.running")}</p>
+      {/if}
     {:else if places.length}
       <p>
         {#each why as part, i (i)}
           {#if part === "{first}"}
-            <a href={builderHref(places[0].slug, { tab: "fields" })}>{places[0].text}</a>
+            <a href={builderHref(places[0].slug, { tab: "fields" })}>{places[0].text}</a>{#if places[0].note}{t("builder.delete.because", { reason: places[0].note })}{/if}
           {:else if part === "{rest}"}
-            {#each places.slice(1) as p, j (p.text)}{#if j}{t("builder.settings.listSep")}{/if}<a href={builderHref(p.slug, { tab: "fields" })}>{p.text}</a>{/each}
+            {#each places.slice(1) as p, j (`${p.text}|${p.note}`)}{#if j}{t("builder.settings.listSep")}{/if}<a href={builderHref(p.slug, { tab: "fields" })}>{p.text}</a>{#if p.note}{t("builder.delete.because", { reason: p.note })}{/if}{/each}
           {:else}{part}{/if}
         {/each}
       </p>

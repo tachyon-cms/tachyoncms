@@ -111,3 +111,35 @@ test("the typed confirm refuses with a message until it matches", async () => {
   expect(announceSchemas).toHaveBeenCalled();
   expect(vi.mocked(goto).mock.calls[0]).toEqual(["/admin/content-types/", { state: { deleted: "Deleted Products." } }]);
 });
+
+test("a referrer with no field path says what kind of reference it is", async () => {
+  on(PREVIEW, counts({ referrers: [{ slug: "posts", place: "access.read", message: "access.read names products, which won't exist" }] }));
+  open();
+  const why = await screen.findByText(/links here/);
+  expect(why.textContent).toBe("Posts (access.read names products, which won't exist) links here. Change it first.");
+  expect(screen.getByRole("link", { name: "Posts" }).getAttribute("href")).toBe("/admin/content-types/edit/posts/?tab=fields");
+});
+
+test("a big delete shows its job's states", async () => {
+  vi.useFakeTimers();
+  try {
+    const job = (state: string) => ({ id: "j9", kind: "schema_delete", state, attempts: 0, runAt: "2026-12-08T10:42:00Z", finishedAt: null, result: null });
+    on(PREVIEW, counts());
+    on(DELETE, { job: job("queued") });
+    on("GET /api/admin/jobs/j9", job("queued"), job("running"), job("done"));
+    open();
+    await vi.waitFor(() => screen.getByRole("textbox", { name: 'Type "Products" to confirm' }));
+    await fireEvent.input(screen.getByRole("textbox"), { target: { value: "Products" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Delete Products and everything in it" }));
+    await vi.waitFor(() => expect(screen.getByText("This one is big, so it runs in the background. You can leave this page; it carries on.")).toBeTruthy());
+    expect(screen.getByText("Waiting to start")).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(screen.getByText("Waiting to start")).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(screen.getByText("Running")).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -34,5 +34,6 @@
   "builder.delete.cancel": "Cancel",
   "builder.delete.deleting": "Deleting {name}…",
   "builder.delete.big": "This one is big, so it runs in the background. You can leave this page; it carries on.",
-  "builder.delete.done": "Deleted {name}."
+  "builder.delete.done": "Deleted {name}.",
+  "builder.delete.because": " ({reason})"
 }
