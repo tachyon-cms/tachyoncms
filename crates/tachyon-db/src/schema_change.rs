@@ -18,14 +18,14 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 use tachyon_core::access::check_rules;
 use tachyon_core::diff::{
-    Change, LinkChange, Renames, SchemaDiff, diff, filter_before_renames, migrate_document, relink,
+    Change, LinkChange, Renames, SchemaDiff, diff, error_change_path, filter_before_renames,
+    holds_value, is_under, migrate_document, old_path, relink,
 };
 use tachyon_core::query::{Readable, check_status, parse_filter_with};
-use tachyon_core::validate::Mode;
 use tachyon_core::validate::RelationRef;
+use tachyon_core::validate::{MAX_ERRORS, Mode};
 use tachyon_core::{
-    CollectionKind, CollectionSchema, FieldError, SchemaError, relations, validate_document,
-    validate_document_in,
+    CollectionKind, CollectionSchema, FieldError, SchemaError, relations, validate_document_in,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -51,8 +51,16 @@ pub struct Preview {
     /// Unique fields whose values aren't unique across live documents.
     pub duplicates: Vec<String>,
     pub needs_confirmation: bool,
-    /// Live documents that lose a link because its collection is no longer allowed.
+    /// Live documents that lose a link because its collection is no longer allowed, in
+    /// their published copy, their draft, or both.
     pub cleared: i64,
+    /// For each change that can lose data, the live documents it costs, keyed by the path
+    /// the change names: a removed field's or block type's documents holding a value, a
+    /// retyped field's holding one the new type refuses, a retargeted link's holding a link
+    /// the new targets refuse. A document counts once when its published copy, its draft,
+    /// or both lose it. Two changes naming one path (`x` removed, and `y` renamed to `x`
+    /// and retyped) add up under it. A shared block's are under `collections`.
+    pub holding: BTreeMap<String, i64>,
     pub indexes: IndexChanges,
     /// Versions the change deletes: those past a lowered `maxVersions`, or every one when
     /// `versions` goes. A version a pending job holds is kept.
@@ -526,6 +534,7 @@ impl Preview {
             duplicates: Vec::new(),
             needs_confirmation: false,
             cleared: 0,
+            holding: BTreeMap::new(),
             indexes: IndexChanges::default(),
             pruned: 0,
             holding_files: 0,
@@ -537,6 +546,7 @@ impl Preview {
 
 /// A shared block's preview: its own change, and each schema it reaches. It loses data only
 /// through those, so only they can need confirmation.
+/// `holding` stays with each of them: the same block sits at a different path in each.
 fn summarize(own: &SchemaDiff, reached: Vec<(String, Preview)>) -> Preview {
     let mut duplicates: Vec<String> = reached
         .iter()
@@ -1356,6 +1366,28 @@ async fn scan(
     // Relationships whose targets changed: links are reshaped, and dropped where their
     // collection is no longer allowed.
     let links = &p.diff.links;
+    let losses: Vec<(String, Loss)> = p
+        .diff
+        .changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::Removed { path, .. } => Some((path.clone(), Loss::Removed)),
+            Change::TypeChanged { path, to, .. } => Some((
+                path.clone(),
+                Loss::Retyped {
+                    stored: old_path(&part.renames, path),
+                    // As `migrate_document` prunes them: these store nothing.
+                    gone: matches!(*to, "virtual" | "join"),
+                },
+            )),
+            Change::Retargeted { path, .. } => Some((path.clone(), Loss::Retargeted)),
+            _ => None,
+        })
+        .collect();
+    for (path, _) in &losses {
+        p.holding.insert(path.clone(), 0);
+    }
+    let mut lost = vec![false; losses.len()];
     let mut seen: HashMap<&str, HashSet<String>> = HashMap::new();
     let mut duplicates = BTreeSet::new();
     // A change to any `filterOptions` rechecks every filtered link: one that no longer fits
@@ -1370,17 +1402,34 @@ async fn scan(
         let mut filtered = Vec::new();
         for row in rows.iter().filter(|r| r.live) {
             p.documents += 1;
-            // A draft is checked when it's published, and drafts needn't be unique.
-            let Some(published) = &row.data else {
-                continue;
-            };
-            let mut migrated = migrate_document(data, &part.renames, published);
-            if relink(data, &mut migrated, links) {
+            lost.fill(false);
+            // A draft loses what its next publish would; one the same as the published copy
+            // loses nothing more.
+            let mut draft_dropped = false;
+            if !losses.is_empty()
+                && let Some(draft) = &row.draft
+                && row.data.as_ref() != Some(draft)
+            {
+                draft_dropped = check_copy(part, links, &losses, draft, Mode::Draft, &mut lost).2;
+            }
+            let checked_copy = row
+                .data
+                .as_ref()
+                .map(|d| check_copy(part, links, &losses, d, Mode::Full, &mut lost));
+            for ((path, _), _) in losses.iter().zip(&lost).filter(|(_, l)| **l) {
+                if let Some(n) = p.holding.get_mut(path) {
+                    *n += 1;
+                }
+            }
+            // A document loses a link when either copy does, as `holding` counts it.
+            let dropped = checked_copy.as_ref().is_some_and(|(_, _, d)| *d);
+            if dropped || draft_dropped {
                 p.cleared += 1;
             }
-            let errors = validate_document(data, &Value::Object(Map::new()), Some(&migrated))
-                .err()
-                .unwrap_or_default();
+            // A draft is checked when it's published, and drafts needn't be unique.
+            let Some((migrated, errors, _)) = checked_copy else {
+                continue;
+            };
             if refilter {
                 filtered.extend(
                     relations(data, &migrated)
@@ -1429,6 +1478,80 @@ async fn scan(
     p.needs_confirmation =
         p.diff.is_destructive() || p.invalid > 0 || p.pruned > 0 || p.holding_files > 0;
     Ok(p)
+}
+
+/// A change that can lose data, as `scan` counts it in each document.
+enum Loss {
+    /// A removed field or block type: lost where the copy holds a value.
+    Removed,
+    /// A retyped field: lost where the copy holds a value at `stored`, its path before
+    /// renames, that the new field refuses, or any value when it stores nothing (`gone`).
+    Retyped { stored: String, gone: bool },
+    /// A retargeted link: lost where a link the new targets refuse is dropped.
+    Retargeted,
+}
+
+/// One copy of a document in `part`, migrated and relinked as a write would, with its
+/// errors as `mode` judges them and whether a link was dropped. Sets `lost[i]` for each of
+/// `losses` the copy loses.
+fn check_copy(
+    part: &Part,
+    links: &[LinkChange],
+    losses: &[(String, Loss)],
+    copy: &Map<String, Value>,
+    mode: Mode,
+    lost: &mut [bool],
+) -> (Map<String, Value>, Vec<FieldError>, bool) {
+    let (old, new) = (part.old.data(), part.new.data());
+    for (i, (path, loss)) in losses.iter().enumerate() {
+        if matches!(loss, Loss::Removed) && !lost[i] && holds_value(old, copy, path) {
+            lost[i] = true;
+        }
+    }
+    let mut migrated = migrate_document(new, &part.renames, copy);
+    // One link change at a time, as `relink` runs them, to tell each one's drops apart.
+    let mut dropped = false;
+    for link in links {
+        if relink(new, &mut migrated, std::slice::from_ref(link)) {
+            dropped = true;
+            for (i, (path, loss)) in losses.iter().enumerate() {
+                if matches!(loss, Loss::Retargeted) && *path == link.path {
+                    lost[i] = true;
+                }
+            }
+        }
+    }
+    let errors = validate_document_in(mode, new, &Value::Object(Map::new()), Some(&migrated))
+        .err()
+        .unwrap_or_default();
+    // shortcut: past MAX_ERRORS a held value counts as lost; the errors that would say
+    // otherwise were never built. Counting too many beats hiding a loss.
+    let capped = errors.len() > MAX_ERRORS;
+    // Each error mapped to the path a change names, once, for every retyped field.
+    let mut named: Option<Vec<String>> = None;
+    for (i, (path, loss)) in losses.iter().enumerate() {
+        let Loss::Retyped { stored, gone } = loss else {
+            continue;
+        };
+        if lost[i] {
+            continue;
+        }
+        let refused = *gone
+            || capped
+            || named
+                .get_or_insert_with(|| {
+                    errors
+                        .iter()
+                        .map(|e| error_change_path(new, &migrated, &e.path))
+                        .collect()
+                })
+                .iter()
+                .any(|n| is_under(n, path));
+        if refused && holds_value(old, copy, stored) {
+            lost[i] = true;
+        }
+    }
+    (migrated, errors, dropped)
 }
 
 /// A link, tagged with its document's place in a batch.
