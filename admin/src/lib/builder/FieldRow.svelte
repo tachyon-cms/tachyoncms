@@ -1,6 +1,5 @@
 <script lang="ts">
   import "./text.ts";
-  import { tick } from "svelte";
   import { on } from "svelte/events";
   import { t } from "#lib/i18n/t.ts";
   import type { Field } from "#lib/session.svelte.ts";
@@ -9,8 +8,8 @@
   import type { Draft } from "./draft.svelte.ts";
   import FieldList from "./FieldList.svelte";
   import MoveTo from "./MoveTo.svelte";
+  import FieldSettings from "./options/FieldSettings.svelte";
   import { containerOf, moveField, nameOf, namesAtLevel, stepDown, stepUp, targets, type Target } from "./moves.ts";
-  import { bindRefs, namedPath, readersOf } from "./refs.ts";
   import { reservedAt, typeName } from "./types.ts";
 
   type Obj = Record<string, unknown>;
@@ -40,7 +39,6 @@
   const errors = $derived(b.errorsOf(field));
   const renamed = $derived(b.renamedFrom(field));
   const uses = $derived(b.usesStored(field));
-  const hasLabel = $derived(field.type !== "row" && field.type !== "tabs");
   const named = $derived(!["row", "collapsible", "tabs"].includes(field.type));
 
   /** Moves the field to `to`, says where it landed, and keeps focus on `act` (D6). */
@@ -108,32 +106,6 @@
     b.focus(list[i], "toggle");
   }
 
-  // Name [Change] (D13): a saved field's stored name, which code reading the API knows it by.
-  let changing = $state(false);
-  const stored = $derived.by(() => {
-    const id = draft.identityOf(field);
-    return id && b.isKept(field) ? id.originPath : undefined;
-  });
-  let nameInput = $state<HTMLInputElement>();
-  async function change() {
-    changing = true;
-    await tick();
-    nameInput?.focus();
-  }
-  const warning = $derived(t("builder.rename.keeps", { name: "\u0000" }).split("\u0000"));
-  // Others name it as conditions do: no block slugs, as stored before this draft.
-  const readers = $derived.by(() => {
-    if (!changing || !stored) return [];
-    const path = draft.baseline ? namedPath(draft.baseline, stored) : undefined;
-    return path ? readersOf(b.world, draft.schema, path) : [];
-  });
-  function rename(e: Event & { currentTarget: HTMLInputElement }) {
-    // Each reference is bound to the field it names first, then follows that field's new path.
-    const rewrite = bindRefs(draft.schema, draft.refMemory);
-    draft.set(field, "name", e.currentTarget.value.trim());
-    rewrite();
-  }
-
   // Dragging by the handle, within this data level only (R2): the buttons do the rest.
   function grab(e: PointerEvent) {
     if (e.button !== 0) return;
@@ -184,36 +156,7 @@
        draws it under the row. -->
   <div class="body" id="{uid}-body" hidden={!open}>
     {#if open}
-      {#if hasLabel}
-        <label class="line">
-          <span>{field.type === "collapsible" ? t("builder.add.sectionTitle") : t("builder.add.label")}</span>
-          <input type="text" data-act="label" value={field.label ?? ""} oninput={(e) => draft.set(field, "label", e.currentTarget.value || undefined)} />
-        </label>
-      {/if}
-      {#if named}
-        {#if changing}
-          <label class="line">
-            <span>{t("builder.add.name")}</span>
-            <input
-              type="text"
-              class="mono"
-              bind:this={nameInput}
-              value={field.name ?? ""}
-              aria-describedby={stored ? `${uid}-keeps` : undefined}
-              onchange={rename}
-            />
-          </label>
-          {#if stored}
-            <p class="hint" id="{uid}-keeps">{warning[0]}<code>{stored.split(".").at(-1)}</code>{warning[1]}</p>
-            {#each readers as r, i (i)}<p class="hint warn">{r}</p>{/each}
-          {/if}
-        {:else}
-          <p class="name">
-            {t("builder.add.nameIs")} <code>{field.name}</code>
-            <button type="button" class="link" onclick={change}>{t("builder.add.change")}</button>
-          </p>
-        {/if}
-      {/if}
+      <FieldSettings {draft} {field} {list} />
     {/if}
   </div>
   <span class="meta" aria-hidden="true">
@@ -492,41 +435,8 @@
   .body:not([hidden]) {
     display: grid;
     margin: 0 -0.25rem;
-    gap: 0.75rem;
-    padding: 0.75rem 0.75rem 1rem 2.25rem;
+    padding: 0 0.75rem 0.25rem 2.25rem;
     background: var(--c-bg);
-  }
-  .line {
-    display: grid;
-    gap: 0.25rem;
-    max-width: 32rem;
-  }
-  .line span {
-    font-weight: 600;
-  }
-  .mono {
-    font-family: var(--font-mono, monospace);
-  }
-  .name,
-  .hint {
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-  .hint {
-    max-width: 40rem;
-    color: var(--c-muted);
-    font-size: 0.875rem;
-  }
-  .hint.warn {
-    color: var(--c-text);
-  }
-  .link {
-    min-height: 1.5rem;
-    padding: 0 0.25rem;
-    border: 0;
-    background: none;
-    color: var(--c-accent);
-    text-decoration: underline;
   }
   .sub {
     margin-left: 2rem;

@@ -1,0 +1,65 @@
+{
+  "_note": "D8a's two presets for \"The person who creates it\", as the Default value section writes them (options.svelte.test.ts). The server takes both (admin_schema_checks.rs), and refuses a rule letting anyone in, so they pass its admits_anyone check for a reason.",
+  "cases": [
+    {
+      "name": "caller: Only Admins can change it afterwards",
+      "schema": {
+        "slug": "posts",
+        "kind": "collection",
+        "fields": [
+          { "name": "title", "type": "text", "label": "Title" },
+          {
+            "name": "author",
+            "type": "relationship",
+            "label": "Author",
+            "relationTo": "users",
+            "default": "$user.id",
+            "access": { "create": false, "update": false }
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "caller: Admins and Editors can change it",
+      "schema": {
+        "slug": "posts",
+        "kind": "collection",
+        "fields": [
+          { "name": "title", "type": "text", "label": "Title" },
+          {
+            "name": "author",
+            "type": "relationship",
+            "label": "Author",
+            "relationTo": "users",
+            "default": "$user.id",
+            "access": { "create": { "role": "editor" }, "update": { "role": "editor" } }
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "name": "caller: anyone signed in is refused",
+      "schema": {
+        "slug": "posts",
+        "kind": "collection",
+        "fields": [
+          { "name": "title", "type": "text", "label": "Title" },
+          {
+            "name": "author",
+            "type": "relationship",
+            "label": "Author",
+            "relationTo": "users",
+            "default": "$user.id",
+            "access": { "create": { "signedIn": true }, "update": false }
+          }
+        ]
+      },
+      "expected": {
+        "path": "fields.1",
+        "message": "field `author`: default: `$user.id` can't stand with access.create letting in anyone signed in or out, who could then name someone else; name roles, or false for only Admins"
+      }
+    }
+  ]
+}

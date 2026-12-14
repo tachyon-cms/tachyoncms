@@ -9,9 +9,9 @@ const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !
 const join = (a: string, b: string) => (a ? `${a}.${b}` : b);
 
 /** Each field under `fields` with its path as conditions, joins, virtuals and filters name it
- * (named tabs and groups add a step; rows, collapsibles, unnamed tabs and block types don't),
- * its data path with block slugs (`layout.hero.heading`), and the block types it's inside
- * (`/layout:hero`, "" outside any). */
+ * (named tabs and groups add a step; rows, collapsibles, unnamed tabs, block types and upload
+ * nodes don't), its data path with block slugs (`layout.hero.heading`, `body.@media.caption`),
+ * and the block types or nodes it's inside (`/layout:hero`, "" outside any). */
 function each(fields: Field[], visit: (f: Field, path: string, data: string, blocks: string) => void, prefix = "", data = "", blocks = "") {
   for (const f of fields) {
     if (f.type === "tabs") {
@@ -27,6 +27,11 @@ function each(fields: Field[], visit: (f: Field, path: string, data: string, blo
     if (Array.isArray(f.fields)) each(f.fields, visit, path, at, blocks);
     for (const b of (Array.isArray(f.blocks) ? f.blocks : []) as Obj[])
       if (Array.isArray(b.fields)) each(b.fields as Field[], visit, path, join(at, String(b.slug)), `${blocks}/${at}:${String(b.slug)}`);
+    // A rich text upload node's fields, scoped to that node as a block type's are.
+    const nodes = isObj(f.upload) && isObj(f.upload.collections) ? f.upload.collections : {};
+    if (f.type === "richText")
+      for (const [c, n] of Object.entries(nodes))
+        if (isObj(n) && Array.isArray(n.fields)) each(n.fields as Field[], visit, path, join(at, `@${c}`), `${blocks}/${at}:@${c}`);
   }
 }
 

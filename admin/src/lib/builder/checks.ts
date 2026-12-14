@@ -656,7 +656,7 @@ function refRule(world: Schema[], ref: string, chain: string[]): Rule | undefine
 }
 
 /** A single comparable value, as the server's `is_indexable`. */
-function indexable(f: Field): boolean {
+export function indexable(f: Field): boolean {
   if (f.type === "select") return f.multiple !== true;
   if (isLink(f)) return f.hasMany !== true && typeof f.relationTo === "string";
   if (f.type === "text" || f.type === "number") return f.hasMany !== true;
@@ -795,7 +795,8 @@ const uploadTargets = (f: Field): string[] => (f.type === "upload" ? targetsOf(f
  * `where`, a default's value, duplicates, a taken slug) is left to the server's preview.
  *
  * shortcut: not mirrored, so only the server's preview refuses them:
- * - `$user.id` defaults (none on a global or on users);
+ * - `$user.id` defaults (none on a global or on users), which Default value offers only
+ *   where the server takes them;
  * - `defaultPopulate` and preview URL placeholders, which renaming or removing a field can
  *   break even though the builder doesn't edit them;
  * - response headers and the server's storage limits;
