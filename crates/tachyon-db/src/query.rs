@@ -203,12 +203,24 @@ fn ways(read: &Readable) -> impl Iterator<Item = (&Readable, Option<&Readable>)>
     std::iter::once((read, None)).chain(read.otherwise.as_deref().map(|o| (o, Some(read))))
 }
 
+/// Where a document stands, from its columns prefixed with `columns`: a draft with a
+/// publish queued or running is `scheduled`. Worked out from the job rather than stored,
+/// so every way a job ends ends it too. The subquery is uncorrelated, so Postgres runs it
+/// once per query and hashes it (`jobs_pending_publish`).
+fn status_expr(columns: &str) -> String {
+    format!(
+        "CASE WHEN {columns}status = 'draft' AND {columns}id IN (SELECT document_id FROM jobs \
+         WHERE kind = 'publish' AND state IN ('queued', 'running')) THEN 'scheduled' \
+         ELSE {columns}status END"
+    )
+}
+
 fn expr_in(target: &Target, base: &Base) -> String {
     let columns = &base.columns;
     match target {
         Target::Id => format!("{columns}id"),
         Target::CreatedAt => format!("{columns}created_at"),
-        Target::Status => format!("document_status({columns}id, {columns}status)"),
+        Target::Status => status_expr(columns),
         // A published copy's own time (see `updated_at`); a source row has it already.
         Target::UpdatedAt if base.json.ends_with(DocCopy::Published.as_str()) => {
             format!("{columns}published_updated_at")
@@ -788,9 +800,9 @@ fn list_select<'q>(
         false => (updated_at(q.read.copy), q.read.copy.as_str()),
     };
     let mut qb = QueryBuilder::<Postgres>::new(format!(
-        "{prefix}SELECT id, document_status(id, status) AS status, created_at, {updated}, \
-         {PUBLISHED_AT}, deleted_at, \
-         {data} AS data"
+        "{prefix}SELECT id, {} AS status, created_at, {updated}, {PUBLISHED_AT}, deleted_at, \
+         {data} AS data",
+        status_expr("")
     ));
     push_from(&mut qb, &scope);
     if let Some(cursor) = q.after {
@@ -865,8 +877,7 @@ fn push_source(qb: &mut QueryBuilder<Postgres>, collection_id: Uuid, read: &Read
         }
         let (copy, updated) = (way.copy.as_str(), updated_at(way.copy));
         qb.push(format!(
-            "SELECT id, document_status(id, status) AS status, created_at, {updated}, \
-             published_at, deleted_at, draft, \
+            "SELECT id, status, created_at, {updated}, published_at, deleted_at, draft, \
              {copy} AS data, '{copy}'::text AS copy FROM documents WHERE tenant_id = "
         ))
         .push_bind(DEFAULT_TENANT)
@@ -932,8 +943,9 @@ pub async fn joined(
     );
     qb.push_bind(parents.to_vec())
         .push(format!(
-            "::uuid[]) AS p(parent) CROSS JOIN LATERAL (SELECT id, status, created_at, \
-             updated_at, {PUBLISHED_AT}, data, "
+            "::uuid[]) AS p(parent) CROSS JOIN LATERAL (SELECT id, {} AS status, \
+             created_at, updated_at, {PUBLISHED_AT}, data, ",
+            status_expr("")
         ))
         .push(format!("row_number() OVER (ORDER BY {order}) AS n FROM "));
     push_source(&mut qb, q.collection_id, q.read);
@@ -1202,9 +1214,9 @@ pub async fn get_many_matching(
             qb.push(" UNION ALL ");
         }
         qb.push(format!(
-            "SELECT id, collection_id, document_status(id, status) AS status, created_at, {}, \
-             {PUBLISHED_AT}, \
+            "SELECT id, collection_id, {} AS status, created_at, {}, {PUBLISHED_AT}, \
              {} AS data FROM documents WHERE tenant_id = ",
+            status_expr(""),
             updated_at(copy),
             copy.as_str()
         ))

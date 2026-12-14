@@ -12,7 +12,8 @@ test("states from the read, the diff and the schedule", () => {
   expect(publishState({ status: "published" }, { changes: [] }, schema)).toBe("published");
   expect(publishState({ status: "published" }, null, schema)).toBe("published");
   expect(publishState({ status: "published" }, { changes: [{ path: "title" }] }, schema)).toBe("changed");
-  // A pending publish says it, before a read catches up and for a live document.
+  // A pending publish says it, before a read catches up and for a live document. A live one
+  // still reads Published in the box (its `live`), beside the time and Publish now.
   const soon = { publishAt: "2030-01-01T00:00:00Z", unpublishAt: null };
   expect(publishState({ status: "draft" }, null, schema, soon)).toBe("scheduled");
   expect(publishState({ status: "published" }, null, schema, soon)).toBe("scheduled");

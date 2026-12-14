@@ -374,7 +374,10 @@ pub async fn get<'e>(
 ) -> Result<Document, DbError> {
     sqlx::query_as!(
         Document,
-        r#"SELECT id, document_status(id, status) AS "status!", created_at,
+        // `status_expr` in query.rs: a draft with a publish pending is `scheduled`.
+        r#"SELECT id, CASE WHEN status = 'draft' AND id IN (SELECT document_id FROM jobs
+                      WHERE kind = 'publish' AND state IN ('queued', 'running'))
+                  THEN 'scheduled' ELSE status END AS "status!", created_at,
                   CASE WHEN $4 THEN updated_at ELSE published_updated_at END AS "updated_at!",
                   CASE WHEN draft IS NOT NULL THEN published_at END AS published_at, deleted_at,
                   CASE WHEN $4 THEN draft ELSE published END AS "data!: Json<Map<String, Value>>"
@@ -547,7 +550,10 @@ pub async fn update_any_in<E: From<DbError>>(
                published_updated_at = CASE WHEN $6 THEN published_updated_at ELSE now() END,
                updated_at = now(), updated_by = COALESCE($5, updated_by)
            WHERE tenant_id = $1 AND collection_id = $2 AND id = $3
-           RETURNING id, document_status(id, status) AS "status!", created_at, updated_at,
+           RETURNING id, CASE WHEN status = 'draft' AND id IN (SELECT document_id FROM jobs
+                      WHERE kind = 'publish' AND state IN ('queued', 'running'))
+                  THEN 'scheduled' ELSE status END AS "status!",
+                     created_at, updated_at,
                      CASE WHEN draft IS NOT NULL THEN published_at END AS published_at, deleted_at,
                      CASE WHEN $6 THEN draft ELSE published END AS "data!: Json<Map<String, Value>>""#,
         DEFAULT_TENANT,

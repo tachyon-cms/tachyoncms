@@ -16,7 +16,8 @@ export const legacyStatus = (schema: Schema): boolean => dataFields(schema.field
 
 /** Where a document stands (D15). `doc` is the latest read or write answer, null on create.
  * A known schedule decides `scheduled`: it covers a live document with a publish queued,
- * which the server reads as `published`, and it's newer than a read taken before it changed.
+ * which the server reads as `published` and the box labels by its live state, and it's
+ * newer than a read taken before it changed.
  * With a legacy `status` field only `publishedAt` tells published from draft, and nothing
  * else (R28). */
 export function publishState(doc: Obj | null, diff: Diff | null, schema: Schema, schedule?: Schedule | null): PublishState {

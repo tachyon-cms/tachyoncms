@@ -1,16 +1,12 @@
--- Where a document stands, as reads and `_status` give it: a draft with a publish queued
--- or running is `scheduled`. Worked out from the job rather than stored, so every way a
--- job ends (it runs, is cancelled or replaced, fails, or the document goes to the trash)
--- ends it here too, on any server. A live document with a publish queued stays
--- `published`. SQL and STABLE, so the planner inlines it.
-CREATE FUNCTION document_status(doc uuid, status text) RETURNS text
-    LANGUAGE sql STABLE AS $$
-    SELECT CASE
-        WHEN status = 'draft' AND EXISTS (
-            SELECT 1 FROM jobs
-            WHERE jobs.document_id = doc AND jobs.kind = 'publish'
-              AND jobs.state IN ('queued', 'running')
-        ) THEN 'scheduled'
-        ELSE status
-    END
-$$;
+-- A draft with a publish queued or running reads as `scheduled` (`status_expr` in
+-- crates/tachyon-db/src/query.rs). It's worked out from the job rather than stored, so
+-- every way a job ends ends it too, on any server. Reads ask for the pending publishes
+-- once per query, hashed; this keeps that set small to find.
+CREATE INDEX jobs_pending_publish ON jobs (document_id)
+    WHERE kind = 'publish' AND state IN ('queued', 'running');
+
+-- Nothing stores `scheduled`; a row that did would read so for ever. It goes back to
+-- what its copies say. The check still allows the value.
+UPDATE documents
+SET status = CASE WHEN published IS NULL THEN 'draft' ELSE 'published' END
+WHERE status = 'scheduled';
