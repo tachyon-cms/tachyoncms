@@ -1104,3 +1104,95 @@ async fn a_link_stored_before_its_field_narrowed_is_published_on_time(pool: PgPo
     assert_eq!(live["status"], "published");
     assert_eq!(live["body"], body);
 }
+
+/// A scheduled publish judges links as a publish does (#329), on the snapshot taken when
+/// it was scheduled: a link the scheduler can't read that was in the draft then goes live
+/// with it if its target is live, fails the job as a missing link if not, and goes live
+/// even if the draft has dropped it since.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_scheduled_publish_keeps_a_hidden_link_in_its_snapshot(pool: PgPool) {
+    let admin = blog(&pool).await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(json!({"slug": "secrets", "versions": {"drafts": true},
+                    "access": {"read": {"role": "admin"}},
+                    "fields": [{"name": "name", "type": "text"}]})),
+    )
+    .await;
+    ok(
+        &admin,
+        "POST",
+        "/api/admin/collections",
+        Some(
+            json!({"slug": "notes", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "secret", "type": "relationship", "relationTo": "secrets"}
+            ]}),
+        ),
+    )
+    .await;
+    add_user(&pool, "editor@example.com", "editor").await;
+    let editor = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "editor@example.com",
+    )
+    .await;
+    let _worker = worker(&pool).await;
+    let made = async |slug: &str, body: Value| {
+        ok(&admin, "POST", &format!("/api/{slug}"), Some(body)).await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let live = made("secrets", json!({"name": "L"})).await;
+    ok(
+        &admin,
+        "POST",
+        &format!("/api/secrets/{live}/publish"),
+        None,
+    )
+    .await;
+    let unpublished = made("secrets", json!({"name": "D"})).await;
+    let kept = made("notes", json!({"title": "Kept", "secret": live})).await;
+    let refused = made("notes", json!({"title": "Refused", "secret": unpublished})).await;
+    let dropped = made("notes", json!({"title": "Dropped", "secret": live})).await;
+    for id in [&kept, &refused, &dropped] {
+        ok(
+            &editor,
+            "PUT",
+            &format!("/api/notes/{id}/schedule"),
+            Some(json!({"publishAt": at(1)})),
+        )
+        .await;
+    }
+    // Taken out of the draft after scheduling: the snapshot still holds it.
+    let body = json!({"secret": null});
+    ok(
+        &admin,
+        "PATCH",
+        &format!("/api/notes/{dropped}"),
+        Some(body),
+    )
+    .await;
+    run_due(&pool).await;
+
+    assert_eq!(jobs(&pool, &kept).await, [job("publish", "done")]);
+    assert_eq!(jobs(&pool, &dropped).await, [job("publish", "done")]);
+    failed_with(&pool, &refused, MISSING_LINK).await;
+    for id in [&kept, &dropped] {
+        let note = ok(&admin, "GET", &format!("/api/notes/{id}?depth=0"), None).await;
+        assert_eq!(note["secret"], json!(live), "{note}");
+    }
+    let draft = ok(
+        &admin,
+        "GET",
+        &format!("/api/notes/{dropped}?draft=true"),
+        None,
+    )
+    .await;
+    assert_eq!(draft["secret"], Value::Null, "{draft}");
+    let res = call(&admin, "GET", &format!("/api/notes/{refused}"), None).await;
+    assert_problem(&res, 404);
+}
