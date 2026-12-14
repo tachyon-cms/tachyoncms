@@ -3,7 +3,7 @@ import { request } from "#lib/api/client.ts";
 import { ApiError, networkError } from "#lib/api/errors.ts";
 import { follow, type JobState, type JobStatus } from "#lib/api/jobs.ts";
 import { canonicalJson } from "#lib/form/canonical.ts";
-import { t } from "#lib/i18n/t.ts";
+import { LOCALE, t } from "#lib/i18n/t.ts";
 import { fieldLabel } from "#lib/schema/labels.ts";
 import { titleField, titleOf } from "#lib/schema/title.ts";
 import { announceSchemas, loadSession, session, type Field, type Schema, type SchemaEntry } from "#lib/session.svelte.ts";
@@ -13,7 +13,7 @@ import { dataPaths, type Draft } from "./draft.svelte.ts";
 
 /** What a review or save hears on the way: the world for the client checks, an abort for
  * leaving, and a queued job's start and states (D12). */
-export type Hooks = { world?: SchemaEntry[]; signal?: AbortSignal; onJob?: (job: JobStatus) => void; onState?: (s: JobState) => void };
+export type Hooks = { world?: SchemaEntry[]; signal?: AbortSignal; onJob?: (job: JobStatus) => void; onState?: (s: JobState, job: JobStatus) => void };
 export type Reviewed = { preview: Preview; titles: Map<string, string> } | { errors: CheckError[] };
 
 /** Someone else changed the schema since it was loaded (a 409 `stale` with a stored schema
@@ -26,6 +26,8 @@ export class Changed extends Error {
 
 const entryPath = (slug: string) => `/api/admin/collections/${encodeURIComponent(slug)}`;
 const body = (draft: Draft) => ({ schema: draft.compact(), renames: draft.renames(), schemaVersion: draft.version });
+/** What a review was of: a save sends only the draft its review was for (R18). */
+export const fingerprint = (draft: Draft): string => canonicalJson(body(draft));
 
 /** A done answer, or a 202's job followed to its result. */
 async function run<T>(outcome: Promise<Outcome<T>>, h: Hooks): Promise<T> {
@@ -83,8 +85,6 @@ export async function review(draft: Draft, slug: string, h: Hooks = {}): Promise
   return { preview, titles: await titlesFor(draft, slug, preview, h.signal) };
 }
 
-
-
 /** The save (D11): `confirm` only when the preview asked (R18). A lost answer is checked against
  * the server; a saved one becomes the baseline, reloads the session and tells other tabs. */
 export async function confirmSave(draft: Draft, slug: string, preview: Preview, h: Hooks = {}): Promise<SchemaEntry> {
@@ -96,7 +96,10 @@ export async function confirmSave(draft: Draft, slug: string, preview: Preview, 
     if (!(e instanceof ApiError && e.status === 0)) throw e;
     // The change may have landed: saved only if the server holds this draft, one version on.
     const sent = draft.version;
-    const stored = await request<SchemaEntry>("GET", entryPath(slug), { signal: h.signal }).catch(() => undefined);
+    let stored = await request<SchemaEntry>("GET", entryPath(slug), { signal: h.signal }).catch(() => undefined);
+    // Or it's running as a job, whose end says which.
+    const job = stored?.pendingJob;
+    if (job) stored = (await run<{ collection: SchemaEntry }>(Promise.resolve({ job: job as JobStatus }), h)).collection;
     if (stored?.schemaVersion !== sent + 1 || canonicalJson(stored.schema) !== canonicalJson(draft.compact())) throw networkError();
     entry = stored;
   }
@@ -114,7 +117,7 @@ export function theirChanges(baseline: Schema, theirs: Schema): string {
   const after = byPath(theirs);
   // A field's own settings, without what's nested in it.
   const own = (f: Field) => canonicalJson({ ...f, fields: undefined, tabs: undefined, blocks: undefined });
-  const list = new Intl.ListFormat("en", { type: "conjunction" });
+  const list = new Intl.ListFormat(LOCALE, { type: "conjunction" });
   const names = (fs: [string, Field][]) => ({ fields: list.format(fs.map(([, f]) => fieldLabel(f))) });
   const added = [...after].filter(([p]) => !before.has(p));
   const removed = [...before].filter(([p]) => !after.has(p));

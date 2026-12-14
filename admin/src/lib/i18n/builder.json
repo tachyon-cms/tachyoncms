@@ -468,7 +468,7 @@
   "builder.review.state.running": "Running",
   "builder.review.close": "Close",
   "builder.review.again": "Review again",
-  "builder.review.queued": "Another change to {name} is waiting to run (job {id}). You can review yours once it's done.",
+  "builder.review.queued": "Another change to {name} is running (started {time}). You can review yours once it's done.",
   "builder.review.saved_one": "Saved. {name} now has 1 field.",
   "builder.review.saved_other": "Saved. {name} now has {count} fields.",
   "builder.stale.body": "Someone changed {name} since you opened it: {changes}.",
@@ -477,5 +477,7 @@
   "builder.stale.removed": "removed {fields}",
   "builder.stale.changed": "changed {fields}",
   "builder.stale.reload": "Reload their version",
-  "builder.stale.mine": "Review mine against theirs"
+  "builder.stale.mine": "Review mine against theirs",
+  "builder.review.queuedNow": "Another change to {name} is running. You can review yours once it's done.",
+  "builder.review.state.done": "Done"
 }

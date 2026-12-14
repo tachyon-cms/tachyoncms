@@ -11,8 +11,10 @@
   import { previewOf, queuedJob, refusalOf, type Preview } from "./changes.ts";
   import type { Draft } from "./draft.svelte.ts";
   import { refusalLines, reviewOf, type Line, type Review } from "./review.ts";
-  import { Changed, confirmSave, review, theirChanges, titlesFor, type Hooks } from "./save.ts";
+  import { Changed, confirmSave, fingerprint, review, theirChanges, titlesFor, type Hooks } from "./save.ts";
   import StaleSchema from "./StaleSchema.svelte";
+  import { startedAt } from "./text.ts";
+  import { inSentence } from "./types.ts";
 
   // Review and save (D11, D12, D18). Mounted for as long as the builder is, so a queued change
   // is still followed after [Close]; leaving the builder stops the polling, not the job.
@@ -25,6 +27,7 @@
     onerrors,
     onsaved,
     onrunning,
+    onentry,
   }: {
     draft: Draft;
     slug: string;
@@ -36,26 +39,38 @@
     onsaved: (text: string) => void;
     /** A queued change started or ended: the builder is read-only meanwhile. */
     onrunning: (running: boolean) => void;
+    /** The stored entry the draft now stands on: the saved one, or theirs. */
+    onentry: (entry: SchemaEntry) => void;
   } = $props();
 
+  type Reviewed = { is: "review"; preview: Preview; review: Review; for: string };
   type View =
     | { is: "checking" | "saving" }
-    | { is: "review"; preview: Preview; review: Review }
+    | Reviewed
     | { is: "job"; documents?: number; state?: JobState }
-    | { is: "queued"; id: string; state?: JobState; done?: boolean }
+    | { is: "queued"; id: string; state?: JobState; runAt?: string; done?: boolean }
     | { is: "stale"; theirs: SchemaEntry; changes: string }
-    | { is: "failed"; lines: Line[] };
+    | { is: "failed"; lines: Line[]; requestId?: string };
   let view = $state<View>({ is: "checking" });
   let shown = $state(false);
   let box = $state<HTMLElement>();
   const stop = new AbortController();
   $effect(() => () => stop.abort());
-  const { singular, plural } = $derived(labelOf(draft.schema));
+  // The check or save in flight: a newer one drops its answer, and [Back] cancels it.
+  let seq = 0;
+  let current: AbortController | undefined;
+  let jobbing = false;
+  const noun = $derived.by(() => {
+    const { singular, plural } = labelOf(draft.schema);
+    return { singular: inSentence(singular), plural: inSentence(plural) };
+  });
   const MARKS: Record<Line["mark"], string> = { removed: "✕", renamed: "↻", invalid: "!", retargeted: "⇄", added: "+", layout: "⋯", settings: "⚙", index: "⚡" };
 
-  // Each new state takes focus to its first choice, as its old buttons are gone.
-  async function show(v: View) {
+  /** Draws `v`, opening the dialog when `open` (an answer the person must see, even after
+   * [Close]); a new state takes focus to its first choice, as its old buttons are gone. */
+  async function show(v: View, open = false) {
     view = v;
+    if (open) shown = true;
     await tick();
     box?.querySelector<HTMLElement>("[data-focus], button")?.focus();
   }
@@ -65,74 +80,103 @@
     onclose();
   }
 
+  /** [Back] while checking: that answer is no longer wanted. */
+  function cancel() {
+    current?.abort();
+    seq++;
+    close();
+  }
+
+  function begin() {
+    current?.abort();
+    current = new AbortController();
+    return { n: ++seq, signal: AbortSignal.any([stop.signal, current.signal]) };
+  }
+
   /** Follows a job's start and states, telling the builder while one runs. */
-  function hooks(documents?: number): Hooks {
+  function hooks(n: number, signal: AbortSignal, documents?: number): Hooks {
     return {
       world,
-      signal: stop.signal,
+      signal,
       onJob: () => {
+        jobbing = true;
         onrunning(true);
-        void show({ is: "job", documents });
+        if (n === seq) void show({ is: "job", documents });
       },
-      onState: (s) => {
-        if (view.is === "job" || view.is === "queued") view.state = s;
+      onState: (s, job) => {
+        if (n !== seq || (view.is !== "job" && view.is !== "queued")) return;
+        view.state = s;
+        if (view.is === "queued") view.runAt = job.runAt;
       },
     };
   }
-  const settled = () => (view.is === "job" || view.is === "queued") && onrunning(false);
+  function settled() {
+    if (jobbing) onrunning((jobbing = false));
+  }
 
   const ctx = (titles: Map<string, string>) => ({ draft: draft.schema, baseline: draft.baseline ?? draft.schema, titles, schemas: world.map((e) => e.schema) });
 
   export function start() {
+    if (shown) return;
     shown = true;
-    void check();
+    // A review that ended after [Close], still of this draft, needs no second scan.
+    if (view.is === "review" && view.for === fingerprint(draft)) void show(view);
+    else void check();
   }
 
   async function check() {
+    const { n, signal } = begin();
     void show({ is: "checking" });
     try {
-      const r = await review(draft, slug, hooks());
+      const r = await review(draft, slug, hooks(n, signal));
       settled();
+      if (n !== seq) return;
       // The builder already shows what its own checks refuse.
       if ("errors" in r) return close();
-      void show({ is: "review", preview: r.preview, review: reviewOf(r.preview, ctx(r.titles)) });
+      void show({ is: "review", preview: r.preview, review: reviewOf(r.preview, ctx(r.titles)), for: fingerprint(draft) });
     } catch (e) {
       settled();
-      await refused(e);
+      if (n === seq) await refused(e, n, signal);
     }
   }
 
-  async function save(preview: Preview) {
+  async function save(v: Reviewed) {
+    // Only ever the draft this review was of, with its confirm (R18).
+    if (v.for !== fingerprint(draft)) return void check();
+    const { n, signal } = begin();
     void show({ is: "saving" });
     try {
-      const entry = await confirmSave(draft, slug, preview, hooks(preview.documents));
+      const entry = await confirmSave(draft, slug, v.preview, hooks(n, signal, v.preview.documents));
       settled();
+      onentry(entry);
       onsaved(t("builder.review.saved", { name, count: topLevel(entry.schema.fields).length }));
       close();
     } catch (e) {
       settled();
-      await refused(e);
+      if (n === seq) await refused(e, n, signal);
     }
   }
 
-  async function refused(e: unknown) {
-    if (stop.signal.aborted) return;
-    if (e instanceof Changed) return show({ is: "stale", theirs: e.theirs, changes: theirChanges(draft.baseline ?? draft.schema, e.theirs.schema) });
+  async function refused(e: unknown, n: number, signal: AbortSignal) {
+    if (signal.aborted) return;
+    if (e instanceof Changed) return show({ is: "stale", theirs: e.theirs, changes: theirChanges(draft.baseline ?? draft.schema, e.theirs.schema) }, true);
     const code = refusalOf(e);
     // Content changed between the review and the save: ask again over what's there now (R18).
     const preview = previewOf(e) as Preview | undefined;
     if (preview?.diff) {
-      const titles = await titlesFor(draft, slug, preview, stop.signal).catch(() => new Map<string, string>());
-      return show({ is: "review", preview, review: reviewOf(preview, ctx(titles)) });
+      const titles = await titlesFor(draft, slug, preview, signal).catch(() => new Map<string, string>());
+      if (n === seq) void show({ is: "review", preview, review: reviewOf(preview, ctx(titles)), for: fingerprint(draft) }, true);
+      return;
     }
     const id = queuedJob(e);
     if (id) {
-      void show({ is: "queued", id });
+      void show({ is: "queued", id }, true);
+      jobbing = true;
       onrunning(true);
-      await follow(id, { signal: stop.signal, onState: hooks().onState }).catch(() => {});
-      if (stop.signal.aborted) return;
-      onrunning(false);
-      if (view.is === "queued") view.done = true;
+      await follow(id, { signal, onState: hooks(n, signal).onState }).catch(() => {});
+      if (signal.aborted) return;
+      settled();
+      if (view.is === "queued") void show({ ...view, state: "done", done: true }, true);
       return;
     }
     if (e instanceof ApiError && e.status === 404) return close(); // the model-changed banner says it
@@ -140,12 +184,15 @@
       onerrors(e.errors);
       return close();
     }
-    show({ is: "failed", lines: e instanceof ApiError && e.status === 409 ? refusalLines(e, ctx(new Map())) : [{ mark: "invalid", text: errorText(e).text }] });
+    const said = e instanceof ApiError && (code === "duplicates" || code === "drafts" || e.status === 409);
+    const { text, requestId } = errorText(e);
+    void show({ is: "failed", lines: said ? refusalLines(e, ctx(new Map())) : [{ mark: "invalid", text }], requestId: said ? undefined : requestId }, true);
   }
 
   function mine(theirs: SchemaEntry) {
     // Their schema becomes the baseline, so what they added reviews as a removal (D18).
-    draft.adopt($state.snapshot(theirs) as SchemaEntry);
+    draft.adopt(theirs);
+    onentry(theirs);
     void check();
   }
 </script>
@@ -187,23 +234,32 @@
     <div bind:this={box}>
       {#if view.is === "checking" || view.is === "saving"}
         <p role="status">{view.is === "checking" ? t("builder.review.checking") : t("builder.review.saving")}</p>
-        <div class="buttons"><button type="button" onclick={close}>{t("builder.review.back")}</button></div>
+        <!-- A save already sent can't be taken back, so only a check offers the way out. -->
+        {#if view.is === "checking"}<div class="buttons"><button type="button" onclick={cancel}>{t("builder.review.back")}</button></div>{/if}
       {:else if view.is === "review"}
-        {@const p = view.preview}
+        {@const v = view}
         <div class="body">{@render sections(view.review)}</div>
         <div class="buttons">
           <button type="button" onclick={close}>{t("builder.review.back")}</button>
-          <button type="button" class="primary" onclick={() => save(p)}>{view.review.primary}</button>
+          <button type="button" class="primary" onclick={() => save(v)}>{view.review.primary}</button>
         </div>
       {:else if view.is === "job" || view.is === "queued"}
         <p>
           {view.is === "queued"
-            ? t("builder.review.queued", { name, id: view.id })
+            ? view.runAt
+              ? t("builder.review.queued", { name, time: startedAt(view.runAt) })
+              : t("builder.review.queuedNow", { name })
             : view.documents === undefined
               ? t("builder.review.big")
-              : t("builder.review.bigCount", { count: view.documents, singular, plural })}
+              : t("builder.review.bigCount", { count: view.documents, ...noun })}
         </p>
-        <p class="state" role="status">{!view.state ? "" : view.state === "queued" ? t("builder.review.state.queued") : t("builder.review.state.running")}</p>
+        <p class="state" role="status">{!view.state
+            ? ""
+            : view.state === "queued"
+              ? t("builder.review.state.queued")
+              : view.is === "queued" && view.done
+                ? t("builder.review.state.done")
+                : t("builder.review.state.running")}</p>
         <div class="buttons">
           {#if view.is === "queued" && view.done}
             <button type="button" class="primary" onclick={check}>{t("builder.review.again")}</button>
@@ -217,13 +273,18 @@
           {name}
           changes={view.changes}
           onreload={() => {
-            draft.rebase($state.snapshot(theirs) as SchemaEntry);
+            const entry = $state.snapshot(theirs) as SchemaEntry;
+            draft.rebase(entry);
+            onentry(entry);
             close();
           }}
-          onmine={() => mine(theirs)}
+          onmine={() => mine($state.snapshot(theirs) as SchemaEntry)}
         />
       {:else if view.is === "failed"}
-        <div role="alert">{@render lines(view.lines)}</div>
+        <div role="alert">
+          {@render lines(view.lines)}
+          {#if view.requestId}<p class="state">{t("errors.requestId", { id: view.requestId })}</p>{/if}
+        </div>
         <div class="buttons">
           <button type="button" onclick={close}>{t("builder.review.back")}</button>
           <button type="button" class="primary" onclick={check}>{t("builder.review.again")}</button>

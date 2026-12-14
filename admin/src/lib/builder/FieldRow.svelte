@@ -110,7 +110,7 @@
 
   // Dragging by the handle, within this data level only (R2): the buttons do the rest.
   function grab(e: PointerEvent) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || b.locked) return;
     e.preventDefault();
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
     b.drag = { field };
@@ -356,6 +356,8 @@
     padding: 0.25rem;
     border: 0;
     background: none;
+    /* Not greyed while a running change disables it: the list stays readable. */
+    color: var(--c-text);
     font-weight: 600;
     text-align: left;
   }

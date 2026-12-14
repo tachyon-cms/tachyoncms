@@ -26,6 +26,8 @@ export type BuilderContext = {
   /** Focuses `act` in `f`'s row once drawn (`toggle`, `up`, `down`, `label`), else `or`, else
    * the row's button; for a removed field, its Undo. */
   focus(f: Field, act: string, or?: string): void;
+  /** A change is running: nothing may edit the draft, not even what isn't a form control. */
+  readonly locked: boolean;
   /** The field being dragged, and the row it would land before or after. */
   drag: { field: Field; over?: Field; after?: boolean; to?: Target } | null;
   /** The field whose More menu is open: one at a time. */

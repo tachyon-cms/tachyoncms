@@ -177,3 +177,43 @@ test("client checks refuse before anything is sent", async () => {
   expect("errors" in out && out.errors.length).toBeTruthy();
   expect(fetchMock).not.toHaveBeenCalled();
 });
+
+test("a lost answer while the change runs as a job follows that job", async () => {
+  vi.useFakeTimers();
+  const draft = createDraft(posts());
+  draft.schema.fields[0].label = "Heading";
+  const landed = { ...posts(5), schema: draft.compact() };
+  on(PUT, () => Promise.reject(new TypeError("Failed to fetch")));
+  on(GET, json(200, { ...posts(4), pendingJob: { id: "j1", kind: "schema_change", state: "running", runAt: "2026-12-08T10:42:00Z" } }));
+  const done = { id: "j1", kind: "schema_change", state: "done", attempts: 1, runAt: "", finishedAt: "", result: { collection: landed, preview: preview() } };
+  on("GET /api/admin/jobs/j1", json(200, done));
+  const onJob = vi.fn();
+  const p = confirmSave(draft, "posts", preview(), { onJob });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await p).toEqual(landed);
+  expect(onJob).toHaveBeenCalled();
+  vi.useRealTimers();
+});
+
+test("example titles are read by the stored title field, not a renamed one", async () => {
+  on(PREVIEW, json(200, preview({ examples: [{ id: "a1aaaaaaaa", errors: [] }], invalid: 1 })));
+  on("GET /api/posts", json(200, { docs: [{ id: "a1aaaaaaaa", title: "Hello world" }] }));
+  const draft = createDraft(posts());
+  draft.schema.fields[0].name = "headline";
+  const out = await review(draft, "posts", { world });
+  expect(new URL(calls("GET /api/posts")[0].url, "https://x.test").searchParams.get("select[title]")).toBe("true");
+  expect("titles" in out && out.titles.get("a1aaaaaaaa")).toBe("Hello world");
+});
+
+test("a job that went missing isn't a changed content model", async () => {
+  vi.useFakeTimers();
+  on(PREVIEW, json(202, { job: { id: "j1", kind: "schema_preview", state: "queued", attempts: 0, runAt: "", finishedAt: null, result: null } }));
+  on("GET /api/admin/jobs/j1", json(404, { title: "Not Found", status: 404 }));
+  const draft = createDraft(posts());
+  draft.schema.fields[0].label = "Heading";
+  const p = review(draft, "posts", { world }).catch((e) => e);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await p).toMatchObject({ status: 500 });
+  expect(session.modelChanged).toBe(false);
+  vi.useRealTimers();
+});

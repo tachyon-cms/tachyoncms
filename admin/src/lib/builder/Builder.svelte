@@ -20,6 +20,7 @@
   import { nameOf } from "./moves.ts";
   import { sectionIds, sectionOf, sectionTitle } from "./types.ts";
   import Removed from "./Removed.svelte";
+  import { startedAt } from "./text.ts";
 
   // The page both `new/` and `edit/[slug]/` mount: with a slug, the stored type; without, a
   // fresh one of `kind` that step 19's create flow saves (pre-flight M13).
@@ -45,8 +46,10 @@
   let reviewButton = $state<HTMLButtonElement>();
   let summaryEl = $state<HTMLElement>();
   let noticeEl = $state<HTMLElement>();
+  let heading = $state<HTMLElement>();
   // A 422's errors from the server (D11), shown with the client's until the next review.
-  let refused = $state<{ path: string; message: string }[]>([]);
+  // Each placed on its field as it arrives, so a move after doesn't land it on another row.
+  let refused = $state<{ path: string; message: string; field?: Field }[]>([]);
   // What the last save said, and whether a change is running: the builder is read-only then (D12).
   let notice = $state("");
   let running = $state(false);
@@ -102,7 +105,7 @@
   // The client checks (D14), on the rows and in the summary.
   const checks = $derived(draft && loaded ? checkSchema(draft.schema, loaded.world).map((e) => ({ ...e, field: fieldAt(e.path) })) : []);
   // The server's, with a rule of its own so they don't hold the button back.
-  const shown = $derived([...checks, ...refused.map((e) => ({ ...e, rule: "server", field: fieldAt(e.path) }))]);
+  const shown = $derived([...checks, ...refused.map((e) => ({ ...e, rule: "server" }))]);
   const errors = $derived.by(() => {
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- rebuilt whole by the $derived
     const out = new Map<Field, string[]>();
@@ -187,6 +190,9 @@
     keyOf,
     fieldOf: (k) => byKey.get(k),
     focus: (f, act, or) => void focus(f, act, or),
+    get locked() {
+      return running || !!pending;
+    },
     get drag() {
       return drag;
     },
@@ -293,7 +299,7 @@
   {:else if !slug}
     <h1>{t("dashboard.addNew")}</h1>
   {:else}
-    <h1>{draft ? t("builder.title", { name }) : t("nav.contentTypes")}</h1>
+    <h1 tabindex="-1" bind:this={heading}>{draft ? t("builder.title", { name }) : t("nav.contentTypes")}</h1>
     {#if draft}
       <div class="bar">
         <nav aria-label={t("types.editFields")}>
@@ -319,7 +325,7 @@
       </div>
       {#if pending}
         <div class="note">
-          <Banner tone="info" text={t("builder.running", { name, time: new Date(pending.runAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) })} />
+          <Banner tone="info" text={t("builder.running", { name, time: startedAt(pending.runAt) })} />
         </div>
       {:else if notice}
         <div class="note" tabindex="-1" bind:this={noticeEl}><Banner tone="info" text={notice} /></div>
@@ -332,22 +338,25 @@
           world={loaded.world}
           {name}
           onclose={async () => {
+            // After a 422 the summary takes focus instead.
+            if (refused.length) return;
             await tick();
-            (notice ? noticeEl : reviewButton)?.focus();
+            // Saved, the banner says so; a disabled button can't hold focus, so the heading does.
+            (notice ? noticeEl : reviewButton && !reviewButton.disabled ? reviewButton : heading)?.focus();
           }}
           onerrors={async (errors) => {
-            refused = errors;
+            refused = errors.map((e) => ({ ...e, field: fieldAt(e.path) }));
             const first = shown.find((e) => e.rule === "server" && e.field)?.field;
             if (first) selected = first;
             if (tab !== "fields") await goto(builderHref(slug, { tab: "fields" }), { reset: false });
             await tick();
             summaryEl?.focus();
           }}
-          onsaved={(text) => {
-            notice = text;
-            void say(text);
-          }}
+          onsaved={(text) => (notice = text)}
           onrunning={(on) => (running = on)}
+          onentry={(entry) => {
+            if (loaded) loaded = { ...loaded, entry, world: loaded.world.map((e) => (e.schema.slug === slug ? entry : e)) };
+          }}
         />
       {/if}
       <section
