@@ -497,5 +497,6 @@
   "builder.templates.adds": "Adds {list}.",
   "builder.templates.add": "Add {name}",
   "builder.templates.addShort": "Add",
-  "builder.templates.close": "Close"
+  "builder.templates.close": "Close",
+  "builder.templates.checking": "Checking what this site has…"
 }

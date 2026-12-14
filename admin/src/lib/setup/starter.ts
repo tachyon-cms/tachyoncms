@@ -2,6 +2,7 @@ import { request } from "#lib/api/client.ts";
 import { ApiError } from "#lib/api/errors.ts";
 import { settled } from "#lib/api/jobs.ts";
 import { t } from "#lib/i18n/t.ts";
+import { storedAsSent } from "#lib/schema/stored.ts";
 import type { Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import type { Template } from "./templates.ts";
 
@@ -20,14 +21,16 @@ export type StarterResult = {
   /** The slugs that already exist, when the template was refused whole and nothing was sent. */
   refused?: string[];
 };
-type Options = { existing?: SchemaEntry[]; resume?: Pick<StarterResult, "made" | "skipped">; signal?: AbortSignal; pollMs?: number; polls?: number };
+type Options = { existing?: SchemaEntry[]; resume?: Pick<StarterResult, "made" | "skipped" | "failed">; signal?: AbortSignal; pollMs?: number; polls?: number };
 /** Makes each schema with `POST /api/admin/collections`, one at a time and in order. A 409
- * with code `taken` skips that entry and reports it; any other error stops there,
- * leaving what was made. A create the server queues counts once its job is done. `onStep`
+ * with code `taken` skips that entry and reports it, unless `existing` is given: then it stops,
+ * as any other error does, leaving what was made, so no template is half-applied (R23). A create the server queues counts once its job is done. `onStep`
  * hears each entry's progress; after `signal` aborts nothing more is sent or reported. When any
  * slug is already in `existing`, nothing is sent: the result names them in `refused` (R23).
  * `resume` is an earlier try of the same run: what it made or skipped keeps that outcome
- * unsent, so `existing` stays the schemas from before the run began. */
+ * unsent, so `existing` stays the schemas from before the run began. Its failed entry may have
+ * been made all the same (an answer lost after the commit): taken now and stored as sent, it
+ * counts as made. */
 export async function applyStarter(
   entries: Schema[],
   onStep?: (slug: string, state: StepState) => void,
@@ -52,7 +55,14 @@ export async function applyStarter(
       if (answer?.job) await settled(answer.job.id, opts);
     } catch (e) {
       if (signal?.aborted) return { ...result, aborted: true };
-      if (e instanceof ApiError && e.status === 409 && e.code === "taken") {
+      const isTaken = e instanceof ApiError && e.status === 409 && e.code === "taken";
+      if (isTaken && opts.resume?.failed === entry.slug && (await madeAsSent(entry, signal))) {
+        result.made.push(entry.slug);
+        onStep?.(entry.slug, "made");
+        continue;
+      }
+      if (signal?.aborted) return { ...result, aborted: true };
+      if (isTaken && !opts.existing) {
         result.skipped.push(entry.slug);
         onStep?.(entry.slug, "skipped");
         continue;
@@ -66,6 +76,16 @@ export async function applyStarter(
     onStep?.(entry.slug, "made");
   }
   return result;
+}
+
+/** Whether the stored schema at `entry`'s slug is `entry` as sent; false when it can't be read. */
+async function madeAsSent(entry: Schema, signal?: AbortSignal): Promise<boolean> {
+  try {
+    const stored = await request<SchemaEntry>("GET", `/api/admin/collections/${encodeURIComponent(entry.slug)}`, { signal });
+    return storedAsSent(entry, stored.schema);
+  } catch {
+    return false;
+  }
 }
 
 /** "media, pages and site", as the refusal names them: en-GB, so no comma before "and". */

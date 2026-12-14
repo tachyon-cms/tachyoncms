@@ -17,9 +17,10 @@
     children,
   }: { template: Template; existing?: SchemaEntry[]; onended?: (r: StarterResult) => void; children?: Snippet<[StarterResult]> } = $props();
 
-  // Fixed for the component's life: a new template is a new starter.
+  // Fixed for the component's life: a new template is a new starter, and every try of this run
+  // checks clashes against the schemas from before it began, never ones it made itself.
   // svelte-ignore state_referenced_locally
-  const { entries, id } = template;
+  const [{ entries, id }, before] = [template, existing];
   const name = templateName(id);
   const done = { blog: t("starter.done.blog"), business: t("starter.done.business"), docs: t("starter.done.docs") }[id];
   const label = (slug: string) => labelOf(entries.find((e) => e.slug === slug) ?? { slug, fields: [] }).plural;
@@ -52,7 +53,7 @@
         states[slug] = state;
         if (state === "working") said = t("starter.adding", { label: label(slug) });
       },
-      { signal: leaving.signal, existing, resume },
+      { signal: leaving.signal, existing: before, resume },
     );
     if (r.refused) {
       for (const slug in states) states[slug] = "stopped";
@@ -87,8 +88,7 @@
     onended?.(r);
   }
 
-  // Try again continues this run: `existing` is still the schemas from before it began, so what
-  // it made isn't a clash.
+  // Try again continues this run: what it made isn't sent again, nor seen as a clash.
   function retry() {
     const last = result!;
     result = undefined;

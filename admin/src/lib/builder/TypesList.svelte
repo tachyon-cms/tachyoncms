@@ -43,12 +43,10 @@
     void goto(page.url.href, { shallow: true, replace: true, state: {} });
   });
   // The template dialog (D4), loaded when first opened so this screen doesn't carry the
-  // templates; the dashboard's link opens it with `?template`. It shows once the list has loaded,
-  // so its clash check never runs against nothing.
+  // templates; the dashboard's link opens it with `?template`. It reads the schemas itself.
   let Templates = $state<typeof import("./Templates.svelte").default>();
   let templates = $state(false);
   let templateButton = $state<HTMLButtonElement>();
-  let schemas = $state<SchemaEntry[]>();
   let stop: AbortController | undefined;
   async function showTemplates() {
     Templates ??= (await import("./Templates.svelte")).default;
@@ -80,7 +78,6 @@
     try {
       const { docs } = await request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections", { signal });
       if (signal.aborted || mine !== run || !session.access) return;
-      schemas = docs;
       rows = typeRows(docs, session.access);
       counted = new Set(docs.filter((e) => !e.builtin && (e.schema.kind ?? "collection") === "collection").map((e) => e.schema.slug));
       uncounted = new Set();
@@ -150,7 +147,7 @@
     </div>
     <button type="button" bind:this={templateButton} onclick={showTemplates}>{t("types.template")}</button>
   </div>
-  {#if templates && Templates && schemas}<Templates {schemas} onclose={hideTemplates} />{/if}
+  {#if templates && Templates}<Templates onclose={hideTemplates} />{/if}
 
   {#if deleted}<Banner tone="info" text={deleted} />{/if}
   {#if failed}

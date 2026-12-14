@@ -127,11 +127,13 @@ test.describe("content types", { tag: "@cross" }, () => {
       let dialog = page.getByRole("dialog", { name: "Start from a template" });
       await expect(dialog.getByRole("group", { name: "Business" })).toContainText("Services");
       await expectAccessible(page);
-      // Posts fails once: Try again goes on from there, rather than refusing what this run made.
-      let failPosts = true;
+      // Posts is made, but its answer is lost: Try again goes on from there, and finds Posts
+      // stored as sent, rather than refusing what this run made.
+      let losePosts = true;
       await page.route("**/api/admin/collections", async (route) => {
-        if (failPosts && route.request().method() === "POST" && route.request().postDataJSON()?.slug === "posts") {
-          failPosts = false;
+        if (losePosts && route.request().method() === "POST" && route.request().postDataJSON()?.slug === "posts") {
+          losePosts = false;
+          await route.fetch();
           return route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ title: "Server error", status: 500, detail: "try later" }) });
         }
         return route.fallback();
@@ -140,14 +142,18 @@ test.describe("content types", { tag: "@cross" }, () => {
       const progress = dialog.getByRole("list", { name: "Blog starter progress" });
       await expect(progress).toBeFocused();
       await expect(dialog.getByRole("alert")).toContainText("Posts couldn't be added: try later");
+      await expectAccessible(page);
       await dialog.getByRole("button", { name: "Try again" }).click();
       await expect(progress).toBeFocused();
       await expect(dialog.locator("p.done")).toHaveText("Your blog is ready to write in.");
       for (const label of ["Media", "Categories", "Pages", "Posts", "Site"])
         await expect(progress.getByRole("listitem").filter({ hasText: label })).toContainText("Added");
+      await expectAccessible(page);
       await page.unrouteAll();
       await dialog.getByRole("button", { name: "Close" }).click();
       await expect(dialog).toHaveCount(0);
+      // Taken off the address, so a reload doesn't open it again.
+      await expect(page).toHaveURL(/\/admin\/content-types\/$/);
       await expect(typeRow(page, "Posts")).toBeVisible();
       // The sidebar has them without a reload.
       await expect(sidebar(page).getByRole("link", { name: "Posts", exact: true })).toBeVisible();

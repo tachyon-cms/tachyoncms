@@ -1,14 +1,6 @@
-import type { Page } from "@playwright/test";
-import { ADMIN, BASE, PASSWORD, accountMenu, apiAs, expect, expectAccessible, ownInstall, signIn, signOut, test } from "./fixtures.ts";
+import { ADMIN, BASE, PASSWORD, accountMenu, apiAs, createAccount, expect, expectAccessible, ownInstall, signIn, signOut, test } from "./fixtures.ts";
 import { png } from "./media.ts";
 
-/** Fills in and sends step 1 of the wizard. */
-async function createAccount(page: Page) {
-  await page.getByLabel("Name").fill(ADMIN.name);
-  await page.getByLabel("Email").fill(ADMIN.email);
-  await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
-  await page.getByRole("button", { name: "Create account" }).click();
-}
 
 // The `setup` project runs this first, on the shared server, and its Admin is the one every
 // other test signs in with. Any other project gets an empty install of its own.
@@ -192,32 +184,3 @@ test("the WordPress test: setup, the Blog starter, an image, a post with links, 
   }
 });
 
-// D19: the other two starters, each on an install of its own, made in order and in the menu.
-for (const [name, done, labels] of [
-  ["Business", "Your business site is ready to fill in.", ["Media", "Heroes", "Calls to action", "Services", "Team", "Testimonials", "Pages", "Site", "Navigation"]],
-  ["Docs", "Your docs are ready to write in.", ["Media", "Sections", "Docs", "Site", "Docs navigation"]],
-] as const) {
-  test(`setup with ${name}`, async ({ page }) => {
-    test.setTimeout(90_000);
-    const own = await ownInstall();
-    try {
-      await page.goto(`${own.base}/admin/`);
-      await createAccount(page);
-      await expect(page.getByRole("heading", { name: "Start with" })).toBeFocused();
-      await page.getByRole("radio", { name: new RegExp(`^${name}`) }).check();
-      await page.getByRole("button", { name: "Finish setup" }).click();
-      const progress = page.getByRole("list", { name: `${name} starter progress` });
-      await expect(progress).toBeFocused();
-      await expect(page.locator("p.done")).toHaveText(done);
-      for (const label of labels) await expect(progress.getByRole("listitem").filter({ hasText: label }).first()).toContainText("Added");
-      await expectAccessible(page);
-      await page.getByRole("button", { name: "Go to the dashboard" }).click();
-      await expect(page).toHaveURL(`${own.base}/admin/`);
-      const sidebar = page.getByRole("navigation", { name: "Main" });
-      for (const label of name === "Business" ? ["Services", "Pages", "Media"] : ["Docs", "Sections", "Media"])
-        await expect(sidebar.getByRole("link", { name: label, exact: true })).toBeVisible();
-    } finally {
-      await own.stop();
-    }
-  });
-}

@@ -1,16 +1,14 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { resolve } from "$app/paths";
   import type { ResolvedPathname } from "$app/types";
   import { request } from "#lib/api/client.ts";
   import { ago } from "#lib/i18n/ago.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { docHref, listHref, navItems, newTypeHref } from "#lib/nav.ts";
+  import { docHref, listHref, navItems, newTypeHref, templatesHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, session, type Problem, type Schema } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
-  import { ownsNothing } from "#lib/setup/starter.ts";
 
   type Doc = { id: string; updatedAt: string } & Record<string, unknown>;
   type Recent = { href: ResolvedPathname; title: string; type: string; updatedAt: string };
@@ -27,9 +25,6 @@
 
   // The install hint is for an install with no collections of its own, not for a user who can
   // read none of them.
-  // Templates are offered on an install with nothing of its own; with a global or more, the
-  // Content types screen still offers them.
-  const offerStarter = $derived(ownsNothing(session.schemas));
   const noCollections = $derived(!session.schemas.some((e) => !e.builtin && (e.schema.kind ?? "collection") === "collection"));
   const number = new Intl.NumberFormat("en");
   let counts = $state<Record<string, number>>({});
@@ -90,9 +85,7 @@
     {#if session.access?.schemas}
       <!-- The template link opens the Content types screen's template dialog (D2, D4). -->
       <p>
-        {emptyLead}<a href={newTypeHref("collection")}>{createType}</a>{#if offerStarter}{or}<a href={resolve("content-types/?template")}
-            >{template}</a
-          >{/if}{end}
+        {emptyLead}<a href={newTypeHref("collection")}>{createType}</a>{or}<a href={templatesHref()}>{template}</a>{end}
       </p>
     {:else}
       <p>{#each empty as part, i (i)}{#if i % 2}<code>{part}</code>{:else}{part}{/if}{/each}</p>

@@ -4,6 +4,19 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import Page from "./+page.svelte";
 
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
+// The templates arrive by import() on Finish; `chunk.fails` makes that load fail, as an old tab's
+// would after a deploy.
+const chunk = vi.hoisted(() => ({ fails: false }));
+vi.mock("#lib/setup/templates.ts", async (load) => {
+  const real = await load<typeof import("#lib/setup/templates.ts")>();
+  return {
+    ...real,
+    get TEMPLATES() {
+      if (chunk.fails) throw new TypeError("Failed to fetch dynamically imported module");
+      return real.TEMPLATES;
+    },
+  };
+});
 const { goto } = await import("$app/navigation");
 
 const fetchMock = vi.fn<typeof fetch>();
@@ -19,6 +32,7 @@ beforeEach(() => {
   vi.stubGlobal("isSecureContext", true);
 });
 afterEach(() => {
+  chunk.fails = false;
   fetchMock.mockReset();
   vi.mocked(goto).mockReset();
   vi.unstubAllGlobals();
@@ -180,4 +194,22 @@ test("an error stops the starter and says where, with what was made kept", async
   expect(progress.textContent).toMatch(/Posts\s*Not added/);
   expect(calls().filter((c) => c === "POST /api/admin/collections")).toHaveLength(3);
   expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+});
+
+test("Finish is busy while the template loads, and a template that won't load says so", async () => {
+  freshInstall();
+  render(Page);
+  await fill();
+  await vi.waitFor(() => screen.getByRole("heading", { name: "Start with" }));
+  chunk.fails = true;
+  const finish = screen.getByRole("button", { name: "Finish setup" });
+  await fireEvent.click(finish);
+  await vi.waitFor(() => expect(screen.getByRole("alert").textContent).toContain("The server didn't answer."));
+  expect((finish as HTMLButtonElement).disabled).toBe(false);
+  expect(calls().filter((c) => c === "POST /api/admin/collections")).toEqual([]);
+  // Once it loads, Finish goes on as usual.
+  chunk.fails = false;
+  fetchMock.mockImplementation(() => new Promise(() => {}));
+  await fireEvent.click(finish);
+  expect(await screen.findByRole("list", { name: "Blog starter progress" })).toBeTruthy();
 });

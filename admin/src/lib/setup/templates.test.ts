@@ -43,6 +43,8 @@ test("clashes are the template's slugs the install already has, sorted", () => {
     "site",
   ]);
   expect(clashes(business(), [entry("users", true)])).toEqual([]);
+  // Business lists hero before cta; the answer is sorted all the same.
+  expect(clashes(business(), [entry("hero"), entry("cta")])).toEqual(["cta", "hero"]);
 });
 
 test("a clashing template is refused whole before anything is sent", async () => {

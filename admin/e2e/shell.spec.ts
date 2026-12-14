@@ -133,7 +133,7 @@ test.describe("the shell", { tag: "@cross" }, () => {
     await expect(page.getByRole("heading", { name: "Dashboard", level: 1 })).toBeVisible();
   });
 
-  test("an Admin with only a global is offered to create a content type, not the starter", async ({ page }) => {
+  test("an Admin with only a global is offered both actions", async ({ page }) => {
     const own = await ownInstall();
     try {
       const anon = await request.newContext({ baseURL: own.base, ignoreHTTPSErrors: true, extraHTTPHeaders: { origin: own.base } });
@@ -148,10 +148,11 @@ test.describe("the shell", { tag: "@cross" }, () => {
       await admin.dispose();
 
       await signIn(page, { email: ADMIN.email }, own.base);
-      await expect(page.getByText("Nothing here yet. Create a content type.")).toBeVisible();
+      // D2: a global isn't a collection, so the empty state and both its actions stay.
+      await expect(page.getByText("Nothing here yet. Create a content type or start from a template.")).toBeVisible();
       await expect(page.getByRole("link", { name: "Create a content type" })).toHaveAttribute("href", "/admin/content-types/new/?kind=collection");
       await expect(page.getByText("tachyon schema apply")).toHaveCount(0);
-      await expect(page.getByRole("link", { name: "start from a template" })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "start from a template" })).toHaveAttribute("href", "/admin/content-types/?template");
       await expectAccessible(page);
     } finally {
       await own.stop();

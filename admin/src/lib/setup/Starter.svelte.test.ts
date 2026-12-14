@@ -99,27 +99,60 @@ test("a template clashing with the install is refused, naming what's there, and 
   expect(fetchMock).not.toHaveBeenCalled();
 });
 
-test("Try again after a failure midway sends only the rest, and a clash check ignores what this run made", async () => {
+test("Try again after a failure midway sends only the rest, from a clean slate", async () => {
   let failPages = true;
+  // The schemas reload after the first try fails as well; its error mustn't outlive the retry.
+  let sessionDown = true;
+  // Posts isn't reached until the retry, which it holds while the test looks.
+  let releasePosts = () => {};
+  const holdPosts = new Promise<void>((r) => (releasePosts = r));
   fetchMock.mockImplementation(async (url, init) => {
-    if (init?.method !== "POST") return session(String(url));
+    if (init?.method !== "POST") return sessionDown ? answer(503, { title: "Busy", detail: "The server is busy." }) : session(String(url));
     const slug = JSON.parse(String(init.body)).slug;
     if (slug === "pages" && failPages) {
       failPages = false;
       return answer(500, { title: "Server error", detail: "boom" });
     }
+    if (slug === "posts") await holdPosts;
     return answer(201, {});
   });
   render(Starter, { template, existing: [] });
   await vi.waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Pages couldn't be added: boom"));
   const sent = () => fetchMock.mock.calls.filter(([, i]) => i?.method === "POST").map(([, i]) => JSON.parse(String(i!.body)).slug);
   expect(sent()).toEqual(["media", "categories", "pages"]);
+  const list = screen.getByRole("list", { name: "Blog starter progress" });
+  expect(list.textContent).toMatch(/Posts\s*Not added/);
   fetchMock.mockClear();
-  await fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  sessionDown = false;
+  const again = screen.getByRole("button", { name: "Try again" });
+  again.focus();
+  await fireEvent.click(again);
+  // The button is gone: focus is on the progress, and what wasn't made is waiting its turn again.
+  expect(document.activeElement).toBe(list);
+  expect(list.textContent).toMatch(/Media\s*Added/);
+  expect(list.textContent).toMatch(/Site\s*Waiting/);
+  releasePosts();
   await vi.waitFor(() => expect(screen.getByText("Your blog is ready to write in.", { selector: "p.done" })).toBeTruthy());
   expect(sent()).toEqual(["pages", "posts", "site"]);
-  const list = screen.getByRole("list", { name: "Blog starter progress" });
-  expect(list.textContent).toMatch(/Media\s*Added/);
-  expect(document.activeElement).toBe(list);
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("Try again checks clashes against the schemas from before the run, even if the list changed since", async () => {
+  let failPages = true;
+  fetchMock.mockImplementation(async (url, init) => {
+    if (init?.method !== "POST") return session(String(url));
+    if (JSON.parse(String(init.body)).slug === "pages" && failPages) {
+      failPages = false;
+      return answer(500, { title: "Server error", detail: "boom" });
+    }
+    return answer(201, {});
+  });
+  const { rerender } = render(Starter, { template, existing: [] });
+  await vi.waitFor(() => screen.getByRole("button", { name: "Try again" }));
+  // The parent's list reloads and now holds what this run made.
+  const own = ["media", "categories"].map((slug) => ({ id: slug, schemaVersion: 1, builtin: false, dataOnly: [], schema: { slug, fields: [] } }));
+  await rerender({ template, existing: own });
+  await fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await vi.waitFor(() => expect(screen.getByText("Your blog is ready to write in.", { selector: "p.done" })).toBeTruthy());
+  expect(screen.getByRole("list", { name: "Blog starter progress" }).textContent).toMatch(/Media\s*Added/);
 });

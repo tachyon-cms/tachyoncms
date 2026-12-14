@@ -181,3 +181,47 @@ test("a resumed run sends only what the last one didn't make, and keeps its outc
   expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).slug)).toEqual(["c"]);
   expect(seen).toEqual(["a:made", "b:skipped", "c:working", "c:made"]);
 });
+
+const taken409 = (slug: string) => answer(409, { title: "Conflict", code: "taken", detail: `collection \`${slug}\` already exists` });
+
+test("with `existing` given, a taken entry mid-apply stops there and reports what was made", async () => {
+  fetchMock.mockResolvedValueOnce(answer(201, {})).mockResolvedValueOnce(taken409("b"));
+  const result = await applyStarter(entries, undefined, { existing: [] });
+  expect(result.made).toEqual(["a"]);
+  expect(result.skipped).toEqual([]);
+  expect(result.failed).toBe("b");
+  expect(result.error?.code).toBe("taken");
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+const stored = (slug: string, schema: object) => answer(200, { id: slug, schemaVersion: 1, builtin: false, dataOnly: [], schema });
+
+test("on resume, the entry whose last try failed and is now taken as sent counts as made", async () => {
+  const sent = [{ slug: "a", fields: [] }, { slug: "b", labels: { singular: "B", plural: "Bs" }, fields: [{ name: "t", type: "text" }] }, { slug: "c", fields: [] }];
+  fetchMock
+    .mockResolvedValueOnce(taken409("b"))
+    // What the server stored, with a default it filled in.
+    .mockResolvedValueOnce(stored("b", { ...sent[1], admin: { hidden: false } }))
+    .mockResolvedValueOnce(answer(201, {}));
+  const seen: string[] = [];
+  const result = await applyStarter(sent, (slug, state) => seen.push(`${slug}:${state}`), {
+    existing: [],
+    resume: { made: ["a"], skipped: [], failed: "b" },
+  });
+  expect(result).toEqual({ made: ["a", "b", "c"], skipped: [] });
+  expect(fetchMock.mock.calls.map(([url, init]) => `${init?.method ?? "GET"} ${url}`)).toEqual([
+    "POST /api/admin/collections",
+    "GET /api/admin/collections/b",
+    "POST /api/admin/collections",
+  ]);
+  expect(seen).toEqual(["a:made", "b:working", "b:made", "c:working", "c:made"]);
+});
+
+test("on resume, a taken entry stored differently from the template is reported, not counted", async () => {
+  fetchMock.mockResolvedValueOnce(taken409("b")).mockResolvedValueOnce(stored("b", { slug: "b", fields: [{ name: "other", type: "text" }] }));
+  const result = await applyStarter(entries, undefined, { existing: [], resume: { made: ["a"], skipped: [], failed: "b" } });
+  expect(result.made).toEqual(["a"]);
+  expect(result.failed).toBe("b");
+  expect(result.error?.code).toBe("taken");
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});

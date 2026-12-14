@@ -50,7 +50,16 @@
     e.preventDefault();
     if (start === "nothing") return void dashboard();
     const id = start;
-    template = (await import("#lib/setup/templates.ts")).TEMPLATES.find((t) => t.id === id);
+    busy = true;
+    error = undefined;
+    try {
+      template = (await import("#lib/setup/templates.ts")).TEMPLATES.find((t) => t.id === id);
+    } catch (err) {
+      // An old tab after a deploy, or offline: the choice stays, to finish again.
+      error = errorText(err);
+    } finally {
+      busy = false;
+    }
   }
 
   async function submit(e: SubmitEvent) {
@@ -125,7 +134,8 @@
             </label>
           {/each}
         </div>
-        <button class="primary" type="submit">{t("setup.finish")}</button>
+        {#if error}<Banner text={error.text} requestId={error.requestId} />{/if}
+        <button class="primary" type="submit" disabled={busy}>{t("setup.finish")}</button>
       </form>
     {/if}
   {:else}
