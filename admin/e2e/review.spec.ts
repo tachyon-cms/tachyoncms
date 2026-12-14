@@ -424,6 +424,39 @@ test.describe("review and save", () => {
     }
   });
 
+  test("a long review scrolls in a box of its own, by keyboard too, with its buttons in view", async ({ page, admin }) => {
+    const many = Array.from({ length: 24 }, (_, i) => ({ name: `f${i + 1}`, type: "text", label: `Field ${i + 1}` }));
+    const slug = await made(admin, [{ name: "title", type: "text", label: "Title" }, ...many]);
+    await doc(admin, slug, { title: "Full", ...Object.fromEntries(many.map((f) => [f.name, "x"])) });
+    await signIn(page, "admin");
+    await open(page, slug);
+    for (const f of many) {
+      await page.getByRole("button", { name: `More: ${f.label}`, exact: true }).click();
+      await page.getByRole("button", { name: "Delete" }).click();
+    }
+    for (const size of [
+      { width: 1280, height: 720 },
+      { width: 320, height: 720 },
+    ]) {
+      await page.setViewportSize(size);
+      const box = await review(page);
+      const back = box.getByRole("button", { name: "Back to editing" });
+      await expect(back).toBeInViewport({ ratio: 1 });
+      await expect(box.getByRole("button", { name: "Delete Field 1 from 1 note and save" })).toBeInViewport({ ratio: 1 });
+      // The lines scroll, and a keyboard reaches them: Shift+Tab from Back, then End.
+      const lines = box.getByRole("region", { name: "What this changes" });
+      await expect(lines.getByText("Field 24 is removed.", { exact: false })).not.toBeInViewport();
+      await back.focus();
+      await page.keyboard.press("Shift+Tab");
+      await expect(lines).toBeFocused();
+      expect(await lines.evaluate((e) => getComputedStyle(e).outlineStyle)).toBe("solid");
+      await page.keyboard.press("End");
+      await expect(lines.getByText("Field 24 is removed.", { exact: false })).toBeInViewport();
+      await back.click();
+      await expect(box).toBeHidden();
+    }
+  });
+
   test("users gets a Bio field; name can't be removed", async ({ page }) => {
     // Its own install: the shared one's users schema is everyone's.
     const own = await ownInstall();

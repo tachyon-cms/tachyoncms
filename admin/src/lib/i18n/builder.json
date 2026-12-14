@@ -480,5 +480,6 @@
   "builder.stale.mine": "Review mine against theirs",
   "builder.review.queuedNow": "Another change to {name} is running. You can review yours once it's done.",
   "builder.review.state.done": "Done",
-  "builder.add.locked": "A change to this content type is running, so no field can be added until it's done. Cancel to go back."
+  "builder.add.locked": "A change to this content type is running, so no field can be added until it's done. Cancel to go back.",
+  "builder.review.lines": "What this changes"
 }

@@ -82,6 +82,16 @@ function open(entry = posts()) {
   return { ...props, component, unmount };
 }
 
+test("the review's lines are a named region a keyboard can scroll", async () => {
+  on(PREVIEW, removal(3));
+  open();
+  const lines = await screen.findByRole("region", { name: "What this changes" });
+  expect(lines.tabIndex).toBe(0);
+  expect(lines.textContent).toContain("Excerpt is removed.");
+  // The buttons sit after it, outside the box that scrolls.
+  expect(lines.contains(screen.getByRole("button", { name: "Back to editing" }))).toBe(false);
+});
+
 test("a 409 confirm at save redraws the review", async () => {
   on(PREVIEW, removal(3));
   on(PUT, refuse(409, { code: "confirm", preview: removal(5) }));
