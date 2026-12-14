@@ -357,5 +357,8 @@
   "builder.files.storage": "Storage",
   "builder.files.local": "Store files in local storage",
   "builder.files.staticDir": "Folder in storage",
-  "builder.files.any": "Any"
+  "builder.files.any": "Any",
+  "builder.files.notNegative": "Use 0 or more",
+  "builder.files.atLeastOne": "Use 1 or more",
+  "builder.files.qualityRange": "Use 1 to 100"
 }

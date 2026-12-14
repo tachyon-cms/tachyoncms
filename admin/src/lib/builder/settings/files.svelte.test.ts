@@ -257,9 +257,31 @@ test("each upload control a server refusal names takes focus by its path", async
     ["upload.mimeTypes.0", () => files().getByRole("group", { name: "Allowed types" })],
     ["upload.imageSizes.0.width", () => within(files().getByRole("group", { name: "Size 1" })).getByRole("textbox", { name: "Width" })],
     ["upload.imageSizes.0", () => files().getByRole("group", { name: "Size 1" })],
+    ["upload.filesizeLimit", () => files().getByRole("textbox", { name: "Largest file (MB)" })],
+    ["upload.constructorOptions.limitInputPixels", () => files().getByRole("textbox", { name: "Decode limit (pixels)" })],
+    ["upload.formatOptions.format", () => files().getByRole("combobox", { name: "Output format" })],
+    ["upload.formatOptions.options.quality", () => outer().getByRole("textbox", { name: "Quality" })],
+    ["upload.resizeOptions.width", () => within(files().getByRole("group", { name: "Resize the original" })).getByRole("textbox", { name: "Width" })],
+    ["upload.resizeOptions.fit", () => files().getByRole("group", { name: "Resize the original" })],
+    ["upload.crop", () => box("Let writers crop images")],
+    ["upload.focalPoint", () => box("Let writers set a focal point")],
+    ["upload.trimOptions.threshold", () => box("Trim plain borders")],
+    ["upload.cacheTags", () => box("Cache tags")],
+    ["upload.imageSizes.0.formatOptions.options.quality", () => within(files().getByRole("group", { name: "Size 1" })).getByRole("textbox", { name: "Quality" })],
+    ["upload.imageSizes.0.position", () => within(files().getByRole("group", { name: "Size 1" })).getByRole("combobox", { name: "Crop position" })],
   ];
+  // The original's quality, not a size's.
+  const outer = () => within(files().getByText("Output format").closest("div")!);
   for (const [path, el] of cases) {
-    await open(media({ pasteURL: { allowList: [{ hostname: "a.example" }] }, imageSizes: [{ name: "a", width: 1 }] }), [], path);
+    await open(
+      media({
+        pasteURL: { allowList: [{ hostname: "a.example" }] },
+        imageSizes: [{ name: "a", width: 1, formatOptions: { format: "webp" } }],
+        formatOptions: { format: "png" },
+      }),
+      [],
+      path,
+    );
     expect(document.activeElement, path).toBe(el());
     cleanup();
   }
@@ -374,4 +396,40 @@ test("removing a size leaves the next one its own stored form", async () => {
   const sizes = upload(draft).imageSizes as Record<string, unknown>[];
   expect(sizes[0].name).toBe("wide");
   expect("withoutEnlargement" in sizes[0] && sizes[0].withoutEnlargement === null).toBe(true);
+});
+
+// Fix round 2.
+test("numbers the server refuses are marked and not written", async () => {
+  const draft = await open(media({ imageSizes: [{ name: "a", width: 1, formatOptions: { format: "webp" } }], formatOptions: { format: "png" } }));
+  const before = JSON.stringify(draft.compact());
+  const size = within(files().getByRole("group", { name: "Size 1" }));
+  const cases: [HTMLElement, string][] = [
+    [files().getByRole("textbox", { name: "Largest file (MB)" }), "-1"],
+    [files().getByText("Output format").closest("div")!.querySelector("input")!, "0"],
+    [files().getByText("Output format").closest("div")!.querySelector("input")!, "300"],
+    [size.getByRole("textbox", { name: "Quality" }), "101"],
+    [files().getByRole("textbox", { name: "Decode limit (pixels)" }), "0"],
+    [within(files().getByRole("group", { name: "Resize the original" })).getByRole("textbox", { name: "Width" }), "0"],
+  ];
+  for (const [input, value] of cases) {
+    await fireEvent.input(input, { target: { value } });
+    expect(input.getAttribute("aria-invalid"), value).toBe("true");
+    expect(document.getElementById(input.getAttribute("aria-describedby")!)?.textContent, value).toMatch(/\S/);
+    expect(JSON.stringify(draft.compact()), value).toBe(before);
+  }
+  // In range again: written, and no longer marked.
+  const quality = size.getByRole("textbox", { name: "Quality" });
+  await fireEvent.input(quality, { target: { value: "80" } });
+  expect(quality.getAttribute("aria-invalid")).toBeNull();
+  expect((upload(draft).imageSizes as Record<string, unknown>[])[0].formatOptions).toEqual({ format: "webp", options: { quality: 80 } });
+});
+
+test("a size renamed and back keeps its stored form", async () => {
+  const draft = await open(media({ imageSizes: [{ name: "a", width: 1, withoutEnlargement: null }] }));
+  const size = within(files().getByRole("group", { name: "Size 1" }));
+  await fireEvent.input(size.getByRole("textbox", { name: "Name" }), { target: { value: "b" } });
+  await fireEvent.click(size.getByRole("checkbox", { name: "Don't enlarge" }));
+  await fireEvent.click(size.getByRole("checkbox", { name: "Don't enlarge" }));
+  await fireEvent.input(size.getByRole("textbox", { name: "Name" }), { target: { value: "a" } });
+  expect(draft.dirty).toBe(false);
 });

@@ -1,6 +1,12 @@
+<script lang="ts" module>
+  // Each draft size paired with its stored form when a baseline is first seen, by object: so
+  // it holds through a rename and a removal, and across the tab being drawn again.
+  const PAIRS = new WeakMap<object, WeakMap<object, Record<string, unknown>>>();
+</script>
+
 <script lang="ts">
   import "#lib/builder/text.ts";
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { canonicalJson } from "#lib/form/canonical.ts";
   import { t } from "#lib/i18n/t.ts";
   import { builderHref } from "#lib/nav.ts";
@@ -91,8 +97,14 @@
   }
 
   const MB = 1024 * 1024;
-  let bigFile = $state(false);
-  let bigPixels = $state(false);
+  // A number the server would refuse, by its control's id: marked with why, and not written.
+  let refusedAt = $state<Record<string, string>>({});
+  const take = (id: string, why: string, write: () => void) => {
+    refusedAt[id] = why;
+    if (!why) write();
+  };
+  const quality = (n: number | undefined) => (n !== undefined && (n < 1 || n > 100) ? t("builder.files.qualityRange") : "");
+  const atLeastOne = (n: number | undefined) => (n !== undefined && n < 1 ? t("builder.files.atLeastOne") : "");
   // Six figures: what's typed reads back as typed, and a small limit isn't shown as 0.
   const mb = (n: number) => Number((n / MB).toPrecision(6));
 
@@ -107,7 +119,19 @@
 
   const sizes = $derived((Array.isArray(u.imageSizes) ? u.imageSizes : []) as Obj[]);
   // A size's stored form, by name: a removal moves the ones after it up.
-  const baseSize = (size: Obj) => (Array.isArray(base?.imageSizes) ? (base.imageSizes as Obj[]).find((b) => b.name === size.name) : undefined);
+  $effect.pre(() => {
+    const b = draft.baseline;
+    if (!b || PAIRS.has(b)) return;
+    const stored = isObj(b.upload) && Array.isArray(b.upload.imageSizes) ? (b.upload.imageSizes as Obj[]) : [];
+    // Sizes are edited only here, so when a baseline is first seen they're still as loaded.
+    const pairs = new WeakMap<object, Obj>();
+    untrack(() => sizes.forEach((size, i) => stored[i] && pairs.set(size, stored[i])));
+    PAIRS.set(b, pairs);
+  });
+  // A size made since (or brought back by turning files on again) is matched by name.
+  const baseSize = (size: Obj) =>
+    (draft.baseline && PAIRS.get(draft.baseline)?.get(size)) ??
+    (Array.isArray(base?.imageSizes) ? (base.imageSizes as Obj[]).find((b) => b.name === size.name) : undefined);
   const FITS: [string, () => string][] = [
     ["cover", () => t("builder.files.fit.cover")],
     ["contain", () => t("builder.files.fit.contain")],
@@ -143,6 +167,7 @@
   }
   async function removeSize(i: number) {
     put("imageSizes", sizes.filter((_, j) => j !== i));
+    refusedAt = Object.fromEntries(Object.entries(refusedAt).filter(([k]) => !k.startsWith("setting-upload.imageSizes.")));
     await tick();
     document.getElementById(`${uid}-add-size`)?.focus();
   }
@@ -270,23 +295,34 @@
 
   <div class="row">
     <Num
+      id="setting-upload.filesizeLimit"
       label={t("builder.files.largest")}
       value={typeof u.filesizeLimit === "number" ? mb(u.filesizeLimit) : undefined}
-      error={bigFile && limits ? t("builder.files.tooBig", { max: mb(limits.maxFileSize) }) : ""}
-      onwrite={(n) => {
-        bigFile = n !== undefined && !!limits && n * MB > limits.maxFileSize;
-        if (!bigFile) put("filesizeLimit", n === undefined ? undefined : Math.round(n * MB));
-      }}
+      error={refusedAt["setting-upload.filesizeLimit"]}
+      onwrite={(n) =>
+        take(
+          "setting-upload.filesizeLimit",
+          n !== undefined && n < 0
+            ? t("builder.files.notNegative")
+            : n !== undefined && limits && n * MB > limits.maxFileSize
+              ? t("builder.files.tooBig", { max: mb(limits.maxFileSize) })
+              : "",
+          () => put("filesizeLimit", n === undefined ? undefined : Math.round(n * MB)),
+        )}
     />
     <Num
+      id="setting-upload.constructorOptions.limitInputPixels"
       label={t("builder.files.decode")}
       whole
       value={decoder?.limitInputPixels}
-      error={bigPixels && limits ? t("builder.files.tooMany", { max: limits.maxPixels.toLocaleString("en") }) : ""}
-      onwrite={(n) => {
-        bigPixels = n !== undefined && !!limits && n > limits.maxPixels;
-        if (!bigPixels) put("constructorOptions", nonEmpty(withKey(decoder, "limitInputPixels", n)));
-      }}
+      error={refusedAt["setting-upload.constructorOptions.limitInputPixels"]}
+      onwrite={(n) =>
+        take(
+          "setting-upload.constructorOptions.limitInputPixels",
+          atLeastOne(n) ||
+            (n !== undefined && limits && n > limits.maxPixels ? t("builder.files.tooMany", { max: limits.maxPixels.toLocaleString("en") }) : ""),
+          () => put("constructorOptions", nonEmpty(withKey(decoder, "limitInputPixels", n))),
+        )}
     />
   </div>
 
@@ -313,6 +349,7 @@
           <Num id="{at}.height" label={t("builder.files.height")} whole value={size.height} error={errs.height.join(" ")} onwrite={(v) => writeIn(size, baseSize(size), "height", v)} />
           <label class="stack"
             >{t("builder.files.fit")}<select
+              id="{at}.fit"
               value={typeof size.fit === "string" ? size.fit : "cover"}
               onchange={(e) => writeIn(size, baseSize(size), "fit", e.currentTarget.value)}
             >
@@ -321,6 +358,7 @@
           >
           <label class="stack"
             >{t("builder.files.position")}<select
+              id="{at}.position"
               value={typeof size.position === "string" ? size.position : ""}
               onchange={(e) => writeIn(size, baseSize(size), "position", e.currentTarget.value || undefined)}
             >
@@ -330,6 +368,7 @@
           >
           <label class="stack"
             >{t("builder.files.format")}<select
+              id="{at}.formatOptions"
               value={formatOf(size.formatOptions)}
               onchange={(e) =>
                 writeIn(size, baseSize(size), "formatOptions", e.currentTarget.value ? withKey(size.formatOptions, "format", e.currentTarget.value) : undefined)}
@@ -340,13 +379,19 @@
           >
           {#if formatOf(size.formatOptions)}
             <Num
+              id="{at}.formatOptions.options.quality"
               label={t("builder.files.quality")}
               whole
               value={qualityOf(size.formatOptions)}
-              onwrite={(v) => writeIn(size, baseSize(size), "formatOptions", withQuality(size.formatOptions, v))}
+              error={refusedAt[`${at}.formatOptions.options.quality`]}
+              onwrite={(v) =>
+                take(`${at}.formatOptions.options.quality`, quality(v), () =>
+                  writeIn(size, baseSize(size), "formatOptions", withQuality(size.formatOptions, v)),
+                )}
             />
           {/if}
           <Check
+            id="{at}.withoutEnlargement"
             label={t("builder.files.dontEnlarge")}
             checked={size.withoutEnlargement === true}
             onchange={(c) => writeIn(size, baseSize(size), "withoutEnlargement", c || undefined)}
@@ -374,12 +419,13 @@
   >
   {#if thumbErrors.length}<p class="field-error" id="{uid}-thumb">{thumbErrors.join(" ")}</p>{/if}
 
-  <Check label={t("builder.files.crop")} checked={flag("crop")} onchange={(c) => put("crop", c)} />
-  <Check label={t("builder.files.focal")} checked={flag("focalPoint")} onchange={(c) => put("focalPoint", c)} />
+  <Check id="setting-upload.crop" label={t("builder.files.crop")} checked={flag("crop")} onchange={(c) => put("crop", c)} />
+  <Check id="setting-upload.focalPoint" label={t("builder.files.focal")} checked={flag("focalPoint")} onchange={(c) => put("focalPoint", c)} />
 
   <div class="row">
     <label class="stack"
       >{t("builder.files.outputFormat")}<select
+        id="setting-upload.formatOptions"
         value={formatOf(u.formatOptions)}
         onchange={(e) => put("formatOptions", e.currentTarget.value ? withKey(u.formatOptions, "format", e.currentTarget.value) : undefined)}
       >
@@ -388,25 +434,42 @@
       </select></label
     >
     {#if formatOf(u.formatOptions)}
-      <Num label={t("builder.files.quality")} whole value={qualityOf(u.formatOptions)} onwrite={(v) => put("formatOptions", withQuality(u.formatOptions, v))} />
+      <Num
+        id="setting-upload.formatOptions.options.quality"
+        label={t("builder.files.quality")}
+        whole
+        value={qualityOf(u.formatOptions)}
+        error={refusedAt["setting-upload.formatOptions.options.quality"]}
+        onwrite={(v) => take("setting-upload.formatOptions.options.quality", quality(v), () => put("formatOptions", withQuality(u.formatOptions, v)))}
+      />
     {/if}
   </div>
 
-  <fieldset class="plain">
+  <fieldset class="plain" id="setting-upload.resizeOptions" tabindex="-1">
     <legend>{t("builder.files.resize")}</legend>
     <div class="row">
-      <Num label={t("builder.files.width")} whole value={resize?.width} onwrite={(v) => setResize("width", v)} />
-      <Num label={t("builder.files.height")} whole value={resize?.height} onwrite={(v) => setResize("height", v)} />
+      {#each ["width", "height"] as side (side)}
+        {@const id = `setting-upload.resizeOptions.${side}`}
+        <Num
+          {id}
+          label={side === "width" ? t("builder.files.width") : t("builder.files.height")}
+          whole
+          value={resize?.[side]}
+          error={refusedAt[id]}
+          onwrite={(v) => take(id, atLeastOne(v), () => setResize(side, v))}
+        />
+      {/each}
     </div>
   </fieldset>
 
   <!-- Back on, a stored threshold and background come back with it. -->
   <Check
+    id="setting-upload.trimOptions"
     label={t("builder.files.trim")}
     checked={isObj(u.trimOptions)}
     onchange={(c) => put("trimOptions", c ? (isObj(base?.trimOptions) ? structuredClone($state.snapshot(base.trimOptions)) : {}) : undefined)}
   />
-  <Check label={t("builder.files.metadata")} checked={u.withMetadata === true} onchange={(c) => put("withMetadata", c)} />
+  <Check id="setting-upload.withMetadata" label={t("builder.files.metadata")} checked={u.withMetadata === true} onchange={(c) => put("withMetadata", c)} />
 
   <div class="row">
     <label class="stack"
@@ -434,7 +497,7 @@
   </div>
 
   {#each FLAGS as [key, label] (key)}
-    <Check label={label()} checked={flag(key)} onchange={(c) => put(key, c)} />
+    <Check id="setting-upload.{key}" label={label()} checked={flag(key)} onchange={(c) => put(key, c)} />
   {/each}
 
   {#if stored.length}
@@ -477,6 +540,7 @@
       {#each storages as name (name)}<option value={name}>{name}</option>{/each}
     </select></label
   >
+  <!-- No id: the server refuses it at upload.storage (collections.rs), and it's often disabled. -->
   <Check
     label={t("builder.files.local")}
     checked={u.disableLocalStorage !== true}
