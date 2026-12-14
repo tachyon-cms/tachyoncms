@@ -27,8 +27,10 @@ const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !
 /** The field, block type or upload node at a data path, with its labels as "SEO › Meta title".
  * Block types add their slug to the path and upload nodes `@collection`; a `{blockRef}` is
  * read from `world`. */
-function locate(schema: Schema, path: string, world: Schema[]): { label: string; field: Field | Def } | undefined {
+function locate(schema: Schema, path: string, world: Schema[]): { label: string; field: Field | Def; data: string } | undefined {
   const labels: string[] = [];
+  // The path as stored rows read it: a block type or upload node adds no key of its own.
+  const data: string[] = [];
   let fields: Field[] | null = dataFields(schema.fields);
   let holder: Field | null = null;
   let found: Field | Def | undefined;
@@ -37,6 +39,7 @@ function locate(schema: Schema, path: string, world: Schema[]): { label: string;
       const f: Field | undefined = fields.find((x) => x.name === seg);
       if (!f) return undefined;
       labels.push(fieldLabel(f));
+      data.push(seg);
       found = f;
       const types: boolean = f.type === "blocks" || f.type === "richText";
       holder = types ? f : null;
@@ -62,7 +65,7 @@ function locate(schema: Schema, path: string, world: Schema[]): { label: string;
     }
     holder = null;
   }
-  return found && { label: labels.join(" › "), field: found };
+  return found && { label: labels.join(" › "), field: found, data: data.join(".") };
 }
 
 /** A collection's plural label, from `world` when it's there. */
@@ -71,19 +74,48 @@ function nameOf(slug: string, world: Schema[]): string {
   return s ? labelOf(s).plural : humanise(slug);
 }
 
-/** What the draft changed on a field the server says changed options (R21). */
-export function optionsWhat(before: Field, after: Field): string {
+/** Whether an error at `errorPath` (`layout.0.heading`) is about the stored data at `data`. */
+const under = (errorPath: string, data: string): boolean => {
+  const clean = errorPath
+    .split(".")
+    .filter((s) => !/^\d+$/.test(s))
+    .join(".");
+  return clean === data || clean.startsWith(`${data}.`);
+};
+
+/** The plural labels of the collections a link field's `relationTo` names. */
+const targetsOf = (relationTo: unknown, world: Schema[]): string | undefined => {
+  const slugs = typeof relationTo === "string" ? [relationTo] : Array.isArray(relationTo) ? (relationTo as string[]) : [];
+  return slugs.length ? slugs.map((slug) => nameOf(slug, world)).join(", ") : undefined;
+};
+
+type What = "label" | "help" | "options" | "labelOptions" | "display";
+/** Which of R21's five things the draft changed on a field or block type. */
+function whatChanged(before: Field, after: Field): What {
   // What the server compares beyond the label and `admin`; nested fields are their own changes.
-  const strip = (f: Field) => Object.fromEntries(Object.entries(f).filter(([k]) => !["label", "admin", "name", "fields", "tabs", "blocks"].includes(k)));
+  const NOT = ["label", "labels", "admin", "name", "slug", "fields", "tabs", "blocks"];
+  const strip = (f: Field) => Object.fromEntries(Object.entries(f).filter(([k]) => !NOT.includes(k)));
   const same = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
   const adminOf = (f: Field) => (isObj(f.admin) ? f.admin : {});
-  const label = !same(before.label, after.label);
-  if (!same(strip(before), strip(after))) return label ? t("builder.review.what.labelOptions") : t("builder.review.what.options");
-  if (label) return t("builder.review.what.label");
+  const label = !same(before.label ?? before.labels, after.label ?? after.labels);
+  if (!same(strip(before), strip(after))) return label ? "labelOptions" : "options";
+  if (label) return "label";
   const { description: a, ...restA } = adminOf(before);
   const { description: b, ...restB } = adminOf(after);
-  return !same(a, b) && same(restA, restB) ? t("builder.review.what.help") : t("builder.review.what.display");
+  return !same(a, b) && same(restA, restB) ? "help" : "display";
 }
+
+// Literal keys, so the key scan sees each one.
+const WHAT: Record<What, () => string> = {
+  label: () => t("builder.review.what.label"),
+  help: () => t("builder.review.what.help"),
+  options: () => t("builder.review.what.options"),
+  labelOptions: () => t("builder.review.what.labelOptions"),
+  display: () => t("builder.review.what.display"),
+};
+
+/** What the draft changed on a field (or a block type) the server says changed options (R21). */
+export const optionsWhat = (before: Field, after: Field): string => WHAT[whatChanged(before, after)]();
 
 /** "Creates Products with 4 fields.": the fields stored at its top level. */
 export function createLine(schema: Schema): string {
@@ -92,22 +124,45 @@ export function createLine(schema: Schema): string {
 }
 
 type Side = { schema: Schema; world: Schema[] };
-type Place = { before: Side; after: Side; slug: string; global: boolean; noun: { singular: string; plural: string } };
+type Noun = { singular: string; plural: string };
+type Place = { before: Side; after: Side; slug: string; global: boolean; noun: Noun };
+/** What a change destroys, for the primary button: lower `rank` costs more (field values, then
+ * files, then links, then old versions), then the bigger `count`. */
+type Cost = { rank: number; count: number; text: string };
+const costlier = (a: Cost | undefined, b: Cost | undefined) =>
+  !a ? b : !b ? a : b.rank < a.rank || (b.rank === a.rank && b.count > a.count) ? b : a;
 
 function placeOf(schema: Schema, ctx: ReviewContext): Place {
   const others = (ctx.schemas ?? []).filter((s) => s.slug !== ctx.draft.slug);
   const { singular, plural } = labelOf(schema);
+  const global = schema.kind === "global";
+  // A global is one page: "1 site settings page", never "1 site settings".
+  const label = inSentence(singular);
+  const noun = global
+    ? { singular: t("builder.review.globalNoun", { label, count: 1 }), plural: t("builder.review.globalNoun", { label, count: 2 }) }
+    : { singular: inSentence(singular), plural: inSentence(plural) };
   return {
     before: { schema: schema === ctx.draft ? ctx.baseline : schema, world: [ctx.baseline, ...others] },
     after: { schema, world: [ctx.draft, ...others] },
     slug: schema.slug,
-    global: schema.kind === "global",
-    noun: { singular: inSentence(singular), plural: inSentence(plural) },
+    global,
+    noun,
   };
 }
 
-/** Each line of `p`, and the costliest removal for the primary button. */
-function sentences(p: Preview, at: Place, ctx: ReviewContext): { touching: Line[]; safe: Line[]; cost?: { field: string; count: number } } {
+/** The duplicates line for `path`, linking to the list sorted by it. */
+function duplicatesLine(path: string, at: Place): Line {
+  const field = locate(at.after.schema, path, at.after.world)?.label ?? humanise(path);
+  return {
+    mark: "invalid",
+    text: t("builder.review.duplicates", { field, ...at.noun }),
+    link: { text: t("builder.review.duplicatesLink", { field }), href: listHref(at.slug, `?sort=${encodeURIComponent(path)}`) },
+  };
+}
+
+/** Each line of `p`, and its costliest effect for the primary button. `countless`: a shared
+ * block's own diff, whose counts are only in its parts, so only lines without one are said. */
+function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean): { touching: Line[]; safe: Line[]; cost?: Cost } {
   const touching: Line[] = [];
   const safe: Line[] = [];
   const add = (list: Line[], mark: Line["mark"], text: string) => {
@@ -121,89 +176,114 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext): { touching: Line[
   };
   const before = (path: string) => locate(at.before.schema, path, at.before.world);
   const after = (path: string) => locate(at.after.schema, path, at.after.world);
-  const humanPath = (path: string) => path.split(".").map((s) => humanise(s.replace(/^@/, ""))).join(" › ");
+  const humanPath = (path: string) =>
+    path
+      .split(".")
+      .map((s) => humanise(s.replace(/^@/, "")))
+      .join(" › ");
   const was = (path: string) => before(path)?.label ?? humanPath(path);
   const is = (path: string) => after(path)?.label ?? humanPath(path);
   // A changed field reads by the label it had: that's the one being reviewed.
   const known = (path: string) => before(oldPath(path))?.label ?? is(path);
   const counts = (count: number) => ({ count, ...at.noun });
-  const targets = (to: string) => to.split(", ").map((slug) => nameOf(slug, at.after.world)).join(", ");
   const holding = (path: string) => p.holding[path] ?? 0;
   const parent = (path: string) => path.split(".").slice(0, -1).join(".");
-  const last = (path: string) => path.split(".").at(-1) ?? path;
+  const node = (path: string) => (path.split(".").at(-1) as string).startsWith("@");
   const short = (label: string) => label.split(" › ").at(-1) as string;
   const misfit = (n: number) => (n ? t("builder.review.misfit", counts(n)) : t("builder.review.misfitNone", at.noun));
-  const hits = (path: string) =>
-    p.examples.filter((e) => e.errors.some((x) => {
-      const clean = x.path.split(".").filter((s) => !/^\d+$/.test(s)).join(".");
-      return clean === path || clean.startsWith(`${path}.`);
-    }));
-  let cost: { field: string; count: number } | undefined;
+  // The server's `to` is prose ("a list of links to users"), so the targets come from the draft.
+  const targets = (path: string, to: string) => targetsOf((after(path)?.field as Field | undefined)?.relationTo, at.after.world) ?? humanise(to);
+  let cost: Cost | undefined;
+  const costs = (rank: number, count: number, text: string) => (cost = costlier(cost, { rank, count, text }));
 
   for (const c of p.diff.changes) {
     switch (c.type) {
       case "removed": {
         const n = holding(c.path);
-        if (c.kind === "block" || last(c.path).startsWith("@")) {
-          const block = short(was(c.path));
-          if (n) touching.push({ mark: "invalid", text: t("builder.review.removedBlock", { block, field: was(parent(c.path)), ...counts(n) }) });
-          else add(safe, "removed", t("builder.review.removedBlock", { block, field: was(parent(c.path)), ...counts(n) }));
+        if (c.kind === "block" || node(c.path)) {
+          if (countless) break;
+          const field = was(parent(c.path));
+          const name = short(was(c.path));
+          // A removed upload node is a collection the field stops taking files from.
+          const [some, none] = node(c.path)
+            ? [t("builder.review.removedUpload", { field, target: name, ...counts(n) }), t("builder.review.removedUploadNone", { field, target: name })]
+            : [t("builder.review.removedBlock", { block: name, field, ...counts(n) }), t("builder.review.removedBlockNone", { block: name, field })];
+          if (n) touching.push({ mark: "invalid", text: some });
+          else add(safe, "removed", none);
           break;
         }
+        if (countless) break;
         const field = was(c.path);
         if (!n) {
           add(safe, "removed", t("builder.review.removedNone", { field, total: p.documents, ...at.noun }));
           break;
         }
         touching.push({ mark: "removed", text: t("builder.review.removed", { field, total: p.documents, ...counts(n) }) });
-        if (!cost || n > cost.count) cost = { field, count: n };
+        costs(0, n, t("builder.review.primary", { field, ...counts(n) }));
         break;
       }
       case "renamed":
         touching.push({ mark: "renamed", text: t("builder.review.renamed", { old: was(c.from), new: is(c.to) }) });
         break;
       case "typeChanged": {
+        if (countless) break;
         const field = known(c.path);
         const old = before(oldPath(c.path))?.field as Field | undefined;
         const now = after(c.path)?.field as Field | undefined;
+        const n = holding(c.path);
+        const type = typeName(now ?? { type: c.to });
+        // A field turned virtual or into a join stores nothing: its values are deleted.
+        if (c.to === "virtual" || c.to === "join") {
+          if (!n) add(safe, "removed", t("builder.review.storesNothingNone", { field, type }));
+          else {
+            touching.push({ mark: "removed", text: t("builder.review.storesNothing", { field, type, total: p.documents, ...counts(n) }) });
+            costs(0, n, t("builder.review.primary", { field, ...counts(n) }));
+          }
+          break;
+        }
         let first: string;
         if (c.from === c.to) {
           const many = (f?: Field) => !!(f?.hasMany || f?.multiple);
           const what =
             c.to === "date"
-              ? now?.dateOnly ? t("builder.review.shape.toDate") : t("builder.review.shape.toDateTime")
-              : many(old) ? t("builder.review.shape.toOne") : t("builder.review.shape.toList");
+              ? now?.dateOnly
+                ? t("builder.review.shape.toDate")
+                : t("builder.review.shape.toDateTime")
+              : many(old)
+                ? t("builder.review.shape.toOne")
+                : t("builder.review.shape.toList");
           first = t("builder.review.shape", { field, what });
-        } else {
-          first = t("builder.review.becomes", { field, type: typeName(now ?? { type: c.to }) });
-        }
-        touching.push({ mark: "invalid", text: `${first} ${misfit(holding(c.path))}` });
+        } else first = t("builder.review.becomes", { field, type });
+        touching.push({ mark: "invalid", text: `${first} ${misfit(n)}` });
         break;
       }
       case "optionsChanged": {
         const field = known(c.path);
-        const examples = hits(c.path);
-        if (examples.length) {
-          touching.push({
-            mark: "invalid",
-            text: t("builder.review.rules", { field, ...counts(p.invalid) }),
-            examples: examples.map((e) => ({
+        const old = before(oldPath(c.path))?.field as Field | undefined;
+        const now = after(c.path);
+        const what: What = old && now ? whatChanged(old, now.field as Field) : "options";
+        const data = now?.data ?? c.path;
+        const examples = p.examples.filter((e) => e.errors.some((x) => under(x.path, data)));
+        // Only a change to the rules can leave values invalid; examples are capped, so one
+        // whose documents aren't among them still counts while any document is invalid.
+        const rules = what === "options" || what === "labelOptions";
+        if (!countless && (examples.length || (rules && p.invalid > 0))) {
+          const line: Line = { mark: "invalid", text: t("builder.review.rules", { field, ...counts(p.invalid) }) };
+          if (examples.length)
+            line.examples = examples.map((e) => ({
               id: e.id,
               title: ctx.titles.get(e.id) ?? e.id.slice(0, 8),
               href: at.global ? globalHref(at.slug) : docHref(at.slug, e.id),
-            })),
-          });
+            }));
+          touching.push(line);
           break;
         }
-        const old = before(oldPath(c.path))?.field as Field | undefined;
-        const now = after(c.path)?.field as Field | undefined;
-        const what = old && now ? optionsWhat(old, now) : t("builder.review.what.options");
-        add(safe, "settings", t("builder.review.options", { field, what }));
+        add(safe, "settings", t("builder.review.options", { field, what: WHAT[what]() }));
         break;
       }
       case "added":
-        if (c.kind === "block" || last(c.path).startsWith("@"))
-          add(safe, "added", t("builder.review.addedBlock", { block: short(is(c.path)), field: is(parent(c.path)) }));
+        if (node(c.path)) add(safe, "added", t("builder.review.addedUpload", { target: short(is(c.path)), field: is(parent(c.path)) }));
+        else if (c.kind === "block") add(safe, "added", t("builder.review.addedBlock", { block: short(is(c.path)), field: is(parent(c.path)) }));
         else add(safe, "added", t("builder.review.added", { field: is(c.path), type: typeName((after(c.path)?.field as Field) ?? { type: c.kind }) }));
         break;
       case "layoutChanged":
@@ -225,25 +305,32 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext): { touching: Line[
       case "versionsChanged": {
         const [from, to] = c.drafts;
         if (from !== to) add(safe, "settings", to ? t("builder.review.draftsOn", at.noun) : t("builder.review.draftsOff"));
-        if (p.pruned) touching.push({ mark: "removed", text: t("builder.review.pruned", { count: p.pruned }) });
-        else if (c.maxVersions[0] !== c.maxVersions[1]) add(safe, "settings", t("builder.review.versionsKept", at.noun));
+        if (p.pruned) {
+          touching.push({ mark: "removed", text: t("builder.review.pruned", { count: p.pruned }) });
+          costs(3, p.pruned, t("builder.review.primaryPruned", { count: p.pruned }));
+        } else if (c.maxVersions[0] !== c.maxVersions[1]) add(safe, "settings", t("builder.review.versionsKept", at.noun));
         break;
       }
       case "uploadChanged":
         if (c.removed) {
           const n = p.holdingFiles;
-          if (n) touching.push({ mark: "removed", text: `${t("builder.review.noFiles")} ${t("builder.review.loseFile", counts(n))}` });
-          else add(safe, "removed", t("builder.review.noFiles"));
+          if (n) {
+            touching.push({ mark: "removed", text: `${t("builder.review.noFiles")} ${t("builder.review.loseFile", counts(n))}` });
+            costs(1, n, t("builder.review.primaryFiles", counts(n)));
+          } else add(safe, "removed", t("builder.review.noFiles"));
         } else add(safe, "settings", t("builder.review.sizes", { count: p.documents }));
         break;
       case "relinked":
-        add(safe, "retargeted", t("builder.review.relinked", { field: known(c.path), to: targets(c.to) }));
+        add(safe, "retargeted", t("builder.review.relinked", { field: known(c.path), to: targets(c.path, c.to) }));
         break;
       case "retargeted": {
-        const n = holding(c.path);
-        const first = t("builder.review.retargeted", { field: known(c.path), to: targets(c.to) });
-        if (n) touching.push({ mark: "retargeted", text: `${first} ${t("builder.review.loseLink", counts(n))}` });
-        else add(safe, "retargeted", first);
+        const field = known(c.path);
+        const n = countless ? 0 : holding(c.path);
+        const first = t("builder.review.retargeted", { field, to: targets(c.path, c.to) });
+        if (n) {
+          touching.push({ mark: "retargeted", text: `${first} ${t("builder.review.loseLink", counts(n))}` });
+          costs(2, n, t("builder.review.primaryLinks", { field, ...counts(n) }));
+        } else add(safe, "retargeted", first);
         break;
       }
       case "virtualRemoved":
@@ -251,27 +338,29 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext): { touching: Line[
         break;
     }
   }
-  for (const path of p.duplicates) touching.push({ mark: "invalid", text: t("builder.review.duplicates", { field: is(path), ...at.noun }) });
-  // An index reads `title (unique)`; one field can have several.
+  if (!countless) {
+    for (const path of p.duplicates) touching.push(duplicatesLine(path, at));
+    if (p.nameClashes?.length) touching.push({ mark: "invalid", text: t("builder.review.nameClashes", { names: p.nameClashes.join(", ") }) });
+  }
+  // An index reads `title (unique)`; `add` says a field once however many it has.
   const indexed = (label: string) => label.replace(/ \([^)]*\)$/, "");
-  for (const path of new Set(p.indexes.create.map(indexed))) add(safe, "index", t("builder.review.indexCreate", { field: is(path) }));
-  for (const path of new Set(p.indexes.drop.map(indexed))) add(safe, "index", t("builder.review.indexDrop", { field: was(path) }));
+  for (const path of p.indexes.create.map(indexed)) add(safe, "index", t("builder.review.indexCreate", { field: is(path) }));
+  for (const path of p.indexes.drop.map(indexed)) add(safe, "index", t("builder.review.indexDrop", { field: was(path) }));
   return { touching, safe, cost };
 }
 
-function build(p: Preview, at: Place, ctx: ReviewContext): Review & { cost?: { field: string; count: number; noun: Place["noun"] } } {
-  const { touching, safe, cost } = sentences(p, at, ctx);
-  let costliest = cost && { ...cost, noun: at.noun };
+function build(p: Preview, at: Place, ctx: ReviewContext): Review & { cost?: Cost } {
+  const block = at.slug === ctx.draft.slug && ctx.draft.kind === "block";
   const parts = Object.entries(p.collections ?? {}).map(([slug, sub]) => {
     const schema = (ctx.schemas ?? []).find((s) => s.slug === slug) ?? { slug, fields: [] };
-    const review = build(sub, placeOf(schema, ctx), ctx);
-    if (review.cost && (!costliest || review.cost.count > costliest.count)) costliest = review.cost;
-    return { heading: t("builder.review.part", { plural: labelOf(schema).plural }), review };
+    return { heading: t("builder.review.part", { plural: labelOf(schema).plural }), review: build(sub, placeOf(schema, ctx), ctx) };
   });
-  const primary = costliest
-    ? t("builder.review.primary", { field: costliest.field, count: costliest.count, ...costliest.noun })
-    : t("builder.review.save");
-  return { touching, safe, parts, primary, confirm: p.needsConfirmation, cost: costliest };
+  // A shared block's counts are each reaching schema's (D11): its own diff says only what has
+  // none, and nothing at all when its parts say it per schema.
+  const own: { touching: Line[]; safe: Line[]; cost?: Cost } = block && parts.length ? { touching: [], safe: [] } : sentences(p, at, ctx, block);
+  if (block && !parts.length && p.diff.changes.length) own.safe.push({ mark: "settings", text: t("builder.review.unusedBlock") });
+  const cost = parts.reduce<Cost | undefined>((c, part) => costlier(c, part.review.cost), own.cost);
+  return { touching: own.touching, safe: own.safe, parts, primary: cost?.text ?? t("builder.review.save"), confirm: p.needsConfirmation, cost };
 }
 
 /** A preview as sentences (D11): what touches stored content, what doesn't, each schema a
@@ -282,19 +371,11 @@ export function reviewOf(p: Preview, ctx: ReviewContext): Review {
   return review;
 }
 
-/** A refused save as a line: `duplicates` and `drafts` by their codes, any other in the
- * server's own words (a name clash's sentence). */
-export function refusalLine(e: ApiError, ctx: ReviewContext): Line {
+/** A refused save as lines: `duplicates` (one per field) and `drafts` by their codes, any
+ * other in the server's own words (a name clash's sentence). */
+export function refusalLines(e: ApiError, ctx: ReviewContext): Line[] {
   const at = placeOf(ctx.draft, ctx);
-  if (e.code === "duplicates" && e.errors[0]) {
-    const path = e.errors[0].path;
-    const field = locate(ctx.draft, path, at.after.world)?.label ?? humanise(path);
-    return {
-      mark: "invalid",
-      text: t("builder.review.duplicates", { field, ...at.noun }),
-      link: { text: t("builder.review.duplicatesLink", { field }), href: listHref(ctx.draft.slug, `?sort=${encodeURIComponent(path)}`) },
-    };
-  }
-  if (e.code === "drafts") return { mark: "invalid", text: t("builder.review.drafts", at.noun) };
-  return { mark: "invalid", text: e.detail || e.title };
+  if (e.code === "duplicates" && e.errors.length) return e.errors.map((x) => duplicatesLine(x.path, at));
+  if (e.code === "drafts") return [{ mark: "invalid", text: t("builder.review.drafts", at.noun) }];
+  return [{ mark: "invalid", text: e.detail || e.title }];
 }

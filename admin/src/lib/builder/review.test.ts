@@ -2,7 +2,7 @@ import { expect, test } from "vitest";
 import { ApiError } from "#lib/api/errors.ts";
 import type { Field, Schema } from "#lib/session.svelte.ts";
 import type { Change, Preview } from "./changes.ts";
-import { createLine, optionsWhat, refusalLine, reviewOf } from "./review.ts";
+import { createLine, optionsWhat, refusalLines, reviewOf } from "./review.ts";
 
 const posts = (fields: Field[], more: Partial<Schema> = {}): Schema => ({
   slug: "posts",
@@ -34,9 +34,10 @@ const draft = posts([
   { name: "rating", type: "number", label: "Rating" },
   { name: "tags", type: "text", label: "Tags", hasMany: true },
   { name: "category", type: "relationship", label: "Category", relationTo: "topics" },
-  { name: "author", type: "relationship", label: "Author", relationTo: "users" },
+  { name: "author", type: "relationship", label: "Author", relationTo: "editors" },
   { name: "seo", type: "group", label: "SEO", fields: [{ name: "metaTitle", type: "text", label: "Meta title", maxLength: 60 }] },
   { name: "layout", type: "blocks", label: "Layout", blocks: [] },
+  { name: "excerpt", type: "text", label: "Excerpt", virtual: "author.bio" },
   { name: "score", type: "number", label: "Score" },
 ]);
 
@@ -77,6 +78,32 @@ test("removed block type", () => {
   expect(r.touching).toEqual([
     { mark: "invalid", text: "The Hero block is removed from Layout. 2 pages use it; they won't save until those blocks are taken out." },
   ]);
+  const none = reviewOf(preview([{ type: "removed", path: "layout.hero", kind: "block" }], { holding: { "layout.hero": 0 } }), pages);
+  expect(none.touching).toEqual([]);
+  expect(none.safe).toEqual([{ mark: "removed", text: "The Hero block is removed from Layout. Nothing uses it." }]);
+});
+
+test("a rich text upload node is a collection the field takes files from, not a block", () => {
+  const body = (nodes: Record<string, unknown>): Field => ({ name: "body", type: "richText", label: "Body", upload: { collections: nodes } });
+  const c = {
+    ...ctx,
+    baseline: posts([body({ media: { fields: [] } })]),
+    draft: posts([body({ docs: {} })]),
+    schemas: [{ slug: "media", labels: { plural: "Media" }, fields: [] }, { slug: "docs", labels: { plural: "Documents" }, fields: [] }],
+  };
+  const p = (n: number) =>
+    preview(
+      [
+        { type: "removed", path: "body.@media", kind: "upload" },
+        { type: "added", path: "body.@docs", kind: "upload" },
+      ],
+      { holding: { "body.@media": n } },
+    );
+  const r = reviewOf(p(2), c);
+  expect(texts(r.touching)).toEqual(["Body no longer takes Media files. 2 posts have one; they won't save until those files are taken out."]);
+  expect(texts(r.safe)).toEqual(["Body can now take Documents files."]);
+  expect(texts(reviewOf(p(0), c).safe)).toEqual(["Body no longer takes Media files. Nothing uses them.", "Body can now take Documents files."]);
+  expect(texts(reviewOf(p(1), c).touching)).toEqual(["Body no longer takes Media files. 1 post has one; it won't save until that file is taken out."]);
 });
 
 test("renamed", () => {
@@ -85,39 +112,79 @@ test("renamed", () => {
 });
 
 test("typeChanged to another kind", () => {
-  const r = reviewOf(preview([{ type: "typeChanged", path: "rating", from: "text", to: "number" }], { holding: { rating: 3 } }), ctx);
+  const r = reviewOf(preview([{ type: "typeChanged", path: "rating", from: "text", to: "number" }], { invalid: 7, holding: { rating: 3 } }), ctx);
   expect(r.touching).toEqual([
     { mark: "invalid", text: "Rating becomes Number. 3 posts have a value that doesn't fit; they save again once it's fixed." },
   ]);
 });
 
 test("typeChanged within one kind never says becomes", () => {
-  const r = reviewOf(preview([{ type: "typeChanged", path: "tags", from: "text", to: "text" }], { holding: { tags: 4 } }), ctx);
+  const r = reviewOf(preview([{ type: "typeChanged", path: "tags", from: "text", to: "text" }], { invalid: 9, holding: { tags: 4 } }), ctx);
   expect(texts(r.touching)).toEqual([
     "Tags changes shape (one value to a list). 4 posts have a value that doesn't fit; they save again once it's fixed.",
   ]);
   expect(texts(r.touching).join()).not.toMatch(/becomes/);
+  const none = reviewOf(preview([{ type: "typeChanged", path: "tags", from: "text", to: "text" }], { holding: { tags: 0 } }), ctx);
+  expect(texts(none.touching)).toEqual(["Tags changes shape (one value to a list). Every post still fits."]);
+});
+
+test("a field turned virtual says its stored values are deleted", () => {
+  const p = (n: number) => preview([{ type: "typeChanged", path: "excerpt", from: "textarea", to: "virtual" }], { holding: { excerpt: n }, needsConfirmation: n > 0 });
+  const r = reviewOf(p(3), ctx);
+  expect(r.touching).toEqual([
+    { mark: "removed", text: "Excerpt becomes Value from linked content (virtual), which stores nothing. 3 of 12 posts have a value; it's deleted from them." },
+  ]);
+  expect(r.primary).toBe("Delete Excerpt from 3 posts and save");
+  expect(texts(reviewOf(p(0), ctx).safe)).toEqual(["Excerpt becomes Value from linked content (virtual), which stores nothing. No values are stored in it yet."]);
 });
 
 test("optionsChanged with invalid lists example titles as links", () => {
   const p = preview([{ type: "optionsChanged", path: "seo.metaTitle" }], {
-    invalid: 2,
+    invalid: 3,
     examples: [
       { id: "0193a5b2-aaaa", errors: [{ path: "seo.metaTitle", message: "too long" }] },
       { id: "0193a5b3-bbbb", errors: [{ path: "seo.metaTitle", message: "too long" }] },
+      { id: "0193a5b4-cccc", errors: [{ path: "title", message: "required" }] },
     ],
   });
   const r = reviewOf(p, { ...ctx, titles: new Map([["0193a5b2-aaaa", "Hello world"]]) });
   expect(r.touching).toEqual([
     {
       mark: "invalid",
-      text: "SEO › Meta title's rules change. 2 posts don't meet them:",
+      text: "SEO › Meta title's rules change. 3 posts don't meet them:",
       examples: [
         { id: "0193a5b2-aaaa", title: "Hello world", href: "/admin/collections/posts/0193a5b2-aaaa/" },
         { id: "0193a5b3-bbbb", title: "0193a5b3", href: "/admin/collections/posts/0193a5b3-bbbb/" },
       ],
     },
   ]);
+});
+
+test("rules that leave block rows invalid, or documents past the examples, still say so", () => {
+  const hero = (required: boolean): Schema =>
+    posts([{ name: "layout", type: "blocks", label: "Layout", blocks: [{ slug: "hero", labels: { singular: "Hero" }, fields: [{ name: "heading", type: "text", label: "Heading", required }] }] }]);
+  const c = { ...ctx, baseline: hero(false), draft: hero(true) };
+  const rows = reviewOf(
+    preview([{ type: "optionsChanged", path: "layout.hero.heading" }], {
+      invalid: 2,
+      examples: [{ id: "0193a5b2-aaaa", errors: [{ path: "layout.0.heading", message: "required" }] }],
+    }),
+    c,
+  );
+  expect(rows.touching).toEqual([
+    {
+      mark: "invalid",
+      text: "Layout › Hero › Heading's rules change. 2 posts don't meet them:",
+      examples: [{ id: "0193a5b2-aaaa", title: "0193a5b2", href: "/admin/collections/posts/0193a5b2-aaaa/" }],
+    },
+  ]);
+  expect(rows.safe).toEqual([]);
+  const capped = reviewOf(preview([{ type: "optionsChanged", path: "layout.hero.heading" }], { invalid: 9 }), c);
+  expect(capped.touching).toEqual([{ mark: "invalid", text: "Layout › Hero › Heading's rules change. 9 posts don't meet them:" }]);
+  // A label can't make a value invalid, whatever else is.
+  const relabel = posts([{ name: "title", type: "text", label: "Headline" }]);
+  const label = reviewOf(preview([{ type: "optionsChanged", path: "title" }], { invalid: 4 }), { ...ctx, draft: relabel });
+  expect(texts(label.safe)).toEqual(["Title: label change. No stored values change."]);
 });
 
 test("optionsChanged with nothing invalid names what changed", () => {
@@ -132,13 +199,16 @@ test("optionsChanged with nothing invalid names what changed", () => {
   expect(optionsWhat(f({}), f({ maxLength: 9 }))).toBe("options");
   expect(optionsWhat(f({}), f({ label: "Y", required: true }))).toBe("label and options");
   expect(optionsWhat(f({}), f({ admin: { width: "50%" } }))).toBe("display settings");
+  // A block type's labels are its label.
+  const b = (singular: string) => ({ slug: "hero", labels: { singular }, fields: [] }) as unknown as Field;
+  expect(optionsWhat(b("Hero"), b("Banner"))).toBe("label");
 });
 
 test("retargeted counts per field", () => {
   const p = preview(
     [
       { type: "retargeted", path: "category", from: "categories", to: "topics" },
-      { type: "retargeted", path: "author", from: "users", to: "editors" },
+      { type: "retargeted", path: "author", from: "a list of links to users", to: "editors" },
     ],
     { cleared: 4, holding: { category: 2, author: 3 } },
   );
@@ -159,12 +229,13 @@ test("added, layout, settings, permalink, versions, upload, relinked, virtualRem
       { type: "urlChanged" },
       { type: "versionsChanged", drafts: [false, true], maxVersions: [0, 10] },
       { type: "uploadChanged", sizes: true, focalPoint: false, removed: false },
-      { type: "relinked", path: "author", from: "users", to: "users, editors" },
+      { type: "relinked", path: "author", from: "users", to: "a list of links to users, editors" },
       { type: "virtualRemoved", path: "excerpt" },
     ],
     { indexes: { create: ["seo.metaTitle (filter)", "seo.metaTitle (unique)"], drop: ["title (filter)"] }, pruned: 3 },
   );
-  const r = reviewOf(p, { ...ctx, draft: { ...draft, url: "/blog/{slug}" } });
+  const author: Field = { name: "author", type: "relationship", label: "Author", relationTo: ["users", "editors"], hasMany: true };
+  const r = reviewOf(p, { ...ctx, draft: { ...draft, url: "/blog/{slug}", fields: [...draft.fields.filter((f) => f.name !== "author"), author] } });
   expect(r.touching).toEqual([{ mark: "removed", text: "Deletes 3 old versions." }]);
   expect(r.safe).toEqual([
     { mark: "added", text: "Adds Score (Number)." },
@@ -202,31 +273,69 @@ test("a shared block lists each reaching schema", () => {
   expect(texts(r.parts[0].review.touching)).toEqual(["Layout › Hero › Heading is removed. 1 of 4 pages has one; it's deleted from it."]);
   expect(texts(r.parts[1].review.safe)).toEqual(["Layout › Hero › Heading is removed. None of the 4 posts use it."]);
   expect(r.primary).toBe("Delete Layout › Hero › Heading from 1 page and save");
+  // The block's own diff has no counts: only its parts speak, so nothing says "None use it".
+  expect(r.touching).toEqual([]);
+  expect(r.safe).toEqual([]);
+  const unused = reviewOf(preview([{ type: "removed", path: "heading", kind: "text" }, { type: "added", path: "title", kind: "text" }]), {
+    draft: hero("title"),
+    baseline: hero("heading"),
+    titles: new Map(),
+  });
+  expect(unused.touching).toEqual([]);
+  expect(texts(unused.safe)).toEqual(["Adds Heading (Text).", "Nothing uses this block yet, so no stored content changes."]);
+  expect(unused.parts).toEqual([]);
 });
 
 test("duplicates are recognised by code and link to the sorted list", () => {
-  const e = new ApiError({ status: 422, title: "Invalid", code: "duplicates", errors: [{ path: "seo.metaTitle", message: "has duplicate values" }] });
-  expect(refusalLine(e, ctx)).toEqual({
-    mark: "invalid",
-    text: "SEO › Meta title can't be unique yet: some posts share a value. Change them first.",
-    link: { text: "See them in the list, sorted by SEO › Meta title", href: "/admin/collections/posts/?sort=seo.metaTitle" },
+  const e = new ApiError({
+    status: 422,
+    title: "Invalid",
+    code: "duplicates",
+    errors: [
+      { path: "seo.metaTitle", message: "has duplicate values" },
+      { path: "title", message: "has duplicate values" },
+    ],
   });
-  // The same words without the code are someone else's refusal.
-  expect(refusalLine(new ApiError({ status: 422, title: "Invalid", detail: "Nope." }), ctx).text).toBe("Nope.");
+  expect(refusalLines(e, ctx)).toEqual([
+    {
+      mark: "invalid",
+      text: "SEO › Meta title can't be unique yet: some posts share a value. Change them first.",
+      link: { text: "See them in the list, sorted by SEO › Meta title", href: "/admin/collections/posts/?sort=seo.metaTitle" },
+    },
+    {
+      mark: "invalid",
+      text: "Title can't be unique yet: some posts share a value. Change them first.",
+      link: { text: "See them in the list, sorted by Title", href: "/admin/collections/posts/?sort=title" },
+    },
+  ]);
+  // A 422 with errors but no code is someone else's refusal, in its own words.
+  const other = new ApiError({ status: 422, title: "Invalid", detail: "Nope.", errors: [{ path: "title", message: "has duplicate values" }] });
+  expect(texts(refusalLines(other, ctx))).toEqual(["Nope."]);
   const drafts = new ApiError({ status: 409, title: "Conflict", code: "drafts", detail: "2 documents have unpublished drafts" });
-  expect(refusalLine(drafts, ctx).text).toBe("Drafts can't be turned off while posts have unpublished changes. Publish or discard them first.");
+  expect(texts(refusalLines(drafts, ctx))).toEqual(["Drafts can't be turned off while posts have unpublished changes. Publish or discard them first."]);
+  // Other 409 codes aren't the drafts refusal.
+  for (const code of ["stale", "taken"])
+    expect(texts(refusalLines(new ApiError({ status: 409, title: "Conflict", code, detail: `${code}!` }), ctx))).toEqual([`${code}!`]);
   const clash = "upload.filenameCompoundIndex: with this change, documents would share the file names `a.png`";
-  expect(refusalLine(new ApiError({ status: 409, title: "Conflict", detail: clash }), ctx).text).toBe(clash);
-  // The preview names its duplicates too, before any save is refused.
-  const r = reviewOf(preview([{ type: "optionsChanged", path: "title" }], { duplicates: ["title"] }), ctx);
-  expect(texts(r.touching)).toEqual(["Title can't be unique yet: some posts share a value. Change them first."]);
+  expect(texts(refusalLines(new ApiError({ status: 409, title: "Conflict", detail: clash }), ctx))).toEqual([clash]);
+  // The preview names its duplicates and clashes too, before any save is refused.
+  const r = reviewOf(preview([{ type: "optionsChanged", path: "title" }], { duplicates: ["title"], nameClashes: ["a.png", "b.png"] }), ctx);
+  expect(r.touching).toEqual([
+    {
+      mark: "invalid",
+      text: "Title can't be unique yet: some posts share a value. Change them first.",
+      link: { text: "See them in the list, sorted by Title", href: "/admin/collections/posts/?sort=title" },
+    },
+    { mark: "invalid", text: "Some files would share a name: a.png, b.png. Replace or delete the files that share each name first." },
+  ]);
 });
 
 test("the primary button names the costliest effect", () => {
+  // The bigger removal wins, wherever it is in the diff.
   const p = preview(
     [
-      { type: "removed", path: "excerpt", kind: "textarea" },
       { type: "removed", path: "price", kind: "number" },
+      { type: "removed", path: "excerpt", kind: "textarea" },
     ],
     { holding: { excerpt: 3, price: 1 }, needsConfirmation: true },
   );
@@ -236,6 +345,21 @@ test("the primary button names the costliest effect", () => {
   const calm = reviewOf(preview([{ type: "layoutChanged" }]), ctx);
   expect(calm.primary).toBe("Save changes");
   expect(calm.confirm).toBe(false);
+  // Confirming isn't the same as costing: a retype asks, and deletes nothing.
+  const retype = reviewOf(preview([{ type: "typeChanged", path: "rating", from: "text", to: "number" }], { holding: { rating: 2 }, needsConfirmation: true }), ctx);
+  expect(retype.primary).toBe("Save changes");
+  expect(retype.confirm).toBe(true);
+  // Field values cost most, then files, then links, then old versions; then the bigger count.
+  const versions: Change = { type: "versionsChanged", drafts: [true, true], maxVersions: [50, 10] };
+  const files: Change = { type: "uploadChanged", sizes: false, focalPoint: false, removed: true };
+  const links: Change = { type: "retargeted", path: "category", from: "categories", to: "topics" };
+  const removal: Change = { type: "removed", path: "excerpt", kind: "textarea" };
+  const primary = (changes: Change[]) =>
+    reviewOf(preview(changes, { pruned: 30, holdingFiles: 2, holding: { category: 5, excerpt: 1 }, needsConfirmation: true }), ctx).primary;
+  expect(primary([versions])).toBe("Delete 30 old versions and save");
+  expect(primary([versions, links])).toBe("Clear Category links in 5 posts and save");
+  expect(primary([links, files])).toBe("Delete the files of 2 posts and save");
+  expect(primary([files, removal, links])).toBe("Delete Excerpt from 1 post and save");
 });
 
 test("plurals use Intl.PluralRules", () => {
@@ -249,6 +373,14 @@ test("plurals use Intl.PluralRules", () => {
   expect(r.primary).toBe("Delete Category from 1 product and save");
   const one = reviewOf(preview([{ type: "typeChanged", path: "rating", from: "text", to: "number" }], { holding: { rating: 1 } }), ctx);
   expect(texts(one.touching)).toEqual(["Rating becomes Number. 1 post has a value that doesn't fit; it saves again once it's fixed."]);
+});
+
+test("a global is one page, never 1 settings", () => {
+  const settings = (fields: Field[]): Schema => ({ slug: "settings", kind: "global", labels: { singular: "Site settings" }, fields });
+  const c = { ...ctx, baseline: settings([{ name: "tagline", type: "text", label: "Tagline" }]), draft: settings([]) };
+  const r = reviewOf(preview([{ type: "removed", path: "tagline", kind: "text" }], { documents: 1, holding: { tagline: 1 } }), c);
+  expect(texts(r.touching)).toEqual(["Tagline is removed. 1 of 1 site settings pages has one; it's deleted from it."]);
+  expect(r.primary).toBe("Delete Tagline from 1 site settings page and save");
 });
 
 test("a content type being created says what it starts with", () => {
