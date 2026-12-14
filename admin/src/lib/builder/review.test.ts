@@ -391,6 +391,10 @@ test("duplicates are recognised by code and link to the sorted list", () => {
     },
     { mark: "invalid", text: "Some files would share a name: a.png, b.png. Replace or delete the files that share each name first." },
   ]);
+  // Either is refused at save, so the review offers none.
+  expect(r.refused).toBe(true);
+  expect(reviewOf(preview([], { nameClashes: ["a.png"] }), ctx).refused).toBe(true);
+  expect(reviewOf(preview([{ type: "optionsChanged", path: "title" }]), ctx).refused).toBe(false);
 });
 
 test("the primary button names the costliest effect", () => {

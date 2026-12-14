@@ -16,7 +16,8 @@ export type Line = {
   examples?: { id: string; title: string; href: string }[];
   link?: { text: string; href: string };
 };
-export type Review = { touching: Line[]; safe: Line[]; parts: { heading: string; review: Review }[]; primary: string; confirm: boolean };
+/** `refused`: the lines already say the server refuses this save, so none is offered. */
+export type Review = { touching: Line[]; safe: Line[]; parts: { heading: string; review: Review }[]; primary: string; confirm: boolean; refused?: boolean };
 /** `titles`: example documents' titles by id. `schemas`: the others, for target and reaching
  * schemas' names and the shared blocks their fields use. */
 export type ReviewContext = { draft: Schema; baseline: Schema; titles: Map<string, string>; schemas?: Schema[] };
@@ -171,7 +172,7 @@ function duplicatesLine(path: string, at: Place): Line {
 
 /** Each line of `p`, and its costliest effect for the primary button. `countless`: a shared
  * block's own diff, whose counts are only in its parts, so only lines without one are said. */
-function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean): { touching: Line[]; safe: Line[]; cost?: Cost } {
+function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean): { touching: Line[]; safe: Line[]; cost?: Cost; refused: boolean } {
   const touching: Line[] = [];
   const safe: Line[] = [];
   const add = (list: Line[], mark: Line["mark"], text: string) => {
@@ -412,11 +413,13 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
     for (const path of p.duplicates) touching.push(duplicatesLine(path, at));
     if (p.nameClashes?.length) touching.push({ mark: "invalid", text: t("builder.review.nameClashes", { names: p.nameClashes.join(", ") }) });
   }
+  // The server refuses either at save (schema_change.rs), so the review offers none.
+  const refused = !countless && (p.duplicates.length > 0 || !!p.nameClashes?.length);
   // An index reads `title (unique)`; `add` says a field once however many it has.
   const indexed = (label: string) => label.replace(/ \([^)]*\)$/, "");
   for (const path of p.indexes.create.map(indexed)) add(safe, "index", t("builder.review.indexCreate", { field: is(path) }));
   for (const path of p.indexes.drop.map(indexed)) add(safe, "index", t("builder.review.indexDrop", { field: was(path) }));
-  return { touching, safe, cost };
+  return { touching, safe, cost, refused };
 }
 
 function build(p: Preview, at: Place, ctx: ReviewContext): Review & { cost?: Cost } {
@@ -427,10 +430,11 @@ function build(p: Preview, at: Place, ctx: ReviewContext): Review & { cost?: Cos
   });
   // A shared block's counts are each reaching schema's (D11): its own diff says only what has
   // none, and nothing at all when its parts say it per schema.
-  const own: { touching: Line[]; safe: Line[]; cost?: Cost } = block && parts.length ? { touching: [], safe: [] } : sentences(p, at, ctx, block);
+  const own: { touching: Line[]; safe: Line[]; cost?: Cost; refused?: boolean } = block && parts.length ? { touching: [], safe: [] } : sentences(p, at, ctx, block);
   if (block && !parts.length && p.diff.changes.length) own.safe.push({ mark: "settings", text: t("builder.review.unusedBlock") });
   const cost = parts.reduce<Cost | undefined>((c, part) => costlier(c, part.review.cost), own.cost);
-  return { touching: own.touching, safe: own.safe, parts, primary: cost?.text ?? t("builder.review.save"), confirm: p.needsConfirmation, cost };
+  const refused = !!own.refused || parts.some((part) => part.review.refused);
+  return { touching: own.touching, safe: own.safe, parts, primary: cost?.text ?? t("builder.review.save"), confirm: p.needsConfirmation, cost, refused };
 }
 
 /** A preview as sentences (D11): what touches stored content, what doesn't, each schema a

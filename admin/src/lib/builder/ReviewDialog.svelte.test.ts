@@ -225,6 +225,22 @@ test("a 422 duplicates says which field can't be unique yet", async () => {
   expect(onerrors).not.toHaveBeenCalled();
 });
 
+test("a preview with duplicates offers no save, only the way back", async () => {
+  on(PREVIEW, { ...removal(3), duplicates: ["title"] });
+  open();
+  expect(await screen.findByText("Title can't be unique yet: some posts share a value. Change them first.")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "See them in the list, sorted by Title" }).getAttribute("href")).toBe("/admin/collections/posts/?sort=title");
+  expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Back to editing"]);
+  expect(screen.getByRole("button", { name: "Back to editing" }).matches(":focus")).toBe(true);
+});
+
+test("a preview without duplicates offers its save beside the way back", async () => {
+  on(PREVIEW, removal(3));
+  open();
+  await screen.findByRole("button", { name: "Delete Excerpt from 3 posts and save" });
+  expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Back to editing", "Delete Excerpt from 3 posts and save"]);
+});
+
 test("a save job that fails after Close opens the dialog again with the problem", async () => {
   vi.useFakeTimers();
   on(PREVIEW, removal(3));
