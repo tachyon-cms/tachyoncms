@@ -160,10 +160,20 @@ test("optionsChanged with invalid lists example titles as links", () => {
       text: "SEO › Meta title's rules change. 3 posts don't meet them:",
       examples: [
         { id: "0193a5b2-aaaa", title: "Hello world", href: "/admin/collections/posts/0193a5b2-aaaa/" },
-        { id: "0193a5b3-bbbb", title: "0193a5b3", href: "/admin/collections/posts/0193a5b3-bbbb/" },
+        { id: "0193a5b3-bbbb", title: "a5b3bbbb", href: "/admin/collections/posts/0193a5b3-bbbb/" },
       ],
     },
   ]);
+});
+
+test("untitled examples made close together still read apart", () => {
+  const [a, b] = ["01a273e5-218b-73f4-92b0-e9010993e8db", "01a273e5-2192-77c1-af93-cb08daeefc5d"];
+  const p = preview([{ type: "optionsChanged", path: "seo.metaTitle" }], {
+    invalid: 2,
+    examples: [a, b].map((id) => ({ id, errors: [{ path: "seo.metaTitle", message: "too long" }] })),
+  });
+  const titles = reviewOf(p, ctx).touching[0].examples!.map((x) => x.title);
+  expect(titles).toEqual(["0993e8db", "daeefc5d"]);
 });
 
 test("rules that leave block rows invalid, or documents past the examples, still say so", () => {
@@ -181,7 +191,7 @@ test("rules that leave block rows invalid, or documents past the examples, still
     {
       mark: "invalid",
       text: "Layout › Hero › Heading's rules change. 2 posts don't meet them:",
-      examples: [{ id: "0193a5b2-aaaa", title: "0193a5b2", href: "/admin/collections/posts/0193a5b2-aaaa/" }],
+      examples: [{ id: "0193a5b2-aaaa", title: "a5b2aaaa", href: "/admin/collections/posts/0193a5b2-aaaa/" }],
     },
   ]);
   expect(rows.safe).toEqual([]);

@@ -5,6 +5,7 @@ import { t } from "#lib/i18n/t.ts";
 import { docHref, globalHref, listHref } from "#lib/nav.ts";
 import { dataFields } from "#lib/schema/data-fields.ts";
 import { fieldLabel, humanise, labelOf } from "#lib/schema/labels.ts";
+import { shortId } from "#lib/schema/title.ts";
 import type { Field, Schema } from "#lib/session.svelte.ts";
 import type { Preview } from "./changes.ts";
 import { inSentence, typeName } from "./types.ts";
@@ -308,7 +309,7 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
           if (examples.length)
             line.examples = examples.map((e) => ({
               id: e.id,
-              title: ctx.titles.get(e.id) ?? e.id.slice(0, 8),
+              title: ctx.titles.get(e.id) ?? shortId(e.id, examples.map((x) => x.id)),
               href: at.global ? globalHref(at.slug) : docHref(at.slug, e.id),
             }));
           touching.push(line);
