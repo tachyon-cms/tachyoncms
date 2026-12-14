@@ -810,6 +810,19 @@ function namesStatus(group: unknown): boolean {
 const linksOf = (fields: Field[]) => located(fields, "fields", "").filter((l) => isLink(l.f) || l.f.type === "richText");
 const uploadTargets = (f: Field): string[] => (f.type === "upload" ? targetsOf(f) : f.type === "richText" ? uploadNodes(f).map(([c]) => c) : []);
 
+/** The upload and rich text fields in other content types that take files from `slug`, each
+ * with its schema and data path: what keeps it holding files (`check_upload_referrers`). */
+export function uploadReferrers(slug: string, schemas: Schema[]): { schema: Schema; path: string; f: Field }[] {
+  const shared = schemas.filter((s) => s.kind === "block");
+  return schemas
+    .filter((s) => s.kind !== "block" && s.slug !== slug)
+    .flatMap((schema) =>
+      linksOf(expand(schema.fields, shared, []))
+        .filter(({ f }) => uploadTargets(f).includes(slug))
+        .map(({ f, path }) => ({ schema, path, f })),
+    );
+}
+
 /** The server's checks for `schema`, as a create (`new`) or a change would meet them,
  * against the other schemas in `world`: every error the admin can see, in the order the
  * server checks, so the first is the one the server would answer with. `builtin` is the
@@ -890,8 +903,7 @@ export function checkSchema(schema: Schema, world: SchemaEntry[], opts: { new?: 
   const linking = others.filter((s) => s.kind !== "block");
   // A create has nothing pointing at it yet, and users can't be created.
   if (opts.new) return c.out;
-  if (!uploadOf(schema) && linking.some((s) => linksOf(expand(s.fields, shared, [])).some(({ f }) => uploadTargets(f).includes(schema.slug))))
-    c.bad("uploadReferrers", "");
+  if (!uploadOf(schema) && uploadReferrers(schema.slug, others).length) c.bad("uploadReferrers", "");
   const filtersStatus = (s: Schema) =>
     joinFields(dataOfOther(s)).some((j) => j.f.collection === schema.slug && namesStatus(j.f.where)) ||
     linksOf(expand(s.fields, shared, [])).some(({ f }) => isLink(f) && targetsOf(f).includes(schema.slug) && namesStatus(f.filterOptions));

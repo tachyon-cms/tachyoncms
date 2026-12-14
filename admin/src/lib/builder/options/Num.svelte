@@ -5,8 +5,15 @@
   import { count } from "./write.ts";
 
   // A number setting typed as text (as step 1's Number editor is): only a value that reads is
-  // written, empty removes it, and anything else is marked, with why, until fixed.
-  let { label, value, whole = false, onwrite }: { label: string; value: unknown; whole?: boolean; onwrite: (n: number | undefined) => void } = $props();
+  // written, empty removes it, and anything else is marked, with why, until fixed. `error`: the
+  // caller's own reason a value that reads isn't taken.
+  let {
+    label,
+    value,
+    whole = false,
+    error = "",
+    onwrite,
+  }: { label: string; value: unknown; whole?: boolean; error?: string; onwrite: (n: number | undefined) => void } = $props();
   const id = $props.id();
   const show = (v: unknown) => (typeof v === "number" ? String(v) : "");
   let text = $state(untrack(() => show(value)));
@@ -19,6 +26,7 @@
   });
   const read = (s: string) => (whole ? count(s) : s.trim() ? parseNumber(s) : undefined);
   const bad = $derived(read(text) === null);
+  const why = $derived(bad ? t("fields.error", { label, message: whole ? t("check.integer") : t("check.number") }) : error);
 </script>
 
 <span class="num">
@@ -27,15 +35,15 @@
     {id}
     type="text"
     inputmode={whole ? "numeric" : "decimal"}
-    aria-invalid={bad ? "true" : undefined}
-    aria-describedby={bad ? `${id}-why` : undefined}
+    aria-invalid={why ? "true" : undefined}
+    aria-describedby={why ? `${id}-why` : undefined}
     bind:value={text}
     oninput={() => {
       const n = read(text);
       if (n !== null) onwrite(n);
     }}
   />
-  {#if bad}<span class="why" id="{id}-why">{t("fields.error", { label, message: whole ? t("check.integer") : t("check.number") })}</span>{/if}
+  {#if why}<span class="why" id="{id}-why">{why}</span>{/if}
 </span>
 
 <style>

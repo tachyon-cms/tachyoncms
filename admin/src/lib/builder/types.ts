@@ -255,7 +255,7 @@ export function sectionIds(s: Schema): string[] {
     "names",
     "editing",
     "list",
-    ...(collection ? ["url", "linked"] : []),
+    ...(collection ? ["url", "linked", "files"] : []),
     ...(collection && s.slug !== "folders" ? ["folders"] : []),
     "access",
     "preview",
@@ -269,6 +269,7 @@ export const sectionTitle = (id: string): string =>
     list: () => t("builder.settings.listScreen"),
     url: () => t("builder.settings.permalink"),
     linked: () => t("builder.settings.whenLinked"),
+    files: () => t("builder.settings.files"),
     folders: () => t("builder.settings.folders"),
     access: () => t("builder.settings.access"),
     preview: () => t("builder.settings.previewPane"),
@@ -278,5 +279,5 @@ export const sectionTitle = (id: string): string =>
 export function sectionOf(path: string): string | undefined {
   const [head, key] = path.split(".");
   if (head === "admin" && (key === "preview" || key === "livePreview")) return "preview";
-  return ({ labels: "names", versions: "editing", admin: "list", url: "url", defaultPopulate: "linked", folders: "folders" } as Record<string, string>)[head];
+  return ({ labels: "names", versions: "editing", admin: "list", url: "url", defaultPopulate: "linked", upload: "files", folders: "folders" } as Record<string, string>)[head];
 }

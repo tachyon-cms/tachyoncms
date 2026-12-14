@@ -1,0 +1,483 @@
+<script lang="ts">
+  import "#lib/builder/text.ts";
+  import { tick } from "svelte";
+  import { canonicalJson } from "#lib/form/canonical.ts";
+  import { t } from "#lib/i18n/t.ts";
+  import { builderHref } from "#lib/nav.ts";
+  import { dataFields } from "#lib/schema/data-fields.ts";
+  import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
+  import type { SchemaEntry } from "#lib/session.svelte.ts";
+  import Dialog from "#lib/ui/Dialog.svelte";
+  import { uploadLimits, type UploadLimits } from "../changes.ts";
+  import { uploadReferrers } from "../checks.ts";
+  import type { Draft } from "../draft.svelte.ts";
+  import Check from "../options/Check.svelte";
+  import Num from "../options/Num.svelte";
+  import { inSentence } from "../types.ts";
+  import ListInput from "./ListInput.svelte";
+
+  type Obj = Record<string, unknown>;
+  const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+
+  // Files (D9): whether the collection holds files, and each `upload` option the browser may
+  // set. The three that switch off a server guard are shown, never edited (R6). An option put
+  // back to its default goes, or takes the stored form back where the baseline had one, so an
+  // undone edit reads clean; an `upload` left with no options is `true` again.
+  let { draft, world, errorsAt }: { draft: Draft; world: SchemaEntry[]; errorsAt: (path: string | null, rule?: string) => string[] } = $props();
+  const uid = $props.id();
+  const s = $derived(draft.schema);
+  const u = $derived((isObj(s.upload) ? s.upload : {}) as Obj);
+  const base = $derived(isObj(draft.baseline?.upload) ? (draft.baseline.upload as Obj) : undefined);
+
+  let limits = $state<UploadLimits | null>(null);
+  $effect(() => {
+    // Without them the storage is offered as stored, and sizes go unchecked till the preview.
+    uploadLimits().then(
+      (l) => (limits = l),
+      () => {},
+    );
+  });
+
+  // The server's defaults (uploads.rs), where they aren't `null` or `false`.
+  const DEFAULTS: Obj = { storage: "default", crop: true, focalPoint: true, filesRequiredOnCreate: true, pasteURL: true, mimeTypes: [], imageSizes: [], fit: "cover" };
+  const same = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
+  const isDefault = (v: unknown, d: unknown) => v === undefined || v === null || same(v, d) || (d === null && v === false);
+  // A fallback nothing equals, so a stored `null` is written back rather than removed.
+  const KEEP = {};
+  function writeIn(target: Obj, was: Obj | undefined, key: string, value: unknown) {
+    const d = key in DEFAULTS ? DEFAULTS[key] : null;
+    const old = was?.[key];
+    draft.set(target, key, isDefault(value, d) ? (old !== undefined && isDefault(old, d) ? old : undefined) : value, KEEP);
+  }
+  function put(key: string, value: unknown) {
+    const up = s.upload;
+    if (!isObj(up)) {
+      if (!isDefault(value, key in DEFAULTS ? DEFAULTS[key] : null)) draft.set(s, "upload", { [key]: value });
+      return;
+    }
+    writeIn(up, base, key, value);
+    if (!Object.keys(up).length) draft.set(s, "upload", base ? {} : true);
+  }
+  /** A copy of `o` with `key` set, or left out when `v` is undefined. */
+  const withKey = (o: unknown, key: string, v: unknown): Obj => {
+    const out = { ...(isObj(o) ? o : {}) };
+    if (v === undefined) delete out[key];
+    else out[key] = v;
+    return out;
+  };
+  const nonEmpty = (o: Obj) => (Object.values(o).some((v) => v !== undefined && v !== null) ? o : undefined);
+
+  // Holding files: on asks first; off is refused while upload fields elsewhere take files from here.
+  const on = $derived(s.upload !== undefined && s.upload !== null && s.upload !== false);
+  const refs = $derived(uploadReferrers(s.slug, world.map((e) => e.schema)));
+  let asking = $state(false);
+  let refused = $state(false);
+  let hold = $state<HTMLInputElement>();
+  const referrerErrors = $derived(errorsAt(null, "uploadReferrers"));
+  const holdErrors = $derived(errorsAt(null, "uploadKind"));
+  const referrersLine = $derived(t("builder.files.referrers", { fields: "\u0000" }).split("\u0000"));
+  const nameOf = (e: { schema: { kind?: string } & Parameters<typeof labelOf>[0] }) => (e.schema.kind === "global" ? labelOf(e.schema).singular : labelOf(e.schema).plural);
+  async function answer(yes: boolean) {
+    asking = false;
+    if (yes) draft.set(s, "upload", draft.baseline?.upload ? structuredClone($state.snapshot(draft.baseline.upload)) : true);
+    await tick();
+    hold?.focus();
+  }
+
+  const MB = 1024 * 1024;
+  let bigFile = $state(false);
+  let bigPixels = $state(false);
+  const mb = (n: number) => +(n / MB).toFixed(1);
+
+  const PRESETS: [string, () => string][] = [
+    ["image/*", () => t("builder.files.images")],
+    ["video/*", () => t("builder.files.video")],
+    ["audio/*", () => t("builder.files.audio")],
+    ["application/pdf", () => t("builder.files.pdf")],
+  ];
+  const mimes = $derived((Array.isArray(u.mimeTypes) ? u.mimeTypes : []) as string[]);
+  const isPreset = (m: string) => PRESETS.some(([p]) => p === m);
+
+  const sizes = $derived((Array.isArray(u.imageSizes) ? u.imageSizes : []) as Obj[]);
+  const baseSize = (i: number) => (Array.isArray(base?.imageSizes) ? (base.imageSizes[i] as Obj | undefined) : undefined);
+  const FITS: [string, () => string][] = [
+    ["cover", () => t("builder.files.fit.cover")],
+    ["contain", () => t("builder.files.fit.contain")],
+    ["fill", () => t("builder.files.fit.fill")],
+    ["inside", () => t("builder.files.fit.inside")],
+    ["outside", () => t("builder.files.fit.outside")],
+  ];
+  const POSITIONS: [string, () => string][] = [
+    ["centre", () => t("builder.files.position.centre")],
+    ["top", () => t("builder.files.position.top")],
+    ["right top", () => t("builder.files.position.right-top")],
+    ["right", () => t("builder.files.position.right")],
+    ["right bottom", () => t("builder.files.position.right-bottom")],
+    ["bottom", () => t("builder.files.position.bottom")],
+    ["left bottom", () => t("builder.files.position.left-bottom")],
+    ["left", () => t("builder.files.position.left")],
+    ["left top", () => t("builder.files.position.left-top")],
+  ];
+  const FORMATS = ["jpeg", "png", "webp", "avif", "gif"];
+  const formatOf = (o: unknown) => (isObj(o) && typeof o.format === "string" ? o.format : "");
+  const qualityOf = (o: unknown) => (isObj(o) && isObj(o.options) ? o.options.quality : undefined);
+  const withQuality = (o: unknown, n: number | undefined) => withKey(o, "options", nonEmpty(withKey(isObj(o) ? o.options : undefined, "quality", n)));
+  const sizeErrors = (i: number) => errorsAt(`upload.imageSizes.${i}`);
+  async function addSize() {
+    put("imageSizes", [...sizes, { name: "" }]);
+    await tick();
+    document.getElementById(`${uid}-size-${sizes.length - 1}`)?.focus();
+  }
+  async function removeSize(i: number) {
+    put("imageSizes", sizes.filter((_, j) => j !== i));
+    await tick();
+    document.getElementById(`${uid}-add-size`)?.focus();
+  }
+
+  const resize = $derived(isObj(u.resizeOptions) ? u.resizeOptions : undefined);
+  const setResize = (key: string, n: number | undefined) => {
+    const next = withKey(resize, key, n);
+    put("resizeOptions", next.width == null && next.height == null ? undefined : next);
+  };
+  const decoder = $derived(isObj(u.constructorOptions) ? u.constructorOptions : undefined);
+
+  const paste = $derived(u.pasteURL === false ? "off" : isObj(u.pasteURL) ? "list" : "on");
+  const allow = $derived((isObj(u.pasteURL) && Array.isArray(u.pasteURL.allowList) ? u.pasteURL.allowList : []) as Obj[]);
+
+  const FLAGS: [string, () => string][] = [
+    ["filesRequiredOnCreate", () => t("builder.files.required")],
+    ["bulkUpload", () => t("builder.files.bulk")],
+    ["displayPreview", () => t("builder.files.preview")],
+    ["hideFileInputOnCreate", () => t("builder.files.hideInput")],
+    ["hideRemoveFile", () => t("builder.files.hideRemove")],
+    ["cacheTags", () => t("builder.files.cacheTags")],
+  ];
+  const flag = (key: string) => (u[key] === undefined || u[key] === null ? DEFAULTS[key] === true : u[key] === true);
+
+  const stored = $derived(dataFields(s.fields).filter((f) => !!f.name && typeof f.virtual !== "string" && f.type !== "join"));
+  const compound = $derived((Array.isArray(u.filenameCompoundIndex) ? u.filenameCompoundIndex : []) as string[]);
+  const compoundErrors = $derived(errorsAt("upload.filenameCompoundIndex"));
+
+  const storage = $derived(typeof u.storage === "string" ? u.storage : "default");
+  const storages = $derived.by(() => {
+    const names = limits?.storages.map((x) => x.name) ?? [];
+    return names.includes(storage) ? names : [storage, ...names];
+  });
+  const local = $derived(limits?.storages.find((x) => x.name === storage)?.local === true);
+
+  // R6: set in a reviewed schema file only, so never offered here.
+  const guards = $derived(
+    ["skipSafeFetch", "allowRestrictedFileTypes", "modifyResponseHeaders"].filter((k) => {
+      const v = u[k];
+      return v !== undefined && v !== null && v !== false && !(Array.isArray(v) && !v.length) && !(isObj(v) && !Object.keys(v).length);
+    }),
+  );
+  const guardsLine = $derived(t("builder.files.guards", { options: "\u0000" }).split("\u0000"));
+  const thumbErrors = $derived(errorsAt("upload.adminThumbnail"));
+</script>
+
+<label class="check"
+  ><input
+    id="setting-upload"
+    type="checkbox"
+    bind:this={hold}
+    checked={on}
+    aria-describedby={refused || referrerErrors.length || holdErrors.length ? `${uid}-hold` : undefined}
+    onchange={(e) => {
+      const want = e.currentTarget.checked;
+      e.currentTarget.checked = on;
+      if (want) asking = true;
+      else if (refs.length) refused = true;
+      else draft.set(s, "upload", undefined);
+    }}
+  />
+  {t("builder.files.hold")}</label
+>
+{#if refused || referrerErrors.length || holdErrors.length}
+  <p class="field-error" id="{uid}-hold">
+    {#if refs.length}
+      {referrersLine[0]}{#each refs as r, i (`${r.schema.slug}:${r.path}`)}{#if i}{t("builder.settings.listSep")}{/if}<a
+          href={builderHref(r.schema.slug, { tab: "fields" })}>{t("builder.settings.usedAt", { type: nameOf(r), field: fieldLabel(r.f) })}</a
+        >{/each}{referrersLine[1]}
+    {/if}
+    {holdErrors.join(" ")}
+  </p>
+{/if}
+
+{#if asking}
+  <Dialog title={t("builder.files.ask")}>
+    <p>{t("builder.files.askText", { singular: inSentence(labelOf(s).singular) })}</p>
+    <div class="actions">
+      <button type="button" class="primary" onclick={() => answer(true)}>{t("builder.files.hold")}</button>
+      <button type="button" onclick={() => answer(false)}>{t("session.cancel")}</button>
+    </div>
+  </Dialog>
+{/if}
+
+{#if on}
+  {#if guards.length}
+    <p class="hint">
+      {guardsLine[0]}{#each guards as g, i (g)}{#if i}{t("builder.settings.listSep")}{/if}<code>{g}</code>{/each}{guardsLine[1]}
+    </p>
+  {/if}
+
+  <fieldset class="plain">
+    <legend>{t("builder.files.types")}</legend>
+    <ul class="ticks">
+      {#each PRESETS as [m, label] (m)}
+        <li>
+          <Check
+            label={label()}
+            checked={mimes.includes(m)}
+            onchange={(c) => put("mimeTypes", c ? [...mimes, m] : mimes.filter((x) => x !== m))}
+          />
+        </li>
+      {/each}
+    </ul>
+    <ListInput
+      label={t("builder.files.otherTypes")}
+      list={mimes.filter((m) => !isPreset(m))}
+      onwrite={(list) => put("mimeTypes", [...mimes.filter(isPreset), ...list])}
+    />
+    <p class="hint">{t("builder.files.typesHint")}</p>
+  </fieldset>
+
+  <div class="row">
+    <Num
+      label={t("builder.files.largest")}
+      value={typeof u.filesizeLimit === "number" ? mb(u.filesizeLimit) : undefined}
+      error={bigFile && limits ? t("builder.files.tooBig", { max: mb(limits.maxFileSize) }) : ""}
+      onwrite={(n) => {
+        bigFile = n !== undefined && !!limits && n * MB > limits.maxFileSize;
+        if (!bigFile) put("filesizeLimit", n === undefined ? undefined : Math.round(n * MB));
+      }}
+    />
+    <Num
+      label={t("builder.files.decode")}
+      whole
+      value={decoder?.limitInputPixels}
+      error={bigPixels && limits ? t("builder.files.tooMany", { max: limits.maxPixels }) : ""}
+      onwrite={(n) => {
+        bigPixels = n !== undefined && !!limits && n > limits.maxPixels;
+        if (!bigPixels) put("constructorOptions", nonEmpty(withKey(decoder, "limitInputPixels", n)));
+      }}
+    />
+  </div>
+
+  <fieldset class="plain">
+    <legend>{t("builder.files.sizes")}</legend>
+    {#each sizes as size, i (size)}
+      {@const n = i + 1}
+      <fieldset class="plain size">
+        <legend>{t("builder.files.size", { n })}</legend>
+        <div class="row">
+          <label class="stack"
+            >{t("builder.files.name")}<input
+              id="{uid}-size-{i}"
+              type="text"
+              value={typeof size.name === "string" ? size.name : ""}
+              oninput={(e) => draft.set(size, "name", e.currentTarget.value)}
+            /></label
+          >
+          <Num label={t("builder.files.width")} whole value={size.width} onwrite={(v) => writeIn(size, baseSize(i), "width", v)} />
+          <Num label={t("builder.files.height")} whole value={size.height} onwrite={(v) => writeIn(size, baseSize(i), "height", v)} />
+          <label class="stack"
+            >{t("builder.files.fit")}<select
+              value={typeof size.fit === "string" ? size.fit : "cover"}
+              onchange={(e) => writeIn(size, baseSize(i), "fit", e.currentTarget.value)}
+            >
+              {#each FITS as [f, label] (f)}<option value={f}>{label()}</option>{/each}
+            </select></label
+          >
+          <label class="stack"
+            >{t("builder.files.position")}<select
+              value={typeof size.position === "string" ? size.position : ""}
+              onchange={(e) => writeIn(size, baseSize(i), "position", e.currentTarget.value || undefined)}
+            >
+              <option value="">{t("builder.files.position.default")}</option>
+              {#each POSITIONS as [p, label] (p)}<option value={p}>{label()}</option>{/each}
+            </select></label
+          >
+          <label class="stack"
+            >{t("builder.files.format")}<select
+              value={formatOf(size.formatOptions)}
+              onchange={(e) =>
+                writeIn(size, baseSize(i), "formatOptions", e.currentTarget.value ? withKey(size.formatOptions, "format", e.currentTarget.value) : undefined)}
+            >
+              <option value="">{t("builder.files.asUploaded")}</option>
+              {#each FORMATS as f (f)}<option value={f}>{f.toUpperCase()}</option>{/each}
+            </select></label
+          >
+          {#if formatOf(size.formatOptions)}
+            <Num
+              label={t("builder.files.quality")}
+              whole
+              value={qualityOf(size.formatOptions)}
+              onwrite={(v) => writeIn(size, baseSize(i), "formatOptions", withQuality(size.formatOptions, v))}
+            />
+          {/if}
+          <Check
+            label={t("builder.files.dontEnlarge")}
+            checked={size.withoutEnlargement === true}
+            onchange={(c) => writeIn(size, baseSize(i), "withoutEnlargement", c || undefined)}
+          />
+          <button type="button" onclick={() => removeSize(i)}>{t("builder.files.removeSize", { n })}</button>
+        </div>
+        {#if sizeErrors(i).length}<p class="field-error">{sizeErrors(i).join(" ")}</p>{/if}
+      </fieldset>
+    {/each}
+    <button type="button" id="{uid}-add-size" onclick={addSize}>{t("builder.files.addSize")}</button>
+  </fieldset>
+
+  <label
+    >{t("builder.files.thumb")}<select
+      id="setting-upload.adminThumbnail"
+      value={typeof u.adminThumbnail === "string" ? u.adminThumbnail : ""}
+      aria-describedby={thumbErrors.length ? `${uid}-thumb` : undefined}
+      onchange={(e) => put("adminThumbnail", e.currentTarget.value || undefined)}
+    >
+      <option value="">{t("builder.files.none")}</option>
+      {#each sizes.filter((x) => typeof x.name === "string" && x.name) as x (x)}<option value={x.name}>{x.name}</option>{/each}
+    </select></label
+  >
+  {#if thumbErrors.length}<p class="field-error" id="{uid}-thumb">{thumbErrors.join(" ")}</p>{/if}
+
+  <Check label={t("builder.files.crop")} checked={flag("crop")} onchange={(c) => put("crop", c)} />
+  <Check label={t("builder.files.focal")} checked={flag("focalPoint")} onchange={(c) => put("focalPoint", c)} />
+
+  <div class="row">
+    <label class="stack"
+      >{t("builder.files.outputFormat")}<select
+        value={formatOf(u.formatOptions)}
+        onchange={(e) => put("formatOptions", e.currentTarget.value ? withKey(u.formatOptions, "format", e.currentTarget.value) : undefined)}
+      >
+        <option value="">{t("builder.files.asUploaded")}</option>
+        {#each FORMATS as f (f)}<option value={f}>{f.toUpperCase()}</option>{/each}
+      </select></label
+    >
+    {#if formatOf(u.formatOptions)}
+      <Num label={t("builder.files.quality")} whole value={qualityOf(u.formatOptions)} onwrite={(v) => put("formatOptions", withQuality(u.formatOptions, v))} />
+    {/if}
+  </div>
+
+  <fieldset class="plain">
+    <legend>{t("builder.files.resize")}</legend>
+    <div class="row">
+      <Num label={t("builder.files.width")} whole value={resize?.width} onwrite={(v) => setResize("width", v)} />
+      <Num label={t("builder.files.height")} whole value={resize?.height} onwrite={(v) => setResize("height", v)} />
+    </div>
+  </fieldset>
+
+  <Check label={t("builder.files.trim")} checked={isObj(u.trimOptions)} onchange={(c) => put("trimOptions", c ? {} : undefined)} />
+  <Check label={t("builder.files.metadata")} checked={u.withMetadata === true} onchange={(c) => put("withMetadata", c)} />
+
+  <div class="row">
+    <label class="stack"
+      >{t("builder.files.paste")}<select
+        value={paste}
+        onchange={(e) => {
+          const v = e.currentTarget.value;
+          put("pasteURL", v === "off" ? false : v === "on" ? true : { allowList: allow });
+        }}
+      >
+        <option value="off">{t("builder.files.paste.off")}</option>
+        <option value="on">{t("builder.files.paste.on")}</option>
+        <option value="list">{t("builder.files.paste.list")}</option>
+      </select></label
+    >
+    {#if paste === "list"}
+      <ListInput
+        label={t("builder.files.hosts")}
+        list={allow.map((p) => String(p.hostname ?? ""))}
+        onwrite={(names) => put("pasteURL", { allowList: names.map((h) => allow.find((p) => p.hostname === h) ?? { hostname: h }) })}
+      />
+    {/if}
+  </div>
+
+  {#each FLAGS as [key, label] (key)}
+    <Check label={label()} checked={flag(key)} onchange={(c) => put(key, c)} />
+  {/each}
+
+  {#if stored.length}
+    <fieldset class="plain" id="setting-upload.filenameCompoundIndex" tabindex="-1">
+      <legend>{t("builder.files.unique")}</legend>
+      <ul class="ticks">
+        {#each stored as f (f)}
+          <li>
+            <Check
+              label={fieldLabel(f)}
+              checked={compound.includes(f.name as string)}
+              onchange={(c) => {
+                const next = c ? [...compound, f.name as string] : compound.filter((x) => x !== f.name);
+                put("filenameCompoundIndex", next.length ? next : undefined);
+              }}
+            />
+          </li>
+        {/each}
+      </ul>
+      {#if compoundErrors.length}<p class="field-error">{compoundErrors.join(" ")}</p>{/if}
+    </fieldset>
+  {/if}
+
+  <label
+    >{t("builder.files.storage")}<select value={storage} onchange={(e) => put("storage", e.currentTarget.value)}>
+      {#each storages as name (name)}<option value={name}>{name}</option>{/each}
+    </select></label
+  >
+  <Check
+    label={t("builder.files.local")}
+    checked={u.disableLocalStorage !== true}
+    disabled={local && u.disableLocalStorage !== true}
+    onchange={(c) => put("disableLocalStorage", !c)}
+  />
+  <label
+    >{t("builder.files.staticDir")}<input
+      type="text"
+      value={typeof u.staticDir === "string" ? u.staticDir : ""}
+      oninput={(e) => put("staticDir", e.currentTarget.value || undefined)}
+    /></label
+  >
+{/if}
+
+<style>
+  .check {
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+    font-weight: 400;
+  }
+  .check input {
+    width: 1.125rem;
+    height: 1.125rem;
+    margin: 0;
+  }
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+    align-items: end;
+  }
+  .stack {
+    display: grid;
+    gap: 0.25rem;
+    margin: 0;
+  }
+  .stack select,
+  .stack input {
+    width: auto;
+  }
+  .size {
+    margin-bottom: 0.75rem;
+  }
+  /* As the section's own inputs: capped, not the full width. */
+  .plain > :global(label > input) {
+    display: block;
+    max-width: 32rem;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-top: 1rem;
+  }
+</style>

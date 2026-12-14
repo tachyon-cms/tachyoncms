@@ -101,8 +101,7 @@
   });
   // A type-level error is under its Settings section, named by it; one about nothing the tabs
   // draw (a block's options) is said as is.
-  // shortcut: `uploadReferrers` goes to Files once 17.2 draws it.
-  const REFERRERS: Record<string, string> = { statusReferrers: "versions.drafts" };
+  const REFERRERS: Record<string, string> = { statusReferrers: "versions.drafts", uploadReferrers: "upload" };
   const sectionOfError = (path: string) => {
     const id = draft && sectionOf(path);
     return id && sectionIds(draft.schema).includes(id) ? sectionTitle(id) : undefined;

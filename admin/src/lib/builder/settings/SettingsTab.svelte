@@ -9,6 +9,7 @@
   import Check from "../options/Check.svelte";
   import { inSentence, sectionIds, sectionOf, sectionTitle } from "../types.ts";
   import Editing from "./Editing.svelte";
+  import Files from "./Files.svelte";
   import ListScreen from "./ListScreen.svelte";
   import Names from "./Names.svelte";
   import ReadOnly from "./ReadOnly.svelte";
@@ -71,6 +72,8 @@
         <UrlSetting {draft} label={section.title} errors={errorsAt("url")} />
       {:else if section.id === "linked"}
         <WhenLinked {draft} errors={errorsAt("defaultPopulate")} />
+      {:else if section.id === "files"}
+        <Files {draft} {world} {errorsAt} />
       {:else if section.id === "folders"}
         <Check
           id="setting-folders"

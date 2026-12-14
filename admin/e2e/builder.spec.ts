@@ -460,4 +460,31 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await atTop(page);
     await expectAccessible(page);
   });
+
+  test("Files asks before it's turned on, and the largest file stays within the server's limit", async ({ page, admin }) => {
+    const slug = await made(admin, [{ name: "alt", type: "text", label: "Alt" }]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=settings`);
+    const files = page.getByRole("group", { name: "Files" });
+    const hold = files.getByRole("checkbox", { name: "Hold files" });
+    // It stays off till the question's answered, so it's clicked, not checked.
+    await hold.click();
+    await expect(hold).not.toBeChecked();
+    const ask = page.getByRole("dialog", { name: "Hold files?" });
+    await expect(ask).toContainText("Each note gets a file upload, and the media library shows it.");
+    await expectAccessible(page);
+    await ask.getByRole("button", { name: "Hold files" }).click();
+    await expect(hold).toBeChecked();
+    await expect(hold).toBeFocused();
+
+    const largest = files.getByRole("textbox", { name: "Largest file (MB)" });
+    await largest.fill("1000000");
+    await expect(largest).toHaveAttribute("aria-invalid", "true");
+    await expect(files.getByText(/^Up to .* MB, this server's limit$/)).toBeVisible();
+    await largest.fill("5");
+    await expect(largest).not.toHaveAttribute("aria-invalid", "true");
+    await expect(files.getByRole("combobox", { name: "Storage" })).toHaveValue("default");
+    await atTop(page);
+    await expectAccessible(page);
+  });
 });
