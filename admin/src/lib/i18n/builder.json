@@ -415,8 +415,8 @@
   "builder.review.create_one": "Creates {name} with 1 field.",
   "builder.review.create_other": "Creates {name} with {count} fields.",
   "builder.review.removedBlockNone": "The {block} block is removed from {field}. Nothing uses it.",
-  "builder.review.removedUpload_one": "{field} no longer takes {target} files. 1 {singular} has one; it won't save until that file is taken out.",
-  "builder.review.removedUpload_other": "{field} no longer takes {target} files. {count} {plural} have one; they won't save until those files are taken out.",
+  "builder.review.removedUpload_one": "{field} no longer takes {target} files. 1 {singular} has one; {field} can't be changed in it until that file is taken out.",
+  "builder.review.removedUpload_other": "{field} no longer takes {target} files. {count} {plural} have one; {field} can't be changed in them until those files are taken out.",
   "builder.review.removedUploadNone": "{field} no longer takes {target} files. Nothing uses them.",
   "builder.review.addedUpload": "{field} can now take {target} files.",
   "builder.review.storesNothing_one": "{field} becomes {type}, which stores nothing. 1 of {total} {plural} has a value; it's deleted from it.",
@@ -439,7 +439,7 @@
   "builder.review.global.removed": "{field} is removed. {name} has a value; it's deleted.",
   "builder.review.global.removedNone": "{field} is removed. {name} doesn't use it.",
   "builder.review.global.removedBlock": "The {block} block is removed from {field}. {name} uses it and won't save until those blocks are taken out.",
-  "builder.review.global.removedUpload": "{field} no longer takes {target} files. {name} has one and won't save until that file is taken out.",
+  "builder.review.global.removedUpload": "{field} no longer takes {target} files. {name} has one; {field} can't be changed there until that file is taken out.",
   "builder.review.global.misfit": "{name} has a value that doesn't fit; it saves again once it's fixed.",
   "builder.review.global.misfitNone": "{name} still fits.",
   "builder.review.global.rules": "{field}'s rules change. {name} doesn't meet them:",
@@ -451,5 +451,6 @@
   "builder.review.global.versionsKept": "Changes how many old versions {name} keeps.",
   "builder.review.global.drafts": "Drafts can't be turned off while {name} has unpublished changes. Publish or discard them first.",
   "builder.review.global.primary": "Delete {field} from {name} and save",
-  "builder.review.global.primaryLinks": "Clear {field} links in {name} and save"
+  "builder.review.global.primaryLinks": "Clear {field} links in {name} and save",
+  "builder.review.renamedApi": "The API name of {field} changes from {old} to {new}. What's in it moves with it."
 }

@@ -101,15 +101,20 @@ test("a rich text upload node is a collection the field takes files from, not a 
       { holding: { "body.@media": n } },
     );
   const r = reviewOf(p(2), c);
-  expect(texts(r.touching)).toEqual(["Body no longer takes Media files. 2 posts have one; they won't save until those files are taken out."]);
+  expect(texts(r.touching)).toEqual(["Body no longer takes Media files. 2 posts have one; Body can't be changed in them until those files are taken out."]);
   expect(texts(r.safe)).toEqual(["Body can now take Documents files."]);
   expect(texts(reviewOf(p(0), c).safe)).toEqual(["Body no longer takes Media files. Nothing uses them.", "Body can now take Documents files."]);
-  expect(texts(reviewOf(p(1), c).touching)).toEqual(["Body no longer takes Media files. 1 post has one; it won't save until that file is taken out."]);
+  expect(texts(reviewOf(p(1), c).touching)).toEqual(["Body no longer takes Media files. 1 post has one; Body can't be changed in it until that file is taken out."]);
 });
 
 test("renamed", () => {
   const r = reviewOf(preview([{ type: "renamed", from: "price", to: "priceUsd" }]), ctx);
   expect(r.touching).toEqual([{ mark: "renamed", text: "Price is renamed to Price (USD). What's in it moves with it." }]);
+  // Only the API name changed: the label alone would read "Price is renamed to Price".
+  const apiOnly = { ...ctx, draft: posts([{ name: "priceUsd", type: "number", label: "Price" }]) };
+  expect(texts(reviewOf(preview([{ type: "renamed", from: "price", to: "priceUsd" }]), apiOnly).touching)).toEqual([
+    "The API name of Price changes from price to priceUsd. What's in it moves with it.",
+  ]);
 });
 
 test("typeChanged to another kind", () => {
@@ -186,6 +191,19 @@ test("rules that leave block rows invalid, or documents past the examples, still
   const relabel = posts([{ name: "title", type: "text", label: "Headline" }]);
   const label = reviewOf(preview([{ type: "optionsChanged", path: "title" }], { invalid: 4 }), { ...ctx, draft: relabel });
   expect(texts(label.safe)).toEqual(["Title: label change. No stored values change."]);
+  // Examples that cover every invalid document, none of them this field's: it isn't the cause.
+  const maxed = posts([{ name: "title", type: "text", label: "Title", maxLength: 9 }]);
+  const blameless = reviewOf(
+    preview(
+      [
+        { type: "optionsChanged", path: "title" },
+        { type: "typeChanged", path: "rating", from: "text", to: "number" },
+      ],
+      { invalid: 1, holding: { rating: 1 }, examples: [{ id: "0193a5b2-aaaa", errors: [{ path: "rating", message: "not a number" }] }] },
+    ),
+    { ...ctx, draft: { ...maxed, fields: [...maxed.fields, { name: "rating", type: "number", label: "Rating" }] } },
+  );
+  expect(texts(blameless.safe)).toEqual(["Title: options change. No stored values change."]);
 });
 
 test("optionsChanged with nothing invalid names what changed", () => {
@@ -274,7 +292,15 @@ test("a shared block lists each reaching schema", () => {
   expect(texts(r.parts[0].review.touching)).toEqual(["Layout › Hero › Heading is removed. 1 of 4 pages has one; it's deleted from it."]);
   expect(texts(r.parts[1].review.safe)).toEqual(["Layout › Hero › Heading is removed. None of the 4 posts use it."]);
   expect(r.primary).toBe("Delete Layout › Hero › Heading from 1 page and save");
-  // The block's own diff has no counts: only its parts speak, so nothing says "None use it".
+  // The block's own diff has no counts: only its parts speak, so nothing says "None use it",
+  // and its count-free lines aren't said twice above the parts that say them.
+  const added = reviewOf(
+    preview([{ type: "added", path: "title", kind: "text" }], { collections: { pages: preview([{ type: "added", path: "layout.hero.title", kind: "text" }], { documents: 4 }) } }),
+    { draft: hero("title"), baseline: hero("heading"), titles: new Map(), schemas: [pages] },
+  );
+  expect(added.touching).toEqual([]);
+  expect(added.safe).toEqual([]);
+  expect(texts(added.parts[0].review.safe)).toEqual(["Adds Layout › Hero › Heading (Text)."]);
   expect(r.touching).toEqual([]);
   expect(r.safe).toEqual([]);
   const unused = reviewOf(preview([{ type: "removed", path: "heading", kind: "text" }, { type: "added", path: "title", kind: "text" }]), {
@@ -433,7 +459,7 @@ test("a global is one document, so its sentences carry no count", () => {
     [{ type: "removed", path: "tagline", kind: "text" }, { holding: { tagline: 1 } }, ["Tagline is removed. Site settings has a value; it's deleted."], "Delete Tagline from Site settings and save"],
     [{ type: "removed", path: "tagline", kind: "text" }, { holding: { tagline: 0 } }, ["Tagline is removed. Site settings doesn't use it."]],
     [{ type: "removed", path: "layout.hero", kind: "block" }, { holding: { "layout.hero": 1 } }, ["The Hero block is removed from Layout. Site settings uses it and won't save until those blocks are taken out."]],
-    [{ type: "removed", path: "body.@media", kind: "upload" }, { holding: { "body.@media": 1 } }, ["Body no longer takes Media files. Site settings has one and won't save until that file is taken out."]],
+    [{ type: "removed", path: "body.@media", kind: "upload" }, { holding: { "body.@media": 1 } }, ["Body no longer takes Media files. Site settings has one; Body can't be changed there until that file is taken out."]],
     [{ type: "typeChanged", path: "rating", from: "text", to: "number" }, { holding: { rating: 1 } }, ["Rating becomes Number. Site settings has a value that doesn't fit; it saves again once it's fixed."]],
     [{ type: "typeChanged", path: "rating", from: "text", to: "number" }, { holding: { rating: 0 } }, ["Rating becomes Number. Site settings still fits."]],
     [{ type: "optionsChanged", path: "title" }, { invalid: 1 }, ["Title's rules change. Site settings doesn't meet them:"]],

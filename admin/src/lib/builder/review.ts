@@ -74,7 +74,9 @@ function nameOf(slug: string, world: Schema[]): string {
   return s ? labelOf(s).plural : humanise(slug);
 }
 
-/** Whether an error at `errorPath` (`layout.0.heading`) is about the stored data at `data`. */
+/** Whether an error at `errorPath` (`layout.0.heading`) is about the stored data at `data`.
+ * shortcut: an error names a block row by index, not type, so two block types sharing a field
+ * name both match it; read the stored row's `blockType` if that ever misleads. */
 const under = (errorPath: string, data: string): boolean => {
   const clean = errorPath
     .split(".")
@@ -216,7 +218,8 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
           if (countless) break;
           const field = was(parent(c.path));
           const type = short(was(c.path));
-          // A removed upload node is a collection the field stops taking files from.
+          // A removed upload node is a collection the field stops taking files from. A save that
+          // leaves the field as stored still goes through (`carried`); changing it is refused.
           const [some, none] = node(c.path)
             ? [
                 global
@@ -244,9 +247,16 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
         costs(0, n, primaryDelete(field, n));
         break;
       }
-      case "renamed":
-        touching.push({ mark: "renamed", text: t("builder.review.renamed", { old: was(c.from), new: is(c.to) }) });
+      case "renamed": {
+        const [old, now] = [was(c.from), is(c.to)];
+        // Only the API name changed (D13): the labels alone would read "Price is renamed to Price".
+        const text =
+          old === now
+            ? t("builder.review.renamedApi", { field: now, old: c.from.split(".").at(-1) as string, new: c.to.split(".").at(-1) as string })
+            : t("builder.review.renamed", { old, new: now });
+        touching.push({ mark: "renamed", text });
         break;
+      }
       case "typeChanged": {
         if (countless) break;
         const field = known(c.path);
@@ -289,10 +299,10 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
         const what: What = old && now ? whatChanged(old, now.field as Field) : "options";
         const data = now?.data ?? c.path;
         const examples = p.examples.filter((e) => e.errors.some((x) => under(x.path, data)));
-        // Only a change to the rules can leave values invalid; examples are capped, so one
-        // whose documents aren't among them still counts while any document is invalid.
+        // Only a change to the rules can leave values invalid. Examples are capped, so while
+        // some invalid documents aren't among them, a rules change may be why.
         const rules = what === "options" || what === "labelOptions";
-        if (!countless && (examples.length || (rules && p.invalid > 0))) {
+        if (!countless && (examples.length || (rules && p.examples.length < p.invalid))) {
           const text = global ? t("builder.review.global.rules", { field, name }) : t("builder.review.rules", { field, ...counts(p.invalid) });
           const line: Line = { mark: "invalid", text };
           if (examples.length)
