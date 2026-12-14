@@ -9,6 +9,13 @@ use tachyon_db::query::{self, ListQuery, Readable};
 use tachyon_db::{DbError, auth, collections, documents};
 use uuid::Uuid;
 
+static PUBLISHED: Readable = Readable {
+    filter: None,
+    copy: DocCopy::Published,
+    owner: None,
+    otherwise: None,
+};
+
 async fn collection(pool: &PgPool, slug: &str) -> Uuid {
     let schema: CollectionSchema = serde_json::from_value(
         json!({"slug": slug, "fields": [{"name": "title", "type": "text"}]}),
@@ -70,8 +77,7 @@ async fn list_pages_newest_first(pool: PgPool) {
             offset: 0,
             after: None,
             count: true,
-            copy: DocCopy::Published,
-            owner: None,
+            read: &PUBLISHED,
         },
     )
     .await
@@ -94,8 +100,7 @@ async fn list_pages_newest_first(pool: PgPool) {
             offset: 2,
             after: None,
             count: false,
-            copy: DocCopy::Published,
-            owner: None,
+            read: &PUBLISHED,
         },
     )
     .await
@@ -152,8 +157,7 @@ async fn delete_hides_the_document(pool: PgPool) {
                 offset: 0,
                 after: None,
                 count: false,
-                copy: DocCopy::Published,
-                owner: None,
+                read: &PUBLISHED,
             }
         )
         .await
