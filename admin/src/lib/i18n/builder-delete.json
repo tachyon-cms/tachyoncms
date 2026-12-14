@@ -35,5 +35,6 @@
   "builder.delete.deleting": "Deleting {name}…",
   "builder.delete.big": "This one is big, so it runs in the background. You can leave this page; it carries on.",
   "builder.delete.done": "Deleted {name}.",
-  "builder.delete.because": " ({reason})"
+  "builder.delete.because": " ({reason})",
+  "builder.delete.moved": "{name} was saved again since you opened this, with nothing in it changed. Check what goes and confirm again."
 }

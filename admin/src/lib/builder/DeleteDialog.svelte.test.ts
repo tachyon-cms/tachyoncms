@@ -2,16 +2,17 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { problemError } from "#lib/api/errors.ts";
-import type { SchemaEntry } from "#lib/session.svelte.ts";
+import type { Access, SchemaEntry } from "#lib/session.svelte.ts";
 import type { DeletePreview } from "./changes.ts";
 import DeleteDialog from "./DeleteDialog.svelte";
+import { createDraft } from "./draft.svelte.ts";
 
 vi.mock("#lib/api/client.ts", async (load) => ({ ...(await load<object>()), request: vi.fn() }));
 vi.mock("#lib/session.svelte.ts", async (load) => ({ ...(await load<object>()), loadSession: vi.fn(async () => "ok"), announceSchemas: vi.fn() }));
 vi.mock("$app/navigation", () => ({ goto: vi.fn() }));
 const { request } = await import("#lib/api/client.ts");
 const { goto } = await import("$app/navigation");
-const { loadSession, announceSchemas } = await import("#lib/session.svelte.ts");
+const { loadSession, announceSchemas, session } = await import("#lib/session.svelte.ts");
 
 let routes: Record<string, unknown[]>;
 const on = (key: string, ...answers: unknown[]) => (routes[key] = [...(routes[key] ?? []), ...answers]);
@@ -53,9 +54,33 @@ afterEach(() => {
   cleanup();
   vi.mocked(request).mockReset();
   vi.mocked(goto).mockReset();
+  vi.mocked(loadSession).mockReset().mockResolvedValue("ok");
+  vi.mocked(announceSchemas).mockReset();
+  session.access = null;
+  session.schemas = [];
 });
 
-const open = () => render(DeleteDialog, { props: { schema: products.schema, version: 7, world, onclose: vi.fn() } });
+/** The dialog over `entry` (Products, at version 7), with its draft. */
+function open(entry = products) {
+  const draft = createDraft(entry);
+  return { draft, ...render(DeleteDialog, { props: { draft, world, onclose: vi.fn() } }) };
+}
+const confirmBox = () => screen.findByRole("textbox", { name: 'Type "Products" to confirm' });
+const deleteButton = () => screen.getByRole("button", { name: "Delete Products and everything in it" });
+/** Types the name and presses Delete. */
+async function confirmed() {
+  await fireEvent.input(await confirmBox(), { target: { value: "Products" } });
+  await fireEvent.click(deleteButton());
+}
+/** After a reload, the session holds `schemas` and whether this caller still has the Schemas ability. */
+const reloadsAs = (schemas: boolean, left: SchemaEntry[] = []) =>
+  vi.mocked(loadSession).mockImplementation(async () => {
+    session.access = { schemas } as unknown as Access;
+    session.schemas = left;
+    return "ok";
+  });
+const job = (id: string, state: string, kind = "schema_delete") => ({ id, kind, state, attempts: 0, runAt: "2026-12-08T10:42:00Z", finishedAt: null, result: null });
+
 
 test("the dialog counts what goes", async () => {
   on(PREVIEW, counts());
@@ -139,6 +164,216 @@ test("a big delete shows its job's states", async () => {
     expect(screen.getByText("Running")).toBeTruthy();
     await vi.advanceTimersByTimeAsync(1000);
     await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("Enter sends the delete only once the name matches", async () => {
+  on(PREVIEW, counts());
+  on(DELETE, null);
+  open();
+  const box = await confirmBox();
+  await fireEvent.input(box, { target: { value: "Product" } });
+  await fireEvent.keyDown(box, { key: "Enter" });
+  expect(sent("DELETE")).toHaveLength(0);
+  expect(screen.getByText('Type "Products" exactly to delete it.')).toBeTruthy();
+  // Enter that commits an input method's candidate isn't a confirm.
+  await fireEvent.input(box, { target: { value: "Products" } });
+  await fireEvent.keyDown(box, { key: "Enter", isComposing: true });
+  expect(sent("DELETE")).toHaveLength(0);
+  await fireEvent.keyDown(box, { key: "Enter" });
+  await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+  expect(sent("DELETE")).toHaveLength(1);
+});
+
+test("while it deletes, there's no Cancel and no Delete, and focus is on what it says", async () => {
+  on(PREVIEW, counts());
+  on(DELETE, () => new Promise(() => {}));
+  open();
+  await confirmed();
+  const status = await screen.findByText("Deleting Products…");
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^Delete/ })).toBeNull();
+  await vi.waitFor(() => expect(document.activeElement).toBe(status));
+});
+
+test("a global goes by its one name, in the title, the confirm and the API path", async () => {
+  // Labels that differ, so the plural would show if it were used.
+  const site = entry("site", { singular: "Site settings", plural: "Sites" }, [], "global");
+  on("POST /api/admin/collections/site/delete-preview", counts({ documents: 1, trashed: 0, versions: 2, files: 0 }));
+  on("DELETE /api/admin/collections/site", null);
+  render(DeleteDialog, { props: { draft: createDraft(site), world: [...world, site], onclose: vi.fn() } });
+  expect(await screen.findByRole("heading", { name: "Delete Site settings?" })).toBeTruthy();
+  expect(screen.getByText("Site settings disappears from the sidebar and the API (/api/globals/site)")).toBeTruthy();
+  await fireEvent.input(screen.getByRole("textbox", { name: 'Type "Site settings" to confirm' }), { target: { value: "Site settings" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Delete Site settings and everything in it" }));
+  await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+  expect(vi.mocked(goto).mock.calls[0][1]).toEqual({ state: { deleted: "Deleted Site settings." } });
+});
+
+test("the name and version are the stored ones, not the draft's edits; the notice too", async () => {
+  on(PREVIEW, counts());
+  on(DELETE, null);
+  const draft = createDraft(products);
+  draft.set(draft.schema, "labels", { singular: "Good", plural: "Goods" });
+  render(DeleteDialog, { props: { draft, world, onclose: vi.fn() } });
+  expect(await screen.findByRole("heading", { name: "Delete Products?" })).toBeTruthy();
+  await confirmed();
+  await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+  expect(sent("DELETE")[0][1]).toBe("/api/admin/collections/products?schemaVersion=7&confirm=true");
+  expect(vi.mocked(goto).mock.calls[0][1]).toEqual({ state: { deleted: "Deleted Products." } });
+  // Gone: leaving doesn't ask about the edits.
+  expect(draft.dirty).toBe(false);
+});
+
+test("a stale delete whose schema didn't change takes the new version and asks again", async () => {
+  on(PREVIEW, counts(), counts({ documents: 46 }));
+  on(DELETE, refuse(409, { code: "stale" }), null);
+  on("GET /api/admin/collections/products", { ...products, schemaVersion: 9 });
+  const { draft } = open();
+  await confirmed();
+  expect(await screen.findByText("Products was saved again since you opened this, with nothing in it changed. Check what goes and confirm again.")).toBeTruthy();
+  // Never sent again on its own: the person confirmed version 7, not 9.
+  expect(sent("DELETE")).toHaveLength(1);
+  expect(draft.version).toBe(9);
+  expect(await screen.findByText("49 products (3 in the Trash), with 310 old versions")).toBeTruthy();
+  await fireEvent.click(deleteButton());
+  await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+  expect(sent("DELETE").map(([, p]) => p)).toEqual([
+    "/api/admin/collections/products?schemaVersion=7&confirm=true",
+    "/api/admin/collections/products?schemaVersion=9&confirm=true",
+  ]);
+});
+
+test("a stale delete whose schema changed says what changed and offers theirs", async () => {
+  const theirs = { ...products, schemaVersion: 9, schema: { ...products.schema, fields: [...products.schema.fields, { name: "price", type: "number", label: "Price" }] } };
+  on(PREVIEW, counts(), counts());
+  on(DELETE, refuse(409, { code: "stale" }));
+  on("GET /api/admin/collections/products", theirs);
+  const { draft } = open();
+  await confirmed();
+  expect(await screen.findByText("Someone changed Products since you opened it: added Price.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^Delete Products/ })).toBeNull();
+  await fireEvent.click(screen.getByRole("button", { name: "Reload their version" }));
+  expect(draft.version).toBe(9);
+  expect(draft.baseline).toEqual(theirs.schema);
+  // Theirs, counted again, confirmed again.
+  expect(await confirmBox()).toBeTruthy();
+  expect((await confirmBox()).getAttribute("value") ?? "").toBe("");
+  expect(sent("DELETE")).toHaveLength(1);
+});
+
+test("a lost answer: gone, for a caller who can still change schemas, is deleted", async () => {
+  on(PREVIEW, counts());
+  on(DELETE, () => {
+    throw problemError(0, { title: "No answer" });
+  });
+  on("GET /api/admin/collections/products", refuse(404, {}));
+  reloadsAs(true);
+  open();
+  await confirmed();
+  await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+  expect(sent("DELETE")).toHaveLength(1);
+});
+
+test("a lost answer: a 404 to someone who lost the ability isn't a delete", async () => {
+  on(PREVIEW, counts());
+  on(DELETE, () => {
+    throw problemError(0, { title: "No answer" });
+  });
+  on("GET /api/admin/collections/products", refuse(404, {}));
+  reloadsAs(false);
+  open();
+  await confirmed();
+  expect(await screen.findByText("The server didn't answer. Check your connection, then try again.")).toBeTruthy();
+  expect(goto).not.toHaveBeenCalled();
+});
+
+test("a lost answer: its own queued delete is followed", async () => {
+  vi.useFakeTimers();
+  try {
+    on(PREVIEW, counts());
+    on(DELETE, () => {
+      throw problemError(0, { title: "No answer" });
+    });
+    on("GET /api/admin/collections/products", { ...products, pendingJob: job("j2", "running") });
+    on("GET /api/admin/jobs/j2", job("j2", "done"));
+    open();
+    await vi.waitFor(() => screen.getByRole("textbox"));
+    await confirmed();
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+    expect(sent("DELETE")).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each([
+  ["another kind of job", () => ({ ...products, pendingJob: job("j3", "running", "schema_change") })],
+  ["no job", () => products],
+  ["an error", refuse(500, {})],
+])("a lost answer with %s is a network error, sent once", async (_, answer) => {
+  on(PREVIEW, counts());
+  on(DELETE, () => {
+    throw problemError(0, { title: "No answer" });
+  });
+  on("GET /api/admin/collections/products", answer);
+  // Were another kind of job followed, it would end and the dialog would move on.
+  on("GET /api/admin/jobs/j3", job("j3", "done"));
+  reloadsAs(true, [products]);
+  open();
+  await confirmed();
+  expect(await screen.findByText("The server didn't answer. Check your connection, then try again.")).toBeTruthy();
+  await new Promise((r) => setTimeout(r, 1100));
+  expect(sent("GET").filter(([, p]) => p.startsWith("/api/admin/jobs/"))).toEqual([]);
+  expect(sent("DELETE")).toHaveLength(1);
+  expect(goto).not.toHaveBeenCalled();
+});
+
+test("a DELETE answered 404 is done, for a caller who can still change schemas", async () => {
+  on(PREVIEW, counts());
+  on(DELETE, refuse(404, {}));
+  reloadsAs(true);
+  open();
+  await confirmed();
+  await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+});
+
+test("a DELETE answered queued follows that job", async () => {
+  vi.useFakeTimers();
+  try {
+    on(PREVIEW, counts());
+    on(DELETE, refuse(409, { code: "queued", job: "j4" }));
+    on("GET /api/admin/jobs/j4", job("j4", "running"), job("j4", "done"));
+    open();
+    await vi.waitFor(() => screen.getByRole("textbox"));
+    await confirmed();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(screen.getByText("Running")).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect(goto).toHaveBeenCalled());
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("leaving while a big delete runs still reloads the session and tells other tabs when it ends", async () => {
+  vi.useFakeTimers();
+  try {
+    on(PREVIEW, counts());
+    on(DELETE, { job: job("j5", "queued") });
+    on("GET /api/admin/jobs/j5", job("j5", "running"), job("j5", "done"));
+    const { unmount } = open();
+    await vi.waitFor(() => screen.getByRole("textbox"));
+    await confirmed();
+    await vi.waitFor(() => screen.getByText("Waiting to start"));
+    unmount();
+    await vi.advanceTimersByTimeAsync(2000);
+    await vi.waitFor(() => expect(announceSchemas).toHaveBeenCalled());
+    expect(loadSession).toHaveBeenCalled();
+    expect(goto).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
   }

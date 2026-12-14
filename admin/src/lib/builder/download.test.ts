@@ -45,3 +45,11 @@ test("a global is its one document", async () => {
   expect(vi.mocked(request).mock.calls.map(([m, p, o]) => [m, p, o?.query])).toEqual([["GET", "/api/globals/site", { depth: 0 }]]);
   expect(JSON.parse(await blob.text())).toEqual([{ tagline: "Hi" }]);
 });
+
+test("an empty page in between still makes valid JSON", async () => {
+  vi.mocked(request)
+    .mockResolvedValueOnce({ docs: docs(0, 1), hasNextPage: true, nextCursor: "a" } as never)
+    .mockResolvedValueOnce({ docs: [], hasNextPage: true, nextCursor: "b" } as never)
+    .mockResolvedValueOnce({ docs: docs(1, 1), hasNextPage: false } as never);
+  expect(JSON.parse(await (await downloadAll({ slug: "notes" })).text())).toEqual([{ id: "d0" }, { id: "d1" }]);
+});

@@ -46,16 +46,7 @@
   </button>
 {/if}
 {#if open && DeleteDialog}
-  <DeleteDialog
-    schema={stored}
-    version={draft.version}
-    {world}
-    onclose={close}
-    ondeleted={() => {
-      // The type is gone: its unsaved edits have nothing left to be saved to, so leaving doesn't ask.
-      draft.baseline = $state.snapshot(draft.schema);
-    }}
-  />
+  <DeleteDialog {draft} {world} onclose={close} />
 {/if}
 
 <style>

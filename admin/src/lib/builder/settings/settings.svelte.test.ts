@@ -451,3 +451,21 @@ test("a type not saved yet has its slug editable, checked as typed", async () =>
   expect(draft.schema.slug).toBe("goods");
   expect(screen.queryByText(/already a content type/)).toBeNull();
 });
+
+test("the Danger zone deletes the stored type, whatever the draft's unsaved names", async () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+  vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+  try {
+    const draft = open(posts({ labels: { singular: "Post", plural: "Posts" } }));
+    draft.set(draft.schema, "labels", { singular: "Story", plural: "Stories" });
+    await fireEvent.click(await screen.findByRole("button", { name: "Delete Posts…" }));
+    expect(await screen.findByRole("heading", { name: "Delete Posts?" })).toBeTruthy();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

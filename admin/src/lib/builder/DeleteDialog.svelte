@@ -6,32 +6,32 @@
   import { request } from "#lib/api/client.ts";
   import { ApiError, networkError } from "#lib/api/errors.ts";
   import { follow, type JobState, type JobStatus } from "#lib/api/jobs.ts";
+  import { canonicalJson } from "#lib/form/canonical.ts";
   import { t } from "#lib/i18n/t.ts";
   import { builderHref, typesHref } from "#lib/nav.ts";
   import { fieldLabel, humanise, labelOf } from "#lib/schema/labels.ts";
-  import { announceSchemas, errorText, loadSession, type Problem, type Schema, type SchemaEntry } from "#lib/session.svelte.ts";
+  import { announceSchemas, errorText, loadSession, session, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Dialog from "#lib/ui/Dialog.svelte";
-  import { deletePreview, deleteSchema, referrersOf, type DeletePreview, type Outcome, type Referrer } from "./changes.ts";
+  import { deletePreview, deleteSchema, queuedJob, referrersOf, refusalOf, type DeletePreview, type Outcome, type Referrer } from "./changes.ts";
+  import type { Draft } from "./draft.svelte.ts";
   import { everyPath } from "./linked.ts";
+  import { theirChanges } from "./save.ts";
   import { inSentence } from "./types.ts";
 
   // Deleting a content type (D16). A collection or global: the delete preview's counts, then
   // the name typed to confirm; anything depending on it leaves no delete button, only links to
   // change it. A shared block, which holds nothing: a plain confirm. Nothing is sent until the
   // person has confirmed; once sent, it can't be taken back, so there's no Cancel meanwhile.
-  let {
-    schema,
-    version,
-    world,
-    onclose,
-    ondeleted,
-  }: { schema: Schema; version: number; world: SchemaEntry[]; onclose: () => void; ondeleted?: () => void } = $props();
+  // It deletes the stored type (`draft.baseline` at `draft.version`), never the draft's edits.
+  let { draft, world, onclose }: { draft: Draft; world: SchemaEntry[]; onclose: () => void } = $props();
   const uid = $props.id();
+  const schema = $derived(draft.baseline!);
   const slug = $derived(schema.slug);
   const kind = $derived(schema.kind ?? "collection");
   const labels = $derived(labelOf(schema));
   const name = $derived(kind === "collection" ? labels.plural : labels.singular);
   const noun = $derived({ singular: inSentence(labels.singular), plural: inSentence(labels.plural) });
+  const entryPath = $derived(`/api/admin/collections/${encodeURIComponent(slug)}`);
 
   let preview = $state<DeletePreview>();
   let referrers = $state<Referrer[]>([]);
@@ -39,11 +39,16 @@
   let busy = $state<false | "deleting" | "job">(false);
   // A queued delete's state, as the review dialog shows a queued save's.
   let jobState = $state<JobState>();
+  // D18: the stored type moved on since it loaded. Only its version (a shared block it uses was
+  // saved): `moved`, and the person confirms again. Its schema too: `theirs`, to reload.
+  let moved = $state(false);
+  let theirs = $state<{ entry: SchemaEntry; changes: string }>();
   let typed = $state("");
   let mismatch = $state(false);
   let downloading = $state(false);
   let box = $state<HTMLElement>();
   let input = $state<HTMLInputElement>();
+  let busyEl = $state<HTMLElement>();
   const stop = new AbortController();
   $effect(() => () => stop.abort());
 
@@ -52,19 +57,23 @@
     (box?.querySelector<HTMLElement>("[data-focus]") ?? box?.querySelector<HTMLElement>("button"))?.focus();
   };
 
-  $effect(() => {
-    if (kind === "block") return void focusFirst();
-    deletePreview(slug)
-      .then((p) => {
+  /** The delete preview's counts and referrers; a shared block has none. */
+  async function loadPreview() {
+    preview = undefined;
+    if (kind !== "block") {
+      try {
+        const p = await deletePreview(slug);
         if (stop.signal.aborted) return;
         preview = p;
         referrers = p.referrers;
-        void focusFirst();
-      })
-      .catch((e: unknown) => {
-        if (!stop.signal.aborted) problem = errorText(e);
-      });
-  });
+      } catch (e) {
+        if (stop.signal.aborted) return;
+        problem = errorText(e);
+      }
+    }
+    void focusFirst();
+  }
+  void loadPreview();
 
   /** "Posts › Product": the type, and the field at the referrer's path when it has one. */
   function place(r: Referrer): string {
@@ -128,20 +137,73 @@
     }
   }
 
-  /** A delete whose answer was lost: gone means done; a queued delete is followed. */
+  /** Whether the type is gone, by a fresh session: a 404 says so only to a caller who can
+   * still read every schema, since one without the Schemas ability gets 404 for any. */
+  async function gone(): Promise<boolean> {
+    await loadSession();
+    // The server's list as it is now, which is the point here, not a form's schemas.
+    // eslint-disable-next-line no-restricted-syntax
+    return !!session.access?.schemas && !session.schemas.some((e) => e.schema.slug === slug);
+  }
+
+  /** A delete whose answer was lost: gone means done; its own queued delete is followed. */
   async function lost(): Promise<Outcome<null>> {
     let entry: SchemaEntry;
     try {
-      entry = await request<SchemaEntry>("GET", `/api/admin/collections/${encodeURIComponent(slug)}`, { signal: stop.signal });
+      entry = await request<SchemaEntry>("GET", entryPath, { signal: stop.signal });
     } catch (e) {
-      if (e instanceof ApiError && e.status === 404) return { done: null };
+      if (e instanceof ApiError && e.status === 404 && (await gone())) return { done: null };
       throw networkError();
     }
     if (entry.pendingJob?.kind === "schema_delete") return { job: entry.pendingJob as JobStatus };
     throw networkError();
   }
 
+  /** The DELETE, read as an outcome: a 404 after an earlier try that landed is done, and a 409
+   * `queued` is that earlier try's job, followed. */
+  async function send(): Promise<Outcome<null>> {
+    try {
+      return await deleteSchema(slug, { schemaVersion: draft.version, confirm: kind !== "block" });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 0) return lost();
+      if (e instanceof ApiError && e.status === 404 && (await gone())) return { done: null };
+      const id = queuedJob(e);
+      if (id) return { job: { id } as JobStatus };
+      throw e;
+    }
+  }
+
+  /** A refusal the dialog can redraw from; anything else is thrown back. */
+  async function redraw(e: unknown) {
+    // Something came to depend on it since the preview: the dialog says what, with no delete.
+    const now = referrersOf(e);
+    if (now?.length) return void (referrers = now);
+    if (refusalOf(e) !== "stale") throw e;
+    const stored = await request<SchemaEntry>("GET", entryPath, { signal: stop.signal });
+    if (canonicalJson(stored.schema) !== canonicalJson(schema)) {
+      theirs = { entry: stored, changes: theirChanges(schema, stored.schema) };
+      return;
+    }
+    // Only the version moved. Never resent on its own: they confirmed the version before.
+    draft.version = stored.schemaVersion;
+    moved = true;
+    await loadPreview();
+  }
+
+  /** Theirs, as the review's [Reload their version] takes it: their schema and version, counted
+   * and confirmed afresh. */
+  function reload() {
+    if (!theirs || (draft.dirty && !confirm(t("stale.discard")))) return;
+    draft.rebase($state.snapshot(theirs.entry) as SchemaEntry);
+    theirs = undefined;
+    moved = false;
+    typed = "";
+    mismatch = false;
+    void loadPreview();
+  }
+
   async function remove() {
+    if (busy) return;
     // The typed name is the confirm: until it matches, nothing is sent (3.3.1).
     if (kind !== "block" && typed.trim() !== name) {
       mismatch = true;
@@ -150,34 +212,31 @@
     }
     busy = "deleting";
     problem = undefined;
+    moved = false;
+    void tick().then(() => busyEl?.focus());
     try {
-      let out: Outcome<null>;
-      try {
-        out = await deleteSchema(slug, { schemaVersion: version, confirm: kind !== "block" });
-      } catch (e) {
-        if (!(e instanceof ApiError && e.status === 0)) throw e;
-        out = await lost();
-      }
+      const out = await send();
       if ("job" in out) {
         busy = "job";
         jobState = out.job.state;
-        await follow(out.job.id, { signal: stop.signal, onState: (s) => (jobState = s) });
+        // Not stopped by leaving: the session reloads and other tabs hear once it ends.
+        await follow(out.job.id, { onState: (s) => (jobState = s) });
       }
       await loadSession();
       announceSchemas();
-      ondeleted?.();
-      await goto(typesHref(), { state: { deleted: t("builder.delete.done", { name }) } });
+      if (stop.signal.aborted) return;
+      const said = t("builder.delete.done", { name });
+      // The type is gone: its unsaved edits have nothing left to be saved to, so leaving doesn't ask.
+      draft.baseline = $state.snapshot(draft.schema);
+      await goto(typesHref(), { state: { deleted: said } });
     } catch (e) {
       if (stop.signal.aborted) return;
       busy = false;
-      // Something came to depend on it since the preview: the dialog says what, with no delete.
-      const now = referrersOf(e);
-      if (now?.length) {
-        referrers = now;
-        void focusFirst();
-        return;
+      try {
+        await redraw(e);
+      } catch (e) {
+        if (!stop.signal.aborted) problem = errorText(e);
       }
-      problem = errorText(e);
       void focusFirst();
     }
   }
@@ -185,14 +244,16 @@
 
 <Dialog title={t("builder.delete.title", { name })} wide>
   <div bind:this={box}>
-    {#if kind !== "block" && !preview && !problem}
-      <p role="status">{t("builder.delete.checking")}</p>
-    {:else if busy}
-      <p role="status">{t("builder.delete.deleting", { name })}</p>
+    {#if busy}
+      <p role="status" tabindex="-1" bind:this={busyEl}>{t("builder.delete.deleting", { name })}</p>
       {#if busy === "job"}
         <p>{t("builder.delete.big")}</p>
         <p class="small" role="status">{jobState === "queued" ? t("builder.review.state.queued") : t("builder.review.state.running")}</p>
       {/if}
+    {:else if theirs}
+      <p role="status">{theirs.changes ? t("builder.stale.body", { name, changes: theirs.changes }) : t("builder.stale.bodyNone", { name })}</p>
+    {:else if kind !== "block" && !preview && !problem}
+      <p role="status">{t("builder.delete.checking")}</p>
     {:else if places.length}
       <p>
         {#each why as part, i (i)}
@@ -206,6 +267,7 @@
     {:else if kind === "block"}
       <p>{t("builder.delete.blockIntro")}</p>
     {:else if preview}
+      {#if moved}<p role="status">{t("builder.delete.moved", { name })}</p>{/if}
       <p>{t("builder.delete.intro")}</p>
       <ul>
         {#each lines as line (line)}<li>{line}</li>{/each}
@@ -231,7 +293,7 @@
         aria-invalid={mismatch ? "true" : undefined}
         aria-describedby={mismatch ? `${uid}-mismatch` : undefined}
         oninput={() => (mismatch = false)}
-        onkeydown={(e) => e.key === "Enter" && void remove()}
+        onkeydown={(e) => e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && void remove()}
       />
       {#if mismatch}<p class="field-error" id="{uid}-mismatch">{t("builder.delete.mismatch", { name })}</p>{/if}
     {/if}
@@ -244,7 +306,9 @@
     {#if !busy}
       <div class="buttons">
         <button type="button" data-focus={places.length || kind === "block" ? "" : undefined} onclick={onclose}>{t("builder.delete.cancel")}</button>
-        {#if !places.length && (kind === "block" || preview)}
+        {#if theirs}
+          <button type="button" class="primary" onclick={reload}>{t("builder.stale.reload")}</button>
+        {:else if !places.length && (kind === "block" || preview)}
           <button type="button" class="danger" onclick={remove}>
             {kind === "block" ? t("builder.delete.blockPrimary", { name }) : t("builder.delete.primary", { name })}
           </button>
