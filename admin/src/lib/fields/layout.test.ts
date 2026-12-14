@@ -29,7 +29,7 @@ test("prune keeps what may be shown, by data path, and drops emptied layouts", (
     { name: "g", type: "group", admin: { readOnly: true }, fields: [{ name: "x", type: "text" }] },
   ];
   const seen: string[] = [];
-  const out = prune(fields, (f, path) => (seen.push(path), !path.includes("secret")));
+  const out = prune(fields, (f, path) => (seen.push(path), !path.includes("secret")), session.schemas);
   expect(seen).toContain("seo.title");
   expect(seen).toContain("g.x");
   expect(out).toEqual([
@@ -47,7 +47,7 @@ test("prune marks children read-only under a read-only row or collapsible", () =
       { type: "row", admin: { readOnly: true }, fields: [leaf] },
       { type: "collapsible", label: "C", admin: { readOnly: true }, fields: [{ name: "b", type: "text" }] },
     ],
-    () => true,
+    () => true, session.schemas,
   );
   expect(out[0].fields).toEqual([{ ...leaf, admin: { readOnly: true } }]);
   expect(out[1].fields).toEqual([{ name: "b", type: "text", admin: { readOnly: true } }]);
@@ -62,7 +62,7 @@ test("prune walks into rows by paths without indices, and resolves shared blocks
     { name: "layout", type: "blocks", blocks: [{ blockRef: "cta" }] },
   ];
   const asked: string[] = [];
-  const out = prune(fields, (f, path) => (asked.push(path), !["items.b", "layout.secret"].includes(path)));
+  const out = prune(fields, (f, path) => (asked.push(path), !["items.b", "layout.secret"].includes(path)), session.schemas);
   expect(asked).toEqual(["items", "items.a", "items.b", "layout", "layout.text", "layout.secret"]);
   expect(out[0].fields).toEqual([{ name: "a", type: "text" }]);
   expect(out[1].blocks).toEqual([{ slug: "cta", labels: undefined, fields: [{ name: "text", type: "text" }] }]);
@@ -71,6 +71,6 @@ test("prune walks into rows by paths without indices, and resolves shared blocks
 
 test("whereConditionsHold leaves a list's rows to decide for themselves", () => {
   const inner: Field = { name: "href", type: "url", admin: { condition: { field: "items.kind", equals: "linked" } } };
-  const out = whereConditionsHold([{ name: "items", type: "array", fields: [inner] }], { items: [] });
+  const out = whereConditionsHold([{ name: "items", type: "array", fields: [inner] }], { items: [] }, session.schemas);
   expect(out[0].fields).toEqual([inner]);
 });

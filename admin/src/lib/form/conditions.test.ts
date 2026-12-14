@@ -11,7 +11,7 @@ beforeEach(() => (session.schemas = []));
 test.each(fixtures.map((f) => [f.name, f] as const))("%s", (_name, f) => {
   session.schemas = f.schemas.map((schema) => ({ id: schema.slug, schemaVersion: 1, schema, builtin: false, dataOnly: [] }));
   const collection = f.schemas.at(-1)!;
-  const found = locate(collection.fields, f.field, f.doc);
+  const found = locate(collection.fields, f.field, f.doc, session.schemas);
   expect(found, "the fixture's field is in its schema").toBeTruthy();
   const condition = (found!.field.admin as { condition?: never }).condition;
   expect(condition, "the fixture's field has a condition").toBeTruthy();
@@ -20,7 +20,7 @@ test.each(fixtures.map((f) => [f.name, f] as const))("%s", (_name, f) => {
 
 test("locate names each enclosing list, outermost first", () => {
   const f = fixtures.find((x) => x.field === "items.0.subs.1.y")!;
-  expect(locate(f.schemas[0].fields, f.field, f.doc)?.lists).toEqual([
+  expect(locate(f.schemas[0].fields, f.field, f.doc, session.schemas)?.lists).toEqual([
     { name: "items", row: "items.0" },
     { name: "items.subs", row: "items.0.subs.1" },
   ]);
@@ -28,7 +28,7 @@ test("locate names each enclosing list, outermost first", () => {
 
 test("locate finds nothing in a block row that isn't there", () => {
   const fields: Field[] = [{ name: "layout", type: "blocks", blocks: [{ slug: "cta", fields: [{ name: "sub", type: "array", fields: [{ name: "y", type: "text" }] }] }] }];
-  expect(locate(fields, "layout.9.sub.0.y", { layout: [] })).toBeUndefined();
+  expect(locate(fields, "layout.9.sub.0.y", { layout: [] }, session.schemas)).toBeUndefined();
 });
 
 test("expandBlockRef prefixes a shared block's conditions at every depth, as expand_placed does", () => {

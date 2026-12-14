@@ -3,12 +3,16 @@
 
 use std::collections::HashMap;
 
+use axum::body::{Body, HttpBody};
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use tachyon_core::access::Compiled;
 use tachyon_core::auth::Action;
 use tachyon_core::query::Filter;
-use tachyon_core::{FieldError, merged};
+use tachyon_core::{FieldError, FieldKind, merged};
 use tachyon_db::DbError;
 use tachyon_db::DocCopy;
 use tachyon_db::auth::USERS;
@@ -18,7 +22,8 @@ use tachyon_db::folders::{self, Content};
 use uuid::Uuid;
 
 use crate::access::{Access, both};
-use crate::documents::{delete_error, mode_for};
+use crate::documents::{JSON_LIMIT, delete_error, mode_for};
+use crate::error::SchemaChangedIn;
 use crate::populate::{link_targets, prepare};
 use crate::{ApiError, AppState};
 
@@ -227,4 +232,88 @@ async fn move_one(
         check_place(tx, item.id).await?;
     }
     check_filed(tx, dc, item.id, item.copy, None, doc.data.0.get("folder")).await
+}
+
+/// How many times a write to the folders runs again when their schema moved under it.
+const RETRIES: usize = 3;
+
+/// Runs a write under `/api/folders` again, with this server's schemas reloaded first, when
+/// it failed only because the folders' schema changed: another server adding or deleting a
+/// collection rewrites their `collections` options, which the writer never sees and can't
+/// act on. The write is judged again in full against the reloaded schema, so fields the
+/// owner added to the folders still apply. Any other collection's change stays a 409, as
+/// does a body of unknown size or over the JSON limit, which isn't held to send twice.
+/// A write naming a collection the cached options lack reloads first, once, likewise.
+pub(crate) async fn retry_stale(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let ours = req
+        .uri()
+        .path()
+        .strip_prefix("/api/folders")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    let small = req
+        .body()
+        .size_hint()
+        .exact()
+        .is_some_and(|n| n <= JSON_LIMIT as u64);
+    if !ours || !small || req.method().is_safe() {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let body = match axum::body::to_bytes(body, JSON_LIMIT).await {
+        Ok(body) => body,
+        Err(_) => {
+            return ApiError::BadRequest("couldn't read the request body".into()).into_response();
+        }
+    };
+    // A collection added elsewhere, named before this server's reload: caught up first, so
+    // only a slug that's truly unknown is refused. Only when the stored folders are newer,
+    // so an unknown slug on a current server costs one read, not a reload.
+    if let Some(c) = names_unknown(&state, &body) {
+        let behind = match tachyon_db::collections::version(&state.pool, c.id).await {
+            Ok(v) => v.is_some_and(|v| v > c.schema_version),
+            Err(e) => return ApiError::from(e).into_response(),
+        };
+        if behind && let Err(e) = state.schemas.reload(&state.pool).await {
+            return ApiError::from(e).into_response();
+        }
+    }
+    let again = || Request::from_parts(parts.clone(), Body::from(body.clone()));
+    for _ in 0..RETRIES {
+        let res = next.clone().run(again()).await;
+        let stale = res
+            .extensions()
+            .get::<SchemaChangedIn>()
+            .is_some_and(|c| state.schemas.get_by_id(c.0).is_some_and(|c| c.is_folders()));
+        if !stale {
+            return res;
+        }
+        if let Err(e) = state.schemas.reload(&state.pool).await {
+            return ApiError::from(e).into_response();
+        }
+    }
+    next.run(again()).await
+}
+
+/// The cached folders collection, when `body`, a write to the folders, names a collection
+/// its `collections` options don't list.
+fn names_unknown(state: &AppState, body: &[u8]) -> Option<std::sync::Arc<Collection>> {
+    let body = serde_json::from_slice::<Value>(body).ok()?;
+    let named = body.get("collections")?.as_array()?;
+    let c = state
+        .schemas
+        .get(folders::FOLDERS)
+        .filter(|c| c.is_folders())?;
+    let options = c.schema.fields.iter().find_map(|f| match &f.kind {
+        FieldKind::Select { options, .. } if f.name == "collections" => Some(options),
+        _ => None,
+    })?;
+    named
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|slug| !options.iter().any(|o| o.value() == slug))
+        .then_some(c)
 }

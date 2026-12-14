@@ -4,9 +4,8 @@
   import { t } from "#lib/i18n/t.ts";
   import { blockLabel, copyRow, newRow, resolveBlocks } from "#lib/schema/blocks.ts";
   import { dataFields } from "#lib/schema/data-fields.ts";
-  import { session } from "#lib/session.svelte.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
-  import { type FieldProps, listsHere } from "./props.ts";
+  import { type FieldProps, formContext, listsHere } from "./props.ts";
   import Rows from "./Rows.svelte";
 
   type Obj = Record<string, unknown>;
@@ -16,8 +15,9 @@
   let { field, path, value = $bindable(), readOnly, errors }: FieldProps = $props();
   const id = $props.id();
   const lists = listsHere();
+  const form = formContext();
   // The form hands blocks already resolved; resolving again changes nothing.
-  const blocks = $derived(resolveBlocks(field, session.schemas, nameAt(path, lists())));
+  const blocks = $derived(resolveBlocks(field, form.schemas, nameAt(path, lists())));
   const blockOf = (row: unknown) => blocks.find((b) => b.slug === (row as Obj | null)?.blockType);
 
   function titleOf(row: unknown): string {
@@ -70,7 +70,7 @@
   fieldsOf={(row) => blockOf(row)?.fields}
   {titleOf}
   {nameOf}
-  copy={(row) => copyRow(row, blockOf(row)?.fields ?? [], true)}
+  copy={(row) => copyRow(row, blockOf(row)?.fields ?? [], true, form.schemas)}
 >
   {#snippet add(insert, full, note)}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -99,7 +99,7 @@
               type="button"
               onclick={() => {
                 close(false);
-                insert(newRow(b.fields, b.slug));
+                insert(newRow(b.fields, form.schemas, b.slug));
               }}>{blockLabel(b)}</button
             >
           </li>

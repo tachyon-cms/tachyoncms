@@ -213,7 +213,8 @@ pub fn check_folders_schema(schema: &CollectionSchema) -> Result<(), SchemaError
 
 /// Lists `listable`, the collections a folder may name, as the options of the folders'
 /// `collections`, and returns the folders collection when that changed it. Inside a schema
-/// change, which holds the schema lock; the folders' writes retry against the new options.
+/// change, which holds the schema lock; the API runs a folders write that met the change
+/// again against the new options (`retry_stale`).
 /// Stored lists aren't rewritten here: only a delete takes a slug out of the options, and
 /// it rewrites them first (`forget_collection_in`).
 pub(crate) async fn refresh_in(

@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import type { Field } from "#lib/session.svelte.ts";
+import { type Field, session } from "#lib/session.svelte.ts";
 import permalink from "#lib/edit/fixtures/permalink.json";
 import { canonicalJson } from "./canonical.ts";
 import { buildPatch } from "./patch.ts";
@@ -20,10 +20,10 @@ test("opening is never dirty; key order is ignored", () => {
   ];
   const baseline = { title: "Hi", seo: { title: "T", noindex: false }, data: { b: 1, a: 2 } };
   const current = { data: { a: 2, b: 1 }, seo: { noindex: false, title: "T" }, title: "Hi", extra: undefined };
-  expect(buildPatch(fields, baseline, current)).toStrictEqual({});
+  expect(buildPatch(fields, baseline, current, session.schemas)).toStrictEqual({});
   // Absent, undefined and null are all "no value".
-  expect(buildPatch([{ name: "note", type: "text" }], {}, { note: undefined })).toStrictEqual({});
-  expect(buildPatch([{ name: "note", type: "text" }], {}, { note: null })).toStrictEqual({});
+  expect(buildPatch([{ name: "note", type: "text" }], {}, { note: undefined }, session.schemas)).toStrictEqual({});
+  expect(buildPatch([{ name: "note", type: "text" }], {}, { note: null }, session.schemas)).toStrictEqual({});
 });
 
 test("only changed top-level fields are sent", () => {
@@ -31,9 +31,9 @@ test("only changed top-level fields are sent", () => {
     { name: "title", type: "text" },
     { type: "row", fields: [{ name: "summary", type: "textarea" }] },
   ];
-  expect(buildPatch(fields, { title: "a", summary: "s" }, { title: "b", summary: "s" })).toStrictEqual({ title: "b" });
+  expect(buildPatch(fields, { title: "a", summary: "s" }, { title: "b", summary: "s" }, session.schemas)).toStrictEqual({ title: "b" });
   // A key that isn't a field, such as `id` or `updatedAt`, is never sent.
-  expect(buildPatch(fields, { id: A, updatedAt: "x" }, { id: "y", updatedAt: "z" })).toStrictEqual({});
+  expect(buildPatch(fields, { id: A, updatedAt: "x" }, { id: "y", updatedAt: "z" }, session.schemas)).toStrictEqual({});
 });
 
 test("group sends only changed leaves", () => {
@@ -51,23 +51,23 @@ test("group sends only changed leaves", () => {
   ];
   const baseline = { seo: { title: "T", description: "D", og: { image: "i", alt: "a" } }, meta: { a: "1", b: "2" } };
   const current = { seo: { title: "T2", description: "D", og: { image: "i", alt: "b" } }, meta: { a: "1", b: "3" } };
-  expect(buildPatch(fields, baseline, current)).toStrictEqual({ seo: { title: "T2", og: { alt: "b" } }, meta: { b: "3" } });
+  expect(buildPatch(fields, baseline, current, session.schemas)).toStrictEqual({ seo: { title: "T2", og: { alt: "b" } }, meta: { b: "3" } });
   // A leaf removed is cleared.
-  expect(buildPatch(fields, baseline, { ...baseline, seo: { ...baseline.seo, description: undefined } })).toStrictEqual({
+  expect(buildPatch(fields, baseline, { ...baseline, seo: { ...baseline.seo, description: undefined } }, session.schemas)).toStrictEqual({
     seo: { description: null },
   });
   // A whole group cleared clears its leaves, never the group, which would wipe leaves the
   // caller can't read.
-  expect(buildPatch(fields, baseline, { ...baseline, seo: null })).toStrictEqual({
+  expect(buildPatch(fields, baseline, { ...baseline, seo: null }, session.schemas)).toStrictEqual({
     seo: { title: null, description: null, og: { image: null, alt: null } },
   });
   // Only the leaves the caller may write.
   const may = (p: string) => p !== "seo.description";
-  expect(buildPatch(fields, baseline, { ...baseline, seo: null }, may)).toStrictEqual({
+  expect(buildPatch(fields, baseline, { ...baseline, seo: null }, session.schemas, may)).toStrictEqual({
     seo: { title: null, og: { image: null, alt: null } },
   });
   // A group the document didn't have yet sends what was filled in.
-  expect(buildPatch(fields, {}, { seo: { title: "New", og: {} } })).toStrictEqual({ seo: { title: "New" } });
+  expect(buildPatch(fields, {}, { seo: { title: "New", og: {} } }, session.schemas)).toStrictEqual({ seo: { title: "New" } });
 });
 
 test("arrays, blocks and json go whole; cleared is null", () => {
@@ -95,7 +95,7 @@ test("arrays, blocks and json go whole; cleared is null", () => {
     title: undefined,
     tags: [],
   };
-  expect(buildPatch(fields, baseline, current)).toStrictEqual({
+  expect(buildPatch(fields, baseline, current, session.schemas)).toStrictEqual({
     items: current.items,
     layout: current.layout,
     data: current.data,
@@ -115,7 +115,7 @@ test("new array rows go without id; block rows keep theirs", () => {
     items: [{ x: "1" }, { x: "2" }],
     layout: [{ id: "b1", blockType: "hero", h: "a" }, { blockType: "hero", h: "new" }],
   };
-  const patch = buildPatch(fields, baseline, current);
+  const patch = buildPatch(fields, baseline, current, session.schemas);
   expect(patch).toStrictEqual(current);
   expect((patch.items as object[]).some((r) => "id" in r)).toBe(false);
   expect((patch.layout as { id?: string }[]).map((r) => r.id)).toStrictEqual(["b1", undefined]);
@@ -146,7 +146,7 @@ test("computed dataOnly fields are never sent", () => {
     posts: { docs: [A], hasNextPage: false },
     authorName: "Bob",
   };
-  expect(buildPatch(fields, baseline, current)).toStrictEqual({ alt: "b", focalX: 20, folder: A });
+  expect(buildPatch(fields, baseline, current, session.schemas)).toStrictEqual({ alt: "b", focalX: 20, folder: A });
 });
 
 test("a field the caller may not write is never sent", () => {
@@ -156,7 +156,7 @@ test("a field the caller may not write is never sent", () => {
     { name: "seo", type: "group", fields: [{ name: "a", type: "text" }, { name: "b", type: "text" }] },
   ];
   const may = (path: string) => ["title", "seo", "seo.a"].includes(path);
-  expect(buildPatch(fields, {}, { title: "t", secret: "s", seo: { a: "1", b: "2" } }, may)).toStrictEqual({
+  expect(buildPatch(fields, {}, { title: "t", secret: "s", seo: { a: "1", b: "2" } }, session.schemas, may)).toStrictEqual({
     title: "t",
     seo: { a: "1" },
   });
@@ -180,7 +180,7 @@ test("a field in a row the caller may not write is left out of each row, at any 
   const now = {
     items: [{ label: "l", flag: "x", seo: { a: "1", b: "2" }, layout: [{ id: "k", blockType: "cta", text: "t", flag: "y" }] }],
   };
-  expect(buildPatch(fields, {}, now, may)).toStrictEqual({
+  expect(buildPatch(fields, {}, now, session.schemas, may)).toStrictEqual({
     items: [{ label: "l", seo: { a: "1" }, layout: [{ id: "k", blockType: "cta", text: "t" }] }],
   });
 });
@@ -196,7 +196,7 @@ test("an upload's server-set built-ins are never sent, as the schema list marks 
           ? true
           : "changed";
   const now = Object.fromEntries(upload.dataOnly.map((f) => [f.name, changed(f)]));
-  const sent = Object.keys(buildPatch([...upload.fields, ...upload.dataOnly], {}, now));
+  const sent = Object.keys(buildPatch([...upload.fields, ...upload.dataOnly], {}, now, session.schemas));
   for (const k of ["filename", "mimeType", "filesize", "width", "height", "sizes", "blurhash", "sha256", "storedSha256", "hashSkipped", "url", "thumbnailURL"])
     expect(sent).not.toContain(k);
   // What the caller may set still goes.
@@ -216,7 +216,7 @@ test("a field in a rich text node the caller may not write is left out of each n
     { type: "bulletList", content: [{ type: "listItem", content: [{ type: "upload", attrs: { relationTo: "media", value: "m1", fields: { caption: "c", credit: "x" } } }] }] },
   );
   const may = (p: string) => p !== "body.tone" && p !== "body.credit";
-  expect(buildPatch([body], { body: doc({ type: "paragraph" }) }, { body: now }, may)).toEqual({
+  expect(buildPatch([body], { body: doc({ type: "paragraph" }) }, { body: now }, session.schemas, may)).toEqual({
     body: doc(
       { type: "block", attrs: { blockType: "note", fields: { label: "Hi" } } },
       { type: "bulletList", content: [{ type: "listItem", content: [{ type: "upload", attrs: { relationTo: "media", value: "m1", fields: { caption: "c" } } }] }] },

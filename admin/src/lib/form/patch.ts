@@ -1,5 +1,5 @@
 import { dataFields } from "#lib/schema/data-fields.ts";
-import type { Field } from "#lib/session.svelte.ts";
+import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
 import { canonicalJson } from "./canonical.ts";
 import { blockFields } from "./values.ts";
 
@@ -16,12 +16,13 @@ const sendable = (f: Field): boolean =>
  * except a group (or named tab), which sends only its changed leaves, since the server merges
  * groups key by key, and is never sent as a whole null. A value cleared is `null`. Keys that
  * aren't fields (`id`, `updatedAt`, …) are never sent, nor is a field at a data path `may`
- * refuses. `fields` are the schema's fields and its `dataOnly` ones. */
-export function buildPatch(fields: Field[], baseline: Obj, current: Obj, may: (path: string) => boolean = () => true): Obj {
-  return diff(dataFields(fields), baseline, current, "", may);
+ * refuses. `fields` are the schema's fields and its `dataOnly` ones; `schemas` holds the shared
+ * blocks. */
+export function buildPatch(fields: Field[], baseline: Obj, current: Obj, schemas: SchemaEntry[], may: (path: string) => boolean = () => true): Obj {
+  return diff(dataFields(fields), baseline, current, "", may, schemas);
 }
 
-function diff(fields: Field[], before: Obj, after: Obj, prefix: string, may: (path: string) => boolean): Obj {
+function diff(fields: Field[], before: Obj, after: Obj, prefix: string, may: (path: string) => boolean, schemas: SchemaEntry[]): Obj {
   const out: Obj = {};
   for (const f of fields) {
     if (!sendable(f)) continue;
@@ -33,9 +34,9 @@ function diff(fields: Field[], before: Obj, after: Obj, prefix: string, may: (pa
     if (f.type === "group") {
       // A group cleared sends its leaves as null, never the group: the schema here holds only
       // the leaves the caller can read, and a null group would wipe the others too.
-      const inner = diff(f.fields ?? [], isObj(was) ? was : {}, isObj(now) ? now : {}, path, may);
+      const inner = diff(f.fields ?? [], isObj(was) ? was : {}, isObj(now) ? now : {}, path, may, schemas);
       if (Object.keys(inner).length) out[name] = inner;
-    } else if (canonicalJson(was) !== canonicalJson(now)) out[name] = (f.type === "array" || f.type === "blocks" ? rowsMay(f, now, path, may) : f.type === "richText" ? nodesMay(f, now, path, may) : now) ?? null;
+    } else if (canonicalJson(was) !== canonicalJson(now)) out[name] = (f.type === "array" || f.type === "blocks" ? rowsMay(f, now, path, may, schemas) : f.type === "richText" ? nodesMay(f, now, path, may, schemas) : now) ?? null;
   }
   return out;
 }
@@ -43,25 +44,25 @@ function diff(fields: Field[], before: Obj, after: Obj, prefix: string, may: (pa
 /** A list as sent: each row without the keys `may` refuses, named without row indices
  * (`items.flag`) as access answers name them, through groups and lists inside. A row is sent
  * whole, so without this a default a caller can't write would refuse the whole save. */
-function rowsMay(f: Field, rows: unknown, path: string, may: (path: string) => boolean): unknown {
+function rowsMay(f: Field, rows: unknown, path: string, may: (path: string) => boolean, schemas: SchemaEntry[]): unknown {
   if (!Array.isArray(rows)) return rows;
   return rows.map((row) => {
     if (!isObj(row)) return row;
-    const fields = f.type === "array" ? f.fields : blockFields(f, row.blockType);
-    return fields ? keysMay(dataFields(fields), row, path, may) : row;
+    const fields = f.type === "array" ? f.fields : blockFields(f, row.blockType, schemas);
+    return fields ? keysMay(dataFields(fields), row, path, may, schemas) : row;
   });
 }
 
-function keysMay(fields: Field[], obj: Obj, prefix: string, may: (path: string) => boolean): Obj {
+function keysMay(fields: Field[], obj: Obj, prefix: string, may: (path: string) => boolean, schemas: SchemaEntry[]): Obj {
   const out: Obj = { ...obj };
   for (const f of fields) {
     if (!f.name || !Object.hasOwn(out, f.name)) continue;
     const path = `${prefix}.${f.name}`;
     const v = out[f.name];
     if (!may(path)) delete out[f.name];
-    else if (f.type === "group" && isObj(v)) out[f.name] = keysMay(f.fields ?? [], v, path, may);
-    else if (f.type === "array" || f.type === "blocks") out[f.name] = rowsMay(f, v, path, may);
-    else if (f.type === "richText") out[f.name] = nodesMay(f, v, path, may);
+    else if (f.type === "group" && isObj(v)) out[f.name] = keysMay(f.fields ?? [], v, path, may, schemas);
+    else if (f.type === "array" || f.type === "blocks") out[f.name] = rowsMay(f, v, path, may, schemas);
+    else if (f.type === "richText") out[f.name] = nodesMay(f, v, path, may, schemas);
   }
   return out;
 }
@@ -69,15 +70,15 @@ function keysMay(fields: Field[], obj: Obj, prefix: string, may: (path: string) 
 /** Rich text as sent: the fields of each block and upload node, at any depth, without the keys
  * `may` refuses, named after the rich text field (`body.caption`) as access answers name them.
  * A new node is seeded with its fields' defaults, as a new row is. */
-function nodesMay(f: Field, node: unknown, path: string, may: (path: string) => boolean): unknown {
+function nodesMay(f: Field, node: unknown, path: string, may: (path: string) => boolean, schemas: SchemaEntry[]): unknown {
   if (!isObj(node)) return node;
   const out: Obj = { ...node };
-  if (Array.isArray(node.content)) out.content = node.content.map((n) => nodesMay(f, n, path, may));
+  if (Array.isArray(node.content)) out.content = node.content.map((n) => nodesMay(f, n, path, may, schemas));
   const attrs = node.attrs;
   if (!isObj(attrs) || !isObj(attrs.fields)) return out;
   const uploads = (f.upload as { collections?: Record<string, { fields?: Field[] }> } | undefined)?.collections;
-  const fields = node.type === "block" ? blockFields(f, attrs.blockType) : node.type === "upload" && typeof attrs.relationTo === "string" ? uploads?.[attrs.relationTo]?.fields : undefined;
-  if (fields) out.attrs = { ...attrs, fields: keysMay(dataFields(fields), attrs.fields, path, may) };
+  const fields = node.type === "block" ? blockFields(f, attrs.blockType, schemas) : node.type === "upload" && typeof attrs.relationTo === "string" ? uploads?.[attrs.relationTo]?.fields : undefined;
+  if (fields) out.attrs = { ...attrs, fields: keysMay(dataFields(fields), attrs.fields, path, may, schemas) };
   return out;
 }
 
