@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import { ApiError } from "#lib/api/errors.ts";
+import type { SchemaEntry } from "#lib/session.svelte.ts";
 import Builder from "./Builder.svelte";
 
 vi.mock("#lib/api/client.ts", async (load) => ({ ...(await load<object>()), request: vi.fn() }));
+vi.mock("$app/navigation", () => ({ beforeNavigate: vi.fn() }));
 const { request } = await import("#lib/api/client.ts");
+const { beforeNavigate } = await import("$app/navigation");
+type BeforeNavigate = Parameters<Parameters<typeof beforeNavigate>[0]>[0];
 
 afterEach(() => {
   cleanup();
@@ -42,4 +46,56 @@ test("a new type loads the other schemas too", async () => {
   render(Builder, { kind: "global" });
   expect(vi.mocked(request).mock.calls.map(([, p]) => p)).toEqual(["/api/admin/collections"]);
   expect(await screen.findByRole("heading", { name: "Add new" })).toBeTruthy();
+});
+
+test("leaving with a dirty draft asks first; a clean one doesn't", async () => {
+  const entry: SchemaEntry = {
+    id: "posts",
+    schemaVersion: 1,
+    schema: { slug: "posts", labels: { singular: "Post", plural: "Posts" }, fields: [{ name: "title", type: "text", label: "Title" }] },
+    builtin: false,
+    dataOnly: [],
+  };
+  vi.mocked(request).mockImplementation(async (_m, path) => (path === "/api/admin/collections" ? { docs: [entry] } : entry) as never);
+  render(Builder, { slug: "posts" });
+  const guard = vi.mocked(beforeNavigate).mock.calls.at(-1)![0];
+  const here = "https://x.test/admin/content-types/edit/posts/?tab=fields";
+  const leave = (to = "https://x.test/admin/") => {
+    const nav = { type: "link", from: { url: new URL(here) }, to: { url: new URL(to) }, cancel: vi.fn() } as unknown as BeforeNavigate;
+    guard(nav);
+    return nav.cancel;
+  };
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  await fireEvent.click(await screen.findByRole("button", { name: /^Title, / }));
+  expect(leave()).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+  await fireEvent.input(screen.getByRole("textbox", { name: "Label" }), { target: { value: "Heading" } });
+  expect(leave()).toHaveBeenCalled();
+  expect(confirm).toHaveBeenCalledWith("Leave without saving? Your changes to Posts will be lost.");
+  // Switching tabs isn't leaving.
+  confirm.mockClear();
+  expect(leave("https://x.test/admin/content-types/edit/posts/?tab=settings")).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+  confirm.mockReturnValue(true);
+  expect(leave()).not.toHaveBeenCalled();
+  // Closing the browser tab: the browser asks in its own words.
+  confirm.mockClear();
+  const nav = { type: "leave", cancel: vi.fn() } as unknown as BeforeNavigate;
+  guard(nav);
+  expect(nav.cancel).toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+  confirm.mockRestore();
+});
+
+test("leaving a new type nobody has touched doesn't ask", async () => {
+  vi.mocked(request).mockResolvedValue({ docs: [] });
+  render(Builder, { kind: "global" });
+  await screen.findByRole("heading", { name: "Add new" });
+  const guard = vi.mocked(beforeNavigate).mock.calls.at(-1)![0];
+  const nav = { type: "link", from: { url: new URL("https://x.test/admin/content-types/new/") }, to: { url: new URL("https://x.test/admin/") }, cancel: vi.fn() };
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  guard(nav as unknown as BeforeNavigate);
+  expect(nav.cancel).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+  confirm.mockRestore();
 });

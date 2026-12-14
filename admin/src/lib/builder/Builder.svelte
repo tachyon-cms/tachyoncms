@@ -1,13 +1,23 @@
 <script lang="ts">
+  import "./text.ts";
+  import { tick } from "svelte";
+  import { beforeNavigate } from "$app/navigation";
   import { page } from "$app/state";
   import { request } from "#lib/api/client.ts";
+  import { canonicalJson } from "#lib/form/canonical.ts";
   import { ApiError } from "#lib/api/errors.ts";
   import { t } from "#lib/i18n/t.ts";
   import { builderHref, typesHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
-  import { errorText, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
+  import { errorText, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
+  import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
+  import { checkSchema } from "./checks.ts";
+  import { setBuilder, type BuilderContext } from "./context.ts";
   import { createDraft, type Draft } from "./draft.svelte.ts";
+  import FieldList from "./FieldList.svelte";
+  import { nameOf } from "./moves.ts";
+  import Removed from "./Removed.svelte";
 
   // The page both `new/` and `edit/[slug]/` mount: with a slug, the stored type; without, a
   // fresh one of `kind` that step 19's create flow saves (pre-flight M13).
@@ -26,6 +36,141 @@
     return draft.schema.kind === "global" || draft.schema.kind === "block" ? singular : plural;
   });
 
+  // The open row (one at a time, D5), and what the live region says.
+  let selected = $state<Field | null>(null);
+  let said = $state("");
+  let drag = $state<BuilderContext["drag"]>(null);
+  let menu = $state<Field | null>(null);
+  let root = $state<HTMLElement>();
+
+  // Each row's key, kept off the JSON: it follows the field object wherever it moves.
+  const keys = new WeakMap<object, number>();
+  // A lookup for drag and the summary's links, never drawn.
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const byKey = new Map<number, Field>();
+  let nextKey = 0;
+  function keyOf(f: Field) {
+    let k = keys.get(f);
+    if (k === undefined) {
+      keys.set(f, (k = nextKey++));
+      byKey.set(k, f);
+    }
+    return k;
+  }
+
+  /** The field a check's path lands in (`fields.3.fields.1.maxLength`): the deepest one the list
+   * draws, so a rich text upload node's field counts as its rich text field. */
+  function fieldAt(path: string): Field | undefined {
+    let node: unknown = draft?.schema;
+    let found: Field | undefined;
+    const steps = path.split(".");
+    for (const [i, step] of steps.entries()) {
+      if (step === "upload" || typeof node !== "object" || node === null) break;
+      node = (node as Record<string, unknown>)[step];
+      if (steps[i - 1] === "fields" && typeof node === "object" && node !== null) found = node as Field;
+    }
+    return found;
+  }
+
+  // The client checks (D14), on the rows and in the summary.
+  const checks = $derived(draft && loaded ? checkSchema(draft.schema, loaded.world).map((e) => ({ ...e, field: fieldAt(e.path) })) : []);
+  const errors = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- rebuilt whole by the $derived
+    const out = new Map<Field, string[]>();
+    for (const { field, message } of checks) if (field) out.set(field, [...(out.get(field) ?? []), message]);
+    return out;
+  });
+  const summary = $derived(
+    checks.map(({ field, message }) => (field ? { label: nameOf(field), message, target: `row-${keyOf(field)}` } : { label: "", message })),
+  );
+  const renames = $derived(draft?.renames() ?? {});
+  const kept = $derived(draft?.kept() ?? new Set<object>());
+  // The paths removed saved fields stored values at: a new field there keeps them (D13).
+  const removedAt = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- rebuilt whole by the $derived
+    const out = new Map<string, string>();
+    for (const r of draft?.removed ?? []) {
+      const id = draft?.identityOf(r.field);
+      if (id) out.set(id.originPath, id.originPath.split(".").at(-1)!);
+    }
+    return out;
+  });
+  // Where each field's values are stored, in the old names: what a removed field's are under.
+  const paths = $derived(draft && removedAt.size ? draft.oldPaths() : new Map<object, string>());
+  const none: string[] = [];
+
+  async function focus(f: Field, act: string, or?: string) {
+    await tick();
+    const row = root?.querySelector(`li[data-row="${keyOf(f)}"]`);
+    if (!row) return root?.querySelector<HTMLElement>(`[data-undo="${keyOf(f)}"]`)?.focus();
+    // This row's own controls, not those of the rows nested in it.
+    const pick = (a?: string) =>
+      a ? row.querySelector<HTMLElement>(`:scope > [data-act="${a}"]:not(:disabled), :scope > :not(.kids) [data-act="${a}"]:not(:disabled)`) : null;
+    (pick(act) ?? pick(or) ?? pick("toggle"))?.focus();
+  }
+
+  setBuilder({
+    get world() {
+      return loaded?.world ?? [];
+    },
+    get name() {
+      return name;
+    },
+    errorsOf: (f) => errors.get(f) ?? none,
+    isKept: (f) => kept.has(f),
+    renamedFrom(f) {
+      const id = draft?.identityOf(f);
+      // renames() counts a field only where it's kept, so one moved away isn't "renamed".
+      return id && renames[id.originPath] === f.name ? id.originPath.split(".").at(-1) : undefined;
+    },
+    usesStored(f) {
+      // A stored field's old path is its own, never a removed field's.
+      const at = removedAt.size ? paths.get(f) : undefined;
+      return at ? removedAt.get(at) : undefined;
+    },
+    async say(text) {
+      said = "";
+      await tick();
+      said = text;
+    },
+    keyOf,
+    fieldOf: (k) => byKey.get(k),
+    focus: (f, act, or) => void focus(f, act, or),
+    get drag() {
+      return drag;
+    },
+    set drag(d) {
+      drag = d;
+    },
+    get menu() {
+      return menu;
+    },
+    set menu(f) {
+      menu = f;
+    },
+  });
+
+  function reveal(target: string) {
+    const f = byKey.get(Number(target.replace("row-", "")));
+    if (!f) return;
+    selected = f;
+    void focus(f, "toggle");
+  }
+
+  // Leaving with changes asks first (D3), as an entry's editor does.
+  // A new type's draft has nothing stored to differ from, so it counts as changed only once it
+  // differs from how it started.
+  let fresh = "";
+  const changed = () => !!draft && (slug ? draft.dirty : canonicalJson(draft.compact()) !== fresh);
+  beforeNavigate((nav) => {
+    if (!changed()) return;
+    // The Fields and Settings tabs are one page.
+    if (nav.from && nav.to && nav.from.url.pathname === nav.to.url.pathname) return;
+    // Closing or reloading the tab: the browser asks, in its own words.
+    if (nav.type === "leave") return nav.cancel();
+    if (!confirm(t("builder.leave", { name }))) nav.cancel();
+  });
+
   // Fresh, not the page-load copy (D3): another Admin may have saved since.
   $effect(() => {
     const stop = new AbortController();
@@ -34,7 +179,11 @@
       slug ? request<SchemaEntry>("GET", `/api/admin/collections/${encodeURIComponent(slug)}`, { signal }) : null,
       request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections", { signal }),
     ]).then(
-      ([entry, list]) => (loaded = { draft: entry ? createDraft(entry) : createDraft(null, { slug: "", kind, fields: [] }), world: list.docs }),
+      ([entry, list]) => {
+        const made = entry ? createDraft(entry) : createDraft(null, { slug: "", kind, fields: [] });
+        fresh = canonicalJson(made.compact());
+        loaded = { draft: made, world: list.docs };
+      },
       (e) => {
         if (stop.signal.aborted) return;
         if (e instanceof ApiError && e.status === 404) missing = true;
@@ -44,6 +193,9 @@
     return () => stop.abort();
   });
 </script>
+
+<!-- A click outside every More menu closes the open one, as the Add new menu does. -->
+<svelte:window onclick={(e) => menu && !(e.target instanceof Element && e.target.closest(".more")) && (menu = null)} />
 
 <main>
   {#if missing}
@@ -57,12 +209,27 @@
   {:else}
     <h1>{draft ? t("builder.title", { name }) : t("nav.contentTypes")}</h1>
     {#if draft}
-      <nav aria-label={t("types.editFields")}>
-        <a href={builderHref(slug, { tab: "fields" })} aria-current={tab === "fields" ? "page" : undefined}>{t("builder.tab.fields")}</a>
-        <a href={builderHref(slug, { tab: "settings" })} aria-current={tab === "settings" ? "page" : undefined}>{t("builder.tab.settings")}</a>
-      </nav>
-      <!-- shortcut: the tabs are empty; step 12 fills Fields from `loaded`, step 17 Settings. -->
-      <section aria-label={tab === "settings" ? t("builder.tab.settings") : t("builder.tab.fields")}></section>
+      <div class="bar">
+        <nav aria-label={t("types.editFields")}>
+          <a href={builderHref(slug, { tab: "fields" })} aria-current={tab === "fields" ? "page" : undefined}>{t("builder.tab.fields")}</a>
+          <a href={builderHref(slug, { tab: "settings" })} aria-current={tab === "settings" ? "page" : undefined}>{t("builder.tab.settings")}</a>
+        </nav>
+        <!-- shortcut: Review and save only refuses while a check fails; step 18 brings the review it opens. -->
+        <button type="button" class="primary" disabled={checks.length > 0} aria-describedby={checks.length ? "builder-errors" : undefined}
+          >{t("builder.review")}</button
+        >
+      </div>
+      <!-- shortcut: step 17 fills Settings. -->
+      <section aria-label={tab === "settings" ? t("builder.tab.settings") : t("builder.tab.fields")} bind:this={root}>
+        {#if tab === "fields" && loaded}
+          {#if summary.length}
+            <div id="builder-errors" class="summary"><ErrorSummary items={summary} onreveal={reveal} /></div>
+          {/if}
+          <FieldList {draft} list={draft.schema.fields} label={name} depth={0} {selected} onselect={(f) => (selected = f)} />
+          <Removed {draft} />
+        {/if}
+        <p class="vh" role="status">{said}</p>
+      </section>
     {/if}
   {/if}
 </main>
@@ -76,9 +243,30 @@
     font-size: 1.5rem;
     overflow-wrap: anywhere;
   }
+  .bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+    align-items: end;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--c-line);
+  }
+  .bar .primary {
+    margin-bottom: 0.5rem;
+  }
+  .bar .primary:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
   nav {
     display: flex;
-    border-bottom: 1px solid var(--c-line);
+  }
+  section {
+    max-width: 60rem;
+    padding-top: 1rem;
+  }
+  .summary {
+    margin-bottom: 0.5rem;
   }
   nav a {
     display: inline-block;
