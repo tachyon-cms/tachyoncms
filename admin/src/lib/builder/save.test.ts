@@ -91,8 +91,19 @@ test("example titles are fetched in one request", async () => {
   expect(q.get("where[id][in]")).toBe("a1aaaaaaaa,b2bbbbbbbb");
   expect(q.get("select[title]")).toBe("true");
   expect(q.get("depth")).toBe("0");
-  expect(q.get("draft")).toBe("true");
+  // Posts keep no drafts, and the server refuses `draft` on a type without them.
+  expect(q.has("draft")).toBe(false);
   expect("titles" in out && [...out.titles]).toEqual([["a1aaaaaaaa", "Hello world"]]);
+});
+
+test("example titles are read from the draft when the stored type keeps drafts", async () => {
+  on(PREVIEW, json(200, preview({ examples: [{ id: "a1aaaaaaaa", errors: [] }], invalid: 1 })));
+  on("GET /api/posts", json(200, { docs: [{ id: "a1aaaaaaaa", title: "Draft title" }] }));
+  const entry = posts();
+  entry.schema.versions = { drafts: true };
+  const out = await review(createDraft(entry), "posts", { world });
+  expect(new URL(calls("GET /api/posts")[0].url, "https://x.test").searchParams.get("draft")).toBe("true");
+  expect("titles" in out && out.titles.get("a1aaaaaaaa")).toBe("Draft title");
 });
 
 test("a stale answer with an unchanged stored schema retries once silently", async () => {

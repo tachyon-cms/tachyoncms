@@ -67,7 +67,8 @@ export async function titlesFor(draft: Draft, slug: string, p: Preview, signal?:
   const field = titleField(schema);
   try {
     const { docs } = await request<{ docs: ({ id: string } & Record<string, unknown>)[] }>("GET", `/api/${encodeURIComponent(slug)}`, {
-      query: { where: { id: { in: p.examples.map((x) => x.id) } }, select: field ? { [field]: true } : undefined, depth: 0, draft: true },
+      // `draft` only where drafts are kept: the server refuses it on a type without them.
+      query: { where: { id: { in: p.examples.map((x) => x.id) } }, select: field ? { [field]: true } : undefined, depth: 0, ...(schema.versions?.drafts ? { draft: true } : {}) },
       signal,
     });
     for (const d of docs) titles.set(d.id, titleOf(schema, d));
