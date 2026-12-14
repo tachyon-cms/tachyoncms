@@ -4,7 +4,6 @@
   import { beforeNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
   import { request } from "#lib/api/client.ts";
-  import { canonicalJson } from "#lib/form/canonical.ts";
   import { ApiError } from "#lib/api/errors.ts";
   import { follow } from "#lib/api/jobs.ts";
   import { t } from "#lib/i18n/t.ts";
@@ -250,10 +249,8 @@
   }
 
   // Leaving with changes asks first (D3), as an entry's editor does.
-  // A new type's draft has nothing stored to differ from, so it counts as changed only once it
-  // differs from how it started; once created, as a stored one does.
-  let fresh = "";
-  const changed = () => !!draft && (draft.baseline ? draft.dirty : canonicalJson(draft.compact()) !== fresh);
+  // A new type's draft is unsaved work from its names on: nothing of it is stored yet.
+  const changed = () => !!draft && draft.dirty;
   beforeNavigate((nav) => {
     if (!changed() || saving) return;
     // The Fields and Settings tabs are one page.
@@ -298,9 +295,7 @@
 
   /** The names form's answer: the builder opens on it, on this page, with nothing sent. */
   async function start(schema: Schema) {
-    const made = createDraft(null, schema);
-    fresh = canonicalJson(made.compact());
-    loaded = { draft: made, world: others ?? [], entry: null };
+    loaded = { draft: createDraft(null, schema), world: others ?? [], entry: null };
     await tick();
     heading?.focus();
   }

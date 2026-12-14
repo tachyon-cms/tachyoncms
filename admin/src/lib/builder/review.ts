@@ -298,6 +298,8 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
         const old = before(oldPath(c.path))?.field as Field | undefined;
         const now = after(c.path);
         const what: What = old && now ? whatChanged(old, now.field as Field) : "options";
+        // A renamed field's new label is already in its rename line.
+        if (what === "label" && renames.some((r) => r.to === c.path)) break;
         const data = now?.data ?? c.path;
         const examples = p.examples.filter((e) => e.errors.some((x) => under(x.path, data)));
         // Only a change to the rules can leave values invalid. Examples are capped, so while

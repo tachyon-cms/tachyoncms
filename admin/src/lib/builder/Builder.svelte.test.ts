@@ -437,3 +437,19 @@ test("an unsaved draft stays on the create route and moves to edit/ once created
   const { loadSession } = await import("#lib/session.svelte.ts");
   expect(loadSession).toHaveBeenCalled();
 });
+
+test("leaving a new type after its names form asks, though nothing else changed", async () => {
+  at.url = new URL("https://x.test/admin/content-types/new/?kind=global");
+  vi.mocked(request).mockResolvedValue({ docs: [] });
+  render(Builder, { kind: "global" });
+  await fireEvent.input(await screen.findByRole("textbox", { name: "Name" }), { target: { value: "Site settings" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Create and add fields" }));
+  await screen.findByRole("heading", { level: 1, name: "Site settings › Edit fields" });
+  const guard = vi.mocked(beforeNavigate).mock.calls.at(-1)![0];
+  const nav = { type: "link", from: { url: new URL("https://x.test/admin/content-types/new/") }, to: { url: new URL("https://x.test/admin/") }, cancel: vi.fn() };
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  guard(nav as unknown as BeforeNavigate);
+  expect(confirm).toHaveBeenCalledWith("Leave without saving? Your changes to Site settings will be lost.");
+  expect(nav.cancel).toHaveBeenCalled();
+  confirm.mockRestore();
+});

@@ -100,9 +100,7 @@ test.describe("creating content types", () => {
       await apiName.fill("priceUsd");
       await apiName.press("Tab");
       box = await review(page);
-      // shortcut: the label line repeats what the rename line says (review.ts, step 18); the test
-      // pins the rename line first and tolerates that one until review.ts folds them.
-      expect(await said(box)).toEqual(["Price is renamed to Price (USD). What's in it moves with it.", "Price: label change. No stored values change."]);
+      expect(await said(box)).toEqual(["Price is renamed to Price (USD). What's in it moves with it."]);
       await box.getByRole("button", { name: "Save changes" }).click();
       await expect(page.getByText("Saved. Products now has 4 fields.")).toBeVisible();
       let stored = (await (await admin.get(`/api/${slug}/${docId}?depth=0`)).json()) as Record<string, unknown>;
@@ -121,6 +119,27 @@ test.describe("creating content types", () => {
       await expect(page.getByRole("combobox", { name: "Category" })).toHaveCount(0);
       stored = (await (await admin.get(`/api/${slug}/${docId}?depth=0`)).json()) as Record<string, unknown>;
       expect(stored).not.toHaveProperty("category");
+    } finally {
+      await drop(admin, [slug]);
+    }
+  });
+
+  test("a lost answer to a create is checked against the server", async ({ page, admin }) => {
+    const slug = `lost_${id()}`;
+    try {
+      await signIn(page, "admin");
+      await names(page, "collection", { "Plural name": "Notes", "Singular name": "Note" }, slug);
+      await add(page, "Number", "Count");
+      // The server makes it; the answer never arrives.
+      await page.route("**/api/admin/collections", async (route) => {
+        if (route.request().method() !== "POST") return route.fallback();
+        await route.fetch();
+        await route.abort("failed");
+      });
+      const box = await review(page);
+      await box.getByRole("button", { name: "Create Notes" }).click();
+      await expect(page).toHaveURL(new RegExp(`/admin/content-types/edit/${slug}/$`));
+      await expect(page.getByRole("button", { name: "No changes" })).toBeVisible();
     } finally {
       await drop(admin, [slug]);
     }

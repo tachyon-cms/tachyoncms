@@ -256,6 +256,8 @@ test("a new collection starts with a required Title used as the title", () => {
   const s = freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" });
   expect(s).toEqual({
     slug: "products",
+    // As the server writes it back, so a lost answer's check compares like with like.
+    kind: "collection",
     labels: { singular: "Product", plural: "Products" },
     admin: { useAsTitle: "title" },
     fields: [{ name: "title", type: "text", label: "Title", required: true }],
@@ -322,4 +324,48 @@ test("a taken slug says so", async () => {
   expect(refusalLines(e as ApiError, { draft: s, baseline: s, titles: new Map() })).toEqual([
     { mark: "invalid", text: "There's already a content type called products." },
   ]);
+});
+
+test("a lost answer to a create is checked against the server", async () => {
+  const s = freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" });
+  const stored: SchemaEntry = { id: "c9", schemaVersion: 1, schema: structuredClone(s), builtin: false, dataOnly: [] };
+  const lost = () => Promise.reject(new TypeError("Failed to fetch"));
+  // It landed: as a 201.
+  on("POST /api/admin/collections", lost);
+  on("GET /api/admin/collections/products", json(200, stored));
+  const d = createDraft(null, s);
+  expect(await createFlow(d)).toEqual(stored);
+  expect(d.dirty).toBe(false);
+  expect(loadSession).toHaveBeenCalledTimes(1);
+  // It didn't, or something else holds the slug: the network error, and the draft stays.
+  for (const answer of [json(404, { title: "Not Found", status: 404 }), json(200, { ...stored, schema: { ...s, labels: { singular: "Item", plural: "Items" } } })]) {
+    on("POST /api/admin/collections", lost);
+    on("GET /api/admin/collections/products", answer);
+    const other = createDraft(null, s);
+    const e = await createFlow(other).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(ApiError);
+    expect((e as ApiError).status).toBe(0);
+    expect(other.baseline).toBeNull();
+  }
+  expect(loadSession).toHaveBeenCalledTimes(1);
+});
+
+test("a queued create that finds the slug taken says so", async () => {
+  vi.useFakeTimers();
+  const s = freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" });
+  const job = { id: "j2", kind: "schema_create", state: "queued" };
+  on("POST /api/admin/collections", json(202, { job }));
+  // A failed job's result is `{status, problem}` (collections.rs `failed`); the problem keeps its code.
+  const problem = { type: "about:blank", title: "Conflict", status: 409, detail: "collection `products` already exists", code: "taken" };
+  on("GET /api/admin/jobs/j2", json(200, { ...job, state: "failed", result: { status: 409, problem } }));
+  const d = createDraft(null, s);
+  const p = createFlow(d).catch((x: unknown) => x);
+  await vi.advanceTimersByTimeAsync(1000);
+  const e = await p;
+  vi.useRealTimers();
+  expect(e).toBeInstanceOf(ApiError);
+  expect(refusalLines(e as ApiError, { draft: s, baseline: s, titles: new Map() })).toEqual([
+    { mark: "invalid", text: "There's already a content type called products." },
+  ]);
+  expect(d.baseline).toBeNull();
 });

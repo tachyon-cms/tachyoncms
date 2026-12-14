@@ -163,6 +163,8 @@ export function freshSchema(kind: Kind, names: { singular: string; plural: strin
   if (kind !== "collection") return { slug: names.slug, kind, labels, fields: [] };
   return {
     slug: names.slug,
+    // Written out, as the server writes it back: a lost answer compares what's stored with this.
+    kind,
     labels,
     admin: { useAsTitle: "title" },
     fields: [{ name: "title", type: "text", label: t("builder.create.titleField"), required: true }],
@@ -172,7 +174,17 @@ export function freshSchema(kind: Kind, names: { singular: string; plural: strin
 /** The save of a type not stored yet (D15): the bare schema, a queued create followed to its
  * end; the answer becomes the baseline, and the session reloads so the sidebar has it. */
 export async function createFlow(draft: Draft, h: Hooks = {}): Promise<SchemaEntry> {
-  const entry = await run(createSchema(draft.compact(), { signal: h.signal }), h);
+  let entry: SchemaEntry;
+  try {
+    entry = await run(createSchema(draft.compact(), { signal: h.signal }), h);
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 0)) throw e;
+    // The create may have landed: created only if the server holds exactly this draft.
+    const slug = draft.schema.slug;
+    const stored = await request<SchemaEntry>("GET", entryPath(slug), { signal: h.signal }).catch(() => undefined);
+    if (!stored || canonicalJson(stored.schema) !== canonicalJson(draft.compact())) throw networkError();
+    entry = stored;
+  }
   draft.rebase(entry);
   await loadSession();
   announceSchemas();

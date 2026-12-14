@@ -117,6 +117,19 @@ test("renamed", () => {
   ]);
 });
 
+test("a rename that also changes only the label is said once, by the rename line", () => {
+  const both: Change[] = [
+    { type: "renamed", from: "price", to: "priceUsd" },
+    { type: "optionsChanged", path: "priceUsd" },
+  ];
+  const r = reviewOf(preview(both), ctx);
+  expect(texts(r.touching)).toEqual(["Price is renamed to Price (USD). What's in it moves with it."]);
+  expect(r.safe).toEqual([]);
+  // More than the label changed: that still has its own line.
+  const more = { ...ctx, draft: posts([{ name: "priceUsd", type: "number", label: "Price (USD)", min: 0 }]) };
+  expect(texts(reviewOf(preview(both), more).safe)).toEqual(["Price: label and options change. No stored values change."]);
+});
+
 test("typeChanged to another kind", () => {
   const r = reviewOf(preview([{ type: "typeChanged", path: "rating", from: "text", to: "number" }], { invalid: 7, holding: { rating: 3 } }), ctx);
   expect(r.touching).toEqual([
