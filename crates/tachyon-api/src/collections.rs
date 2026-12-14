@@ -431,9 +431,11 @@ pub async fn create(
 /// What the create route checks before making `schema`, which its job checks again.
 async fn check_create(state: &AppState, schema: &CollectionSchema) -> Result<(), ApiError> {
     if schema.slug == tachyon_db::auth::USERS {
+        // Taken like any stored slug, so a client says it the same way.
         return Err(ApiError::Conflict(
             "users is built in; change its fields with PUT /api/admin/collections/users".into(),
-        ));
+        )
+        .coded("taken"));
     }
     // Before any job is queued, which would build its indexes only to find the slug taken.
     // Unused built-in folders give way to a `folders` of the owner's own, which the change

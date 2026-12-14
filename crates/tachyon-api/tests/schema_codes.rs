@@ -260,6 +260,19 @@ async fn a_taken_slug_carries_code_taken(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn creating_users_is_a_taken_slug_too(pool: PgPool) {
+    let app = common::admin_app(pool).await;
+    let schema = json!({"slug": "users", "fields": [text("title")]});
+    let res = call(&app, "POST", "/api/admin/collections", schema).await;
+    assert_problem(&res, 409);
+    assert_eq!(res.json["code"], "taken", "{}", res.json);
+    assert_eq!(
+        res.json["detail"],
+        "users is built in; change its fields with PUT /api/admin/collections/users"
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_queued_create_that_finds_its_slug_taken_keeps_code_taken(pool: PgPool) {
     let app = common::admin_app(pool.clone()).await;
     create(
