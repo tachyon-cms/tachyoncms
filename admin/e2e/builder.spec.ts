@@ -461,20 +461,26 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await expectAccessible(page);
   });
 
-  test("a row open of every kind passes axe", async ({ page, admin }) => {
-    test.setTimeout(120_000);
-    const slug = `fl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    const res = await admin.post("/api/admin/collections", { data: { slug, labels: { singular: "Note", plural: "Notes" }, admin: { hidden: true }, fields: everyKind(slug) } });
-    expect(res.status(), await res.text()).toBe(201);
-    await signIn(page, "admin");
-    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
-    const rows = page.getByRole("list", { name: "Fields in Notes" }).locator(":scope > li > .toggle");
-    await expect(rows).toHaveCount(everyKind(slug).length);
-    for (let i = 0; i < everyKind(slug).length; i++) {
-      await rows.nth(i).click();
-      await expect(rows.nth(i)).toHaveAttribute("aria-expanded", "true");
-      await atTop(page);
-      await expectAccessible(page);
+  // One test a kind, each opening its own row: 24 axe runs in one test passed two minutes on
+  // CI's Firefox.
+  test.describe("a row open of every kind passes axe", () => {
+    let slug = "";
+    test.beforeAll(async ({ admin }) => {
+      slug = `fl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const res = await admin.post("/api/admin/collections", { data: { slug, labels: { singular: "Note", plural: "Notes" }, admin: { hidden: true }, fields: everyKind(slug) } });
+      expect(res.status(), await res.text()).toBe(201);
+    });
+    for (const [i, field] of everyKind("x").entries()) {
+      test(`${field.label ?? field.type}`, async ({ page }) => {
+        await signIn(page, "admin");
+        await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+        const rows = page.getByRole("list", { name: "Fields in Notes" }).locator(":scope > li > .toggle");
+        await expect(rows).toHaveCount(everyKind(slug).length);
+        await rows.nth(i).click();
+        await expect(rows.nth(i)).toHaveAttribute("aria-expanded", "true");
+        await atTop(page);
+        await expectAccessible(page);
+      });
     }
   });
 
