@@ -6,8 +6,13 @@ type Obj = Record<string, unknown>;
 /** Where a field loaded from the server was: its data path with the old names, naming block
  * types and rich text upload nodes (`layout.hero.heading`, `body.@media.caption`). */
 export type Identity = { originPath: string };
-/** A field taken out of `list` at `index`, kept so it can be put back. */
-export type Removed = { field: Field; list: Field[]; index: number };
+/** A field taken out of `list` at `index`, between `prev` and `next`, kept so it can be put
+ * back. */
+export type Removed = { field: Field; list: Field[]; index: number; prev: Field | null; next: Field | null };
+
+/** What each reference in the schema was last bound to (`bindRefs`), by the object holding it
+ * and its key there: its text then and the field it named. */
+export type RefMemory = WeakMap<object, Map<string, { text: string; field: Field }>>;
 
 export type Draft = {
   /** The stored JSON, edited in place. */
@@ -22,6 +27,12 @@ export type Draft = {
   forget(f: Field): void;
   /** Old path to new name, for every loaded field whose name changed (D3). */
   renames(): Record<string, string>;
+  /** The fields and named tabs that are stored ones where they stand: moved to another data
+   * level, a field isn't, until it's moved back. */
+  kept(): Set<object>;
+  /** Each named field's and tab's data path in the stored names: a stored one's old path, a new
+   * one's under its parent's old path. What the server matches stored values by. */
+  oldPaths(): Map<object, string>;
   /** Writes `target[key]`, or removes it when `value` is `undefined` or equals `fallback`. Pass
    * `fallback` only where the server's compact form leaves a default out: a field's keys holding
    * `false` or `null`, and a field's `admin`. A field's, tab's or block's `admin` left empty goes
@@ -33,6 +44,8 @@ export type Draft = {
   remove(list: Field[], index: number): Removed;
   restore(r: Removed): void;
   removed: Removed[];
+  /** This draft's reference memory for renames; a rebase starts it afresh. */
+  readonly refMemory: RefMemory;
   /** Takes `entry` as the loaded schema: the new draft, baseline and version. */
   rebase(entry: SchemaEntry): void;
   /** Takes `entry` as the baseline and version, keeping this draft. A field whose old path
@@ -69,6 +82,15 @@ function walk(fields: Field[], prefix: string, visit: (f: Obj, path: string) => 
     const nodes = isObj(f.upload) && isObj(f.upload.collections) ? f.upload.collections : {};
     for (const [c, n] of Object.entries(nodes)) if (isObj(n) && Array.isArray(n.fields)) walk(n.fields as Field[], join(path, `@${c}`), visit);
   }
+}
+
+/** Each named field and tab under `fields` with its data path, as identities name them. */
+export function dataPaths(fields: Field[]): Map<object, string> {
+  // A fresh value each call, read once: nothing reacts to it changing.
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const out = new Map<object, string>();
+  walk(fields, "", (f, path) => out.set(f, path));
+  return out;
 }
 
 /** Calls `visit` with each field or tab whose identity still counts: it sits under the parent
@@ -165,6 +187,7 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
   setBaseline(entry ? structuredClone(entry.schema) : null);
   let version = $state(entry?.schemaVersion ?? 0);
   const removed: Removed[] = $state([]);
+  let refMemory: RefMemory = new WeakMap();
   const identify = () => walk(schema.fields, "", (f, path) => identities.set(f, { originPath: path }));
   identify();
 
@@ -199,6 +222,39 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
       });
       return out;
     },
+    kept() {
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- a fresh value each call
+      const out = new Set<object>();
+      walkOld(schema.fields, "", (f) => out.add(f));
+      return out;
+    },
+    oldPaths() {
+      const kept = this.kept();
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity -- a fresh value each call
+      const out = new Map<object, string>();
+      const at = (f: Obj, prefix: string) => {
+        const old = kept.has(f) ? (identities.get(f) as Identity).originPath : join(prefix, f.name as string);
+        out.set(f, old);
+        return old;
+      };
+      const go = (fields: Field[], prefix: string) => {
+        for (const f of fields) {
+          if (f.type === "tabs") {
+            for (const tab of f.tabs ?? []) go(tab.fields ?? [], tab.name ? at(tab, prefix) : prefix);
+            continue;
+          }
+          const old = f.name ? at(f, prefix) : prefix;
+          if (Array.isArray(f.fields)) go(f.fields, old);
+          if (f.type !== "blocks" && f.type !== "richText") continue;
+          for (const b of (Array.isArray(f.blocks) ? f.blocks : []) as Obj[])
+            if (typeof b.slug === "string" && Array.isArray(b.fields)) go(b.fields as Field[], join(old, b.slug));
+          const nodes = isObj(f.upload) && isObj(f.upload.collections) ? f.upload.collections : {};
+          for (const [c, n] of Object.entries(nodes)) if (isObj(n) && Array.isArray(n.fields)) go(n.fields as Field[], join(old, `@${c}`));
+        }
+      };
+      go(schema.fields, "");
+      return out;
+    },
     set(target, key, value, fallback) {
       const links = chain(schema, target);
       if (!links) throw new Error("set: the target isn't part of this draft");
@@ -213,23 +269,32 @@ export function createDraft(entry: SchemaEntry | null, fresh?: Schema): Draft {
     },
     duplicate: (f) => $state.snapshot(f) as Field,
     remove(list, index) {
-      const r = { field: list.splice(index, 1)[0], list, index };
+      const r = { field: list.splice(index, 1)[0], list, index, prev: list[index - 1] ?? null, next: list[index] ?? null };
       removed.push(r);
       return r;
     },
     restore(r) {
-      r.list.splice(Math.min(r.index, r.list.length), 0, r.field);
+      // Back before the field that followed it, else after the one before it, else by index:
+      // so removals undone in any order come back as they were.
+      const next = r.next ? r.list.indexOf(r.next) : -1;
+      const prev = r.prev ? r.list.indexOf(r.prev) : -1;
+      const at = next >= 0 ? next : prev >= 0 ? prev + 1 : r.prev === null && r.next !== null ? 0 : Math.min(r.index, r.list.length);
+      r.list.splice(at, 0, r.field);
       const i = removed.findIndex((x) => x.field === r.field);
       if (i >= 0) removed.splice(i, 1);
     },
     get removed() {
       return removed;
     },
+    get refMemory() {
+      return refMemory;
+    },
     rebase(e) {
       schema = structuredClone(e.schema);
       setBaseline(structuredClone(e.schema));
       version = e.schemaVersion;
       removed.length = 0;
+      refMemory = new WeakMap();
       identify();
     },
     adopt(e) {

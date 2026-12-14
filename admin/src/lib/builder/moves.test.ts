@@ -33,7 +33,7 @@ test("into and out of a collapsible is the same level", () => {
   expect(draft.renames()).toEqual({});
 });
 
-test("into a group is across levels and forgets the identity", () => {
+test("into a group is across levels, and back again is the same field", () => {
   const draft = fixture();
   const top = draft.schema.fields;
   const subtitle = top[1];
@@ -45,8 +45,61 @@ test("into a group is across levels and forgets the identity", () => {
   expect(draft.renames()).toEqual({ subtitle: "sub" });
   expect(moveField(draft, { list: top, index: 1 }, into!)).toEqual({ across: true });
   expect((meta.fields as Field[]).map((f) => f.name)).toEqual(["description", "sub"]);
-  expect(draft.identityOf(subtitle)).toBeUndefined();
+  // New there: no rename, so the server starts it empty.
   expect(draft.renames()).toEqual({});
+  // Moved back to its own level, it's the stored field again, rename and all (undoing a move).
+  const back = targets(draft.schema, subtitle).other.find((t) => t.label === "After Title");
+  expect(moveField(draft, { list: meta.fields as Field[], index: 1 }, back!)).toEqual({ across: true });
+  expect(top.map((f) => f.name)).toEqual(["title", "sub", undefined, "meta"]);
+  expect(draft.renames()).toEqual({ subtitle: "sub" });
+});
+
+test("a row and a tabs field are named in words", () => {
+  const draft = createDraft(
+    posts([
+      { name: "title", type: "text" },
+      { type: "row", fields: [{ name: "a", type: "text" }] },
+      { type: "tabs", tabs: [{ label: "Main", fields: [{ name: "b", type: "text" }] }] },
+    ]),
+  );
+  const labels = targets(draft.schema, draft.schema.fields[0]).same.map((t) => t.label);
+  expect(labels).toContain("Inside Side by side (row)");
+  expect(labels).toContain("After Side by side (row)");
+  expect(labels).toContain("After Tabs");
+  expect(labels).toContain("Inside Main");
+});
+
+test("each target says which container it's in", () => {
+  const draft = fixture();
+  const { same, other } = targets(draft.schema, draft.schema.fields[1]);
+  expect([...same, ...other].map((t) => t.in)).toEqual(["", "", "", "SEO", "SEO", "Meta", "Meta"]);
+});
+
+test("a place where the name is taken or the kind isn't allowed is no target", () => {
+  const draft = createDraft(
+    posts([
+      { name: "description", type: "text" },
+      { name: "slug", type: "slug", from: "description" },
+      { name: "comments", type: "join", collection: "comments", on: "post" },
+      { type: "row", fields: [{ name: "note", type: "text" }] },
+      { name: "meta", type: "group", fields: [{ name: "description", type: "text" }, { name: "note", type: "text" }] },
+      { name: "items", type: "array", fields: [{ name: "label", type: "text" }] },
+    ]),
+  );
+  const [description, slug, comments, row] = draft.schema.fields;
+  const meta = draft.schema.fields[4].fields as Field[];
+  const items = draft.schema.fields[5].fields as Field[];
+  // Same-level places can't clash, so they all stay.
+  expect(targets(draft.schema, description).same.length).toBeGreaterThan(0);
+  // meta already has a description; items doesn't.
+  expect(targets(draft.schema, description).other.some((t) => t.list === meta)).toBe(false);
+  expect(targets(draft.schema, description).other.some((t) => t.list === items)).toBe(true);
+  // A row brings its fields' names along: note is taken in meta.
+  expect(targets(draft.schema, row).other.some((t) => t.list === meta)).toBe(false);
+  // A slug lives at the top only; a join stays out of lists.
+  expect(targets(draft.schema, slug).other).toEqual([]);
+  expect(targets(draft.schema, comments).other.some((t) => t.list === items)).toBe(false);
+  expect(targets(draft.schema, comments).other.some((t) => t.list === meta)).toBe(true);
 });
 
 test("targets list same-level places first, others apart", () => {
@@ -135,4 +188,14 @@ test("stepUp at a container's top steps out; stepDown into an adjacent container
   // A move down in the same list lands after the next field, not two past it.
   expect(moveField(draft, { list: top, index: 0 }, stepDown(draft.schema, top, 0)!)).toEqual({ across: false });
   expect(top.map((f) => f.name ?? f.label)).toEqual(["subtitle", "title", "SEO", "meta"]);
+});
+
+test("a field defaulting to the signed-in user stays at the top", () => {
+  const draft = createDraft(
+    posts([
+      { name: "owner", type: "relationship", relationTo: "users", default: "$user.id" },
+      { name: "meta", type: "group", fields: [{ name: "note", type: "text" }] },
+    ]),
+  );
+  expect(targets(draft.schema, draft.schema.fields[0]).other).toEqual([]);
 });

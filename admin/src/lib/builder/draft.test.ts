@@ -364,3 +364,58 @@ test("compact drops what the server's compact form drops", () => {
     { type: "tabs", tabs: [{ label: "A", fields: [] }] },
   ]);
 });
+
+test("kept holds the fields that are the stored ones where they stand", () => {
+  const draft = createDraft(posts([
+    { name: "title", type: "text" },
+    { name: "seo", type: "group", fields: [{ name: "image", type: "text" }] },
+  ]),
+  );
+  const [title, seo] = draft.schema.fields;
+  const image = (seo.fields as Field[])[0];
+  draft.set(title, "name", "heading");
+  draft.schema.fields.push({ name: "added", type: "text" });
+  expect(draft.kept()).toEqual(new Set([title, seo, image]));
+  // Out of its group it's new; back in, it's kept again.
+  draft.schema.fields.push((seo.fields as Field[]).pop()!);
+  expect(draft.kept().has(image)).toBe(false);
+  (seo.fields as Field[]).push(draft.schema.fields.pop()!);
+  expect(draft.kept().has(image)).toBe(true);
+});
+
+test("undo puts fields back beside the neighbours they had, in either order", () => {
+  const names = (d: ReturnType<typeof createDraft>) => d.schema.fields.map((f) => f.name);
+  const four = () => createDraft(posts(["a", "b", "c", "d"].map((name) => ({ name, type: "text" }))));
+  // Undone in the order they were removed.
+  let draft = four();
+  const b = draft.remove(draft.schema.fields, 1);
+  const c = draft.remove(draft.schema.fields, 1);
+  draft.restore(b);
+  draft.restore(c);
+  expect(names(draft)).toEqual(["a", "b", "c", "d"]);
+  // And the other way round.
+  draft = four();
+  const b2 = draft.remove(draft.schema.fields, 1);
+  const c2 = draft.remove(draft.schema.fields, 1);
+  draft.restore(c2);
+  draft.restore(b2);
+  expect(names(draft)).toEqual(["a", "b", "c", "d"]);
+  // Its neighbours moved away, it goes back by index.
+  draft = four();
+  const b3 = draft.remove(draft.schema.fields, 1);
+  draft.remove(draft.schema.fields, 0);
+  draft.remove(draft.schema.fields, 0);
+  draft.restore(b3);
+  expect(names(draft)).toEqual(["d", "b"]);
+});
+
+test("each draft has its own reference memory, and a rebase starts it afresh", () => {
+  const e = posts([{ name: "title", type: "text" }]);
+  const draft = createDraft(e);
+  const before = draft.refMemory;
+  expect(createDraft(e).refMemory).not.toBe(before);
+  draft.refMemory.set(draft.schema, new Map());
+  draft.rebase(e);
+  expect(draft.refMemory).not.toBe(before);
+  expect(draft.refMemory.has(draft.schema)).toBe(false);
+});

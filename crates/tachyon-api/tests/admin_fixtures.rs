@@ -3,47 +3,10 @@
 
 mod common;
 
+use common::fixtures::suffix_slugs;
 use common::{admin_app, send};
 use serde_json::Value;
 use sqlx::PgPool;
-
-/// `v` with every slug in `slugs` that it names given `suffix`: in `blockRef`, in
-/// `relationTo`, and as a key of an upload field's `collections`.
-fn suffix_slugs(v: &mut Value, slugs: &[String], suffix: &str) {
-    let rename = |s: &mut String| {
-        if slugs.contains(s) {
-            s.push_str(suffix);
-        }
-    };
-    match v {
-        Value::Object(o) => {
-            if let Some(Value::Object(nodes)) = o.get_mut("collections") {
-                *nodes = std::mem::take(nodes)
-                    .into_iter()
-                    .map(|(mut k, v)| {
-                        rename(&mut k);
-                        (k, v)
-                    })
-                    .collect();
-            }
-            for (k, inner) in o.iter_mut() {
-                match (k.as_str(), inner) {
-                    ("blockRef" | "relationTo" | "collection", Value::String(s)) => rename(s),
-                    ("relationTo", Value::Array(a)) => a
-                        .iter_mut()
-                        .filter_map(|x| match x {
-                            Value::String(s) => Some(s),
-                            _ => None,
-                        })
-                        .for_each(rename),
-                    (_, inner) => suffix_slugs(inner, slugs, suffix),
-                }
-            }
-        }
-        Value::Array(a) => a.iter_mut().for_each(|x| suffix_slugs(x, slugs, suffix)),
-        _ => {}
-    }
-}
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn admin_condition_fixtures_are_accepted_schemas(pool: PgPool) {
@@ -90,4 +53,77 @@ fn admin_roundtrip_fixtures_are_in_the_servers_compact_form() {
             serde_json::from_value(f.clone()).unwrap();
         assert_eq!(schema.to_compact_json(), f, "{}", f["slug"]);
     }
+}
+
+/// Runs what a save runs on a fixture's `schema`, with its `others` in place: option types,
+/// parsing, unknown keys, shared blocks, the schema's own check, then the targets in other
+/// schemas. Answers the fixture, for its own assertions.
+fn server_takes(path: &str) -> Value {
+    use tachyon_core::schema::CollectionSchema;
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let inputs: Vec<&Value> = [&file["schema"]]
+        .into_iter()
+        .chain(file["others"].as_array().unwrap())
+        .collect();
+    let raw: Vec<CollectionSchema> = inputs
+        .iter()
+        .map(|v| {
+            CollectionSchema::check_option_types(v)
+                .unwrap_or_else(|e| panic!("{}: {e}", v["slug"]));
+            let schema: CollectionSchema = serde_json::from_value((*v).clone()).unwrap();
+            schema
+                .reject_unknown_options(v)
+                .unwrap_or_else(|e| panic!("{}: {e}", v["slug"]));
+            schema
+        })
+        .collect();
+    let world: Vec<CollectionSchema> = raw
+        .iter()
+        .map(|s| {
+            let expanded = s
+                .expand(|slug: &str| raw.iter().find(|r| r.slug == slug))
+                .unwrap_or_else(|e| panic!("{}: {e}", s.slug));
+            expanded
+                .check()
+                .unwrap_or_else(|e| panic!("{}: {e}", s.slug));
+            expanded
+        })
+        .collect();
+    // As the save's `check_virtuals` runs them on the saved schema, `world[0]`.
+    let lookup = |slug: &str| world.iter().find(|c| c.slug == slug);
+    world[0]
+        .check_virtual_targets(lookup)
+        .and_then(|()| world[0].check_join_targets(lookup))
+        .and_then(|()| world[0].check_link_targets(lookup))
+        .unwrap();
+    file
+}
+
+#[test]
+fn admin_add_field_fixture_is_a_schema_the_server_takes() {
+    // Add field writes each type as this fixture has it (AddField.svelte.test.ts).
+    let file = server_takes(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/builder/fixtures/add-field.json"
+    ));
+    // One field of every type the picker offers, after the title and author it starts
+    // from, then Flexible content from a shared block.
+    assert_eq!(
+        file["schema"]["fields"].as_array().unwrap().len(),
+        2 + 24 + 1
+    );
+}
+
+#[test]
+fn admin_settings_fixture_is_a_schema_the_server_takes() {
+    // The settings forms write each scalar kind's options as this fixture has them
+    // (options.svelte.test.ts), every one set away from its default.
+    let file = server_takes(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../admin/src/lib/builder/fixtures/settings.json"
+    ));
+    // And as the server stores them, so a draft holding them reads clean once saved.
+    let schema: tachyon_core::schema::CollectionSchema =
+        serde_json::from_value(file["schema"].clone()).unwrap();
+    assert_eq!(schema.to_compact_json(), file["schema"]);
 }
