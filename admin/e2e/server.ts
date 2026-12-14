@@ -25,7 +25,7 @@ export function freePort(): Promise<number> {
 
 const psql = (sql: string) => execFileSync("psql", [POSTGRES, "-q", "-v", "ON_ERROR_STOP=1", "-c", sql], { stdio: "pipe" });
 
-export type Server = { url: string; db: string; stop: () => Promise<void> };
+export type Server = { url: string; db: string; uploads: string; stop: () => Promise<void> };
 
 /** Makes a fresh database, migrates it, and serves it on `port` (a free one by default).
  * Every request comes from 127.0.0.1, so the per-client lockout is 1000 wrong passwords
@@ -86,5 +86,5 @@ export async function startServer(
     await stop();
     throw e;
   }
-  return { url, db, stop };
+  return { url, db, uploads: join(dir, "uploads"), stop };
 }

@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { canonicalJson } from "#lib/form/canonical.ts";
-import type { SchemaEntry } from "#lib/session.svelte.ts";
+import type { Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import type { Preview } from "./changes.ts";
 import { createDraft } from "./draft.svelte.ts";
-import { Changed, confirmSave, review, theirChanges } from "./save.ts";
+import { ApiError } from "#lib/api/errors.ts";
+import { checkSchema } from "./checks.ts";
+import { refusalLines } from "./review.ts";
+import { Changed, confirmSave, createFlow, freshSchema, review, slugOf, slugProblem, storedAsSent, theirChanges } from "./save.ts";
 
 vi.mock("#lib/session.svelte.ts", async (load) => ({
   ...(await load<object>()),
@@ -236,4 +239,228 @@ test("a lost answer follows only a change job, not another kind", async () => {
   on(GET, json(200, { ...posts(4), pendingJob: { id: "j1", kind: "schema_preview", state: "running", runAt: "2026-12-08T10:42:00Z" } }));
   await expect(confirmSave(draft, "posts", preview())).rejects.toMatchObject({ status: 0 });
   expect(calls("GET /api/admin/jobs/j1")).toHaveLength(0);
+});
+
+test("the slug is derived from the plural name and checked as typed", () => {
+  expect(slugOf("Products")).toBe("products");
+  expect(slugOf("Site settings")).toBe("site_settings");
+  expect(slugOf(" 3D Café-Prints! ")).toBe("d_caf_prints");
+  expect(slugOf("x".repeat(80))).toHaveLength(64);
+  expect(slugProblem("products", world)).toBeUndefined();
+  expect(slugProblem(slugOf("Blocks"), world)).toBe("The server keeps this slug for itself, so pick another");
+  expect(slugProblem("Products", world)).toMatch(/^Start the slug with a lowercase letter/);
+  expect(slugProblem("", world)).toMatch(/^Start the slug with a lowercase letter/);
+  expect(slugProblem("posts", world)).toBe("There's already a content type called posts.");
+});
+
+test("a new collection starts with a required Title used as the title", () => {
+  const s = freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" });
+  expect(s).toEqual({
+    slug: "products",
+    // As the server writes it back, so a lost answer's check compares like with like.
+    kind: "collection",
+    labels: { singular: "Product", plural: "Products" },
+    admin: { useAsTitle: "title" },
+    fields: [{ name: "title", type: "text", label: "Title", required: true }],
+  });
+  // R15: it can be removed, and the draft is still a valid schema.
+  const d = createDraft(null, s);
+  d.schema.fields.splice(0, 1);
+  d.schema.admin = undefined;
+  expect(d.compact()).toMatchObject({ slug: "products", fields: [] });
+  expect(freshSchema("global", { plural: "Site settings", singular: "Site settings", slug: "site_settings" })).toEqual({
+    slug: "site_settings",
+    kind: "global",
+    labels: { singular: "Site settings", plural: "Site settings" },
+    fields: [],
+  });
+  expect(freshSchema("block", { plural: "Calls to action", singular: "Call to action", slug: "cta" })).toMatchObject({ kind: "block", fields: [] });
+});
+
+test("review on a new draft makes no request and says what it creates", async () => {
+  const d = createDraft(null, freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" }));
+  d.schema.fields.push({ name: "price", type: "number", label: "Price" }, { name: "photo", type: "upload", relationTo: "media", label: "Photo" } as never, {
+    name: "category",
+    type: "select",
+    label: "Category",
+    options: ["a"],
+  } as never);
+  expect(await review(d, "products", { world: [...world, { ...posts(), schema: { slug: "media", upload: {}, fields: [] } } as SchemaEntry] })).toEqual({
+    creates: "Creates Products with 4 fields.",
+  });
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test("creating sends the bare schema, follows a queued create, and makes the answer the baseline", async () => {
+  const s = freshSchema("block", { plural: "Calls", singular: "Call", slug: "cta" });
+  const stored: SchemaEntry = { id: "c9", schemaVersion: 1, schema: s, builtin: false, dataOnly: [] };
+  on("POST /api/admin/collections", json(201, stored));
+  const d = createDraft(null, s);
+  expect(await createFlow(d)).toEqual(stored);
+  expect(calls("POST /api/admin/collections")[0].body).toEqual(s);
+  expect(d.baseline).toEqual(s);
+  expect(d.dirty).toBe(false);
+  expect(loadSession).toHaveBeenCalled();
+  expect(announceSchemas).toHaveBeenCalled();
+  const job = { id: "j1", kind: "schema_create", state: "queued" };
+  on("POST /api/admin/collections", json(202, { job }));
+  on("GET /api/admin/jobs/j1", json(200, { ...job, state: "done", result: stored }));
+  const onJob = vi.fn();
+  vi.useFakeTimers();
+  const p = createFlow(createDraft(null, s), { onJob });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await p).toEqual(stored);
+  expect(onJob).toHaveBeenCalled();
+  vi.useRealTimers();
+});
+
+test("a taken slug says so", async () => {
+  const s = freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" });
+  on("POST /api/admin/collections", json(409, { title: "Conflict", status: 409, detail: "collection `products` already exists", code: "taken" }));
+  const d = createDraft(null, s);
+  const e = await createFlow(d).catch((x: unknown) => x);
+  expect(e).toBeInstanceOf(ApiError);
+  expect(d.baseline).toBeNull();
+  expect(loadSession).not.toHaveBeenCalled();
+  expect(refusalLines(e as ApiError, { draft: s, baseline: s, titles: new Map() })).toEqual([
+    { mark: "invalid", text: "There's already a content type called products." },
+  ]);
+});
+
+test("a lost answer to a create is checked against the server", async () => {
+  const s = freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" });
+  const stored: SchemaEntry = { id: "c9", schemaVersion: 1, schema: structuredClone(s), builtin: false, dataOnly: [] };
+  const lost = () => Promise.reject(new TypeError("Failed to fetch"));
+  // It landed: as a 201.
+  on("POST /api/admin/collections", lost);
+  on("GET /api/admin/collections/products", json(200, stored));
+  const d = createDraft(null, s);
+  expect(await createFlow(d)).toEqual(stored);
+  expect(d.dirty).toBe(false);
+  expect(loadSession).toHaveBeenCalledTimes(1);
+  // It didn't, or something else holds the slug: the network error, and the draft stays.
+  for (const answer of [json(404, { title: "Not Found", status: 404 }), json(200, { ...stored, schema: { ...s, labels: { singular: "Item", plural: "Items" } } })]) {
+    on("POST /api/admin/collections", lost);
+    on("GET /api/admin/collections/products", answer);
+    const other = createDraft(null, s);
+    const e = await createFlow(other).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(ApiError);
+    expect((e as ApiError).status).toBe(0);
+    expect(other.baseline).toBeNull();
+  }
+  expect(loadSession).toHaveBeenCalledTimes(1);
+});
+
+test("a queued create that finds the slug taken says so", async () => {
+  vi.useFakeTimers();
+  const s = freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" });
+  const job = { id: "j2", kind: "schema_create", state: "queued" };
+  on("POST /api/admin/collections", json(202, { job }));
+  // A failed job's result is `{status, problem}` (collections.rs `failed`); the problem keeps its code.
+  const problem = { type: "about:blank", title: "Conflict", status: 409, detail: "collection `products` already exists", code: "taken" };
+  on("GET /api/admin/jobs/j2", json(200, { ...job, state: "failed", result: { status: 409, problem } }));
+  const d = createDraft(null, s);
+  const p = createFlow(d).catch((x: unknown) => x);
+  await vi.advanceTimersByTimeAsync(1000);
+  const e = await p;
+  vi.useRealTimers();
+  expect(e).toBeInstanceOf(ApiError);
+  expect(refusalLines(e as ApiError, { draft: s, baseline: s, titles: new Map() })).toEqual([
+    { mark: "invalid", text: "There's already a content type called products." },
+  ]);
+  expect(d.baseline).toBeNull();
+});
+
+/** An upload collection's schema as the server stores it: every upload option filled in. */
+const withDefaults = (schema: Schema): Schema => ({
+  ...schema,
+  upload: { ...(schema.upload as object), crop: true, focalPoint: true, pasteURL: true, filesRequiredOnCreate: true, imageSizes: [{ name: "thumb", width: 300, fit: "cover" }] },
+});
+const uploads = (mimeTypes: string[]): Schema => ({
+  slug: "shots",
+  kind: "collection",
+  labels: { singular: "Shot", plural: "Shots" },
+  upload: { mimeTypes, imageSizes: [{ name: "thumb", width: 300 }] },
+  fields: [{ name: "alt", type: "text", label: "Alt" }],
+});
+
+test("a lost create of a type the server fills defaults into is still recognised", async () => {
+  const lost = () => Promise.reject(new TypeError("Failed to fetch"));
+  const sent = uploads(["image/*"]);
+  const stored: SchemaEntry = { id: "s1", schemaVersion: 1, schema: withDefaults(sent), builtin: false, dataOnly: [] };
+  on("POST /api/admin/collections", lost);
+  on("GET /api/admin/collections/shots", json(200, stored));
+  const d = createDraft(null, sent);
+  expect(await createFlow(d)).toEqual(stored);
+  expect(d.baseline).toEqual(stored.schema);
+  // A value sent that's stored otherwise isn't this create. (Its version says nothing: a new
+  // row starts above any version a deleted one under the slug held.)
+  for (const other of [{ ...stored, schemaVersion: 7, schema: withDefaults(uploads(["application/pdf"])) }]) {
+    on("POST /api/admin/collections", lost);
+    on("GET /api/admin/collections/shots", json(200, other));
+    const again = createDraft(null, sent);
+    await expect(createFlow(again)).rejects.toMatchObject({ status: 0 });
+    expect(again.baseline).toBeNull();
+  }
+});
+
+test("a lost save of an upload collection is recognised with the server's defaults", async () => {
+  const entry: SchemaEntry = { id: "s1", schemaVersion: 4, schema: withDefaults(uploads(["image/*"])), builtin: false, dataOnly: [] };
+  const draft = createDraft(entry);
+  draft.schema.fields[0].label = "Alt text";
+  // The server answers with its defaults again, and here a size it fills in too.
+  const landed = { ...entry, schemaVersion: 5, schema: { ...draft.compact(), upload: { ...(draft.compact().upload as object), withoutEnlargement: true } } };
+  on("PUT /api/admin/collections/shots", () => Promise.reject(new TypeError("Failed to fetch")));
+  on("GET /api/admin/collections/shots", json(200, landed));
+  expect(await confirmSave(draft, "shots", preview())).toEqual(landed);
+  // A stored value that differs from what was sent isn't this save.
+  const other = createDraft(entry);
+  other.schema.fields[0].label = "Alt text";
+  on("PUT /api/admin/collections/shots", () => Promise.reject(new TypeError("Failed to fetch")));
+  on("GET /api/admin/collections/shots", json(200, { ...landed, schema: { ...landed.schema, fields: [{ name: "alt", type: "text", label: "Caption" }] } }));
+  await expect(confirmSave(other, "shots", preview())).rejects.toMatchObject({ status: 0 });
+});
+
+test("a queued create keeps following its job through polls that get no answer", async () => {
+  vi.useFakeTimers();
+  const s = freshSchema("block", { plural: "Calls", singular: "Call", slug: "cta" });
+  const stored: SchemaEntry = { id: "c9", schemaVersion: 1, schema: s, builtin: false, dataOnly: [] };
+  const job = { id: "j3", kind: "schema_create", state: "running" };
+  on("POST /api/admin/collections", json(202, { job }));
+  const drop = () => Promise.reject(new TypeError("Failed to fetch"));
+  on("GET /api/admin/jobs/j3", drop, drop, json(200, { ...job, state: "done", result: stored }));
+  const p = createFlow(createDraft(null, s));
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(await p).toEqual(stored);
+  // Never asked for the type itself: the job says how the create ended.
+  expect(calls("GET /api/admin/collections/cta")).toEqual([]);
+  vi.useRealTimers();
+});
+
+test("removing the starting Title leaves the title setting to be picked again", () => {
+  const s = freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" });
+  const d = createDraft(null, s);
+  expect(checkSchema(d.schema, world)).toEqual([]);
+  d.schema.fields.splice(0, 1);
+  expect(checkSchema(d.schema, world).map((e) => [e.path, e.message])).toEqual([["admin.useAsTitle", "Pick a top-level field holding one short value as the title"]]);
+});
+
+test("a stored schema holds what was sent only value for value", () => {
+  // Defaults beside what was sent are the server's; anything sent must be there as sent.
+  expect(storedAsSent({ a: 1, list: [{ b: 2 }] }, { a: 1, z: 0, list: [{ b: 2, fit: "cover" }] })).toBe(true);
+  // A `true` or `{}` sent isn't any object stored: a stricter rule there is another schema.
+  expect(storedAsSent({ access: { read: true } }, { access: { read: { status: { equals: "published" } } } })).toBe(false);
+  // An empty object sent holds nothing to compare, so defaults may fill it.
+  expect(storedAsSent({ admin: {} }, { admin: { hidden: false } })).toBe(true);
+  expect(storedAsSent({ defaultValue: true }, { defaultValue: { x: 1 } })).toBe(false);
+});
+
+test("a lost create whose stored type has a field more isn't this create", async () => {
+  const s = freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" });
+  const more = { ...s, fields: [...s.fields, { name: "price", type: "number" }] };
+  on("POST /api/admin/collections", () => Promise.reject(new TypeError("Failed to fetch")));
+  on("GET /api/admin/collections/products", json(200, { id: "c9", schemaVersion: 1, schema: more, builtin: false, dataOnly: [] }));
+  const d = createDraft(null, s);
+  await expect(createFlow(d)).rejects.toMatchObject({ status: 0 });
+  expect(d.baseline).toBeNull();
 });

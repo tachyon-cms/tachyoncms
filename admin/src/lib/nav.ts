@@ -27,8 +27,8 @@ export const typesHref = (): ResolvedPathname => resolve("content-types/");
 
 /** The create screen for a new content type of `kind` (D15). Like `builderHref`, a path with
  * a query string: compare it with `pathname + search`, never with a pathname alone. */
-export const newTypeHref = (kind: "collection" | "global" | "block"): ResolvedPathname =>
-  resolve(`content-types/new/?kind=${kind}`);
+export const newTypeHref = (kind: "collection" | "global" | "block", tab?: "fields" | "settings" | "view"): ResolvedPathname =>
+  resolve(`content-types/new/?kind=${kind}${tab ? `&tab=${tab}` : ""}`);
 
 /** An existing content type's builder (D5), under `edit/` so a type called `new` can't
  * shadow the create screen. `field` is a data path in the draft (`seo.metaTitle`). */

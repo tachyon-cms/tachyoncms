@@ -32,7 +32,7 @@ export function paths(fields: Field[], prefix = ""): [string, Field][] {
 
 /** As `paths`, and into repeaters' rows and blocks' (by the blocks field's name, no block slug,
  * as the server's `fields_at` reads them), shared blocks found in `world`. */
-function everyPath(fields: Field[], world: SchemaEntry[], prefix = ""): [string, Field][] {
+export function everyPath(fields: Field[], world: SchemaEntry[], prefix = ""): [string, Field][] {
   return paths(fields, prefix).flatMap((here): [string, Field][] => {
     const [p, f] = here;
     if (f.type === "array") return [here, ...everyPath(f.fields ?? [], world, `${p}.`)];

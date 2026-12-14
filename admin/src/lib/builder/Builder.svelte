@@ -4,13 +4,12 @@
   import { beforeNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
   import { request } from "#lib/api/client.ts";
-  import { canonicalJson } from "#lib/form/canonical.ts";
   import { ApiError } from "#lib/api/errors.ts";
   import { follow } from "#lib/api/jobs.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { builderHref, typesHref } from "#lib/nav.ts";
+  import { builderHref, newTypeHref, typesHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
-  import { errorText, type Field, type Problem, type SchemaEntry } from "#lib/session.svelte.ts";
+  import { errorText, type Field, type Problem, type Schema, type SchemaEntry } from "#lib/session.svelte.ts";
   import Banner from "#lib/ui/Banner.svelte";
   import ErrorSummary from "#lib/ui/ErrorSummary.svelte";
   import { checkSchema } from "./checks.ts";
@@ -31,6 +30,14 @@
   const draft = $derived(loaded?.draft);
   let failed = $state<Problem | null>(null);
   let missing = $state(false);
+  // A new type's names form, off the builder's own code, and the list it checks the slug against.
+  let NewType = $state<typeof import("./NewType.svelte").default>();
+  let others = $state<SchemaEntry[]>();
+  $effect(() => {
+    if (!slug && !NewType) void import("./NewType.svelte").then((m) => (NewType = m.default));
+  });
+  /** A tab of this page: the stored type's builder, or the create route until it's saved. */
+  const here = (tab: "fields" | "settings" | "view") => (slug ? builderHref(slug, { tab }) : newTypeHref(kind, tab));
 
   const tab = $derived.by(() => {
     const asked = page.url.searchParams.get("tab");
@@ -212,9 +219,9 @@
 
   // The Editor view tab is only for widths that have it; at others, the list shows.
   $effect(() => {
-    if (tab !== "view" || !slug || !window.matchMedia) return;
+    if (tab !== "view" || !window.matchMedia) return;
     const mid = window.matchMedia("(960px <= width < 1100px)");
-    const leave = () => !mid.matches && void goto(builderHref(slug, { tab: "fields" }), { replace: true, reset: false });
+    const leave = () => !mid.matches && void goto(here("fields"), { replace: true, reset: false });
     leave();
     mid.addEventListener("change", leave);
     return () => mid.removeEventListener("change", leave);
@@ -225,7 +232,7 @@
   async function pick(f: Field) {
     selected = f;
     // Focus stays put through the move, rather than resetting to the page, till the row takes it.
-    if (tab !== "fields" && slug) await goto(builderHref(slug, { tab: "fields" }), { reset: false });
+    if (tab !== "fields") await goto(here("fields"), { reset: false });
     void focus(f, "toggle");
   }
 
@@ -234,7 +241,7 @@
   async function reveal(target: string) {
     if (target.startsWith("setting-")) {
       focusing = target.slice("setting-".length);
-      if (tab !== "settings" && slug) await goto(builderHref(slug, { tab: "settings" }), { reset: false });
+      if (tab !== "settings") await goto(here("settings"), { reset: false });
       return;
     }
     const f = byKey.get(Number(target.replace("row-", "")));
@@ -242,10 +249,16 @@
   }
 
   // Leaving with changes asks first (D3), as an entry's editor does.
-  // A new type's draft has nothing stored to differ from, so it counts as changed only once it
-  // differs from how it started.
-  let fresh = "";
-  const changed = () => !!draft && (slug ? draft.dirty : canonicalJson(draft.compact()) !== fresh);
+  // A new type's draft is unsaved work from its names on: nothing of it is stored yet.
+  const changed = () => !!draft && draft.dirty;
+  /** The stored entry the draft now stands on (saved, created, or theirs from a stale review
+   * or delete): the builder's copy and world follow it. */
+  function takeEntry(entry: SchemaEntry) {
+    // Created: its own builder from now on, which loads it afresh.
+    if (!slug) return void goto(builderHref(entry.schema.slug));
+    if (loaded) loaded = { ...loaded, entry, world: loaded.world.map((e) => (e.schema.slug === slug ? entry : e)) };
+  }
+
   beforeNavigate((nav) => {
     if (!changed() || saving) return;
     // The Fields and Settings tabs are one page.
@@ -269,11 +282,11 @@
       request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections", { signal }),
     ]).then(
       ([entry, list]) => {
-        const made = entry ? createDraft(entry) : createDraft(null, { slug: "", kind, fields: [] });
-        fresh = canonicalJson(made.compact());
-        loaded = { draft: made, world: list.docs, entry };
+        // A new type waits for its names (D15); nothing of it is fetched, as nothing is stored.
+        if (!entry) return void (others = list.docs);
+        loaded = { draft: createDraft(entry), world: list.docs, entry };
         // A change running on it (D12): read-only until it ends, then loaded afresh.
-        pending = entry?.pendingJob;
+        pending = entry.pendingJob;
         if (pending)
           void follow(pending.id, { signal })
             .catch(() => {})
@@ -287,6 +300,13 @@
     );
     return () => stop.abort();
   });
+
+  /** The names form's answer: the builder opens on it, on this page, with nothing sent. */
+  async function start(schema: Schema) {
+    loaded = { draft: createDraft(null, schema), world: others ?? [], entry: null };
+    await tick();
+    heading?.focus();
+  }
 </script>
 
 <!-- A click outside every More menu closes the open one, as the Add new menu does. -->
@@ -299,17 +319,18 @@
   {:else if failed}
     <h1>{t("nav.contentTypes")}</h1>
     <Banner text={failed.text} requestId={failed.requestId} />
-  {:else if !slug}
+  {:else if !slug && !draft}
     <h1>{t("dashboard.addNew")}</h1>
+    {#if NewType && others}<NewType {kind} world={others} onstart={start} />{/if}
   {:else}
     <h1 tabindex="-1" bind:this={heading}>{draft ? t("builder.title", { name }) : t("nav.contentTypes")}</h1>
     {#if draft}
       <div class="bar">
         <nav aria-label={t("types.editFields")}>
-          <a href={builderHref(slug, { tab: "fields" })} aria-current={tab === "fields" ? "page" : undefined}>{t("builder.tab.fields")}</a>
-          <a href={builderHref(slug, { tab: "settings" })} aria-current={tab === "settings" ? "page" : undefined}>{t("builder.tab.settings")}</a>
+          <a href={here("fields")} aria-current={tab === "fields" ? "page" : undefined}>{t("builder.tab.fields")}</a>
+          <a href={here("settings")} aria-current={tab === "settings" ? "page" : undefined}>{t("builder.tab.settings")}</a>
           <!-- Only between 960 and 1100 px: wider, the view sits beside the list; narrower, under it. -->
-          <a class="mid" href={builderHref(slug, { tab: "view" })} aria-current={tab === "view" ? "page" : undefined}>{t("builder.tab.view")}</a>
+          <a class="mid" href={here("view")} aria-current={tab === "view" ? "page" : undefined}>{t("builder.tab.view")}</a>
         </nav>
         <button
           type="button"
@@ -337,7 +358,7 @@
         <ReviewDialog
           bind:this={reviewer}
           {draft}
-          {slug}
+          slug={slug ?? draft.schema.slug}
           world={loaded.world}
           {name}
           onclose={async () => {
@@ -351,7 +372,7 @@
             refused = errors.map((e) => ({ ...e, field: fieldAt(e.path) }));
             const first = shown.find((e) => e.rule === "server" && e.field)?.field;
             if (first) selected = first;
-            if (tab !== "fields") await goto(builderHref(slug, { tab: "fields" }), { reset: false });
+            if (tab !== "fields") await goto(here("fields"), { reset: false });
             await tick();
             summaryEl?.focus();
           }}
@@ -360,9 +381,7 @@
             running = on;
             saving = on && !!sends;
           }}
-          onentry={(entry) => {
-            if (loaded) loaded = { ...loaded, entry, world: loaded.world.map((e) => (e.schema.slug === slug ? entry : e)) };
-          }}
+          onentry={takeEntry}
         />
       {/if}
       <section
@@ -382,7 +401,7 @@
           {#if tab === "settings"}
             {@render errorSummary()}
             <fieldset class="lock" disabled={locked}>
-              {#if SettingsTab}<SettingsTab {draft} world={loaded.world} focusOn={focusing} onfocused={() => (focusing = null)} />{/if}
+              {#if SettingsTab}<SettingsTab {draft} world={loaded.world} onentry={takeEntry} focusOn={focusing} onfocused={() => (focusing = null)} />{/if}
             </fieldset>
           {:else}
             <div class="list">

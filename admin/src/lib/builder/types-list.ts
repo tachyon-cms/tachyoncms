@@ -1,7 +1,7 @@
 import { t } from "#lib/i18n/t.ts";
 import { FOLDERS } from "#lib/list/folders.ts";
 import { globalHref, listHref, navItems } from "#lib/nav.ts";
-import { labelOf } from "#lib/schema/labels.ts";
+import { fieldLabel, labelOf } from "#lib/schema/labels.ts";
 import type { Access, Field, SchemaEntry } from "#lib/session.svelte.ts";
 
 /** One row of the Content types screen (D4). `items` is `null` where there's nothing to count
@@ -16,6 +16,33 @@ function names(fields: Field[], slug: string): boolean {
       names(f.fields ?? [], slug) ||
       (f.tabs ?? []).some((tab) => names(tab.fields ?? [], slug)),
   );
+}
+
+/** Each blocks or rich text field under `fields` offering `slug`, with its data path. */
+function places(fields: Field[], slug: string, prefix = ""): [string, Field][] {
+  return fields.flatMap((f): [string, Field][] => {
+    const path = f.name ? `${prefix}${f.name}` : prefix.replace(/\.$/, "");
+    const at = f.name ? `${path}.` : prefix;
+    const blocks = (Array.isArray(f.blocks) ? f.blocks : []) as { blockRef?: string; fields?: Field[] }[];
+    return [
+      ...(blocks.some((b) => b.blockRef === slug) ? [[path, f] as [string, Field]] : []),
+      ...places(f.fields ?? [], slug, at),
+      ...(f.tabs ?? []).flatMap((tab) => places(tab.fields ?? [], slug, tab.name ? `${prefix}${tab.name}.` : prefix)),
+      ...blocks.flatMap((b) => places(b.fields ?? [], slug, at)),
+    ];
+  });
+}
+
+/** Where the shared block `slug` is used, once per place: the type's slug and name, the field. */
+export function blockUses(world: SchemaEntry[], slug: string): { key: string; slug: string; name: string; field: string }[] {
+  return world
+    .filter((e) => e.schema.slug !== slug)
+    .flatMap((e) => {
+      const type = labelOf(e.schema);
+      const name = e.schema.kind === "global" || e.schema.kind === "block" ? type.singular : type.plural;
+      return places(e.schema.fields, slug).map(([path, f]) => ({ key: `${e.schema.slug}:${path}`, slug: e.schema.slug, name, field: fieldLabel(f) }));
+    })
+    .filter((u, i, all) => all.findIndex((x) => x.key === u.key) === i);
 }
 
 /** The rows: collections and globals in the sidebar's order (R21), then those it leaves out

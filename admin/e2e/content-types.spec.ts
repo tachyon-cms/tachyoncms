@@ -94,7 +94,11 @@ test.describe("content types", { tag: "@cross" }, () => {
 
       await signIn(page, { email: ADMIN.email }, own.base);
       await page.getByRole("link", { name: "Create a content type" }).click();
-      await expect(page).toHaveURL(/\/admin\/content-types\/$/);
+      await expect(page).toHaveURL(/\/admin\/content-types\/new\/\?kind=collection$/);
+      await expect(page.getByRole("heading", { name: "Add new", level: 1 })).toBeVisible();
+      await expect(page.getByRole("textbox", { name: "Plural name" })).toBeVisible();
+      await expectAccessible(page);
+      await page.goto(`${own.base}/admin/content-types/`);
       await expect(typeRow(page, "Users")).toContainText("Built in");
       await expect(types(page).getByRole("row")).toHaveCount(2);
       await expectAccessible(page);

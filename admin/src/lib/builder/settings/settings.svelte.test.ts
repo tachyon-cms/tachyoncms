@@ -15,7 +15,7 @@ const entryOf = (schema: Schema): SchemaEntry => ({ id: schema.slug, schemaVersi
 function open(schema: Schema, world: Schema[] = []): Draft {
   const entries = [schema, ...world.filter((w) => w.slug !== schema.slug)].map(entryOf);
   const draft = createDraft(entries[0]);
-  render(SettingsTab, { draft, world: entries });
+  render(SettingsTab, { onentry: vi.fn(), draft, world: entries });
   return draft;
 }
 const posts = (more: Partial<Schema> = {}): Schema => ({ slug: "posts", kind: "collection", fields: settings.schema.fields as Field[], ...more });
@@ -200,7 +200,7 @@ test("users shows only Names read-only, List screen and Fields", () => {
 
 test("a global has no permalink, link or folder settings, nor a list's columns", () => {
   open({ slug: "site", kind: "global", labels: { singular: "Site", plural: "Site" }, fields: [{ name: "name", type: "text" }] });
-  expect(screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent)).toEqual(["Names", "Editing", "List screen", "Access", "Preview"]);
+  expect(screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent)).toEqual(["Names", "Editing", "List screen", "Access", "Preview", "Danger zone"]);
   expect(screen.queryByRole("group", { name: "Columns" })).toBeNull();
   expect(screen.queryByRole("combobox", { name: "Title field" })).toBeNull();
   expect(screen.getByRole("textbox", { name: "Sidebar heading" })).toBeTruthy();
@@ -228,11 +228,29 @@ test("a shared block shows where it's used", () => {
   };
   const postsUsing: Schema = { slug: "posts", labels: { singular: "Post", plural: "Posts" }, fields: [{ name: "content", type: "richText", label: "Content", blocks: [{ blockRef: "cta" }] }] };
   open(cta, [pages, postsUsing, { slug: "notes", fields: [] }]);
-  expect(screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent)).toEqual(["Names"]);
-  const links = screen.getAllByRole("link");
+  expect(screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent)).toEqual(["Names", "Danger zone"]);
+  const links = within(screen.getByRole("group", { name: "Names" })).getAllByRole("link");
   expect(links.map((a) => a.textContent)).toEqual(["Pages › Layout", "Pages › Aside", "Pages › Extra", "Posts › Content"]);
   expect(links[0].getAttribute("href")).toBe("/admin/content-types/edit/pages/?tab=fields");
   expect(screen.getByText("Used in:")).toBeTruthy();
+  // In use, it can't be deleted: the Danger zone says where to take it out instead.
+  const danger = screen.getByRole("group", { name: "Danger zone" });
+  expect(danger.querySelector("p")?.textContent?.trim()).toBe("Used in Pages › Layout, Pages › Aside, Pages › Extra, Posts › Content. Remove it there first.");
+  expect(within(danger).queryByRole("button")).toBeNull();
+});
+
+test("an unused shared block offers its delete; users, folders and a new type don't", () => {
+  open({ slug: "cta", kind: "block", labels: { singular: "Call to action", plural: "Calls to action" }, fields: [] });
+  expect(within(screen.getByRole("group", { name: "Danger zone" })).getByRole("button", { name: "Delete this block" })).toBeTruthy();
+  cleanup();
+  open(users);
+  expect(screen.queryByRole("group", { name: "Danger zone" })).toBeNull();
+  cleanup();
+  open({ slug: "folders", labels: { singular: "Folder", plural: "Folders" }, fields: [] });
+  expect(screen.queryByRole("group", { name: "Danger zone" })).toBeNull();
+  cleanup();
+  render(SettingsTab, { onentry: vi.fn(), draft: createDraft(null, posts()), world: [] });
+  expect(screen.queryByRole("group", { name: "Danger zone" })).toBeNull();
 });
 
 test("access and preview URLs ride along untouched", async () => {
@@ -381,7 +399,7 @@ test("a check's path focuses its control, or the nearest one above it", async ()
   const done = vi.fn();
   const entries = [posts()].map(entryOf);
   const draft = createDraft(entries[0]);
-  const view = render(SettingsTab, { draft, world: entries, focusOn: "url", onfocused: done });
+  const view = render(SettingsTab, { onentry: vi.fn(), draft, world: entries, focusOn: "url", onfocused: done });
   await vi.waitFor(() => expect(document.activeElement).toBe(text("Permalink")));
   expect(done).toHaveBeenCalled();
   await view.rerender({ focusOn: "admin.defaultColumns.1" });
@@ -404,7 +422,7 @@ test("a refused selection stays editable, and a tick writes a clean one", async 
 
 test("a path with no control of its own focuses its section", async () => {
   const entries = [posts({ admin: { livePreview: { url: "/live/{slug}" } } })].map(entryOf);
-  render(SettingsTab, { draft: createDraft(entries[0]), world: entries, focusOn: "admin.livePreview.url" });
+  render(SettingsTab, { onentry: vi.fn(), draft: createDraft(entries[0]), world: entries, focusOn: "admin.livePreview.url" });
   await vi.waitFor(() => expect(document.activeElement?.id).toBe("setting-section-preview"));
 });
 
@@ -418,4 +436,36 @@ test("an emptied Keep the last N or autosave gets its stored value back on blur"
   await fireEvent.input(seconds, { target: { value: "" } });
   await fireEvent.blur(seconds);
   expect(seconds.value).toBe("3");
+});
+
+test("a type not saved yet has its slug editable, checked as typed", async () => {
+  const entries = [entryOf(posts())];
+  const draft = createDraft(null, { slug: "products", kind: "collection", labels: { singular: "Product", plural: "Products" }, fields: [] });
+  render(SettingsTab, { onentry: vi.fn(), draft, world: entries });
+  expect(screen.queryByText(/\(fixed\)$/)).toBeNull();
+  await type("Slug", "posts");
+  expect(draft.schema.slug).toBe("posts");
+  expect(screen.getByText("There's already a content type called posts.")).toBeTruthy();
+  expect(text("Slug").getAttribute("aria-invalid")).toBe("true");
+  await type("Slug", "goods");
+  expect(draft.schema.slug).toBe("goods");
+  expect(screen.queryByText(/already a content type/)).toBeNull();
+});
+
+test("the Danger zone deletes the stored type, whatever the draft's unsaved names", async () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+  vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+  try {
+    const draft = open(posts({ labels: { singular: "Post", plural: "Posts" } }));
+    draft.set(draft.schema, "labels", { singular: "Story", plural: "Stories" });
+    await fireEvent.click(await screen.findByRole("button", { name: "Delete Posts…" }));
+    expect(await screen.findByRole("heading", { name: "Delete Posts?" })).toBeTruthy();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

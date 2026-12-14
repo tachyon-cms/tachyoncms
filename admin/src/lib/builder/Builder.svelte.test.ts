@@ -6,12 +6,13 @@ import type { SchemaEntry } from "#lib/session.svelte.ts";
 import Builder from "./Builder.svelte";
 
 vi.mock("#lib/api/client.ts", async (load) => ({ ...(await load<object>()), request: vi.fn() }));
-vi.mock("$app/navigation", () => ({ beforeNavigate: vi.fn() }));
+vi.mock("#lib/session.svelte.ts", async (load) => ({ ...(await load<object>()), loadSession: vi.fn(async () => "ok"), announceSchemas: vi.fn() }));
+vi.mock("$app/navigation", () => ({ beforeNavigate: vi.fn(), goto: vi.fn() }));
 // The tab comes from the URL; a test that wants another sets it before rendering.
 const at = vi.hoisted(() => ({ url: new URL("https://x.test/admin/content-types/edit/posts/") }));
 vi.mock("$app/state", () => ({ page: at }));
 const { request } = await import("#lib/api/client.ts");
-const { beforeNavigate } = await import("$app/navigation");
+const { beforeNavigate, goto } = await import("$app/navigation");
 type BeforeNavigate = Parameters<Parameters<typeof beforeNavigate>[0]>[0];
 
 // jsdom has none; the editor view calls it on a row's selection.
@@ -396,4 +397,88 @@ test("an Add field dialog open when a change starts running refuses the add", as
   // jsdom doesn't make the page inert behind a modal, so the review can start underneath it.
   await fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
   expect(await within(adding).findByRole("alert")).toBeTruthy();
+});
+
+test("an unsaved draft stays on the create route and moves to edit/ once created", async () => {
+  at.url = new URL("https://x.test/admin/content-types/new/?kind=collection");
+  const stored: SchemaEntry = {
+    id: "c1",
+    schemaVersion: 1,
+    schema: { slug: "products", labels: { singular: "Product", plural: "Products" }, admin: { useAsTitle: "title" }, fields: [{ name: "title", type: "text", label: "Title", required: true }] },
+    builtin: false,
+    dataOnly: [],
+  };
+  const posts = { ...stored, schema: { slug: "posts", fields: [] } };
+  vi.mocked(request).mockImplementation(async (method, path) => (method === "POST" ? stored : path === "/api/admin/collections" ? { docs: [posts] } : Promise.reject(new Error(`unexpected ${path}`))) as never);
+  render(Builder, { kind: "collection" });
+  const plural = await screen.findByRole("textbox", { name: "Plural name" });
+  const slug = screen.getByRole("textbox", { name: "Slug" });
+  // Taken, then reserved, as typed; the button waits for a slug the server would take.
+  await fireEvent.input(plural, { target: { value: "Posts" } });
+  expect((slug as HTMLInputElement).value).toBe("posts");
+  expect(screen.getByText("There's already a content type called posts.")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Create and add fields" }).hasAttribute("disabled")).toBe(true);
+  await fireEvent.input(plural, { target: { value: "Blocks" } });
+  expect(screen.getByText("The server keeps this slug for itself, so pick another")).toBeTruthy();
+  await fireEvent.input(plural, { target: { value: "Products" } });
+  await fireEvent.input(screen.getByRole("textbox", { name: "Singular name" }), { target: { value: "Product" } });
+  expect((slug as HTMLInputElement).value).toBe("products");
+  await fireEvent.click(screen.getByRole("button", { name: "Create and add fields" }));
+  expect(await screen.findByRole("heading", { level: 1, name: "Products › Edit fields" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^Title, / })).toBeTruthy();
+  await fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByText("Creates Products with 1 field.")).toBeTruthy();
+  // Nothing sent for the review, and never a GET of a slug that isn't saved yet.
+  expect(vi.mocked(request).mock.calls.map(([m, p]) => `${m} ${p}`)).toEqual(["GET /api/admin/collections"]);
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Create Products" }));
+  await vi.waitFor(() => expect(goto).toHaveBeenCalledWith("/admin/content-types/edit/products/"));
+  expect(vi.mocked(request).mock.calls.map(([m, p]) => `${m} ${p}`)).toEqual(["GET /api/admin/collections", "POST /api/admin/collections"]);
+  const { loadSession } = await import("#lib/session.svelte.ts");
+  expect(loadSession).toHaveBeenCalled();
+});
+
+test("leaving a new type after its names form asks, though nothing else changed", async () => {
+  at.url = new URL("https://x.test/admin/content-types/new/?kind=global");
+  vi.mocked(request).mockResolvedValue({ docs: [] });
+  render(Builder, { kind: "global" });
+  await fireEvent.input(await screen.findByRole("textbox", { name: "Name" }), { target: { value: "Site settings" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Create and add fields" }));
+  await screen.findByRole("heading", { level: 1, name: "Site settings › Edit fields" });
+  const guard = vi.mocked(beforeNavigate).mock.calls.at(-1)![0];
+  const nav = { type: "link", from: { url: new URL("https://x.test/admin/content-types/new/") }, to: { url: new URL("https://x.test/admin/") }, cancel: vi.fn() };
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  guard(nav as unknown as BeforeNavigate);
+  expect(confirm).toHaveBeenCalledWith("Leave without saving? Your changes to Site settings will be lost.");
+  expect(nav.cancel).toHaveBeenCalled();
+  confirm.mockRestore();
+});
+
+test("the names form says why it can't go on, and a cleared slug is derived again", async () => {
+  at.url = new URL("https://x.test/admin/content-types/new/?kind=collection");
+  vi.mocked(request).mockResolvedValue({ docs: [] });
+  render(Builder, { kind: "collection" });
+  const plural = await screen.findByRole("textbox", { name: "Plural name" });
+  const slug = screen.getByRole("textbox", { name: "Slug" }) as HTMLInputElement;
+  const go = screen.getByRole("button", { name: "Create and add fields" });
+  // A name with no letters to make a slug from says so.
+  await fireEvent.input(plural, { target: { value: "日本語" } });
+  expect(slug.value).toBe("");
+  expect(screen.getByText(/^Start the slug with a lowercase letter/)).toBeTruthy();
+  expect(go.hasAttribute("disabled")).toBe(true);
+  // Both names are needed for a collection.
+  await fireEvent.input(plural, { target: { value: "Products" } });
+  expect(go.hasAttribute("disabled")).toBe(true);
+  await fireEvent.input(screen.getByRole("textbox", { name: "Singular name" }), { target: { value: "Product" } });
+  expect(go.hasAttribute("disabled")).toBe(false);
+  // Typed over, then cleared: the name's slug again.
+  await fireEvent.input(slug, { target: { value: "goods" } });
+  expect(slug.value).toBe("goods");
+  await fireEvent.input(slug, { target: { value: "" } });
+  expect(slug.value).toBe("products");
+  // On new/, the tabs stay on new/ until it's saved.
+  await fireEvent.click(go);
+  await screen.findByRole("heading", { level: 1, name: "Products › Edit fields" });
+  expect(screen.getByRole("link", { name: "Settings" }).getAttribute("href")).toBe("/admin/content-types/new/?kind=collection&tab=settings");
+  expect(screen.getByRole("link", { name: "Fields" }).getAttribute("href")).toBe("/admin/content-types/new/?kind=collection&tab=fields");
 });

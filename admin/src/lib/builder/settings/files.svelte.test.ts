@@ -36,7 +36,7 @@ let view: ReturnType<typeof render<typeof SettingsTab>>;
 async function open(schema: Schema, world: Schema[] = [], focusOn: string | null = null): Promise<Draft> {
   const entries = [schema, ...world.filter((w) => w.slug !== schema.slug)].map(entryOf);
   const draft = createDraft(entries[0]);
-  view = render(SettingsTab, { draft, world: entries, focusOn });
+  view = render(SettingsTab, { onentry: vi.fn(), draft, world: entries, focusOn });
   // The server's limits arrive.
   await new Promise((r) => setTimeout(r));
   await tick();

@@ -10,6 +10,8 @@ declare global {
     interface PageState {
       trashed?: { slug: string; id: string; title: string };
       created?: boolean;
+      // Deleting a content type hands the Content types screen its "Deleted Products." notice.
+      deleted?: string;
       // Create published the document too, so the new screen says that rather than "Saved."
       published?: boolean;
       // What was typed during Create that the follow-up save didn't store, with that save's

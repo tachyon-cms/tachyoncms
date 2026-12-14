@@ -117,6 +117,26 @@ test("renamed", () => {
   ]);
 });
 
+test("a rename that also changes only the label is said once, by the rename line", () => {
+  const both: Change[] = [
+    { type: "renamed", from: "price", to: "priceUsd" },
+    { type: "optionsChanged", path: "priceUsd" },
+  ];
+  const r = reviewOf(preview(both), ctx);
+  expect(texts(r.touching)).toEqual(["Price is renamed to Price (USD). What's in it moves with it."]);
+  expect(r.safe).toEqual([]);
+  // More than the label changed: that still has its own line.
+  const more = { ...ctx, draft: posts([{ name: "priceUsd", type: "number", label: "Price (USD)", min: 0 }]) };
+  // The rename line names the new label, so the other line says only what's left.
+  expect(texts(reviewOf(preview(both), more).safe)).toEqual(["Price: options change. No stored values change."]);
+  const help = { ...ctx, draft: posts([{ name: "priceUsd", type: "number", label: "Price (USD)", admin: { description: "In US dollars" } }]) };
+  const r2 = reviewOf(preview(both), help);
+  expect(texts(r2.touching)).toEqual(["Price is renamed to Price (USD). What's in it moves with it."]);
+  expect(texts(r2.safe)).toEqual(["Price: help text change. No stored values change."]);
+  const display = { ...ctx, draft: posts([{ name: "priceUsd", type: "number", label: "Price (USD)", admin: { width: "50%" } }]) };
+  expect(texts(reviewOf(preview(both), display).safe)).toEqual(["Price: display settings change. No stored values change."]);
+});
+
 test("typeChanged to another kind", () => {
   const r = reviewOf(preview([{ type: "typeChanged", path: "rating", from: "text", to: "number" }], { invalid: 7, holding: { rating: 3 } }), ctx);
   expect(r.touching).toEqual([
@@ -228,6 +248,9 @@ test("optionsChanged with nothing invalid names what changed", () => {
   expect(optionsWhat(f({}), f({ maxLength: 9 }))).toBe("options");
   expect(optionsWhat(f({}), f({ label: "Y", required: true }))).toBe("label and options");
   expect(optionsWhat(f({}), f({ admin: { width: "50%" } }))).toBe("display settings");
+  // The label with help text or display settings names both.
+  expect(optionsWhat(f({}), f({ label: "Y", admin: { description: "Shown under it" } }))).toBe("label and help text");
+  expect(optionsWhat(f({}), f({ label: "Y", admin: { width: "50%" } }))).toBe("label and display settings");
   // A block type's labels are its label.
   const b = (singular: string) => ({ slug: "hero", labels: { singular }, fields: [] }) as unknown as Field;
   expect(optionsWhat(b("Hero"), b("Banner"))).toBe("label");
@@ -351,8 +374,11 @@ test("duplicates are recognised by code and link to the sorted list", () => {
   const drafts = new ApiError({ status: 409, title: "Conflict", code: "drafts", detail: "2 documents have unpublished drafts" });
   expect(texts(refusalLines(drafts, ctx))).toEqual(["Drafts can't be turned off while posts have unpublished changes. Publish or discard them first."]);
   // Other 409 codes aren't the drafts refusal.
-  for (const code of ["stale", "taken"])
-    expect(texts(refusalLines(new ApiError({ status: 409, title: "Conflict", code, detail: `${code}!` }), ctx))).toEqual([`${code}!`]);
+  expect(texts(refusalLines(new ApiError({ status: 409, title: "Conflict", code: "stale", detail: "stale!" }), ctx))).toEqual(["stale!"]);
+  // A create's taken slug names the slug, not the server's words.
+  expect(texts(refusalLines(new ApiError({ status: 409, title: "Conflict", code: "taken", detail: "taken!" }), ctx))).toEqual([
+    `There's already a content type called ${ctx.draft.slug}.`,
+  ]);
   const clash = "upload.filenameCompoundIndex: with this change, documents would share the file names `a.png`";
   expect(texts(refusalLines(new ApiError({ status: 409, title: "Conflict", detail: clash }), ctx))).toEqual([clash]);
   // The preview names its duplicates and clashes too, before any save is refused.
