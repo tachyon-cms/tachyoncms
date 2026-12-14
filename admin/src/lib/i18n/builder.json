@@ -257,7 +257,7 @@
   "builder.tab.view": "Editor view",
   "builder.view.label": "Editor view: how writers see {name}",
   "builder.view.sampleOnly": "sample only",
-  "builder.view.writesOff": "Works on real posts",
+  "builder.view.writesOff": "Works on real {plural}",
   "builder.view.join": "Lists the {plural} that link here, once saved",
   "builder.view.editField": "Edit field",
   "builder.settings.names": "Names",
