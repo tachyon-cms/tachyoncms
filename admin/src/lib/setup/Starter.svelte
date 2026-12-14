@@ -44,14 +44,15 @@
   // The reload of the schemas after it, which can fail even when every entry was made.
   let reloadProblem = $state<Problem>();
 
-  async function run() {
+  // `resume` is the try before: what it made or skipped isn't sent again.
+  async function run(resume?: StarterResult) {
     const r = await applyStarter(
       entries,
       (slug, state) => {
         states[slug] = state;
         if (state === "working") said = t("starter.adding", { label: label(slug) });
       },
-      { signal: leaving.signal, existing },
+      { signal: leaving.signal, existing, resume },
     );
     if (r.refused) {
       for (const slug in states) states[slug] = "stopped";
@@ -84,6 +85,19 @@
     // A failure is the alert Banner's to say; saying it here too would read it twice.
     said = r.error ? "" : done;
     onended?.(r);
+  }
+
+  // Try again continues this run: `existing` is still the schemas from before it began, so what
+  // it made isn't a clash.
+  function retry() {
+    const last = result!;
+    result = undefined;
+    problem = undefined;
+    reloadProblem = undefined;
+    for (const slug in states) if (!last.made.includes(slug) && !last.skipped.includes(slug)) states[slug] = "waiting";
+    // The button that started it is gone.
+    list?.focus();
+    void run(last);
   }
 
   onMount(() => {
@@ -119,6 +133,7 @@
       {#if result.skipped.length}
         <p>{t("starter.skipped", { count: result.skipped.length, list: result.skipped.map(label).join(", ") })}</p>
       {/if}
+      {#if result.error}<button type="button" class="retry" onclick={retry}>{t("errors.retry")}</button>{/if}
       {@render children?.(result)}
     </div>
   {/if}
@@ -196,6 +211,9 @@
   }
   .end p {
     margin: 0 0 0.75rem;
+  }
+  .retry {
+    margin-bottom: 0.75rem;
   }
   .done {
     color: var(--c-ok);

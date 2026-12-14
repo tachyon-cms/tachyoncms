@@ -127,9 +127,25 @@ test.describe("content types", { tag: "@cross" }, () => {
       let dialog = page.getByRole("dialog", { name: "Start from a template" });
       await expect(dialog.getByRole("group", { name: "Business" })).toContainText("Services");
       await expectAccessible(page);
+      // Posts fails once: Try again goes on from there, rather than refusing what this run made.
+      let failPosts = true;
+      await page.route("**/api/admin/collections", async (route) => {
+        if (failPosts && route.request().method() === "POST" && route.request().postDataJSON()?.slug === "posts") {
+          failPosts = false;
+          return route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ title: "Server error", status: 500, detail: "try later" }) });
+        }
+        return route.fallback();
+      });
       await dialog.getByRole("button", { name: "Add Blog" }).click();
-      await expect(dialog.getByRole("list", { name: "Blog starter progress" })).toBeFocused();
+      const progress = dialog.getByRole("list", { name: "Blog starter progress" });
+      await expect(progress).toBeFocused();
+      await expect(dialog.getByRole("alert")).toContainText("Posts couldn't be added: try later");
+      await dialog.getByRole("button", { name: "Try again" }).click();
+      await expect(progress).toBeFocused();
       await expect(dialog.locator("p.done")).toHaveText("Your blog is ready to write in.");
+      for (const label of ["Media", "Categories", "Pages", "Posts", "Site"])
+        await expect(progress.getByRole("listitem").filter({ hasText: label })).toContainText("Added");
+      await page.unrouteAll();
       await dialog.getByRole("button", { name: "Close" }).click();
       await expect(dialog).toHaveCount(0);
       await expect(typeRow(page, "Posts")).toBeVisible();

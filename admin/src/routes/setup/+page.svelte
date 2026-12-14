@@ -20,12 +20,11 @@
   let done = $state(false);
   let busy = $state(false);
   let summary = $state<HTMLElement>();
-  // Step 2 (D19): what the new install starts with. `attempt` remounts the starter to try again.
+  // Step 2 (D19): what the new install starts with; the starter offers its own Try again.
   let step = $state(1);
   let start = $state<Template["id"] | "nothing">("blog");
   // The chosen template, loaded on Finish so the wizard doesn't carry all three.
   let template = $state<Template>();
-  let attempt = $state(0);
   let heading = $state<HTMLElement>();
   const choices = [
     ["blog", t("setup.blog"), t("setup.blogHint")],
@@ -110,16 +109,11 @@
   {#if step === 2}
     <h1 tabindex="-1" bind:this={heading} id="start-heading">{t("setup.startTitle")}</h1>
     {#if template}
-      {#key attempt}
-        <Starter {template}>
-          {#snippet children(r)}
-            <div class="actions">
-              {#if r.error}<button type="button" onclick={() => attempt++}>{t("errors.retry")}</button>{/if}
-              <button class="primary" type="button" onclick={dashboard}>{t("starter.toDashboard")}</button>
-            </div>
-          {/snippet}
-        </Starter>
-      {/key}
+      <Starter {template}>
+        <div class="actions">
+          <button class="primary" type="button" onclick={dashboard}>{t("starter.toDashboard")}</button>
+        </div>
+      </Starter>
     {:else}
       <form method="post" onsubmit={finish}>
         <div class="choices" role="radiogroup" aria-labelledby="start-heading">

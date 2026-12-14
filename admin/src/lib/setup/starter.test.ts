@@ -168,3 +168,16 @@ test("a queued create whose job fails as taken is skipped", async () => {
   const result = await applyStarter([{ slug: "posts", fields: [] }], undefined, { pollMs: 0 });
   expect(result).toEqual({ made: [], skipped: ["posts"] });
 });
+
+test("a resumed run sends only what the last one didn't make, and keeps its outcomes", async () => {
+  fetchMock.mockImplementation(async () => answer(201, {}));
+  const seen: string[] = [];
+  const result = await applyStarter(entries, (slug, state) => seen.push(`${slug}:${state}`), {
+    // `a` was made by this run's first try, so it isn't a clash.
+    existing: [],
+    resume: { made: ["a"], skipped: ["b"] },
+  });
+  expect(result).toEqual({ made: ["a", "c"], skipped: ["b"] });
+  expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).slug)).toEqual(["c"]);
+  expect(seen).toEqual(["a:made", "b:skipped", "c:working", "c:made"]);
+});

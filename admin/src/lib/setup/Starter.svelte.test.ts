@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import Starter from "./Starter.svelte";
 import { TEMPLATES } from "./templates.ts";
@@ -97,4 +97,29 @@ test("a template clashing with the install is refused, naming what's there, and 
     ),
   );
   expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test("Try again after a failure midway sends only the rest, and a clash check ignores what this run made", async () => {
+  let failPages = true;
+  fetchMock.mockImplementation(async (url, init) => {
+    if (init?.method !== "POST") return session(String(url));
+    const slug = JSON.parse(String(init.body)).slug;
+    if (slug === "pages" && failPages) {
+      failPages = false;
+      return answer(500, { title: "Server error", detail: "boom" });
+    }
+    return answer(201, {});
+  });
+  render(Starter, { template, existing: [] });
+  await vi.waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Pages couldn't be added: boom"));
+  const sent = () => fetchMock.mock.calls.filter(([, i]) => i?.method === "POST").map(([, i]) => JSON.parse(String(i!.body)).slug);
+  expect(sent()).toEqual(["media", "categories", "pages"]);
+  fetchMock.mockClear();
+  await fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await vi.waitFor(() => expect(screen.getByText("Your blog is ready to write in.", { selector: "p.done" })).toBeTruthy());
+  expect(sent()).toEqual(["pages", "posts", "site"]);
+  const list = screen.getByRole("list", { name: "Blog starter progress" });
+  expect(list.textContent).toMatch(/Media\s*Added/);
+  expect(document.activeElement).toBe(list);
+  expect(screen.queryByRole("alert")).toBeNull();
 });

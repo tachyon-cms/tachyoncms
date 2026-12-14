@@ -20,12 +20,14 @@ export type StarterResult = {
   /** The slugs that already exist, when the template was refused whole and nothing was sent. */
   refused?: string[];
 };
-type Options = { existing?: SchemaEntry[]; signal?: AbortSignal; pollMs?: number; polls?: number };
+type Options = { existing?: SchemaEntry[]; resume?: Pick<StarterResult, "made" | "skipped">; signal?: AbortSignal; pollMs?: number; polls?: number };
 /** Makes each schema with `POST /api/admin/collections`, one at a time and in order. A 409
  * with code `taken` skips that entry and reports it; any other error stops there,
  * leaving what was made. A create the server queues counts once its job is done. `onStep`
  * hears each entry's progress; after `signal` aborts nothing more is sent or reported. When any
- * slug is already in `existing`, nothing is sent: the result names them in `refused` (R23). */
+ * slug is already in `existing`, nothing is sent: the result names them in `refused` (R23).
+ * `resume` is an earlier try of the same run: what it made or skipped keeps that outcome
+ * unsent, so `existing` stays the schemas from before the run began. */
 export async function applyStarter(
   entries: Schema[],
   onStep?: (slug: string, state: StepState) => void,
@@ -37,6 +39,12 @@ export async function applyStarter(
   const { signal } = opts;
   for (const entry of entries) {
     if (signal?.aborted) return { ...result, aborted: true };
+    const before = opts.resume?.made.includes(entry.slug) ? "made" : opts.resume?.skipped.includes(entry.slug) ? "skipped" : undefined;
+    if (before) {
+      result[before].push(entry.slug);
+      onStep?.(entry.slug, before);
+      continue;
+    }
     onStep?.(entry.slug, "working");
     try {
       const answer = await request<{ job?: { id: string } } | undefined>("POST", "/api/admin/collections", { json: entry, signal });
