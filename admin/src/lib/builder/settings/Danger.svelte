@@ -12,7 +12,7 @@
   // Settings › Danger zone (D16): deleting the content type, on the stored schema and version
   // (never the draft's edits). A shared block in use offers only links to where it's used; the
   // dialog, with its counts and confirm, loads only when asked for.
-  let { draft, world }: { draft: Draft; world: SchemaEntry[] } = $props();
+  let { draft, world, onentry }: { draft: Draft; world: SchemaEntry[]; onentry: (entry: SchemaEntry) => void } = $props();
   const stored = $derived(draft.baseline!);
   const block = $derived(stored.kind === "block");
   const name = $derived(stored.kind === "collection" || !stored.kind ? labelOf(stored).plural : labelOf(stored).singular);
@@ -46,7 +46,7 @@
   </button>
 {/if}
 {#if open && DeleteDialog}
-  <DeleteDialog {draft} {world} onclose={close} />
+  <DeleteDialog {draft} {world} {onentry} onclose={close} />
 {/if}
 
 <style>

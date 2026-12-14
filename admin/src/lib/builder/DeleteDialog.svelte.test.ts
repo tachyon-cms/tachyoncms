@@ -63,7 +63,8 @@ afterEach(() => {
 /** The dialog over `entry` (Products, at version 7), with its draft. */
 function open(entry = products) {
   const draft = createDraft(entry);
-  return { draft, ...render(DeleteDialog, { props: { draft, world, onclose: vi.fn() } }) };
+  const onentry = vi.fn();
+  return { draft, onentry, ...render(DeleteDialog, { props: { draft, world, onclose: vi.fn(), onentry } }) };
 }
 const confirmBox = () => screen.findByRole("textbox", { name: 'Type "Products" to confirm' });
 const deleteButton = () => screen.getByRole("button", { name: "Delete Products and everything in it" });
@@ -203,7 +204,7 @@ test("a global goes by its one name, in the title, the confirm and the API path"
   const site = entry("site", { singular: "Site settings", plural: "Sites" }, [], "global");
   on("POST /api/admin/collections/site/delete-preview", counts({ documents: 1, trashed: 0, versions: 2, files: 0 }));
   on("DELETE /api/admin/collections/site", null);
-  render(DeleteDialog, { props: { draft: createDraft(site), world: [...world, site], onclose: vi.fn() } });
+  render(DeleteDialog, { props: { draft: createDraft(site), world: [...world, site], onclose: vi.fn(), onentry: vi.fn() } });
   expect(await screen.findByRole("heading", { name: "Delete Site settings?" })).toBeTruthy();
   expect(screen.getByText("Site settings disappears from the sidebar and the API (/api/globals/site)")).toBeTruthy();
   await fireEvent.input(screen.getByRole("textbox", { name: 'Type "Site settings" to confirm' }), { target: { value: "Site settings" } });
@@ -217,7 +218,7 @@ test("the name and version are the stored ones, not the draft's edits; the notic
   on(DELETE, null);
   const draft = createDraft(products);
   draft.set(draft.schema, "labels", { singular: "Good", plural: "Goods" });
-  render(DeleteDialog, { props: { draft, world, onclose: vi.fn() } });
+  render(DeleteDialog, { props: { draft, world, onclose: vi.fn(), onentry: vi.fn() } });
   expect(await screen.findByRole("heading", { name: "Delete Products?" })).toBeTruthy();
   await confirmed();
   await vi.waitFor(() => expect(goto).toHaveBeenCalled());
@@ -251,13 +252,15 @@ test("a stale delete whose schema changed says what changed and offers theirs", 
   on(PREVIEW, counts(), counts());
   on(DELETE, refuse(409, { code: "stale" }));
   on("GET /api/admin/collections/products", theirs);
-  const { draft } = open();
+  const { draft, onentry } = open();
   await confirmed();
   expect(await screen.findByText("Someone changed Products since you opened it: added Price.")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /^Delete Products/ })).toBeNull();
   await fireEvent.click(screen.getByRole("button", { name: "Reload their version" }));
   expect(draft.version).toBe(9);
   expect(draft.baseline).toEqual(theirs.schema);
+  // The builder takes theirs as its stored entry too, as the review's Reload does.
+  expect(onentry).toHaveBeenCalledWith(theirs);
   // Theirs, counted again, confirmed again.
   expect(await confirmBox()).toBeTruthy();
   expect((await confirmBox()).getAttribute("value") ?? "").toBe("");

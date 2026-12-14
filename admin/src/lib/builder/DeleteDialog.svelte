@@ -23,7 +23,18 @@
   // change it. A shared block, which holds nothing: a plain confirm. Nothing is sent until the
   // person has confirmed; once sent, it can't be taken back, so there's no Cancel meanwhile.
   // It deletes the stored type (`draft.baseline` at `draft.version`), never the draft's edits.
-  let { draft, world, onclose }: { draft: Draft; world: SchemaEntry[]; onclose: () => void } = $props();
+  let {
+    draft,
+    world,
+    onclose,
+    onentry,
+  }: {
+    draft: Draft;
+    world: SchemaEntry[];
+    onclose: () => void;
+    /** The stored entry the draft now stands on: theirs, after [Reload their version]. */
+    onentry: (entry: SchemaEntry) => void;
+  } = $props();
   const uid = $props.id();
   const schema = $derived(draft.baseline!);
   const slug = $derived(schema.slug);
@@ -194,7 +205,9 @@
    * and confirmed afresh. */
   function reload() {
     if (!theirs || (draft.dirty && !confirm(t("stale.discard")))) return;
-    draft.rebase($state.snapshot(theirs.entry) as SchemaEntry);
+    const entry = $state.snapshot(theirs.entry) as SchemaEntry;
+    draft.rebase(entry);
+    onentry(entry);
     theirs = undefined;
     moved = false;
     typed = "";

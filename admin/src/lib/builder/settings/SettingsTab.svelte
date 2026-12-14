@@ -29,7 +29,15 @@
     world,
     focusOn = null,
     onfocused,
-  }: { draft: Draft; world: SchemaEntry[]; focusOn?: string | null; onfocused?: () => void } = $props();
+    onentry,
+  }: {
+    draft: Draft;
+    world: SchemaEntry[];
+    focusOn?: string | null;
+    onfocused?: () => void;
+    /** The stored entry the draft now stands on, as the delete dialog's Reload takes theirs. */
+    onentry: (entry: SchemaEntry) => void;
+  } = $props();
   const uid = $props.id();
   const s = $derived(draft.schema);
   const users = $derived(s.slug === "users");
@@ -97,6 +105,6 @@
 {#if deletable}
   <div class="section" role="group" aria-labelledby="{uid}-danger">
     <h2 id="{uid}-danger">{t("builder.delete.zone")}</h2>
-    <div><Danger {draft} {world} /></div>
+    <div><Danger {draft} {world} {onentry} /></div>
   </div>
 {/if}

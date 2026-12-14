@@ -251,6 +251,14 @@
   // Leaving with changes asks first (D3), as an entry's editor does.
   // A new type's draft is unsaved work from its names on: nothing of it is stored yet.
   const changed = () => !!draft && draft.dirty;
+  /** The stored entry the draft now stands on (saved, created, or theirs from a stale review
+   * or delete): the builder's copy and world follow it. */
+  function takeEntry(entry: SchemaEntry) {
+    // Created: its own builder from now on, which loads it afresh.
+    if (!slug) return void goto(builderHref(entry.schema.slug));
+    if (loaded) loaded = { ...loaded, entry, world: loaded.world.map((e) => (e.schema.slug === slug ? entry : e)) };
+  }
+
   beforeNavigate((nav) => {
     if (!changed() || saving) return;
     // The Fields and Settings tabs are one page.
@@ -373,11 +381,7 @@
             running = on;
             saving = on && !!sends;
           }}
-          onentry={(entry) => {
-            // Created: its own builder from now on, which loads it afresh.
-            if (!slug) return void goto(builderHref(entry.schema.slug));
-            if (loaded) loaded = { ...loaded, entry, world: loaded.world.map((e) => (e.schema.slug === slug ? entry : e)) };
-          }}
+          onentry={takeEntry}
         />
       {/if}
       <section
@@ -397,7 +401,7 @@
           {#if tab === "settings"}
             {@render errorSummary()}
             <fieldset class="lock" disabled={locked}>
-              {#if SettingsTab}<SettingsTab {draft} world={loaded.world} focusOn={focusing} onfocused={() => (focusing = null)} />{/if}
+              {#if SettingsTab}<SettingsTab {draft} world={loaded.world} onentry={takeEntry} focusOn={focusing} onfocused={() => (focusing = null)} />{/if}
             </fieldset>
           {:else}
             <div class="list">

@@ -15,7 +15,7 @@ const entryOf = (schema: Schema): SchemaEntry => ({ id: schema.slug, schemaVersi
 function open(schema: Schema, world: Schema[] = []): Draft {
   const entries = [schema, ...world.filter((w) => w.slug !== schema.slug)].map(entryOf);
   const draft = createDraft(entries[0]);
-  render(SettingsTab, { draft, world: entries });
+  render(SettingsTab, { onentry: vi.fn(), draft, world: entries });
   return draft;
 }
 const posts = (more: Partial<Schema> = {}): Schema => ({ slug: "posts", kind: "collection", fields: settings.schema.fields as Field[], ...more });
@@ -249,7 +249,7 @@ test("an unused shared block offers its delete; users, folders and a new type do
   open({ slug: "folders", labels: { singular: "Folder", plural: "Folders" }, fields: [] });
   expect(screen.queryByRole("group", { name: "Danger zone" })).toBeNull();
   cleanup();
-  render(SettingsTab, { draft: createDraft(null, posts()), world: [] });
+  render(SettingsTab, { onentry: vi.fn(), draft: createDraft(null, posts()), world: [] });
   expect(screen.queryByRole("group", { name: "Danger zone" })).toBeNull();
 });
 
@@ -399,7 +399,7 @@ test("a check's path focuses its control, or the nearest one above it", async ()
   const done = vi.fn();
   const entries = [posts()].map(entryOf);
   const draft = createDraft(entries[0]);
-  const view = render(SettingsTab, { draft, world: entries, focusOn: "url", onfocused: done });
+  const view = render(SettingsTab, { onentry: vi.fn(), draft, world: entries, focusOn: "url", onfocused: done });
   await vi.waitFor(() => expect(document.activeElement).toBe(text("Permalink")));
   expect(done).toHaveBeenCalled();
   await view.rerender({ focusOn: "admin.defaultColumns.1" });
@@ -422,7 +422,7 @@ test("a refused selection stays editable, and a tick writes a clean one", async 
 
 test("a path with no control of its own focuses its section", async () => {
   const entries = [posts({ admin: { livePreview: { url: "/live/{slug}" } } })].map(entryOf);
-  render(SettingsTab, { draft: createDraft(entries[0]), world: entries, focusOn: "admin.livePreview.url" });
+  render(SettingsTab, { onentry: vi.fn(), draft: createDraft(entries[0]), world: entries, focusOn: "admin.livePreview.url" });
   await vi.waitFor(() => expect(document.activeElement?.id).toBe("setting-section-preview"));
 });
 
@@ -441,7 +441,7 @@ test("an emptied Keep the last N or autosave gets its stored value back on blur"
 test("a type not saved yet has its slug editable, checked as typed", async () => {
   const entries = [entryOf(posts())];
   const draft = createDraft(null, { slug: "products", kind: "collection", labels: { singular: "Product", plural: "Products" }, fields: [] });
-  render(SettingsTab, { draft, world: entries });
+  render(SettingsTab, { onentry: vi.fn(), draft, world: entries });
   expect(screen.queryByText(/\(fixed\)$/)).toBeNull();
   await type("Slug", "posts");
   expect(draft.schema.slug).toBe("posts");
