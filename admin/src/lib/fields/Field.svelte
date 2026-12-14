@@ -116,6 +116,8 @@
     margin: 0 0 0.25rem;
     padding: 0;
     font-weight: 600;
+    /* A label that's one long word breaks rather than widening the form. */
+    overflow-wrap: anywhere;
   }
   .required {
     font-weight: 400;
