@@ -208,7 +208,7 @@ fn expr_in(target: &Target, base: &Base) -> String {
     match target {
         Target::Id => format!("{columns}id"),
         Target::CreatedAt => format!("{columns}created_at"),
-        Target::Status => format!("{columns}status"),
+        Target::Status => format!("document_status({columns}id, {columns}status)"),
         // A published copy's own time (see `updated_at`); a source row has it already.
         Target::UpdatedAt if base.json.ends_with(DocCopy::Published.as_str()) => {
             format!("{columns}published_updated_at")
@@ -788,7 +788,8 @@ fn list_select<'q>(
         false => (updated_at(q.read.copy), q.read.copy.as_str()),
     };
     let mut qb = QueryBuilder::<Postgres>::new(format!(
-        "{prefix}SELECT id, status, created_at, {updated}, {PUBLISHED_AT}, deleted_at, \
+        "{prefix}SELECT id, document_status(id, status) AS status, created_at, {updated}, \
+         {PUBLISHED_AT}, deleted_at, \
          {data} AS data"
     ));
     push_from(&mut qb, &scope);
@@ -864,7 +865,8 @@ fn push_source(qb: &mut QueryBuilder<Postgres>, collection_id: Uuid, read: &Read
         }
         let (copy, updated) = (way.copy.as_str(), updated_at(way.copy));
         qb.push(format!(
-            "SELECT id, status, created_at, {updated}, published_at, deleted_at, draft, \
+            "SELECT id, document_status(id, status) AS status, created_at, {updated}, \
+             published_at, deleted_at, draft, \
              {copy} AS data, '{copy}'::text AS copy FROM documents WHERE tenant_id = "
         ))
         .push_bind(DEFAULT_TENANT)
@@ -1200,7 +1202,8 @@ pub async fn get_many_matching(
             qb.push(" UNION ALL ");
         }
         qb.push(format!(
-            "SELECT id, collection_id, status, created_at, {}, {PUBLISHED_AT}, \
+            "SELECT id, collection_id, document_status(id, status) AS status, created_at, {}, \
+             {PUBLISHED_AT}, \
              {} AS data FROM documents WHERE tenant_id = ",
             updated_at(copy),
             copy.as_str()

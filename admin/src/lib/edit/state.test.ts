@@ -12,10 +12,14 @@ test("states from the read, the diff and the schedule", () => {
   expect(publishState({ status: "published" }, { changes: [] }, schema)).toBe("published");
   expect(publishState({ status: "published" }, null, schema)).toBe("published");
   expect(publishState({ status: "published" }, { changes: [{ path: "title" }] }, schema)).toBe("changed");
-  // The server never stores "scheduled" today; a pending publish says it.
-  expect(publishState({ status: "draft" }, null, schema, { publishAt: "2030-01-01T00:00:00Z", unpublishAt: null })).toBe("scheduled");
+  // A pending publish says it, before a read catches up and for a live document.
+  const soon = { publishAt: "2030-01-01T00:00:00Z", unpublishAt: null };
+  expect(publishState({ status: "draft" }, null, schema, soon)).toBe("scheduled");
+  expect(publishState({ status: "published" }, null, schema, soon)).toBe("scheduled");
   expect(publishState({ status: "published" }, { changes: [] }, schema, none)).toBe("published");
+  // The read says it while the schedule is unknown; a known one, cancelled since, wins.
   expect(publishState({ status: "scheduled" }, null, schema)).toBe("scheduled");
+  expect(publishState({ status: "scheduled" }, null, schema, none)).toBe("draft");
 });
 
 test("legacy status field reads publishedAt", () => {

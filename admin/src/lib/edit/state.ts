@@ -15,12 +15,14 @@ export type Button = "saveDraft" | "publish" | "schedule" | "update" | "publishC
 export const legacyStatus = (schema: Schema): boolean => dataFields(schema.fields).some((f) => f.name === "status");
 
 /** Where a document stands (D15). `doc` is the latest read or write answer, null on create.
- * The server never stores `scheduled` yet, so a pending publish time says it. With a legacy
- * `status` field only `publishedAt` tells published from draft, and nothing else (R28). */
+ * A known schedule decides `scheduled`: it covers a live document with a publish queued,
+ * which the server reads as `published`, and it's newer than a read taken before it changed.
+ * With a legacy `status` field only `publishedAt` tells published from draft, and nothing
+ * else (R28). */
 export function publishState(doc: Obj | null, diff: Diff | null, schema: Schema, schedule?: Schedule | null): PublishState {
   if (!doc) return "new";
   if (legacyStatus(schema)) return typeof doc.publishedAt === "string" ? "published" : "draft";
-  if (schedule?.publishAt || doc.status === "scheduled") return "scheduled";
+  if (schedule ? schedule.publishAt : doc.status === "scheduled") return "scheduled";
   if (doc.status === "published") return diff?.changes.length ? "changed" : "published";
   return "draft";
 }
