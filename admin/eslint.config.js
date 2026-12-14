@@ -71,7 +71,7 @@ export default defineConfig(
   },
   // Flat config replaces a rule's options, so the base selectors are repeated here.
   {
-    files: ["src/lib/fields/**", "src/lib/form/**", "src/lib/richtext/**"],
+    files: ["src/lib/fields/**", "src/lib/form/**", "src/lib/richtext/**", "src/lib/builder/**"],
     // A test sets the session's schemas up, as the app's load does.
     ignores: ["**/*.test.ts"],
     rules: { "no-restricted-syntax": ["error", tLiteral, ...markup, ...sessionSchemas] },

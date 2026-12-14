@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
-import { afterEach, expect, test, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ApiError } from "#lib/api/errors.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
 import Builder from "./Builder.svelte";
@@ -11,6 +11,10 @@ const { request } = await import("#lib/api/client.ts");
 const { beforeNavigate } = await import("$app/navigation");
 type BeforeNavigate = Parameters<Parameters<typeof beforeNavigate>[0]>[0];
 
+// jsdom has none; the editor view calls it on a row's selection.
+beforeEach(() => {
+  Element.prototype.scrollIntoView = vi.fn();
+});
 afterEach(() => {
   cleanup();
   vi.mocked(request).mockReset();
@@ -98,4 +102,44 @@ test("leaving a new type nobody has touched doesn't ask", async () => {
   expect(nav.cancel).not.toHaveBeenCalled();
   expect(confirm).not.toHaveBeenCalled();
   confirm.mockRestore();
+});
+
+test("Edit field selects the row and moves focus there", async () => {
+  const entry: SchemaEntry = {
+    id: "posts",
+    schemaVersion: 1,
+    schema: { slug: "posts", labels: { singular: "Post", plural: "Posts" }, fields: [{ name: "title", type: "text", label: "Title" }] },
+    builtin: false,
+    dataOnly: [],
+  };
+  vi.mocked(request).mockImplementation(async (_m, path) => (path === "/api/admin/collections" ? { docs: [entry] } : entry) as never);
+  render(Builder, { slug: "posts" });
+  const view = await screen.findByRole("region", { name: "Editor view: how writers see Posts" });
+  const edit = await within(view).findByRole("button", { name: "Edit field Title" });
+  edit.focus();
+  await fireEvent.click(edit);
+  const row = screen.getByRole("button", { name: /^Title, / });
+  await vi.waitFor(() => expect(document.activeElement).toBe(row));
+  expect(row.getAttribute("aria-expanded")).toBe("true");
+});
+
+test("another content type starts the editor view afresh", async () => {
+  const of = (slug: string, plural: string): SchemaEntry => ({
+    id: slug,
+    schemaVersion: 1,
+    schema: { slug, labels: { singular: plural.slice(0, -1), plural }, fields: [{ name: "title", type: "text", label: "Title" }] },
+    builtin: false,
+    dataOnly: [],
+  });
+  const [posts, pages] = [of("posts", "Posts"), of("pages", "Pages")];
+  vi.mocked(request).mockImplementation(async (_m, path) => (path === "/api/admin/collections" ? { docs: [posts, pages] } : path.endsWith("/pages") ? pages : posts) as never);
+  const { rerender } = render(Builder, { slug: "posts" });
+  const view = await screen.findByRole("region", { name: "Editor view: how writers see Posts" });
+  await fireEvent.input(within(view).getByLabelText("Title"), { target: { value: "Typed" } });
+  await rerender({ slug: "pages" });
+  expect(await screen.findByRole("heading", { name: "Pages › Edit fields" })).toBeTruthy();
+  expect(vi.mocked(request).mock.calls.map(([, p]) => p)).toContain("/api/admin/collections/pages");
+  const next = await screen.findByRole("region", { name: "Editor view: how writers see Pages" });
+  expect(within(next).getByRole("heading", { name: "Add new page" })).toBeTruthy();
+  expect((within(next).getByLabelText("Title") as HTMLInputElement).value).toBe("");
 });

@@ -131,6 +131,31 @@ test.describe("list filters", { tag: "@cross" }, () => {
     await expect(toggle(page)).toBeFocused();
   });
 
+  // The rows stack by their own box's width (36rem), not the window's: across at 900 and 700
+  // px, where the box is wider than 576 px, stacked at 500.
+  for (const [width, across] of [
+    [900, true],
+    [700, true],
+    [500, false],
+  ] as const)
+    test(`at ${width} px a filter row ${across ? "reads across" : "stacks"}, and passes axe`, async ({ page, admin }) => {
+      const { list } = await notes(admin, [{ title: "Alpha" }]);
+      await page.setViewportSize({ width, height: 800 });
+      await signIn(page, "editor");
+      await page.goto(list);
+      await toggle(page).click();
+      const [field, condition] = [row(page, 1).getByLabel("Field"), row(page, 1).getByLabel("Condition")];
+      await expect(condition).toBeVisible();
+      const box = await page.locator(".filters").first().evaluate((e) => e.clientWidth);
+      if (width === 700) expect(box > 576 && box <= 720, `the filters box is ${box} px`).toBe(true);
+      const [a, b] = [(await field.boundingBox())!, (await condition.boundingBox())!];
+      if (across) {
+        expect(Math.abs(a.y - b.y)).toBeLessThan(2);
+        expect(b.x).toBeGreaterThan(a.x + a.width);
+      } else expect(b.y).toBeGreaterThanOrEqual(a.y + a.height);
+      await expectAccessible(page);
+    });
+
   test("filters keep the search, go back to page 1, and Escape closes the builder", async ({ page, admin }) => {
     const { list } = await notes(
       admin,
