@@ -72,7 +72,8 @@
     view = v;
     if (open) shown = true;
     await tick();
-    box?.querySelector<HTMLElement>("[data-focus], button")?.focus();
+    // `[data-focus]` first, wherever it is: one selector list would take the first button.
+    (box?.querySelector<HTMLElement>("[data-focus]") ?? box?.querySelector<HTMLElement>("button"))?.focus();
   }
 
   function close() {

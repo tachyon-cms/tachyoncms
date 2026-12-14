@@ -99,7 +99,9 @@ test("a stale answer with a changed schema opens the stale dialog listing their 
   open();
   expect(await screen.findByText("Someone changed Posts since you opened it: added Rating, removed Excerpt.")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Reload their version" })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Review mine against theirs" })).toBeTruthy();
+  // The choice that loses nothing takes focus, though it comes second.
+  await tick();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Review mine against theirs" }));
 });
 
 test("review mine against theirs shows their additions as removals", async () => {
