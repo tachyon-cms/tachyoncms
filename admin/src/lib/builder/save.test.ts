@@ -6,7 +6,7 @@ import { createDraft } from "./draft.svelte.ts";
 import { ApiError } from "#lib/api/errors.ts";
 import { checkSchema } from "./checks.ts";
 import { refusalLines } from "./review.ts";
-import { Changed, confirmSave, createFlow, freshSchema, review, slugOf, slugProblem, theirChanges } from "./save.ts";
+import { Changed, confirmSave, createFlow, freshSchema, review, slugOf, slugProblem, storedAsSent, theirChanges } from "./save.ts";
 
 vi.mock("#lib/session.svelte.ts", async (load) => ({
   ...(await load<object>()),
@@ -443,4 +443,24 @@ test("removing the starting Title leaves the title setting to be picked again", 
   expect(checkSchema(d.schema, world)).toEqual([]);
   d.schema.fields.splice(0, 1);
   expect(checkSchema(d.schema, world).map((e) => [e.path, e.message])).toEqual([["admin.useAsTitle", "Pick a top-level field holding one short value as the title"]]);
+});
+
+test("a stored schema holds what was sent only value for value", () => {
+  // Defaults beside what was sent are the server's; anything sent must be there as sent.
+  expect(storedAsSent({ a: 1, list: [{ b: 2 }] }, { a: 1, z: 0, list: [{ b: 2, fit: "cover" }] })).toBe(true);
+  // A `true` or `{}` sent isn't any object stored: a stricter rule there is another schema.
+  expect(storedAsSent({ access: { read: true } }, { access: { read: { status: { equals: "published" } } } })).toBe(false);
+  // An empty object sent holds nothing to compare, so defaults may fill it.
+  expect(storedAsSent({ admin: {} }, { admin: { hidden: false } })).toBe(true);
+  expect(storedAsSent({ defaultValue: true }, { defaultValue: { x: 1 } })).toBe(false);
+});
+
+test("a lost create whose stored type has a field more isn't this create", async () => {
+  const s = freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" });
+  const more = { ...s, fields: [...s.fields, { name: "price", type: "number" }] };
+  on("POST /api/admin/collections", () => Promise.reject(new TypeError("Failed to fetch")));
+  on("GET /api/admin/collections/products", json(200, { id: "c9", schemaVersion: 1, schema: more, builtin: false, dataOnly: [] }));
+  const d = createDraft(null, s);
+  await expect(createFlow(d)).rejects.toMatchObject({ status: 0 });
+  expect(d.baseline).toBeNull();
 });

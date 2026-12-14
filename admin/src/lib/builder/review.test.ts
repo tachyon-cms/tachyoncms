@@ -133,6 +133,8 @@ test("a rename that also changes only the label is said once, by the rename line
   const r2 = reviewOf(preview(both), help);
   expect(texts(r2.touching)).toEqual(["Price is renamed to Price (USD). What's in it moves with it."]);
   expect(texts(r2.safe)).toEqual(["Price: help text change. No stored values change."]);
+  const display = { ...ctx, draft: posts([{ name: "priceUsd", type: "number", label: "Price (USD)", admin: { width: "50%" } }]) };
+  expect(texts(reviewOf(preview(both), display).safe)).toEqual(["Price: display settings change. No stored values change."]);
 });
 
 test("typeChanged to another kind", () => {

@@ -31,11 +31,9 @@ const body = (draft: Draft) => ({ schema: draft.compact(), renames: draft.rename
 export const fingerprint = (draft: Draft): string => canonicalJson(body(draft));
 
 /** Whether `stored` holds everything that was `sent`: each sent value equal, deep, with extra
- * keys the server filled in (upload and size defaults, `maxVersions`) allowed. A flag sent as
- * `true` or `{}` the server may store expanded, or the other way round. */
+ * keys the server filled in (upload and size defaults, `maxVersions`) allowed. */
 export function storedAsSent(sent: unknown, stored: unknown): boolean {
   const obj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-  if (sent === true || (obj(sent) && !Object.keys(sent).length)) return stored === true || obj(stored);
   if (Array.isArray(sent)) return Array.isArray(stored) && sent.length === stored.length && sent.every((v, i) => storedAsSent(v, stored[i]));
   if (obj(sent)) return obj(stored) && Object.entries(sent).every(([k, v]) => storedAsSent(v, stored[k]));
   return sent === stored;
