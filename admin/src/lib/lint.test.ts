@@ -59,8 +59,8 @@ test("tests keep the run-time <style> rule", () =>
 test("a link not built with resolve() is an error", () =>
   expect(rules('<a href="/admin/x/">x</a>', "src/lib/x.svelte")).toContain("svelte/no-navigation-without-resolve"));
 
-test("session.schemas under lib/fields, lib/form and lib/richtext is an error", () => {
-  for (const dir of ["fields", "form", "richtext"]) {
+test("session.schemas under lib/fields, lib/form, lib/richtext and lib/builder is an error", () => {
+  for (const dir of ["fields", "form", "richtext", "builder"]) {
     expect(rules("session.schemas.find(x);", `src/lib/${dir}/x.ts`)).toContain("no-restricted-syntax");
     expect(rules("<script>session.schemas;</script>", `src/lib/${dir}/X.svelte`)).toContain("no-restricted-syntax");
   }
@@ -84,7 +84,7 @@ test("a test under lib/fields may read session.schemas, but t(key) is still an e
 });
 
 test("t(key) with a variable is still an error there", () => {
-  for (const dir of ["fields", "form", "richtext"]) {
+  for (const dir of ["fields", "form", "richtext", "builder"]) {
     expect(rules("t(key);", `src/lib/${dir}/x.ts`)).toContain("no-restricted-syntax");
     expect(rules('document.createElement("style");', `src/lib/${dir}/x.ts`)).toContain("no-restricted-syntax");
   }

@@ -4,6 +4,9 @@ import type { Field, Schema, SchemaEntry } from "#lib/session.svelte.ts";
 import { ACCOUNT_KEYS, BLOCK_ROW_KEYS, RESERVED_FIELD_NAMES, builtInNames } from "./checks.ts";
 import { inBlockRow, levelOf } from "./moves.ts";
 
+/** What a tab goes by in its settings and the field list: its label, its name, else its place. */
+export const tabTitle = (tab: { label?: string; name?: string }, i: number): string => tab.label || tab.name || t("builder.settings.tabN", { n: i + 1 });
+
 export type Family = "basic" | "choices" | "content" | "layout" | "advanced";
 /** A type the picker offers: the stored `kind`, or for `virtual` a stored field reading through a
  * link, whose kind follows what it reads (D8c). */

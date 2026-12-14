@@ -10,7 +10,7 @@
   export const offersIndex = (f: Field, top: boolean) => top && typeof f.virtual !== "string" && indexable(f);
   /** Whether the Rules section has anything for `f`. */
   export const hasRules = (f: Field, top: boolean) =>
-    typeof f.virtual !== "string" && (["text", "textarea", "number", "relationship", "upload", "join"].includes(f.type) || !!shapeKey(f) || offersIndex(f, top));
+    typeof f.virtual !== "string" && (["text", "textarea", "number", "relationship", "upload", "join", "array", "blocks", "collapsible"].includes(f.type) || !!shapeKey(f) || offersIndex(f, top));
 </script>
 
 <script lang="ts">
@@ -96,6 +96,16 @@
     <Num label={t("builder.settings.minItems")} whole value={field.minRows} onwrite={(n) => draft.set(field, "minRows", n)} />
     <Num label={t("builder.settings.maxItems")} whole value={field.maxRows} onwrite={(n) => draft.set(field, "maxRows", n)} />
   </div>
+{/if}
+{#if field.type === "array" || field.type === "blocks"}
+  {@const rows = field.type === "array"}
+  <div class="pair">
+    <Num label={rows ? t("builder.settings.minRows") : t("builder.settings.minBlocks")} whole value={field.minRows} onwrite={(n) => draft.set(field, "minRows", n)} />
+    <Num label={rows ? t("builder.settings.maxRows") : t("builder.settings.maxBlocks")} whole value={field.maxRows} onwrite={(n) => draft.set(field, "maxRows", n)} />
+  </div>
+{/if}
+{#if field.type === "collapsible"}
+  <Check label={t("builder.settings.startClosed")} checked={field.initiallyCollapsed === true} onchange={(v) => draft.set(field, "initiallyCollapsed", v, false)} />
 {/if}
 {#if offersIndex(field, top)}
   <Check label={t("builder.settings.unique")} checked={field.unique === true} onchange={(v) => draft.set(field, "unique", v, false)} />

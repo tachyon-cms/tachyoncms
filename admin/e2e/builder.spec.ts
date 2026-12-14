@@ -1,5 +1,5 @@
 import type { APIRequestContext, Page } from "@playwright/test";
-import { expect, expectAccessible, signIn, test } from "./fixtures.ts";
+import { expect, expectAccessible, signIn, tab, test } from "./fixtures.ts";
 
 /** A hidden collection of its own, so browser projects running at once don't share a list. */
 async function made(admin: APIRequestContext, fields: unknown[]): Promise<string> {
@@ -8,13 +8,17 @@ async function made(admin: APIRequestContext, fields: unknown[]): Promise<string
   expect(res.status(), await res.text()).toBe(201);
   return slug;
 }
+/** The builder's live region; the editor view's sample publish box has one of its own. */
+const said = (page: Page) => page.locator('main > section > [role="status"]');
 const row = (page: Page, label: string) => page.getByRole("button", { name: new RegExp(`^${label}, `) });
 /** Scrolls the page to its top and waits till it's there. Scrolled down, the rows above an open
  * panel sit under the sticky bar, which axe counts as overlapping targets. So axe runs
  * unscrolled here; keyboard.spec.ts checks that focus never lands under the sticky bar. */
 async function atTop(page: Page) {
-  await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
-  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+  // Firefox scrolls back to a focused control while the panel's layout settles, so focus
+  // is let go first and the scroll tried again until it holds.
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await expect.poll(() => page.evaluate(() => (window.scrollTo({ top: 0, behavior: "instant" }), window.scrollY))).toBe(0);
 }
 const order = (page: Page) =>
   page
@@ -87,7 +91,7 @@ test.describe("the builder", { tag: "@cross" }, () => {
 
     await page.getByRole("button", { name: "Move Subtitle up" }).focus();
     await page.keyboard.press("Enter");
-    await expect(page.getByRole("status")).toHaveText("Moved Subtitle to position 3 of 4 in Notes.");
+    await expect(said(page)).toHaveText("Moved Subtitle to position 3 of 4 in Notes.");
     await expect(page.getByRole("button", { name: "Move Subtitle up" })).toBeFocused();
     expect(await order(page)).toEqual(["Title", "Summary", "Subtitle", "SEO"]);
 
@@ -101,7 +105,7 @@ test.describe("the builder", { tag: "@cross" }, () => {
 
     await page.getByRole("button", { name: "More: Summary" }).click();
     await page.getByRole("button", { name: "Delete" }).click();
-    await expect(page.getByRole("status")).toHaveText("Removed Summary. Undo it below the list.");
+    await expect(said(page)).toHaveText("Removed Summary. Undo it below the list.");
     await expect(row(page, "Subtitle")).toBeFocused();
     await expect(page.getByText("Removed when you save:")).toBeVisible();
     await expectAccessible(page);
@@ -132,7 +136,7 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await page.mouse.move(second.x + 10, second.y + second.height - 2, { steps: 5 });
     await expect(page.locator("li[data-line=after]")).toHaveCount(1);
     await page.mouse.up();
-    await expect(page.getByRole("status")).toHaveText("Moved First to position 2 of 3 in Notes.");
+    await expect(said(page)).toHaveText("Moved First to position 2 of 3 in Notes.");
     expect(await order(page)).toEqual(["Second", "First", "SEO"]);
   });
 
@@ -215,6 +219,86 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await expectAccessible(page);
   });
 
+  test("the editor view hides and shows a field by its Show only when… condition", async ({ page, admin }) => {
+    const slug = await made(admin, [
+      { name: "title", type: "text", label: "Title" },
+      { name: "kind", type: "select", label: "Kind", options: ["video", "text"] },
+      { name: "link", type: "url", label: "Link" },
+    ]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+    const view = page.getByRole("region", { name: "Editor view: how writers see Notes" });
+    await expect(view.getByRole("textbox", { name: "Link" })).toBeVisible();
+    await row(page, "Link").click();
+    const when = page.locator("li.row", { has: row(page, "Link") }).getByRole("group", { name: "Show only when…" });
+    await when.getByRole("combobox", { name: "Field" }).selectOption({ label: "Kind" });
+    await when.getByRole("combobox", { name: "Condition" }).selectOption({ label: "is" });
+    await when.getByRole("combobox", { name: "Value" }).selectOption("video");
+    // Kind is empty in the view, so Link goes; picking video brings it back.
+    await expect(view.getByRole("textbox", { name: "Link" })).toBeHidden();
+    await view.getByRole("combobox", { name: "Kind" }).selectOption("video");
+    await expect(view.getByRole("textbox", { name: "Link" })).toBeVisible();
+    await view.getByRole("combobox", { name: "Kind" }).selectOption("text");
+    await expect(view.getByRole("textbox", { name: "Link" })).toBeHidden();
+  });
+
+  test("the editor view updates as fields are added and selected", async ({ page, admin }) => {
+    const slug = await made(admin, [{ name: "title", type: "text", label: "Title" }]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+    const view = page.getByRole("region", { name: "Editor view: how writers see Notes" });
+    await expect(view.getByRole("heading", { name: "Add new note" })).toBeVisible();
+    await expect(view.getByRole("textbox", { name: "Title" })).toBeVisible();
+    await expect(view.getByRole("group", { name: "sample only" }).getByRole("button", { name: "Create" })).toBeDisabled();
+
+    await page.getByRole("button", { name: "Add field" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add a field to Notes" });
+    await dialog.getByRole("textbox", { name: "Label", exact: true }).fill("Subtitle");
+    await dialog.getByRole("button", { name: "Add field" }).click();
+    await expect(view.getByRole("textbox", { name: "Subtitle" })).toBeVisible();
+    // What's typed in the view stays through a change to the draft.
+    await view.getByRole("textbox", { name: "Title", exact: true }).fill("Kept");
+    await page.locator("li.row", { has: row(page, "Subtitle") }).getByRole("textbox", { name: "Label", exact: true }).fill("Strapline");
+    await expect(view.getByRole("textbox", { name: "Strapline" })).toBeVisible();
+    await expect(view.getByRole("textbox", { name: "Title", exact: true })).toHaveValue("Kept");
+    // The open row's field is outlined in the view.
+    await expect(view.locator(".frame.selected").getByRole("textbox", { name: "Strapline" })).toBeVisible();
+    await atTop(page);
+    await expectAccessible(page);
+
+    // Edit field comes after the field's own controls, and takes focus to its row.
+    await view.getByRole("textbox", { name: "Title", exact: true }).focus();
+    await tab(page);
+    await expect(page.locator(":focus")).toHaveAccessibleName("Edit field Title");
+    await page.keyboard.press("Enter");
+    await expect(row(page, "Title")).toBeFocused();
+    await expect(row(page, "Title")).toHaveAttribute("aria-expanded", "true");
+
+    // Under 1100 px the view is a tab of its own.
+    await page.setViewportSize({ width: 1000, height: 720 });
+    await expect(view).toBeHidden();
+    await page.getByRole("link", { name: "Editor view" }).click();
+    await expect(view).toBeVisible();
+    await expect(page.getByRole("list", { name: "Fields in Notes" })).toBeHidden();
+    // Switching tabs keeps the draft, and what was typed.
+    await expect(view.getByRole("textbox", { name: "Strapline" })).toBeVisible();
+    await expect(view.getByRole("textbox", { name: "Title", exact: true })).toHaveValue("Kept");
+    await expectAccessible(page);
+    await view.getByRole("textbox", { name: "Title", exact: true }).focus();
+    await tab(page);
+    await page.keyboard.press("Enter");
+    await expect(row(page, "Title")).toBeFocused();
+    await expect(page).toHaveURL(/tab=fields/);
+
+    // Wider again, the tab gives way to the list with the view beside it.
+    await page.getByRole("link", { name: "Editor view" }).click();
+    await expect(page).toHaveURL(/tab=view/);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await expect(page).toHaveURL(/tab=fields/);
+    await expect(page.getByRole("list", { name: "Fields in Notes" })).toBeVisible();
+    await expect(view).toBeVisible();
+  });
+
   test("link, join and virtual settings are set in the field's panel", async ({ page, admin }) => {
     const slug = await made(admin, [
       { name: "title", type: "text", label: "Title" },
@@ -248,5 +332,66 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await expect(title.getByRole("combobox", { name: "Field to show" })).toHaveValue("alt");
     await atTop(page);
     await expectAccessible(page);
+  });
+
+  test("container settings: block types, rich text tools and tabs", async ({ page, admin }) => {
+    const slug = await made(admin, [
+      { name: "title", type: "text", label: "Title" },
+      { name: "layout", type: "blocks", label: "Layout", blocks: [{ slug: "hero", labels: { singular: "Hero", plural: "Heroes" }, fields: [{ name: "heading", type: "text", label: "Heading" }] }] },
+      { name: "body", type: "richText", label: "Body", features: ["bold", "link", "block"], relationTo: ["topics"], blocks: [{ slug: "quote", fields: [] }] },
+      { type: "tabs", tabs: [{ label: "Main", fields: [{ name: "lede", type: "text", label: "Lede" }] }] },
+    ]);
+    await signIn(page, "admin");
+    await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+    await row(page, "Layout").click();
+    const layout = page.locator("li.row", { has: row(page, "Layout") });
+    const types = layout.getByRole("group", { name: "Block types" });
+    await expect(types.getByText("Slug: hero (fixed)")).toBeVisible();
+    // By keyboard, focus follows each step and never drops to the page.
+    await types.getByRole("button", { name: "Add block type" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(types.getByRole("button", { name: "New block type" })).toBeFocused();
+    await types.getByRole("combobox", { name: "Use a shared block" }).selectOption("callout");
+    await expect(types.getByText("Shared: Callout")).toBeVisible();
+    const edit = types.getByRole("link", { name: "Edit it" });
+    await expect(edit).toHaveAttribute("href", "/admin/content-types/edit/callout/?tab=fields");
+    await expect(edit).toBeFocused();
+    // WebKit's Tab skips links, so the next control is focused directly.
+    await types.getByRole("button", { name: "Remove from here" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(types.getByRole("button", { name: "Add block type" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    await expect(types.getByLabel("Singular").last()).toBeFocused();
+    await page.keyboard.type("Pull quote");
+    await expect(types.getByRole("textbox", { name: "Slug" })).toHaveValue("pull_quote");
+    await expect(page.getByRole("button", { name: "Add field to Pull quote" })).toBeVisible();
+    await atTop(page);
+    await expectAccessible(page);
+
+    await row(page, "Body").click();
+    const body = page.locator("li.row", { has: row(page, "Body") });
+    const tools = body.getByRole("group", { name: "Tools" });
+    await expect(tools.getByRole("checkbox", { name: "Blocks", exact: true })).toBeDisabled();
+    await expect(tools.getByRole("checkbox", { name: "Blocks", exact: true })).toHaveAccessibleDescription("Turn off Blocks in the text first");
+    await tools.getByRole("checkbox", { name: "All tools" }).check();
+    await body.getByRole("group", { name: "Links and embeds may point at" }).getByRole("checkbox", { name: "Photos" }).check();
+    await body.getByRole("group", { name: "Images and files in the text" }).getByRole("checkbox", { name: "Photos" }).check();
+    await expect(page.getByRole("button", { name: "Add field to File from Photos" })).toBeVisible();
+    await atTop(page);
+    await expectAccessible(page);
+
+    await row(page, "Tabs").click();
+    const tabs = page.locator("li.row", { has: row(page, "Tabs") });
+    const main = tabs.getByRole("group", { name: "Main" });
+    await main.getByRole("checkbox", { name: "Store fields under a name" }).check();
+    await expect(main.getByText("Lede will start empty in Main. What's in it now is removed when you save.")).toBeVisible();
+    await expect(main.getByRole("button", { name: "Remove Main" })).toBeDisabled();
+    await atTop(page);
+    await expectAccessible(page);
+    await main.getByRole("button", { name: "Move anyway" }).click();
+    await expect(main.getByRole("textbox", { name: "Name in the API" })).toHaveValue("main");
+    await tabs.getByRole("button", { name: "Add tab" }).click();
+    await expect(tabs.getByRole("group", { name: "Tab 2" }).getByRole("textbox", { name: "Label" })).toBeFocused();
   });
 });
