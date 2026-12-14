@@ -138,6 +138,15 @@ pub async fn get_by_slug(pool: &PgPool, slug: &str) -> Result<Collection, DbErro
     .ok_or(DbError::NotFound)
 }
 
+/// Collection `id`'s stored schema version, if it still exists.
+pub async fn version(pool: &PgPool, id: Uuid) -> Result<Option<i32>, DbError> {
+    Ok(
+        sqlx::query_scalar!("SELECT schema_version FROM collections WHERE id = $1", id)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
 pub async fn list(pool: &PgPool) -> Result<Vec<Collection>, DbError> {
     Ok(sqlx::query_as!(
         Collection,
