@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import type { APIRequestContext } from "@playwright/test";
 import { ADMIN, PASSWORD, apiAs, expect, expectAccessible, ownInstall, signIn, test } from "./fixtures.ts";
 
 /** Holds `slug`'s collection row in a transaction of its own, as a slow change would: a schema
@@ -8,10 +9,13 @@ async function hold(db: string, slug: string) {
   const held = new Promise<void>((done, fail) => {
     psql.stdout.on("data", (b: Buffer) => b.toString().includes("held") && done());
     psql.once("exit", (code) => fail(new Error(`psql exited with ${code}`)));
+    psql.once("error", fail);
   });
   psql.stdin.write(`BEGIN; SELECT 'held' FROM collections WHERE slug = '${slug}' FOR UPDATE;\n`);
   await held;
   return async () => {
+    // Its connection may have gone already, and then there's nothing to wait for.
+    if (psql.exitCode !== null || psql.signalCode !== null) return;
     const gone = new Promise((done) => psql.once("exit", done));
     psql.stdin.end("ROLLBACK;\n");
     await gone;
@@ -22,10 +26,11 @@ async function hold(db: string, slug: string) {
 test("a change over 6 documents runs as a job; leaving and coming back shows Changing… then the result", async ({ page }) => {
   const own = await ownInstall({ env: { TACHYON_JOBS__SCHEMA_INLINE_ROWS: "5" } });
   let release: (() => Promise<void>) | undefined;
+  let api: APIRequestContext | undefined;
   try {
     const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD }, headers: { origin: own.base } });
     expect(made.status()).toBe(201);
-    const api = await apiAs(ADMIN.email, PASSWORD, own.base);
+    api = await apiAs(ADMIN.email, PASSWORD, own.base);
     const res = await api.post("/api/admin/collections", {
       data: {
         slug: "notes",
@@ -74,17 +79,19 @@ test("a change over 6 documents runs as a job; leaving and coming back shows Cha
     await release();
     release = undefined;
     await expect(page.getByText(/^A change to Notes is running/)).toBeHidden({ timeout: 15_000 });
-    await expect(page.getByRole("button", { name: /^Excerpt, / })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Title, / })).toBeVisible();
+    await expect(page.getByRole("button", { name: /^Excerpt, / })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Add field", exact: true })).toBeEnabled();
 
     await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Content types" }).click();
+    await expect(page).toHaveURL(`${own.base}/admin/content-types/`);
+    await expect(notes).toBeVisible();
     await expect(notes).not.toContainText("Changing…");
     const { docs } = (await (await api.get("/api/notes?limit=10")).json()) as { docs: Record<string, unknown>[] };
     expect(docs).toHaveLength(6);
     for (const d of docs) expect(d).not.toHaveProperty("excerpt");
-    await api.dispose();
   } finally {
+    await api?.dispose();
     await release?.();
     await own.stop();
   }

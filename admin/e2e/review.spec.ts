@@ -460,10 +460,11 @@ test.describe("review and save", () => {
   test("users gets a Bio field; name can't be removed", async ({ page }) => {
     // Its own install: the shared one's users schema is everyone's.
     const own = await ownInstall();
+    let api: APIRequestContext | undefined;
     try {
       const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD }, headers: { origin: own.base } });
       expect(made.status()).toBe(201);
-      const api = await apiAs(ADMIN.email, PASSWORD, own.base);
+      api = await apiAs(ADMIN.email, PASSWORD, own.base);
       await signIn(page, { email: ADMIN.email }, own.base);
       await page.goto(`${own.base}/admin/content-types/edit/users/?tab=fields`);
       await expect(page.getByRole("heading", { level: 1, name: "Users › Edit fields" })).toBeVisible();
@@ -485,8 +486,8 @@ test.describe("review and save", () => {
       const entry = (await (await api.get("/api/admin/collections/users")).json()) as { schema: { fields: { name?: string }[] } };
       const without = { ...entry.schema, fields: entry.schema.fields.filter((f) => f.name !== "name") };
       expect((await api.put("/api/admin/collections/users", { data: { schema: without, confirm: true } })).status()).toBe(422);
-      await api.dispose();
     } finally {
+      await api?.dispose();
       await own.stop();
     }
   });
@@ -494,10 +495,11 @@ test.describe("review and save", () => {
   test("markup-like labels render as text in the builder and the review", async ({ page }) => {
     // Its own install, so these show in a sidebar no other test reads.
     const own = await ownInstall();
+    let api: APIRequestContext | undefined;
     try {
       const made = await page.request.post(`${own.base}/api/setup`, { data: { ...ADMIN, password: PASSWORD }, headers: { origin: own.base } });
       expect(made.status()).toBe(201);
-      const api = await apiAs(ADMIN.email, PASSWORD, own.base);
+      api = await apiAs(ADMIN.email, PASSWORD, own.base);
       const MARK = "<img src=x onerror=alert(1)>";
       const LONG = "w".repeat(300);
       const res = await api.post("/api/admin/collections", {
@@ -513,10 +515,11 @@ test.describe("review and save", () => {
       });
       expect(res.status(), await res.text()).toBe(201);
       expect((await api.post("/api/admin/collections", { data: { slug: "longest", labels: { singular: LONG, plural: LONG }, fields: [{ name: "title", type: "text" }] } })).status()).toBe(201);
-      await doc(api, "marked", { title: "Marked up", long: "long", kind: "x" });
-      const alerts: string[] = [];
-      page.on("dialog", (d) => void (alerts.push(d.message()), d.dismiss()));
+      const marked = await doc(api, "marked", { title: "Marked up", long: "long", kind: "x" });
+      // The page, and the review dialog: a modal sits in the top layer, so its overflow never
+      // widens the page and is measured on the dialog itself.
       const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+      const boxFits = () => dialog(page).evaluate((e) => e.scrollWidth <= e.clientWidth);
 
       await signIn(page, { email: ADMIN.email }, own.base);
       await expect(page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: MARK, exact: true })).toBeVisible();
@@ -529,6 +532,26 @@ test.describe("review and save", () => {
       await expect(types.getByRole("rowheader", { name: LONG, exact: true })).toBeVisible();
       expect(await fits()).toBe(true);
 
+      // The document's edit screen, and the list's filter, whose field picker lists the labels.
+      await page.goto(`${own.base}/admin/collections/marked/${marked}/`);
+      await expect(page.getByRole("textbox", { name: LONG })).toHaveValue("long");
+      expect(await fits()).toBe(true);
+      await page.goto(`${own.base}/admin/collections/marked/`);
+      await page.getByRole("button", { name: "Filter", exact: true }).click();
+      const filter = page.getByRole("group", { name: "Filter 1", exact: true }).getByLabel("Field");
+      await filter.selectOption({ label: LONG });
+      await expect(filter.getByRole("option", { name: MARK, exact: true })).toHaveCount(1);
+      expect(await fits()).toBe(true);
+
+      // A type named by one long word: the review's title.
+      await page.goto(`${own.base}/admin/content-types/edit/longest/?tab=fields`);
+      await add(page, "Text", "Extra");
+      let box = await review(page);
+      await expect(box.getByRole("heading", { level: 2 })).toHaveText(`Review changes to ${LONG}`);
+      expect(await boxFits()).toBe(true);
+      await box.getByRole("button", { name: "Save changes" }).click();
+      await expect(page.getByRole("button", { name: "No changes" })).toBeDisabled();
+
       await page.goto(`${own.base}/admin/content-types/edit/marked/?tab=fields`);
       await expect(row(page, MARK)).toBeVisible();
       await expect(row(page, LONG)).toBeVisible();
@@ -536,19 +559,27 @@ test.describe("review and save", () => {
       await expect(rowBox(page, "Kind").getByRole("textbox", { name: "Label Row 1" })).toHaveValue(MARK);
       expect(await fits()).toBe(true);
 
-      await page.getByRole("button", { name: `More: ${MARK}` }).click();
-      await page.getByRole("button", { name: "Delete" }).click();
+      // The long label alone: the button names it.
       await page.getByRole("button", { name: `More: ${LONG}` }).click();
       await page.getByRole("button", { name: "Delete" }).click();
-      const box = await review(page);
+      box = await review(page);
+      expect(await said(box)).toEqual([`${LONG} is removed. 1 of 1 ${MARK} has one; it's deleted from it.`]);
+      await expect(box.getByRole("button", { name: `Delete ${LONG} from 1 ${MARK} and save` })).toBeVisible();
+      expect(await boxFits()).toBe(true);
+      expect(await fits()).toBe(true);
+      await box.getByRole("button", { name: "Back to editing" }).click();
+
+      await page.getByRole("button", { name: `More: ${MARK}` }).click();
+      await page.getByRole("button", { name: "Delete" }).click();
+      box = await review(page);
       expect(await said(box)).toEqual([`${MARK} is removed. 1 of 1 ${MARK} has one; it's deleted from it.`, `${LONG} is removed. 1 of 1 ${MARK} has one; it's deleted from it.`]);
       await expect(box.getByRole("button", { name: `Delete ${MARK} from 1 ${MARK} and save` })).toBeVisible();
-      // Text, never markup: nothing became an image.
+      // Text, never markup: nothing became an image (the CSP fixture would catch a script).
       await expect(page.locator("main img, [role=dialog] img")).toHaveCount(0);
+      expect(await boxFits()).toBe(true);
       expect(await fits()).toBe(true);
-      expect(alerts).toEqual([]);
-      await api.dispose();
     } finally {
+      await api?.dispose();
       await own.stop();
     }
   });
