@@ -159,7 +159,10 @@
        draws it under the row. -->
   <div class="body" id="{uid}-body" hidden={!open}>
     {#if open}
-      <FieldSettings {draft} {field} {list} errorsId={errors.length ? `${uid}-errors` : undefined} />
+      <!-- Readable while a change runs; only editing is held. -->
+      <fieldset class="lock" disabled={b.locked}>
+        <FieldSettings {draft} {field} {list} errorsId={errors.length ? `${uid}-errors` : undefined} />
+      </fieldset>
     {/if}
   </div>
   <span class="meta" aria-hidden="true">
@@ -179,7 +182,7 @@
       {/if}
     </div>
   {/if}
-  <div class="acts">
+  <fieldset class="acts" disabled={b.locked}>
     <button type="button" data-act="up" aria-label={t("rows.moveUp", { row: label })} disabled={!up} onclick={() => up && go(up, "up")}><Icon name="up" /></button>
     <button type="button" data-act="down" aria-label={t("rows.moveDown", { row: label })} disabled={!down} onclick={() => down && go(down, "down")}
       ><Icon name="down" /></button
@@ -220,7 +223,7 @@
         {/if}
       </ul>
     </div>
-  </div>
+  </fieldset>
   <div class="kids">
   {#if field.type === "tabs"}
     {#each field.tabs ?? [] as tab, ti (ti)}
@@ -303,6 +306,13 @@
   }
   .acts {
     grid-area: acts;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  .lock {
+    display: contents;
   }
   .notes {
     grid-area: notes;

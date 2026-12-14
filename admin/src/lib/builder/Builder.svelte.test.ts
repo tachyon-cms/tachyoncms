@@ -262,7 +262,17 @@ test("a type with a change running opens read-only and reloads when it ends", as
   await vi.advanceTimersByTimeAsync(0);
   const time = new Date("2026-12-08T10:42:00Z").toLocaleTimeString("en", { hour: "numeric", minute: "2-digit" });
   expect(screen.getByText(`A change to Posts is running (started ${time}). You can edit once it's done.`)).toBeTruthy();
-  expect(screen.getByRole("button", { name: /^Title, / }).matches(":disabled")).toBe(true);
+  // Rows still open, so their settings can be read; only what edits is held.
+  const title = screen.getByRole("button", { name: /^Title, / });
+  expect(title.matches(":disabled")).toBe(false);
+  await fireEvent.click(title);
+  expect(title.getAttribute("aria-expanded")).toBe("true");
+  expect(screen.getByRole("textbox", { name: "Label" }).matches(":disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: "Move Excerpt up" }).matches(":disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: "More: Title" }).matches(":disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: "Add field" }).matches(":disabled")).toBe(true);
+  await fireEvent.click(title);
+  expect(title.getAttribute("aria-expanded")).toBe("false");
   // Dragging is held too, though the handle isn't a form control.
   Element.prototype.setPointerCapture = vi.fn();
   const handle = document.querySelector("li[data-row] .handle")!;
@@ -305,7 +315,9 @@ test("this tab's own running save holds the builder read-only", async () => {
   await reviewing((m, path) => (m === "POST" ? removal : m === "PUT" ? { job } : path.startsWith("/api/admin/jobs/") ? job : undefined));
   await fireEvent.click(await screen.findByRole("button", { name: "Delete Excerpt from 3 posts and save" }));
   await fireEvent.click(await screen.findByRole("button", { name: "Close" }));
-  expect(screen.getByRole("button", { name: /^Title, / }).matches(":disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: /^Title, / }).matches(":disabled")).toBe(false);
+  expect(screen.getByRole("button", { name: "More: Title" }).matches(":disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: "Add field" }).matches(":disabled")).toBe(true);
   expect((screen.getByRole("button", { name: "Review and save" }) as HTMLButtonElement).disabled).toBe(true);
   vi.useRealTimers();
 });

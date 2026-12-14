@@ -26,7 +26,7 @@
     <FieldRow {draft} {list} {field} {index} {depth} {selected} {onselect} />
   {/each}
 </ol>
-<button type="button" class="add" class:nested={depth > 0} onclick={() => (adding = true)}>
+<button type="button" class="add" class:nested={depth > 0} disabled={b.locked} onclick={() => (adding = true)}>
   <span aria-hidden="true">+</span>
   {depth > 0 ? t("builder.addTo", { label }) : t("builder.add.submit")}
 </button>

@@ -55,6 +55,7 @@
   let running = $state(false);
   let pending = $state<SchemaEntry["pendingJob"]>();
   let reloads = $state(0);
+  const locked = $derived(running || !!pending);
   // The Settings tab too, off the builder's own code, once it's asked for.
   let SettingsTab = $state<typeof import("./settings/SettingsTab.svelte").default>();
   $effect(() => {
@@ -191,7 +192,7 @@
     fieldOf: (k) => byKey.get(k),
     focus: (f, act, or) => void focus(f, act, or),
     get locked() {
-      return running || !!pending;
+      return locked;
     },
     get drag() {
       return drag;
@@ -312,7 +313,7 @@
           type="button"
           class="primary"
           bind:this={reviewButton}
-          disabled={checks.length > 0 || !draft.dirty || running || !!pending}
+          disabled={checks.length > 0 || !draft.dirty || locked}
           aria-describedby={checks.length ? "builder-errors" : undefined}
           onclick={async () => {
             refused = [];
@@ -371,16 +372,18 @@
           {/if}
         {/snippet}
         {#if loaded}
-          <!-- Read-only while a change runs: the server would refuse another anyway (D18). -->
-          <fieldset class="lock" disabled={running || !!pending}>
+          <!-- Read-only while a change runs, as the server would refuse another (D18); the rows
+               hold their own editing controls, so they still open to be read. -->
           {#if tab === "settings"}
             {@render errorSummary()}
-            {#if SettingsTab}<SettingsTab {draft} world={loaded.world} focusOn={focusing} onfocused={() => (focusing = null)} />{/if}
+            <fieldset class="lock" disabled={locked}>
+              {#if SettingsTab}<SettingsTab {draft} world={loaded.world} focusOn={focusing} onfocused={() => (focusing = null)} />{/if}
+            </fieldset>
           {:else}
             <div class="list">
               {@render errorSummary()}
               <FieldList {draft} list={draft.schema.fields} label={name} depth={0} {selected} onselect={(f) => (selected = f)} />
-              <Removed {draft} />
+              <fieldset class="lock" disabled={locked}><Removed {draft} /></fieldset>
             </div>
           {/if}
           {#if EditorView}
@@ -389,7 +392,6 @@
               <EditorView {draft} world={loaded.world} baseline={loaded.entry} {selected} onselect={pick} hidden={tab === "settings"} />
             {/key}
           {/if}
-          </fieldset>
         {/if}
         <p class="vh" role="status">{said}</p>
       </section>
@@ -434,7 +436,7 @@
     max-width: none;
   }
   @media (width < 960px) {
-    .split > .lock > :global(.view) {
+    .split > :global(.view) {
       margin-top: 1.5rem;
     }
   }
@@ -451,7 +453,7 @@
       align-items: start;
     }
     /* Under the top bar, scrolling on its own, so it stays beside whichever row is open. */
-    .split > .lock > :global(.view) {
+    .split > :global(.view) {
       position: sticky;
       top: 4rem;
       max-height: calc(100vh - 5rem);
@@ -459,8 +461,8 @@
     }
   }
   @media (960px <= width < 1100px) {
-    .split:not(.viewing) > .lock > :global(.view),
-    .split.viewing > .lock > .list {
+    .split:not(.viewing) > :global(.view),
+    .split.viewing > .list {
       display: none;
     }
   }
