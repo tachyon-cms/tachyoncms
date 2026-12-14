@@ -139,13 +139,15 @@ export async function newUser(admin: APIRequestContext, role: Role, name = uniqu
 }
 
 /** An empty install of its own, server and proxy, for a test that can't share the main one. */
-export async function ownInstall(opts: { lockoutAttempts?: number | null } = {}) {
+export async function ownInstall(opts: { lockoutAttempts?: number | null; env?: Record<string, string> } = {}) {
   const port = await freePort();
   const base = `https://localhost:${port}`;
   const server = await startServer({ ...opts, publicUrl: base });
   const proxy = await startProxy(server.url, port);
   return {
     base,
+    /** Its database's URL. */
+    db: server.db,
     async stop() {
       await proxy.stop();
       await server.stop();
