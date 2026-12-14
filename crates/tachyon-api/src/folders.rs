@@ -270,11 +270,16 @@ pub(crate) async fn retry_stale(
         }
     };
     // A collection added elsewhere, named before this server's reload: caught up first, so
-    // only a slug that's truly unknown is refused.
-    if names_unknown(&state, &body)
-        && let Err(e) = state.schemas.reload(&state.pool).await
-    {
-        return ApiError::from(e).into_response();
+    // only a slug that's truly unknown is refused. Only when the stored folders are newer,
+    // so an unknown slug on a current server costs one read, not a reload.
+    if let Some(c) = names_unknown(&state, &body) {
+        let behind = match tachyon_db::collections::version(&state.pool, c.id).await {
+            Ok(v) => v.is_some_and(|v| v > c.schema_version),
+            Err(e) => return ApiError::from(e).into_response(),
+        };
+        if behind && let Err(e) = state.schemas.reload(&state.pool).await {
+            return ApiError::from(e).into_response();
+        }
     }
     let again = || Request::from_parts(parts.clone(), Body::from(body.clone()));
     for _ in 0..RETRIES {
@@ -293,31 +298,22 @@ pub(crate) async fn retry_stale(
     next.run(again()).await
 }
 
-/// Whether `body`, a write to the folders, names a collection their cached `collections`
-/// options don't list.
-fn names_unknown(state: &AppState, body: &[u8]) -> bool {
-    let Some(named) = serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|b| b.get("collections").and_then(Value::as_array).cloned())
-    else {
-        return false;
-    };
-    let Some(c) = state
+/// The cached folders collection, when `body`, a write to the folders, names a collection
+/// its `collections` options don't list.
+fn names_unknown(state: &AppState, body: &[u8]) -> Option<std::sync::Arc<Collection>> {
+    let body = serde_json::from_slice::<Value>(body).ok()?;
+    let named = body.get("collections")?.as_array()?;
+    let c = state
         .schemas
         .get(folders::FOLDERS)
-        .filter(|c| c.is_folders())
-    else {
-        return false;
-    };
+        .filter(|c| c.is_folders())?;
     let options = c.schema.fields.iter().find_map(|f| match &f.kind {
         FieldKind::Select { options, .. } if f.name == "collections" => Some(options),
         _ => None,
-    });
-    let Some(options) = options else {
-        return false;
-    };
+    })?;
     named
         .iter()
         .filter_map(Value::as_str)
         .any(|slug| !options.iter().any(|o| o.value() == slug))
+        .then_some(c)
 }
