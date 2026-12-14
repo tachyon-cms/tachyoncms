@@ -58,3 +58,34 @@ test("tests keep the run-time <style> rule", () =>
 
 test("a link not built with resolve() is an error", () =>
   expect(rules('<a href="/admin/x/">x</a>', "src/lib/x.svelte")).toContain("svelte/no-navigation-without-resolve"));
+
+test("session.schemas under lib/fields, lib/form and lib/richtext is an error", () => {
+  for (const dir of ["fields", "form", "richtext"]) {
+    expect(rules("session.schemas.find(x);", `src/lib/${dir}/x.ts`)).toContain("no-restricted-syntax");
+    expect(rules("<script>session.schemas;</script>", `src/lib/${dir}/X.svelte`)).toContain("no-restricted-syntax");
+  }
+  // The list and the route pages keep reading the session.
+  expect(rules("session.schemas.find(x);", "src/lib/list/x.ts")).toEqual([]);
+});
+
+test("destructuring schemas from session is an error there too", () => {
+  expect(rules("const { schemas } = session;", "src/lib/form/x.ts")).toContain("no-restricted-syntax");
+  expect(rules("let s; ({ schemas: s } = session);", "src/lib/form/x.ts")).toContain("no-restricted-syntax");
+});
+
+test("session[\"schemas\"] and an alias of session are errors there too", () => {
+  expect(rules('session["schemas"].find(x);', "src/lib/fields/x.ts")).toContain("no-restricted-syntax");
+  expect(rules("const s = session; s.schemas;", "src/lib/richtext/x.ts")).toContain("no-restricted-syntax");
+});
+
+test("a test under lib/fields may read session.schemas, but t(key) is still an error there", () => {
+  expect(rules("session.schemas = [];", "src/lib/fields/x.test.ts")).toEqual([]);
+  expect(rules("t(key);", "src/lib/fields/x.test.ts")).toContain("no-restricted-syntax");
+});
+
+test("t(key) with a variable is still an error there", () => {
+  for (const dir of ["fields", "form", "richtext"]) {
+    expect(rules("t(key);", `src/lib/${dir}/x.ts`)).toContain("no-restricted-syntax");
+    expect(rules('document.createElement("style");', `src/lib/${dir}/x.ts`)).toContain("no-restricted-syntax");
+  }
+});

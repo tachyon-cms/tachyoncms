@@ -2,7 +2,7 @@ import { getContext } from "svelte";
 import type { Query } from "#lib/api/where.ts";
 import type { ListAt } from "#lib/form/conditions.ts";
 import type { LinkCache } from "#lib/form/values.ts";
-import type { Field } from "#lib/session.svelte.ts";
+import { type Field, type SchemaEntry, session } from "#lib/session.svelte.ts";
 
 /** What every field editor takes (D12). Layout kinds, relationships, rich text and plugins
  * take the same. */
@@ -38,6 +38,9 @@ export type FormContext = {
   mode: "create" | "edit";
   links: LinkCache;
   fields: Field[];
+  /** The schema list the form draws from: shared blocks, link targets. Step 1's screens hold
+   * `session.schemas`; the builder's editor view, the stored list with its draft in (D10). */
+  schemas: SchemaEntry[];
   invalid: Map<string, { message: string; owner: object }>;
   /** What the field at data path `path` gets inside a group, tab, row or collapsible; without
    * it, everything is writable and error-free. */
@@ -60,9 +63,14 @@ export const FORM = Symbol("form");
  * a function, since a row that moves changes its path. */
 export const LISTS = Symbol("lists");
 export const listsHere = (): (() => ListAt[]) => getContext<() => ListAt[]>(LISTS) ?? (() => []);
-/** The form's context; outside a form (a filter row), an edit with nothing known. */
-export const formContext = (): FormContext =>
-  getContext<FormContext>(FORM) ?? { mode: "edit", links: new Map(), fields: [], invalid: new Map() };
+/** The form's context. Outside any form (tests, stray mounts), an edit with nothing known but
+ * the stored schemas; every screen sets its own. */
+export const formContext = (): FormContext => getContext<FormContext>(FORM) ?? outside();
+function outside(): FormContext {
+  if (import.meta.env.DEV) console.warn("An editor was drawn outside any form; it reads the stored schemas.");
+  // eslint-disable-next-line no-restricted-syntax -- outside any form, the stored schemas are the only ones.
+  return { mode: "edit", links: new Map(), fields: [], schemas: session.schemas, invalid: new Map() };
+}
 
 export type Option = { value: string; label: string };
 /** A select's or radio's options, each with a label (a bare value is its own). */

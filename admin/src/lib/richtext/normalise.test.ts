@@ -32,11 +32,11 @@ test("the fixtures cover every node and mark the server takes", () => {
 
 test.each(named)("%s: canonical(stored) == canonical(normalise(editorOutput))", (_, f) => {
   expect(canonical(f.stored)).toEqual(f.canonical);
-  expect(canonical(normalise(f.editorOutput, body))).toEqual(f.canonical);
+  expect(canonical(normalise(f.editorOutput, [], body))).toEqual(f.canonical);
 });
 
 test.each(edited)("%s: normalise(edited.output) == edited.expected", (_, e) => {
-  expect(normalise(e.output, body)).toEqual(e.expected);
+  expect(normalise(e.output, [], body)).toEqual(e.expected);
 });
 
 describe("normalise", () => {
@@ -44,6 +44,7 @@ describe("normalise", () => {
     const cache: LinkCache = new Map();
     const out = normalise(
       { type: "doc", content: [{ type: "relationship", attrs: { relationTo: "authors", value: { id: "a1", name: "Ann" } } }] },
+      [],
       body,
       cache,
     );
@@ -56,7 +57,7 @@ describe("normalise", () => {
     const out = normalise({
       type: "doc",
       content: [{ type: "paragraph", content: [{ type: "text", text: "x", marks: [{ type: "link", attrs: { href: null, doc } }] }] }],
-    });
+    }, []);
     expect(out.content?.[0].content?.[0].marks?.[0].attrs).toEqual({ doc: { relationTo: "posts", value: "p1" } });
   });
 
@@ -64,7 +65,7 @@ describe("normalise", () => {
     const out = normalise({
       type: "doc",
       content: [{ type: "paragraph", content: [{ type: "text", text: "x", marks: [{ type: "link", attrs: { href: null, doc: null } }] }] }],
-    });
+    }, []);
     expect(out.content?.[0].content?.[0].marks?.[0].attrs).not.toHaveProperty("href");
   });
 
@@ -75,7 +76,7 @@ describe("normalise", () => {
     ["text on a paragraph", { type: "doc", content: [{ type: "paragraph", text: "x" }] }, /key "text" on "paragraph"/],
     ["content in a leaf", { type: "doc", content: [{ type: "horizontalRule", content: [] }] }, /key "content" on "horizontalRule"/],
   ])("throws on %s", (_, doc, message) => {
-    expect(() => normalise(doc as JSONContent)).toThrow(message);
+    expect(() => normalise(doc as JSONContent, [])).toThrow(message);
   });
 
   test.each([
@@ -87,14 +88,14 @@ describe("normalise", () => {
     ["Objective_C-2", "Objective_C-2"],
     ["", ""],
   ])("a code block language %j is sent as %j", (language, sent) => {
-    const out = normalise({ type: "doc", content: [{ type: "codeBlock", attrs: { language }, content: [{ type: "text", text: "x" }] }] });
+    const out = normalise({ type: "doc", content: [{ type: "codeBlock", attrs: { language }, content: [{ type: "text", text: "x" }] }] }, []);
     expect(out.content?.[0].attrs?.language).toBe(sent);
   });
 
   test("leaves its input as it was", () => {
     const input: JSONContent = { type: "doc", content: [{ type: "orderedList", attrs: { start: 1, type: "a" }, content: [] }] };
     const copy = structuredClone(input);
-    normalise(input, body);
+    normalise(input, [], body);
     expect(input).toEqual(copy);
   });
 });
