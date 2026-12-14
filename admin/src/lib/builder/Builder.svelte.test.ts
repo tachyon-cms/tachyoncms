@@ -318,6 +318,8 @@ test("this tab's own running save holds the builder read-only", async () => {
   expect(screen.getByRole("button", { name: /^Title, / }).matches(":disabled")).toBe(false);
   expect(screen.getByRole("button", { name: "More: Title" }).matches(":disabled")).toBe(true);
   expect(screen.getByRole("button", { name: "Add field" }).matches(":disabled")).toBe(true);
+  // Excerpt's Undo too: undoing it would edit the draft the job is saving.
+  expect(screen.getByRole("button", { name: /Undo/ }).matches(":disabled")).toBe(true);
   expect((screen.getByRole("button", { name: "Review and save" }) as HTMLButtonElement).disabled).toBe(true);
   vi.useRealTimers();
 });

@@ -99,7 +99,8 @@ export async function confirmSave(draft: Draft, slug: string, preview: Preview, 
     let stored = await request<SchemaEntry>("GET", entryPath(slug), { signal: h.signal }).catch(() => undefined);
     // Or it's running as a job, whose end says which.
     const job = stored?.pendingJob;
-    if (job) stored = (await run<{ collection: SchemaEntry }>(Promise.resolve({ job: job as JobStatus }), h)).collection;
+    // Only a change job can be this save; a preview's would never say it landed.
+    if (job?.kind === "schema_change") stored = (await run<{ collection: SchemaEntry }>(Promise.resolve({ job: job as JobStatus }), h)).collection;
     if (stored?.schemaVersion !== sent + 1 || canonicalJson(stored.schema) !== canonicalJson(draft.compact())) throw networkError();
     entry = stored;
   }

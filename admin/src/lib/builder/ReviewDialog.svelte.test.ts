@@ -233,14 +233,18 @@ test("a save job that fails after Close opens the dialog again with the problem"
   expect(onrunning.mock.calls).toEqual([[true], [false]]);
 });
 
-test("a preview job that ends after Close shows when opened again", async () => {
+test("a preview job that ends after Close opens the review, and it's kept for the next open", async () => {
   vi.useFakeTimers();
   on(PREVIEW, { job: job("queued") });
   on("GET /api/admin/jobs/j1", job("done", removal(3)));
   const { component } = open();
   await settle();
   await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  expect(dialog()).toBeNull();
   await settle(1000);
+  expect(dialog()).not.toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Back to editing" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Back to editing" }));
   expect(dialog()).toBeNull();
   component.start();
   await settle();
@@ -364,4 +368,22 @@ test("saving hands the builder the saved entry", async () => {
   const { onentry } = open();
   await fireEvent.click(await screen.findByRole("button", { name: "Delete Excerpt from 3 posts and save" }));
   await vi.waitFor(() => expect(onentry).toHaveBeenCalledWith(saved));
+});
+
+test("a save job refused as stale after Close opens the stale dialog", async () => {
+  vi.useFakeTimers();
+  const theirs = posts(5, [{ name: "title", type: "text", label: "Title" }, { name: "rating", type: "number", label: "Rating" }]);
+  on(PREVIEW, removal(3));
+  on(PUT, { job: job("queued") });
+  on("GET /api/admin/jobs/j1", job("failed", { status: 409, problem: { title: "Conflict", code: "stale" } }));
+  on(GET, theirs);
+  open();
+  await settle();
+  await fireEvent.click(screen.getByRole("button", { name: "Delete Excerpt from 3 posts and save" }));
+  await settle();
+  await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  expect(dialog()).toBeNull();
+  await settle(1000);
+  expect(dialog()).not.toBeNull();
+  expect(screen.getByText("Someone changed Posts since you opened it: added Rating, removed Excerpt.")).toBeTruthy();
 });

@@ -129,11 +129,15 @@
     void show({ is: "checking" });
     try {
       const r = await review(draft, slug, hooks(n, signal));
+      // A review that ran as a job may end after [Close]: it opens again to say it's ready.
+      const viaJob = jobbing;
       settled();
       if (n !== seq) return;
       // The builder already shows what its own checks refuse.
       if ("errors" in r) return close();
-      void show({ is: "review", preview: r.preview, review: reviewOf(r.preview, ctx(r.titles)), for: fingerprint(draft) });
+      // The fingerprint is taken at the answer, not the send: the builder is locked or behind
+      // this modal meanwhile, so the draft can't have changed in between.
+      void show({ is: "review", preview: r.preview, review: reviewOf(r.preview, ctx(r.titles)), for: fingerprint(draft) }, viaJob);
     } catch (e) {
       settled();
       if (n === seq) await refused(e, n, signal);

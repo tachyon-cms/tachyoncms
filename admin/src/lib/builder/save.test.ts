@@ -217,3 +217,12 @@ test("a job that went missing isn't a changed content model", async () => {
   expect(session.modelChanged).toBe(false);
   vi.useRealTimers();
 });
+
+test("a lost answer follows only a change job, not another kind", async () => {
+  const draft = createDraft(posts());
+  draft.schema.fields[0].label = "Heading";
+  on(PUT, () => Promise.reject(new TypeError("Failed to fetch")));
+  on(GET, json(200, { ...posts(4), pendingJob: { id: "j1", kind: "schema_preview", state: "running", runAt: "2026-12-08T10:42:00Z" } }));
+  await expect(confirmSave(draft, "posts", preview())).rejects.toMatchObject({ status: 0 });
+  expect(calls("GET /api/admin/jobs/j1")).toHaveLength(0);
+});
