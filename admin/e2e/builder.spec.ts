@@ -1,5 +1,5 @@
 import type { APIRequestContext, Page } from "@playwright/test";
-import { expect, expectAccessible, signIn, tab, test } from "./fixtures.ts";
+import { everyKind, expect, expectAccessible, signIn, tab, test } from "./fixtures.ts";
 
 /** A hidden collection of its own, so browser projects running at once don't share a list. */
 async function made(admin: APIRequestContext, fields: unknown[]): Promise<string> {
@@ -459,6 +459,29 @@ test.describe("the builder", { tag: "@cross" }, () => {
     await expect(settings.getByRole("textbox", { name: "Permalink" })).toBeFocused();
     await atTop(page);
     await expectAccessible(page);
+  });
+
+  // One test a kind, each opening its own row: 24 axe runs in one test passed two minutes on
+  // CI's Firefox.
+  test.describe("a row open of every kind passes axe", () => {
+    let slug = "";
+    test.beforeAll(async ({ admin }) => {
+      slug = `fl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const res = await admin.post("/api/admin/collections", { data: { slug, labels: { singular: "Note", plural: "Notes" }, admin: { hidden: true }, fields: everyKind(slug) } });
+      expect(res.status(), await res.text()).toBe(201);
+    });
+    for (const [i, field] of everyKind("x").entries()) {
+      test(`${field.label ?? field.type}`, async ({ page }) => {
+        await signIn(page, "admin");
+        await page.goto(`/admin/content-types/edit/${slug}/?tab=fields`);
+        const rows = page.getByRole("list", { name: "Fields in Notes" }).locator(":scope > li > .toggle");
+        await expect(rows).toHaveCount(everyKind(slug).length);
+        await rows.nth(i).click();
+        await expect(rows.nth(i)).toHaveAttribute("aria-expanded", "true");
+        await atTop(page);
+        await expectAccessible(page);
+      });
+    }
   });
 
   test("Files asks before it's turned on, and the largest file stays within the server's limit", async ({ page, admin }) => {

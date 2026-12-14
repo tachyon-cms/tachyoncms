@@ -117,6 +117,9 @@
   }
   :global(.section > div) {
     display: grid;
+    /* Not as wide as its widest control: Firefox and Safari size an input's track by its
+       `size`, which pushed the page past 320 px. */
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.75rem;
     min-width: 0;
     overflow-wrap: anywhere;
