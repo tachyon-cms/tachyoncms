@@ -152,8 +152,7 @@
    * still read every schema, since one without the Schemas ability gets 404 for any. */
   async function gone(): Promise<boolean> {
     await loadSession();
-    // The server's list as it is now, which is the point here, not a form's schemas.
-    // eslint-disable-next-line no-restricted-syntax
+    // eslint-disable-next-line no-restricted-syntax -- the server's list as it is now, not a form's schemas
     return !!session.access?.schemas && !session.schemas.some((e) => e.schema.slug === slug);
   }
 
@@ -178,8 +177,11 @@
     } catch (e) {
       if (e instanceof ApiError && e.status === 0) return lost();
       if (e instanceof ApiError && e.status === 404 && (await gone())) return { done: null };
+      // The schema's one queue holds changes too: only a delete's job is followed; someone's
+      // queued change keeps its refusal, to try again once it ends.
       const id = queuedJob(e);
-      if (id) return { job: { id } as JobStatus };
+      const queued = id ? await request<JobStatus>("GET", `/api/admin/jobs/${encodeURIComponent(id)}`, { signal: stop.signal }).catch(() => undefined) : undefined;
+      if (queued?.kind === "schema_delete") return { job: queued };
       throw e;
     }
   }
@@ -197,6 +199,7 @@
     }
     // Only the version moved. Never resent on its own: they confirmed the version before.
     draft.version = stored.schemaVersion;
+    onentry(stored);
     moved = true;
     await loadPreview();
   }
@@ -235,9 +238,11 @@
         // Not stopped by leaving: the session reloads and other tabs hear once it ends.
         await follow(out.job.id, { onState: (s) => (jobState = s) });
       }
-      await loadSession();
+      // A job's end says only that it ended: deleted once the type is gone. A 204 says so itself.
+      const deleted = "job" in out ? await gone() : (await loadSession(), true);
       announceSchemas();
       if (stop.signal.aborted) return;
+      if (!deleted) throw new ApiError({ status: 409, title: t("builder.delete.stillThere", { name }) });
       const said = t("builder.delete.done", { name });
       // The type is gone: its unsaved edits have nothing left to be saved to, so leaving doesn't ask.
       draft.baseline = $state.snapshot(draft.schema);
