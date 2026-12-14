@@ -27,6 +27,13 @@ test("screens are told apart by their URL", () => {
   expect(screenOf("someUrl", "")).toBeUndefined();
 });
 
+test("the content types routes are their own screen kinds", () => {
+  expect(screenOf('"/admin/content-types/"', "")).toBe("content types");
+  expect(screenOf('"/admin/content-types/new/?kind=global"', "")).toBe("content type create");
+  expect(screenOf("`/admin/content-types/edit/${slug}/?tab=fields`", "")).toBe("builder");
+  expect(screenOf("/\\/admin\\/content-types\\/edit\\/new\\/$/", "")).toBe("builder");
+});
+
 test("a screen or dialog with axe after it is checked; one without, or with axe only before it, isn't", () => {
   const src = `
 test("a", async ({ page }) => {

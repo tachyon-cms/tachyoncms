@@ -16,7 +16,7 @@
   let { field, path, value, errors, compact }: FieldProps = $props();
   const form = formContext();
   const slug = $derived(field.collection as string);
-  const target = $derived(schemaOf(slug));
+  const target = $derived(schemaOf(slug, form.schemas));
   const names = $derived(labelOf(target ?? { slug }));
   const dates = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" });
 
@@ -50,7 +50,12 @@
   }
 </script>
 
-{#if form.mode !== "create"}
+{#if form.sample}
+  <!-- A sample form has no document for anything to link to yet. -->
+  <Field {field} {errors} readOnly {compact} layout="fieldset">
+    <p class="hint">{form.sample.join(names.plural)}</p>
+  </Field>
+{:else if form.mode !== "create"}
   <Field {field} {errors} readOnly {compact} layout="fieldset">
     {#if shown.docs.length}
       <table aria-label={fieldLabel(field)}>

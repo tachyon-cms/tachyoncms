@@ -361,7 +361,7 @@ pub(crate) async fn check_schema(
     if current == schema_version {
         Ok(())
     } else {
-        Err(DbError::SchemaChanged)
+        Err(DbError::SchemaChanged(collection_id))
     }
 }
 

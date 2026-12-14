@@ -1,8 +1,10 @@
 //! Hostile files made on the spot, so the repository stays small: headers claiming far more
 //! pixels than the file holds, animations whose frames add up past the cap, and files that
 //! are two formats at once. The committed fixtures beside them are in `fixtures/uploads`.
+//! Also the slug renaming the admin's schema fixtures share, so each case gets slugs of its own.
 
 use image::{DynamicImage, ImageFormat, RgbImage};
+use serde_json::Value;
 use tachyon_media::fixtures::{encoded, gradient};
 
 /// The committed fixture `name`, from `tests/fixtures/uploads`.
@@ -181,4 +183,42 @@ fn crc32(bytes: &[u8]) -> u32 {
         }
     }
     !c
+}
+
+/// `v` with every slug in `slugs` that it names given `suffix`: in `blockRef`, in
+/// `relationTo`, and as a key of an upload field's `collections`.
+pub fn suffix_slugs(v: &mut Value, slugs: &[String], suffix: &str) {
+    let rename = |s: &mut String| {
+        if slugs.contains(s) {
+            s.push_str(suffix);
+        }
+    };
+    match v {
+        Value::Object(o) => {
+            if let Some(Value::Object(nodes)) = o.get_mut("collections") {
+                *nodes = std::mem::take(nodes)
+                    .into_iter()
+                    .map(|(mut k, v)| {
+                        rename(&mut k);
+                        (k, v)
+                    })
+                    .collect();
+            }
+            for (k, inner) in o.iter_mut() {
+                match (k.as_str(), inner) {
+                    ("blockRef" | "relationTo" | "collection", Value::String(s)) => rename(s),
+                    ("relationTo", Value::Array(a)) => a
+                        .iter_mut()
+                        .filter_map(|x| match x {
+                            Value::String(s) => Some(s),
+                            _ => None,
+                        })
+                        .for_each(rename),
+                    (_, inner) => suffix_slugs(inner, slugs, suffix),
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| suffix_slugs(x, slugs, suffix)),
+        _ => {}
+    }
 }

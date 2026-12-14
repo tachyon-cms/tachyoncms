@@ -407,7 +407,8 @@ async fn admin_is_checked_and_saved_as_a_change(pool: PgPool) {
 /// `livePreview` that comes to nothing after the defaults is `null`.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn previews_go_by_what_the_caller_can_read(pool: PgPool) {
-    let admin = site(&pool).await;
+    // Only its schemas: the Admin's instance is started below, once this test's exist too.
+    let _ = site(&pool).await;
     let setup = admin_app_again(&pool).await;
     let private = json!({"name": "path", "type": "text", "access": {"read": false}});
     for schema in [
@@ -424,6 +425,9 @@ async fn previews_go_by_what_the_caller_can_read(pool: PgPool) {
     ] {
         ok(&setup, "POST", "/api/admin/collections", Some(schema)).await;
     }
+    // Started after the schemas exist, so it has them without waiting for the NOTIFY that
+    // tells an instance started earlier.
+    let admin = app(&pool, ADMIN).await;
     let secret = ok(
         &admin,
         "POST",

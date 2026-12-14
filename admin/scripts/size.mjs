@@ -13,10 +13,12 @@ export const CEILINGS = {
   largest: ["largest chunk", 170],
   total: ["JS and CSS together", 700],
   css: ["CSS", 30],
+  builder: ["builder route", 45],
 };
 /** The build as measured on 2026-12-07 plus 10%, rounded up to a whole KB: growth shows here
- * long before it reaches a ceiling. Never above the ceilings. */
-export const BUDGETS = { signIn: 67, largest: 148, total: 325, css: 16 };
+ * long before it reaches a ceiling. Never above the ceilings. `builder`, `total` and `css` are
+ * admin step 2's limits until its last step measures the build again. */
+export const BUDGETS = { signIn: 67, largest: 148, total: 380, css: 20, builder: 45 };
 const gz = (p) => gzipSync(readFileSync(p), { level: 9 }).length;
 
 function* walk(dir) {
@@ -39,6 +41,8 @@ export function measure(buildDir) {
   // time; the router's dictionary in app.js names that node.
   let signInFiles = [];
   let noSignInNode = false;
+  let builderFiles = [];
+  let noBuilderNode = false;
   if (existsSync(join(buildDir, "index.html"))) {
     const html = readFileSync(join(buildDir, "index.html"), "utf8");
     const preloads = [...html.matchAll(/<link\b[^>]*>/g)]
@@ -58,18 +62,42 @@ export function measure(buildDir) {
       const node = files.find((f) => n !== undefined && f.startsWith(`_app/immutable/nodes/${n}.`) && f.endsWith(".js"));
       if (node) signInFiles.push(node);
       else noSignInNode = true;
+      builderFiles = builderOwn(buildDir, readFileSync(join(buildDir, entry), "utf8"), files);
+      noBuilderNode = !builderFiles;
     }
     signInFiles = staticImports(buildDir, signInFiles, files);
+    if (builderFiles) builderFiles = builderFiles.filter((f) => !signInFiles.includes(f));
   }
   return {
     signIn: sum(signInFiles),
     largest: Math.max(0, ...app.filter((f) => f.endsWith(".js")).map(size)),
     total: sum(app),
     css: sum(app.filter((f) => f.endsWith(".css"))),
+    builder: sum(builderFiles ?? []),
     maps,
     noPreload,
     noSignInNode,
+    noBuilderNode,
   };
+}
+
+const EDIT = "/content-types/edit/[slug]";
+/** The node file of route `id` in app.js's dictionary (`"/id":[~7,[0,5]]`, page node first). */
+const nodeOf = (app, id, files) => {
+  const n = app.match(new RegExp(`"${id.replace(/[[\]/]/g, "\\$&")}":\\[~?(\\d+)`))?.[1];
+  return files.find((f) => n !== undefined && f.startsWith(`_app/immutable/nodes/${n}.`) && f.endsWith(".js"));
+};
+
+/** The builder's own code (M1): the edit route's static closure minus what any other route
+ * node reaches. The create route mounts the same builder, so it isn't "other". Undefined when
+ * app.js names no builder route. */
+function builderOwn(buildDir, app, files) {
+  const node = nodeOf(app, EDIT, files);
+  if (!node) return undefined;
+  const create = nodeOf(app, "/content-types/new", files);
+  const others = files.filter((f) => /^_app\/immutable\/nodes\/[^/]+\.js$/.test(f) && f !== node && f !== create);
+  const shared = new Set(staticImports(buildDir, others, files));
+  return staticImports(buildDir, [node], files).filter((f) => !shared.has(f));
 }
 
 /** `start` and every JS file it imports statically, however deep: what loads before the page
@@ -97,6 +125,7 @@ export function overBudget(m) {
       );
   if (m.noPreload) out.push("index.html has no modulepreload links, so the sign-in JS could not be measured.");
   if (m.noSignInNode) out.push("app.js names no /sign-in route, so the sign-in JS could not be measured.");
+  if (m.noBuilderNode) out.push(`app.js names no ${EDIT} route, so the builder route could not be measured.`);
   for (const f of m.maps) out.push(`${f} is a source map, and build/ must not ship one.`);
   return out;
 }
