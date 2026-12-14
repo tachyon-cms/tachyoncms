@@ -27,7 +27,7 @@
   const hasErrors = (tab: (typeof tabs)[number]) => {
     const prefix = tab.name ? joinPath(path, tab.name) : path;
     const where = { doc: context.doc?.() ?? {}, lists: lists(), prefix, name: nameAt(prefix, lists()) };
-    return (context.errorPaths?.() ?? []).some((p) => place(tab.fields, p, where));
+    return (context.errorPaths?.() ?? []).some((p) => place(tab.fields, p, where, context.schemas));
   };
 
   // A named tab nests its fields like a group, so it needs an object to land in, as a group does.

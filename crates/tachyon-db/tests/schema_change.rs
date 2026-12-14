@@ -118,7 +118,9 @@ async fn preview_reports_without_touching_anything(pool: PgPool) {
         {"name": "summary", "type": "textarea"},
         {"name": "rating", "type": "number", "required": true}
     ]));
-    let p = preview(&pool, "posts", &new, &renamed()).await.unwrap();
+    let p = preview(&pool, "posts", &new, &renamed(), None)
+        .await
+        .unwrap();
     assert_eq!((p.documents, p.invalid), (1, 1));
     assert_eq!(p.examples[0].id, s.post);
     assert_eq!(p.examples[0].errors[0].path, "rating");
@@ -146,7 +148,7 @@ async fn apply_carries_data_and_links_across(pool: PgPool) {
         {"name": "writer", "type": "relationship", "relationTo": "authors"},
         {"name": "summary", "type": "textarea"}
     ]));
-    let (c, p) = apply(&pool, "posts", &new, &renamed(), false)
+    let (c, p) = apply(&pool, "posts", &new, &renamed(), false, None)
         .await
         .unwrap();
     assert!(!p.needs_confirmation);
@@ -172,7 +174,7 @@ async fn destructive_changes_wait_for_confirmation(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": "authors"}
     ]));
     let Err(ChangeError::NeedsConfirmation(p)) =
-        apply(&pool, "posts", &new, &Renames::new(), false).await
+        apply(&pool, "posts", &new, &Renames::new(), false, None).await
     else {
         panic!("removing a field should need confirmation")
     };
@@ -186,7 +188,7 @@ async fn destructive_changes_wait_for_confirmation(pool: PgPool) {
         "S"
     );
 
-    apply(&pool, "posts", &new, &Renames::new(), true)
+    apply(&pool, "posts", &new, &Renames::new(), true, None)
         .await
         .unwrap();
     assert!(
@@ -212,7 +214,8 @@ async fn unique_over_duplicates_is_refused_even_when_confirmed(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": "authors"},
         {"name": "summary", "type": "textarea"}
     ]));
-    let Err(ChangeError::Duplicates(p)) = apply(&pool, "posts", &new, &Renames::new(), true).await
+    let Err(ChangeError::Duplicates(p)) =
+        apply(&pool, "posts", &new, &Renames::new(), true, None).await
     else {
         panic!("duplicates should block a unique field")
     };
@@ -240,7 +243,9 @@ async fn swapped_renames_keep_both_values(pool: PgPool) {
     ]
     .into_iter()
     .collect();
-    apply(&pool, "posts", &same, &swap, true).await.unwrap();
+    apply(&pool, "posts", &same, &swap, true, None)
+        .await
+        .unwrap();
     let doc = documents::get(&pool, s.posts, s.post, DocCopy::Published)
         .await
         .unwrap();
@@ -269,7 +274,7 @@ async fn equal_numbers_count_as_duplicates(pool: PgPool) {
         json!({"slug": "items", "fields": [{"name": "n", "type": "number", "unique": true}]}),
     );
     let Err(ChangeError::Duplicates(p)) =
-        apply(&pool, "items", &unique, &Renames::new(), true).await
+        apply(&pool, "items", &unique, &Renames::new(), true, None).await
     else {
         panic!("1 and 1.0 are the same number")
     };
@@ -290,12 +295,12 @@ async fn retargeting_a_link_clears_it_after_confirmation(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": "tags"},
         {"name": "summary", "type": "textarea"}
     ]));
-    let p = preview(&pool, "posts", &new, &Renames::new())
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
         .await
         .unwrap();
     assert_eq!(p.cleared, 1, "the preview must say which links go");
     assert!(p.needs_confirmation);
-    apply(&pool, "posts", &new, &Renames::new(), true)
+    apply(&pool, "posts", &new, &Renames::new(), true, None)
         .await
         .unwrap();
     let doc = documents::get(&pool, s.posts, s.post, DocCopy::Published)
@@ -322,7 +327,7 @@ async fn previews_never_wait_for_writers(pool: PgPool) {
     ]));
     tokio::time::timeout(
         Duration::from_secs(3),
-        preview(&pool, "posts", &same, &Renames::new()),
+        preview(&pool, "posts", &same, &Renames::new(), None),
     )
     .await
     .expect("preview waited for a lock")
@@ -338,7 +343,7 @@ async fn one_target_to_several_wraps_existing_links(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": ["authors", "posts"]},
         {"name": "summary", "type": "textarea"}
     ]));
-    let (_, p) = apply(&pool, "posts", &new, &Renames::new(), false)
+    let (_, p) = apply(&pool, "posts", &new, &Renames::new(), false, None)
         .await
         .unwrap();
     assert!(!p.needs_confirmation, "wrapping loses nothing");
@@ -364,7 +369,7 @@ async fn turning_a_link_into_a_list_keeps_it_protected(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": "authors", "hasMany": true},
         {"name": "summary", "type": "textarea"}
     ]));
-    let (_, p) = apply(&pool, "posts", &new, &Renames::new(), false)
+    let (_, p) = apply(&pool, "posts", &new, &Renames::new(), false, None)
         .await
         .unwrap();
     assert!(!p.needs_confirmation && p.invalid == 0, "{p:?}");
@@ -385,9 +390,9 @@ async fn renaming_onto_a_removed_field_moves_the_data(pool: PgPool) {
     let r: Renames = [("title".to_owned(), "summary".to_owned())]
         .into_iter()
         .collect();
-    let p = preview(&pool, "posts", &new, &r).await.unwrap();
+    let p = preview(&pool, "posts", &new, &r, None).await.unwrap();
     assert!(p.needs_confirmation, "the old summary's data goes");
-    apply(&pool, "posts", &new, &r, true).await.unwrap();
+    apply(&pool, "posts", &new, &r, true, None).await.unwrap();
     let doc = documents::get(&pool, s.posts, s.post, DocCopy::Published)
         .await
         .unwrap();
@@ -403,7 +408,7 @@ async fn previews_list_index_changes(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": "authors"},
         {"name": "summary", "type": "textarea"}
     ]));
-    let p = preview(&pool, "posts", &indexed, &Renames::new())
+    let p = preview(&pool, "posts", &indexed, &Renames::new(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -412,7 +417,7 @@ async fn previews_list_index_changes(pool: PgPool) {
     );
     assert!(p.indexes.drop.is_empty());
 
-    let (c, _) = apply(&pool, "posts", &indexed, &Renames::new(), false)
+    let (c, _) = apply(&pool, "posts", &indexed, &Renames::new(), false, None)
         .await
         .unwrap();
     tachyon_db::indexes::reconcile_indexes(&pool, c.id)
@@ -423,7 +428,7 @@ async fn previews_list_index_changes(pool: PgPool) {
         {"name": "author", "type": "relationship", "relationTo": "authors"},
         {"name": "summary", "type": "textarea"}
     ]));
-    let p = preview(&pool, "posts", &plain, &Renames::new())
+    let p = preview(&pool, "posts", &plain, &Renames::new(), None)
         .await
         .unwrap();
     assert!(p.indexes.create.is_empty());
@@ -435,7 +440,7 @@ async fn changing_default_populate_is_applied(pool: PgPool) {
     seed(&pool).await;
     let mut authors = schema(json!({"slug": "authors", "defaultPopulate": {"name": true},
                                      "fields": [{"name": "name", "type": "text"}]}));
-    let (c, p) = apply(&pool, "authors", &authors, &Renames::new(), false)
+    let (c, p) = apply(&pool, "authors", &authors, &Renames::new(), false, None)
         .await
         .unwrap();
     assert!(!p.diff.is_empty());
@@ -449,7 +454,7 @@ async fn removing_a_link_field_drops_its_links(pool: PgPool) {
         {"name": "title", "type": "text"},
         {"name": "summary", "type": "textarea"}
     ]));
-    apply(&pool, "posts", &new, &Renames::new(), true)
+    apply(&pool, "posts", &new, &Renames::new(), true, None)
         .await
         .unwrap();
     assert!(link_paths(&pool, s.ann).await.is_empty());
@@ -486,12 +491,13 @@ async fn a_change_rechecks_every_schema_under_the_lock(pool: PgPool) {
     let authors = schema(json!({"slug": "authors", "fields": [
         {"name": "stories", "type": "join", "collection": "stories", "on": "layout.who"}
     ]}));
-    apply(&pool, "authors", &authors, &Renames::new(), false)
+    apply(&pool, "authors", &authors, &Renames::new(), false, None)
         .await
         .unwrap();
 
     let gone = byline(json!([{"name": "name", "type": "text"}]));
-    let Err(ChangeError::Invalid(e)) = apply(&pool, "byline", &gone, &Renames::new(), true).await
+    let Err(ChangeError::Invalid(e)) =
+        apply(&pool, "byline", &gone, &Renames::new(), true, None).await
     else {
         panic!("the change went in");
     };
@@ -535,7 +541,7 @@ async fn creates_get_every_check_under_the_lock(pool: PgPool) {
             f.name = "u".into();
             f
         }));
-    apply(&pool, "b7", &b7, &Renames::new(), false)
+    apply(&pool, "b7", &b7, &Renames::new(), false, None)
         .await
         .unwrap();
 
@@ -569,6 +575,7 @@ async fn creates_get_every_check_under_the_lock(pool: PgPool) {
         &byline(json!([{"name": "t", "type": "text"}])),
         &Renames::new(),
         true,
+        None,
     )
     .await
     .unwrap();
@@ -603,12 +610,14 @@ async fn a_schema_reached_by_two_saved_blocks_is_listed_under_both(pool: PgPool)
             schema: &section2,
             renames: &none,
             new: false,
+            version: None,
         },
         Save {
             slug: "cta",
             schema: &cta2,
             renames: &none,
             new: false,
+            version: None,
         },
     ];
     let out = preview_all(&pool, &saves).await.unwrap();
@@ -631,7 +640,7 @@ async fn upload_stays_on_while_upload_fields_point_here(pool: PgPool) {
     let off = schema(json!({"slug": "media", "fields": []}));
     // Confirmed or not, it's the referrer that's named.
     for confirm in [false, true] {
-        match apply(&pool, "media", &off, &Renames::new(), confirm).await {
+        match apply(&pool, "media", &off, &Renames::new(), confirm, None).await {
             Err(ChangeError::Invalid(tachyon_core::SchemaError::Referenced(m))) => {
                 assert!(m.contains("posts.cover"), "{m}")
             }
@@ -685,14 +694,16 @@ async fn changes_reach_into_upload_node_fields(pool: PgPool) {
 
     // The page's own rename, by the node's collection.
     let renames: Renames = [("body.@media.caption".to_owned(), "alt".to_owned())].into();
-    apply(&pool, "pages", &pages("alt"), &renames, false)
+    apply(&pool, "pages", &pages("alt"), &renames, false, None)
         .await
         .unwrap();
     // A shared block's rename cascades into the node's fields that place it.
     let mut cta = block("cta", None);
     cta.fields[0].name = "u".into();
     let renames: Renames = [("t".to_owned(), "u".to_owned())].into();
-    let (_, p) = apply(&pool, "cta", &cta, &renames, false).await.unwrap();
+    let (_, p) = apply(&pool, "cta", &cta, &renames, false, None)
+        .await
+        .unwrap();
     assert_eq!(p.collections["pages"].documents, 1);
 
     let doc = documents::get(&pool, pages_id, page, DocCopy::Published)
@@ -734,7 +745,7 @@ async fn serving_cuts_off_long_statements_but_not_schema_changes(pool: PgPool) {
     .unwrap();
     let unique =
         posts(json!([{"name": "title", "type": "text", "unique": true, "filterable": true}]));
-    apply(&serving, "posts", &unique, &Renames::new(), true)
+    apply(&serving, "posts", &unique, &Renames::new(), true, None)
         .await
         .unwrap();
     tachyon_db::indexes::reconcile_indexes(&serving, c.id)
@@ -798,7 +809,7 @@ async fn building_unique_indexes_never_holds_up_other_collections(pool: PgPool) 
     };
     let changed = {
         let (pool, s) = (pool.clone(), unique());
-        tokio::spawn(async move { apply(&pool, "posts", &s, &Renames::new(), true).await })
+        tokio::spawn(async move { apply(&pool, "posts", &s, &Renames::new(), true, None).await })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
@@ -832,7 +843,7 @@ async fn a_change_cut_short_leaves_no_index_behind(pool: PgPool) {
         documents::insert(&pool, id, 1, None, &doc).await.unwrap();
     }
     let unique = posts(json!([{"name": "title", "type": "text", "unique": true}]));
-    let err = apply(&pool, "posts", &unique, &Renames::new(), true)
+    let err = apply(&pool, "posts", &unique, &Renames::new(), true, None)
         .await
         .unwrap_err();
     assert!(matches!(err, ChangeError::Duplicates(_)), "{err:?}");
@@ -903,7 +914,7 @@ async fn a_change_whose_caller_gives_up_still_ends_cleanly(pool: PgPool) {
     let unique = posts(json!([{"name": "title", "type": "text", "unique": true}]));
     let gave_up = tokio::time::timeout(
         Duration::from_millis(300),
-        apply(&pool, "posts", &unique, &Renames::new(), true),
+        apply(&pool, "posts", &unique, &Renames::new(), true, None),
     )
     .await;
     assert!(gave_up.is_err(), "the change should still be building");
@@ -925,6 +936,7 @@ async fn prebuilt_indexes_go_when_dropped_unkept(pool: PgPool) {
         schema: &unique,
         renames: &Renames::new(),
         new: false,
+        version: None,
     };
     let built = tachyon_db::schema_change::prebuild(&pool, &[save])
         .await
@@ -964,6 +976,7 @@ async fn a_change_reaching_more_collections_than_connections_completes(pool: PgP
             schema: s,
             renames: &renames,
             new: false,
+            version: None,
         })
         .collect();
     tachyon_db::schema_change::apply_all(&small, &saves, true)
@@ -1053,7 +1066,7 @@ async fn a_change_whose_commit_answer_is_lost_keeps_its_indexes_if_it_committed(
     let cutting = cutting_pool(&pool, cut.clone()).await;
     let unique = posts(json!([{"name": "title", "type": "text", "unique": true}]));
     cut.store(true, Ordering::SeqCst);
-    let result = apply(&cutting, "posts", &unique, &Renames::new(), true).await;
+    let result = apply(&cutting, "posts", &unique, &Renames::new(), true, None).await;
     assert!(result.is_err(), "the commit's answer never came");
     assert!(!cut.load(Ordering::SeqCst), "the commit went through");
     let stored = collections::get_by_slug(&pool, "posts").await.unwrap();
@@ -1101,12 +1114,14 @@ async fn a_change_whose_index_is_dropped_before_it_commits_is_refused(pool: PgPo
                     schema: &unique_a,
                     renames: &none,
                     new: false,
+                    version: None,
                 },
                 tachyon_db::schema_change::Save {
                     slug: "b",
                     schema: &renamed_b,
                     renames: &renames,
                     new: false,
+                    version: None,
                 },
             ];
             tachyon_db::schema_change::apply_all(&pool, &saves, true).await
@@ -1246,12 +1261,14 @@ async fn a_filter_follows_its_targets_renames_in_the_same_change(pool: PgPool) {
             schema: &new_tags,
             renames: &renames,
             new: false,
+            version: None,
         },
         Save {
             slug: "posts",
             schema: &new_posts,
             renames: &none,
             new: false,
+            version: None,
         },
     ];
     let out = preview_all(&pool, &saves).await.unwrap();
@@ -1264,4 +1281,787 @@ async fn a_filter_follows_its_targets_renames_in_the_same_change(pool: PgPool) {
         Err(ChangeError::NeedsConfirmation(_))
     ));
     apply_all(&pool, &saves, true).await.unwrap();
+}
+
+/// A collection `slug` with `fields`, holding one published document per value of `docs`.
+async fn holding(pool: &PgPool, slug: &str, fields: Value, docs: &[Value]) {
+    let id = collections::create(pool, &schema(json!({"slug": slug, "fields": fields})))
+        .await
+        .unwrap()
+        .id;
+    for d in docs {
+        documents::insert(
+            pool,
+            id,
+            1,
+            None,
+            &Prepared::plain(d.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_documents_with_a_value_at_a_removed_field(pool: PgPool) {
+    let docs = [
+        json!({"title": "a", "subtitle": "s"}),
+        json!({"title": "b", "subtitle": "t"}),
+        json!({"title": "c", "subtitle": "u"}),
+        json!({"title": "d", "subtitle": ""}),
+        json!({"title": "e"}),
+    ];
+    let fields = json!([{"name": "title", "type": "text"}, {"name": "subtitle", "type": "text"}]);
+    holding(&pool, "posts", fields, &docs).await;
+    let new = posts(json!([{"name": "title", "type": "text"}]));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(p.holding["subtitle"], 3);
+    assert_eq!(serde_json::to_value(&p).unwrap()["holding"]["subtitle"], 3);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_nested_path(pool: PgPool) {
+    let seo = |fields: Value| json!([{"name": "seo", "type": "group", "fields": fields}]);
+    let docs = [
+        json!({"seo": {"title": "a", "note": "n"}}),
+        json!({"seo": {"title": "b"}}),
+        json!({"seo": {"note": "n"}}),
+    ];
+    let both = seo(json!([{"name": "title", "type": "text"}, {"name": "note", "type": "text"}]));
+    holding(&pool, "posts", both, &docs).await;
+    let new = posts(seo(json!([{"name": "note", "type": "text"}])));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(p.holding["seo.title"], 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_an_array_childs_documents_once(pool: PgPool) {
+    let items = |fields: Value| json!([{"name": "items", "type": "array", "fields": fields}]);
+    let docs = [
+        json!({"items": [{"label": "a", "n": 1}, {"label": "b"}]}),
+        json!({"items": [{"label": "c"}]}),
+        json!({"items": [{"n": 2}]}),
+    ];
+    let both = items(json!([{"name": "label", "type": "text"}, {"name": "n", "type": "number"}]));
+    holding(&pool, "posts", both, &docs).await;
+    let new = posts(items(json!([{"name": "n", "type": "number"}])));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(p.holding["items.label"], 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_removed_block_type(pool: PgPool) {
+    let hero = json!({"slug": "hero", "fields": [{"name": "heading", "type": "text"}]});
+    let text = json!({"slug": "text", "fields": [{"name": "body", "type": "text"}]});
+    let layout = |blocks: Value| json!([{"name": "layout", "type": "blocks", "blocks": blocks}]);
+    let docs = [
+        json!({"layout": [{"blockType": "hero", "heading": "h"}, {"blockType": "text", "body": "b"}]}),
+        json!({"layout": [{"blockType": "text", "body": "b"}]}),
+        json!({"layout": [{"blockType": "hero"}, {"blockType": "hero", "heading": "h"}]}),
+    ];
+    holding(&pool, "posts", layout(json!([hero, text.clone()])), &docs).await;
+    let new = posts(layout(json!([text])));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(p.holding["layout.hero"], 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_only_values_that_dont_fit_a_new_type(pool: PgPool) {
+    // Two of five values fit a number field, three don't. A text field validates its
+    // values, so stored numbers come from data written around it (an import, an older
+    // schema); `documents::insert` stores them as given. A numeric string like "42" isn't
+    // a number to validation, so it would count as lost.
+    let docs = [
+        json!({"rating": 3}),
+        json!({"rating": 7}),
+        json!({"rating": "three"}),
+        json!({"rating": "x"}),
+        json!({"rating": "high"}),
+        json!({}),
+    ];
+    holding(
+        &pool,
+        "posts",
+        json!([{"name": "rating", "type": "text"}]),
+        &docs,
+    )
+    .await;
+    let new = posts(json!([{"name": "rating", "type": "number"}]));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(p.holding["rating"], 3);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_has_many_switch(pool: PgPool) {
+    let docs = [
+        json!({"tags": "a"}),
+        json!({"tags": "b"}),
+        json!({"tags": ""}),
+        json!({}),
+    ];
+    holding(
+        &pool,
+        "posts",
+        json!([{"name": "tags", "type": "text"}]),
+        &docs,
+    )
+    .await;
+    // Renamed as well: the change names the new path, the documents the old one.
+    let new = posts(json!([{"name": "labels", "type": "text", "hasMany": true}]));
+    let renames: Renames = [("tags".to_owned(), "labels".to_owned())].into();
+    let p = preview(&pool, "posts", &new, &renames, None).await.unwrap();
+    assert_eq!(p.holding["labels"], 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_links_a_retarget_clears(pool: PgPool) {
+    let s = seed(&pool).await;
+    collections::create(
+        &pool,
+        &schema(json!({"slug": "tags", "fields": [{"name": "name", "type": "text"}]})),
+    )
+    .await
+    .unwrap();
+    let editor = json!({"name": "editor", "type": "relationship", "relationTo": "authors"});
+    let mut old = collections::get_by_slug(&pool, "posts")
+        .await
+        .unwrap()
+        .schema
+        .0;
+    old.fields
+        .push(serde_json::from_value(editor.clone()).unwrap());
+    apply(&pool, "posts", &old, &Renames::new(), false, None)
+        .await
+        .unwrap();
+    let ann = s.ann.to_string();
+    for d in [
+        json!({"editor": ann}),
+        json!({"author": ann, "editor": ann}),
+    ] {
+        documents::insert(
+            &pool,
+            s.posts,
+            2,
+            None,
+            &Prepared::plain(d.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    }
+    let new = posts(json!([
+        {"name": "title", "type": "text"},
+        {"name": "author", "type": "relationship", "relationTo": "tags"},
+        {"name": "summary", "type": "textarea"},
+        {"name": "editor", "type": "relationship", "relationTo": ["tags", "posts"]}
+    ]));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!((p.holding["author"], p.holding["editor"]), (2, 2));
+    assert_eq!(p.cleared, 3);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_is_per_reaching_schema_for_a_shared_block(pool: PgPool) {
+    let cta = |fields: Value| schema(json!({"slug": "cta", "kind": "block", "fields": fields}));
+    let text = json!([{"name": "text", "type": "text"}, {"name": "u", "type": "text"}]);
+    tachyon_db::schema_change::create(&pool, &cta(text))
+        .await
+        .unwrap();
+    let layout = json!([{"name": "layout", "type": "blocks", "blocks": [{"blockRef": "cta"}]}]);
+    let row = |text: &str| json!({"layout": [{"blockType": "cta", "text": text}]});
+    holding(
+        &pool,
+        "pages",
+        layout.clone(),
+        &[row("a"), row("b"), row("")],
+    )
+    .await;
+    holding(&pool, "landing", layout, &[row("c")]).await;
+    let p = preview(
+        &pool,
+        "cta",
+        &cta(json!([{"name": "u", "type": "text"}])),
+        &Renames::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(p.collections["pages"].holding["layout.cta.text"], 2);
+    assert_eq!(p.collections["landing"].holding["layout.cta.text"], 1);
+    assert!(p.holding.is_empty(), "{:?}", p.holding);
+}
+
+/// The version check reads the stored row under the change's lock, so a save that commits
+/// while this one waits for the lock still makes it stale. Checked before the lock, both
+/// would go through and the second would silently overwrite the first.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_save_committed_while_one_waits_for_the_lock_makes_it_stale(pool: PgPool) {
+    collections::create(&pool, &posts(json!([{"name": "title", "type": "text"}])))
+        .await
+        .unwrap();
+    // Stands in for another save: it holds the lock every schema save takes.
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(7311002)")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let waiting = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let new =
+                posts(json!([{"name": "title", "type": "text"}, {"name": "body", "type": "text"}]));
+            apply(&pool, "posts", &new, &Renames::new(), false, Some(1)).await
+        }
+    });
+    let mut seen = false;
+    for _ in 0..200 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+               AND objid = 7311002
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked > 0 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen, "the save never waited for the lock");
+    assert!(!waiting.is_finished(), "the save didn't wait for the lock");
+    sqlx::query("UPDATE collections SET schema_version = schema_version + 1 WHERE slug = 'posts'")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    other.commit().await.unwrap();
+    let err = waiting.await.unwrap().unwrap_err();
+    assert!(
+        matches!(&err, ChangeError::Stale { label } if label == "posts"),
+        "{err:?}"
+    );
+    let stored = collections::get_by_slug(&pool, "posts").await.unwrap();
+    assert_eq!((stored.schema_version, stored.schema.fields.len()), (2, 1));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_field_turned_into_a_join(pool: PgPool) {
+    let docs = [json!({"x": "a"}), json!({"x": "b"}), json!({})];
+    let fields = json!([{"name": "name", "type": "text"}, {"name": "x", "type": "text"}]);
+    holding(&pool, "authors", fields, &docs).await;
+    holding(
+        &pool,
+        "posts",
+        json!([{"name": "author", "type": "relationship", "relationTo": "authors"}]),
+        &[],
+    )
+    .await;
+    let new = schema(json!({"slug": "authors", "fields": [
+        {"name": "name", "type": "text"},
+        {"name": "x", "type": "join", "collection": "posts", "on": "author"}
+    ]}));
+    let p = preview(&pool, "authors", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(p.holding["x"], 2);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_field_turned_virtual(pool: PgPool) {
+    holding(
+        &pool,
+        "authors",
+        json!([{"name": "name", "type": "text"}]),
+        &[],
+    )
+    .await;
+    let fields = json!([
+        {"name": "author", "type": "relationship", "relationTo": "authors"},
+        {"name": "x", "type": "text"}
+    ]);
+    holding(&pool, "posts", fields, &[json!({"x": "a"}), json!({})]).await;
+    let new = posts(json!([
+        {"name": "author", "type": "relationship", "relationTo": "authors"},
+        {"name": "x", "type": "text", "virtual": "author.name"}
+    ]));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(p.holding["x"], 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_drafts(pool: PgPool) {
+    let docs = [
+        json!({"title": "draft only", "subtitle": "s", "rating": "high"}),
+        json!({"title": "draft differs", "rating": 1}),
+        json!({"title": "same", "subtitle": "s", "rating": 2}),
+    ];
+    let fields = json!([
+        {"name": "title", "type": "text"},
+        {"name": "subtitle", "type": "text"},
+        {"name": "rating", "type": "text"}
+    ]);
+    holding(&pool, "posts", fields, &docs).await;
+    sqlx::query(
+        "UPDATE documents SET draft = published, published = NULL
+         WHERE published->>'title' = 'draft only'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Only the draft holds a subtitle, and a rating a number field refuses.
+    sqlx::query(
+        r#"UPDATE documents SET draft = '{"title": "draft differs", "subtitle": "d", "rating": "low"}'
+         WHERE published->>'title' = 'draft differs'"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE documents SET draft = published WHERE published->>'title' = 'same'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let new = posts(json!([
+        {"name": "title", "type": "text"},
+        {"name": "rating", "type": "number"}
+    ]));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!((p.holding["subtitle"], p.holding["rating"]), (3, 2));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_retyped_field_past_the_error_cap(pool: PgPool) {
+    let rows: Vec<Value> = (0..1001).map(|_| json!({"n": "x"})).collect();
+    let items = |kind: &str| json!({"name": "items", "type": "array", "fields": [{"name": "n", "type": kind}]});
+    let fields = json!([items("text"), {"name": "rating", "type": "text"}]);
+    holding(
+        &pool,
+        "posts",
+        fields,
+        &[json!({"items": rows, "rating": "high"})],
+    )
+    .await;
+    let new = posts(json!([items("number"), {"name": "rating", "type": "number"}]));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!((p.holding["items.n"], p.holding["rating"]), (1, 1));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_ignores_empty_groups_and_rich_text(pool: PgPool) {
+    let docs = [
+        json!({"seo": {}}),
+        json!({"seo": {"title": null}}),
+        json!({"body": {"type": "doc", "content": [{"type": "paragraph"}]}}),
+    ];
+    let fields = json!([
+        {"name": "title", "type": "text"},
+        {"name": "seo", "type": "group", "fields": [{"name": "title", "type": "text"}]},
+        {"name": "body", "type": "richText"}
+    ]);
+    holding(&pool, "posts", fields, &docs).await;
+    let new = posts(json!([{"name": "title", "type": "text"}]));
+    let p = preview(&pool, "posts", &new, &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!((p.holding["seo"], p.holding["body"]), (0, 0));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_adds_up_changes_that_name_one_path(pool: PgPool) {
+    let docs = [
+        json!({"x": "a"}),
+        json!({"y": "b"}),
+        json!({"x": "a", "y": "c"}),
+    ];
+    let fields = json!([{"name": "x", "type": "text"}, {"name": "y", "type": "text"}]);
+    holding(&pool, "posts", fields, &docs).await;
+    // `x` is removed, and `y` takes its name as a number.
+    let new = posts(json!([{"name": "x", "type": "number"}]));
+    let renames: Renames = [("y".to_owned(), "x".to_owned())].into();
+    let p = preview(&pool, "posts", &new, &renames, None).await.unwrap();
+    assert_eq!(p.holding["x"], 4);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_retyped_block_field(pool: PgPool) {
+    let layout = |kind: &str| {
+        json!([{"name": "layout", "type": "blocks", "blocks": [
+            {"slug": "hero", "fields": [{"name": "heading", "type": kind}]},
+            {"slug": "text", "fields": [{"name": "heading", "type": "text"}]}
+        ]}])
+    };
+    let docs = [
+        json!({"layout": [{"blockType": "hero", "heading": "a"}]}),
+        json!({"layout": [{"blockType": "hero", "heading": 5}]}),
+        json!({"layout": [{"blockType": "text", "heading": "b"}]}),
+    ];
+    holding(&pool, "posts", layout("text"), &docs).await;
+    let p = preview(
+        &pool,
+        "posts",
+        &posts(layout("number")),
+        &Renames::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(p.holding["layout.hero.heading"], 1);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn holding_counts_a_nested_retarget(pool: PgPool) {
+    for slug in ["authors", "tags"] {
+        holding(&pool, slug, json!([{"name": "name", "type": "text"}]), &[]).await;
+    }
+    let items = |to: &str| {
+        json!([{"name": "items", "type": "array", "fields": [
+            {"name": "author", "type": "relationship", "relationTo": to}
+        ]}])
+    };
+    let id = Uuid::now_v7().to_string();
+    let docs = [
+        json!({"items": [{"author": id}, {"author": id}]}),
+        json!({"items": [{"author": id}]}),
+        json!({"items": [{}]}),
+    ];
+    holding(&pool, "posts", items("authors"), &docs).await;
+    let p = preview(&pool, "posts", &posts(items("tags")), &Renames::new(), None)
+        .await
+        .unwrap();
+    assert_eq!((p.holding["items.author"], p.cleared), (2, 2));
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_draft_losing_a_link_counts_as_cleared(pool: PgPool) {
+    for slug in ["authors", "tags"] {
+        holding(&pool, slug, json!([{"name": "name", "type": "text"}]), &[]).await;
+    }
+    let author = |to: &str| json!([{"name": "author", "type": "relationship", "relationTo": to}]);
+    let id = Uuid::now_v7().to_string();
+    holding(&pool, "posts", author("authors"), &[json!({"author": id})]).await;
+    sqlx::query("UPDATE documents SET draft = published, published = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let p = preview(
+        &pool,
+        "posts",
+        &posts(author("tags")),
+        &Renames::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!((p.holding["author"], p.cleared), (1, 1));
+}
+
+/// Runs `save` while another transaction holds the schema lock, waits until `save` waits
+/// for it, then runs `sql` in that transaction and commits, and returns what `save` did.
+async fn behind_the_lock<T: Send + 'static>(
+    pool: &PgPool,
+    sql: &'static str,
+    save: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(7311002)")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let waiting = tokio::spawn(save);
+    let mut seen = false;
+    for _ in 0..200 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+               AND objid = 7311002
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked > 0 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen, "the save never waited for the lock");
+    assert!(!waiting.is_finished(), "the save didn't wait for the lock");
+    sqlx::query(sql).execute(&mut *other).await.unwrap();
+    other.commit().await.unwrap();
+    waiting.await.unwrap()
+}
+
+/// Stands in for a delete committing while a save naming the collection waits for the lock.
+const DROP_AUTHORS: &str = "DELETE FROM collections WHERE slug = 'authors'";
+
+fn authors() -> CollectionSchema {
+    schema(json!({"slug": "authors", "fields": [
+        {"name": "name", "type": "text"},
+        {"name": "post", "type": "relationship", "relationTo": "posts"}
+    ]}))
+}
+
+/// A save checks its links from a cache, before the lock; a delete committed meanwhile
+/// must still refuse it, or it'd be stored naming a collection that's gone.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_create_naming_a_collection_deleted_meanwhile_is_refused(pool: PgPool) {
+    collections::create(&pool, &posts(json!([]))).await.unwrap();
+    collections::create(&pool, &authors()).await.unwrap();
+    for fields in [
+        json!([{"name": "author", "type": "relationship", "relationTo": "authors"}]),
+        json!([{"name": "authors", "type": "join", "collection": "authors", "on": "post"}]),
+    ] {
+        // Both ways in: the system's own creates, and the API's schema change.
+        for through_change in [false, true] {
+            let p = pool.clone();
+            let new = schema(json!({"slug": "pages", "fields": fields}));
+            let err = behind_the_lock(&pool, DROP_AUTHORS, async move {
+                match through_change {
+                    false => collections::create(&p, &new)
+                        .await
+                        .map(drop)
+                        .map_err(|e| format!("{e:?}")),
+                    true => tachyon_db::schema_change::create(&p, &new)
+                        .await
+                        .map(drop)
+                        .map_err(|e| format!("{e:?}")),
+                }
+            })
+            .await
+            .unwrap_err();
+            assert!(err.contains("authors"), "{fields} {through_change}: {err}");
+            assert!(collections::get_by_slug(&pool, "pages").await.is_err());
+            collections::create(&pool, &authors()).await.unwrap();
+        }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_naming_a_collection_deleted_meanwhile_is_refused(pool: PgPool) {
+    collections::create(&pool, &posts(json!([]))).await.unwrap();
+    collections::create(&pool, &authors()).await.unwrap();
+    for fields in [
+        json!([{"name": "author", "type": "relationship", "relationTo": "authors"}]),
+        json!([{"name": "authors", "type": "join", "collection": "authors", "on": "post"}]),
+    ] {
+        let p = pool.clone();
+        let new = posts(fields.clone());
+        let err = behind_the_lock(&pool, DROP_AUTHORS, async move {
+            apply(&p, "posts", &new, &Renames::new(), false, None).await
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ChangeError::Invalid(_)), "{fields}: {err:?}");
+        let stored = collections::get_by_slug(&pool, "posts").await.unwrap();
+        assert!(stored.schema.fields.is_empty(), "{fields}");
+        collections::create(&pool, &authors()).await.unwrap();
+    }
+}
+
+/// The delete reads every schema under the lock, so one naming it saved while the delete
+/// waited still refuses it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_delete_waiting_behind_a_save_naming_it_is_refused(pool: PgPool) {
+    collections::create(&pool, &posts(json!([]))).await.unwrap();
+    collections::create(&pool, &authors()).await.unwrap();
+    let p = pool.clone();
+    let err = behind_the_lock(
+        &pool,
+        r#"UPDATE collections SET schema = jsonb_set(schema, '{fields}',
+               '[{"name": "author", "type": "relationship", "relationTo": "authors"}]')
+           WHERE slug = 'posts'"#,
+        async move { collections::delete_collection(&p, "authors", None, true).await },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, collections::DeleteError::Referenced(r) if r.len() == 1 && r[0].slug == "posts"),
+        "{err:?}"
+    );
+    assert!(collections::get_by_slug(&pool, "authors").await.is_ok());
+}
+
+/// A file stored for a collection while its delete waits for the row goes with it, not
+/// leaving the delete to fail on the file's foreign key.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_file_stored_while_a_delete_waits_goes_with_it(pool: PgPool) {
+    let c = collections::create(&pool, &posts(json!([]))).await.unwrap();
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO files (id, tenant_id, collection_id, storage, key, filename, mime_type,
+                            filesize, names, state)
+         VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000001', $1, 'default',
+                 'posts/x/a.png', 'a.png', 'image/png', 1, '{a.png}', 'pending')",
+    )
+    .bind(c.id)
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    let p = pool.clone();
+    let deleting =
+        tokio::spawn(async move { collections::delete_collection(&p, "posts", None, true).await });
+    let mut seen = false;
+    for _ in 0..200 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+             WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple')
+               AND a.datname = current_database()",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked > 0 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen, "the delete never waited for the file's write");
+    other.commit().await.unwrap();
+    deleting.await.unwrap().unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM files WHERE collection_id = $1")
+        .bind(c.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'file_cleanup' AND payload -> 'keys' ? 'posts/x/a.png'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 1);
+}
+
+/// A folder's save takes the folders collection's row (`FOR KEY SHARE`), then its document.
+/// A delete takes the row first too, before rewriting any folder, so the two can't deadlock.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_delete_locks_the_folders_row_before_any_folder(pool: PgPool) {
+    let folders = tachyon_db::folders::ensure_folders_collection(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+    collections::create(&pool, &posts(json!([]))).await.unwrap();
+    let folder = Uuid::now_v7();
+    sqlx::query(
+        r#"INSERT INTO documents (id, tenant_id, collection_id, status, published)
+           VALUES ($1, '00000000-0000-0000-0000-000000000001', $2, 'published',
+                   '{"name": "F", "collections": ["posts"]}')"#,
+    )
+    .bind(folder)
+    .bind(folders.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Stands in for a folder's save, part way: it holds the collection row's key, and
+    // locks its document next.
+    let mut save = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM collections WHERE id = $1 FOR KEY SHARE")
+        .bind(folders.id)
+        .execute(&mut *save)
+        .await
+        .unwrap();
+    let p = pool.clone();
+    let deleting =
+        tokio::spawn(async move { collections::delete_collection(&p, "posts", None, true).await });
+    let mut seen = false;
+    for _ in 0..200 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+             WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple')
+               AND a.datname = current_database()",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked > 0 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen, "the delete never waited for the folders row");
+    // The save goes on to lock its folder: the delete holds none of them while it waits.
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(folder)
+        .execute(&mut *save)
+        .await
+        .expect("the delete holds a folder while it waits for the folders row");
+    save.commit().await.unwrap();
+    deleting.await.unwrap().unwrap();
+    let listed: Option<Value> =
+        sqlx::query_scalar("SELECT published -> 'collections' FROM documents WHERE id = $1")
+            .bind(folder)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(listed, None);
+}
+
+/// A folder's delete moving its contents takes the folders tree lock, then each item's
+/// collection row. A collection's delete takes the tree lock before its own row, so the two
+/// can't each hold what the other waits for.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_delete_takes_the_folders_tree_before_its_row(pool: PgPool) {
+    let folders = tachyon_db::folders::ensure_folders_collection(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let posts = collections::create(&pool, &posts(json!([]))).await.unwrap();
+    // Stands in for a folder's delete, part way: the tree, and the folders row's key.
+    let mut moving = pool.begin().await.unwrap();
+    tachyon_db::folders::lock_tree_in(&mut moving)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM collections WHERE id = $1 FOR KEY SHARE")
+        .bind(folders.id)
+        .execute(&mut *moving)
+        .await
+        .unwrap();
+    let p = pool.clone();
+    let deleting =
+        tokio::spawn(async move { collections::delete_collection(&p, "posts", None, true).await });
+    let mut seen = false;
+    for _ in 0..200 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+             WHERE NOT l.granted AND a.datname = current_database()",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked > 0 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen, "the delete never waited");
+    // The move goes on to an item of posts: the delete holds its row nowhere yet.
+    sqlx::query("SELECT 1 FROM collections WHERE id = $1 FOR KEY SHARE NOWAIT")
+        .bind(posts.id)
+        .execute(&mut *moving)
+        .await
+        .expect("the delete holds its row while it waits for the folders");
+    moving.commit().await.unwrap();
+    deleting.await.unwrap().unwrap();
+    assert!(collections::get_by_slug(&pool, "posts").await.is_err());
 }

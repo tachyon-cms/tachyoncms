@@ -396,6 +396,16 @@ pub async fn issue(
         ));
     };
     let mut tx = pool.begin().await?;
+    // The collection's row before any file's, the order a collection's delete takes them,
+    // which its insert would otherwise take last; a collection deleted meanwhile is gone.
+    sqlx::query_scalar!(
+        "SELECT 1 FROM collections WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE",
+        DEFAULT_TENANT,
+        f.collection_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(DbError::NotFound)?;
     // One count at a time per client, so two requests can't both take the last place.
     sqlx::query!(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
@@ -1929,6 +1939,64 @@ pub async fn drop_stale_sizes_in(
     .execute(&mut *tx)
     .await?;
     Ok(stale)
+}
+
+/// Deletes every file row of `collection_id`, whatever its state, for a collection being
+/// deleted whose documents and versions are gone already: the rows' foreign key holds the
+/// collection. Each file's objects, its original and sizes, get a `{"keys"}` cleanup under
+/// its own dedupe key, which cancels the `{"file"}` one it had (that would find no row):
+/// due when that one was, and for a pending file no sooner than an upload that may still
+/// be storing it is done. A key another file still serves by then is kept.
+pub async fn drop_rows_in(tx: &mut PgConnection, collection_id: Uuid) -> Result<(), DbError> {
+    // Locked, as `forget_in` and `expire` lock them, so a cleanup under way waits for this
+    // and then finds no row.
+    let rows = sqlx::query!(
+        r#"SELECT f.id, f.storage, f.key, f.names,
+                  greatest(now(),
+                           CASE WHEN f.state = 'pending'
+                                THEN f.created_at + make_interval(secs => $3) END,
+                           (SELECT max(j.run_at) FROM jobs j
+                            WHERE j.tenant_id = f.tenant_id AND j.dedupe_key = $4 || ':' || f.id
+                              AND j.state IN ('queued', 'running'))) AS "run_at!"
+           FROM files f WHERE f.tenant_id = $1 AND f.collection_id = $2
+           ORDER BY f.id FOR UPDATE OF f"#,
+        DEFAULT_TENANT,
+        collection_id,
+        PENDING_GRACE.as_secs_f64(),
+        CLEANUP,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let cleanups: Vec<NewJob<'static>> = rows
+        .iter()
+        .map(|f| {
+            // Sizes sit beside the original, as `file_cleanup` deletes them.
+            let dir = f.key.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let mut keys = vec![f.key.clone()];
+            keys.extend(f.names.iter().map(|n| format!("{dir}/{n}")));
+            keys.dedup();
+            NewJob {
+                kind: CLEANUP,
+                document_id: None,
+                collection_id: None,
+                payload: json!({ "keys": keys, "storage": f.storage }),
+                run_at: f.run_at,
+                dedupe_key: Some(format!("{CLEANUP}:{}", f.id)),
+                created_by: None,
+                key_id: None,
+                max_attempts: Some(CLEANUP_ATTEMPTS),
+            }
+        })
+        .collect();
+    sqlx::query!(
+        "DELETE FROM files WHERE tenant_id = $1 AND collection_id = $2",
+        DEFAULT_TENANT,
+        collection_id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Their rows are locked above, so no other caller can queue these keys meanwhile.
+    jobs::enqueue_all(&mut *tx, &cleanups).await
 }
 
 /// How many documents of `collection_id`, trashed ones included, hold a file: in either

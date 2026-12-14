@@ -4,6 +4,7 @@ use serde_json::json;
 use tachyon_core::FieldError;
 use tachyon_db::DbError;
 use tachyon_db::documents::MISSING_LINK;
+use uuid::Uuid;
 
 /// What a write whose `updatedAt` no longer matches the copy it writes is told: a publish's
 /// draft, or what a PATCH with `Tachyon-If-Updated-At` saves.
@@ -15,6 +16,15 @@ pub(crate) const TRY_AGAIN: &str =
 
 /// Every taken client id's answer, whatever took it, so it never says which.
 pub(crate) const ID_TAKEN: &str = "that id is taken; leave `id` out to get a new one";
+
+/// A write judged against fields that changed before it landed.
+pub(crate) const SCHEMA_CHANGED: &str =
+    "This collection's fields just changed. Reload and try again.";
+
+/// Put on the answer to a `SchemaChanged` write, with the collection's ID, so a layer can
+/// tell it from other conflicts (`folders::retry_stale`).
+#[derive(Clone, Copy)]
+pub(crate) struct SchemaChangedIn(pub Uuid);
 
 /// Every API error, rendered as RFC 9457 `application/problem+json`.
 #[derive(Debug)]
@@ -50,6 +60,8 @@ pub enum ApiError {
     /// A `Range` that starts past the end of a file of this many bytes.
     RangeNotSatisfiable(u64),
     Conflict(String),
+    /// `SCHEMA_CHANGED`, from a write to the collection with this ID.
+    SchemaChanged(Uuid),
     Validation(Vec<FieldError>),
     /// A unique index rejected the write; handlers turn this into a field error when they can.
     Unique(String),
@@ -77,6 +89,13 @@ pub enum ApiError {
     InBatch {
         documents: Vec<usize>,
         error: Box<ApiError>,
+    },
+    /// `inner`, answered with `code`, a machine word a client acts on, and an extra key
+    /// beside it, such as the queued job's ID.
+    Coded {
+        code: &'static str,
+        extra: Option<(&'static str, serde_json::Value)>,
+        inner: Box<ApiError>,
     },
 }
 
@@ -111,9 +130,12 @@ impl From<DbError> for ApiError {
                 Self::Forbidden("An access rule doesn't let you change this document.".into())
             }
             DbError::IdTaken => Self::Conflict(ID_TAKEN.into()),
-            DbError::SchemaChanged => Self::Conflict(
-                "This collection's fields just changed. Reload and try again.".into(),
-            ),
+            DbError::SchemaInUse(why) => Self::Conflict(why).coded("referenced"),
+            DbError::Stale { label } => Self::Conflict(format!(
+                "{label} changed since you opened it. Reload it and try again."
+            ))
+            .coded("stale"),
+            DbError::SchemaChanged(id) => Self::SchemaChanged(id),
             // Two writes that met each other's locks: Postgres undid one, which may run again.
             DbError::Sqlx(sqlx::Error::Database(e))
                 if matches!(e.code().as_deref(), Some("40P01" | "40001")) =>
@@ -136,12 +158,32 @@ impl From<DbError> for ApiError {
 }
 
 impl ApiError {
+    /// This error answered with `code`.
+    pub(crate) fn coded(self, code: &'static str) -> Self {
+        Self::Coded {
+            code,
+            extra: None,
+            inner: Box::new(self),
+        }
+    }
+
     /// The status and problem+json body this error answers with.
     pub(crate) fn problem(self) -> (StatusCode, serde_json::Value) {
-        if let Self::InBatch { documents, error } = self {
-            let (status, mut body) = error.problem();
-            body["documents"] = json!(documents);
-            return (status, body);
+        match self {
+            Self::InBatch { documents, error } => {
+                let (status, mut body) = error.problem();
+                body["documents"] = json!(documents);
+                return (status, body);
+            }
+            Self::Coded { code, extra, inner } => {
+                let (status, mut body) = inner.problem();
+                body["code"] = code.into();
+                if let Some((key, value)) = extra {
+                    body[key] = value;
+                }
+                return (status, body);
+            }
+            _ => {}
         }
         let mut extra = None;
         // A machine word for refusals a client acts on, so it never matches message text.
@@ -149,6 +191,7 @@ impl ApiError {
         let mut hidden_n = None;
         let (status, title, detail, errors) = match self {
             Self::NeedsConfirmation { detail, preview } => {
+                code = Some("confirm");
                 extra = Some(("preview", preview));
                 (
                     StatusCode::CONFLICT,
@@ -225,6 +268,12 @@ impl ApiError {
                 None,
             ),
             Self::Conflict(d) => (StatusCode::CONFLICT, "Conflict", Some(d), None),
+            Self::SchemaChanged(_) => (
+                StatusCode::CONFLICT,
+                "Conflict",
+                Some(SCHEMA_CHANGED.to_owned()),
+                None,
+            ),
             Self::Stale => {
                 code = Some("stale");
                 (
@@ -258,7 +307,7 @@ impl ApiError {
                     Some(capped(e)),
                 )
             }
-            Self::InBatch { .. } => unreachable!("answered above"),
+            Self::InBatch { .. } | Self::Coded { .. } => unreachable!("answered above"),
             Self::Unchanged => {
                 tracing::error!("an unchanged update reached the client");
                 (
@@ -309,6 +358,10 @@ impl IntoResponse for ApiError {
             Self::RangeNotSatisfiable(size) => Some(format!("bytes */{size}")),
             _ => None,
         };
+        let changed = match self {
+            Self::SchemaChanged(id) => Some(SchemaChangedIn(id)),
+            _ => None,
+        };
         let retry = match self {
             Self::TooManyRequests { retry_after, .. } | Self::Busy { retry_after, .. } => {
                 Some(retry_after)
@@ -328,6 +381,9 @@ impl IntoResponse for ApiError {
         if let Some(secs) = retry {
             res.headers_mut()
                 .insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
+        }
+        if let Some(c) = changed {
+            res.extensions_mut().insert(c);
         }
         res
     }

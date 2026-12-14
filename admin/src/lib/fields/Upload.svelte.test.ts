@@ -101,7 +101,7 @@ test("chosen files show their thumbnails with displayPreview, from the field or 
 });
 
 test("the search goes by filename when the collection has no title of its own", () => {
-  const q = searchQuery({ name: "f", type: "upload", relationTo: "pics" }, "pics", "ca");
+  const q = searchQuery({ name: "f", type: "upload", relationTo: "pics" }, "pics", "ca", session.schemas);
   expect(q.where).toEqual({ filename: { like: "ca" } });
   // The thumbnail is worked out from the file's fields, so the whole document is read.
   expect(q.select).toBeUndefined();

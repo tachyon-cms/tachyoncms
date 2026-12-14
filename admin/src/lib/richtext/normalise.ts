@@ -1,7 +1,7 @@
 import type { JSONContent } from "@tiptap/core";
 import { canonicalJson } from "#lib/form/canonical.ts";
 import { type LinkCache, richTextToWritable } from "#lib/form/values.ts";
-import type { Field } from "#lib/session.svelte.ts";
+import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
 import { isAllowedUri } from "./href.ts";
 
 /** Rich text as the server stores it (`crates/tachyon-core/src/richtext`). */
@@ -114,9 +114,10 @@ export function forEditor(doc: StoredDoc): StoredDoc {
 
 /** TipTap's `getJSON()` in the shape the server stores (D17): only the attributes it takes, links
  * as `{href}` or `{doc}` plus `newTab`, and populated documents back to ids, remembered in
- * `cache`. `field` lets the fields of block and upload nodes be walked too. */
-export function normalise(json: JSONContent, field: Field = { type: "richText" }, cache: LinkCache = new Map()): StoredDoc {
-  return richTextToWritable(field, strip(forEditor(untrailed(json))), cache) as StoredDoc;
+ * `cache`. `field` lets the fields of block and upload nodes be walked too, a shared block's
+ * from `schemas`. */
+export function normalise(json: JSONContent, schemas: SchemaEntry[], field: Field = { type: "richText" }, cache: LinkCache = new Map()): StoredDoc {
+  return richTextToWritable(field, strip(forEditor(untrailed(json))), cache, schemas) as StoredDoc;
 }
 
 /** `doc` without the empty paragraph the editor keeps after a last block that isn't one (a

@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import type { Field } from "#lib/session.svelte.ts";
+import { type Field, session } from "#lib/session.svelte.ts";
 import { mapErrors } from "./errors.ts";
 
 const HIDDEN = "a field you can't see needs fixing; ask someone who can see it";
@@ -8,7 +8,7 @@ test("blocks.2.heading opens the row and its tab", () => {
   const tab = { label: "Content", fields: [{ name: "blocks", type: "blocks", blocks: [{ slug: "hero", fields: [{ name: "heading", type: "text" }] }] }] };
   const fields: Field[] = [{ name: "title", type: "text" }, { type: "tabs", tabs: [{ label: "Other", fields: [] }, tab] }];
   const doc = { blocks: [{ blockType: "hero" }, { blockType: "hero" }, { blockType: "hero" }] };
-  const m = mapErrors([{ path: "blocks.2.heading", message: "is required" }], fields, { doc, schema: fields });
+  const m = mapErrors([{ path: "blocks.2.heading", message: "is required" }], fields, { doc, schema: fields }, session.schemas);
   expect([...m.open]).toEqual([tab, "blocks.2"]);
   expect([...m.byPath]).toEqual([["blocks.2.heading", ["is required"]]]);
   expect(m.summary).toEqual([{ label: "Heading", message: "is required", target: "blocks.2.heading" }]);
@@ -30,7 +30,7 @@ test("an unmatched path is listed with its label", () => {
       { path: "", message: HIDDEN },
     ],
     fields,
-    { doc: { kind: "y" }, schema },
+    { doc: { kind: "y" }, schema }, session.schemas,
   );
   expect(m.summary).toEqual([
     { label: "Needed thing", message: "is required" },
@@ -54,7 +54,7 @@ test("content.3.attrs.fields.caption maps to the node's field", () => {
   const node = { type: "upload", attrs: { relationTo: "media", value: "m", fields: {} } };
   const doc = { body: { type: "doc", content: [{ type: "paragraph" }, { type: "paragraph" }, { type: "paragraph" }, node] } };
   const path = "body.content.3.attrs.fields.caption";
-  const m = mapErrors([{ path, message: "is required" }], fields, { doc, schema: fields });
+  const m = mapErrors([{ path, message: "is required" }], fields, { doc, schema: fields }, session.schemas);
   expect([...m.open]).toEqual(["body.content.3"]);
   expect(m.byPath.get(path)).toEqual(["is required"]);
   expect(m.summary).toEqual([{ label: "Caption", message: "is required", target: path }]);
@@ -70,7 +70,7 @@ test("a path into a field's value marks the field; groups and collapsibles nest"
       { path: "seo.title", message: "is taken" },
     ],
     fields,
-    { doc: {}, schema: fields },
+    { doc: {}, schema: fields }, session.schemas,
   );
   expect([...m.byPath]).toEqual([
     ["tags", ["is too long"]],
@@ -96,7 +96,7 @@ test("a field in a row that a condition hides, or that can't be read, is listed 
       { path: "blocks.0", message: "is wrong" },
     ],
     fields,
-    { doc, schema },
+    { doc, schema }, session.schemas,
   );
   expect(m.summary).toEqual([
     { label: "Extra", message: "is required" },
@@ -109,13 +109,13 @@ test("a field in a row that a condition hides, or that can't be read, is listed 
 
 test("a path into the value of a field that isn't drawn takes that field's label", () => {
   const schema: Field[] = [{ name: "secret", type: "text", label: "Secret tags", hasMany: true }];
-  const m = mapErrors([{ path: "secret.1", message: "is too long" }], [], { doc: {}, schema });
+  const m = mapErrors([{ path: "secret.1", message: "is too long" }], [], { doc: {}, schema }, session.schemas);
   expect(m.summary).toEqual([{ label: "Secret tags", message: "is too long" }]);
 });
 
 test("an array row's own field named blockType is the field's, not the list's", () => {
   const fields: Field[] = [{ name: "items", type: "array", fields: [{ name: "blockType", type: "text", label: "Type" }] }];
-  const m = mapErrors([{ path: "items.0.blockType", message: "is required" }], fields, { doc: { items: [{}] }, schema: fields });
+  const m = mapErrors([{ path: "items.0.blockType", message: "is required" }], fields, { doc: { items: [{}] }, schema: fields }, session.schemas);
   expect(m.summary).toEqual([{ label: "Type", message: "is required", target: "items.0.blockType" }]);
   expect([...m.open]).toEqual(["items.0"]);
 });
@@ -139,7 +139,7 @@ test("rich text structure lands on the rich text field; a node's fields, on thei
   ];
   const quote = { type: "block", attrs: { blockType: "quote", fields: {} } };
   const doc = { body: { type: "doc", content: [{ type: "paragraph" }, { type: "paragraph" }, { type: "paragraph" }, { ...quote, content: [{}, {}] }] } };
-  const at = (path: string) => mapErrors([{ path, message: "is wrong" }], fields, { doc, schema: fields }).summary[0];
+  const at = (path: string) => mapErrors([{ path, message: "is wrong" }], fields, { doc, schema: fields }, session.schemas).summary[0];
   for (const path of ["body.content.3", "body.content.3.attrs", "body.content.3.attrs.fields", "body.content.3.content.1"])
     expect(at(path), path).toEqual({ label: "Body", message: "is wrong", target: "body" });
   expect(at("body.content.3.attrs.fields.cite")).toEqual({ label: "Cite", message: "is wrong", target: "body.content.3.attrs.fields.cite" });

@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
 
-  let { title, children }: { title: string; children: Snippet } = $props();
+  let { title, wide = false, children }: { title: string; wide?: boolean; children: Snippet } = $props();
   const id = $props.id();
   let el: HTMLDialogElement;
   let mounted = false;
@@ -26,6 +26,7 @@
 
 <dialog
   bind:this={el}
+  class:wide
   aria-labelledby="{id}-title"
   closedby="none"
   oncancel={(e) => e.preventDefault()}
@@ -44,6 +45,9 @@
     padding: 1.5rem;
     background: var(--c-surface);
     color: var(--c-text);
+  }
+  dialog.wide {
+    width: min(48rem, calc(100vw - 2rem));
   }
   dialog::backdrop {
     background: rgb(17 19 21 / 0.6);

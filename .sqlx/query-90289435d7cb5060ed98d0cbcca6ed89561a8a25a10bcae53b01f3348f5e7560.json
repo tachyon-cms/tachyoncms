@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE documents d\n           SET published = CASE\n                   WHEN NOT coalesce((d.published -> 'collections') ? $3, false) THEN d.published\n                   WHEN jsonb_array_length((d.published -> 'collections') - $3) = 0\n                       THEN d.published - 'collections'\n                   ELSE jsonb_set(d.published, '{collections}', (d.published -> 'collections') - $3)\n               END,\n               draft = CASE\n                   WHEN NOT coalesce((d.draft -> 'collections') ? $3, false) THEN d.draft\n                   WHEN jsonb_array_length((d.draft -> 'collections') - $3) = 0\n                       THEN d.draft - 'collections'\n                   ELSE jsonb_set(d.draft, '{collections}', (d.draft -> 'collections') - $3)\n               END\n           FROM collections c\n           WHERE c.id = d.collection_id AND c.tenant_id = $1 AND c.slug = $2 AND c.builtin\n             AND ((d.published -> 'collections') ? $3 OR (d.draft -> 'collections') ? $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "90289435d7cb5060ed98d0cbcca6ed89561a8a25a10bcae53b01f3348f5e7560"
+}

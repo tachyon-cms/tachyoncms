@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n             (SELECT count(*) FROM documents d\n              WHERE d.collection_id = c.id AND d.deleted_at IS NULL) AS \"documents!\",\n             (SELECT count(*) FROM documents d\n              WHERE d.collection_id = c.id AND d.deleted_at IS NOT NULL) AS \"trashed!\",\n             (SELECT count(*) FROM versions v WHERE v.collection_id = c.id) AS \"versions!\",\n             (SELECT count(*) FROM files f\n              WHERE f.collection_id = c.id AND f.state <> 'gone') AS \"files!\"\n           FROM collections c WHERE c.tenant_id = $1 AND c.slug = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "documents!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "trashed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "versions!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "files!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "bf67027c2b18a8bb960bc4aa54967dcbd5cf1bf70b86c9fb4cb4f60cddad564a"
+}

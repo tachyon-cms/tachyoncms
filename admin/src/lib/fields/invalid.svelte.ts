@@ -1,4 +1,4 @@
-import type { Field } from "#lib/session.svelte.ts";
+import type { Field, SchemaEntry } from "#lib/session.svelte.ts";
 import { blockFields, type ListAt, read } from "#lib/form/conditions.ts";
 import { joinPath, whereConditionsHold } from "./layout.ts";
 import { formContext, type FormContext } from "./props.ts";
@@ -24,11 +24,12 @@ export function reportInvalid(path: () => string, problem: () => string) {
  * wasn't read (its value is the old one); then the unread entries under no field given. Rows,
  * collapsibles and unnamed tabs in `fields` dissolve; groups and named tabs are walked to their leaves,
  * and lists to each row's fields, leaving out those a condition hides in that row (`doc` holds
- * the values conditions read). */
+ * the values conditions read; `schemas`, the shared blocks). */
 export function failuresOf(
   fields: Field[],
   invalid: FormContext["invalid"],
   check: (f: Field, path: string) => string | null | undefined,
+  schemas: SchemaEntry[],
   doc: Record<string, unknown> = {},
 ) {
   const unread = [...invalid].map(([path, e]) => ({ path, message: e.message, taken: false }));
@@ -60,9 +61,9 @@ export function failuresOf(
           const type = (row as { blockType?: unknown } | null)?.blockType;
           // An inline block as drawn, layouts and their conditions kept; a shared one, resolved.
           const drawn = ((f.blocks ?? []) as { slug?: unknown; fields?: Field[] }[]).find((b) => typeof type === "string" && b.slug === type);
-          const inner = f.type === "array" ? f.fields : (drawn?.fields ?? blockFields(f, type, n));
+          const inner = f.type === "array" ? f.fields : (drawn?.fields ?? blockFields(f, type, n, schemas));
           const here = [...lists, { name: n, row: at }];
-          if (inner) visit(whereConditionsHold(inner, doc, here), at, n, here);
+          if (inner) visit(whereConditionsHold(inner, doc, schemas, here), at, n, here);
         });
       const mine = take((p) => p === path || p.startsWith(`${path}.`));
       const why = mine.some((e) => e.path === path) ? undefined : check(f, path);

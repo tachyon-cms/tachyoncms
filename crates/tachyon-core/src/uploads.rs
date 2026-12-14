@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::FieldError;
-use crate::schema::{Admin, Field, FieldKind};
+use crate::schema::{Admin, Field, FieldKind, SchemaError};
 
 /// `upload` on a collection: where its files go and what's made from them. Names and
 /// meanings follow the reference's, so a config written for it reads the same here.
@@ -969,22 +969,33 @@ pub(crate) fn check(u: &Upload, fields: &[Field]) -> Result<(), String> {
             ));
         }
     }
+    Ok(())
+}
+
+/// Where `check_headers` and `check_raw` locate a header's error. A header name is the
+/// schema author's own text, so no path is read back out of its message.
+pub(crate) const HEADERS: &str = "upload.modifyResponseHeaders";
+
+/// Checks `u.modifyResponseHeaders`: names the server doesn't set itself, valid names, and
+/// values with no control characters. Each error is located at `HEADERS`.
+pub(crate) fn check_headers(u: &Upload) -> Result<(), SchemaError> {
+    let bad = |m: String| SchemaError::InvalidOption(m).at(HEADERS);
     for (name, value) in &u.modify_response_headers {
         let at = format!("upload.modifyResponseHeaders.{name}");
         if PROTECTED_HEADERS
             .iter()
             .any(|h| h.eq_ignore_ascii_case(name))
         {
-            return Err(format!("{at}: the server sets this header itself"));
+            return Err(bad(format!("{at}: the server sets this header itself")));
         }
         let token = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
         if name.is_empty() || !name.chars().all(token) {
-            return Err(format!("{at}: isn't a valid header name"));
+            return Err(bad(format!("{at}: isn't a valid header name")));
         }
         if value.chars().any(|c| c.is_control() && c != '\t') {
-            return Err(format!(
+            return Err(bad(format!(
                 "{at}: a header value can't hold control characters"
-            ));
+            )));
         }
     }
     Ok(())
