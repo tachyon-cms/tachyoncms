@@ -1803,3 +1803,39 @@ async fn each_copy_is_judged_as_itself(pool: PgPool) {
         }
     }
 }
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn folder_writes_outlast_a_collection_added_elsewhere(pool: PgPool) {
+    let d = dir();
+    let app = admin(&pool, &d).await;
+    // What another server's new collection does to the folders, minus its NOTIFY, so this
+    // server's cache stays behind. Bumped before every write, as the listener's startup
+    // reload can still land after the first bump.
+    let bump = || async {
+        sqlx::query(
+            "UPDATE collections SET schema_version = schema_version + 1 WHERE slug = 'folders'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    for n in 0..10 {
+        bump().await;
+        let made = call(
+            &app,
+            "POST",
+            "/api/folders",
+            json!({"name": format!("F{n}")}),
+        )
+        .await;
+        assert_eq!(made.status, 201, "create {n}: {}", made.json);
+        let uri = format!("/api/folders/{}", id(&made.json));
+        bump().await;
+        let renamed = call(&app, "PATCH", &uri, json!({"name": format!("G{n}")})).await;
+        assert_eq!(renamed.status, 200, "update {n}: {}", renamed.json);
+        assert_eq!(renamed.json["name"], format!("G{n}"));
+        bump().await;
+        let gone = call(&app, "DELETE", &uri, Value::Null).await;
+        assert!(gone.status.is_success(), "delete {n}: {}", gone.json);
+    }
+}

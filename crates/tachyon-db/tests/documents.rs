@@ -428,7 +428,7 @@ async fn writes_against_an_old_schema_version_are_refused(pool: PgPool) {
 
     let stale_insert = documents::insert(&pool, c, 1, None, &Prepared::plain(data("b"))).await;
     assert!(
-        matches!(stale_insert, Err(DbError::SchemaChanged)),
+        matches!(stale_insert, Err(DbError::SchemaChanged(_))),
         "{stale_insert:?}"
     );
     let stale_update = documents::update(&pool, c, 1, doc.id, |_| {
@@ -436,7 +436,7 @@ async fn writes_against_an_old_schema_version_are_refused(pool: PgPool) {
     })
     .await;
     assert!(
-        matches!(stale_update, Err(DbError::SchemaChanged)),
+        matches!(stale_update, Err(DbError::SchemaChanged(_))),
         "{stale_update:?}"
     );
     documents::insert(&pool, c, 2, None, &Prepared::plain(data("d")))
