@@ -3,6 +3,8 @@
   import { on } from "svelte/events";
   import { t } from "#lib/i18n/t.ts";
   import type { Field } from "#lib/session.svelte.ts";
+  import { blockLabel } from "#lib/schema/blocks.ts";
+  import { labelOf } from "#lib/schema/labels.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
   import { builder } from "./context.ts";
   import type { Draft } from "./draft.svelte.ts";
@@ -10,7 +12,7 @@
   import MoveTo from "./MoveTo.svelte";
   import FieldSettings from "./options/FieldSettings.svelte";
   import { containerOf, moveField, nameOf, namesAtLevel, stepDown, stepUp, targets, type Target } from "./moves.ts";
-  import { reservedAt, typeName } from "./types.ts";
+  import { reservedAt, tabTitle, typeName } from "./types.ts";
 
   type Obj = Record<string, unknown>;
 
@@ -131,6 +133,7 @@
   }
   const line = $derived(b.drag?.to && b.drag.over === field ? (b.drag.after ? "after" : "before") : undefined);
   const blocks = $derived((Array.isArray(field.blocks) ? field.blocks : []) as Obj[]);
+  const nodes = $derived(((field.upload as Obj | undefined)?.collections ?? {}) as Record<string, Obj>);
 </script>
 
 <li class="row" class:bad={errors.length > 0} class:open class:dragging={b.drag?.field === field} data-row={key} data-line={line} id="row-{key}">
@@ -219,23 +222,34 @@
   {#if field.type === "tabs"}
     {#each field.tabs ?? [] as tab, ti (ti)}
       {#if Array.isArray(tab.fields)}
-        {@const name = tab.label ?? tab.name ?? type}
+        <!-- Named as its settings name it (TabsOptions). -->
+        {@const name = tabTitle(tab, ti)}
         <div class="sub">
           <p class="subhead">{name}</p>
           <FieldList {draft} list={tab.fields} label={name} depth={depth + 1} {selected} {onselect} />
         </div>
       {/if}
     {/each}
-  {:else if field.type === "blocks"}
+  {:else if field.type === "blocks" || field.type === "richText"}
+    <!-- A shared block's fields are edited in its own builder, so it has no list here. -->
     {#each blocks as block, bi (bi)}
-      {@const labels = (block.labels ?? {}) as Obj}
-      {@const name = String(labels.singular ?? block.slug ?? block.blockRef)}
-      <div class="sub">
-        <p class="subhead">{name}</p>
-        {#if Array.isArray(block.fields)}
+      {#if Array.isArray(block.fields)}
+        {@const name = blockLabel({ slug: String(block.slug), labels: (block.labels as { singular?: string } | undefined)?.singular ? (block.labels as { singular: string }) : undefined })}
+        <div class="sub">
+          <p class="subhead">{name}</p>
           <FieldList {draft} list={block.fields as Field[]} label={name} depth={depth + 1} {selected} {onselect} />
-        {/if}
-      </div>
+        </div>
+      {/if}
+    {/each}
+    <!-- A rich text field's files each carry their own fields (D8). -->
+    {#each Object.entries(nodes) as [slug, node] (slug)}
+      {#if Array.isArray(node.fields)}
+        {@const name = t("richtext.insert.upload", { label: labelOf(b.world.find((e) => e.schema.slug === slug)?.schema ?? { slug }).plural })}
+        <div class="sub">
+          <p class="subhead">{name}</p>
+          <FieldList {draft} list={node.fields as Field[]} label={name} depth={depth + 1} {selected} {onselect} />
+        </div>
+      {/if}
     {/each}
   {:else if Array.isArray(field.fields)}
     <FieldList {draft} list={field.fields} {label} depth={depth + 1} {selected} {onselect} />
