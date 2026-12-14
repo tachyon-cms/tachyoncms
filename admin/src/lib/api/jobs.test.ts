@@ -112,3 +112,28 @@ test("a failed job's problem with no title gets the status's words", async () =>
   expect(e).toMatchObject({ status: 409, code: "stale" });
   expect(e.title).toContain("409");
 });
+
+test("a poll that gets no answer is tried again, not taken as the end", async () => {
+  fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch")).mockResolvedValueOnce(job("done", { ok: 1 }));
+  const p = run();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(await p).toEqual({ v: { ok: 1 } });
+});
+
+test("a job that's gone reads as one that couldn't run, not as a missing page", async () => {
+  fetchMock.mockImplementation(async () => new Response(JSON.stringify({ title: "Not Found", status: 404 }), { status: 404, headers: { "content-type": "application/problem+json" } }));
+  const p = run();
+  await vi.advanceTimersByTimeAsync(1000);
+  const { e } = (await p) as { e: ApiError };
+  expect(e).toBeInstanceOf(ApiError);
+  expect([e.status, e.title]).toEqual([500, "The job couldn't run; queue the change again"]);
+});
+
+test("onState hears the job itself, for when it started", async () => {
+  fetchMock.mockResolvedValueOnce(job("done"));
+  const heard = vi.fn();
+  const p = run({ onState: heard });
+  await vi.advanceTimersByTimeAsync(1000);
+  await p;
+  expect(heard.mock.calls[0][1]).toMatchObject({ id: "j1", state: "done" });
+});

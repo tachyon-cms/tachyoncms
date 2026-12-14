@@ -29,9 +29,10 @@ export type Server = { url: string; db: string; stop: () => Promise<void> };
 
 /** Makes a fresh database, migrates it, and serves it on `port` (a free one by default).
  * Every request comes from 127.0.0.1, so the per-client lockout is 1000 wrong passwords
- * unless `lockoutAttempts` says otherwise; null leaves the server's default. */
+ * unless `lockoutAttempts` says otherwise; null leaves the server's default. `env` is set last,
+ * so it can change any of the above. */
 export async function startServer(
-  opts: { lockoutAttempts?: number | null; port?: number; publicUrl?: string } = {},
+  opts: { lockoutAttempts?: number | null; port?: number; publicUrl?: string; env?: Record<string, string> } = {},
 ): Promise<Server> {
   const port = opts.port ?? (await freePort());
   const url = `http://127.0.0.1:${port}`;
@@ -51,6 +52,7 @@ export async function startServer(
     TACHYON_STORAGE__DEFAULT__ADAPTER: "local",
     TACHYON_STORAGE__DEFAULT__ROOT: join(dir, "uploads"),
     TACHYON_UPLOADS__TEMP_DIR: join(dir, "tmp"),
+    ...opts.env,
   };
   let child: ReturnType<typeof spawn> | undefined;
   let exited: Promise<void> = Promise.resolve();

@@ -21,12 +21,22 @@ export function titleField(schema: Schema): string | null {
   return (text("title") ?? text("name") ?? fields.find((f) => f.type === "slug"))?.name ?? null;
 }
 
-/** A document's title, or "Untitled" and the start of its id when it has none. */
+/** A short form of `id` for where there's no title: its end, the random part of a UUIDv7 (the
+ * start is the time, the same for ids made within a minute), longer while another of `among`
+ * ends the same. */
+export function shortId(id: string, among: string[] = []): string {
+  const hex = id.replaceAll("-", "");
+  const others = among.filter((o) => o !== id).map((o) => o.replaceAll("-", ""));
+  for (let n = 8; n < hex.length; n++) if (!others.some((o) => o.endsWith(hex.slice(-n)))) return hex.slice(-n);
+  return id;
+}
+
+/** A document's title, or "Untitled" and its short id when it has none. */
 export function titleOf(schema: Schema, doc: { id: string } & Record<string, unknown>): string {
   const field = titleField(schema);
   const value = field ? doc[field] : undefined;
   if ((typeof value === "string" && value.trim()) || typeof value === "number") return String(value);
   // A file with no title of its own goes by its filename (D18).
   if (schema.upload && typeof doc.filename === "string" && doc.filename) return doc.filename;
-  return t("doc.untitled", { id: doc.id.slice(0, 8) });
+  return t("doc.untitled", { id: shortId(doc.id) });
 }

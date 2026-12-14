@@ -46,14 +46,23 @@ const wait = (ms: number, signal?: AbortSignal) =>
 
 /** Follows a queued schema change until it ends: every second for the first ten checks, then
  * every three, with no cap. Resolves with the job's `result`; throws its problem if it failed
- * or was cancelled. `onState` hears each new state once. After `signal` aborts nothing more is
- * sent and the promise rejects with the abort. */
-export async function follow<T>(id: string, { signal, onState }: { signal?: AbortSignal; onState?: (s: JobState) => void } = {}): Promise<T> {
+ * or was cancelled; a poll with no answer is tried again. `onState` hears each new state once,
+ * with the job. After `signal` aborts nothing more is sent and the promise rejects with the abort. */
+export async function follow<T>(id: string, { signal, onState }: { signal?: AbortSignal; onState?: (s: JobState, job: JobStatus) => void } = {}): Promise<T> {
   let last: JobState | undefined;
   for (let i = 0; ; i++) {
     await wait(i < 10 ? 1000 : 3000, signal);
-    const job = await request<JobStatus>("GET", `/api/admin/jobs/${id}`, { signal });
-    if (job.state !== last) onState?.((last = job.state));
+    let job: JobStatus;
+    try {
+      job = await request<JobStatus>("GET", `/api/admin/jobs/${id}`, { signal });
+    } catch (e) {
+      // The job runs on the server: a poll with no answer says nothing about it, so ask again.
+      if (e instanceof ApiError && e.status === 0) continue;
+      // Gone from the jobs list: it can't be followed, which isn't a missing page.
+      if (e instanceof ApiError && e.status === 404) throw problemError(500, { title: t("jobs.cancelled") });
+      throw e;
+    }
+    if (job.state !== last) onState?.((last = job.state), job);
     if (job.state === "done") return job.result as T;
     if (job.state === "failed" || job.state === "cancelled") throw failure(job, t("jobs.cancelled"));
   }

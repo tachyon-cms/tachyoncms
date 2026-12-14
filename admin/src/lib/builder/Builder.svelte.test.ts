@@ -196,3 +196,204 @@ test("refusing to turn files off says why in the live region", async () => {
     ),
   );
 });
+
+const twoFields = (extra: Partial<SchemaEntry> = {}): SchemaEntry => ({
+  id: "posts",
+  schemaVersion: 1,
+  schema: {
+    slug: "posts",
+    labels: { singular: "Post", plural: "Posts" },
+    fields: [
+      { name: "title", type: "text", label: "Title" },
+      { name: "excerpt", type: "text", label: "Excerpt" },
+    ],
+  },
+  builtin: false,
+  dataOnly: [],
+  ...extra,
+});
+
+test("a clean draft has nothing to review", async () => {
+  const entry = twoFields();
+  vi.mocked(request).mockImplementation(async (_m, path) => (path === "/api/admin/collections" ? { docs: [entry] } : entry) as never);
+  render(Builder, { slug: "posts" });
+  const button = await screen.findByRole("button", { name: "No changes" });
+  expect((button as HTMLButtonElement).disabled).toBe(true);
+});
+
+test("a 422 lands on the row and opens it", async () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+  const entry = twoFields();
+  vi.mocked(request).mockImplementation(async (m, path) => {
+    if (m === "POST") throw new ApiError({ status: 422, title: "Unprocessable", errors: [{ path: "fields.1.maxLength", message: "must be at least 1" }, { path: "access.read", message: "names an unknown field" }] });
+    return (path === "/api/admin/collections" ? { docs: [entry] } : entry) as never;
+  });
+  render(Builder, { slug: "posts" });
+  await fireEvent.click(await screen.findByRole("button", { name: /^Title, / }));
+  await fireEvent.input(screen.getByRole("textbox", { name: "Label" }), { target: { value: "Heading" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
+  const link = await screen.findByRole("link", { name: "Excerpt: must be at least 1" });
+  expect(link).toBeTruthy();
+  expect(screen.getByText("access.read: names an unknown field")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^Excerpt, / }).getAttribute("aria-expanded")).toBe("true");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await vi.waitFor(() => expect(document.activeElement?.classList.contains("summary")).toBe(true));
+  // The error stays with its field when the field moves.
+  await fireEvent.click(screen.getByRole("button", { name: "Move Excerpt up" }));
+  expect(screen.getByRole("link", { name: "Excerpt: must be at least 1" })).toBeTruthy();
+});
+
+test("a type with a change running opens read-only and reloads when it ends", async () => {
+  vi.useFakeTimers();
+  const running = twoFields({ pendingJob: { id: "j1", kind: "schema_change", state: "running", runAt: "2026-12-08T10:42:00Z" } });
+  const after = twoFields({ schemaVersion: 2 });
+  let gets = 0;
+  vi.mocked(request).mockImplementation(async (_m, path) => {
+    if (path === "/api/admin/collections") return { docs: [running] } as never;
+    if (path === "/api/admin/jobs/j1") return { id: "j1", kind: "schema_change", state: "done", attempts: 1, runAt: "", finishedAt: "", result: {} } as never;
+    return (gets++ ? after : running) as never;
+  });
+  render(Builder, { slug: "posts" });
+  await vi.advanceTimersByTimeAsync(0);
+  const time = new Date("2026-12-08T10:42:00Z").toLocaleTimeString("en", { hour: "numeric", minute: "2-digit" });
+  expect(screen.getByText(`A change to Posts is running (started ${time}). You can edit once it's done.`)).toBeTruthy();
+  // Rows still open, so their settings can be read; only what edits is held.
+  const title = screen.getByRole("button", { name: /^Title, / });
+  expect(title.matches(":disabled")).toBe(false);
+  await fireEvent.click(title);
+  expect(title.getAttribute("aria-expanded")).toBe("true");
+  expect(screen.getByRole("textbox", { name: "Label" }).matches(":disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: "Move Excerpt up" }).matches(":disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: "More: Title" }).matches(":disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: "Add field" }).matches(":disabled")).toBe(true);
+  await fireEvent.click(title);
+  expect(title.getAttribute("aria-expanded")).toBe("false");
+  // Dragging is held too, though the handle isn't a form control.
+  Element.prototype.setPointerCapture = vi.fn();
+  const handle = document.querySelector("li[data-row] .handle")!;
+  await fireEvent.pointerDown(handle, { button: 0, pointerId: 1 });
+  expect(document.querySelector("li.dragging")).toBeNull();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(gets).toBe(2);
+  expect(screen.queryByText(/is running/)).toBeNull();
+  vi.useRealTimers();
+});
+
+const dialogs = () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+};
+const removal = { diff: { changes: [{ type: "removed", path: "excerpt", kind: "text" }] }, documents: 3, invalid: 0, examples: [], duplicates: [], needsConfirmation: true, cleared: 0, indexes: { create: [], drop: [] }, pruned: 0, holdingFiles: 0, holding: { excerpt: 3 } };
+/** Posts open in the builder with Excerpt deleted, its review on screen. */
+async function reviewing(answer: (m: string, path: string) => unknown) {
+  dialogs();
+  const entry = twoFields();
+  vi.mocked(request).mockImplementation(async (m, path) => {
+    const a = answer(m, path);
+    if (a !== undefined) return a as never;
+    return (path === "/api/admin/collections" ? { docs: [entry] } : entry) as never;
+  });
+  const view = render(Builder, { slug: "posts" });
+  await fireEvent.click(await screen.findByRole("button", { name: "More: Excerpt" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
+  return view;
+}
+
+test("this tab's own running save holds the builder read-only", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const job = { id: "j1", kind: "schema_change", state: "running", attempts: 0, runAt: "2026-12-08T10:42:00Z", finishedAt: null, result: null };
+  await reviewing((m, path) => (m === "POST" ? removal : m === "PUT" ? { job } : path.startsWith("/api/admin/jobs/") ? job : undefined));
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete Excerpt from 3 posts and save" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "Close" }));
+  expect(screen.getByRole("button", { name: /^Title, / }).matches(":disabled")).toBe(false);
+  expect(screen.getByRole("button", { name: "More: Title" }).matches(":disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: "Add field" }).matches(":disabled")).toBe(true);
+  // Excerpt's Undo too: undoing it would edit the draft the job is saving.
+  expect(screen.getByRole("button", { name: /Undo/ }).matches(":disabled")).toBe(true);
+  expect((screen.getByRole("button", { name: "Review and save" }) as HTMLButtonElement).disabled).toBe(true);
+  // The draft is on its way to the server, so leaving loses nothing and doesn't ask (D12).
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  const nav = { type: "link", from: { url: new URL("https://x.test/admin/content-types/edit/posts/") }, to: { url: new URL("https://x.test/admin/") }, cancel: vi.fn() };
+  vi.mocked(beforeNavigate).mock.calls.at(-1)![0](nav as unknown as BeforeNavigate);
+  expect(nav.cancel).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+  confirm.mockRestore();
+  vi.useRealTimers();
+});
+
+test("a save is said once, by the banner that takes focus", async () => {
+  const saved = { ...twoFields({ schemaVersion: 2 }), schema: { ...twoFields().schema, fields: [{ name: "title", type: "text", label: "Title" }] } };
+  await reviewing((m) => (m === "POST" ? removal : m === "PUT" ? { collection: saved, preview: removal } : undefined));
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete Excerpt from 3 posts and save" }));
+  const banner = await screen.findByText("Saved. Posts now has 1 field.");
+  await vi.waitFor(() => expect(document.activeElement?.contains(banner)).toBe(true));
+  expect(document.querySelector("main > section > .vh")?.textContent).not.toContain("Saved");
+});
+
+test("reloading their version leaves focus on the heading", async () => {
+  const theirs = twoFields({ schemaVersion: 3 });
+  theirs.schema = { ...theirs.schema, fields: [{ name: "title", type: "text", label: "Title" }, { name: "rating", type: "number", label: "Rating" }] };
+  let gets = 0;
+  await reviewing((m, path) => {
+    if (m === "POST") throw new ApiError({ status: 409, title: "Conflict", code: "stale" });
+    if (path === "/api/admin/collections/posts" && gets++) return theirs;
+  });
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  await fireEvent.click(await screen.findByRole("button", { name: "Reload their version" }));
+  await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1 })));
+  expect(screen.getByRole("button", { name: /^Rating, / })).toBeTruthy();
+});
+
+test("a running change's follow, cut short by another type, doesn't load again", async () => {
+  vi.useFakeTimers();
+  const running = twoFields({ pendingJob: { id: "j1", kind: "schema_change", state: "running", runAt: "2026-12-08T10:42:00Z" } });
+  const pages = { ...twoFields(), id: "pages", schema: { ...twoFields().schema, slug: "pages" } };
+  vi.mocked(request).mockImplementation(async (_m, path) => {
+    if (path === "/api/admin/collections") return { docs: [running, pages] } as never;
+    return (path.endsWith("/pages") ? pages : running) as never;
+  });
+  const { rerender } = render(Builder, { slug: "posts" });
+  await vi.advanceTimersByTimeAsync(0);
+  await rerender({ slug: "pages" });
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(vi.mocked(request).mock.calls.filter(([, p]) => p === "/api/admin/collections/pages")).toHaveLength(1);
+  vi.useRealTimers();
+});
+
+test("the Settings tab is held read-only while a change runs", async () => {
+  at.url = new URL("https://x.test/admin/content-types/edit/posts/?tab=settings");
+  const running = twoFields({ pendingJob: { id: "j1", kind: "schema_change", state: "running", runAt: "2026-12-08T10:42:00Z" } });
+  vi.mocked(request).mockImplementation(async (_m, path) => (path === "/api/admin/collections" ? { docs: [running] } : path.startsWith("/api/admin/jobs/") ? new Promise(() => {}) : running) as never);
+  render(Builder, { slug: "posts" });
+  const singular = await screen.findByRole("textbox", { name: "Singular" });
+  expect(singular.matches(":disabled")).toBe(true);
+});
+
+test("an Add field dialog open when a change starts running refuses the add", async () => {
+  const job = { id: "j1", kind: "schema_preview", state: "queued", attempts: 0, runAt: "2026-12-08T10:42:00Z", finishedAt: null, result: null };
+  dialogs();
+  const entry = twoFields();
+  vi.mocked(request).mockImplementation(async (m, path) => {
+    if (m === "POST") return { job } as never;
+    if (path.startsWith("/api/admin/jobs/")) return new Promise(() => {}) as never;
+    return (path === "/api/admin/collections" ? { docs: [entry] } : entry) as never;
+  });
+  render(Builder, { slug: "posts" });
+  await fireEvent.click(await screen.findByRole("button", { name: /^Title, / }));
+  await fireEvent.input(screen.getByRole("textbox", { name: "Label" }), { target: { value: "Heading" } });
+  await fireEvent.click(screen.getAllByRole("button", { name: "Add field" }).at(-1)!);
+  const adding = screen.getByRole("dialog", { name: "Add a field to Posts" });
+  // jsdom doesn't make the page inert behind a modal, so the review can start underneath it.
+  await fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
+  expect(await within(adding).findByRole("alert")).toBeTruthy();
+});

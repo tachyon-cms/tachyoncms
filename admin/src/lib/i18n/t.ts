@@ -6,7 +6,9 @@ const messages: Record<string, string> = { ...en };
 export function addText(more: Record<string, string>): void {
   Object.assign(messages, more);
 }
-const plurals = new Intl.PluralRules("en");
+/** The admin's one language until #291 translates it: every Intl formatter takes it. */
+export const LOCALE = "en";
+const plurals = new Intl.PluralRules(LOCALE);
 // In dev and tests a missing key is a bug to stop on; a shipped build shows the key instead.
 const strict = import.meta.env.DEV || import.meta.env.MODE === "test";
 

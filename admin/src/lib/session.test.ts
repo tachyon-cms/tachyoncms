@@ -280,3 +280,25 @@ test("signing in or out tells the other tabs, which ask me at once", async () =>
   other.postMessage("changed");
   await vi.waitFor(() => expect(s.session.switched).toBe(true));
 });
+
+test("a schemas message from another tab shows the model-changed banner", async () => {
+  await signedIn();
+  const other = new FakeChannel("tachyon-session");
+  const heard = vi.fn();
+  other.onmessage = heard;
+  s.announceSchemas();
+  expect(heard.mock.calls[0][0].data).toBe("schemas");
+  expect(s.session.modelChanged).toBe(false);
+  other.postMessage("schemas");
+  expect(s.session.modelChanged).toBe(true);
+  expect(sent("GET /api/auth/me")).toBe(1);
+});
+
+test("a sign-in message still only checks who is signed in", async () => {
+  await signedIn();
+  const other = new FakeChannel("tachyon-session");
+  on("GET /api/auth/me", json(200, ann));
+  other.postMessage("changed");
+  await vi.waitFor(() => expect(sent("GET /api/auth/me")).toBe(2));
+  expect(s.session.modelChanged).toBe(false);
+});

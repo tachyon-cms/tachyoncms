@@ -26,7 +26,7 @@ const posts: Schema = { slug: "posts", fields: (fixture.schema.fields as Field[]
 const world = [entry(posts), ...others.map(entry)];
 const top = { top: true, inList: false, global: false };
 
-function open(props: Partial<{ taken: string[]; place: typeof top; world: SchemaEntry[]; schema: Schema }> = {}) {
+function open(props: Partial<{ taken: string[]; place: typeof top; world: SchemaEntry[]; schema: Schema; locked: boolean }> = {}) {
   const onadd = vi.fn<(f: Field) => void>();
   const onclose = vi.fn();
   const schema = props.schema ?? posts;
@@ -304,4 +304,18 @@ test("a virtual reading code takes its language", async () => {
   await label("Code");
   await add();
   expect(onadd.mock.calls[0][0]).toEqual({ name: "code", type: "code", label: "Code", language: "rust", virtual: "snippet.body" });
+});
+
+test("a change that starts running while it's open refuses the add, and says why", async () => {
+  const { onadd } = open({ locked: true });
+  await label("Rating");
+  const button = screen.getByRole("button", { name: "Add field" });
+  button.focus();
+  await add();
+  expect(onadd).not.toHaveBeenCalled();
+  const why = screen.getByRole("alert");
+  expect(why.textContent).toBe("A change to this content type is running, so no field can be added until it's done. Cancel to go back.");
+  expect(described(button)).toEqual([why.textContent]);
+  // Focus stays where it was, with Cancel one Tab away.
+  expect(document.activeElement).toBe(button);
 });

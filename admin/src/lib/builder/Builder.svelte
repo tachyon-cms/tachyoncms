@@ -6,6 +6,7 @@
   import { request } from "#lib/api/client.ts";
   import { canonicalJson } from "#lib/form/canonical.ts";
   import { ApiError } from "#lib/api/errors.ts";
+  import { follow } from "#lib/api/jobs.ts";
   import { t } from "#lib/i18n/t.ts";
   import { builderHref, typesHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
@@ -19,6 +20,7 @@
   import { nameOf } from "./moves.ts";
   import { sectionIds, sectionOf, sectionTitle } from "./types.ts";
   import Removed from "./Removed.svelte";
+  import { startedAt } from "./text.ts";
 
   // The page both `new/` and `edit/[slug]/` mount: with a slug, the stored type; without, a
   // fresh one of `kind` that step 19's create flow saves (pre-flight M13).
@@ -38,6 +40,24 @@
   // Not {#await}: that would add the await block to the runtime every route, sign-in too, loads.
   let EditorView = $state<typeof import("./EditorView.svelte").default>();
   void import("./EditorView.svelte").then((m) => (EditorView = m.default));
+  // The review too, on the first [Review and save]; it stays mounted after, following any job.
+  let ReviewDialog = $state<typeof import("./ReviewDialog.svelte").default>();
+  let reviewer = $state<{ start: () => void }>();
+  let reviewButton = $state<HTMLButtonElement>();
+  let summaryEl = $state<HTMLElement>();
+  let noticeEl = $state<HTMLElement>();
+  let heading = $state<HTMLElement>();
+  // A 422's errors from the server (D11), shown with the client's until the next review.
+  // Each placed on its field as it arrives, so a move after doesn't land it on another row.
+  let refused = $state<{ path: string; message: string; field?: Field }[]>([]);
+  // What the last save said, and whether a change is running: the builder is read-only then (D12).
+  let notice = $state("");
+  let running = $state(false);
+  // This draft's own save is running as a job: leaving loses nothing then (D12).
+  let saving = $state(false);
+  let pending = $state<SchemaEntry["pendingJob"]>();
+  let reloads = $state(0);
+  const locked = $derived(running || !!pending);
   // The Settings tab too, off the builder's own code, once it's asked for.
   let SettingsTab = $state<typeof import("./settings/SettingsTab.svelte").default>();
   $effect(() => {
@@ -87,10 +107,12 @@
 
   // The client checks (D14), on the rows and in the summary.
   const checks = $derived(draft && loaded ? checkSchema(draft.schema, loaded.world).map((e) => ({ ...e, field: fieldAt(e.path) })) : []);
+  // The server's, with a rule of its own so they don't hold the button back.
+  const shown = $derived([...checks, ...refused.map((e) => ({ ...e, rule: "server" }))]);
   const errors = $derived.by(() => {
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- rebuilt whole by the $derived
     const out = new Map<Field, string[]>();
-    for (const { field, message } of checks) if (field) out.set(field, [...(out.get(field) ?? []), message]);
+    for (const { field, message } of shown) if (field) out.set(field, [...(out.get(field) ?? []), message]);
     return out;
   });
   const rules = $derived.by(() => {
@@ -107,11 +129,12 @@
     return id && sectionIds(draft.schema).includes(id) ? sectionTitle(id) : undefined;
   };
   const summary = $derived(
-    checks.map(({ field, message, path, rule }) => {
+    shown.map(({ field, message, path, rule }) => {
       if (field) return { label: nameOf(field), message, target: `row-${keyOf(field)}` };
       const at = path || REFERRERS[rule] || "";
       const section = sectionOfError(at);
-      return section ? { label: section, message, target: `setting-${at}` } : { label: "", message };
+      // A server path the builder can't place is listed as written.
+      return section ? { label: section, message, target: `setting-${at}` } : { label: rule === "server" ? path : "", message };
     }),
   );
   const renames = $derived(draft?.renames() ?? {});
@@ -140,6 +163,12 @@
     (pick(act) ?? pick(or) ?? pick("toggle"))?.focus();
   }
 
+  async function say(text: string) {
+    said = "";
+    await tick();
+    said = text;
+  }
+
   setBuilder({
     get world() {
       return loaded?.world ?? [];
@@ -160,14 +189,13 @@
       const at = removedAt.size ? paths.get(f) : undefined;
       return at ? removedAt.get(at) : undefined;
     },
-    async say(text) {
-      said = "";
-      await tick();
-      said = text;
-    },
+    say,
     keyOf,
     fieldOf: (k) => byKey.get(k),
     focus: (f, act, or) => void focus(f, act, or),
+    get locked() {
+      return locked;
+    },
     get drag() {
       return drag;
     },
@@ -219,7 +247,7 @@
   let fresh = "";
   const changed = () => !!draft && (slug ? draft.dirty : canonicalJson(draft.compact()) !== fresh);
   beforeNavigate((nav) => {
-    if (!changed()) return;
+    if (!changed() || saving) return;
     // The Fields and Settings tabs are one page.
     if (nav.from && nav.to && nav.from.url.pathname === nav.to.url.pathname) return;
     // Closing or reloading the tab: the browser asks, in its own words.
@@ -235,6 +263,7 @@
     const slug = at;
     const stop = new AbortController();
     const signal = stop.signal;
+    void reloads;
     Promise.all([
       slug ? request<SchemaEntry>("GET", `/api/admin/collections/${encodeURIComponent(slug)}`, { signal }) : null,
       request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections", { signal }),
@@ -243,6 +272,12 @@
         const made = entry ? createDraft(entry) : createDraft(null, { slug: "", kind, fields: [] });
         fresh = canonicalJson(made.compact());
         loaded = { draft: made, world: list.docs, entry };
+        // A change running on it (D12): read-only until it ends, then loaded afresh.
+        pending = entry?.pendingJob;
+        if (pending)
+          void follow(pending.id, { signal })
+            .catch(() => {})
+            .then(() => !signal.aborted && reloads++);
       },
       (e) => {
         if (stop.signal.aborted) return;
@@ -267,7 +302,7 @@
   {:else if !slug}
     <h1>{t("dashboard.addNew")}</h1>
   {:else}
-    <h1>{draft ? t("builder.title", { name }) : t("nav.contentTypes")}</h1>
+    <h1 tabindex="-1" bind:this={heading}>{draft ? t("builder.title", { name }) : t("nav.contentTypes")}</h1>
     {#if draft}
       <div class="bar">
         <nav aria-label={t("types.editFields")}>
@@ -276,11 +311,60 @@
           <!-- Only between 960 and 1100 px: wider, the view sits beside the list; narrower, under it. -->
           <a class="mid" href={builderHref(slug, { tab: "view" })} aria-current={tab === "view" ? "page" : undefined}>{t("builder.tab.view")}</a>
         </nav>
-        <!-- shortcut: Review and save only refuses while a check fails; step 18 brings the review it opens. -->
-        <button type="button" class="primary" disabled={checks.length > 0} aria-describedby={checks.length ? "builder-errors" : undefined}
-          >{t("builder.review")}</button
+        <button
+          type="button"
+          class="primary"
+          bind:this={reviewButton}
+          disabled={checks.length > 0 || !draft.dirty || locked}
+          aria-describedby={checks.length ? "builder-errors" : undefined}
+          onclick={async () => {
+            refused = [];
+            notice = "";
+            ReviewDialog ??= (await import("./ReviewDialog.svelte")).default;
+            await tick();
+            reviewer?.start();
+          }}>{draft.dirty ? t("builder.review") : t("builder.noChanges")}</button
         >
       </div>
+      {#if pending}
+        <div class="note">
+          <Banner tone="info" text={t("builder.running", { name, time: startedAt(pending.runAt) })} />
+        </div>
+      {:else if notice}
+        <div class="note" tabindex="-1" bind:this={noticeEl}><Banner tone="info" text={notice} /></div>
+      {/if}
+      {#if ReviewDialog && loaded}
+        <ReviewDialog
+          bind:this={reviewer}
+          {draft}
+          {slug}
+          world={loaded.world}
+          {name}
+          onclose={async () => {
+            // After a 422 the summary takes focus instead.
+            if (refused.length) return;
+            await tick();
+            // Saved, the banner says so; a disabled button can't hold focus, so the heading does.
+            (notice ? noticeEl : reviewButton && !reviewButton.disabled ? reviewButton : heading)?.focus();
+          }}
+          onerrors={async (errors) => {
+            refused = errors.map((e) => ({ ...e, field: fieldAt(e.path) }));
+            const first = shown.find((e) => e.rule === "server" && e.field)?.field;
+            if (first) selected = first;
+            if (tab !== "fields") await goto(builderHref(slug, { tab: "fields" }), { reset: false });
+            await tick();
+            summaryEl?.focus();
+          }}
+          onsaved={(text) => (notice = text)}
+          onrunning={(on, sends) => {
+            running = on;
+            saving = on && !!sends;
+          }}
+          onentry={(entry) => {
+            if (loaded) loaded = { ...loaded, entry, world: loaded.world.map((e) => (e.schema.slug === slug ? entry : e)) };
+          }}
+        />
+      {/if}
       <section
         aria-label={tab === "settings" ? t("builder.tab.settings") : tab === "view" ? t("builder.tab.view") : t("builder.tab.fields")}
         class:split={tab !== "settings"}
@@ -289,18 +373,22 @@
       >
         {#snippet errorSummary()}
           {#if summary.length}
-            <div id="builder-errors" class="summary"><ErrorSummary items={summary} onreveal={reveal} /></div>
+            <div id="builder-errors" class="summary"><ErrorSummary items={summary} onreveal={reveal} bind:element={summaryEl} /></div>
           {/if}
         {/snippet}
         {#if loaded}
+          <!-- Read-only while a change runs, as the server would refuse another (D18); the rows
+               hold their own editing controls, so they still open to be read. -->
           {#if tab === "settings"}
             {@render errorSummary()}
-            {#if SettingsTab}<SettingsTab {draft} world={loaded.world} focusOn={focusing} onfocused={() => (focusing = null)} />{/if}
+            <fieldset class="lock" disabled={locked}>
+              {#if SettingsTab}<SettingsTab {draft} world={loaded.world} focusOn={focusing} onfocused={() => (focusing = null)} />{/if}
+            </fieldset>
           {:else}
             <div class="list">
               {@render errorSummary()}
               <FieldList {draft} list={draft.schema.fields} label={name} depth={0} {selected} onselect={(f) => (selected = f)} />
-              <Removed {draft} />
+              <fieldset class="lock" disabled={locked}><Removed {draft} /></fieldset>
             </div>
           {/if}
           {#if EditorView}
@@ -385,6 +473,12 @@
   }
   .summary {
     margin-bottom: 0.5rem;
+  }
+  .lock {
+    display: contents;
+  }
+  .note {
+    margin-top: 1rem;
   }
   nav a {
     display: inline-block;

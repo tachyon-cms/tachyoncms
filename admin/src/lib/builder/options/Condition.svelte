@@ -104,6 +104,8 @@
 <style>
   .condition {
     display: grid;
+    /* Not as wide as the longest field label among the choices: that widened the whole row. */
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.25rem;
   }
   .name {

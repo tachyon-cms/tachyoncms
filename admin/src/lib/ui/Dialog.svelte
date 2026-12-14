@@ -55,5 +55,12 @@
   h2 {
     margin: 0 0 0.75rem;
     font-size: 1.25rem;
+    /* A title naming a one-word, very long label breaks rather than scrolling the dialog. */
+    overflow-wrap: anywhere;
+  }
+  /* Its buttons too, as a review's names a field. Only here: in a tight toolbar it would let a
+     short label like "Search" break mid-word. */
+  dialog :global(button) {
+    overflow-wrap: anywhere;
   }
 </style>
