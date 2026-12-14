@@ -126,6 +126,8 @@ test.describe("content types", { tag: "@cross" }, () => {
       await expect(page).toHaveURL(/\/admin\/content-types\/\?template$/);
       let dialog = page.getByRole("dialog", { name: "Start from a template" });
       await expect(dialog.getByRole("group", { name: "Business" })).toContainText("Services");
+      // Focus stays in the dialog as the list replaces the checking line.
+      await expect(dialog.getByRole("button", { name: "Add Blog" })).toBeFocused();
       await expectAccessible(page);
       // Posts is made, but its answer is lost: Try again goes on from there, and finds Posts
       // stored as sent, rather than refusing what this run made.
@@ -167,6 +169,8 @@ test.describe("content types", { tag: "@cross" }, () => {
         "Business can't be added: this site already has media, pages and site. Templates are for a fresh site, or one without those content types.",
       );
       await expect(business.getByRole("button")).toHaveCount(0);
+      // Every template clashes, so Close is the first thing to land on.
+      await expect(dialog.getByRole("button", { name: "Close" })).toBeFocused();
       await expect(dialog.getByRole("button", { name: /^Add / })).toHaveCount(0);
       await expectAccessible(page);
       await dialog.getByRole("button", { name: "Close" }).click();

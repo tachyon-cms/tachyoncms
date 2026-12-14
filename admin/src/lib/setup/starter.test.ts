@@ -225,3 +225,19 @@ test("on resume, a taken entry stored differently from the template is reported,
   expect(result.error?.code).toBe("taken");
   expect(fetchMock).toHaveBeenCalledTimes(2);
 });
+
+test("leaving while the stored schema is read sends and reports nothing more", async () => {
+  const stop = new AbortController();
+  fetchMock.mockResolvedValueOnce(taken409("b")).mockImplementationOnce(async () => {
+    stop.abort();
+    throw new DOMException("aborted", "AbortError");
+  });
+  const seen: string[] = [];
+  const result = await applyStarter(entries, (slug, state) => seen.push(`${slug}:${state}`), {
+    signal: stop.signal,
+    resume: { made: ["a"], skipped: [], failed: "b" },
+  });
+  expect(result.aborted).toBe(true);
+  expect(seen).toEqual(["a:made", "b:working"]);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});

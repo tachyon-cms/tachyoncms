@@ -88,3 +88,30 @@ test("a content type made elsewhere while the dialog was open stops the template
   await vi.waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Categories couldn't be added: collection categories already exists"));
   expect(posts().map(([, init]) => JSON.parse(String(init!.body)).slug)).toEqual(["media", "categories"]);
 });
+
+test("focus lands on the first template once the list is in, as the checking line goes", async () => {
+  install([entry("users", true)]);
+  render(Templates, { props: { onclose: vi.fn() } });
+  const add = await screen.findByRole("button", { name: "Add Blog" });
+  await vi.waitFor(() => expect(document.activeElement).toBe(add));
+});
+
+test("Try again keeps focus in the dialog, whether the list then loads or fails again", async () => {
+  fetchMock.mockResolvedValueOnce(answer(503, { title: "Busy", detail: "The server is busy." }));
+  render(Templates, { props: { onclose: vi.fn() } });
+  let again = await screen.findByRole("button", { name: "Try again" });
+  await vi.waitFor(() => expect(document.activeElement).toBe(again));
+  // Fails again: focus is on the new Try again, not the page.
+  fetchMock.mockResolvedValueOnce(answer(503, { title: "Busy", detail: "Still busy." }));
+  again.focus();
+  await fireEvent.click(again);
+  await vi.waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Still busy."));
+  again = screen.getByRole("button", { name: "Try again" });
+  await vi.waitFor(() => expect(document.activeElement).toBe(again));
+  // Then loads: focus is on the first template.
+  install([entry("users", true)]);
+  again.focus();
+  await fireEvent.click(again);
+  const add = await screen.findByRole("button", { name: "Add Blog" });
+  await vi.waitFor(() => expect(document.activeElement).toBe(add));
+});

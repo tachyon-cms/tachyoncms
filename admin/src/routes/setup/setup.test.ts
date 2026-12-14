@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen } from "@testing-library/svelte";
+import { flushSync } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import Page from "./+page.svelte";
 
@@ -207,9 +208,11 @@ test("Finish is busy while the template loads, and a template that won't load sa
   await vi.waitFor(() => expect(screen.getByRole("alert").textContent).toContain("The server didn't answer."));
   expect((finish as HTMLButtonElement).disabled).toBe(false);
   expect(calls().filter((c) => c === "POST /api/admin/collections")).toEqual([]);
-  // Once it loads, Finish goes on as usual.
+  // Once it loads, Finish goes on as usual, busy while the template loads.
   chunk.fails = false;
   fetchMock.mockImplementation(() => new Promise(() => {}));
-  await fireEvent.click(finish);
+  finish.click();
+  flushSync();
+  expect((finish as HTMLButtonElement).disabled).toBe(true);
   expect(await screen.findByRole("list", { name: "Blog starter progress" })).toBeTruthy();
 });

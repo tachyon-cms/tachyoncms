@@ -22,65 +22,66 @@
   let failed = $state<Problem>();
   let box = $state<HTMLElement>();
 
-  async function load(again = false) {
+  async function load() {
     failed = undefined;
     try {
       schemas = (await request<{ docs: SchemaEntry[] }>("GET", "/api/admin/collections")).docs;
     } catch (e) {
       failed = errorText(e);
     }
-    // Try again is gone once pressed: focus goes to what replaced it.
-    if (again) {
-      await tick();
-      box?.querySelector("button")?.focus();
-    }
+    // What had focus (the checking line's Close, or Try again) was swapped out: focus goes to
+    // the first template's Add, or to Try again, never to the page behind.
+    await tick();
+    if (!box?.contains(document.activeElement)) (box?.querySelector<HTMLElement>("button.primary") ?? box?.querySelector("button"))?.focus();
   }
   void load();
 </script>
 
 <Dialog title={t("builder.templates.open")} wide>
-  {#if chosen}
-    <Starter template={chosen} existing={schemas}>
-      {#snippet children(r)}
-        <div class="buttons">
-          <button type="button" class="primary" onclick={() => onclose(r.made.length > 0)}>{t("builder.templates.close")}</button>
-        </div>
-      {/snippet}
-    </Starter>
-  {:else if failed}
-    <Banner text={failed.text} requestId={failed.requestId} />
-    <div class="buttons">
-      <button type="button" onclick={() => onclose(false)}>{t("builder.templates.close")}</button>
-      <button type="button" class="primary" onclick={() => load(true)}>{t("errors.retry")}</button>
-    </div>
-  {:else if !schemas}
-    <p role="status">{t("builder.templates.checking")}</p>
-    <div class="buttons">
-      <button type="button" onclick={() => onclose(false)}>{t("builder.templates.close")}</button>
-    </div>
-  {:else}
-    <div class="list" bind:this={box}>
-      {#each TEMPLATES as template (template.id)}
-        {@const name = templateName(template.id)}
-        {@const taken = clashes(template, schemas)}
-        <div class="template" role="group" aria-labelledby="{uid}-{template.id}">
-          <div>
-            <h3 id="{uid}-{template.id}">{name}</h3>
-            <p>{t("builder.templates.adds", { list: andList(template.entries.map((e) => labelOf(e).plural)) })}</p>
-            {#if taken.length}<p class="refused">{t("starter.refused", { name, list: andList(taken) })}</p>{/if}
+  <div bind:this={box}>
+    {#if chosen}
+      <Starter template={chosen} existing={schemas}>
+        {#snippet children(r)}
+          <div class="buttons">
+            <button type="button" class="primary" onclick={() => onclose(r.made.length > 0)}>{t("builder.templates.close")}</button>
           </div>
-          {#if !taken.length}
-            <button type="button" aria-label={t("builder.templates.add", { name })} onclick={() => (chosen = template)}>
-              {t("builder.templates.addShort")}
-            </button>
-          {/if}
-        </div>
-      {/each}
-    </div>
-    <div class="buttons">
-      <button type="button" onclick={() => onclose(false)}>{t("builder.templates.close")}</button>
-    </div>
-  {/if}
+        {/snippet}
+      </Starter>
+    {:else if failed}
+      <Banner text={failed.text} requestId={failed.requestId} />
+      <div class="buttons">
+        <button type="button" onclick={() => onclose(false)}>{t("builder.templates.close")}</button>
+        <button type="button" class="primary" onclick={load}>{t("errors.retry")}</button>
+      </div>
+    {:else if !schemas}
+      <p role="status">{t("builder.templates.checking")}</p>
+      <div class="buttons">
+        <button type="button" onclick={() => onclose(false)}>{t("builder.templates.close")}</button>
+      </div>
+    {:else}
+      <div class="list">
+        {#each TEMPLATES as template (template.id)}
+          {@const name = templateName(template.id)}
+          {@const taken = clashes(template, schemas)}
+          <div class="template" role="group" aria-labelledby="{uid}-{template.id}">
+            <div>
+              <h3 id="{uid}-{template.id}">{name}</h3>
+              <p>{t("builder.templates.adds", { list: andList(template.entries.map((e) => labelOf(e).plural)) })}</p>
+              {#if taken.length}<p class="refused">{t("starter.refused", { name, list: andList(taken) })}</p>{/if}
+            </div>
+            {#if !taken.length}
+              <button type="button" aria-label={t("builder.templates.add", { name })} onclick={() => (chosen = template)}>
+                {t("builder.templates.addShort")}
+              </button>
+            {/if}
+          </div>
+        {/each}
+      </div>
+      <div class="buttons">
+        <button type="button" onclick={() => onclose(false)}>{t("builder.templates.close")}</button>
+      </div>
+    {/if}
+  </div>
 </Dialog>
 
 <style>
