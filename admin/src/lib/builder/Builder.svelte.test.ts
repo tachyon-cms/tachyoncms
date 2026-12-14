@@ -7,6 +7,9 @@ import Builder from "./Builder.svelte";
 
 vi.mock("#lib/api/client.ts", async (load) => ({ ...(await load<object>()), request: vi.fn() }));
 vi.mock("$app/navigation", () => ({ beforeNavigate: vi.fn() }));
+// The tab comes from the URL; a test that wants another sets it before rendering.
+const at = vi.hoisted(() => ({ url: new URL("https://x.test/admin/content-types/edit/posts/") }));
+vi.mock("$app/state", () => ({ page: at }));
 const { request } = await import("#lib/api/client.ts");
 const { beforeNavigate } = await import("$app/navigation");
 type BeforeNavigate = Parameters<Parameters<typeof beforeNavigate>[0]>[0];
@@ -17,6 +20,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  at.url = new URL("https://x.test/admin/content-types/edit/posts/");
   vi.mocked(request).mockReset();
 });
 
@@ -171,4 +175,24 @@ test("upload fields pointing at a type without files link to its Hold files box"
   render(Builder, { slug: "media" });
   const link = await screen.findByRole("link", { name: /^Files: Keep files on/ });
   expect(link.getAttribute("href")).toBe("#setting-upload");
+});
+
+test("refusing to turn files off says why in the live region", async () => {
+  at.url = new URL("https://x.test/admin/content-types/edit/media/?tab=settings");
+  const media: SchemaEntry = { id: "media", schemaVersion: 1, schema: { slug: "media", upload: true, fields: [] }, builtin: false, dataOnly: [] };
+  const pages: SchemaEntry = {
+    id: "pages",
+    schemaVersion: 1,
+    schema: { slug: "pages", labels: { plural: "Pages", singular: "Page" }, fields: [{ name: "hero", type: "upload", relationTo: "media" }] },
+    builtin: false,
+    dataOnly: [],
+  };
+  vi.mocked(request).mockImplementation(async (_m, path) => (path === "/api/admin/collections" ? { docs: [media, pages] } : path === "/api/admin/uploads" ? { storages: [], maxFileSize: 1, maxPixels: 1 } : media) as never);
+  render(Builder, { slug: "media" });
+  await fireEvent.click(await screen.findByRole("checkbox", { name: "Hold files" }));
+  await vi.waitFor(() =>
+    expect(document.querySelector("main [role=status].vh, [role=status].vh")?.textContent).toBe(
+      "Files stay on while these fields take files from here: Pages › Hero. Change those first.",
+    ),
+  );
 });

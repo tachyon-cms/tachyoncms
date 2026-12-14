@@ -9,6 +9,7 @@
   import Dialog from "#lib/ui/Dialog.svelte";
   import { uploadLimits, type UploadLimits } from "../changes.ts";
   import { storedNames, uploadReferrers } from "../checks.ts";
+  import { builder } from "../context.ts";
   import type { Draft } from "../draft.svelte.ts";
   import Check from "../options/Check.svelte";
   import Num from "../options/Num.svelte";
@@ -79,6 +80,8 @@
   let hold = $state<HTMLInputElement>();
   const holdErrors = $derived(errorsAt(null, "uploadKind"));
   const referrersLine = $derived(t("builder.files.referrers", { fields: "\u0000" }).split("\u0000"));
+  const b = builder();
+  const usedAt = (r: (typeof refs)[number]) => t("builder.settings.usedAt", { type: nameOf(r), field: fieldLabel(r.f) });
   const nameOf = (e: { schema: { kind?: string } & Parameters<typeof labelOf>[0] }) => (e.schema.kind === "global" ? labelOf(e.schema).singular : labelOf(e.schema).plural);
   async function answer(yes: boolean) {
     asking = false;
@@ -198,7 +201,12 @@
       const want = e.currentTarget.checked;
       e.currentTarget.checked = on;
       if (want) asking = true;
-      else if (refs.length) refused = true;
+      else if (refs.length) {
+        refused = true;
+        // Said in the builder's live region, as its other refusals are; the line stays below.
+        // No builder around it (the tab drawn on its own): nothing to say it in.
+        b?.say(t("builder.files.referrers", { fields: refs.map(usedAt).join(t("builder.settings.listSep")) }));
+      }
       else {
         lastOn = $state.snapshot(s.upload);
         draft.set(s, "upload", undefined);
@@ -211,7 +219,7 @@
   <p class="field-error" id="{uid}-hold">
     {#if refs.length}
       {referrersLine[0]}{#each refs as r, i (`${r.schema.slug}:${r.path}`)}{#if i}{t("builder.settings.listSep")}{/if}<a
-          href={builderHref(r.schema.slug, { tab: "fields" })}>{t("builder.settings.usedAt", { type: nameOf(r), field: fieldLabel(r.f) })}</a
+          href={builderHref(r.schema.slug, { tab: "fields" })}>{usedAt(r)}</a
         >{/each}{referrersLine[1]}
     {/if}
     {holdErrors.join(" ")}
