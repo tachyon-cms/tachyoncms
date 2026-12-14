@@ -381,6 +381,7 @@ pub(crate) fn validate_within(
     };
     let mut check = Check {
         kind,
+        path,
         features: features.as_deref(),
         relation_to,
         budget,
@@ -393,6 +394,8 @@ pub(crate) fn validate_within(
 /// One validation, stopping at the first node at fault, seen or not.
 struct Check<'a, 'b, 'v> {
     kind: &'a FieldKind,
+    /// Where the field's text is: the list its block and upload nodes' fields sit in.
+    path: &'a str,
     features: Option<&'a [Feature]>,
     relation_to: &'a [String],
     budget: &'b mut Budget,
@@ -763,15 +766,10 @@ impl Check<'_, '_, '_> {
         let outer = self.budget.depth;
         self.budget.depth = depth;
         let mode = self.budget.mode;
-        crate::validate::check_object(
-            defs,
-            fields,
-            &[],
-            &at,
-            &mut self.errors,
-            Some(&mut *self.budget),
-            mode,
-        );
+        let budget = &mut *self.budget;
+        self.errors.in_row(self.path, at.clone(), |errors| {
+            crate::validate::check_object(defs, fields, &[], &at, errors, Some(budget), mode)
+        });
         self.budget.depth = outer;
     }
 

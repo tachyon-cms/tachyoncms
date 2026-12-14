@@ -26,7 +26,7 @@ use tachyon_db::query::{self, ListQuery, Readable, get_many_readable};
 use tachyon_db::versions::record_version;
 use uuid::Uuid;
 
-use crate::access::{Access, both};
+use crate::access::Access;
 use crate::folders;
 use crate::joins::fill_joins;
 use crate::media_jobs::queue_sizes;
@@ -167,21 +167,19 @@ pub(crate) async fn list_in(
 ) -> Result<Json<Value>, ApiError> {
     access.permit(Action::Read, &c)?;
     let p = list_params(raw.as_deref(), &c, access)?;
-    let read = access.readable_of(&c).ok_or_else(|| access.refuse())?;
-    let filter = both(p.filter, read.filter);
+    let read = access.listed_of(&c).ok_or_else(|| access.refuse())?;
     let page = p.page.unwrap_or(1);
     let offset = (page - 1)
         .checked_mul(p.limit)
         .ok_or_else(|| ApiError::BadRequest("page is too large".into()))?;
     let q = ListQuery {
-        filter: filter.as_ref(),
+        filter: p.filter.as_ref(),
         sort: p.sort.as_ref(),
         limit: p.limit,
         offset: if p.after.is_some() { 0 } else { offset },
         after: p.after.as_ref(),
         count: p.count,
-        copy: read.copy,
-        owner: read.owner,
+        read: &read,
     };
     let found = query::list(&state.pool, c.id, &q).await?;
     let mut docs = found

@@ -928,9 +928,20 @@ impl Access {
     }
 
     /// How the caller reads `c` in this request (see `drafts`), for documents asked for
-    /// themselves (a list, a get): one copy, no fallback. Links use `linked_of`.
+    /// themselves (a get): one copy, no fallback. Links use `linked_of`, lists `listed_of`.
     pub(crate) fn readable_of(&self, c: &Collection) -> Option<Readable> {
         self.readable_in(c, self.drafts())
+    }
+
+    /// How the caller lists `c` in this request: as `linked_in` reads it, each document its
+    /// draft where they may read that, else what's published. When every draft is theirs to
+    /// read the fallback is dropped: with drafts on, every document has one.
+    pub(crate) fn listed_of(&self, c: &Collection) -> Option<Readable> {
+        let read = self.linked_in(c, self.drafts())?;
+        match (&read.filter, read.owner) {
+            (None, None) => Some(read.alone()),
+            _ => Some(read),
+        }
     }
 
     /// The copy of `c` a read asking for its draft (`draft`) gets: a 400 when `c` has no
@@ -1024,6 +1035,34 @@ impl Access {
                 .filter_map(|c| Some((c.id, self.linked_in(c, drafts)?)))
                 .collect()
         })
+    }
+
+    /// `linked`, drafts and all, whatever this request works on, with the owner's rights
+    /// as `publishable` has them: a key's scopes don't narrow it, so a key is never more
+    /// permissive than its owner (Ruling T1-2). Every document the owner's save of a draft
+    /// could link to, so one outside it is one they couldn't have added.
+    pub(crate) fn linked_as_draft(&self) -> HashMap<Uuid, Readable> {
+        self.schemas
+            .all()
+            .iter()
+            .filter(|c| c.schema.kind == CollectionKind::Collection)
+            .filter_map(|c| {
+                let read = match self.allows_in(Action::Read, c, false) {
+                    Compiled::Deny => return None,
+                    Compiled::Allow => None,
+                    Compiled::Filter(f) => Some(f),
+                };
+                let published = Readable::published(read.clone());
+                let linked = match self.draft_readable_in(c, read, false) {
+                    Some(draft) if draft.copy == DocCopy::Draft => Readable {
+                        otherwise: Some(Box::new(published)),
+                        ..draft
+                    },
+                    _ => published,
+                };
+                Some((c.id, linked))
+            })
+            .collect()
     }
 
     /// Each collection, globals too, as the caller reads it in one copy: drafts where they

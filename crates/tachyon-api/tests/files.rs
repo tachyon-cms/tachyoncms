@@ -449,6 +449,8 @@ async fn serves_the_original_and_sizes(pool: PgPool) {
         Some(json!({"slug": "posts", "fields": [{"name": "title", "type": "text"}]})),
     )
     .await;
+    // Asked of an instance that knows `posts`: `anon` predates it, so would say 404 anyway.
+    let anon = router(&pool, &d).await;
     assert_eq!(fetch(&anon, "/api/posts/file/cat.png").await.status, 404);
 }
 

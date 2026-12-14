@@ -8,6 +8,13 @@ use tachyon_db::query::{self, ListQuery, Readable};
 use tachyon_db::{DbError, collections};
 use uuid::Uuid;
 
+static PUBLISHED: Readable = Readable {
+    filter: None,
+    copy: DocCopy::Published,
+    owner: None,
+    otherwise: None,
+};
+
 fn schema() -> CollectionSchema {
     serde_json::from_value(json!({"slug": "items", "fields": [
         {"name": "title", "type": "text"},
@@ -62,8 +69,7 @@ fn q<'a>(filter: Option<&'a Filter>, sort: Option<&'a Sort>) -> ListQuery<'a> {
         offset: 0,
         after: None,
         count: false,
-        copy: DocCopy::Published,
-        owner: None,
+        read: &PUBLISHED,
     }
 }
 
@@ -148,8 +154,7 @@ async fn cursors_walk_every_document_once(pool: PgPool) {
                     offset: 0,
                     after: after.as_ref(),
                     count: false,
-                    copy: DocCopy::Published,
-                    owner: None,
+                    read: &PUBLISHED,
                 },
             )
             .await
@@ -181,8 +186,7 @@ async fn counts_match_the_filter(pool: PgPool) {
             offset: 0,
             after: None,
             count: true,
-            copy: DocCopy::Published,
-            owner: None,
+            read: &PUBLISHED,
         },
     )
     .await
@@ -235,8 +239,7 @@ async fn numbers_compare_exactly(pool: PgPool) {
                 offset: 0,
                 after: after.as_ref(),
                 count: false,
-                copy: DocCopy::Published,
-                owner: None,
+                read: &PUBLISHED,
             },
         )
         .await
@@ -463,8 +466,7 @@ async fn pages_report_whether_more_follow_and_near_refuses_cursors(pool: PgPool)
         offset,
         after: None,
         count: false,
-        copy: DocCopy::Published,
-        owner: None,
+        read: &PUBLISHED,
     };
     let first = query::list(&pool, c, &page(0)).await.unwrap();
     assert!(first.has_more);
@@ -481,8 +483,7 @@ async fn pages_report_whether_more_follow_and_near_refuses_cursors(pool: PgPool)
             offset: 0,
             after: None,
             count: false,
-            copy: DocCopy::Published,
-            owner: None,
+            read: &PUBLISHED,
         },
     )
     .await
@@ -506,8 +507,7 @@ async fn pages_report_whether_more_follow_and_near_refuses_cursors(pool: PgPool)
             offset: 0,
             after: Some(&cursor),
             count: false,
-            copy: DocCopy::Published,
-            owner: None,
+            read: &PUBLISHED,
         },
     )
     .await;
@@ -569,13 +569,6 @@ mod joins {
     use tachyon_core::joins::on_pattern;
     use tachyon_db::documents::Relation;
     use tachyon_db::query::{JoinQuery, joined};
-
-    static PUBLISHED: Readable = Readable {
-        filter: None,
-        copy: DocCopy::Published,
-        owner: None,
-        otherwise: None,
-    };
 
     struct Fixture {
         posts: Uuid,
