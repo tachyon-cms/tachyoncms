@@ -237,7 +237,8 @@ test("errors show on the row and in the summary, and block review", async () => 
   Object.assign(schema.fields[1], { minLength: 9, maxLength: 2 });
   await open(schema);
   expect(screen.getByText("Fix this: Max length must be at least Min length")).toBeTruthy();
-  expect((button("Review and save") as HTMLButtonElement).disabled).toBe(true);
+  // Loaded that way, nothing is changed yet.
+  expect((button("No changes") as HTMLButtonElement).disabled).toBe(true);
   const link = screen.getByRole("link", { name: "Subtitle: Max length must be at least Min length" });
   await fireEvent.click(link);
   await tick();
@@ -247,6 +248,7 @@ test("errors show on the row and in the summary, and block review", async () => 
   await fireEvent.click(button("Change"));
   await fireEvent.change(screen.getByRole("textbox", { name: "Name in the API" }), { target: { value: "title" } });
   expect(screen.getByText("Fix this: Give this field a name no other field beside it has")).toBeTruthy();
+  expect((button("Review and save") as HTMLButtonElement).disabled).toBe(true);
 });
 
 test("a field inside a removed container comes back with it", async () => {

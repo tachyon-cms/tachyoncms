@@ -90,6 +90,12 @@ function announce() {
   channel?.postMessage("changed");
 }
 
+/** Tells this browser's other admin tabs that the content model changed, so they show the
+ * model-changed banner. */
+export function announceSchemas(): void {
+  channel?.postMessage("schemas");
+}
+
 /** What `me` said after a hint, a focus or another tab's sign-in or sign-out. */
 function onAnswer(id: string | null) {
   if (!session.me || switched) return;
@@ -145,7 +151,8 @@ export async function loadSession(): Promise<"signed-out" | "ok"> {
   unwatch ??= onMe(onAnswer);
   if (!channel && typeof BroadcastChannel !== "undefined") {
     channel = new BroadcastChannel("tachyon-session");
-    channel.onmessage = () => void checkMe();
+    // "schemas": another tab saved a content type; anything else: who is signed in changed.
+    channel.onmessage = (e) => (e.data === "schemas" ? (session.modelChanged = true) : void checkMe());
   }
   return "ok";
 }

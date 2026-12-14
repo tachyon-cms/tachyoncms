@@ -196,3 +196,71 @@ test("refusing to turn files off says why in the live region", async () => {
     ),
   );
 });
+
+const twoFields = (extra: Partial<SchemaEntry> = {}): SchemaEntry => ({
+  id: "posts",
+  schemaVersion: 1,
+  schema: {
+    slug: "posts",
+    labels: { singular: "Post", plural: "Posts" },
+    fields: [
+      { name: "title", type: "text", label: "Title" },
+      { name: "excerpt", type: "text", label: "Excerpt" },
+    ],
+  },
+  builtin: false,
+  dataOnly: [],
+  ...extra,
+});
+
+test("a clean draft has nothing to review", async () => {
+  const entry = twoFields();
+  vi.mocked(request).mockImplementation(async (_m, path) => (path === "/api/admin/collections" ? { docs: [entry] } : entry) as never);
+  render(Builder, { slug: "posts" });
+  const button = await screen.findByRole("button", { name: "No changes" });
+  expect((button as HTMLButtonElement).disabled).toBe(true);
+});
+
+test("a 422 lands on the row and opens it", async () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+  const entry = twoFields();
+  vi.mocked(request).mockImplementation(async (m, path) => {
+    if (m === "POST") throw new ApiError({ status: 422, title: "Unprocessable", errors: [{ path: "fields.1.maxLength", message: "must be at least 1" }, { path: "access.read", message: "names an unknown field" }] });
+    return (path === "/api/admin/collections" ? { docs: [entry] } : entry) as never;
+  });
+  render(Builder, { slug: "posts" });
+  await fireEvent.click(await screen.findByRole("button", { name: /^Title, / }));
+  await fireEvent.input(screen.getByRole("textbox", { name: "Label" }), { target: { value: "Heading" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
+  const link = await screen.findByRole("link", { name: "Excerpt: must be at least 1" });
+  expect(link).toBeTruthy();
+  expect(screen.getByText("access.read: names an unknown field")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^Excerpt, / }).getAttribute("aria-expanded")).toBe("true");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("a type with a change running opens read-only and reloads when it ends", async () => {
+  vi.useFakeTimers();
+  const running = twoFields({ pendingJob: { id: "j1", kind: "schema_change", state: "running", runAt: "2026-12-08T10:42:00Z" } });
+  const after = twoFields({ schemaVersion: 2 });
+  let gets = 0;
+  vi.mocked(request).mockImplementation(async (_m, path) => {
+    if (path === "/api/admin/collections") return { docs: [running] } as never;
+    if (path === "/api/admin/jobs/j1") return { id: "j1", kind: "schema_change", state: "done", attempts: 1, runAt: "", finishedAt: "", result: {} } as never;
+    return (gets++ ? after : running) as never;
+  });
+  render(Builder, { slug: "posts" });
+  await vi.advanceTimersByTimeAsync(0);
+  const time = new Date("2026-12-08T10:42:00Z").toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  expect(screen.getByText(`A change to Posts is running (started ${time}). You can edit once it's done.`)).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^Title, / }).matches(":disabled")).toBe(true);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(gets).toBe(2);
+  expect(screen.queryByText(/is running/)).toBeNull();
+  vi.useRealTimers();
+});
