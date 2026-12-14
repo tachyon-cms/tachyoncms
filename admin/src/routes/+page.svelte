@@ -4,7 +4,7 @@
   import { request } from "#lib/api/client.ts";
   import { ago } from "#lib/i18n/ago.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { docHref, listHref, navItems } from "#lib/nav.ts";
+  import { docHref, listHref, navItems, typesHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, session, type Problem, type Schema } from "#lib/session.svelte.ts";
@@ -37,8 +37,10 @@
   let counts = $state<Record<string, number>>({});
   let recent = $state<Recent[]>();
   let error = $state<Problem>();
-  // The empty-install text holds a command in backticks, shown as code.
-  const empty = $derived((offerStarter || applying ? t("dashboard.emptyAdmin") : t("dashboard.empty")).split("`"));
+  // The empty-install text holds a command in backticks, shown as code; an Admin's holds its
+  // two actions in brackets.
+  const empty = t("dashboard.empty").split("`");
+  const [emptyLead, createType, or, template, end] = t("dashboard.emptyAdmin").split(/[[\]]/);
 
   // A changed content model has its own banner, with the reload that fixes it.
   const fail = (e: unknown) => {
@@ -99,9 +101,19 @@
     </div>
   {/if}
   {#if noCollections}
-    <p>{#each empty as part, i (i)}{#if i % 2}<code>{part}</code>{:else}{part}{/if}{/each}</p>
-    {#if offerStarter && !applying}
-      <button class="primary" type="button" onclick={() => (applying = true)}>{t("dashboard.starter")}</button>
+    {#if session.access?.schemas}
+      <!-- shortcut: until step 19 the link goes to the Content types list, and until step 20
+           the template button applies the Blog starter, as it always has. While the starter
+           runs, neither is offered. -->
+      <p>
+        {emptyLead}{#if applying}{createType}{:else}<a href={typesHref()}>{createType}</a>{/if}{#if offerStarter && !applying}{or}<button
+            class="inline"
+            type="button"
+            onclick={() => (applying = true)}>{template}</button
+          >{/if}{end}
+      </p>
+    {:else}
+      <p>{#each empty as part, i (i)}{#if i % 2}<code>{part}</code>{:else}{part}{/if}{/each}</p>
     {/if}
   {:else}
     <div class="panels">
@@ -156,6 +168,15 @@
   h1 {
     margin: 0 0 1rem;
     font-size: 1.5rem;
+  }
+  /* The template action reads as part of the sentence, like the link before it. */
+  .inline {
+    min-height: 1.5rem;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--c-accent);
+    text-decoration: underline;
   }
   .starter {
     max-width: 30rem;

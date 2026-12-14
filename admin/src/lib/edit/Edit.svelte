@@ -42,7 +42,7 @@
   import { createForm, type Form } from "#lib/form/form.svelte.ts";
   import { defaultsToCaller } from "#lib/form/values.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { docHref, listHref } from "#lib/nav.ts";
+  import { builderHref, docHref, listHref } from "#lib/nav.ts";
   import FilePanel from "#lib/media/FilePanel.svelte";
   import { uploadOf } from "#lib/media/upload.ts";
   import { labelOf } from "#lib/schema/labels.ts";
@@ -761,7 +761,12 @@
         {mode === "create" ? t("edit.addNew", { label: inline }) : t("edit.heading", { label: inline })}
       </p>
     {/if}
-    <h1 tabindex="-1" bind:this={title}>{heading}</h1>
+    <div class="head">
+      <h1 tabindex="-1" bind:this={title}>{heading}</h1>
+      {#if global && session.access?.schemas}
+        <a class="button" href={builderHref(slug, { tab: "fields" })}>{t("types.editFields")}</a>
+      {/if}
+    </div>
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
     {#if form}
       {#if failures.length}<ErrorSummary items={failures} onreveal={reveal} bind:element={summary} />{/if}
@@ -911,8 +916,21 @@
     margin: 0 0 0.25rem;
     color: var(--c-muted);
   }
-  h1 {
+  .head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    align-items: center;
     margin: 0 0 1.5rem;
+  }
+  .head .button {
+    display: inline-flex;
+    align-items: center;
+    box-sizing: border-box;
+    text-decoration: none;
+  }
+  h1 {
+    margin: 0;
     font-size: 1.5rem;
     overflow-wrap: anywhere;
   }
