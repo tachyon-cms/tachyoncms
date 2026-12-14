@@ -87,6 +87,10 @@ pub enum DbError {
     /// a sentence.
     #[error("{0}")]
     SchemaInUse(String),
+    /// The stored schema isn't at the version the caller last read. `label` is its plural
+    /// label, else its slug.
+    #[error("{label} changed since it was read")]
+    Stale { label: String },
     /// The collection's schema changed after the caller validated against it.
     #[error("schema changed")]
     SchemaChanged,
