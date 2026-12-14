@@ -1251,6 +1251,13 @@ pub(crate) fn check_object(
         let concealed = std::mem::replace(&mut errors.concealed, !shows);
         match obj.get(&f.name) {
             None | Some(Value::Null) if required => errors.push(error(path, "is required")),
+            // A group left out holds nothing, and its required fields are still asked for.
+            None | Some(Value::Null)
+                if mode == Mode::Full && matches!(f.kind, FieldKind::Group { .. }) =>
+            {
+                let empty = Value::Object(Map::new());
+                check_value(f, &empty, &path, errors, within.as_deref_mut(), mode)
+            }
             None | Some(Value::Null) => {}
             // Only a well-formed document can be told it's empty.
             Some(text) if required && matches!(f.kind, FieldKind::RichText { .. }) => {
@@ -2187,6 +2194,41 @@ mod tests {
             Value::Object(ok(&f, json!({"title": "Hello"}))),
             json!({"title": "Hello", "featured": false})
         );
+    }
+
+    #[test]
+    fn a_group_left_out_still_has_its_required_fields_asked_for() {
+        let f = fields(json!([
+            {"name": "seo", "type": "group", "fields": [
+                {"name": "title", "type": "text", "required": true},
+                {"name": "deep", "type": "group", "fields": [
+                    {"name": "x", "type": "text", "required": true}
+                ]}
+            ]},
+            {"name": "on", "type": "checkbox"},
+            {"name": "meta", "type": "group", "admin": {"condition": {"field": "on", "equals": true}},
+             "fields": [{"name": "y", "type": "text", "required": true}]}
+        ]));
+        let asked = vec![
+            e("seo.title", "is required"),
+            e("seo.deep.x", "is required"),
+        ];
+        assert_eq!(errs(&f, json!({})), asked);
+        assert_eq!(errs(&f, json!({"seo": null})), asked);
+        // Updating it away is refused too.
+        let stored = ok(&f, json!({"seo": {"title": "a", "deep": {"x": "b"}}}));
+        assert_eq!(
+            validate_document(&f, &json!({"seo": null}), Some(&stored)).unwrap_err(),
+            asked
+                .iter()
+                .map(|(path, message)| error(path.clone(), message))
+                .collect::<Vec<_>>()
+        );
+        // A draft waits for publishing; a group a condition hides asks for nothing.
+        assert!(validate_document_in(Mode::Draft, &f, &json!({}), None).is_ok());
+        let mut shown = asked.clone();
+        shown.push(e("meta.y", "is required"));
+        assert_eq!(errs(&f, json!({"on": true})), shown);
     }
 
     #[test]
