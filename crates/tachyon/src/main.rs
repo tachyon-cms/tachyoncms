@@ -135,7 +135,11 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve => {
             config.check_serve().map_err(anyhow::Error::msg)?;
             let jobs = config.jobs_config(config.database_pool);
-            Some(jobs.map_err(anyhow::Error::msg)?)
+            let rows = config.schema_inline_rows();
+            Some((
+                jobs.map_err(anyhow::Error::msg)?,
+                rows.map_err(anyhow::Error::msg)?,
+            ))
         }
         _ => None,
     };
@@ -168,14 +172,14 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Command::Serve => {
-            let jobs = jobs.expect("checked before connecting");
+            let (jobs, inline_rows) = jobs.expect("checked before connecting");
             let running = jobs.running.clone();
             let auth = config.auth_config().map_err(anyhow::Error::msg)?;
             let public_url = auth.public_url.clone();
             let options = tachyon_api::Options {
                 auth,
                 jobs,
-                schema_inline_rows: None,
+                schema_inline_rows: Some(inline_rows),
                 request_timeout: None,
                 uploads: config.uploads_config().map_err(anyhow::Error::msg)?,
                 live_preview: config.live_preview_config().map_err(anyhow::Error::msg)?,
