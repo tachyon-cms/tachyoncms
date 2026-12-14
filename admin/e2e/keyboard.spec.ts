@@ -317,3 +317,193 @@ test.describe("a tall screen", { tag: "@cross" }, () => {
     expect(Math.max(down.side, up.side), "the sidebar column never scrolled").toBeGreaterThan(0);
   });
 });
+
+// The builder test from create-delete.spec.ts ("someone who has only used WordPress builds
+// Products"), by keyboard alone: Tab, Shift+Tab, the arrows, Enter, Space and Escape. Fields
+// are reordered only with Move up, Move down and Move to…, never dragged.
+test("the builder test runs by keyboard alone", { tag: "@cross" }, async ({ page, admin }) => {
+  test.setTimeout(180_000);
+  const slug = `products_${Date.now().toString(36)}${crypto.randomUUID().slice(0, 5)}`;
+  const sidebar = page.getByRole("navigation", { name: "Main" });
+  const row = (label: string) => page.getByRole("button", { name: new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}, `) });
+  const list = page.getByRole("list", { name: "Fields in Products" });
+  const order = () => list.locator(":scope > li > .toggle .label").allTextContents();
+  const review = page.getByRole("dialog", { name: "Review changes to Products" });
+  const selectAll = () => page.keyboard.press("ControlOrMeta+A");
+  /** Type picker: arrows through the radios to `type`, then the label. */
+  const add = async (type: string, label: string, more?: (d: Locator) => Promise<void>) => {
+    await tabTo(page, page.getByRole("button", { name: "Add field", exact: true }));
+    await press(page);
+    const d = page.getByRole("dialog", { name: "Add a field to Products" });
+    await expect(d).toBeVisible();
+    await tabTo(page, d.getByRole("radio", { checked: true }));
+    await arrowTo(page, d.getByRole("radio", { name: type, exact: true }), "ArrowDown");
+    await expect(d.getByRole("radio", { name: type, exact: true })).toBeChecked();
+    await tabTo(page, d.getByRole("textbox", { name: "Label", exact: true }));
+    await page.keyboard.type(label);
+    await more?.(d);
+    await tabTo(page, d.getByRole("button", { name: "Add field" }));
+    await press(page);
+    await expect(d).toBeHidden();
+    // The new row is open, focus on its Label (D7).
+    await expect(row(label)).toHaveAttribute("aria-expanded", "true");
+    await expect(page.getByRole("textbox", { name: "Label", exact: true })).toBeFocused();
+  };
+  const saveWith = async (button: string) => {
+    await tabTo(page, page.getByRole("button", { name: "Review and save" }));
+    await press(page);
+    await expect(review.getByRole("heading", { level: 3 }).first()).toBeVisible();
+    await expect(review.locator(":focus")).toHaveCount(1);
+    await expectAccessible(page);
+    await tabTo(page, review.getByRole("button", { name: button }));
+    await press(page);
+  };
+  try {
+    await page.goto("/admin/sign-in/");
+    await tabTo(page, page.getByLabel("Email"));
+    await page.keyboard.type(ADMIN.email);
+    await tabTo(page, page.getByLabel("Password", { exact: true }));
+    await page.keyboard.type(PASSWORD);
+    await press(page);
+    await expect(page).toHaveURL(/\/admin\/$/);
+
+    // Content types › Add new › Content, from the sidebar and the Add new menu.
+    await tabTo(page, sidebar.getByRole("link", { name: "Content types", exact: true }));
+    await press(page);
+    await expect(page.getByRole("heading", { level: 1, name: "Content types" })).toBeVisible();
+    const addNew = page.getByRole("button", { name: "Add new" });
+    await tabTo(page, addNew);
+    await press(page);
+    await expect(addNew).toHaveAttribute("aria-expanded", "true");
+    // Escape shuts the menu and leaves focus on its button.
+    await press(page, "Escape");
+    await expect(addNew).toHaveAttribute("aria-expanded", "false");
+    await expect(addNew).toBeFocused();
+    await press(page);
+    await tabTo(page, page.getByRole("link", { name: "Content (many items, like Posts)" }));
+    await press(page);
+    await expect(page).toHaveURL(/\/admin\/content-types\/new\/\?kind=collection$/);
+
+    await tabTo(page, page.getByRole("textbox", { name: "Plural name" }));
+    await page.keyboard.type("Products");
+    await tabTo(page, page.getByRole("textbox", { name: "Singular name" }));
+    await page.keyboard.type("Product");
+    const slugBox = page.getByRole("textbox", { name: "Slug" });
+    await expect(slugBox).toHaveValue("products");
+    await expect(page.getByText("There's already a content type called products.")).toBeVisible();
+    await tabTo(page, slugBox);
+    await selectAll();
+    await page.keyboard.type(slug);
+    await tabTo(page, page.getByRole("button", { name: "Create and add fields" }));
+    await press(page);
+    await expect(page.getByRole("heading", { level: 1, name: "Products › Edit fields" })).toBeFocused();
+
+    await add("Number", "Price");
+    await add("Image or file", "Photo", async (d) => {
+      await tabTo(page, d.getByRole("checkbox", { name: "Library", exact: true }));
+      await press(page, "Space");
+      await expect(d.getByRole("checkbox", { name: "Library", exact: true })).toBeChecked();
+    });
+    await add("Dropdown", "Category", async (d) => {
+      await tabTo(page, d.getByRole("textbox", { name: "Label Row 1" }));
+      await page.keyboard.type("Tools");
+      await tabTo(page, d.getByRole("button", { name: "Add row" }));
+      await press(page);
+      await expect(d.getByRole("textbox", { name: "Label Row 2" })).toBeFocused();
+      await page.keyboard.type("Toys");
+    });
+    expect(await order()).toEqual(["Title", "Price", "Photo", "Category"]);
+    await expectAccessible(page);
+
+    // Move up and Move down keep focus on the button pressed, or on its pair at the end.
+    await tabTo(page, page.getByRole("button", { name: "Move Category up" }));
+    await press(page);
+    expect(await order()).toEqual(["Title", "Price", "Category", "Photo"]);
+    await expect(page.getByRole("button", { name: "Move Category up" })).toBeFocused();
+    await press(page);
+    expect(await order()).toEqual(["Title", "Category", "Price", "Photo"]);
+    await tabTo(page, page.getByRole("button", { name: "Move Category down" }));
+    await press(page);
+    expect(await order()).toEqual(["Title", "Price", "Category", "Photo"]);
+
+    // Move to…, from the More menu: Photo goes to the top. Escape shuts the menu first.
+    const more = page.getByRole("button", { name: "More: Photo" });
+    await tabTo(page, more);
+    await press(page);
+    await expect(more).toHaveAttribute("aria-expanded", "true");
+    await press(page, "Escape");
+    await expect(more).toHaveAttribute("aria-expanded", "false");
+    await expect(more).toBeFocused();
+    await press(page);
+    await tabTo(page, page.getByRole("button", { name: "Move to…" }));
+    await press(page);
+    const move = page.getByRole("dialog", { name: "Move to…" });
+    await expect(move).toBeVisible();
+    await expect(move.locator(":focus")).toHaveCount(1);
+    await expectAccessible(page);
+    await tabTo(page, move.getByRole("button", { name: "Top of the list" }));
+    await press(page);
+    await expect(move).toBeHidden();
+    expect(await order()).toEqual(["Photo", "Title", "Price", "Category"]);
+    await expect(row("Photo")).toBeFocused();
+
+    await saveWith("Create Products");
+    await expect(page).toHaveURL(new RegExp(`/admin/content-types/edit/${slug}/$`));
+    await expect(page.getByRole("heading", { level: 1, name: "Products › Edit fields" })).toBeVisible();
+    const made = (await (await admin.get(`/api/admin/collections/${slug}`)).json()) as { schema: { fields: { name: string }[] } };
+    expect(made.schema.fields.map((f) => f.name)).toEqual(["photo", "title", "price", "category"]);
+    const product = await admin.post(`/api/${slug}`, { data: { title: "Hammer", price: 12, category: "tools" } });
+    expect(product.status(), await product.text()).toBe(201);
+    const docId = ((await product.json()) as { id: string }).id;
+
+    // Price (USD), its API name changed too: the value moves with it (R21).
+    await tabTo(page, row("Price"));
+    await press(page);
+    await expect(row("Price")).toHaveAttribute("aria-expanded", "true");
+    // The panel's first control is one Tab away (D17).
+    await tab(page);
+    const label = page.getByRole("textbox", { name: "Label", exact: true });
+    await expect(label).toBeFocused();
+    await selectAll();
+    await page.keyboard.type("Price (USD)");
+    await tabTo(page, page.getByRole("button", { name: "Change" }));
+    await press(page);
+    const apiName = page.getByRole("textbox", { name: "Name in the API" });
+    await expect(apiName).toBeFocused();
+    await selectAll();
+    await page.keyboard.type("priceUsd");
+    await tab(page);
+    await saveWith("Save changes");
+    await expect(page.getByText("Saved. Products now has 4 fields.")).toBeVisible();
+    let stored = (await (await admin.get(`/api/${slug}/${docId}?depth=0`)).json()) as Record<string, unknown>;
+    expect(stored).toMatchObject({ priceUsd: 12 });
+    expect(stored).not.toHaveProperty("price");
+
+    // Category goes from its More menu; focus moves to the row that took its place, else Undo.
+    await tabTo(page, page.getByRole("button", { name: "More: Category" }));
+    await press(page);
+    await tabTo(page, page.getByRole("button", { name: "Delete", exact: true }));
+    await press(page);
+    await expect(row("Category")).toHaveCount(0);
+    // It was the last row, so focus is on its Undo; Undo brings it back, focus on its row.
+    const undo = page.getByRole("button", { name: "Undo" });
+    await expect(undo).toBeFocused();
+    await press(page);
+    await expect(row("Category")).toBeFocused();
+    await tabTo(page, page.getByRole("button", { name: "More: Category" }));
+    await press(page);
+    await tabTo(page, page.getByRole("button", { name: "Delete", exact: true }));
+    await press(page);
+    await expect(undo).toBeFocused();
+    await saveWith("Delete Category from 1 product and save");
+    await expect(page.getByText("Saved. Products now has 3 fields.")).toBeVisible();
+    stored = (await (await admin.get(`/api/${slug}/${docId}?depth=0`)).json()) as Record<string, unknown>;
+    expect(stored).not.toHaveProperty("category");
+  } finally {
+    const res = await admin.get(`/api/admin/collections/${slug}`);
+    if (res.ok()) {
+      const { schemaVersion } = (await res.json()) as { schemaVersion: number };
+      await admin.delete(`/api/admin/collections/${slug}?schemaVersion=${schemaVersion}&confirm=true`);
+    }
+  }
+});

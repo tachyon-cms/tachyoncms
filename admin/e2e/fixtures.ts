@@ -162,3 +162,32 @@ export async function createAccount(page: Page): Promise<void> {
   await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
   await page.getByRole("button", { name: "Create account" }).click();
 }
+
+/** One field of every kind the type picker offers, for a collection called `slug`: the join
+ * and the virtual read through its own `parent` link, so it needs nothing else. */
+export const everyKind = (slug: string) => [
+  { name: "title", type: "text", label: "Title" },
+  { name: "body", type: "textarea", label: "Body" },
+  { name: "count", type: "number", label: "Count" },
+  { name: "done", type: "boolean", label: "Done" },
+  { name: "day", type: "date", label: "Day" },
+  { name: "mail", type: "email", label: "Mail" },
+  { name: "site", type: "url", label: "Site" },
+  { name: "path", type: "slug", label: "Path", from: "title" },
+  { name: "size", type: "select", label: "Size", options: ["small", "large"] },
+  { name: "side", type: "radio", label: "Side", options: ["left", "right"] },
+  { name: "story", type: "richText", label: "Story" },
+  { name: "photo", type: "upload", label: "Photo", relationTo: "library" },
+  { name: "parent", type: "relationship", label: "Parent", relationTo: slug },
+  { name: "extras", type: "group", label: "Extras", fields: [{ name: "note", type: "text", label: "Note" }] },
+  { name: "items", type: "array", label: "Items", fields: [{ name: "cell", type: "text", label: "Cell" }] },
+  { name: "layout", type: "blocks", label: "Layout", blocks: [{ slug: "hero", labels: { singular: "Hero", plural: "Heroes" }, fields: [{ name: "heading", type: "text", label: "Heading" }] }] },
+  { type: "row", fields: [{ name: "left", type: "text", label: "Left" }] },
+  { type: "collapsible", label: "More", fields: [{ name: "hidden", type: "text", label: "Hidden" }] },
+  { type: "tabs", tabs: [{ label: "Main", fields: [{ name: "lede", type: "text", label: "Lede" }] }] },
+  { name: "snippet", type: "code", label: "Snippet" },
+  { name: "data", type: "json", label: "Data" },
+  { name: "spot", type: "point", label: "Spot" },
+  { name: "children", type: "join", label: "Children", collection: slug, on: "parent" },
+  { name: "parentTitle", type: "text", label: "Parent title", virtual: "parent.title" },
+];
