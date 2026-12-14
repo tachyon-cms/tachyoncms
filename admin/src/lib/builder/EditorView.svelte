@@ -177,7 +177,11 @@
     edited(path) {
       for (const k of errors.keys()) if (k === path || k.startsWith(`${path}.`)) errors.delete(k);
     },
-    sample: { writesOff: t("builder.view.writesOff"), join: (plural) => t("builder.view.join", { plural }) },
+    sample: {
+      get writesOff() {
+        return t("builder.view.writesOff", { plural: inSentence(label.plural) });
+      },
+      join: (plural) => t("builder.view.join", { plural }) },
     frame,
     key(f, i) {
       const live = shown?.live.get(f);

@@ -335,19 +335,20 @@ test.describe("review and save", () => {
     await open(page, slug);
     await row(page, "Code").click();
     await rowBox(page, "Code").getByRole("checkbox", { name: "No two items may share this value" }).check();
+    const saves: string[] = [];
+    page.on("request", (r) => {
+      if (r.method() === "PUT" && r.url().includes(`/api/admin/collections/${slug}`)) saves.push(r.url());
+    });
     const box = await review(page);
-    const sentence = "Code can't be unique yet: some notes share a value. Change them first.";
-    await expect(box.getByText(sentence)).toBeVisible();
+    // The review says why it can't be saved, and offers no save to be refused.
+    await expect(box.getByText("Code can't be unique yet: some notes share a value. Change them first.")).toBeVisible();
     await expect(box.getByRole("link", { name: "See them in the list, sorted by Code" })).toHaveAttribute("href", `/admin/collections/${slug}/?sort=code`);
-    await box.getByRole("button", { name: "Save changes" }).click();
-    // The save is refused for the same reason, and nothing changed.
-    await expect(box.getByRole("alert")).toContainText(sentence);
+    await expect(box.getByRole("button")).toHaveCount(1);
     await expect(box.getByRole("button", { name: "Back to editing" })).toBeFocused();
-    await expect(box.getByRole("button", { name: "Review again" })).toBeVisible();
-    await expectAccessible(page);
-    expect((await schemaOf(admin, slug)).fields[1]).not.toHaveProperty("unique");
     await box.getByRole("button", { name: "Back to editing" }).click();
     await expect(reviewButton(page)).toBeEnabled();
+    expect(saves).toEqual([]);
+    expect((await schemaOf(admin, slug)).fields[1]).not.toHaveProperty("unique");
   });
 
   test("drafts off with a pending draft is refused", async ({ page, admin }) => {

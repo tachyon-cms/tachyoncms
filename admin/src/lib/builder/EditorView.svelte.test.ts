@@ -109,7 +109,7 @@ test("nothing typed is ever sent", async () => {
   box.dispatchEvent(paste);
   await new Promise((r) => setTimeout(r, 10));
   expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
-  expect(await screen.findByText("Works on real posts")).toBeTruthy();
+  expect(await screen.findByText("Works on real notes")).toBeTruthy();
   const title = (await screen.findByLabelText(/^Title/)) as HTMLInputElement;
   title.focus();
   await fireEvent.input(title, { target: { value: "Hello" } });
@@ -119,7 +119,7 @@ test("nothing typed is ever sent", async () => {
   expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
 });
 
-test("writes are disabled with Works on real posts", async () => {
+test("writes are disabled with Works on real notes", async () => {
   const draft = createDraft(stored);
   draft.schema.fields.push(
     { name: "parent", type: "relationship", label: "Parent", relationTo: "notes" },
@@ -129,14 +129,14 @@ test("writes are disabled with Works on real posts", async () => {
   draw(draft, { world: [stored, comments] });
   const add = await screen.findByRole("button", { name: "Add new Note" });
   expect((add as HTMLButtonElement).disabled).toBe(true);
-  expect(document.getElementById(add.getAttribute("aria-describedby")!)?.textContent).toBe("Works on real posts");
+  expect(document.getElementById(add.getAttribute("aria-describedby")!)?.textContent).toBe("Works on real notes");
   expect(screen.getByText("Lists the Comments that link here, once saved")).toBeTruthy();
   // The publish box is there, every control in it off.
   expect(screen.getByText("sample only")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Create" }).matches(":disabled")).toBe(true);
 });
 
-test("Upload new is disabled with Works on real posts", async () => {
+test("Upload new is disabled with Works on real notes", async () => {
   HTMLDialogElement.prototype.showModal = function () {
     this.open = true;
   };
@@ -148,7 +148,7 @@ test("Upload new is disabled with Works on real posts", async () => {
   await fireEvent.click(await screen.findByRole("button", { name: "Choose from library" }));
   const upload = within(await screen.findByRole("dialog")).getByRole("button", { name: "Upload new" });
   expect((upload as HTMLButtonElement).disabled).toBe(true);
-  expect(document.getElementById(upload.getAttribute("aria-describedby")!)?.textContent).toBe("Works on real posts");
+  expect(document.getElementById(upload.getAttribute("aria-describedby")!)?.textContent).toBe("Works on real notes");
 });
 
 test("values typed survive an unrelated draft edit", async () => {
@@ -199,7 +199,7 @@ test("a link target nobody may create in still shows Add new, off with its reaso
   draw(draft, { world: [stored, comments] });
   const add = await screen.findByRole("button", { name: "Add new Comment" });
   expect((add as HTMLButtonElement).disabled).toBe(true);
-  expect(document.getElementById(add.getAttribute("aria-describedby")!)?.textContent).toBe("Works on real posts");
+  expect(document.getElementById(add.getAttribute("aria-describedby")!)?.textContent).toBe("Works on real notes");
 });
 
 test("a global shows its edit screen: its name, and the publish box as on a saved one, off", async () => {

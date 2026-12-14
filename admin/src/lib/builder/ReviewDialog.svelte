@@ -256,7 +256,8 @@
         <div class="body" role="region" aria-label={t("builder.review.lines")} tabindex="0">{@render sections(view.review)}</div>
         <div class="buttons">
           <button type="button" onclick={close}>{t("builder.review.back")}</button>
-          <button type="button" class="primary" onclick={() => save(v)}>{view.review.primary}</button>
+          <!-- Not when the lines already say the save would be refused. -->
+          {#if !view.review.refused}<button type="button" class="primary" onclick={() => save(v)}>{view.review.primary}</button>{/if}
         </div>
       {:else if view.is === "job" || view.is === "queued"}
         <p>
