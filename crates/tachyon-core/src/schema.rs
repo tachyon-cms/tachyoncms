@@ -457,6 +457,10 @@ pub struct Field {
     /// from what a write sends. Only built-in fields are; a schema can't ask for it.
     #[serde(skip)]
     pub computed: bool,
+    /// The conditions of the layouts `data_fields` dissolved this field out of: it shows
+    /// only where they hold too.
+    #[serde(skip)]
+    pub conditions: Vec<Condition>,
     /// Who may read and write this field; see `access`.
     #[serde(default)]
     pub access: Option<crate::access::FieldAccess>,
@@ -1106,13 +1110,17 @@ fn flatten(fields: &[Field]) -> Vec<Field> {
     for f in fields {
         match &f.kind {
             FieldKind::Row { fields } | FieldKind::Collapsible { fields, .. } => {
-                out.extend(flatten(fields))
+                out.extend(flatten(fields).into_iter().map(|inner| dissolved(f, inner)))
             }
             FieldKind::Tabs { tabs } => {
                 for tab in tabs {
                     match &tab.name {
-                        Some(name) => out.push(tab_group(name, tab, flatten(&tab.fields))),
-                        None => out.extend(flatten(&tab.fields)),
+                        Some(name) => {
+                            out.push(dissolved(f, tab_group(name, tab, flatten(&tab.fields))))
+                        }
+                        None => {
+                            out.extend(flatten(&tab.fields).into_iter().map(|i| dissolved(f, i)))
+                        }
                     }
                 }
             }
@@ -1147,6 +1155,12 @@ fn flatten(fields: &[Field]) -> Vec<Field> {
     out
 }
 
+/// `inner`, dissolved out of `layout`: it shows only where `layout` does.
+fn dissolved(layout: &Field, mut inner: Field) -> Field {
+    inner.conditions.extend(layout.admin.condition.clone());
+    inner
+}
+
 /// A named tab as the group of `fields` it holds data as.
 fn tab_group(name: &str, tab: &Tab, fields: Vec<Field>) -> Field {
     Field {
@@ -1159,6 +1173,7 @@ fn tab_group(name: &str, tab: &Tab, fields: Vec<Field>) -> Field {
         admin: Admin::default(),
         virtual_path: None,
         computed: false,
+        conditions: Vec::new(),
         access: None,
         kind: FieldKind::Group { fields },
     }
