@@ -125,7 +125,11 @@ export function createLine(schema: Schema): string {
 
 type Side = { schema: Schema; world: Schema[] };
 type Noun = { singular: string; plural: string };
-type Place = { before: Side; after: Side; slug: string; global: boolean; noun: Noun };
+/** `name`: a global's label. A global is one document, so its sentences name it, never count. */
+type Place = { before: Side; after: Side; slug: string; global: boolean; noun: Noun; name: string };
+/** "Site settings'", "Header's". */
+const possessive = (name: string) => (name.endsWith("s") ? `${name}'` : `${name}'s`);
+
 /** What a change destroys, for the primary button: lower `rank` costs more (field values, then
  * files, then links, then old versions), then the bigger `count`. */
 type Cost = { rank: number; count: number; text: string };
@@ -136,17 +140,14 @@ function placeOf(schema: Schema, ctx: ReviewContext): Place {
   const others = (ctx.schemas ?? []).filter((s) => s.slug !== ctx.draft.slug);
   const { singular, plural } = labelOf(schema);
   const global = schema.kind === "global";
-  // A global is one page: "1 site settings page", never "1 site settings".
-  const label = inSentence(singular);
-  const noun = global
-    ? { singular: t("builder.review.globalNoun", { label, count: 1 }), plural: t("builder.review.globalNoun", { label, count: 2 }) }
-    : { singular: inSentence(singular), plural: inSentence(plural) };
+  const noun = { singular: inSentence(singular), plural: inSentence(plural) };
   return {
     before: { schema: schema === ctx.draft ? ctx.baseline : schema, world: [ctx.baseline, ...others] },
     after: { schema, world: [ctx.draft, ...others] },
     slug: schema.slug,
     global,
     noun,
+    name: singular,
   };
 }
 
@@ -186,13 +187,24 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
   // A changed field reads by the label it had: that's the one being reviewed.
   const known = (path: string) => before(oldPath(path))?.label ?? is(path);
   const counts = (count: number) => ({ count, ...at.noun });
+  const { name, global } = at;
   const holding = (path: string) => p.holding[path] ?? 0;
   const parent = (path: string) => path.split(".").slice(0, -1).join(".");
   const node = (path: string) => (path.split(".").at(-1) as string).startsWith("@");
   const short = (label: string) => label.split(" › ").at(-1) as string;
-  const misfit = (n: number) => (n ? t("builder.review.misfit", counts(n)) : t("builder.review.misfitNone", at.noun));
+  const misfit = (n: number) =>
+    global
+      ? n
+        ? t("builder.review.global.misfit", { name })
+        : t("builder.review.global.misfitNone", { name })
+      : n
+        ? t("builder.review.misfit", counts(n))
+        : t("builder.review.misfitNone", at.noun);
   // The server's `to` is prose ("a list of links to users"), so the targets come from the draft.
   const targets = (path: string, to: string) => targetsOf((after(path)?.field as Field | undefined)?.relationTo, at.after.world) ?? humanise(to);
+  const listing = () => (global ? t("builder.review.global.listing", { name }) : t("builder.review.listing", at.noun));
+  const primaryDelete = (field: string, n: number) =>
+    global ? t("builder.review.global.primary", { field, name }) : t("builder.review.primary", { field, ...counts(n) });
   let cost: Cost | undefined;
   const costs = (rank: number, count: number, text: string) => (cost = costlier(cost, { rank, count, text }));
 
@@ -203,11 +215,21 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
         if (c.kind === "block" || node(c.path)) {
           if (countless) break;
           const field = was(parent(c.path));
-          const name = short(was(c.path));
+          const type = short(was(c.path));
           // A removed upload node is a collection the field stops taking files from.
           const [some, none] = node(c.path)
-            ? [t("builder.review.removedUpload", { field, target: name, ...counts(n) }), t("builder.review.removedUploadNone", { field, target: name })]
-            : [t("builder.review.removedBlock", { block: name, field, ...counts(n) }), t("builder.review.removedBlockNone", { block: name, field })];
+            ? [
+                global
+                  ? t("builder.review.global.removedUpload", { field, target: type, name })
+                  : t("builder.review.removedUpload", { field, target: type, ...counts(n) }),
+                t("builder.review.removedUploadNone", { field, target: type }),
+              ]
+            : [
+                global
+                  ? t("builder.review.global.removedBlock", { block: type, field, name })
+                  : t("builder.review.removedBlock", { block: type, field, ...counts(n) }),
+                t("builder.review.removedBlockNone", { block: type, field }),
+              ];
           if (n) touching.push({ mark: "invalid", text: some });
           else add(safe, "removed", none);
           break;
@@ -215,11 +237,11 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
         if (countless) break;
         const field = was(c.path);
         if (!n) {
-          add(safe, "removed", t("builder.review.removedNone", { field, total: p.documents, ...at.noun }));
+          add(safe, "removed", global ? t("builder.review.global.removedNone", { field, name }) : t("builder.review.removedNone", { field, total: p.documents, ...at.noun }));
           break;
         }
-        touching.push({ mark: "removed", text: t("builder.review.removed", { field, total: p.documents, ...counts(n) }) });
-        costs(0, n, t("builder.review.primary", { field, ...counts(n) }));
+        touching.push({ mark: "removed", text: global ? t("builder.review.global.removed", { field, name }) : t("builder.review.removed", { field, total: p.documents, ...counts(n) }) });
+        costs(0, n, primaryDelete(field, n));
         break;
       }
       case "renamed":
@@ -236,8 +258,11 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
         if (c.to === "virtual" || c.to === "join") {
           if (!n) add(safe, "removed", t("builder.review.storesNothingNone", { field, type }));
           else {
-            touching.push({ mark: "removed", text: t("builder.review.storesNothing", { field, type, total: p.documents, ...counts(n) }) });
-            costs(0, n, t("builder.review.primary", { field, ...counts(n) }));
+            const text = global
+              ? t("builder.review.global.storesNothing", { field, type, name })
+              : t("builder.review.storesNothing", { field, type, total: p.documents, ...counts(n) });
+            touching.push({ mark: "removed", text });
+            costs(0, n, primaryDelete(field, n));
           }
           break;
         }
@@ -268,7 +293,8 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
         // whose documents aren't among them still counts while any document is invalid.
         const rules = what === "options" || what === "labelOptions";
         if (!countless && (examples.length || (rules && p.invalid > 0))) {
-          const line: Line = { mark: "invalid", text: t("builder.review.rules", { field, ...counts(p.invalid) }) };
+          const text = global ? t("builder.review.global.rules", { field, name }) : t("builder.review.rules", { field, ...counts(p.invalid) });
+          const line: Line = { mark: "invalid", text };
           if (examples.length)
             line.examples = examples.map((e) => ({
               id: e.id,
@@ -295,42 +321,67 @@ function sentences(p: Preview, at: Place, ctx: ReviewContext, countless: boolean
           add(safe, "settings", t("builder.review.permalink", { url }));
           break;
         }
-        add(safe, "settings", t("builder.review.listing", at.noun));
+        add(safe, "settings", listing());
         break;
       }
       case "collectionOptionsChanged":
       case "adminChanged":
-        add(safe, "settings", t("builder.review.listing", at.noun));
+        add(safe, "settings", listing());
         break;
       case "versionsChanged": {
         const [from, to] = c.drafts;
-        if (from !== to) add(safe, "settings", to ? t("builder.review.draftsOn", at.noun) : t("builder.review.draftsOff"));
+        const on = global ? t("builder.review.global.draftsOn", { owner: possessive(name) }) : t("builder.review.draftsOn", at.noun);
+        if (from !== to) add(safe, "settings", to ? on : t("builder.review.draftsOff"));
         if (p.pruned) {
           touching.push({ mark: "removed", text: t("builder.review.pruned", { count: p.pruned }) });
           costs(3, p.pruned, t("builder.review.primaryPruned", { count: p.pruned }));
-        } else if (c.maxVersions[0] !== c.maxVersions[1]) add(safe, "settings", t("builder.review.versionsKept", at.noun));
+        } else if (c.maxVersions[0] !== c.maxVersions[1]) add(safe, "settings", global ? t("builder.review.global.versionsKept", { name }) : t("builder.review.versionsKept", at.noun));
         break;
       }
       case "uploadChanged":
         if (c.removed) {
           const n = p.holdingFiles;
           if (n) {
+            // Only a collection holds files, so a global never meets this.
             touching.push({ mark: "removed", text: `${t("builder.review.noFiles")} ${t("builder.review.loseFile", counts(n))}` });
             costs(1, n, t("builder.review.primaryFiles", counts(n)));
           } else add(safe, "removed", t("builder.review.noFiles"));
         } else add(safe, "settings", t("builder.review.sizes", { count: p.documents }));
         break;
       case "relinked":
-        add(safe, "retargeted", t("builder.review.relinked", { field: known(c.path), to: targets(c.path, c.to) }));
-        break;
       case "retargeted": {
         const field = known(c.path);
+        const to = targets(c.path, c.to);
+        // One link to a list keeps every link; a list to one keeps only the first that fits.
+        const many = (f: Field | Def | undefined) => !!(f as Field | undefined)?.hasMany;
+        const [fromMany, toMany] = [many(before(oldPath(c.path))?.field), many(after(c.path)?.field)];
+        const first =
+          !fromMany && toMany
+            ? t("builder.review.toList", { field, to })
+            : fromMany && !toMany
+              ? t("builder.review.toOne", { field, to })
+              : c.type === "relinked"
+                ? t("builder.review.relinkedTo", { field, to })
+                : t("builder.review.retargeted", { field, to });
+        if (c.type === "relinked") {
+          add(safe, "retargeted", `${first} ${t("builder.review.linksKept")}`);
+          break;
+        }
         const n = countless ? 0 : holding(c.path);
-        const first = t("builder.review.retargeted", { field, to: targets(c.path, c.to) });
-        if (n) {
-          touching.push({ mark: "retargeted", text: `${first} ${t("builder.review.loseLink", counts(n))}` });
-          costs(2, n, t("builder.review.primaryLinks", { field, ...counts(n) }));
-        } else add(safe, "retargeted", first);
+        if (!n) {
+          add(safe, "retargeted", first);
+          break;
+        }
+        const lose =
+          fromMany && !toMany
+            ? global
+              ? t("builder.review.global.loseExtra", { name })
+              : t("builder.review.loseExtra", counts(n))
+            : global
+              ? t("builder.review.global.loseLink", { name })
+              : t("builder.review.loseLink", counts(n));
+        touching.push({ mark: "retargeted", text: `${first} ${lose}` });
+        costs(2, n, global ? t("builder.review.global.primaryLinks", { field, name }) : t("builder.review.primaryLinks", { field, ...counts(n) }));
         break;
       }
       case "virtualRemoved":
@@ -376,6 +427,7 @@ export function reviewOf(p: Preview, ctx: ReviewContext): Review {
 export function refusalLines(e: ApiError, ctx: ReviewContext): Line[] {
   const at = placeOf(ctx.draft, ctx);
   if (e.code === "duplicates" && e.errors.length) return e.errors.map((x) => duplicatesLine(x.path, at));
-  if (e.code === "drafts") return [{ mark: "invalid", text: t("builder.review.drafts", at.noun) }];
+  if (e.code === "drafts")
+    return [{ mark: "invalid", text: at.global ? t("builder.review.global.drafts", { name: at.name }) : t("builder.review.drafts", at.noun) }];
   return [{ mark: "invalid", text: e.detail || e.title }];
 }

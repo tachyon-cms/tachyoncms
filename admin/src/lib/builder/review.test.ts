@@ -58,6 +58,7 @@ const preview = (changes: Change[], more: Partial<Preview> = {}): Preview => ({
 
 const ctx = { draft, baseline, titles: new Map<string, string>() };
 const texts = (lines: { text: string }[]) => lines.map((l) => l.text);
+const humanName = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 
 test("removed with values", () => {
   const r = reviewOf(preview([{ type: "removed", path: "excerpt", kind: "textarea" }], { holding: { excerpt: 3 } }), ctx);
@@ -244,7 +245,7 @@ test("added, layout, settings, permalink, versions, upload, relinked, virtualRem
     { mark: "settings", text: "Changes the permalink to /blog/{slug}." },
     { mark: "settings", text: "Turns on drafts. Each post's draft starts as what's published." },
     { mark: "settings", text: "Makes every image's sizes again (12 files), in the background." },
-    { mark: "retargeted", text: "Author can now link to Users, Editors. Existing links are kept." },
+    { mark: "retargeted", text: "Author now holds a list of links to Users, Editors. Existing links are kept." },
     { mark: "removed", text: "Excerpt is removed. It showed a linked value, so nothing stored is lost." },
     { mark: "index", text: "Makes SEO › Meta title faster to filter and sort." },
     { mark: "index", text: "Stops indexing Title." },
@@ -375,12 +376,85 @@ test("plurals use Intl.PluralRules", () => {
   expect(texts(one.touching)).toEqual(["Rating becomes Number. 1 post has a value that doesn't fit; it saves again once it's fixed."]);
 });
 
-test("a global is one page, never 1 settings", () => {
-  const settings = (fields: Field[]): Schema => ({ slug: "settings", kind: "global", labels: { singular: "Site settings" }, fields });
-  const c = { ...ctx, baseline: settings([{ name: "tagline", type: "text", label: "Tagline" }]), draft: settings([]) };
-  const r = reviewOf(preview([{ type: "removed", path: "tagline", kind: "text" }], { documents: 1, holding: { tagline: 1 } }), c);
-  expect(texts(r.touching)).toEqual(["Tagline is removed. 1 of 1 site settings pages has one; it's deleted from it."]);
-  expect(r.primary).toBe("Delete Tagline from 1 site settings page and save");
+test("a link field that changes between one link and a list says so", () => {
+  const link = (name: string, relationTo: string | string[], hasMany = false): Field => ({ name, type: "relationship", label: humanName(name), relationTo, hasMany });
+  const c = {
+    ...ctx,
+    baseline: posts([link("related", "posts", true), link("author", "users"), link("topic", "categories")]),
+    draft: posts([link("related", "posts"), link("author", ["users", "editors"]), link("topic", "topics", true)]),
+    schemas: [posts([]), { slug: "topics", labels: { plural: "Topics" }, fields: [] }],
+  };
+  const r = reviewOf(
+    preview(
+      [
+        { type: "retargeted", path: "related", from: "a list of links to posts", to: "posts" },
+        { type: "relinked", path: "author", from: "users", to: "users, editors" },
+        { type: "retargeted", path: "topic", from: "categories", to: "a list of links to topics" },
+      ],
+      { holding: { related: 2, topic: 1 } },
+    ),
+    c,
+  );
+  expect(texts(r.touching)).toEqual([
+    "Related now holds one link, to Posts. 2 posts lose links; only the first that still fits is kept.",
+    "Topic now holds a list of links to Topics. 1 post loses a link that no longer fits.",
+  ]);
+  expect(texts(r.safe)).toEqual(["Author can now link to Users, Editors. Existing links are kept."]);
+  const one = reviewOf(preview([{ type: "retargeted", path: "related", from: "a list of links to posts", to: "posts" }], { holding: { related: 1 } }), c);
+  expect(texts(one.touching)).toEqual(["Related now holds one link, to Posts. 1 post loses links; only the first that still fits is kept."]);
+  const none = reviewOf(preview([{ type: "retargeted", path: "related", from: "a list of links to posts", to: "posts" }], { holding: { related: 0 } }), c);
+  expect(texts(none.safe)).toEqual(["Related now holds one link, to Posts."]);
+});
+
+test("a global is one document, so its sentences carry no count", () => {
+  const settings = (fields: Field[], more: Partial<Schema> = {}): Schema => ({ slug: "settings", kind: "global", labels: { singular: "Site settings" }, fields, ...more });
+  const body: Field = { name: "body", type: "richText", label: "Body", upload: { collections: { media: {} } } };
+  const before = settings([
+    { name: "tagline", type: "text", label: "Tagline" },
+    { name: "rating", type: "text", label: "Rating" },
+    { name: "logo", type: "relationship", label: "Logo", relationTo: "media" },
+    { name: "layout", type: "blocks", label: "Layout", blocks: [{ slug: "hero", labels: { singular: "Hero" }, fields: [] }] },
+    { name: "title", type: "text", label: "Title" },
+    { name: "links", type: "relationship", label: "Links", relationTo: "media", hasMany: true },
+    body,
+  ]);
+  const after = settings([
+    { name: "rating", type: "number", label: "Rating" },
+    { name: "logo", type: "relationship", label: "Logo", relationTo: "images" },
+    { name: "layout", type: "blocks", label: "Layout", blocks: [] },
+    { name: "title", type: "text", label: "Title", required: true },
+    { name: "tagline2", type: "text", label: "Tagline 2", virtual: "x.y" },
+    { name: "links", type: "relationship", label: "Links", relationTo: "media" },
+    { ...body, upload: { collections: {} } },
+  ]);
+  const c = { ...ctx, baseline: before, draft: after, schemas: [{ slug: "images", labels: { plural: "Images" }, fields: [] }] };
+  const one = (change: Change, more: Partial<Preview> = {}) => reviewOf(preview([change], { documents: 1, ...more }), c);
+  const rows: [Change, Partial<Preview>, string[], string?][] = [
+    [{ type: "removed", path: "tagline", kind: "text" }, { holding: { tagline: 1 } }, ["Tagline is removed. Site settings has a value; it's deleted."], "Delete Tagline from Site settings and save"],
+    [{ type: "removed", path: "tagline", kind: "text" }, { holding: { tagline: 0 } }, ["Tagline is removed. Site settings doesn't use it."]],
+    [{ type: "removed", path: "layout.hero", kind: "block" }, { holding: { "layout.hero": 1 } }, ["The Hero block is removed from Layout. Site settings uses it and won't save until those blocks are taken out."]],
+    [{ type: "removed", path: "body.@media", kind: "upload" }, { holding: { "body.@media": 1 } }, ["Body no longer takes Media files. Site settings has one and won't save until that file is taken out."]],
+    [{ type: "typeChanged", path: "rating", from: "text", to: "number" }, { holding: { rating: 1 } }, ["Rating becomes Number. Site settings has a value that doesn't fit; it saves again once it's fixed."]],
+    [{ type: "typeChanged", path: "rating", from: "text", to: "number" }, { holding: { rating: 0 } }, ["Rating becomes Number. Site settings still fits."]],
+    [{ type: "optionsChanged", path: "title" }, { invalid: 1 }, ["Title's rules change. Site settings doesn't meet them:"]],
+    [{ type: "typeChanged", path: "tagline2", from: "text", to: "virtual" }, { holding: { tagline2: 1 } }, ["Tagline 2 becomes Value from linked content (virtual), which stores nothing. Site settings has a value; it's deleted."], "Delete Tagline 2 from Site settings and save"],
+    [{ type: "retargeted", path: "logo", from: "media", to: "images" }, { holding: { logo: 1 } }, ["Logo now links to Images. Site settings loses a link that no longer fits."], "Clear Logo links in Site settings and save"],
+    [{ type: "versionsChanged", drafts: [false, true], maxVersions: [0, 0] }, {}, ["Turns on drafts. Site settings' draft starts as what's published."]],
+    [{ type: "retargeted", path: "links", from: "a list of links to media", to: "media" }, { holding: { links: 1 } }, ["Links now holds one link, to Media. Site settings loses links; only the first that still fits is kept."], "Clear Links links in Site settings and save"],
+    [{ type: "versionsChanged", drafts: [true, true], maxVersions: [10, 20] }, {}, ["Changes how many old versions Site settings keeps."]],
+    [{ type: "adminChanged" }, {}, ["Changes how Site settings is shown and linked."]],
+  ];
+  for (const [change, more, lines, primary] of rows) {
+    const r = one(change, more);
+    expect([...texts(r.touching), ...texts(r.safe)]).toEqual(lines);
+    expect(r.primary).toBe(primary ?? "Save changes");
+  }
+  const header = { ...c, baseline: settings([], { slug: "header", labels: { singular: "Header" } }), draft: settings([], { slug: "header", labels: { singular: "Header" } }) };
+  expect(texts(reviewOf(preview([{ type: "versionsChanged", drafts: [false, true], maxVersions: [0, 0] }]), header).safe)).toEqual([
+    "Turns on drafts. Header's draft starts as what's published.",
+  ]);
+  const drafts = new ApiError({ status: 409, title: "Conflict", code: "drafts" });
+  expect(texts(refusalLines(drafts, c))).toEqual(["Drafts can't be turned off while Site settings has unpublished changes. Publish or discard them first."]);
 });
 
 test("a content type being created says what it starts with", () => {
