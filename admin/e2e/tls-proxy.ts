@@ -42,6 +42,10 @@ export async function startProxy(target: string, port: number): Promise<{ stop: 
     });
     req.pipe(upstream);
   });
+  // Node closes an idle connection after 5s, which can land just as a client reuses it: the
+  // request then dies with ECONNRESET. Outlast any idle gap a test leaves instead.
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((done) => server.listen(port, "127.0.0.1", done));
   return {
     stop: () =>

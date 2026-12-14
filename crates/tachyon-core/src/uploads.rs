@@ -408,6 +408,7 @@ fn built_in(name: &str, kind: FieldKind) -> Field {
         },
         virtual_path: None,
         computed: false,
+        conditions: Vec::new(),
         access: None,
         kind,
     }
