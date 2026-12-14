@@ -321,6 +321,13 @@ test("this tab's own running save holds the builder read-only", async () => {
   // Excerpt's Undo too: undoing it would edit the draft the job is saving.
   expect(screen.getByRole("button", { name: /Undo/ }).matches(":disabled")).toBe(true);
   expect((screen.getByRole("button", { name: "Review and save" }) as HTMLButtonElement).disabled).toBe(true);
+  // The draft is on its way to the server, so leaving loses nothing and doesn't ask (D12).
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  const nav = { type: "link", from: { url: new URL("https://x.test/admin/content-types/edit/posts/") }, to: { url: new URL("https://x.test/admin/") }, cancel: vi.fn() };
+  vi.mocked(beforeNavigate).mock.calls.at(-1)![0](nav as unknown as BeforeNavigate);
+  expect(nav.cancel).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+  confirm.mockRestore();
   vi.useRealTimers();
 });
 

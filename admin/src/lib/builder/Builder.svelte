@@ -53,6 +53,8 @@
   // What the last save said, and whether a change is running: the builder is read-only then (D12).
   let notice = $state("");
   let running = $state(false);
+  // This draft's own save is running as a job: leaving loses nothing then (D12).
+  let saving = $state(false);
   let pending = $state<SchemaEntry["pendingJob"]>();
   let reloads = $state(0);
   const locked = $derived(running || !!pending);
@@ -245,7 +247,7 @@
   let fresh = "";
   const changed = () => !!draft && (slug ? draft.dirty : canonicalJson(draft.compact()) !== fresh);
   beforeNavigate((nav) => {
-    if (!changed()) return;
+    if (!changed() || saving) return;
     // The Fields and Settings tabs are one page.
     if (nav.from && nav.to && nav.from.url.pathname === nav.to.url.pathname) return;
     // Closing or reloading the tab: the browser asks, in its own words.
@@ -354,7 +356,10 @@
             summaryEl?.focus();
           }}
           onsaved={(text) => (notice = text)}
-          onrunning={(on) => (running = on)}
+          onrunning={(on, sends) => {
+            running = on;
+            saving = on && !!sends;
+          }}
           onentry={(entry) => {
             if (loaded) loaded = { ...loaded, entry, world: loaded.world.map((e) => (e.schema.slug === slug ? entry : e)) };
           }}

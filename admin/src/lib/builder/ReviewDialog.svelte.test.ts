@@ -141,7 +141,8 @@ test("a 202 follows the job and shows its state", async () => {
   expect(screen.getByText("This is a big change, so it runs in the background. You can leave this page; it carries on.")).toBeTruthy();
   await vi.advanceTimersByTimeAsync(1000);
   expect(screen.getByText("Waiting to start")).toBeTruthy();
-  expect(onrunning).toHaveBeenLastCalledWith(true);
+  // A preview's job isn't a save: leaving would still lose the draft.
+  expect(onrunning).toHaveBeenLastCalledWith(true, false);
   await vi.advanceTimersByTimeAsync(1000);
   expect(screen.getByText("Running")).toBeTruthy();
   await vi.advanceTimersByTimeAsync(1000);
@@ -232,7 +233,7 @@ test("a save job that fails after Close opens the dialog again with the problem"
   expect(screen.getByText("the job ran out of attempts; queue the change again")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Review again" })).toBeTruthy();
   expect(onsaved).not.toHaveBeenCalled();
-  expect(onrunning.mock.calls).toEqual([[true], [false]]);
+  expect(onrunning.mock.calls).toEqual([[true, true], [false]]);
 });
 
 test("a preview job that ends after Close opens the review, and it's kept for the next open", async () => {

@@ -37,8 +37,9 @@
     /** A 422's errors, for the builder's rows and summary. */
     onerrors: (errors: { path: string; message: string }[]) => void;
     onsaved: (text: string) => void;
-    /** A queued change started or ended: the builder is read-only meanwhile. */
-    onrunning: (running: boolean) => void;
+    /** A queued change started or ended: the builder is read-only meanwhile. `saving` when it's
+     * this draft's own save, which carries on after leaving. */
+    onrunning: (running: boolean, saving?: boolean) => void;
     /** The stored entry the draft now stands on: the saved one, or theirs. */
     onentry: (entry: SchemaEntry) => void;
   } = $props();
@@ -95,13 +96,13 @@
   }
 
   /** Follows a job's start and states, telling the builder while one runs. */
-  function hooks(n: number, signal: AbortSignal, documents?: number): Hooks {
+  function hooks(n: number, signal: AbortSignal, documents?: number, saving = false): Hooks {
     return {
       world,
       signal,
       onJob: () => {
         jobbing = true;
-        onrunning(true);
+        onrunning(true, saving);
         if (n === seq) void show({ is: "job", documents });
       },
       onState: (s, job) => {
@@ -151,7 +152,7 @@
     const { n, signal } = begin();
     void show({ is: "saving" });
     try {
-      const entry = await confirmSave(draft, slug, v.preview, hooks(n, signal, v.preview.documents));
+      const entry = await confirmSave(draft, slug, v.preview, hooks(n, signal, v.preview.documents, true));
       settled();
       onentry(entry);
       onsaved(t("builder.review.saved", { name, count: topLevel(entry.schema.fields).length }));
