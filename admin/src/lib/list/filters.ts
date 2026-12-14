@@ -112,6 +112,20 @@ export function forServer(rows: Row[], fields: Field[]): Row[] {
   });
 }
 
+/** `rows` as `forServer` sent them, read back: "after" the day following a picked day is
+ * after the day picked. shortcut: a `gt` at local midnight is always read as shifted, so one
+ * stored by hand at midnight, or saved in another timezone, reads a day off; storing the day
+ * picked beside the value would make it exact. */
+export function fromServer(rows: Row[], fields: Field[]): Row[] {
+  return rows.map((r) => {
+    const f = fields.find((x) => x.name === r.field);
+    if (r.op !== "gt" || f?.type !== "date" || f.dateOnly || typeof r.value !== "string") return r;
+    const d = new Date(r.value);
+    if (d.getTime() !== new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()) return r;
+    return { ...r, value: new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1).toISOString() };
+  });
+}
+
 /** The filters left after the server refused the list's `where` with `detail`, whose message
  * starts with the parameter (`where[and][1][views][gt]: …`): those on the field it names go.
  * `null` when the filters aren't to blame (the search's `or` group, the status tab, the

@@ -167,7 +167,10 @@ async fn a_large_change_runs_on_a_worker(pool: PgPool) {
     assert_eq!(done["state"], "done", "{done}");
     assert_eq!(done["attempts"], 1);
     assert!(done["finishedAt"].is_string(), "{done}");
-    let docs = send(&app, "GET", "/api/posts", None).await.json;
+    // `app` hears of the worker's change only through NOTIFY; one started now has it.
+    let fresh = signed_in(tachyon_api::router(pool.clone()).await.unwrap(), ADMIN).await;
+    let docs = send(&fresh, "GET", "/api/posts", None).await.json;
+    assert_eq!(docs["docs"].as_array().unwrap().len(), 3, "{docs}");
     assert!(docs["docs"].as_array().unwrap().iter().all(|d| {
         d["headline"]
             .as_str()

@@ -928,9 +928,20 @@ impl Access {
     }
 
     /// How the caller reads `c` in this request (see `drafts`), for documents asked for
-    /// themselves (a list, a get): one copy, no fallback. Links use `linked_of`.
+    /// themselves (a get): one copy, no fallback. Links use `linked_of`, lists `listed_of`.
     pub(crate) fn readable_of(&self, c: &Collection) -> Option<Readable> {
         self.readable_in(c, self.drafts())
+    }
+
+    /// How the caller lists `c` in this request: as `linked_in` reads it, each document its
+    /// draft where they may read that, else what's published. When every draft is theirs to
+    /// read the fallback is dropped: with drafts on, every document has one.
+    pub(crate) fn listed_of(&self, c: &Collection) -> Option<Readable> {
+        let read = self.linked_in(c, self.drafts())?;
+        match (&read.filter, read.owner) {
+            (None, None) => Some(read.alone()),
+            _ => Some(read),
+        }
     }
 
     /// The copy of `c` a read asking for its draft (`draft`) gets: a 400 when `c` has no
