@@ -149,7 +149,7 @@ test.describe("the shell", { tag: "@cross" }, () => {
 
       await signIn(page, { email: ADMIN.email }, own.base);
       await expect(page.getByText("Nothing here yet. Create a content type.")).toBeVisible();
-      await expect(page.getByRole("link", { name: "Create a content type" })).toHaveAttribute("href", "/admin/content-types/");
+      await expect(page.getByRole("link", { name: "Create a content type" })).toHaveAttribute("href", "/admin/content-types/new/?kind=collection");
       await expect(page.getByText("tachyon schema apply")).toHaveCount(0);
       await expect(page.getByRole("button", { name: "start from a template" })).toHaveCount(0);
       await expectAccessible(page);
@@ -178,7 +178,7 @@ test.describe("the shell", { tag: "@cross" }, () => {
 
       await signIn(page, { email: ADMIN.email }, own.base);
       await expect(page.getByText("Nothing here yet. Create a content type or start from a template.")).toBeVisible();
-      await expect(page.getByRole("link", { name: "Create a content type" })).toHaveAttribute("href", "/admin/content-types/");
+      await expect(page.getByRole("link", { name: "Create a content type" })).toHaveAttribute("href", "/admin/content-types/new/?kind=collection");
       await expectAccessible(page);
       await page.getByRole("button", { name: "start from a template" }).click();
       // While the starter runs, there's nothing to create a content type from yet.

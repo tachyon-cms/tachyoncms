@@ -481,5 +481,14 @@
   "builder.review.queuedNow": "Another change to {name} is running. You can review yours once it's done.",
   "builder.review.state.done": "Done",
   "builder.add.locked": "A change to this content type is running, so no field can be added until it's done. Cancel to go back.",
-  "builder.review.lines": "What this changes"
+  "builder.review.lines": "What this changes",
+  "builder.create.plural": "Plural name",
+  "builder.create.singular": "Singular name",
+  "builder.create.name": "Name",
+  "builder.create.slug": "Slug",
+  "builder.create.slugHint": "Its name in the API and in web addresses. You can't change it once it's created.",
+  "builder.create.submit": "Create and add fields",
+  "builder.create.taken": "There's already a content type called {slug}.",
+  "builder.create.titleField": "Title",
+  "builder.create.primary": "Create {name}"
 }

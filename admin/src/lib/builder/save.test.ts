@@ -3,7 +3,9 @@ import { canonicalJson } from "#lib/form/canonical.ts";
 import type { SchemaEntry } from "#lib/session.svelte.ts";
 import type { Preview } from "./changes.ts";
 import { createDraft } from "./draft.svelte.ts";
-import { Changed, confirmSave, review, theirChanges } from "./save.ts";
+import { ApiError } from "#lib/api/errors.ts";
+import { refusalLines } from "./review.ts";
+import { Changed, confirmSave, createFlow, freshSchema, review, slugOf, slugProblem, theirChanges } from "./save.ts";
 
 vi.mock("#lib/session.svelte.ts", async (load) => ({
   ...(await load<object>()),
@@ -236,4 +238,88 @@ test("a lost answer follows only a change job, not another kind", async () => {
   on(GET, json(200, { ...posts(4), pendingJob: { id: "j1", kind: "schema_preview", state: "running", runAt: "2026-12-08T10:42:00Z" } }));
   await expect(confirmSave(draft, "posts", preview())).rejects.toMatchObject({ status: 0 });
   expect(calls("GET /api/admin/jobs/j1")).toHaveLength(0);
+});
+
+test("the slug is derived from the plural name and checked as typed", () => {
+  expect(slugOf("Products")).toBe("products");
+  expect(slugOf("Site settings")).toBe("site_settings");
+  expect(slugOf(" 3D Café-Prints! ")).toBe("d_caf_prints");
+  expect(slugOf("x".repeat(80))).toHaveLength(64);
+  expect(slugProblem("products", world)).toBeUndefined();
+  expect(slugProblem(slugOf("Blocks"), world)).toBe("The server keeps this slug for itself, so pick another");
+  expect(slugProblem("Products", world)).toMatch(/^Start the slug with a lowercase letter/);
+  expect(slugProblem("", world)).toMatch(/^Start the slug with a lowercase letter/);
+  expect(slugProblem("posts", world)).toBe("There's already a content type called posts.");
+});
+
+test("a new collection starts with a required Title used as the title", () => {
+  const s = freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" });
+  expect(s).toEqual({
+    slug: "products",
+    labels: { singular: "Product", plural: "Products" },
+    admin: { useAsTitle: "title" },
+    fields: [{ name: "title", type: "text", label: "Title", required: true }],
+  });
+  // R15: it can be removed, and the draft is still a valid schema.
+  const d = createDraft(null, s);
+  d.schema.fields.splice(0, 1);
+  d.schema.admin = undefined;
+  expect(d.compact()).toMatchObject({ slug: "products", fields: [] });
+  expect(freshSchema("global", { plural: "Site settings", singular: "Site settings", slug: "site_settings" })).toEqual({
+    slug: "site_settings",
+    kind: "global",
+    labels: { singular: "Site settings", plural: "Site settings" },
+    fields: [],
+  });
+  expect(freshSchema("block", { plural: "Calls to action", singular: "Call to action", slug: "cta" })).toMatchObject({ kind: "block", fields: [] });
+});
+
+test("review on a new draft makes no request and says what it creates", async () => {
+  const d = createDraft(null, freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" }));
+  d.schema.fields.push({ name: "price", type: "number", label: "Price" }, { name: "photo", type: "upload", relationTo: "media", label: "Photo" } as never, {
+    name: "category",
+    type: "select",
+    label: "Category",
+    options: ["a"],
+  } as never);
+  expect(await review(d, "products", { world: [...world, { ...posts(), schema: { slug: "media", upload: {}, fields: [] } } as SchemaEntry] })).toEqual({
+    creates: "Creates Products with 4 fields.",
+  });
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test("creating sends the bare schema, follows a queued create, and makes the answer the baseline", async () => {
+  const s = freshSchema("block", { plural: "Calls", singular: "Call", slug: "cta" });
+  const stored: SchemaEntry = { id: "c9", schemaVersion: 1, schema: s, builtin: false, dataOnly: [] };
+  on("POST /api/admin/collections", json(201, stored));
+  const d = createDraft(null, s);
+  expect(await createFlow(d)).toEqual(stored);
+  expect(calls("POST /api/admin/collections")[0].body).toEqual(s);
+  expect(d.baseline).toEqual(s);
+  expect(d.dirty).toBe(false);
+  expect(loadSession).toHaveBeenCalled();
+  expect(announceSchemas).toHaveBeenCalled();
+  const job = { id: "j1", kind: "schema_create", state: "queued" };
+  on("POST /api/admin/collections", json(202, { job }));
+  on("GET /api/admin/jobs/j1", json(200, { ...job, state: "done", result: stored }));
+  const onJob = vi.fn();
+  vi.useFakeTimers();
+  const p = createFlow(createDraft(null, s), { onJob });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await p).toEqual(stored);
+  expect(onJob).toHaveBeenCalled();
+  vi.useRealTimers();
+});
+
+test("a taken slug says so", async () => {
+  const s = freshSchema("collection", { plural: "Products", singular: "Product", slug: "products" });
+  on("POST /api/admin/collections", json(409, { title: "Conflict", status: 409, detail: "collection `products` already exists", code: "taken" }));
+  const d = createDraft(null, s);
+  const e = await createFlow(d).catch((x: unknown) => x);
+  expect(e).toBeInstanceOf(ApiError);
+  expect(d.baseline).toBeNull();
+  expect(loadSession).not.toHaveBeenCalled();
+  expect(refusalLines(e as ApiError, { draft: s, baseline: s, titles: new Map() })).toEqual([
+    { mark: "invalid", text: "There's already a content type called products." },
+  ]);
 });

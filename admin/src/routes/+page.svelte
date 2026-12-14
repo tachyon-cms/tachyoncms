@@ -4,7 +4,7 @@
   import { request } from "#lib/api/client.ts";
   import { ago } from "#lib/i18n/ago.ts";
   import { t } from "#lib/i18n/t.ts";
-  import { docHref, listHref, navItems, typesHref } from "#lib/nav.ts";
+  import { docHref, listHref, navItems, newTypeHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
   import { titleField, titleOf } from "#lib/schema/title.ts";
   import { can, errorText, session, type Problem, type Schema } from "#lib/session.svelte.ts";
@@ -106,7 +106,7 @@
            the template button applies the Blog starter, as it always has. While the starter
            runs, neither is offered. -->
       <p>
-        {emptyLead}{#if applying}{createType}{:else}<a href={typesHref()}>{createType}</a>{/if}{#if offerStarter && !applying}{or}<button
+        {emptyLead}{#if applying}{createType}{:else}<a href={newTypeHref("collection")}>{createType}</a>{/if}{#if offerStarter && !applying}{or}<button
             class="inline"
             type="button"
             onclick={() => (applying = true)}>{template}</button

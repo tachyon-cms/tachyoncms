@@ -11,7 +11,7 @@
   import { previewOf, queuedJob, refusalOf, type Preview } from "./changes.ts";
   import type { Draft } from "./draft.svelte.ts";
   import { refusalLines, reviewOf, type Line, type Review } from "./review.ts";
-  import { Changed, confirmSave, fingerprint, review, theirChanges, titlesFor, type Hooks } from "./save.ts";
+  import { Changed, confirmSave, createFlow, fingerprint, review, theirChanges, titlesFor, type Hooks } from "./save.ts";
   import StaleSchema from "./StaleSchema.svelte";
   import { startedAt } from "./text.ts";
   import { inSentence } from "./types.ts";
@@ -44,7 +44,8 @@
     onentry: (entry: SchemaEntry) => void;
   } = $props();
 
-  type Reviewed = { is: "review"; preview: Preview; review: Review; for: string };
+  // No `preview` for a type not stored yet: its create is its own check (D15).
+  type Reviewed = { is: "review"; preview?: Preview; review: Review; for: string };
   type View =
     | { is: "checking" | "saving" }
     | Reviewed
@@ -137,6 +138,10 @@
       if (n !== seq) return;
       // The builder already shows what its own checks refuse.
       if ("errors" in r) return close();
+      if ("creates" in r) {
+        const review = { touching: [], safe: [{ mark: "added" as const, text: r.creates }], parts: [], primary: t("builder.create.primary", { name }), confirm: false };
+        return void show({ is: "review", review, for: fingerprint(draft) });
+      }
       // The fingerprint is taken at the answer, not the send: the builder is locked or behind
       // this modal meanwhile, so the draft can't have changed in between.
       void show({ is: "review", preview: r.preview, review: reviewOf(r.preview, ctx(r.titles)), for: fingerprint(draft) }, viaJob);
@@ -152,7 +157,8 @@
     const { n, signal } = begin();
     void show({ is: "saving" });
     try {
-      const entry = await confirmSave(draft, slug, v.preview, hooks(n, signal, v.preview.documents, true));
+      const h = hooks(n, signal, v.preview?.documents, true);
+      const entry = v.preview ? await confirmSave(draft, slug, v.preview, h) : await createFlow(draft, h);
       settled();
       onentry(entry);
       onsaved(t("builder.review.saved", { name, count: topLevel(entry.schema.fields).length }));

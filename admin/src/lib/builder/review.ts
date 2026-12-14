@@ -440,5 +440,6 @@ export function refusalLines(e: ApiError, ctx: ReviewContext): Line[] {
   if (e.code === "duplicates" && e.errors.length) return e.errors.map((x) => duplicatesLine(x.path, at));
   if (e.code === "drafts")
     return [{ mark: "invalid", text: at.global ? t("builder.review.global.drafts", { name: at.name }) : t("builder.review.drafts", at.noun) }];
+  if (e.code === "taken") return [{ mark: "invalid", text: t("builder.create.taken", { slug: ctx.draft.slug }) }];
   return [{ mark: "invalid", text: e.detail || e.title }];
 }

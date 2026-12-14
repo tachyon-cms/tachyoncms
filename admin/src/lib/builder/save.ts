@@ -7,14 +7,15 @@ import { LOCALE, t } from "#lib/i18n/t.ts";
 import { fieldLabel } from "#lib/schema/labels.ts";
 import { titleField, titleOf } from "#lib/schema/title.ts";
 import { announceSchemas, loadSession, session, type Field, type Schema, type SchemaEntry } from "#lib/session.svelte.ts";
-import { applyChange, previewChange, refusalOf, type Outcome, type Preview } from "./changes.ts";
+import { applyChange, createSchema, previewChange, refusalOf, type Outcome, type Preview } from "./changes.ts";
 import { checkSchema, type CheckError } from "./checks.ts";
 import { dataPaths, type Draft } from "./draft.svelte.ts";
+import { createLine } from "./review.ts";
 
 /** What a review or save hears on the way: the world for the client checks, an abort for
  * leaving, and a queued job's start and states (D12). */
 export type Hooks = { world?: SchemaEntry[]; signal?: AbortSignal; onJob?: (job: JobStatus) => void; onState?: (s: JobState, job: JobStatus) => void };
-export type Reviewed = { preview: Preview; titles: Map<string, string> } | { errors: CheckError[] };
+export type Reviewed = { preview: Preview; titles: Map<string, string> } | { errors: CheckError[] } | { creates: string };
 
 /** Someone else changed the schema since it was loaded (a 409 `stale` with a stored schema
  * that differs from the baseline, D18). */
@@ -82,6 +83,8 @@ export async function titlesFor(draft: Draft, slug: string, p: Preview, signal?:
 export async function review(draft: Draft, slug: string, h: Hooks = {}): Promise<Reviewed> {
   const errors = checkSchema(draft.schema, h.world ?? []);
   if (errors.length) return { errors };
+  // Not stored yet: a create's refusal makes nothing, so the POST is its own check (R11).
+  if (!draft.baseline) return { creates: createLine(draft.schema) };
   const preview = await guarded(draft, slug, h, () => run(previewChange(slug, body(draft), { signal: h.signal }), h));
   return { preview, titles: await titlesFor(draft, slug, preview, h.signal) };
 }
@@ -131,4 +134,47 @@ export function theirChanges(baseline: Schema, theirs: Schema): string {
   ]
     .filter(Boolean)
     .join(", ");
+}
+
+export type Kind = "collection" | "global" | "block";
+
+/** A name as a slug (D15): "Site settings" is `site_settings`. Lowercase letters, digits and
+ * `_`, starting with a letter, 64 at most, as `is_identifier` takes. */
+export const slugOf = (name: string): string =>
+  name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^[^a-z]+/, "")
+    .slice(0, 64)
+    .replace(/_+$/, "");
+
+/** What's wrong with `slug` for a new type: the server's slug rules, then the stored list
+ * (built-in ones too, so `users` and `folders` read as taken). */
+export function slugProblem(slug: string, world: SchemaEntry[]): string | undefined {
+  const bad = checkSchema({ slug, fields: [] }, world).find((e) => e.path === "slug");
+  if (bad) return bad.message;
+  if (world.some((e) => e.schema.slug === slug)) return t("builder.create.taken", { slug });
+}
+
+/** The schema a new type's builder opens on: a collection starts with a required Title used as
+ * its title (R15), which can be removed; a global and a shared block start empty. */
+export function freshSchema(kind: Kind, names: { singular: string; plural: string; slug: string }): Schema {
+  const labels = { singular: names.singular, plural: names.plural };
+  if (kind !== "collection") return { slug: names.slug, kind, labels, fields: [] };
+  return {
+    slug: names.slug,
+    labels,
+    admin: { useAsTitle: "title" },
+    fields: [{ name: "title", type: "text", label: t("builder.create.titleField"), required: true }],
+  };
+}
+
+/** The save of a type not stored yet (D15): the bare schema, a queued create followed to its
+ * end; the answer becomes the baseline, and the session reloads so the sidebar has it. */
+export async function createFlow(draft: Draft, h: Hooks = {}): Promise<SchemaEntry> {
+  const entry = await run(createSchema(draft.compact(), { signal: h.signal }), h);
+  draft.rebase(entry);
+  await loadSession();
+  announceSchemas();
+  return entry;
 }

@@ -351,8 +351,11 @@ test("duplicates are recognised by code and link to the sorted list", () => {
   const drafts = new ApiError({ status: 409, title: "Conflict", code: "drafts", detail: "2 documents have unpublished drafts" });
   expect(texts(refusalLines(drafts, ctx))).toEqual(["Drafts can't be turned off while posts have unpublished changes. Publish or discard them first."]);
   // Other 409 codes aren't the drafts refusal.
-  for (const code of ["stale", "taken"])
-    expect(texts(refusalLines(new ApiError({ status: 409, title: "Conflict", code, detail: `${code}!` }), ctx))).toEqual([`${code}!`]);
+  expect(texts(refusalLines(new ApiError({ status: 409, title: "Conflict", code: "stale", detail: "stale!" }), ctx))).toEqual(["stale!"]);
+  // A create's taken slug names the slug, not the server's words.
+  expect(texts(refusalLines(new ApiError({ status: 409, title: "Conflict", code: "taken", detail: "taken!" }), ctx))).toEqual([
+    `There's already a content type called ${ctx.draft.slug}.`,
+  ]);
   const clash = "upload.filenameCompoundIndex: with this change, documents would share the file names `a.png`";
   expect(texts(refusalLines(new ApiError({ status: 409, title: "Conflict", detail: clash }), ctx))).toEqual([clash]);
   // The preview names its duplicates and clashes too, before any save is refused.
