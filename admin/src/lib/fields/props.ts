@@ -1,4 +1,4 @@
-import { getContext } from "svelte";
+import { getContext, type Snippet } from "svelte";
 import type { Query } from "#lib/api/where.ts";
 import type { ListAt } from "#lib/form/conditions.ts";
 import type { LinkCache } from "#lib/form/values.ts";
@@ -56,6 +56,15 @@ export type FormContext = {
   edited?: (path: string) => void;
   /** Reads the document again with `query`, as a join's next page needs. */
   read?: (query: Query) => Promise<Record<string, unknown>>;
+  /** A form nothing is saved from (the builder's editor view, D10): what its pickers say in
+   * place of the writes they leave out. */
+  sample?: { writesOff: string; join: (plural: string) => string };
+  /** Drawn around each field, with its data path (a layout's is its parent's) and the field's
+   * own editor to render inside. */
+  frame?: Snippet<[Field, string, Snippet]>;
+  /** Each field's key in its list; without it, its index. One that follows a field as it moves
+   * keeps its editor's state with it (the builder's editor view). */
+  key?: (f: Field, i: number) => unknown;
 };
 export type FieldState = { readOnly: boolean; errors: string[]; access: { create: boolean; update: boolean } };
 export const FORM = Symbol("form");

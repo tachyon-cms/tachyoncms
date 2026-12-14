@@ -89,6 +89,11 @@
   function onFiles(files: File[], at: number): boolean {
     const images = files.filter((f) => f.type.startsWith("image/"));
     if (!images.length) return false;
+    // A sample form (the builder's editor view) stores nothing, so nothing is uploaded.
+    if (form.sample) {
+      said = form.sample.writesOff;
+      return true;
+    }
     const slug = Object.keys((field.upload as { collections?: Record<string, unknown> } | undefined)?.collections ?? {})[0];
     const schema = slug ? schemaOf(slug, form.schemas) : undefined;
     const into = schema ? labelOf(schema).plural : "";

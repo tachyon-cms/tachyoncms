@@ -260,7 +260,14 @@
           />
         {/if}
         <!-- A filter picks what exists; making one belongs to the edit screen. -->
-        {#if !compact && !full && target !== "users" && can(target, "create")}
+        {#if !compact && !full && target !== "users" && form.sample}
+          <!-- Nothing is made from a sample form: the button says why it's off, whoever may
+               create there, since the writer may. -->
+          <p class="off">
+            <button type="button" disabled aria-describedby="{a.id}-off"><Icon name="plus" />{t("relationship.addNew", { label: names(target).singular })}</button>
+            <span id="{a.id}-off">{form.sample.writesOff}</span>
+          </p>
+        {:else if !compact && !full && target !== "users" && can(target, "create")}
           <a class="add" href={docHref(target, "new")} target="_blank" rel="noopener noreferrer"
             ><Icon name="plus" />{t("relationship.addNew", { label: names(target).singular })}<span class="vh">{t("fields.newTab")}</span></a
           >

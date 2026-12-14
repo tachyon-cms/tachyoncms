@@ -50,7 +50,12 @@
   }
 </script>
 
-{#if form.mode !== "create"}
+{#if form.sample}
+  <!-- A sample form has no document for anything to link to yet. -->
+  <Field {field} {errors} readOnly {compact} layout="fieldset">
+    <p class="hint">{form.sample.join(names.plural)}</p>
+  </Field>
+{:else if form.mode !== "create"}
   <Field {field} {errors} readOnly {compact} layout="fieldset">
     {#if shown.docs.length}
       <table aria-label={fieldLabel(field)}>
