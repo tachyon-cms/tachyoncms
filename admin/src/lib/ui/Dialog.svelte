@@ -55,5 +55,7 @@
   h2 {
     margin: 0 0 0.75rem;
     font-size: 1.25rem;
+    /* A title naming a one-word, very long label breaks rather than scrolling the dialog. */
+    overflow-wrap: anywhere;
   }
 </style>

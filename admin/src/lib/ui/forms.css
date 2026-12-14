@@ -37,6 +37,8 @@ button,
   color: var(--c-text);
   font: inherit;
   cursor: pointer;
+  /* A label naming a one-word, very long field breaks rather than widening what holds it. */
+  overflow-wrap: anywhere;
 }
 
 button.primary {
