@@ -6,7 +6,7 @@
 mod common;
 
 use axum::Router;
-use common::{Res, admin_app, app_as, assert_problem, send};
+use common::{Res, add_user, admin_app, assert_problem, send, signed_in, with_key};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -34,19 +34,29 @@ fn links_to(id: &str) -> Value {
 }
 
 /// The fields of a post or of the `site` global, linking to `secrets` (which only an admin
-/// may read) and to `open` (which anyone may), in a relationship and in rich text.
+/// may read) and to `open` (which anyone may), in a relationship and in rich text; to
+/// secrets in an array row, in a block and through `filterOptions`; to `tagged` and to
+/// `owned`.
 fn fields() -> Value {
+    let secret = json!({"name": "secret", "type": "relationship", "relationTo": "secrets"});
     json!([
         {"name": "title", "type": "text"},
-        {"name": "secret", "type": "relationship", "relationTo": "secrets"},
+        secret,
         {"name": "open", "type": "relationship", "relationTo": "open"},
-        {"name": "body", "type": "richText", "relationTo": ["secrets", "open"]}
+        {"name": "body", "type": "richText", "relationTo": ["secrets", "open"]},
+        {"name": "rows", "type": "array", "fields": [secret]},
+        {"name": "layout", "type": "blocks", "blocks": [{"slug": "aside", "fields": [secret]}]},
+        {"name": "picky", "type": "relationship", "relationTo": "secrets",
+         "filterOptions": {"name": {"equals": "S"}}},
+        {"name": "t", "type": "relationship", "relationTo": "tagged"},
+        {"name": "own", "type": "relationship", "relationTo": "owned"}
     ])
 }
 
 struct Site {
     admin: Router,
     editor: Router,
+    editor_id: String,
     /// A published secret the editor can't read; `secrets` has drafts.
     secret: String,
 }
@@ -59,6 +69,12 @@ async fn site(pool: &PgPool) -> Site {
                "fields": [{"name": "name", "type": "text"}]}),
         json!({"slug": "open", "versions": {"drafts": true},
                "fields": [{"name": "name", "type": "text"}]}),
+        json!({"slug": "tagged", "versions": {"drafts": true},
+               "access": {"read": {"name": {"equals": "visible"}}},
+               "fields": [{"name": "name", "type": "text"}]}),
+        json!({"slug": "owned", "versions": {"drafts": true},
+               "access": {"readDrafts": {"owner": "$user.id"}},
+               "fields": [{"name": "owner", "type": "relationship", "relationTo": "users"}]}),
         json!({"slug": "posts", "versions": {"drafts": true}, "fields": fields()}),
         json!({"slug": "site", "kind": "global", "versions": {"drafts": true},
                "fields": fields()}),
@@ -73,10 +89,16 @@ async fn site(pool: &PgPool) -> Site {
         None,
     )
     .await;
-    let editor = app_as(pool, "editor@example.com", "editor").await;
+    let editor_id = add_user(pool, "editor@example.com", "editor").await;
+    let editor = signed_in(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        "editor@example.com",
+    )
+    .await;
     Site {
         admin,
         editor,
+        editor_id: editor_id.to_string(),
         secret,
     }
 }
@@ -140,9 +162,15 @@ async fn a_hidden_link_publishes_as_its_twin_without_one(pool: PgPool) {
         );
         read.as_object_mut().unwrap().remove("status");
         assert_eq!(answer, read);
-        answers.push((res.status, answer.get("code").cloned()));
+        answers.push((res.status, answer));
     }
-    assert_eq!(answers[0], answers[1]);
+    // The same answer in full, but for the link itself, which the editor's read shows.
+    let without = answers[1].1.clone();
+    let with = answers[0].1.as_object_mut().unwrap();
+    assert_eq!(with.remove("secret"), Some(json!(s.secret)));
+    assert!(with.remove("body").is_some());
+    assert_eq!(Value::Object(with.clone()), without);
+    assert_eq!(answers[0].0, answers[1].0);
     assert_eq!(answers[0].0, 200);
 }
 
@@ -156,21 +184,8 @@ async fn a_hidden_link_to_nothing_live_is_refused_as_a_missing_one(pool: PgPool)
     let missing = uuid::Uuid::now_v7().to_string();
     let mut answers = vec![];
     for id in [unpublished, missing] {
-        let post = id_of(&ok(&s.admin, "POST", "/api/posts", Some(json!({"title": "T"}))).await);
-        // Stored as an admin's save would store it, the missing one included.
-        sqlx::query("UPDATE documents SET draft = draft || jsonb_build_object('secret', $1::text) WHERE id = $2")
-            .bind(&id)
-            .bind(post.parse::<uuid::Uuid>().unwrap())
-            .execute(&pool)
-            .await
-            .unwrap();
-        let res = call(
-            &s.editor,
-            "POST",
-            &format!("/api/posts/{post}/publish"),
-            None,
-        )
-        .await;
+        let post = stored_with_secret(&s, &pool, &id).await;
+        let res = publish(&s.editor, &post).await;
         assert_problem(&res, 422);
         answers.push((res.json["code"].clone(), res.json["errors"].clone()));
     }
@@ -253,4 +268,159 @@ async fn a_batch_publishes_a_draft_holding_a_link_they_cant_read(pool: PgPool) {
     assert_eq!(res.status, 200, "{}", res.json);
     let live = ok(&s.admin, "GET", &format!("/api/posts/{hidden}"), None).await;
     assert_eq!(linked(&live["secret"]), json!(s.secret), "{live}");
+}
+
+async fn publish(app: &Router, id: &str) -> Res {
+    call(app, "POST", &format!("/api/posts/{id}/publish"), None).await
+}
+
+/// A new post's draft, stored with `secret` set to `id` as an admin's save could have
+/// stored it before the target was trashed, or never existed.
+async fn stored_with_secret(s: &Site, pool: &PgPool, id: &str) -> String {
+    let post = id_of(&ok(&s.admin, "POST", "/api/posts", Some(json!({"title": "T"}))).await);
+    sqlx::query(
+        "UPDATE documents SET draft = draft || jsonb_build_object('secret', $1::text)
+         WHERE id = $2",
+    )
+    .bind(id)
+    .bind(post.parse::<uuid::Uuid>().unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    post
+}
+
+/// A key is no more permissive than its owner: the links it can read are its owner's,
+/// whatever its scopes (Ruling T1-2). A target whose draft the editor may read but whose
+/// published copy they can't is refused alike, by session and by a publish key.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_publish_key_judges_links_as_its_owner_does(pool: PgPool) {
+    let s = site(&pool).await;
+    let t = id_of(
+        &ok(
+            &s.admin,
+            "POST",
+            "/api/tagged",
+            Some(json!({"name": "hidden"})),
+        )
+        .await,
+    );
+    ok(&s.admin, "POST", &format!("/api/tagged/{t}/publish"), None).await;
+    let body = json!({"name": "visible"});
+    ok(&s.admin, "PATCH", &format!("/api/tagged/{t}"), Some(body)).await;
+    let made = ok(
+        &s.editor,
+        "POST",
+        "/api/auth/keys",
+        Some(json!({"name": "k", "scopes": ["posts:publish"]})),
+    )
+    .await;
+    let key = with_key(
+        tachyon_api::router(pool.clone()).await.unwrap(),
+        made["key"].as_str().unwrap(),
+    );
+    let mut answers = vec![];
+    for app in [&s.editor, &key] {
+        let post = id_of(&ok(&s.admin, "POST", "/api/posts", Some(json!({"t": t}))).await);
+        let res = publish(app, &post).await;
+        let errors = res.json["errors"].clone();
+        answers.push((res.status, res.json["code"].clone(), errors));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0].0, 422);
+    assert_eq!(answers[0].2[0]["path"], "t", "{:?}", answers[0]);
+}
+
+/// A kept hidden link isn't judged by its field's `filterOptions` on publish, as a save
+/// doesn't judge it: whether it matches would tell the publisher something about a
+/// document they can't read. Whoever can read it is still held to them.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_link_skips_filter_options(pool: PgPool) {
+    let s = site(&pool).await;
+    let body = json!({"picky": s.secret});
+    let post = id_of(&ok(&s.admin, "POST", "/api/posts", Some(body)).await);
+    // Live, and no longer matched.
+    let secret = format!("/api/secrets/{}", s.secret);
+    ok(&s.admin, "PATCH", &secret, Some(json!({"name": "R"}))).await;
+    ok(&s.admin, "POST", &format!("{secret}/publish"), None).await;
+    let res = publish(&s.editor, &post).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let res = publish(&s.admin, &post).await;
+    assert_problem(&res, 422);
+    assert_eq!(res.json["errors"][0]["path"], "picky", "{}", res.json);
+}
+
+/// Hidden links in an array row and in a block publish as they do at the top level.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn hidden_links_in_rows_and_blocks_publish(pool: PgPool) {
+    let s = site(&pool).await;
+    let body = json!({"rows": [{"secret": s.secret}],
+                      "layout": [{"blockType": "aside", "secret": s.secret}]});
+    let post = id_of(&ok(&s.admin, "POST", "/api/posts", Some(body)).await);
+    let res = publish(&s.editor, &post).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    let live = ok(&s.admin, "GET", &format!("/api/posts/{post}"), None).await;
+    assert_eq!(
+        linked(&live["rows"][0]["secret"]),
+        json!(s.secret),
+        "{live}"
+    );
+    assert_eq!(
+        linked(&live["layout"][0]["secret"]),
+        json!(s.secret),
+        "{live}"
+    );
+}
+
+/// A hidden target that's live but in the trash is refused as a missing one is.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_hidden_link_to_the_trash_is_refused_as_a_missing_one(pool: PgPool) {
+    let s = site(&pool).await;
+    let trashed = id_of(&ok(&s.admin, "POST", "/api/secrets", Some(json!({"name": "S"}))).await);
+    let one = format!("/api/secrets/{trashed}");
+    ok(&s.admin, "POST", &format!("{one}/publish"), None).await;
+    let in_trash = stored_with_secret(&s, &pool, &trashed).await;
+    let res = call(&s.admin, "DELETE", &one, None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    let missing = stored_with_secret(&s, &pool, &uuid::Uuid::now_v7().to_string()).await;
+    let mut answers = vec![];
+    for post in [in_trash, missing] {
+        let res = publish(&s.editor, &post).await;
+        assert_problem(&res, 422);
+        answers.push((res.json["code"].clone(), res.json["errors"].clone()));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0].1[0]["path"], "secret", "{:?}", answers[0]);
+}
+
+/// On a target whose drafts each reader reads only their own: the editor's own
+/// unpublished draft is theirs to check, and someone else's isn't live, so both are
+/// refused alike; someone else's, once published, goes live.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_own_only_draft_rule_on_the_target(pool: PgPool) {
+    let s = site(&pool).await;
+    let body = json!({"owner": s.editor_id});
+    let mine = id_of(&ok(&s.editor, "POST", "/api/owned", Some(body)).await);
+    let theirs = id_of(&ok(&s.admin, "POST", "/api/owned", Some(json!({}))).await);
+    let mut answers = vec![];
+    for target in [&mine, &theirs] {
+        let body = json!({"own": target});
+        let post = id_of(&ok(&s.admin, "POST", "/api/posts", Some(body)).await);
+        let res = publish(&s.editor, &post).await;
+        assert_problem(&res, 422);
+        answers.push((res.json["code"].clone(), res.json["errors"].clone()));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0].1[0]["path"], "own", "{:?}", answers[0]);
+    ok(
+        &s.admin,
+        "POST",
+        &format!("/api/owned/{theirs}/publish"),
+        None,
+    )
+    .await;
+    let body = json!({"own": theirs});
+    let post = id_of(&ok(&s.admin, "POST", "/api/posts", Some(body)).await);
+    let res = publish(&s.editor, &post).await;
+    assert_eq!(res.status, 200, "{}", res.json);
 }

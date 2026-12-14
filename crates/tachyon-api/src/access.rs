@@ -1026,14 +1026,31 @@ impl Access {
         })
     }
 
-    /// `linked`, drafts and all, whatever this request works on: every document a save of
-    /// a draft could link to, so one outside it is one the caller couldn't have added.
+    /// `linked`, drafts and all, whatever this request works on, with the owner's rights
+    /// as `publishable` has them: a key's scopes don't narrow it, so a key is never more
+    /// permissive than its owner (Ruling T1-2). Every document the owner's save of a draft
+    /// could link to, so one outside it is one they couldn't have added.
     pub(crate) fn linked_as_draft(&self) -> HashMap<Uuid, Readable> {
         self.schemas
             .all()
             .iter()
             .filter(|c| c.schema.kind == CollectionKind::Collection)
-            .filter_map(|c| Some((c.id, self.linked_in(c, !self.is_share())?)))
+            .filter_map(|c| {
+                let read = match self.allows_in(Action::Read, c, false) {
+                    Compiled::Deny => return None,
+                    Compiled::Allow => None,
+                    Compiled::Filter(f) => Some(f),
+                };
+                let published = Readable::published(read.clone());
+                let linked = match self.draft_readable_in(c, read, false) {
+                    Some(draft) if draft.copy == DocCopy::Draft => Readable {
+                        otherwise: Some(Box::new(published)),
+                        ..draft
+                    },
+                    _ => published,
+                };
+                Some((c.id, linked))
+            })
             .collect()
     }
 

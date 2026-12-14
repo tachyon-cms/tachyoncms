@@ -582,7 +582,15 @@ pub(crate) async fn published_links(
 /// it, so the caller didn't, and refusing it would tell them it's there. One they can read
 /// is checked as ever. One to a document with no published copy is refused as a missing
 /// link, as a save refuses one to a document that's gone: what's live links only to what's
-/// live, whoever publishes.
+/// live, whoever publishes. Nor are kept links judged by `filterOptions`, as on a save.
+///
+/// That refusal tells the publisher one thing about a document they can't read: whether
+/// it's live. It's accepted. Keeping such a link whatever its target would put links to
+/// unpublished drafts in published copies, showing anyone their IDs, and with a UUIDv7
+/// the time each was made. The publisher already sees the ID in their own read of the
+/// draft, and can't test IDs of their choosing, since a link they add is checked in full.
+/// For a scheduled publish, "already there" is "in the draft when it was scheduled": the
+/// job publishes that snapshot.
 async fn unseen_links(
     conn: &mut PgConnection,
     state: &AppState,
