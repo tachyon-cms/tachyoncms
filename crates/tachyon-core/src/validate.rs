@@ -7,8 +7,8 @@ use time::macros::format_description;
 use uuid::Uuid;
 
 use crate::schema::{
-    BLOCK_ROW_KEYS, BlockSource, Field, FieldKind, Link, RelationTo, SelectOption, data_fields,
-    upload_node_key,
+    BLOCK_ROW_KEYS, BlockSource, Condition, ConditionTest, Field, FieldKind, Link, RelationTo,
+    SelectOption, data_fields, upload_node_key,
 };
 
 /// How many unknown fields one object lists by name before the rest are counted, so a body
@@ -43,6 +43,14 @@ pub struct Errors<'v> {
     /// Whether the value at a path came from the stored document unchanged, rather than
     /// from the write: its links aren't judged against the field's targets again.
     carried: &'v (dyn Fn(&str) -> bool + Sync),
+    /// The document validated, which each `admin.condition` reads (D13). Without one,
+    /// every field shows.
+    doc: Option<&'v Map<String, Value>>,
+    /// The lists around what's being checked, outermost first: each one's data path as
+    /// conditions name it, without row indices (`items.subs`), and its row's (`items.0.subs.1`).
+    lists: Vec<(String, String)>,
+    /// Whether what's being checked is inside a field whose condition fails.
+    concealed: bool,
     shown: Vec<FieldError>,
     hidden: bool,
     found: usize,
@@ -63,6 +71,9 @@ impl<'v> Errors<'v> {
         Self {
             visible,
             carried: &sent,
+            doc: None,
+            lists: Vec::new(),
+            concealed: false,
             shown: Vec::new(),
             hidden: false,
             found: 0,
@@ -80,14 +91,64 @@ impl<'v> Errors<'v> {
         Self { carried, ..self }
     }
 
+    /// These, for `doc`, whose fields show only where their conditions hold: `required`
+    /// isn't asked of one hidden, as it can't be filled in.
+    pub(crate) fn reading(self, doc: &'v Map<String, Value>) -> Self {
+        Self {
+            doc: Some(doc),
+            ..self
+        }
+    }
+
     /// Whether the value at `path` is the stored one, carried over unchanged.
     pub(crate) fn carried(&self, path: &str) -> bool {
         (self.carried)(path)
     }
 
-    /// None yet, seen as these are.
+    /// None yet, seen as these are, at the same place in the document.
     pub(crate) fn fresh(&self) -> Errors<'v> {
-        Errors::new(self.visible).carrying(self.carried)
+        Errors {
+            doc: self.doc,
+            lists: self.lists.clone(),
+            concealed: self.concealed,
+            ..Errors::new(self.visible).carrying(self.carried)
+        }
+    }
+
+    /// `check` run inside the row at `row` of the list at the data path `path`.
+    pub(crate) fn in_row(&mut self, path: &str, row: String, check: impl FnOnce(&mut Self)) {
+        // As conditions name it: the innermost list holding it gives what its row stands for.
+        let name = match self.lists.iter().rfind(|(_, r)| {
+            path.strip_prefix(r.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+        }) {
+            Some((n, r)) => format!("{n}{}", &path[r.len()..]),
+            None => path.to_owned(),
+        };
+        self.lists.push((name, row));
+        check(self);
+        self.lists.pop();
+    }
+
+    /// Whether `f` shows, as the admin's resolver decides (D13, `conditions.ts`): its own
+    /// condition and those of the layouts it was in hold, and so did every field around it.
+    /// The innermost list whose name prefixes a target is the one meant, read from its row;
+    /// otherwise the target is read from the document's top.
+    fn shows(&self, f: &Field) -> bool {
+        let Some(doc) = self.doc else { return true };
+        !self.concealed
+            && f.admin.condition.iter().chain(&f.conditions).all(|c| {
+                let target = &c.field;
+                let path = match self.lists.iter().rfind(|(n, _)| {
+                    target
+                        .strip_prefix(n.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+                }) {
+                    Some((n, row)) => format!("{row}{}", &target[n.len()..]),
+                    None => target.clone(),
+                };
+                holds(c, value_at(doc, &path))
+            })
     }
 
     pub fn push(&mut self, e: FieldError) {
@@ -171,6 +232,46 @@ impl Extend<FieldError> for Errors<'_> {
         for e in iter {
             self.push(e);
         }
+    }
+}
+
+/// Whether `condition` holds of `v`, its target's value. Absent (missing, `null`, an empty
+/// list, or rich text with nothing typed, as `required` sees those) equals only `null`.
+fn holds(condition: &Condition, v: Option<&Value>) -> bool {
+    let absent = match v {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(text @ Value::Object(o)) => {
+            o.get("type").and_then(Value::as_str) == Some("doc") && crate::richtext::is_empty(text)
+        }
+        Some(_) => false,
+    };
+    let same = |x: &Value| match (x, v) {
+        (Value::Null, _) => absent,
+        (x, Some(v)) => !absent && same_json(x, v),
+        (_, None) => false,
+    };
+    match &condition.test {
+        ConditionTest::Equals(x) => same(x),
+        ConditionTest::NotEquals(x) => !same(x),
+        ConditionTest::In(xs) => xs.iter().any(same),
+        ConditionTest::Exists(exists) => !absent == *exists,
+    }
+}
+
+/// Whether `a` and `b` are the same JSON as the admin reads it: `1.0` is `1`.
+fn same_json(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_json(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| same_json(v, w)))
+        }
+        _ => a == b,
     }
 }
 
@@ -323,7 +424,7 @@ fn check_document(
             Spare::Equal(kept) => equal(kept) || !sees(path),
         }
     };
-    let mut errors = Errors::new(&sees).carrying(&carried);
+    let mut errors = Errors::new(&sees).carrying(&carried).reading(&doc);
     check_object(fields, &doc, &[], "", &mut errors, None, mode);
     // Postgres jsonb can't store U+0000, so catch it here as a field error instead of a 500,
     // unless the field's own rules already named it.
@@ -1110,7 +1211,6 @@ pub(crate) fn check_object(
     mut within: Option<&mut crate::richtext::Budget>,
     mode: Mode,
 ) {
-    let required = |f: &Field| f.required && mode == Mode::Full;
     let mut unknown = obj
         .keys()
         .filter(|key| !fields.iter().any(|f| &f.name == *key) && !own.contains(&key.as_str()));
@@ -1144,25 +1244,31 @@ pub(crate) fn check_object(
             }
             continue;
         }
+        // A field a condition hides can't be filled in, so it isn't required; what it holds
+        // is still checked.
+        let shows = errors.shows(f);
+        let required = f.required && mode == Mode::Full && shows;
+        let concealed = std::mem::replace(&mut errors.concealed, !shows);
         match obj.get(&f.name) {
-            None | Some(Value::Null) if required(f) => errors.push(error(path, "is required")),
+            None | Some(Value::Null) if required => errors.push(error(path, "is required")),
             None | Some(Value::Null) => {}
             // Only a well-formed document can be told it's empty.
-            Some(text) if required(f) && matches!(f.kind, FieldKind::RichText { .. }) => {
+            Some(text) if required && matches!(f.kind, FieldKind::RichText { .. }) => {
                 let before = errors.found();
                 check_value(f, text, &path, errors, within.as_deref_mut(), mode);
                 if errors.found() == before && crate::richtext::is_empty(text) {
                     errors.push(error(path, "is required"))
                 }
             }
-            Some(Value::String(s)) if required(f) && s.trim().is_empty() => {
+            Some(Value::String(s)) if required && s.trim().is_empty() => {
                 errors.push(error(path, "is required"))
             }
-            Some(Value::Array(items)) if required(f) && items.is_empty() && is_list(&f.kind) => {
+            Some(Value::Array(items)) if required && items.is_empty() && is_list(&f.kind) => {
                 errors.push(error(path, "is required"))
             }
             Some(v) => check_value(f, v, &path, errors, within.as_deref_mut(), mode),
         }
+        errors.concealed = concealed;
     }
 }
 
@@ -1260,15 +1366,17 @@ pub(crate) fn check_value(
                 }
                 let row_path = format!("{path}.{i}");
                 match row {
-                    Value::Object(obj) => check_object(
-                        fields,
-                        obj,
-                        &[],
-                        &row_path,
-                        errors,
-                        within.as_deref_mut(),
-                        mode,
-                    ),
+                    Value::Object(obj) => errors.in_row(path, row_path.clone(), |errors| {
+                        check_object(
+                            fields,
+                            obj,
+                            &[],
+                            &row_path,
+                            errors,
+                            within.as_deref_mut(),
+                            mode,
+                        )
+                    }),
                     _ => errors.push(error(row_path, "expected an object")),
                 }
             }
@@ -1334,15 +1442,17 @@ pub(crate) fn check_value(
                         }
                     },
                 };
-                check_object(
-                    &block.fields,
-                    obj,
-                    BLOCK_ROW_KEYS,
-                    &row_path,
-                    errors,
-                    within.as_deref_mut(),
-                    mode,
-                );
+                errors.in_row(path, row_path.clone(), |errors| {
+                    check_object(
+                        &block.fields,
+                        obj,
+                        BLOCK_ROW_KEYS,
+                        &row_path,
+                        errors,
+                        within.as_deref_mut(),
+                        mode,
+                    )
+                });
             }
         }
         // Converted by the API before field rules see it, never here (W1-R26).
@@ -2126,6 +2236,50 @@ mod tests {
             vec![
                 e("title", "must be at most 3 characters"),
                 e("layout.0.blockType", "is required")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_field_a_condition_hides_is_not_required_but_still_checked() {
+        let on = json!({"field": "seo.enabled", "equals": true});
+        let f = fields(json!([
+            {"name": "seo", "type": "group", "fields": [{"name": "enabled", "type": "checkbox"}]},
+            {"name": "description", "type": "text", "required": true, "maxLength": 3,
+             "admin": {"condition": on}},
+            // What's inside a hidden layout or group is hidden too, as the admin draws it.
+            {"type": "collapsible", "label": "More", "admin": {"condition": on}, "fields": [
+                {"name": "summary", "type": "text", "required": true}
+            ]},
+            {"type": "tabs", "admin": {"condition": on}, "tabs": [
+                {"name": "extra", "label": "Extra", "fields": [
+                    {"name": "note", "type": "text", "required": true}
+                ]}
+            ]},
+            {"name": "meta", "type": "group", "admin": {"condition": on}, "fields": [
+                {"name": "rows", "type": "array", "fields": [
+                    {"name": "x", "type": "text", "required": true}
+                ]}
+            ]}
+        ]));
+        let off = json!({"seo": {"enabled": false}, "extra": {}, "meta": {"rows": [{}]}});
+        ok(&f, off.clone());
+        let mut long = off.clone();
+        long["description"] = json!("abcd");
+        assert_eq!(
+            errs(&f, long),
+            vec![e("description", "must be at most 3 characters")]
+        );
+        assert_eq!(
+            errs(
+                &f,
+                json!({"seo": {"enabled": true}, "extra": {}, "meta": {"rows": [{}]}})
+            ),
+            vec![
+                e("description", "is required"),
+                e("summary", "is required"),
+                e("extra.note", "is required"),
+                e("meta.rows.0.x", "is required"),
             ]
         );
     }
