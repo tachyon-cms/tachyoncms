@@ -4,6 +4,7 @@ use axum::Router;
 use common::{assert_problem, send};
 use serde_json::json;
 use sqlx::PgPool;
+use time::format_description::well_known::Rfc3339;
 
 async fn app(pool: PgPool) -> Router {
     let app = common::admin_app(pool).await;
@@ -503,7 +504,7 @@ async fn bad_cross_paths_are_400s(pool: PgPool) {
 
 /// `posts` with drafts: `ant` a draft, `bee` published, `cat` scheduled. `tags` without.
 async fn states(pool: PgPool) -> Router {
-    let app = common::admin_app(pool.clone()).await;
+    let app = common::admin_app(pool).await;
     for schema in [
         json!({"slug": "posts", "versions": {"drafts": true},
                "fields": [{"name": "title", "type": "text"}]}),
@@ -523,18 +524,18 @@ async fn states(pool: PgPool) -> Router {
         let res = send(&app, "POST", "/api/posts", Some(&body)).await;
         assert_eq!(res.status, 201, "{}", res.json);
         let id = res.json["id"].as_str().unwrap().to_owned();
-        if title != "ant" {
-            let res = send(&app, "POST", &format!("/api/posts/{id}/publish"), None).await;
-            assert_eq!(res.status, 200, "{}", res.json);
-        }
-        // Nothing in the API leaves a document scheduled yet; the column allows it.
-        if title == "cat" {
-            sqlx::query("UPDATE documents SET status = 'scheduled' WHERE id = $1::uuid")
-                .bind(&id)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
+        let res = match title {
+            "ant" => continue,
+            "bee" => send(&app, "POST", &format!("/api/posts/{id}/publish"), None).await,
+            _ => {
+                let tomorrow = time::OffsetDateTime::now_utc() + time::Duration::days(1);
+                let at = tomorrow.format(&Rfc3339).unwrap();
+                let body = json!({ "publishAt": at }).to_string();
+                let uri = format!("/api/posts/{id}/schedule");
+                send(&app, "PUT", &uri, Some(&body)).await
+            }
+        };
+        assert_eq!(res.status, 200, "{}", res.json);
     }
     app
 }
@@ -698,8 +699,8 @@ async fn a_legacy_status_field_still_filters_as_itself(pool: PgPool) {
     assert_eq!(titles(&json), ["p"]);
 }
 
-/// Without `draft=true` only published copies are read, so `draft` finds what has none
-/// yet only by its state: nothing, since a draft-only document has no published copy.
+/// Without `draft=true` only published copies are read, so `draft` and `scheduled` find
+/// nothing: a document that isn't live yet has no published copy.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn status_reads_the_state_in_published_copies_too(pool: PgPool) {
     let app = states(pool).await;
@@ -713,7 +714,7 @@ async fn status_reads_the_state_in_published_copies_too(pool: PgPool) {
         None,
     )
     .await;
-    assert_eq!(titles(&res.json), ["bee", "cat"]);
+    assert_eq!(titles(&res.json), ["bee"]);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -732,5 +733,6 @@ async fn status_filters_the_trash_too(pool: PgPool) {
     )
     .await;
     assert_eq!(res.status, 200, "{}", res.json);
-    assert_eq!(titles(&res.json), ["ant"]);
+    // The trash cancels what was scheduled, so `cat`, trashed last, is a draft there too.
+    assert_eq!(titles(&res.json), ["cat", "ant"]);
 }

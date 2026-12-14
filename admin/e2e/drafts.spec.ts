@@ -174,14 +174,15 @@ test.describe("drafts", { tag: "@cross" }, () => {
     await signIn(page, "editor");
     await page.goto(doc.href);
     await expect(box(page).getByText("Couldn't check the schedule; reload to see it.")).toBeVisible();
-    await expect(statusLine(page)).toHaveText("Status: Draft");
+    // The status comes from the document, so the pending publish still shows.
+    await expect(statusLine(page)).toHaveText("Status: Scheduled");
     // Still unreadable: nothing is published blind.
-    await button(page, "Publish").click();
+    await button(page, "Publish now").click();
     await expect(box(page).getByRole("alert")).toBeVisible();
-    expect((await stored(admin, doc.id)).status).toBe("draft");
+    expect((await stored(admin, doc.id)).status).toBe("scheduled");
     // Readable again: Publish finds the pending publish and drops it.
     await page.unroute(path);
-    await button(page, "Publish").click();
+    await button(page, "Publish now").click();
     await expect(statusLine(page)).toHaveText("Status: Published");
     await expect(box(page).getByText("Couldn't check the schedule; reload to see it.")).toHaveCount(0);
     await expect(button(page, "Cancel the schedule")).toHaveCount(0);

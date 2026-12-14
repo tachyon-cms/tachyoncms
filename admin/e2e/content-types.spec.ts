@@ -9,6 +9,8 @@ const typeRow = (page: Page, name: string) => types(page).getByRole("row").filte
 
 test.describe("content types", { tag: "@cross" }, () => {
   test("an Admin reaches Content types from the sidebar and Edit fields", async ({ page }) => {
+    // The shared install's list grows with every builder test, and Firefox's axe pass over it is slow.
+    test.setTimeout(90_000);
     await signIn(page, "admin");
     await sidebar(page).getByRole("link", { name: "Content types" }).click();
     await expect(page).toHaveURL(/\/admin\/content-types\/$/);

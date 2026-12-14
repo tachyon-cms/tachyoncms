@@ -430,3 +430,44 @@ fn an_existing_index_name_never_changes() {
         "documents_ix_c2755110f55638e9"
     );
 }
+
+/// `_status` asks for the pending publishes once per query, hashed, from their own index,
+/// not once per row: it reads as many jobs as are scheduled, however big the collection.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn status_reads_pending_publishes_once_from_their_index(pool: PgPool) {
+    let schema: CollectionSchema = serde_json::from_value(json!({
+        "slug": "posts", "versions": {"drafts": true},
+        "fields": [{"name": "title", "type": "text"}]
+    }))
+    .unwrap();
+    let c = collections::create(&pool, &schema).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    for state in ["draft", "scheduled"] {
+        let q = format!("where[_status][equals]={state}");
+        let f = parse_filter(schema.data(), &parse_query(&q).unwrap()["where"]).unwrap();
+        let q = ListQuery {
+            filter: Some(&f),
+            sort: None,
+            limit: 10,
+            offset: 0,
+            after: None,
+            count: false,
+            read: &Readable {
+                filter: None,
+                copy: DocCopy::Draft,
+                owner: None,
+                otherwise: None,
+            },
+        };
+        let lines = query::explain_list(&mut conn, c.id, &q).await.unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("hashed SubPlan"))
+                && lines.iter().any(|l| l.contains("jobs_pending_publish")),
+            "{state}: {lines:#?}"
+        );
+    }
+}

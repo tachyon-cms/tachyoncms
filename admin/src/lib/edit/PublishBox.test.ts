@@ -203,6 +203,13 @@ test("a scheduled republish keeps Unpublish and says what's live", () => {
   render(PublishBox, { props: drafted("scheduled", true, { schedule: { publishAt: at, unpublishAt: null }, live: "changed" }) });
   expect(shown()).toEqual(["Save draft", "Edit publish time", "Cancel the schedule", "Unpublish", "Publish now"]);
   expect(statusP()?.textContent?.replace(/\s+/g, " ").trim()).toBe("Status: Published, with unpublished changes");
+  expect(screen.getByText(/^Scheduled for /)).toBeTruthy();
+});
+
+test("a live post with an update scheduled reads Published beside its time, not Scheduled", () => {
+  render(PublishBox, { props: drafted("scheduled", true, { schedule: { publishAt: at, unpublishAt: null }, live: "published" }) });
+  expect(statusP()?.textContent?.replace(/\s+/g, " ").trim()).toBe("Status: Published");
+  expect(screen.getByText(/^Scheduled for /)).toBeTruthy();
 });
 
 test("a schedule that couldn't be read says so", () => {
