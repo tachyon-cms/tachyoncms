@@ -1298,6 +1298,8 @@ fn compact_fields(fields: &mut Value) {
         let Value::Object(f) = field else { continue };
         f.retain(|key, v| match key.as_str() {
             "default" | "options" => !v.is_null(),
+            // Off overrides the collection's own setting, so it isn't a default.
+            "displayPreview" => !v.is_null(),
             // A rich text field's: nothing to link to, no block types.
             "relationTo" | "blocks" => v.as_array().is_none_or(|a| !a.is_empty()),
             "name" => v.as_str().is_some_and(|n| !n.is_empty()),
@@ -5780,6 +5782,18 @@ mod tests {
         );
         assert_eq!(schema(compact.clone()), s);
         assert_eq!(s.reject_unknown_options(&compact), Ok(()));
+    }
+
+    #[test]
+    fn compact_json_keeps_a_preview_turned_off() {
+        // `false` overrides the upload collection's own `displayPreview`, so it isn't the
+        // default the compact form leaves out.
+        let s = schema(json!({"slug": "posts", "fields": [
+            {"name": "cover", "type": "upload", "relationTo": "media", "displayPreview": false}
+        ]}));
+        let compact = s.to_compact_json();
+        assert_eq!(compact["fields"][0]["displayPreview"], json!(false));
+        assert_eq!(schema(compact), s);
     }
 
     #[test]

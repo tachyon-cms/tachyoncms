@@ -59,8 +59,14 @@
         "type": "select",
         "label": "Size",
         "options": [
-          "Small",
-          "Large"
+          {
+            "label": "Small",
+            "value": "small"
+          },
+          {
+            "label": "Large",
+            "value": "large"
+          }
         ]
       },
       {
@@ -68,8 +74,14 @@
         "type": "radio",
         "label": "Colour",
         "options": [
-          "Red",
-          "Blue"
+          {
+            "label": "Red",
+            "value": "red"
+          },
+          {
+            "label": "Blue",
+            "value": "blue"
+          }
         ]
       },
       {

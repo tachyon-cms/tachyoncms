@@ -49,11 +49,11 @@ test("duplicate block drops id", () => {
     inner: [{ id: "b1", blockType: "callout", tone: "info" }],
     links: [{ url: "https://example.com" }],
   };
-  const copy = copyRow(row, nested, true);
+  const copy = copyRow(row, nested, true, session.schemas);
   expect(copy).toEqual({ blockType: "section", title: "Hi", inner: [{ blockType: "callout", tone: "info" }], links: [{ url: "https://example.com" }] });
   // A copy, not the same objects: editing one row never edits the other.
   expect(row.inner[0].id).toBe("b1");
-  expect(copyRow({ n: 1 }, [], false)).toEqual({ n: 1 });
+  expect(copyRow({ n: 1 }, [], false, session.schemas)).toEqual({ n: 1 });
 });
 
 test("new rows take defaults, not $user.id", () => {
@@ -63,6 +63,6 @@ test("new rows take defaults, not $user.id", () => {
     { name: "plain", type: "text", default: "$user.id" },
     { type: "row", fields: [{ name: "n", type: "number", default: 3 }] },
   ];
-  expect(newRow(fields)).toEqual({ label: "Read more", plain: "$user.id", n: 3 });
-  expect(newRow(fields, "cta")).toEqual({ blockType: "cta", label: "Read more", plain: "$user.id", n: 3 });
+  expect(newRow(fields, session.schemas)).toEqual({ label: "Read more", plain: "$user.id", n: 3 });
+  expect(newRow(fields, session.schemas, "cta")).toEqual({ blockType: "cta", label: "Read more", plain: "$user.id", n: 3 });
 });

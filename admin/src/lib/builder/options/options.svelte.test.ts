@@ -172,7 +172,8 @@ test.each(KINDS)("%s settings write exactly their keys", async (name, acts) => {
 });
 
 test("the settings fixture keeps every scalar kind", () => {
-  expect(fixture.map((f) => f.name)).toEqual(["title", ...Object.keys(START)]);
+  // The choice and link kinds after them are links.svelte.test.ts's.
+  expect(fixture.slice(0, Object.keys(START).length + 1).map((f) => f.name)).toEqual(["title", ...Object.keys(START)]);
 });
 
 test("mounting every section over each roundtrip field leaves the draft clean", async () => {
@@ -411,7 +412,7 @@ test("a stored default of No and a stored 100% width survive a change undone", a
   expect(draft.dirty).toBe(false);
 });
 
-test("rows and tabs have no Basics", async () => {
+test("rows have no Basics; tabs' Basics holds only their tabs", async () => {
   await open(
     posts([
       { name: "title", type: "text", label: "Title" },
@@ -422,7 +423,9 @@ test("rows and tabs have no Basics", async () => {
   for (const name of [/^Side by side \(row\), /, /^Tabs, /]) {
     await fireEvent.click(screen.getByRole("button", { name }));
     const row = within(screen.getByRole("button", { name }).closest("li") as HTMLElement);
-    expect(row.queryByRole("heading", { name: "Basics" })).toBeNull();
+    if (name.source.includes("row")) expect(row.queryByRole("heading", { name: "Basics" })).toBeNull();
+    else expect(row.getByRole("group", { name: "One" })).toBeTruthy();
+    expect(row.queryByLabelText("Help text")).toBeNull();
     expect(row.getByRole("heading", { name: "Display" })).toBeTruthy();
   }
 });
