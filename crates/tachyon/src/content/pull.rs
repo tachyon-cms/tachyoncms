@@ -194,6 +194,9 @@ impl<'a> Run<'a> {
         for (twin, read) in noted {
             let why = match read.and_then(|r| self.ids.get(&r)) {
                 Some(at) => format!("now written as {}; delete the old file", at.display()),
+                None if read.is_some_and(|r| self.hidden.contains(&r)) => {
+                    "its draft is hidden from this key; left as it is".into()
+                }
                 None => {
                     let stem = twin.file_stem().unwrap_or_default().to_string_lossy();
                     format!("also named {stem}; not written by pull, left as it is")
@@ -231,12 +234,14 @@ impl<'a> Run<'a> {
     /// Never removed.
     fn leftover_upload(&self, file: &Path, sidecar: Option<&Path>) {
         let wrote = fs::symlink_metadata(self.dir.join(file)).is_ok_and(|m| self.claims.has(&m));
-        if wrote || self.claims.taken(file) {
-            return;
-        }
         let id = sidecar
             .and_then(|s| files::read_text(self.dir, s).ok())
             .and_then(|src| json_id(&src));
+        // Taken for a skipped upload, it's still listed: nothing was said about it.
+        let skipped = id.is_some_and(|id| self.hidden.contains(&id));
+        if wrote || (self.claims.taken(file) && !skipped) {
+            return;
+        }
         self.left(file, id, id.is_some());
     }
 
@@ -427,16 +432,51 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             }
         };
         sweep(&args.dir.join(folder));
+        let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
+        // Where documents may share a filename, a download names its document (spec N1):
+        // the schema scopes filenames, or two listed documents share one, skipped or not.
+        let compound =
+            (r.schema.upload.as_ref()).is_some_and(|u| u.filename_compound_index.is_some());
+        let mut seen = HashSet::new();
+        let shared: HashSet<String> = (docs.iter())
+            .filter_map(|(d, _)| d.get("filename")?.as_str())
+            .filter(|n| !seen.insert(*n))
+            .map(str::to_owned)
+            .collect();
         // A draft list reads a document whose draft the key can't read as its published
-        // copy, and marks it: not the working copy, so not written.
+        // copy, and marks it: not the working copy, so not written. The names its file
+        // would have are taken first, so no other document is written over that file.
         let (docs, hidden): (Vec<_>, Vec<_>) = (docs.into_iter())
             .partition(|(d, _)| d.get("_draftHidden") != Some(&Value::Bool(true)));
-        let ids = hidden
-            .iter()
-            .filter_map(|(d, _)| as_id(d.get("id")?.as_str()?));
-        run.hidden.extend(ids);
-        run.skipped += hidden.len();
-        let why = match hidden.len() {
+        let mut skipped = 0;
+        for (d, _) in &hidden {
+            let Some(id) = d.get("id").and_then(Value::as_str).and_then(as_id) else {
+                run.fail(&format!("{slug}: the server sent a document without an id"));
+                continue;
+            };
+            if !run.hidden.insert(id) {
+                run.fail(&format!("{slug}: the server sent {id} twice"));
+                continue;
+            }
+            skipped += 1;
+            let folder = Path::new(folder);
+            let names = match d.get("filename").and_then(Value::as_str) {
+                Some(f) if r.schema.upload.is_some() => {
+                    let name = upload_name(f, id);
+                    vec![folder.join(&name), folder.join(format!("{name}.json"))]
+                }
+                _ => {
+                    let name = slug_field.and_then(|f| d.get(f)).and_then(Value::as_str);
+                    let at = |ext| folder.join(doc_name(name, id, ext));
+                    vec![at("json"), at("md")]
+                }
+            };
+            for rel in names {
+                run.claims.take(run.dir, &rel);
+            }
+        }
+        run.skipped += skipped;
+        let why = match skipped {
             0 => None,
             1 => Some("1 skipped; its draft is hidden from this key".to_owned()),
             n => Some(format!(
@@ -446,29 +486,18 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         if let Some(why) = why {
             eprintln!("! {}", shown(&format!("{slug}: {why}")));
         }
-        let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
         // `users` is JSON only (spec D10): push refuses it whatever its form.
         let markdown = args.markdown && slug != "users" && markdown::takes_markdown(&r.schema);
         if markdown {
             let wanted = markdown::wanted(&r.schema, docs.iter().map(|(d, _)| d));
             known.lookup(&client, &site, wanted).await?;
         }
-        // Where documents may share a filename, a download names its document (spec N1):
-        // the schema scopes filenames, or two listed documents share one.
-        let compound =
-            (r.schema.upload.as_ref()).is_some_and(|u| u.filename_compound_index.is_some());
-        let mut seen = HashSet::new();
-        let shared: HashSet<String> = (docs.iter())
-            .filter_map(|(d, _)| d.get("filename")?.as_str())
-            .filter(|n| !seen.insert(*n))
-            .map(str::to_owned)
-            .collect();
         for (draft, published) in docs {
             let Some(id) = draft.get("id").and_then(Value::as_str).and_then(as_id) else {
                 run.fail(&format!("{slug}: the server sent a document without an id"));
                 continue;
             };
-            if run.ids.contains_key(&id) || run.lost.contains(&id) {
+            if run.ids.contains_key(&id) || run.lost.contains(&id) || run.hidden.contains(&id) {
                 run.fail(&format!("{slug}: the server sent {id} twice"));
                 continue;
             }
