@@ -99,6 +99,9 @@ struct Run<'a> {
     claims: Claims,
     written: usize,
     failed: usize,
+    /// Documents listed by their published copy, their draft hidden from the key: not
+    /// written, since that copy isn't the working copy push would change (#523).
+    skipped: usize,
     /// Collections that couldn't be listed: not documents, so counted apart.
     collections_failed: usize,
     /// Where each document was written: an upload's file, not its sidecar.
@@ -110,6 +113,8 @@ struct Run<'a> {
     lost: HashSet<Uuid>,
     /// A twin couldn't be removed: exit 1, but no document failed.
     untidy: bool,
+    /// The documents skipped, whose files are left as they are.
+    hidden: HashSet<Uuid>,
 }
 
 impl<'a> Run<'a> {
@@ -119,11 +124,13 @@ impl<'a> Run<'a> {
             claims: Claims::default(),
             written: 0,
             failed: 0,
+            skipped: 0,
             collections_failed: 0,
             ids: HashMap::new(),
             noted: HashMap::new(),
             lost: HashSet::new(),
             untidy: false,
+            hidden: HashSet::new(),
         }
     }
 
@@ -187,6 +194,9 @@ impl<'a> Run<'a> {
         for (twin, read) in noted {
             let why = match read.and_then(|r| self.ids.get(&r)) {
                 Some(at) => format!("now written as {}; delete the old file", at.display()),
+                None if read.is_some_and(|r| self.hidden.contains(&r)) => {
+                    "its draft is hidden from this key; left as it is".into()
+                }
                 None => {
                     let stem = twin.file_stem().unwrap_or_default().to_string_lossy();
                     format!("also named {stem}; not written by pull, left as it is")
@@ -224,12 +234,14 @@ impl<'a> Run<'a> {
     /// Never removed.
     fn leftover_upload(&self, file: &Path, sidecar: Option<&Path>) {
         let wrote = fs::symlink_metadata(self.dir.join(file)).is_ok_and(|m| self.claims.has(&m));
-        if wrote || self.claims.taken(file) {
-            return;
-        }
         let id = sidecar
             .and_then(|s| files::read_text(self.dir, s).ok())
             .and_then(|src| json_id(&src));
+        // Taken for a skipped upload, it's still listed: nothing was said about it.
+        let skipped = id.is_some_and(|id| self.hidden.contains(&id));
+        if wrote || (self.claims.taken(file) && !skipped) {
+            return;
+        }
         self.left(file, id, id.is_some());
     }
 
@@ -252,6 +264,9 @@ impl<'a> Run<'a> {
             None if id.is_some_and(|id| self.lost.contains(&id)) => {
                 "its document failed to write this run; left as it is".into()
             }
+            None if id.is_some_and(|id| self.hidden.contains(&id)) => {
+                "its draft is hidden from this key; left as it is".into()
+            }
             // A file with no `id` names no document: a hand-written one, not a lost one.
             None if judged && id.is_some() => {
                 "not on the server (or not readable with this key)".into()
@@ -261,16 +276,21 @@ impl<'a> Run<'a> {
         eprintln!("? {}", shown(&format!("{}: {why}", rel.display())));
     }
 
-    /// The last line: documents pulled, written and failed, then collections that failed.
+    /// The last line: documents pulled, written, failed and skipped, then collections that
+    /// failed.
     fn summary(&self) -> String {
+        let skipped = match self.skipped {
+            0 => String::new(),
+            n => format!(", {n} skipped"),
+        };
         let collections = match self.collections_failed {
             0 => String::new(),
             1 => ", 1 collection failed".into(),
             n => format!(", {n} collections failed"),
         };
         format!(
-            "pulled {}: {} written, {} failed{collections}",
-            self.written + self.failed,
+            "pulled {}: {} written, {} failed{skipped}{collections}",
+            self.written + self.failed + self.skipped,
             self.written,
             self.failed
         )
@@ -413,14 +433,8 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         };
         sweep(&args.dir.join(folder));
         let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
-        // `users` is JSON only (spec D10): push refuses it whatever its form.
-        let markdown = args.markdown && slug != "users" && markdown::takes_markdown(&r.schema);
-        if markdown {
-            let wanted = markdown::wanted(&r.schema, docs.iter().map(|(d, _)| d));
-            known.lookup(&client, &site, wanted).await?;
-        }
         // Where documents may share a filename, a download names its document (spec N1):
-        // the schema scopes filenames, or two listed documents share one.
+        // the schema scopes filenames, or two listed documents share one, skipped or not.
         let compound =
             (r.schema.upload.as_ref()).is_some_and(|u| u.filename_compound_index.is_some());
         let mut seen = HashSet::new();
@@ -429,12 +443,61 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             .filter(|n| !seen.insert(*n))
             .map(str::to_owned)
             .collect();
+        // A draft list reads a document whose draft the key can't read as its published
+        // copy, and marks it: not the working copy, so not written. The names its file
+        // would have are taken first, so no other document is written over that file.
+        let (docs, hidden): (Vec<_>, Vec<_>) = (docs.into_iter())
+            .partition(|(d, _)| d.get("_draftHidden") != Some(&Value::Bool(true)));
+        let mut skipped = 0;
+        for (d, _) in &hidden {
+            let Some(id) = d.get("id").and_then(Value::as_str).and_then(as_id) else {
+                run.fail(&format!("{slug}: the server sent a document without an id"));
+                continue;
+            };
+            if !run.hidden.insert(id) {
+                run.fail(&format!("{slug}: the server sent {id} twice"));
+                continue;
+            }
+            skipped += 1;
+            let folder = Path::new(folder);
+            let names = match d.get("filename").and_then(Value::as_str) {
+                Some(f) if r.schema.upload.is_some() => {
+                    let name = upload_name(f, id);
+                    vec![folder.join(&name), folder.join(format!("{name}.json"))]
+                }
+                _ => {
+                    let name = slug_field.and_then(|f| d.get(f)).and_then(Value::as_str);
+                    let at = |ext| folder.join(doc_name(name, id, ext));
+                    vec![at("json"), at("md")]
+                }
+            };
+            for rel in names {
+                run.claims.take(run.dir, &rel);
+            }
+        }
+        run.skipped += skipped;
+        let why = match skipped {
+            0 => None,
+            1 => Some("1 skipped; its draft is hidden from this key".to_owned()),
+            n => Some(format!(
+                "{n} skipped; their drafts are hidden from this key"
+            )),
+        };
+        if let Some(why) = why {
+            eprintln!("! {}", shown(&format!("{slug}: {why}")));
+        }
+        // `users` is JSON only (spec D10): push refuses it whatever its form.
+        let markdown = args.markdown && slug != "users" && markdown::takes_markdown(&r.schema);
+        if markdown {
+            let wanted = markdown::wanted(&r.schema, docs.iter().map(|(d, _)| d));
+            known.lookup(&client, &site, wanted).await?;
+        }
         for (draft, published) in docs {
             let Some(id) = draft.get("id").and_then(Value::as_str).and_then(as_id) else {
                 run.fail(&format!("{slug}: the server sent a document without an id"));
                 continue;
             };
-            if run.ids.contains_key(&id) || run.lost.contains(&id) {
+            if run.ids.contains_key(&id) || run.lost.contains(&id) || run.hidden.contains(&id) {
                 run.fail(&format!("{slug}: the server sent {id} twice"));
                 continue;
             }

@@ -188,6 +188,10 @@ pub(crate) async fn list_in(
         .map(|d| {
             let mut v = to_value(d)?;
             access.strip(&c, &mut v);
+            // A get of its draft is a 404 to this caller already: this says nothing more.
+            if found.fallback.contains(&d.id) {
+                v["_draftHidden"] = true.into();
+            }
             Ok((v, c.clone()))
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
