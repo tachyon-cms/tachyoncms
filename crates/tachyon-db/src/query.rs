@@ -804,32 +804,68 @@ fn list_select<'q>(
          {data} AS data",
         status_expr("")
     ));
-    push_from(&mut qb, &scope);
-    if let Some(cursor) = q.after {
-        qb.push(" AND ");
-        push_after(&mut qb, q.sort, &sort_expr, descending, cursor);
+    // One extra row says whether another page follows, without a separate count.
+    let rows = q.limit.saturating_add(1);
+    if scope.mixed() {
+        // Each copy sorted and limited on its own, so each can walk its index and stop
+        // at the page. No document is in both, so merging them keeps the same order.
+        qb.push(" FROM (");
+        for (i, (way, unless)) in ways(q.read).enumerate() {
+            if i > 0 {
+                qb.push(" UNION ALL ");
+            }
+            qb.push("(SELECT * FROM (");
+            push_way(&mut qb, collection_id, way, unless);
+            qb.push(") AS documents WHERE TRUE");
+            if let Some(f) = q.filter {
+                qb.push(" AND ");
+                push_filter_in(&mut qb, f, &base);
+            }
+            if let Some(cursor) = q.after {
+                qb.push(" AND ");
+                push_after(&mut qb, q.sort, &sort_expr, descending, cursor);
+            }
+            push_order(&mut qb, &base, q.sort, near, trash);
+            qb.push_bind(rows.saturating_add(q.offset)).push(")");
+        }
+        qb.push(") AS documents");
+    } else {
+        push_from(&mut qb, &scope);
+        if let Some(cursor) = q.after {
+            qb.push(" AND ");
+            push_after(&mut qb, q.sort, &sort_expr, descending, cursor);
+        }
     }
+    push_order(&mut qb, &base, q.sort, near, trash);
+    qb.push_bind(rows).push(" OFFSET ").push_bind(q.offset);
+    Ok((qb, scope, near.is_some()))
+}
+
+/// ` ORDER BY … LIMIT `: a list's order, nearest first with `near` and no sort, the
+/// trash's (`trash`) by when each went there.
+fn push_order(
+    qb: &mut QueryBuilder<Postgres>,
+    base: &Base,
+    sort: Option<&Sort>,
+    near: Option<(&[String], f64, f64)>,
+    trash: Option<bool>,
+) {
     match near {
         Some((path, lng, lat)) => {
             qb.push(" ORDER BY ");
-            push_distance(&mut qb, &base.json, path, lng, lat);
+            push_distance(qb, &base.json, path, lng, lat);
             qb.push(" ASC NULLS LAST, id DESC LIMIT ");
         }
-        None if scope.trashed && q.sort.is_none() => {
+        None if trash.is_some() && sort.is_none() => {
             let direction = if trash == Some(true) { "ASC" } else { "DESC" };
             qb.push(format!(
                 " ORDER BY deleted_at {direction}, id {direction} LIMIT "
             ));
         }
         None => {
-            qb.push(format!(" ORDER BY {} LIMIT ", order_by_in(&base, q.sort)));
+            qb.push(format!(" ORDER BY {} LIMIT ", order_by_in(base, sort)));
         }
     }
-    // One extra row says whether another page follows, without a separate count.
-    qb.push_bind(q.limit.saturating_add(1))
-        .push(" OFFSET ")
-        .push_bind(q.offset);
-    Ok((qb, scope, near.is_some()))
 }
 
 /// The documents of one collection that link to each of several parents: a join field.
@@ -875,22 +911,33 @@ fn push_source(qb: &mut QueryBuilder<Postgres>, collection_id: Uuid, read: &Read
         if i > 0 {
             qb.push(" UNION ALL ");
         }
-        let (copy, updated) = (way.copy.as_str(), updated_at(way.copy));
-        qb.push(format!(
-            "SELECT id, status, created_at, {updated}, published_at, deleted_at, draft, \
-             {copy} AS data, '{copy}'::text AS copy FROM documents WHERE tenant_id = "
-        ))
-        .push_bind(DEFAULT_TENANT)
-        // A literal (not a bind) so the planner can match per-collection partial indexes.
-        .push(format!(
-            " AND collection_id = '{collection_id}' AND deleted_at IS NULL"
-        ));
-        if let Some(first) = unless {
-            push_unreadable(qb, "", 0, first);
-        }
-        push_readable(qb, "", 0, way);
+        push_way(qb, collection_id, way, unless);
     }
     qb.push(") AS documents");
+}
+
+/// `SELECT …`: the live documents of `collection_id` read as `way` says, less those
+/// `unless` reads, in `push_source`'s columns.
+fn push_way(
+    qb: &mut QueryBuilder<Postgres>,
+    collection_id: Uuid,
+    way: &Readable,
+    unless: Option<&Readable>,
+) {
+    let (copy, updated) = (way.copy.as_str(), updated_at(way.copy));
+    qb.push(format!(
+        "SELECT id, status, created_at, {updated}, published_at, deleted_at, draft, \
+         {copy} AS data, '{copy}'::text AS copy FROM documents WHERE tenant_id = "
+    ))
+    .push_bind(DEFAULT_TENANT)
+    // A literal (not a bind) so the planner can match per-collection partial indexes.
+    .push(format!(
+        " AND collection_id = '{collection_id}' AND deleted_at IS NULL"
+    ));
+    if let Some(first) = unless {
+        push_unreadable(qb, "", 0, first);
+    }
+    push_readable(qb, "", 0, way);
 }
 
 /// ` WHERE` a joined document matches the join's filter, in the copy it's read in, and

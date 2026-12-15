@@ -471,3 +471,59 @@ async fn status_reads_pending_publishes_once_from_their_index(pool: PgPool) {
         );
     }
 }
+
+/// An Author's list, each document in its own copy, limits each copy before merging them:
+/// newest first, both copies walk an index and stop at the page (no sort of the whole
+/// collection), and a sort on a filterable field reads the published copy from its index.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_mixed_list_limits_each_copy_through_its_index(pool: PgPool) {
+    let schema: CollectionSchema = serde_json::from_value(json!({
+        "slug": "posts", "versions": {"drafts": true},
+        "fields": [{"name": "price", "type": "number", "filterable": true}]
+    }))
+    .unwrap();
+    let c = collections::create(&pool, &schema).await.unwrap();
+    reconcile_indexes(&pool, c.id).await.unwrap();
+    let read = Readable {
+        filter: None,
+        copy: DocCopy::Draft,
+        owner: Some(uuid::Uuid::from_u128(7)),
+        otherwise: Some(Box::new(Readable::published(None))),
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let is_sort = |l: &String| l.contains("Sort  (");
+    let limits = |lines: &[String]| lines.iter().filter(|l| l.contains("Limit")).count();
+
+    let newest = ListQuery {
+        filter: None,
+        sort: None,
+        limit: 10,
+        offset: 0,
+        after: None,
+        count: false,
+        read: &read,
+    };
+    let lines = query::explain_list(&mut conn, c.id, &newest).await.unwrap();
+    assert!(
+        !lines.iter().any(is_sort) && limits(&lines) == 3,
+        "{lines:#?}"
+    );
+
+    let desc = tachyon_core::query::parse_sort(&schema.fields, "-price").unwrap();
+    let by_price = ListQuery {
+        sort: Some(&desc),
+        ..newest
+    };
+    let lines = query::explain_list(&mut conn, c.id, &by_price)
+        .await
+        .unwrap();
+    let name = index_name(c.id, "price", IndexKind::FilterDesc, ValueKind::Number);
+    assert!(
+        lines.iter().any(|l| l.contains(&name)) && limits(&lines) == 3,
+        "{lines:#?}"
+    );
+}
