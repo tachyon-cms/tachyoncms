@@ -3,6 +3,7 @@
   import type { ResolvedPathname } from "$app/types";
   import { request } from "#lib/api/client.ts";
   import { ago } from "#lib/i18n/ago.ts";
+  import { may, rowAccess } from "#lib/list/access.ts";
   import { t } from "#lib/i18n/t.ts";
   import { docHref, listHref, navItems, newTypeHref, templatesHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
@@ -11,7 +12,7 @@
   import Banner from "#lib/ui/Banner.svelte";
 
   type Doc = { id: string; updatedAt: string } & Record<string, unknown>;
-  type Recent = { href: ResolvedPathname; title: string; type: string; updatedAt: string };
+  type Recent = { href: ResolvedPathname; title: string; type: string; updatedAt: string; viewOnly: boolean };
 
   // Only the first 8 sidebar collections the user can read, so a large install doesn't send
   // dozens of requests; the sidebar reaches the rest (D10).
@@ -53,11 +54,13 @@
       },
     });
     const { singular } = labelOf(s);
+    const own = await rowAccess(s.slug, docs);
     return docs.map((d) => ({
       href: docHref(s.slug, d.id),
       title: titleOf(s, d),
       type: singular,
       updatedAt: d.updatedAt,
+      viewOnly: !may(s.slug, "update", own, d.id),
     }));
   }
 
@@ -126,6 +129,7 @@
               <li>
                 <a href={doc.href}>{doc.title}</a>
                 <span class="meta">{doc.type}</span>
+                {#if doc.viewOnly}<span class="meta">{t("list.viewOnly")}</span>{/if}
                 <time class="meta" datetime={doc.updatedAt}>{ago(doc.updatedAt)}</time>
               </li>
             {/each}
