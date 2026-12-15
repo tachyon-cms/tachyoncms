@@ -3,7 +3,7 @@
   import type { ResolvedPathname } from "$app/types";
   import { request } from "#lib/api/client.ts";
   import { ago } from "#lib/i18n/ago.ts";
-  import { changeable, rowAccess } from "#lib/list/access.ts";
+  import { may, rowAccess } from "#lib/list/access.ts";
   import { t } from "#lib/i18n/t.ts";
   import { docHref, listHref, navItems, newTypeHref, templatesHref } from "#lib/nav.ts";
   import { labelOf } from "#lib/schema/labels.ts";
@@ -60,7 +60,7 @@
       title: titleOf(s, d),
       type: singular,
       updatedAt: d.updatedAt,
-      viewOnly: !changeable(own, d.id),
+      viewOnly: !may(s.slug, "update", own, d.id),
     }));
   }
 

@@ -65,6 +65,8 @@ test.describe("bulk actions", () => {
     await pageBox(page).check();
     await expect(pageBox(page)).toHaveJSProperty("indeterminate", false);
     await expect(bar(page).getByText("2 selected")).toBeVisible();
+    // Every match would take in the note left out, so there's no offer to select them all.
+    await expect(bar(page).getByRole("button", { name: /^Select all \d/ })).toHaveCount(0);
     await expectAccessible(page);
 
     await bar(page).getByRole("button", { name: "Move to Trash" }).click();

@@ -151,7 +151,9 @@ test.describe("publish box", { tag: "@cross" }, () => {
     await theirs.getByRole("link", { name: "View", exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/articles/${id}/$`));
     await expect(page.getByRole("heading", { level: 1, name: live })).toBeVisible();
-    await expect(page.getByText("This article isn't yours to change. What you're reading is the published copy, as it stands on the site.")).toBeVisible();
+    await expect(page.getByText("You're reading the published copy, as it stands on the site. The draft behind it is hidden from you.")).toBeVisible();
+    await expect(page.getByText("You can view this article but not change it.")).toBeVisible();
+    await expect(page.getByRole("link", { name: "API URL" })).toHaveAttribute("href", `/api/articles/${id}`);
     await expect(page.locator("main .crumb")).toContainText("View article");
     await expect(title(page)).toHaveValue(live);
     await expect(title(page)).toHaveAttribute("aria-readonly", "true");

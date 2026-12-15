@@ -155,6 +155,16 @@ test("a draft the caller can't read but whose published copy they can opens that
   await expect(loadDocument("posts", ID, { draft: true })).rejects.toMatchObject({ status: 404 });
   expect(fetchMock.mock.calls.map((c) => c[0])).not.toContain(`/api/posts/${ID}?depth=1`);
 
+  // A global falls back the same way, at its own address.
+  fetchMock.mockReset();
+  fetchMock.mockImplementation(async (url) => {
+    const u = String(url);
+    if (u.endsWith("/access")) return json(200, { update: false, fields: {} });
+    return u.includes("draft=true") ? json(404, { title: "Not Found" }) : json(200, { id: "g", title: "Live" });
+  });
+  expect((await loadDocument("site", "", { draft: true, global: true })).published).toBe(true);
+  expect(fetchMock.mock.calls.map((c) => c[0])).toContain("/api/globals/site?depth=1");
+
   // Readable in neither copy: the access answer's own 404 stands.
   fetchMock.mockReset();
   fetchMock.mockImplementation(async () => json(404, { title: "Not Found" }));

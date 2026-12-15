@@ -15,7 +15,7 @@
   import { afterRefusal, describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
   import { BUILT_INS, columnsFor, fieldOf, sortable } from "#lib/list/columns.ts";
   import Folders from "#lib/list/Folders.svelte";
-  import { changeable, rowAccess } from "#lib/list/access.ts";
+  import { may, pickable, rowAccess } from "#lib/list/access.ts";
   import type { DocAccess } from "#lib/edit/save.ts";
   import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
   import { foldersOn, forSchema, searches, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
@@ -278,8 +278,9 @@
   // one's, so they can't be picked; a re-read of the same list (a file's sizes) leaves them live.
   let loading = $state<string>();
   const switching = $derived(loading !== undefined && loading !== answer?.key);
-  // The rows that can be picked: a row the caller can't change has no checkbox.
-  const onPage = $derived((rows?.docs ?? []).filter((d) => changeable(rows?.own, d.id)));
+  // The rows that can be picked: one no bulk action on offer may touch has no checkbox.
+  const picksRow = (id: string) => pickable(slug, bulk, rows?.own, id);
+  const onPage = $derived((rows?.docs ?? []).filter((d) => picksRow(d.id)));
   // Picks are of the rows shown; a reload that drops one drops its pick (all matching aside).
   $effect(() => {
     const ids = new Set(onPage.map((d) => d.id));
@@ -549,7 +550,7 @@
           actions={bulk}
           count={matching ? rows.totalDocs : picks.size}
           onPage={onPage.length}
-          {pageFull}
+          pageFull={pageFull && onPage.length === rows.docs.length}
           total={rows.totalDocs}
           {matching}
           onselectall={() => (matching = true)}
@@ -583,6 +584,7 @@
           el.indeterminate = pagePartial;
         }}
         aria-disabled={switching || undefined}
+        disabled={!switching && !onPage.length}
         onchange={(e) => toggled(e, pickPage, pagePartial)}
       />
     {/snippet}
@@ -619,11 +621,11 @@
         more={moreFolders}
         {loadingMore}
         onmore={moreOfThem}
-        {mayTrash}
         own={rows.own}
         {busy}
         ontrash={trash}
         picked={selectable ? (id) => picks.has(id) : undefined}
+        pickable={picksRow}
         inert={switching}
         onpick={pick}
       />
@@ -665,7 +667,7 @@
             {/each}
           {:else}
             {@const doc = r as Doc}
-            {#if selectable && !changeable(rows.own, doc.id)}
+            {#if selectable && !picksRow(doc.id)}
               <td></td>
             {:else if selectable}
               <td>
@@ -683,8 +685,6 @@
             {#each columns as c (c)}
               {#if c === linkColumn}
                 {@const name = titleOf(schema, doc)}
-                <!-- No answer counts as yes, as before: the server judges what's sent. -->
-                {@const own = rows.own?.get(doc.id)}
                 <td class="title">
                   <a class="name" href={docHref(slug, doc.id)}>
                     {#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}
@@ -692,8 +692,8 @@
                   <!-- Beside the link, so it isn't part of the file's name. -->
                   {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
                   <div class="actions">
-                    <a href={docHref(slug, doc.id)}>{changeable(rows.own, doc.id) ? t("list.edit") : t("list.view")}</a>
-                    {#if mayTrash && own?.delete !== false}
+                    <a href={docHref(slug, doc.id)}>{may(slug, "update", rows.own, doc.id) ? t("list.edit") : t("list.view")}</a>
+                    {#if may(slug, "delete", rows.own, doc.id)}
                       <span aria-hidden="true">|</span>
                       <button type="button" class="link" disabled={busy} onclick={() => trash(doc)}>
                         {t("list.trash")}<span class="vh"> {name}</span>

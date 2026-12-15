@@ -94,7 +94,7 @@
   let access = $state.raw<DocAccess>();
   let loadError = $state<Problem>();
   // Opened as its published copy: the draft isn't the caller's to read, nor the post to change.
-  let notYours = $state(false);
+  let liveCopy = $state(false);
   let problem = $state<Problem>();
   let saving = $state(false);
   // Set on the way out after a trash, which the leave guard has no reason to stop.
@@ -137,7 +137,7 @@
     form = access = loadError = problem = staleAsk = undefined;
     createdId = "";
     auto = null;
-    held = notYours = false;
+    held = liveCopy = false;
     stored = diff = sched = null;
     waiting = schedUnknown = diffUnknown = false;
     file = sending = null;
@@ -176,7 +176,7 @@
     const ctl = new AbortController();
     loadDocument(s, i, { draft, signal: ctl.signal, global })
       .then(async ({ doc, access: a, published: p }) => {
-        notYours = !!p;
+        liveCopy = !!p;
         if (draft && !p) {
           const where = { slug: s, id: i, global };
           const published = doc.status === "published" && !legacyStatus(e.schema);
@@ -306,9 +306,7 @@
   const apiUrl = $derived(
     mode === "create" || schema?.admin?.hideAPIURL
       ? null
-      : global
-        ? `/api/globals/${encodeURIComponent(slug)}?draft=true`
-        : `/api/${encodeURIComponent(slug)}/${encodeURIComponent(id)}${notYours ? "" : "?draft=true"}`,
+      : `/api/${global ? `globals/${encodeURIComponent(slug)}` : `${encodeURIComponent(slug)}/${encodeURIComponent(id)}`}${liveCopy ? "" : "?draft=true"}`,
   );
 
   /** Starts an action on the form: clears what the last one said, then checks the values as
@@ -770,7 +768,12 @@
       <p class="crumb">
         <a href={listHref(slug)}>{label.plural}</a>
         <span aria-hidden="true">›</span>
-        {mode === "create" ? t("edit.addNew", { label: inline }) : notYours ? t("edit.view", { label: inline }) : t("edit.heading", { label: inline })}
+        <!-- View where the caller can't change it: known from the collection, else once loaded. -->
+        {mode === "create"
+          ? t("edit.addNew", { label: inline })
+          : !can(slug, "update") || (access && access.update !== true)
+            ? t("edit.view", { label: inline })
+            : t("edit.heading", { label: inline })}
       </p>
     {/if}
     <div class="head">
@@ -780,7 +783,7 @@
       {/if}
     </div>
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
-    {#if notYours}<Banner tone="info" text={t("edit.notYours", { label: inline })} />{/if}
+    {#if liveCopy}<Banner tone="info" text={t("edit.liveCopy")} />{/if}
     {#if form}
       {#if failures.length}<ErrorSummary items={failures} onreveal={reveal} bind:element={summary} />{/if}
       <form onsubmit={save} novalidate bind:this={formEl}>

@@ -640,6 +640,13 @@ async fn accounts_are_settled_as_the_account_routes_judge_them(pool: PgPool) {
     for k in ["read", "create", "update", "delete"] {
         assert_eq!(theirs[k], true, "{k}: {theirs}");
     }
+
+    // Many at once: the same answers, someone else's account left out as nobody's is.
+    let both = many(&ann_app, "users", &[&ann, &bob, &unknown.to_string()]).await;
+    assert_eq!(both, json!({ ann.clone(): mine }));
+    let both = many(&admin, "users", &[&ann, &bob]).await;
+    assert_eq!(both[&bob], theirs, "{both}");
+    assert_eq!(both[&ann], answers(&admin, "users", &ann).await, "{both}");
     let res = send(&admin, "PATCH", &format!("/api/users/{bob}"), Some(&patch)).await;
     assert_eq!(res.status, 200, "{}", res.json);
 }
@@ -785,6 +792,8 @@ async fn many_documents_answer_as_each_one_does(pool: PgPool) {
     }
     assert_eq!(all[live.as_str()]["update"], false, "{all}");
     assert_eq!(all[own.as_str()]["update"], true, "{all}");
+    // An id asked for twice is answered once.
+    assert_eq!(many(&author, "posts", &[&own, &own, &live]).await, all);
     // A document the caller can't read leaves no more trace than one that isn't there.
     assert_eq!(many(&author, "posts", &[&hidden]).await, json!({}));
     assert_eq!(many(&author, "posts", &[&unknown]).await, json!({}));

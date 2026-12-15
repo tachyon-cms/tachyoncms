@@ -228,7 +228,7 @@
   "edit.heading": "Edit {label}",
   "edit.addNew": "Add new {label}",
   "edit.view": "View {label}",
-  "edit.notYours": "This {label} isn't yours to change. What you're reading is the published copy, as it stands on the site.",
+  "edit.liveCopy": "You're reading the published copy, as it stands on the site. The draft behind it is hidden from you.",
   "edit.save": "Save",
   "edit.saving": "Saving…",
   "edit.saved": "Saved.",
