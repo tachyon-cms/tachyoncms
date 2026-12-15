@@ -4,6 +4,8 @@
   import type { Schema } from "#lib/session.svelte.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
   import { undoChange } from "#lib/list/bulk.ts";
+  import { changeable } from "#lib/list/access.ts";
+  import type { DocAccess } from "#lib/edit/save.ts";
   import { processing, uploadOf } from "./upload.ts";
 
   type Doc = { id: string } & Record<string, unknown>;
@@ -21,6 +23,7 @@
     loadingMore = false,
     onmore,
     mayTrash = false,
+    own,
     busy = false,
     ontrash,
     picked,
@@ -37,6 +40,8 @@
     loadingMore?: boolean;
     onmore?: () => void;
     mayTrash?: boolean;
+    /** Each file's own answer, where the list read them (`rowAccess`). */
+    own?: Map<string, DocAccess>;
     busy?: boolean;
     ontrash?: (doc: Doc) => void;
     /** Whether a file is picked for a bulk action; without it, no checkboxes show. */
@@ -72,8 +77,9 @@
   {#each docs as d (d.id)}
     {@const name = str(d.filename) || d.id}
     {@const thumb = str(d.thumbnailURL)}
+    {@const mine = changeable(own, d.id)}
     <li class="tile" class:on={picked?.(d.id)}>
-      {#if picked}
+      {#if picked && mine}
         <label class="pick">
           <input
             type="checkbox"
@@ -98,8 +104,9 @@
         </span>
         <span class="name">{name}</span>
         {#if processing(d, upload)}<span class="meta">{t("media.processing")}</span>{/if}
+        {#if !mine}<span class="meta">{t("list.viewOnly")}</span>{/if}
       </a>
-      {#if mayTrash}
+      {#if mayTrash && own?.get(d.id)?.delete !== false}
         <button type="button" class="link trash" disabled={busy} onclick={() => ontrash?.(d)}>
           {t("list.trash")}<span class="vh"> {name}</span>
         </button>

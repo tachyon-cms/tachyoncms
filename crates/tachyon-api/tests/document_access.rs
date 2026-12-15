@@ -743,3 +743,83 @@ async fn a_draft_failing_read_versions_shows_only_what_was_published(pool: PgPoo
     let res = send(&editor, "POST", &restore, None).await;
     assert!(!res.status.is_success(), "{}", res.json);
 }
+
+/// `GET /api/{slug}/access?ids=…`: the caller's answers for many documents at once.
+async fn many(app: &Router, slug: &str, ids: &[&str]) -> Value {
+    let uri = format!("/api/{slug}/access?ids={}", ids.join(","));
+    ok(app, "GET", &uri, None).await
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn many_documents_answer_as_each_one_does(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    collection(
+        &admin,
+        json!({"slug": "posts", "versions": {"drafts": true},
+               "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let post = |title: &str| Some(json!({ "title": title }));
+    let live = id(&ok(&admin, "POST", "/api/posts", post("live")).await);
+    ok(&admin, "POST", &format!("/api/posts/{live}/publish"), None).await;
+    // Never published: an Author can't read it in either copy.
+    let hidden = id(&ok(&admin, "POST", "/api/posts", post("hidden")).await);
+    let author = app_as(&pool, "ann@example.com", "author").await;
+    let own = id(&ok(&author, "POST", "/api/posts", post("ann's")).await);
+    let unknown = uuid::Uuid::new_v4().to_string();
+
+    let all = many(
+        &author,
+        "posts",
+        &[&live, &own, &hidden, &unknown, "not-an-id"],
+    )
+    .await;
+    assert_eq!(all.as_object().unwrap().len(), 2, "{all}");
+    // Each answer is the one-document route's, word for word.
+    for doc in [&live, &own] {
+        assert_eq!(
+            all[doc.as_str()],
+            answers(&author, "posts", doc).await,
+            "{doc}"
+        );
+    }
+    assert_eq!(all[live.as_str()]["update"], false, "{all}");
+    assert_eq!(all[own.as_str()]["update"], true, "{all}");
+    // A document the caller can't read leaves no more trace than one that isn't there.
+    assert_eq!(many(&author, "posts", &[&hidden]).await, json!({}));
+    assert_eq!(many(&author, "posts", &[&unknown]).await, json!({}));
+    assert_eq!(many(&author, "posts", &[]).await, json!({}));
+
+    let ids: Vec<String> = (0..101).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    let uri = |n: usize| format!("/api/posts/access?ids={}", ids[..n].join(","));
+    let res = send(&author, "GET", &uri(100), None).await;
+    assert!(res.status.is_success(), "{}", res.json);
+    common::assert_problem(&send(&author, "GET", &uri(101), None).await, 400);
+    let res = send(&author, "GET", "/api/posts/access", None).await;
+    common::assert_problem(&res, 400);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn many_documents_of_a_hidden_collection_are_404(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    collection(
+        &admin,
+        json!({"slug": "vault", "access": {"read": false, "create": false, "update": false, "delete": false},
+               "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let x = id(&ok(&admin, "POST", "/api/vault", Some(json!({"title": "x"}))).await);
+    let editor = app_as(&pool, "ed@example.com", "editor").await;
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let body = |res: &common::Res| {
+        let mut v = res.json.clone();
+        v.as_object_mut().unwrap().remove("requestId");
+        (res.status, v)
+    };
+    for app in [&editor, &anon] {
+        let missing = send(app, "GET", &format!("/api/nothing/access?ids={x}"), None).await;
+        common::assert_problem(&missing, 404);
+        let res = send(app, "GET", &format!("/api/vault/access?ids={x}"), None).await;
+        assert_eq!(body(&res), body(&missing));
+    }
+}

@@ -1930,31 +1930,96 @@ pub(crate) async fn document_report(
     path: Result<Path<(String, String)>, PathRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
-    let users = slug == USERS;
-    let c = match users {
-        true => any_collection(&state, &slug)?,
-        false => collection(&state, &slug)?,
-    };
+    let c = report_collection(&state, &slug)?;
     let id = parse_id(&id)?;
-    let seen = match users {
-        true => access.sees_account(&state.pool, &c, id).await?,
-        false => access.sees(&state.pool, &c, id).await?,
-    };
-    if !seen {
+    let mut a = document_answers(&state, &access, &c, &[id]).await?;
+    a.remove(&id.to_string())
+        .map(Json)
+        .ok_or(ApiError::NotFound)
+}
+
+/// Most ids `GET /api/{collection}/access` takes: a list page's most rows.
+const MAX_IDS: usize = 100;
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Ids {
+    ids: String,
+}
+
+/// `GET /api/{collection}/access?ids=a,b,c`: `/api/{collection}/{id}/access` for each of
+/// up to 100 documents at once, as a map from id to its answers. A document the caller
+/// can't read in either copy is left out, as one that isn't there or an id that isn't
+/// one; a collection `/api/access` leaves out is a 404, as one that isn't there.
+pub(crate) async fn documents_report(
+    State(state): State<AppState>,
+    access: Access,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<axum::extract::Query<Ids>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Map<String, Value>>, ApiError> {
+    let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
+    let c = report_collection(&state, &slug)?;
+    if none(&access.answers(&c)) {
         return Err(ApiError::NotFound);
+    }
+    let axum::extract::Query(Ids { ids }) = query
+        .map_err(|_| ApiError::BadRequest("ids: list the document ids, comma-separated".into()))?;
+    let ids: Vec<&str> = ids.split(',').filter(|s| !s.is_empty()).collect();
+    if ids.len() > MAX_IDS {
+        return Err(ApiError::BadRequest(format!(
+            "ids: at most {MAX_IDS} at once"
+        )));
+    }
+    let ids: Vec<Uuid> = ids.into_iter().filter_map(|s| parse_id(s).ok()).collect();
+    Ok(Json(document_answers(&state, &access, &c, &ids).await?))
+}
+
+/// The collection a document access report is for: `users` too, which other document
+/// routes keep to their own.
+fn report_collection(state: &AppState, slug: &str) -> Result<Arc<Collection>, ApiError> {
+    match slug == USERS {
+        true => any_collection(state, slug),
+        false => collection(state, slug),
+    }
+}
+
+/// `/api/access`'s entry for `c` settled for each of `ids` the caller can read in either
+/// copy, by id; the rest are left out.
+async fn document_answers(
+    state: &AppState,
+    access: &Access,
+    c: &Collection,
+    ids: &[Uuid],
+) -> Result<Map<String, Value>, ApiError> {
+    let users = c.schema.slug == USERS;
+    let mut seen = Vec::new();
+    for &id in ids {
+        let yes = match users {
+            true => access.sees_account(&state.pool, c, id).await?,
+            false => access.sees(&state.pool, c, id).await?,
+        };
+        if yes {
+            seen.push(id);
+        }
+    }
+    let mut out = Map::new();
+    if seen.is_empty() {
+        return Ok(out);
     }
     // Writes judge the draft and fix the request as one on drafts; fixed first, so no
     // answer settled before them has read it the other way.
     if c.schema.drafts() {
-        access.write_copy(&c)?;
+        access.write_copy(c)?;
     }
-    let mut a = access.answers(&c);
-    // `GET /api/users/{id}` reads your own profile whatever a key's scopes say.
-    if users && access.is_own_account(id) {
-        a["read"] = true.into();
+    for id in seen {
+        let mut a = access.answers(c);
+        // `GET /api/users/{id}` reads your own profile whatever a key's scopes say.
+        if users && access.is_own_account(id) {
+            a["read"] = true.into();
+        }
+        let a = access.settle(state, c, id, a).await?;
+        out.insert(id.to_string(), access.with_fields(c, a));
     }
-    let a = access.settle(&state, &c, id, a).await?;
-    Ok(Json(access.with_fields(&c, a)))
+    Ok(out)
 }
 
 /// `GET /api/globals/{slug}/access`: `/api/access`'s entry for the global, each

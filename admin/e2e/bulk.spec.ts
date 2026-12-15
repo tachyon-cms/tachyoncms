@@ -56,18 +56,19 @@ test.describe("bulk actions", () => {
     await signIn(page, "author");
     await page.goto(`/admin/collections/${slug}/`);
 
+    // Someone else's note isn't the Author's to change, so it can't be picked.
+    await expect(page.getByRole("link", { name: "Spring sale", exact: true })).toBeVisible();
+    await expect(rowBox(page, "Spring sale")).toHaveCount(0);
     await rowBox(page, "Mine one").check();
     await expect(pageBox(page)).toHaveJSProperty("indeterminate", true);
     await expect(bar(page).getByText("1 selected")).toBeVisible();
     await pageBox(page).check();
     await expect(pageBox(page)).toHaveJSProperty("indeterminate", false);
-    await expect(bar(page).getByText("3 selected")).toBeVisible();
+    await expect(bar(page).getByText("2 selected")).toBeVisible();
     await expectAccessible(page);
 
     await bar(page).getByRole("button", { name: "Move to Trash" }).click();
-    await expect(summary(page)).toHaveText(
-      "Moved 2 notes to the Trash. 1 couldn't be moved: Spring sale (you can only change documents you created).",
-    );
+    await expect(summary(page)).toHaveText("Moved 2 notes to the Trash.");
     await expect(page.locator("tbody .name")).toHaveText(["Spring sale"]);
     // Focus lands on Undo, so the keyboard has it at once.
     const undo = page.getByRole("button", { name: "Undo" });

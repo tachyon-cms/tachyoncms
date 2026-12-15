@@ -130,13 +130,22 @@ test.describe("publish box", { tag: "@cross" }, () => {
     await author.dispose();
     await signIn(page, "author");
 
+    const asked: string[] = [];
+    page.on("request", (r) => {
+      if (/\/api\/articles\/[^?]*access/.test(r.url())) asked.push(r.url());
+    });
     await page.goto(`/admin/collections/articles/?search=${encodeURIComponent(live)}`);
     const theirs = page.getByRole("row").filter({ has: page.getByRole("link", { name: live, exact: true }) });
     await expect(theirs.getByRole("link", { name: "View", exact: true })).toBeVisible();
     await expect(theirs.getByRole("link", { name: "Edit", exact: true })).toHaveCount(0);
     await expect(theirs.getByRole("button", { name: /^Trash/ })).toHaveCount(0);
+    await expect(theirs.getByRole("checkbox")).toHaveCount(0);
     const mine = page.getByRole("row").filter({ has: page.getByRole("link", { name: `${live} mine`, exact: true }) });
     await expect(mine.getByRole("link", { name: "Edit", exact: true })).toBeVisible();
+    await expect(mine.getByRole("checkbox")).toBeVisible();
+    // The page's answers in one request.
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain("/api/articles/access?ids=");
     await expectAccessible(page);
 
     await theirs.getByRole("link", { name: "View", exact: true }).click();

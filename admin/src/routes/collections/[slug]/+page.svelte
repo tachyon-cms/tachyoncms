@@ -15,7 +15,7 @@
   import { afterRefusal, describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
   import { BUILT_INS, columnsFor, fieldOf, sortable } from "#lib/list/columns.ts";
   import Folders from "#lib/list/Folders.svelte";
-  import { rowAccess } from "#lib/list/access.ts";
+  import { changeable, rowAccess } from "#lib/list/access.ts";
   import type { DocAccess } from "#lib/edit/save.ts";
   import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
   import { foldersOn, forSchema, searches, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
@@ -278,7 +278,8 @@
   // one's, so they can't be picked; a re-read of the same list (a file's sizes) leaves them live.
   let loading = $state<string>();
   const switching = $derived(loading !== undefined && loading !== answer?.key);
-  const onPage = $derived(rows?.docs ?? []);
+  // The rows that can be picked: a row the caller can't change has no checkbox.
+  const onPage = $derived((rows?.docs ?? []).filter((d) => changeable(rows?.own, d.id)));
   // Picks are of the rows shown; a reload that drops one drops its pick (all matching aside).
   $effect(() => {
     const ids = new Set(onPage.map((d) => d.id));
@@ -619,6 +620,7 @@
         {loadingMore}
         onmore={moreOfThem}
         {mayTrash}
+        own={rows.own}
         {busy}
         ontrash={trash}
         picked={selectable ? (id) => picks.has(id) : undefined}
@@ -663,7 +665,9 @@
             {/each}
           {:else}
             {@const doc = r as Doc}
-            {#if selectable}
+            {#if selectable && !changeable(rows.own, doc.id)}
+              <td></td>
+            {:else if selectable}
               <td>
                 <label class="box">
                   <input
@@ -688,7 +692,7 @@
                   <!-- Beside the link, so it isn't part of the file's name. -->
                   {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
                   <div class="actions">
-                    <a href={docHref(slug, doc.id)}>{own?.update === false ? t("list.view") : t("list.edit")}</a>
+                    <a href={docHref(slug, doc.id)}>{changeable(rows.own, doc.id) ? t("list.edit") : t("list.view")}</a>
                     {#if mayTrash && own?.delete !== false}
                       <span aria-hidden="true">|</span>
                       <button type="button" class="link" disabled={busy} onclick={() => trash(doc)}>
