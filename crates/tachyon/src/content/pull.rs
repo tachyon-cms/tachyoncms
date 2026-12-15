@@ -99,6 +99,9 @@ struct Run<'a> {
     claims: Claims,
     written: usize,
     failed: usize,
+    /// Documents listed by their published copy, their draft hidden from the key: not
+    /// written, since that copy isn't the working copy push would change (#523).
+    skipped: usize,
     /// Collections that couldn't be listed: not documents, so counted apart.
     collections_failed: usize,
     /// Where each document was written: an upload's file, not its sidecar.
@@ -110,6 +113,8 @@ struct Run<'a> {
     lost: HashSet<Uuid>,
     /// A twin couldn't be removed: exit 1, but no document failed.
     untidy: bool,
+    /// The documents skipped, whose files are left as they are.
+    hidden: HashSet<Uuid>,
 }
 
 impl<'a> Run<'a> {
@@ -119,11 +124,13 @@ impl<'a> Run<'a> {
             claims: Claims::default(),
             written: 0,
             failed: 0,
+            skipped: 0,
             collections_failed: 0,
             ids: HashMap::new(),
             noted: HashMap::new(),
             lost: HashSet::new(),
             untidy: false,
+            hidden: HashSet::new(),
         }
     }
 
@@ -252,6 +259,9 @@ impl<'a> Run<'a> {
             None if id.is_some_and(|id| self.lost.contains(&id)) => {
                 "its document failed to write this run; left as it is".into()
             }
+            None if id.is_some_and(|id| self.hidden.contains(&id)) => {
+                "its draft is hidden from this key; left as it is".into()
+            }
             // A file with no `id` names no document: a hand-written one, not a lost one.
             None if judged && id.is_some() => {
                 "not on the server (or not readable with this key)".into()
@@ -261,16 +271,21 @@ impl<'a> Run<'a> {
         eprintln!("? {}", shown(&format!("{}: {why}", rel.display())));
     }
 
-    /// The last line: documents pulled, written and failed, then collections that failed.
+    /// The last line: documents pulled, written, failed and skipped, then collections that
+    /// failed.
     fn summary(&self) -> String {
+        let skipped = match self.skipped {
+            0 => String::new(),
+            n => format!(", {n} skipped"),
+        };
         let collections = match self.collections_failed {
             0 => String::new(),
             1 => ", 1 collection failed".into(),
             n => format!(", {n} collections failed"),
         };
         format!(
-            "pulled {}: {} written, {} failed{collections}",
-            self.written + self.failed,
+            "pulled {}: {} written, {} failed{skipped}{collections}",
+            self.written + self.failed + self.skipped,
             self.written,
             self.failed
         )
@@ -412,6 +427,25 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             }
         };
         sweep(&args.dir.join(folder));
+        // A draft list reads a document whose draft the key can't read as its published
+        // copy, and marks it: not the working copy, so not written.
+        let (docs, hidden): (Vec<_>, Vec<_>) = (docs.into_iter())
+            .partition(|(d, _)| d.get("_draftHidden") != Some(&Value::Bool(true)));
+        let ids = hidden
+            .iter()
+            .filter_map(|(d, _)| as_id(d.get("id")?.as_str()?));
+        run.hidden.extend(ids);
+        run.skipped += hidden.len();
+        let why = match hidden.len() {
+            0 => None,
+            1 => Some("1 skipped; its draft is hidden from this key".to_owned()),
+            n => Some(format!(
+                "{n} skipped; their drafts are hidden from this key"
+            )),
+        };
+        if let Some(why) = why {
+            eprintln!("! {}", shown(&format!("{slug}: {why}")));
+        }
         let slug_field = r.schema.slug_field().map(|f| f.name.as_str());
         // `users` is JSON only (spec D10): push refuses it whatever its form.
         let markdown = args.markdown && slug != "users" && markdown::takes_markdown(&r.schema);

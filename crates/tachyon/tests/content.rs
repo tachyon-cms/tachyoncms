@@ -4267,6 +4267,105 @@ mod pull_json {
         b.close().await;
         admin.close().await;
     }
+
+    /// A key that reads drafts only where a rule lets it skips the documents whose draft
+    /// is hidden from it, rather than write their published copy as the working copy, and
+    /// leaves their files alone (#523).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn documents_whose_draft_the_key_cant_read_are_skipped(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        // Drafts read only where the title is "open".
+        support::apply_schema(
+            &admin,
+            json!({"slug": "notes", "versions": {"drafts": true},
+                   "access": {"readDrafts": {"title": {"equals": "open"}}}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+            ]}),
+        )
+        .await;
+        // Readable: a draft never published, and a live note.
+        create(&admin, "notes", json!({"title": "open", "slug": "fresh"})).await;
+        let live = create(&admin, "notes", json!({"title": "open", "slug": "live"})).await;
+        publish(&admin, "notes", &live).await;
+        // Hidden: a live note with a newer draft, and a live note with none.
+        let edited = create(&admin, "notes", json!({"title": "shut", "slug": "edited"})).await;
+        publish(&admin, "notes", &edited).await;
+        let at = format!("/api/notes/{edited}");
+        patch(&admin, &at, json!({"title": "shut again"})).await;
+        let still = create(&admin, "notes", json!({"title": "shut", "slug": "still"})).await;
+        publish(&admin, "notes", &still).await;
+        // Hidden and never published: not listed at all.
+        create(&admin, "notes", json!({"title": "shut", "slug": "secret"})).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // A file from an earlier pull of a hidden note: never overwritten or removed.
+        let old = format!("{{\"id\": \"{edited}\", \"title\": \"mine\", \"slug\": \"edited\"}}\n");
+        put(d, "notes/edited.json", &old);
+
+        let key = support::user_key(&admin, "editor", &["notes:read:drafts"]).await;
+        let run = pull(port, &key, d, &["--collection", "notes"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            files(d),
+            ["notes/edited.json", "notes/fresh.json", "notes/live.json"],
+            "{run:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("notes/edited.json")).unwrap(),
+            old
+        );
+        assert_eq!(read(d, "notes/fresh.json")["_status"], "draft");
+        assert_eq!(read(d, "notes/live.json")["_status"], "published");
+        assert_eq!(
+            run.lines().last().copied(),
+            Some("pulled 4: 2 written, 0 failed, 2 skipped"),
+            "{run:?}"
+        );
+        let mut errs: Vec<&str> = run.stderr.lines().collect();
+        errs.sort();
+        assert_eq!(
+            errs,
+            [
+                "! notes: 2 skipped; their drafts are hidden from this key",
+                "? notes/edited.json: its draft is hidden from this key; left as it is",
+            ],
+            "{run:?}"
+        );
+
+        // One hidden: said in the singular.
+        let (status, res) = admin
+            .send(Method::DELETE, &format!("/api/notes/{still}"), None)
+            .await;
+        assert_eq!(status, 204, "{res}");
+        let run = pull(port, &key, d, &["--collection", "notes"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert!(
+            run.stderr
+                .contains("! notes: 1 skipped; its draft is hidden from this key\n"),
+            "{run:?}"
+        );
+        assert_eq!(
+            run.lines().last().copied(),
+            Some("pulled 3: 2 written, 0 failed, 1 skipped"),
+            "{run:?}"
+        );
+
+        // A key that reads every draft pulls every note as before.
+        let reader = support::key(&admin, &["*:read:drafts"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let run = pull(port, &reader, dir.path(), &["--collection", "notes"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(run.stderr, "", "{run:?}");
+        assert_eq!(
+            run.lines().last().copied(),
+            Some("pulled 4: 4 written, 0 failed")
+        );
+        assert_eq!(read(dir.path(), "notes/edited.json")["title"], "shut again");
+        assert!(dir.path().join("notes/secret.json").is_file(), "{run:?}");
+        admin.close().await;
+    }
 }
 
 /// Pull beside files it didn't write: twins and leftovers (spec I4, N4, q7).
