@@ -15,6 +15,8 @@
   import { afterRefusal, describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
   import { BUILT_INS, columnsFor, fieldOf, sortable } from "#lib/list/columns.ts";
   import Folders from "#lib/list/Folders.svelte";
+  import { rowAccess } from "#lib/list/access.ts";
+  import type { DocAccess } from "#lib/edit/save.ts";
   import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
   import { foldersOn, forSchema, searches, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
   import Library from "#lib/media/Library.svelte";
@@ -30,7 +32,7 @@
   import Table, { type Column } from "#lib/ui/Table.svelte";
 
   type Doc = { id: string } & Record<string, unknown>;
-  type Answer = { docs: Doc[]; totalDocs: number };
+  type Answer = { docs: Doc[]; totalDocs: number; own?: Map<string, DocAccess> };
   type Sub = Crumb & { count?: number };
   // The row under the folders that loads the next lot of them.
   const MORE = { id: "folders-more" };
@@ -247,6 +249,8 @@
     error = undefined;
     loading = key;
     request<Answer>("GET", `/api/${slug}`, { query, signal: ctl.signal })
+      // Each row's own answer comes with the rows, so its links show once, as they'll stay.
+      .then(async (a) => ({ ...a, own: await rowAccess(from, a.docs, ctl.signal) }))
       .finally(() => {
         if (!ctl.signal.aborted) loading = undefined;
       })
@@ -675,6 +679,8 @@
             {#each columns as c (c)}
               {#if c === linkColumn}
                 {@const name = titleOf(schema, doc)}
+                <!-- No answer counts as yes, as before: the server judges what's sent. -->
+                {@const own = rows.own?.get(doc.id)}
                 <td class="title">
                   <a class="name" href={docHref(slug, doc.id)}>
                     {#if c === title}{name}{:else}<Cell {schema} column={c} {doc} />{/if}
@@ -682,8 +688,8 @@
                   <!-- Beside the link, so it isn't part of the file's name. -->
                   {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
                   <div class="actions">
-                    <a href={docHref(slug, doc.id)}>{t("list.edit")}</a>
-                    {#if mayTrash}
+                    <a href={docHref(slug, doc.id)}>{own?.update === false ? t("list.view") : t("list.edit")}</a>
+                    {#if mayTrash && own?.delete !== false}
                       <span aria-hidden="true">|</span>
                       <button type="button" class="link" disabled={busy} onclick={() => trash(doc)}>
                         {t("list.trash")}<span class="vh"> {name}</span>

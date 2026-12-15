@@ -93,6 +93,8 @@
   let form = $state.raw<Form>();
   let access = $state.raw<DocAccess>();
   let loadError = $state<Problem>();
+  // Opened as its published copy: the draft isn't the caller's to read, nor the post to change.
+  let notYours = $state(false);
   let problem = $state<Problem>();
   let saving = $state(false);
   // Set on the way out after a trash, which the leave guard has no reason to stop.
@@ -135,7 +137,7 @@
     form = access = loadError = problem = staleAsk = undefined;
     createdId = "";
     auto = null;
-    held = false;
+    held = notYours = false;
     stored = diff = sched = null;
     waiting = schedUnknown = diffUnknown = false;
     file = sending = null;
@@ -173,8 +175,9 @@
     }
     const ctl = new AbortController();
     loadDocument(s, i, { draft, signal: ctl.signal, global })
-      .then(async ({ doc, access: a }) => {
-        if (draft) {
+      .then(async ({ doc, access: a, published: p }) => {
+        notYours = !!p;
+        if (draft && !p) {
           const where = { slug: s, id: i, global };
           const published = doc.status === "published" && !legacyStatus(e.schema);
           // A failed read is said in the box, not guessed at; an abort ends the load.
@@ -301,7 +304,11 @@
   // What the footer names; a global's id is its collection's.
   const docId = $derived(global ? (typeof form?.baseline.id === "string" ? form.baseline.id : "") : mode === "edit" ? id : "");
   const apiUrl = $derived(
-    mode === "create" || schema?.admin?.hideAPIURL ? null : global ? `/api/globals/${encodeURIComponent(slug)}?draft=true` : `/api/${encodeURIComponent(slug)}/${encodeURIComponent(id)}?draft=true`,
+    mode === "create" || schema?.admin?.hideAPIURL
+      ? null
+      : global
+        ? `/api/globals/${encodeURIComponent(slug)}?draft=true`
+        : `/api/${encodeURIComponent(slug)}/${encodeURIComponent(id)}${notYours ? "" : "?draft=true"}`,
   );
 
   /** Starts an action on the form: clears what the last one said, then checks the values as
@@ -763,7 +770,7 @@
       <p class="crumb">
         <a href={listHref(slug)}>{label.plural}</a>
         <span aria-hidden="true">›</span>
-        {mode === "create" ? t("edit.addNew", { label: inline }) : t("edit.heading", { label: inline })}
+        {mode === "create" ? t("edit.addNew", { label: inline }) : notYours ? t("edit.view", { label: inline }) : t("edit.heading", { label: inline })}
       </p>
     {/if}
     <div class="head">
@@ -773,6 +780,7 @@
       {/if}
     </div>
     {#if loadError}<Banner text={loadError.text} requestId={loadError.requestId} />{/if}
+    {#if notYours}<Banner tone="info" text={t("edit.notYours", { label: inline })} />{/if}
     {#if form}
       {#if failures.length}<ErrorSummary items={failures} onreveal={reveal} bind:element={summary} />{/if}
       <form onsubmit={save} novalidate bind:this={formEl}>
