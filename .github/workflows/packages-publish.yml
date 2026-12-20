@@ -32,7 +32,7 @@ jobs:
         with:
           persist-credentials: false
       # No cache: what's published is built from a clean install.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: packages/.nvmrc
       - run: npm ci
@@ -62,7 +62,7 @@ jobs:
       # Signs the provenance statement, and is the credential npm accepts (trusted publishing).
       id-token: write
     steps:
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # The same as packages/.nvmrc. A literal, so the tarballs are all that crosses
           # from the build job.
