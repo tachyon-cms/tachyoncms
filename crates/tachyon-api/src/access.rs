@@ -1938,7 +1938,8 @@ pub(crate) async fn document_report(
         .ok_or(ApiError::NotFound)
 }
 
-/// Most ids `GET /api/{collection}/access` takes: a list page's most rows.
+/// Most distinct, well-formed ids `GET /api/{collection}/access` takes: a list page's
+/// most rows.
 const MAX_IDS: usize = 100;
 
 #[derive(serde::Deserialize)]
@@ -1947,7 +1948,8 @@ pub(crate) struct Ids {
 }
 
 /// `GET /api/{collection}/access?ids=a,b,c`: `/api/{collection}/{id}/access` for each of
-/// up to 100 documents at once, as a map from id to its answers. A document the caller
+/// up to 100 documents at once (counted after repeats and malformed ids are dropped), as
+/// a map from id to its answers. A document the caller
 /// can't read in either copy is left out, as one that isn't there or an id that isn't
 /// one; a collection `/api/access` leaves out is a 404, as one that isn't there.
 pub(crate) async fn documents_report(
@@ -1984,15 +1986,15 @@ async fn many_report(
     }
     let axum::extract::Query(Ids { ids }) = query
         .map_err(|_| ApiError::BadRequest("ids: list the document ids, comma-separated".into()))?;
-    let ids: Vec<&str> = ids.split(',').filter(|s| !s.is_empty()).collect();
-    if ids.len() > MAX_IDS {
-        return Err(ApiError::BadRequest(format!(
-            "ids: at most {MAX_IDS} at once"
-        )));
-    }
-    let mut ids: Vec<Uuid> = ids.into_iter().filter_map(|s| parse_id(s).ok()).collect();
+    // Malformed ids match nothing and repeats are answered once, so neither counts.
+    let mut ids: Vec<Uuid> = ids.split(',').filter_map(|s| parse_id(s).ok()).collect();
     ids.sort_unstable();
     ids.dedup();
+    if ids.len() > MAX_IDS {
+        return Err(ApiError::BadRequest(format!(
+            "ids: at most {MAX_IDS} different ones at once"
+        )));
+    }
     document_answers(state, access, &c, &ids).await
 }
 

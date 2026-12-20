@@ -804,6 +804,16 @@ async fn many_documents_answer_as_each_one_does(pool: PgPool) {
     let res = send(&author, "GET", &uri(100), None).await;
     assert!(res.status.is_success(), "{}", res.json);
     common::assert_problem(&send(&author, "GET", &uri(101), None).await, 400);
+    // The cap counts distinct ids: repeats and malformed ones don't use it up.
+    for extra in [ids[0].as_str(), "not-an-id"] {
+        let res = send(&author, "GET", &format!("{},{extra}", uri(100)), None).await;
+        assert!(
+            res.status.is_success(),
+            "{extra}: {} {}",
+            res.status,
+            res.json
+        );
+    }
     let res = send(&author, "GET", "/api/posts/access", None).await;
     common::assert_problem(&res, 400);
     // `access` is the route's, never a document id: any other method is a 405, not a 404.
