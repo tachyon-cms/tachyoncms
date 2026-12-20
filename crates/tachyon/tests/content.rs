@@ -3886,6 +3886,26 @@ mod pull_json {
         assert_eq!(status, 200, "{res}");
     }
 
+    /// `notes`, with drafts an Editor reads only where the title is "open". Its one rich
+    /// text field lets it be pulled as Markdown.
+    async fn hiding_notes(admin: &support::Admin) {
+        support::apply_schema(
+            admin,
+            json!({"slug": "notes", "versions": {"drafts": true},
+                   "access": {"readDrafts": {"title": {"equals": "open"}}}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "slug", "type": "slug"},
+                {"name": "body", "type": "richText"},
+            ]}),
+        )
+        .await;
+    }
+
+    /// A key reading only the drafts `hiding_notes` lets an Editor read.
+    async fn editor_key(admin: &support::Admin) -> String {
+        support::user_key(admin, "editor", &["notes:read:drafts"]).await
+    }
+
     fn read(dir: &Path, rel: &str) -> Value {
         let text = std::fs::read_to_string(dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
         assert!(text.ends_with("}\n"), "{rel}: {text}");
@@ -3893,7 +3913,7 @@ mod pull_json {
     }
 
     /// Every file under `dir`, relative, sorted.
-    fn files(dir: &Path) -> Vec<String> {
+    pub(super) fn files(dir: &Path) -> Vec<String> {
         let mut out = Vec::new();
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
@@ -4273,15 +4293,7 @@ mod pull_json {
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_skipped_documents_slug_isnt_written_over(pool: PgPool) {
         let (port, admin, _) = site(pool.clone()).await;
-        support::apply_schema(
-            &admin,
-            json!({"slug": "notes", "versions": {"drafts": true},
-                   "access": {"readDrafts": {"title": {"equals": "open"}}}, "fields": [
-                {"name": "title", "type": "text"},
-                {"name": "slug", "type": "slug"},
-            ]}),
-        )
-        .await;
+        hiding_notes(&admin).await;
         // Hidden: live as `a`, its draft renamed `b`.
         let hidden = create(&admin, "notes", json!({"title": "shut", "slug": "a"})).await;
         publish(&admin, "notes", &hidden).await;
@@ -4331,15 +4343,7 @@ mod pull_json {
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_skipped_documents_file_under_an_old_name_isnt_written_over(pool: PgPool) {
         let (port, admin, _) = site(pool.clone()).await;
-        support::apply_schema(
-            &admin,
-            json!({"slug": "notes", "versions": {"drafts": true},
-                   "access": {"readDrafts": {"title": {"equals": "open"}}}, "fields": [
-                {"name": "title", "type": "text"},
-                {"name": "slug", "type": "slug"},
-            ]}),
-        )
-        .await;
+        hiding_notes(&admin).await;
         // Hidden: live as `a`, pulled once as `old`.
         let hidden = create(&admin, "notes", json!({"title": "shut", "slug": "a"})).await;
         publish(&admin, "notes", &hidden).await;
@@ -4377,22 +4381,252 @@ mod pull_json {
         admin.close().await;
     }
 
+    /// The name a skipped document has now is another document's where that one's file
+    /// is there: it's written in place, rather than moved aside by the skipped one (#523).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_readable_documents_file_keeps_its_name_beside_a_skipped_one(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        hiding_notes(&admin).await;
+        // Hidden: live as `a`, its draft renamed `b`.
+        let hidden = create(&admin, "notes", json!({"title": "shut", "slug": "a"})).await;
+        publish(&admin, "notes", &hidden).await;
+        patch(
+            &admin,
+            &format!("/api/notes/{hidden}"),
+            json!({"slug": "b"}),
+        )
+        .await;
+        // Readable: a draft that takes `a`.
+        let open = create(&admin, "notes", json!({"title": "open", "slug": "a"})).await;
+
+        // As a key reading every draft pulled them: the readable one as `a`.
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mine = format!("{{\"id\": \"{hidden}\", \"title\": \"mine\", \"slug\": \"b\"}}\n");
+        put(
+            d,
+            "notes/a.json",
+            &format!("{{\"id\": \"{open}\", \"title\": \"old\"}}\n"),
+        );
+        put(d, "notes/b.json", &mine);
+        let run = pull(
+            port,
+            &editor_key(&admin).await,
+            d,
+            &["--collection", "notes"],
+        )
+        .await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(files(d), ["notes/a.json", "notes/b.json"], "{run:?}");
+        assert_eq!(read(d, "notes/a.json")["title"], "open", "{run:?}");
+        assert_eq!(
+            std::fs::read_to_string(d.join("notes/b.json")).unwrap(),
+            mine
+        );
+        let mut errs: Vec<&str> = run.stderr.lines().collect();
+        errs.sort();
+        assert_eq!(
+            errs,
+            [
+                "! notes: 1 skipped; its draft is hidden from this key",
+                "? notes/b.json: its draft is hidden from this key; left as it is",
+            ],
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
+    /// A skipped document's files are found by the id they hold however they read: a
+    /// Markdown file push can't read, a file over the size push reads, one in a folder
+    /// below, and the other format beside one. Nothing is written over any of them (#523).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_skipped_documents_files_are_found_however_they_read(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        hiding_notes(&admin).await;
+        let hidden = create(&admin, "notes", json!({"title": "shut", "slug": "now"})).await;
+        publish(&admin, "notes", &hidden).await;
+        let mut open = std::collections::BTreeMap::new();
+        for slug in ["broken", "big", "md"] {
+            let id = create(&admin, "notes", json!({"title": "open", "slug": slug})).await;
+            open.insert(slug, id);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let kept = [
+            // Front matter push refuses, its id still on its own line.
+            (
+                "notes/broken.md",
+                format!("---\nid: '{hidden}'\ntitle: [shut\n---\nmine\n"),
+            ),
+            (
+                "notes/big.json",
+                format!(
+                    "{{\"title\": \"{}\", \"id\": \"{hidden}\"}}\n",
+                    "x".repeat(3 << 20)
+                ),
+            ),
+            // `md.json` is the name the readable `md` wants without --markdown.
+            (
+                "notes/md.md",
+                format!("---\nid: {hidden}\ntitle: mine\n---\n"),
+            ),
+            ("notes/deep/now.json", format!("{{\"id\": \"{hidden}\"}}\n")),
+        ];
+        for (rel, text) in &kept {
+            put(d, rel, text);
+        }
+        let key = editor_key(&admin).await;
+        let run = pull(port, &key, d, &["--collection", "notes"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        for (rel, text) in &kept {
+            assert_eq!(
+                &std::fs::read_to_string(d.join(rel)).unwrap(),
+                text,
+                "{rel}"
+            );
+        }
+        let mut want: Vec<String> = kept.iter().map(|(rel, _)| rel.to_string()).collect();
+        let mut lines = vec!["! notes: 1 skipped; its draft is hidden from this key".to_owned()];
+        for (rel, _) in &kept {
+            lines.push(format!(
+                "? {rel}: its draft is hidden from this key; left as it is"
+            ));
+        }
+        for (slug, id) in &open {
+            let by_id = format!("notes/{id}.json");
+            assert_eq!(read(d, &by_id)["slug"], *slug, "{run:?}");
+            lines.push(format!("! {by_id}: another document already took {slug}"));
+            want.push(by_id);
+        }
+        want.sort();
+        lines.sort();
+        assert_eq!(files(d), want, "{run:?}");
+        let mut errs: Vec<&str> = run.stderr.lines().collect();
+        errs.sort();
+        assert_eq!(errs, lines, "{run:?}");
+
+        // With --markdown, the readable `broken` and `md` want the Markdown names.
+        let run = pull(port, &key, d, &["--markdown", "--collection", "notes"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        for (rel, text) in &kept {
+            assert_eq!(
+                &std::fs::read_to_string(d.join(rel)).unwrap(),
+                text,
+                "{rel}"
+            );
+        }
+        for slug in ["broken", "md"] {
+            let took = format!(
+                "! notes/{}.md: another document already took {slug}\n",
+                open[slug]
+            );
+            assert!(run.stderr.contains(&took), "{run:?}");
+        }
+        admin.close().await;
+    }
+
+    /// A pulled folder that can't be read, where a document is skipped: its files can't
+    /// all be found, so nothing of that collection is written; the run goes on (#523).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_folder_that_cant_be_read_fails_a_collection_that_skips(pool: PgPool) {
+        use std::os::unix::fs::PermissionsExt;
+        let (port, admin, _) = site(pool.clone()).await;
+        hiding_notes(&admin).await;
+        let hidden = create(&admin, "notes", json!({"title": "shut", "slug": "a"})).await;
+        publish(&admin, "notes", &hidden).await;
+        create(&admin, "notes", json!({"title": "open", "slug": "b"})).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let locked = d.join("notes/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            // Root reads it anyway.
+            return;
+        }
+        let run = pull(
+            port,
+            &editor_key(&admin).await,
+            d,
+            &["--collection", "notes"],
+        )
+        .await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr.starts_with(
+                "✗ notes: couldn't look for the files of the documents it skips, so none was \
+                 written: can't read notes/locked: "
+            ),
+            "{run:?}"
+        );
+        assert_eq!(run.stderr.lines().count(), 1, "{run:?}");
+        assert_eq!(
+            run.lines().last().copied(),
+            Some("pulled 0: 0 written, 0 failed, 1 collection failed"),
+            "{run:?}"
+        );
+        assert!(!d.join("notes/b.json").exists(), "{run:?}");
+        admin.close().await;
+    }
+
+    /// A readable document whose name and id's name are both a skipped document's files
+    /// isn't written, and says so: not that its id came twice (#523).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_document_with_no_name_left_says_so(pool: PgPool) {
+        let (port, admin, _) = site(pool.clone()).await;
+        hiding_notes(&admin).await;
+        let hidden = create(&admin, "notes", json!({"title": "shut", "slug": "a"})).await;
+        publish(&admin, "notes", &hidden).await;
+        let open = create(&admin, "notes", json!({"title": "open", "slug": "a"})).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // The skipped document's file, renamed by hand to the readable one's id.
+        let by_id = format!("notes/{open}.json");
+        let mine = format!("{{\"id\": \"{hidden}\", \"title\": \"mine\"}}\n");
+        put(d, &by_id, &mine);
+        let run = pull(
+            port,
+            &editor_key(&admin).await,
+            d,
+            &["--collection", "notes"],
+        )
+        .await;
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert_eq!(std::fs::read_to_string(d.join(&by_id)).unwrap(), mine);
+        assert_eq!(files(d), [by_id.as_str()], "{run:?}");
+        let mut errs: Vec<&str> = run.stderr.lines().collect();
+        errs.sort();
+        let lost =
+            format!("✗ {by_id}: another document already took a, and this name too; not written");
+        let left = format!("? {by_id}: its draft is hidden from this key; left as it is");
+        assert_eq!(
+            errs,
+            [
+                "! notes: 1 skipped; its draft is hidden from this key",
+                left.as_str(),
+                lost.as_str(),
+            ],
+            "{run:?}"
+        );
+        assert_eq!(
+            run.lines().last().copied(),
+            Some("pulled 2: 0 written, 1 failed, 1 skipped"),
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
     /// A key that reads drafts only where a rule lets it skips the documents whose draft
     /// is hidden from it, rather than write their published copy as the working copy, and
     /// leaves their files alone (#523).
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn documents_whose_draft_the_key_cant_read_are_skipped(pool: PgPool) {
         let (port, admin, _) = site(pool.clone()).await;
-        // Drafts read only where the title is "open".
-        support::apply_schema(
-            &admin,
-            json!({"slug": "notes", "versions": {"drafts": true},
-                   "access": {"readDrafts": {"title": {"equals": "open"}}}, "fields": [
-                {"name": "title", "type": "text"},
-                {"name": "slug", "type": "slug"},
-            ]}),
-        )
-        .await;
+        hiding_notes(&admin).await;
         // Readable: a draft never published, and a live note.
         create(&admin, "notes", json!({"title": "open", "slug": "fresh"})).await;
         let live = create(&admin, "notes", json!({"title": "open", "slug": "live"})).await;
@@ -4809,11 +5043,10 @@ mod pull_files {
         admin.close().await;
     }
 
-    /// A skipped upload keeps its file and sidecar: another upload of the same filename,
-    /// which filenames scoped by `alt` allow, is written by its id rather than over them
-    /// (#523).
-    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-    async fn a_skipped_uploads_file_isnt_written_over(pool: PgPool) {
+    /// `media`, filenames scoped by `alt`, with drafts an Editor reads only where `alt`
+    /// is "open": a hidden upload live as `x.txt` and a readable draft named `x.txt` too.
+    /// The port, the Admin, the Editor's key and the two ids.
+    async fn scoped_media(pool: PgPool) -> (u16, support::Admin, String, String, String) {
         let (port, admin) = support::serve(pool).await;
         support::apply_schema(
             &admin,
@@ -4824,56 +5057,148 @@ mod pull_files {
         )
         .await;
         let key = support::key(&admin, &["*:write"]).await;
-        // Hidden: live as `x.txt`.
-        let doc = upload(
-            port,
-            &key,
-            Method::POST,
-            "/api/media",
-            "x.txt",
-            b"live",
-            json!({"alt": "shut"}),
-        )
-        .await;
-        let hidden = doc["id"].as_str().unwrap().to_owned();
+        let mut ids = Vec::new();
+        for (bytes, alt) in [(b"live", "shut"), (b"open", "open")] {
+            let doc = upload(
+                port,
+                &key,
+                Method::POST,
+                "/api/media",
+                "x.txt",
+                bytes,
+                json!({ "alt": alt }),
+            )
+            .await;
+            assert_eq!(doc["filename"], "x.txt", "{doc}");
+            ids.push(doc["id"].as_str().unwrap().to_owned());
+        }
         let (status, res) = admin
-            .send(Method::POST, &format!("/api/media/{hidden}/publish"), None)
+            .send(
+                Method::POST,
+                &format!("/api/media/{}/publish", ids[0]),
+                None,
+            )
             .await;
         assert_eq!(status, 200, "{res}");
-        // Readable: a draft named `x.txt` too, in its own scope.
-        let doc = upload(
-            port,
-            &key,
-            Method::POST,
-            "/api/media",
-            "x.txt",
-            b"open",
-            json!({"alt": "open"}),
-        )
-        .await;
-        assert_eq!(doc["filename"], "x.txt", "{doc}");
-        let open = doc["id"].as_str().unwrap().to_owned();
+        let reader = support::user_key(&admin, "editor", &["media:read:drafts"]).await;
+        let open = ids.pop().unwrap();
+        (port, admin, reader, ids.pop().unwrap(), open)
+    }
 
+    /// A skipped upload keeps its file and sidecar: another upload of the same filename,
+    /// which filenames scoped by `alt` allow, is written by its id rather than over them
+    /// (#523).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_skipped_uploads_file_isnt_written_over(pool: PgPool) {
+        let (port, admin, reader, hidden, open) = scoped_media(pool).await;
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         let sidecar = format!("{{\"id\": \"{hidden}\", \"alt\": \"mine\"}}\n");
         put(d, "media/x.txt", "mine");
         put(d, "media/x.txt.json", &sidecar);
-        let reader = support::user_key(&admin, "editor", &["media:read:drafts"]).await;
         let run = pull(port, &reader, d, &["--files", "--collection", "media"]).await;
         assert_eq!(run.code, Some(0), "{run:?}");
         assert_eq!(read(d, "media/x.txt"), b"mine");
         assert_eq!(read(d, "media/x.txt.json"), sidecar.as_bytes());
         let by_id = format!("media/{open}.txt");
         assert_eq!(read(d, &by_id), b"open", "{run:?}");
-        assert!(
-            run.stderr
-                .contains("? media/x.txt: its draft is hidden from this key; left as it is\n"),
+        let mut want = vec![
+            "media/x.txt".to_owned(),
+            "media/x.txt.json".to_owned(),
+            by_id.clone(),
+            format!("{by_id}.json"),
+        ];
+        want.sort();
+        assert_eq!(pull_json::files(d), want, "{run:?}");
+        let mut errs: Vec<&str> = run.stderr.lines().collect();
+        errs.sort();
+        let took = format!("! {by_id}: another document already took x.txt");
+        assert_eq!(
+            errs,
+            [
+                took.as_str(),
+                "! media: 1 skipped; its draft is hidden from this key",
+                "? media/x.txt: its draft is hidden from this key; left as it is",
+            ],
             "{run:?}"
         );
-        assert!(
-            run.stderr
-                .contains("! media: 1 skipped; its draft is hidden from this key\n"),
+        admin.close().await;
+    }
+
+    /// A skipped upload's name, held by a file with no sidecar to say whose it is, is
+    /// taken for it all the same: another upload is written by its id beside it, and the
+    /// file is listed (#523).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_skipped_uploads_name_is_taken_with_no_sidecar_there(pool: PgPool) {
+        let (port, admin, reader, _, open) = scoped_media(pool).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        put(d, "media/x.txt", "mine");
+        let run = pull(port, &reader, d, &["--files", "--collection", "media"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(read(d, "media/x.txt"), b"mine");
+        let by_id = format!("media/{open}.txt");
+        assert_eq!(read(d, &by_id), b"open", "{run:?}");
+        let mut want = vec![
+            "media/x.txt".to_owned(),
+            by_id.clone(),
+            format!("{by_id}.json"),
+        ];
+        want.sort();
+        assert_eq!(pull_json::files(d), want, "{run:?}");
+        let mut errs: Vec<&str> = run.stderr.lines().collect();
+        errs.sort();
+        let took = format!("! {by_id}: another document already took x.txt");
+        assert_eq!(
+            errs,
+            [
+                took.as_str(),
+                "! media: 1 skipped; its draft is hidden from this key",
+                "? media/x.txt: not written by this pull; left as it is",
+            ],
+            "{run:?}"
+        );
+        admin.close().await;
+    }
+
+    /// A skipped upload's name is a readable upload's where that one's file and sidecar
+    /// are there: it's written in place, and the skipped one's file under its id is left
+    /// as it is (#523).
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn a_readable_uploads_file_keeps_its_name_beside_a_skipped_one(pool: PgPool) {
+        let (port, admin, reader, hidden, open) = scoped_media(pool).await;
+        // As a key reading every draft pulled them: the hidden one by its id.
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let theirs = format!("{{\"id\": \"{open}\", \"alt\": \"old\"}}\n");
+        put(d, "media/x.txt", "old");
+        put(d, "media/x.txt.json", &theirs);
+        let hidden_at = format!("media/{hidden}.txt");
+        let sidecar = format!("{{\"id\": \"{hidden}\", \"alt\": \"mine\"}}\n");
+        put(d, &hidden_at, "mine");
+        put(d, &format!("{hidden_at}.json"), &sidecar);
+        let run = pull(port, &reader, d, &["--files", "--collection", "media"]).await;
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(read(d, "media/x.txt"), b"open", "{run:?}");
+        assert_eq!(read(d, &hidden_at), b"mine");
+        assert_eq!(read(d, &format!("{hidden_at}.json")), sidecar.as_bytes());
+        let mut want = vec![
+            "media/x.txt".to_owned(),
+            "media/x.txt.json".to_owned(),
+            hidden_at.clone(),
+            format!("{hidden_at}.json"),
+        ];
+        want.sort();
+        assert_eq!(pull_json::files(d), want, "{run:?}");
+        let mut errs: Vec<&str> = run.stderr.lines().collect();
+        errs.sort();
+        let left = format!("? {hidden_at}: its draft is hidden from this key; left as it is");
+        assert_eq!(
+            errs,
+            [
+                "! media: 1 skipped; its draft is hidden from this key",
+                left.as_str(),
+            ],
             "{run:?}"
         );
         admin.close().await;
@@ -4933,10 +5258,26 @@ mod pull_files {
         assert_eq!(run.code, Some(0), "{run:?}");
         assert_eq!(read(d, "media/old.txt"), b"mine");
         assert_eq!(read(d, "media/old.txt.json"), sidecar.as_bytes());
-        assert_eq!(read(d, &format!("media/{open}.txt")), b"open", "{run:?}");
-        assert!(
-            run.stderr
-                .contains("? media/old.txt: its draft is hidden from this key; left as it is\n"),
+        let by_id = format!("media/{open}.txt");
+        assert_eq!(read(d, &by_id), b"open", "{run:?}");
+        let mut want = vec![
+            "media/old.txt".to_owned(),
+            "media/old.txt.json".to_owned(),
+            by_id.clone(),
+            format!("{by_id}.json"),
+        ];
+        want.sort();
+        assert_eq!(pull_json::files(d), want, "{run:?}");
+        let mut errs: Vec<&str> = run.stderr.lines().collect();
+        errs.sort();
+        let took = format!("! {by_id}: another document already took old.txt");
+        assert_eq!(
+            errs,
+            [
+                took.as_str(),
+                "! media: 1 skipped; its draft is hidden from this key",
+                "? media/old.txt: its draft is hidden from this key; left as it is",
+            ],
             "{run:?}"
         );
         admin.close().await;

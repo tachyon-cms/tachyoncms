@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -115,6 +115,12 @@ struct Run<'a> {
     untidy: bool,
     /// The documents skipped, whose files are left as they are.
     hidden: HashSet<Uuid>,
+    /// The id each file read to protect skipped documents' files holds, and whether push's
+    /// reader judged it, so the leftover pass doesn't read it again. An upload's is under
+    /// its file, read from its sidecar.
+    stored: HashMap<PathBuf, (Option<Uuid>, bool)>,
+    /// The names taken for skipped documents: kept, not written, so still listed.
+    kept: HashSet<PathBuf>,
 }
 
 impl<'a> Run<'a> {
@@ -131,6 +137,8 @@ impl<'a> Run<'a> {
             lost: HashSet::new(),
             untidy: false,
             hidden: HashSet::new(),
+            stored: HashMap::new(),
+            kept: HashSet::new(),
         }
     }
 
@@ -213,60 +221,91 @@ impl<'a> Run<'a> {
         if wrote || self.noted.contains_key(rel) {
             return;
         }
-        let (id, judged) = self.stored_id(site, collection, rel);
+        let (id, judged) = match self.stored.get(rel) {
+            Some(known) => *known,
+            None => self.stored_id(site, collection, rel),
+        };
         self.left(rel, id, judged);
     }
 
-    /// The id document file `rel` holds, and whether push's reader judged it.
+    /// The id document file `rel` holds, and whether push's reader judged it. Not judged
+    /// (unreadable, over the size push reads, or `users`, which push refuses), the id is
+    /// read as it's written: a JSON file's own `id`, or a Markdown file's front matter
+    /// `id:` line.
     fn stored_id(&self, site: &Site, collection: &str, rel: &Path) -> (Option<Uuid>, bool) {
-        let src = files::read_text(self.dir, rel).ok();
-        match src
-            .as_deref()
-            .map(|s| read_document(site, collection, rel, s))
-        {
+        let read = files::read_text(self.dir, rel)
+            .ok()
+            .map(|src| read_document(site, collection, rel, &src));
+        match read {
             Some(Ok(input)) => (input.id, true),
-            // Not judged (unreadable, or `users`, which push refuses): only a JSON file's
-            // own `id` is read.
-            _ => (
-                src.as_deref().filter(|_| is_json(rel)).and_then(json_id),
-                false,
-            ),
+            _ => (raw_id(self.dir, rel), false),
         }
+    }
+
+    /// The id the file at `rel` holds, from the walk's reading or read now: an upload's
+    /// from its sidecar.
+    fn id_at(&self, site: &Site, collection: &str, rel: &Path, upload: bool) -> Option<Uuid> {
+        if let Some((id, _)) = self.stored.get(rel) {
+            return *id;
+        }
+        match upload {
+            true => raw_id(self.dir, &sidecar_of(rel)),
+            false => self.stored_id(site, collection, rel).0,
+        }
+    }
+
+    /// Whether a skipped document may take `rel`: nothing there, or a file holding no
+    /// id, or a skipped document's. A file holding another document's id is that one's.
+    fn spare(&self, site: &Site, collection: &str, rel: &Path, upload: bool) -> bool {
+        (self.id_at(site, collection, rel, upload)).is_none_or(|id| self.hidden.contains(&id))
     }
 
     /// Takes every file under `folder` that holds a skipped document's id, whatever its
     /// name, so no document is written over a skipped one's file under an older name. A
-    /// folder that can't be read stops the run, as the walk would leave those files bare.
+    /// document file's other-format twin goes with it, as the name the skipped document
+    /// has now takes both, unless another document's file is there. Each id read is kept
+    /// for the leftover pass.
     fn take_hidden(&mut self, site: &Site, folder: &str, upload: bool) -> Result<(), Fatal> {
         let walked = files::walk(self.dir, &[folder.to_owned()], &|_| upload)?.entries;
+        let mut taken = Vec::new();
         for e in walked {
             match e {
                 Entry::Document { collection, path } => {
-                    if (self.stored_id(site, &collection, &path).0)
-                        .is_some_and(|id| self.hidden.contains(&id))
-                    {
-                        self.claims.take(self.dir, &path);
+                    let known = self.stored_id(site, &collection, &path);
+                    if known.0.is_some_and(|id| self.hidden.contains(&id)) {
+                        taken.push((collection, path.clone()));
                     }
+                    self.stored.insert(path, known);
                 }
-                Entry::Upload {
-                    file,
-                    sidecar: Some(sidecar),
-                    ..
-                } => {
-                    let id = files::read_text(self.dir, &sidecar).ok();
-                    if id
-                        .as_deref()
-                        .and_then(json_id)
-                        .is_some_and(|id| self.hidden.contains(&id))
+                Entry::Upload { file, sidecar, .. } => {
+                    let id = sidecar.as_deref().and_then(|s| raw_id(self.dir, s));
+                    if let Some(sidecar) = sidecar
+                        && id.is_some_and(|id| self.hidden.contains(&id))
                     {
-                        self.claims
-                            .take_all(self.dir, &[file.as_path(), sidecar.as_path()]);
+                        self.keep(&file);
+                        self.keep(&sidecar);
                     }
+                    self.stored.insert(file, (id, id.is_some()));
                 }
-                _ => {}
+                Entry::Skipped { .. } => {}
+            }
+        }
+        // Twins after every file is read, so a twin's own id is known.
+        for (collection, path) in taken {
+            self.keep(&path);
+            let twin = path.with_extension(if is_json(&path) { "md" } else { "json" });
+            if self.spare(site, &collection, &twin, false) {
+                self.keep(&twin);
             }
         }
         Ok(())
+    }
+
+    /// Takes `rel` for a skipped document, if no other took it.
+    fn keep(&mut self, rel: &Path) {
+        if self.claims.take(self.dir, rel) {
+            self.kept.insert(rel.to_owned());
+        }
     }
 
     /// `file`, an upload's file under a pulled upload folder, with its sidecar if any:
@@ -274,12 +313,15 @@ impl<'a> Run<'a> {
     /// Never removed.
     fn leftover_upload(&self, file: &Path, sidecar: Option<&Path>) {
         let wrote = fs::symlink_metadata(self.dir.join(file)).is_ok_and(|m| self.claims.has(&m));
-        let id = sidecar
-            .and_then(|s| files::read_text(self.dir, s).ok())
-            .and_then(|src| json_id(&src));
-        // Taken for a skipped upload, it's still listed: nothing was said about it.
-        let skipped = id.is_some_and(|id| self.hidden.contains(&id));
-        if wrote || (self.claims.taken(file) && !skipped) {
+        let id = match self.stored.get(file) {
+            Some((id, _)) => *id,
+            None => sidecar.and_then(|s| raw_id(self.dir, s)),
+        };
+        // Taken for a skipped upload, or its document written elsewhere, it's still
+        // listed: nothing was said about it.
+        let said = !self.kept.contains(file)
+            && !id.is_some_and(|id| self.hidden.contains(&id) || self.ids.contains_key(&id));
+        if wrote || (self.claims.taken(file) && said) {
             return;
         }
         self.left(file, id, id.is_some());
@@ -489,6 +531,7 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
         let (docs, hidden): (Vec<_>, Vec<_>) = (docs.into_iter())
             .partition(|(d, _)| d.get("_draftHidden") != Some(&Value::Bool(true)));
         let mut skipped = 0;
+        let mut wanted = Vec::new();
         for (d, _) in &hidden {
             let Some(id) = d.get("id").and_then(Value::as_str).and_then(as_id) else {
                 run.fail(&format!("{slug}: the server sent a document without an id"));
@@ -511,14 +554,33 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                     vec![at("json"), at("md")]
                 }
             };
+            wanted.push(names);
+        }
+        let upload = r.schema.upload.is_some();
+        // Their files under any name first, then the names they have now where no other
+        // document's file is.
+        if skipped > 0
+            && let Err(Fatal(why)) = run.take_hidden(&site, folder, upload)
+        {
+            run.fail_collection(&format!(
+                "{slug}: couldn't look for the files of the documents it skips, so none \
+                 was written: {why}"
+            ));
+            continue;
+        }
+        for names in wanted {
+            // An upload's file and sidecar go together, by the sidecar's id.
+            let spare = match upload {
+                true => run.spare(&site, folder, &names[0], true),
+                false => true,
+            };
             for rel in names {
-                run.claims.take(run.dir, &rel);
+                if spare && (upload || run.spare(&site, folder, &rel, false)) {
+                    run.keep(&rel);
+                }
             }
         }
         run.skipped += skipped;
-        if skipped > 0 {
-            run.take_hidden(&site, folder, r.schema.upload.is_some())?;
-        }
         let why = match skipped {
             0 => None,
             1 => Some("1 skipped; its draft is hidden from this key".to_owned()),
@@ -596,8 +658,21 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
                 let by_id = Path::new(folder).join(format!("{id}.{ext}"));
                 let took = match name {
                     Some(name) if rel != by_id && run.claims.take(run.dir, &by_id) => name,
+                    // Its id came once (checked above): a skipped document's file, or a
+                    // name folding to one already written, holds this name too.
                     _ => {
-                        run.fail(&format!("{slug}: the server sent {id} twice"));
+                        let why = match name.filter(|_| rel != by_id) {
+                            Some(name) => format!(
+                                "another document already took {}, and this name too; not \
+                                 written",
+                                client.their_words(name)
+                            ),
+                            None => "another document's file already has this name; not \
+                                     written"
+                                .into(),
+                        };
+                        run.lost.insert(id);
+                        run.fail(&format!("{}: {why}", by_id.display()));
                         continue;
                     }
                 };
@@ -781,8 +856,18 @@ async fn pull_file(
     };
     if !take(&name) {
         let by = upload_by_id(filename, id);
+        // Its id came once (checked by the caller): a skipped upload's file, or a name
+        // folding to one already written, holds this name too.
         if by == name || !take(&by) {
-            run.fail(&format!("{slug}: the server sent {id} twice"));
+            let why = match by == name {
+                true => "another document's file already has this name; not written".into(),
+                false => format!(
+                    "another document already took {}, and this name too; not written",
+                    client.their_words(filename)
+                ),
+            };
+            run.lost.insert(id);
+            run.fail(&format!("{}: {why}", folder.join(&by).display()));
             return Ok(());
         }
         name = by;
@@ -949,10 +1034,36 @@ fn is_json(rel: &Path) -> bool {
     rel.extension().is_some_and(|e| e == "json")
 }
 
-/// The `id` a JSON document carries, if it's an id.
-fn json_id(src: &str) -> Option<Uuid> {
-    let v: Value = serde_json::from_str(src).ok()?;
-    v.get("id")?.as_str().and_then(as_id)
+/// The `id` the document file or sidecar `rel` under `dir` holds as written, read whole
+/// whatever its size: a JSON file's own `id`, or the `id:` line of a Markdown file's front
+/// matter, whether or not the rest of it reads. No link is followed.
+fn raw_id(dir: &Path, rel: &Path) -> Option<Uuid> {
+    #[derive(serde::Deserialize)]
+    struct Id {
+        id: Option<String>,
+    }
+    let (file, _) = files::open_inside(dir, rel).ok()?;
+    let file = BufReader::new(file);
+    if is_json(rel) {
+        let found: Id = serde_json::from_reader(file).ok()?;
+        return found.id.as_deref().and_then(as_id);
+    }
+    // Front matter is short: past 64 KiB, push refuses it whatever it holds.
+    let mut lines = file.take(64 * 1024).lines().map_while(Result::ok);
+    if lines.next()?.trim_start_matches('\u{feff}').trim_end() != "---" {
+        return None;
+    }
+    lines
+        .take_while(|l| l.trim_end() != "---")
+        .find_map(|l| l.strip_prefix("id:").map(|v| v.trim().to_owned()))
+        .and_then(|v| as_id(v.trim_matches(|c| c == '"' || c == '\'')))
+}
+
+/// The sidecar of upload file `file`.
+fn sidecar_of(file: &Path) -> PathBuf {
+    let mut sidecar = file.as_os_str().to_owned();
+    sidecar.push(".json");
+    sidecar.into()
 }
 
 /// A document's copies: its working copy, and its published copy where there is one.
