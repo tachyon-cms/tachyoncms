@@ -692,7 +692,7 @@
                   <!-- Beside the link, so it isn't part of the file's name. -->
                   {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
                   <div class="actions">
-                    <a href={docHref(slug, doc.id)}>{may(slug, "update", rows.own, doc.id) ? t("list.edit") : t("list.view")}</a>
+                    <a href={docHref(slug, doc.id)}>{may(slug, "update", rows.own, doc.id) ? t("list.edit") : t("list.view")} <span class="vh">{name}</span></a>
                     {#if may(slug, "delete", rows.own, doc.id)}
                       <span aria-hidden="true">|</span>
                       <button type="button" class="link" disabled={busy} onclick={() => trash(doc)}>

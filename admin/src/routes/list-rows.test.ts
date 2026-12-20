@@ -56,12 +56,13 @@ test("a post the caller can read but not change offers View, and no Trash or che
   as("conditional");
   render(ListPage);
   const other = await row("Theirs");
-  expect(other.getByRole("link", { name: "View" }).getAttribute("href")).toBe("/admin/collections/posts/theirs/");
-  expect(other.queryByRole("link", { name: "Edit" })).toBeNull();
+  // Each link names its row, as Trash does.
+  expect(other.getByRole("link", { name: "View Theirs" }).getAttribute("href")).toBe("/admin/collections/posts/theirs/");
+  expect(other.queryByRole("link", { name: /^Edit/ })).toBeNull();
   expect(other.queryByRole("button", { name: /Trash/ })).toBeNull();
   expect(other.queryByRole("checkbox")).toBeNull();
   const mine = await row("Mine");
-  expect(mine.getByRole("link", { name: "Edit" })).toBeTruthy();
+  expect(mine.getByRole("link", { name: "Edit Mine" })).toBeTruthy();
   expect(mine.getByRole("button", { name: /Trash/ })).toBeTruthy();
   expect(mine.getByRole("checkbox", { name: /Mine/ })).toBeTruthy();
   // One request for the page's answers, not one per row.
@@ -80,7 +81,7 @@ test("a post the caller can't change but may trash keeps its checkbox and Trash"
   theirs = { update: false, delete: true };
   render(ListPage);
   const other = await row("Theirs");
-  expect(other.getByRole("link", { name: "View" })).toBeTruthy();
+  expect(other.getByRole("link", { name: "View Theirs" })).toBeTruthy();
   expect(other.getByRole("button", { name: /Trash/ })).toBeTruthy();
   expect(other.getByRole("checkbox")).toBeTruthy();
 });
@@ -98,8 +99,8 @@ test("a page with nothing the caller may pick disables Select all on this page",
 test("a role that can't update the collection sees View everywhere, without asking", async () => {
   as(false);
   render(ListPage);
-  expect((await row("Theirs")).getByRole("link", { name: "View" })).toBeTruthy();
-  expect((await row("Mine")).getByRole("link", { name: "View" })).toBeTruthy();
+  expect((await row("Theirs")).getByRole("link", { name: "View Theirs" })).toBeTruthy();
+  expect((await row("Mine")).getByRole("link", { name: "View Mine" })).toBeTruthy();
   expect(sent().some((u) => u.includes("/access"))).toBe(false);
 });
 
@@ -107,7 +108,7 @@ test("an Editor's rows are as before, with no answers asked for", async () => {
   as(true);
   render(ListPage);
   const other = await row("Theirs");
-  expect(other.getByRole("link", { name: "Edit" })).toBeTruthy();
+  expect(other.getByRole("link", { name: "Edit Theirs" })).toBeTruthy();
   expect(other.getByRole("checkbox")).toBeTruthy();
   expect(sent().some((u) => u.includes("/access"))).toBe(false);
 });

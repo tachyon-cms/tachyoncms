@@ -150,8 +150,10 @@ test.describe("the list", { tag: "@cross" }, () => {
     await expect(page.getByRole("link", { name: "Add new" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Trash/ })).toHaveCount(0);
     // Nothing here is theirs to change, so each row offers View, not Edit.
-    await expect(page.getByRole("link", { name: "View", exact: true })).toHaveCount(2);
-    await expect(page.getByRole("link", { name: "Edit", exact: true })).toHaveCount(0);
+    // Each names its row, as Trash does.
+    await expect(page.getByRole("link", { name: "View Keep me", exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "View Read me", exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: /^Edit / })).toHaveCount(0);
     await expectAccessible(page);
 
     // An Editor has Trash, with Undo.
