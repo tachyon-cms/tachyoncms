@@ -15,7 +15,7 @@
   import { afterRefusal, describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
   import { BUILT_INS, columnsFor, fieldOf, sortable } from "#lib/list/columns.ts";
   import Folders from "#lib/list/Folders.svelte";
-  import { may, pickable, rowAccess } from "#lib/list/access.ts";
+  import { conditional, may, pickable, rowAccess } from "#lib/list/access.ts";
   import type { DocAccess } from "#lib/edit/save.ts";
   import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
   import { foldersOn, forSchema, searches, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
@@ -249,14 +249,23 @@
     error = undefined;
     loading = key;
     request<Answer>("GET", `/api/${slug}`, { query, signal: ctl.signal })
-      // Each row's own answer comes with the rows, so its links show once, as they'll stay.
-      .then(async (a) => ({ ...a, own: await rowAccess(from, a.docs, ctl.signal) }))
       .finally(() => {
         if (!ctl.signal.aborted) loading = undefined;
       })
       .then((a) => {
         const again = answer?.slug === from;
-        answer = { ...a, slug: from, key };
+        // The rows show at once. Until their own answers come, a re-read keeps the last ones
+        // for the rows they cover (so their picks stay), and any other row is read-only.
+        answer = { ...a, own: again ? answer?.own : undefined, slug: from, key };
+        rowAccess(from, a.docs, ctl.signal)
+          .then((own) => {
+            if (!ctl.signal.aborted && answer) answer = { ...answer, own };
+          })
+          .catch((e: unknown) => {
+            if (ctl.signal.aborted || !answer) return;
+            answer = { ...answer, own: new Map() };
+            fail(e);
+          });
         // A link that held focus can go with the reload (Next onto the last page, Clear);
         // focus then lands on the heading rather than the whole page (WCAG 2.4.3).
         if (again) void tick().then(() => document.activeElement === document.body && heading?.focus({ preventScroll: true }));
@@ -550,7 +559,7 @@
           actions={bulk}
           count={matching ? rows.totalDocs : picks.size}
           onPage={onPage.length}
-          pageFull={pageFull && onPage.length === rows.docs.length}
+          pageFull={pageFull && onPage.length === rows.docs.length && !conditional(slug)}
           total={rows.totalDocs}
           {matching}
           onselectall={() => (matching = true)}

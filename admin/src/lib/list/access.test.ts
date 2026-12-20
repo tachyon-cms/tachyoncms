@@ -31,7 +31,8 @@ test("the rows' own answers come in one request, only where an answer is conditi
   fetchMock.mockResolvedValueOnce(json(200, { mine: { update: true }, theirs: { update: false } }));
   const got = await rowAccess("posts", [{ id: "mine" }, { id: "theirs" }, { id: "gone" }]);
   expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/posts/access?ids=mine,theirs,gone"]);
-  expect(["mine", "theirs", "gone"].map((id) => may("posts", "update", got, id))).toEqual([true, false, true]);
+  // An answer that didn't come is a no: the safe side, and the server judges anyway.
+  expect(["mine", "theirs", "gone"].map((id) => may("posts", "update", got, id))).toEqual([true, false, false]);
 
   // Update for everyone, delete by a filter: still asked, for the Trash links.
   as(true, "conditional");
@@ -56,10 +57,17 @@ test("a row is pickable when any bulk action on offer may touch it", () => {
   expect(pickable("posts", offer(false, true, true), own, "a")).toBe(false);
 });
 
-test("a failed answer leaves every row as it was; an abort ends the read", async () => {
+test("a row whose own answer hasn't come may do only what the collection allows outright", () => {
+  as("conditional", true);
+  expect(may("posts", "update", undefined, "a")).toBe(false);
+  expect(may("posts", "update", new Map(), "a")).toBe(false);
+  expect(may("posts", "delete", undefined, "a")).toBe(true);
+});
+
+test("a failed answer is the caller's to show; an abort ends the read", async () => {
   as("conditional");
   fetchMock.mockResolvedValueOnce(json(500, { title: "Oops" }));
-  expect((await rowAccess("posts", [{ id: "a" }])).size).toBe(0);
+  await expect(rowAccess("posts", [{ id: "a" }])).rejects.toMatchObject({ status: 500 });
 
   const ctl = new AbortController();
   fetchMock.mockImplementation(async () => {

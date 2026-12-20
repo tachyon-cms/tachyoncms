@@ -62,7 +62,7 @@ test("a post the caller can read but not change offers View, and no Trash or che
   expect(other.queryByRole("button", { name: /Trash/ })).toBeNull();
   expect(other.queryByRole("checkbox")).toBeNull();
   const mine = await row("Mine");
-  expect(mine.getByRole("link", { name: "Edit Mine" })).toBeTruthy();
+  expect(await mine.findByRole("link", { name: "Edit Mine" })).toBeTruthy();
   expect(mine.getByRole("button", { name: /Trash/ })).toBeTruthy();
   expect(mine.getByRole("checkbox", { name: /Mine/ })).toBeTruthy();
   // One request for the page's answers, not one per row.
@@ -82,7 +82,7 @@ test("a post the caller can't change but may trash keeps its checkbox and Trash"
   render(ListPage);
   const other = await row("Theirs");
   expect(other.getByRole("link", { name: "View Theirs" })).toBeTruthy();
-  expect(other.getByRole("button", { name: /Trash/ })).toBeTruthy();
+  expect(await other.findByRole("button", { name: /Trash/ })).toBeTruthy();
   expect(other.getByRole("checkbox")).toBeTruthy();
 });
 
@@ -93,7 +93,60 @@ test("a page with nothing the caller may pick disables Select all on this page",
   );
   render(ListPage);
   await row("Mine");
+  await vi.waitFor(() => expect(sent().filter((u) => u.includes("/access"))).toHaveLength(1));
   expect(pageBox().disabled).toBe(true);
+});
+
+test("rows show before their answers, read-only until the answers say otherwise", async () => {
+  as("conditional");
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  vi.mocked(fetch).mockImplementation(async (url) => {
+    if (!String(url).startsWith("/api/posts/access?")) return answer({ docs, totalDocs: 2 });
+    await held;
+    return answer({ mine: { update: true, delete: true }, theirs });
+  });
+  render(ListPage);
+  const mine = await row("Mine");
+  expect(mine.getByRole("link", { name: "View Mine" })).toBeTruthy();
+  expect(mine.queryByRole("button", { name: /Trash/ })).toBeNull();
+  expect(mine.queryByRole("checkbox")).toBeNull();
+  release();
+  expect(await mine.findByRole("link", { name: "Edit Mine" })).toBeTruthy();
+  expect(mine.getByRole("checkbox", { name: /Mine/ })).toBeTruthy();
+});
+
+test("a failed answer shows its error and leaves the rows read-only", async () => {
+  as("conditional");
+  vi.mocked(fetch).mockImplementation(async (url) =>
+    String(url).startsWith("/api/posts/access?")
+      ? new Response(JSON.stringify({ title: "Oops", status: 500 }), { status: 500, headers: { "content-type": "application/problem+json" } })
+      : answer({ docs, totalDocs: 2 }),
+  );
+  render(ListPage);
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  const mine = await row("Mine");
+  expect(mine.getByRole("link", { name: "View Mine" })).toBeTruthy();
+  expect(mine.queryByRole("button", { name: /Trash/ })).toBeNull();
+  expect(mine.queryByRole("checkbox")).toBeNull();
+});
+
+test("a page of only the caller's own offers no Select all that would reach others' posts", async () => {
+  as("conditional");
+  const own = [
+    { id: "mine", title: "Mine", updatedAt: "2026-12-14T10:00:00.000Z" },
+    { id: "also", title: "Also mine", updatedAt: "2026-12-14T09:00:00.000Z" },
+  ];
+  const yes = { update: true, delete: true };
+  vi.mocked(fetch).mockImplementation(async (url) =>
+    String(url).startsWith("/api/posts/access?") ? answer({ mine: yes, also: yes }) : answer({ docs: own, totalDocs: 3 }),
+  );
+  render(ListPage);
+  await (await row("Mine")).findByRole("checkbox", { name: /Mine/ });
+  pageBox().click();
+  await vi.waitFor(() => expect(pageBox().checked).toBe(true));
+  expect(screen.getByText("2 selected")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^Select all \d/ })).toBeNull();
 });
 
 test("a role that can't update the collection sees View everywhere, without asking", async () => {
@@ -119,6 +172,20 @@ test("Recently edited marks a post the caller can only view", async () => {
   const other = (await screen.findByRole("link", { name: "Theirs" })).closest("li")!;
   expect(other.textContent).toContain("View only");
   expect((await screen.findByRole("link", { name: "Mine" })).closest("li")!.textContent).not.toContain("View only");
+});
+
+test("Recently edited whose answers fail says so and marks every post View only", async () => {
+  as("conditional");
+  vi.mocked(fetch).mockImplementation(async (url) =>
+    String(url).startsWith("/api/posts/access?")
+      ? new Response(JSON.stringify({ title: "Oops", status: 500 }), { status: 500, headers: { "content-type": "application/problem+json" } })
+      : answer({ docs, totalDocs: 2 }),
+  );
+  render(Dashboard);
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  for (const name of ["Mine", "Theirs"]) {
+    expect((await screen.findByRole("link", { name })).closest("li")!.textContent).toContain("View only");
+  }
 });
 
 test("the media grid offers no checkbox or Trash on a file the caller can't change", () => {

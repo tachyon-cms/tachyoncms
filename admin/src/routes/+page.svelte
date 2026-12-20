@@ -54,7 +54,8 @@
       },
     });
     const { singular } = labelOf(s);
-    const own = await rowAccess(s.slug, docs);
+    // Failed, every post shows View only, and the banner says why.
+    const own = await rowAccess(s.slug, docs).catch((e: unknown) => void fail(e));
     return docs.map((d) => ({
       href: docHref(s.slug, d.id),
       title: titleOf(s, d),
