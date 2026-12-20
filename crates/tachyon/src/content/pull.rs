@@ -213,8 +213,14 @@ impl<'a> Run<'a> {
         if wrote || self.noted.contains_key(rel) {
             return;
         }
+        let (id, judged) = self.stored_id(site, collection, rel);
+        self.left(rel, id, judged);
+    }
+
+    /// The id document file `rel` holds, and whether push's reader judged it.
+    fn stored_id(&self, site: &Site, collection: &str, rel: &Path) -> (Option<Uuid>, bool) {
         let src = files::read_text(self.dir, rel).ok();
-        let (id, judged) = match src
+        match src
             .as_deref()
             .map(|s| read_document(site, collection, rel, s))
         {
@@ -225,8 +231,42 @@ impl<'a> Run<'a> {
                 src.as_deref().filter(|_| is_json(rel)).and_then(json_id),
                 false,
             ),
-        };
-        self.left(rel, id, judged);
+        }
+    }
+
+    /// Takes every file under `folder` that holds a skipped document's id, whatever its
+    /// name, so no document is written over a skipped one's file under an older name. A
+    /// folder that can't be read stops the run, as the walk would leave those files bare.
+    fn take_hidden(&mut self, site: &Site, folder: &str, upload: bool) -> Result<(), Fatal> {
+        let walked = files::walk(self.dir, &[folder.to_owned()], &|_| upload)?.entries;
+        for e in walked {
+            match e {
+                Entry::Document { collection, path } => {
+                    if (self.stored_id(site, &collection, &path).0)
+                        .is_some_and(|id| self.hidden.contains(&id))
+                    {
+                        self.claims.take(self.dir, &path);
+                    }
+                }
+                Entry::Upload {
+                    file,
+                    sidecar: Some(sidecar),
+                    ..
+                } => {
+                    let id = files::read_text(self.dir, &sidecar).ok();
+                    if id
+                        .as_deref()
+                        .and_then(json_id)
+                        .is_some_and(|id| self.hidden.contains(&id))
+                    {
+                        self.claims
+                            .take_all(self.dir, &[file.as_path(), sidecar.as_path()]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// `file`, an upload's file under a pulled upload folder, with its sidecar if any:
@@ -476,6 +516,9 @@ async fn run(args: &PullArgs) -> Result<Exit, Fatal> {
             }
         }
         run.skipped += skipped;
+        if skipped > 0 {
+            run.take_hidden(&site, folder, r.schema.upload.is_some())?;
+        }
         let why = match skipped {
             0 => None,
             1 => Some("1 skipped; its draft is hidden from this key".to_owned()),
