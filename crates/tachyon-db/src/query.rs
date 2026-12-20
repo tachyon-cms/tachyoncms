@@ -1203,6 +1203,35 @@ pub async fn get_many_matching(
     read: &HashMap<Uuid, Readable>,
     filter: Option<&Filter>,
 ) -> Result<Vec<(Uuid, Document)>, DbError> {
+    let mut qb = many_matching(ids, read, filter, |copy| {
+        format!(
+            "SELECT id, collection_id, {} AS status, created_at, {}, {PUBLISHED_AT}, {} AS data",
+            status_expr(""),
+            updated_at(copy),
+            copy.as_str()
+        )
+    });
+    let rows: Vec<ReadableRow> = qb.build_query_as().fetch_all(db).await?;
+    Ok(rows.into_iter().map(|r| (r.collection_id, r.doc)).collect())
+}
+
+/// The IDs `get_many_readable` would return documents for, without reading the documents.
+pub async fn readable_ids(
+    pool: &PgPool,
+    ids: &[Uuid],
+    read: &HashMap<Uuid, Readable>,
+) -> Result<Vec<Uuid>, DbError> {
+    let mut qb = many_matching(ids, read, None, |_| "SELECT id".to_owned());
+    Ok(qb.build_query_scalar().fetch_all(pool).await?)
+}
+
+/// `get_many_matching`'s query, each copy's half opening with `select(copy)`.
+fn many_matching(
+    ids: &[Uuid],
+    read: &HashMap<Uuid, Readable>,
+    filter: Option<&Filter>,
+    select: impl Fn(DocCopy) -> String,
+) -> QueryBuilder<Postgres> {
     // Sorted, so the same map always builds the same SQL text (and reuses its statement).
     let mut read: Vec<_> = read.iter().collect();
     read.sort_unstable_by_key(|(id, _)| **id);
@@ -1213,17 +1242,12 @@ pub async fn get_many_matching(
         if i > 0 {
             qb.push(" UNION ALL ");
         }
-        qb.push(format!(
-            "SELECT id, collection_id, {} AS status, created_at, {}, {PUBLISHED_AT}, \
-             {} AS data FROM documents WHERE tenant_id = ",
-            status_expr(""),
-            updated_at(copy),
-            copy.as_str()
-        ))
-        .push_bind(DEFAULT_TENANT)
-        .push(" AND id = ANY(")
-        .push_bind(ids.to_vec())
-        .push(") AND deleted_at IS NULL AND (FALSE");
+        qb.push(select(copy))
+            .push(" FROM documents WHERE tenant_id = ")
+            .push_bind(DEFAULT_TENANT)
+            .push(" AND id = ANY(")
+            .push_bind(ids.to_vec())
+            .push(") AND deleted_at IS NULL AND (FALSE");
         for (collection_id, r) in &read {
             for (way, unless) in ways(r).filter(|(way, _)| way.copy == copy) {
                 qb.push(" OR (collection_id = ").push_bind(**collection_id);
@@ -1240,8 +1264,7 @@ pub async fn get_many_matching(
         }
         qb.push(")");
     }
-    let rows: Vec<ReadableRow> = qb.build_query_as().fetch_all(db).await?;
-    Ok(rows.into_iter().map(|r| (r.collection_id, r.doc)).collect())
+    qb
 }
 
 /// The IDs of up to two live documents of `collection_id` readable as `read` (its

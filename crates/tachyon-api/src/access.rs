@@ -29,7 +29,7 @@ use tachyon_db::DbError;
 use tachyon_db::auth::{PreviewScope, USERS};
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Actor, Document};
-use tachyon_db::query::get_many_readable;
+use tachyon_db::query::{get_many_readable, readable_ids};
 use uuid::Uuid;
 
 use crate::auth::authorize;
@@ -1178,7 +1178,7 @@ impl Access {
             return Ok(false);
         };
         let one = HashMap::from([(c.id, read)]);
-        Ok(!get_many_readable(pool, &[id], &one).await?.is_empty())
+        Ok(!readable_ids(pool, &[id], &one).await?.is_empty())
     }
 
     /// Whether the caller may read either copy of document `id` of `c`.
@@ -1193,7 +1193,7 @@ impl Access {
                 && (r.copy == DocCopy::Draft) == drafts
             {
                 let one = HashMap::from([(c.id, r)]);
-                if !get_many_readable(pool, &[id], &one).await?.is_empty() {
+                if !readable_ids(pool, &[id], &one).await?.is_empty() {
                     return Ok(true);
                 }
             }
@@ -1247,7 +1247,7 @@ impl Access {
         // published copy they can, is theirs to know about: a 403.
         if read.filter.is_some() || read.owner.is_some() {
             let one = HashMap::from([(c.id, read.clone())]);
-            if get_many_readable(pool, &[id], &one).await?.is_empty() {
+            if readable_ids(pool, &[id], &one).await?.is_empty() {
                 return Err(match read.copy {
                     DocCopy::Draft if self.sees_published(pool, c, id).await? => self.refuse(),
                     _ => ApiError::NotFound,
@@ -1349,7 +1349,7 @@ impl Access {
         let draft = self.publish_rules(c)?;
         // Checked first so a hidden document is a 404; the lock checks it again.
         let one = HashMap::from([(c.id, draft.clone())]);
-        if get_many_readable(pool, &[id], &one).await?.is_empty() {
+        if readable_ids(pool, &[id], &one).await?.is_empty() {
             let known = match global {
                 true => documents::get(pool, c.id, id, DocCopy::Draft).await.is_ok(),
                 false => self.sees_published(pool, c, id).await?,
@@ -1364,7 +1364,7 @@ impl Access {
                     ..Readable::published(None)
                 };
                 let one = HashMap::from([(c.id, own)]);
-                if get_many_readable(pool, &[id], &one).await?.is_empty() {
+                if readable_ids(pool, &[id], &one).await?.is_empty() {
                     return Err(DbError::NotOwner.into());
                 }
             }
@@ -1388,7 +1388,7 @@ impl Access {
         let global = c.schema.kind == CollectionKind::Global;
         let sees = |r: Readable| async move {
             let one = HashMap::from([(c.id, r)]);
-            Ok::<_, ApiError>(!get_many_readable(pool, &[id], &one).await?.is_empty())
+            Ok::<_, ApiError>(!readable_ids(pool, &[id], &one).await?.is_empty())
         };
         let draft = match self.allows_in(Action::Read, c, false) {
             Compiled::Deny => None,
@@ -1506,7 +1506,7 @@ impl Access {
         };
         let found = async |versions: &Readable| -> Result<bool, ApiError> {
             let one = HashMap::from([(c.id, versions.clone())]);
-            Ok(!get_many_readable(pool, &[id], &one).await?.is_empty())
+            Ok(!readable_ids(pool, &[id], &one).await?.is_empty())
         };
         // The draft's history takes every rule a read of the draft takes, `readDrafts` and
         // its owner included: judged by fewer, a draft hidden from the caller would still
@@ -1824,7 +1824,7 @@ impl Access {
             otherwise: None,
         };
         let one = HashMap::from([(c.id, may)]);
-        Ok(!get_many_readable(pool, &[c.id], &one).await?.is_empty())
+        Ok(!readable_ids(pool, &[c.id], &one).await?.is_empty())
     }
 }
 
@@ -2050,8 +2050,7 @@ async fn passing(
         return Ok(HashSet::new());
     }
     let one = HashMap::from([(c.id, read)]);
-    let found = get_many_readable(pool, ids, &one).await?;
-    Ok(found.into_iter().map(|(_, d)| d.id).collect())
+    Ok(readable_ids(pool, ids, &one).await?.into_iter().collect())
 }
 
 /// `Ok(none)` where `r` is a refusal, as `passes` judges one; any other error stands.
@@ -2087,6 +2086,8 @@ impl Access {
             if let Some(r) = self.readable_in(c, drafts)
                 && (r.copy == DocCopy::Draft) == drafts
             {
+                // Only what the published pass didn't already find.
+                rest.retain(|id| !out.contains(id));
                 out.extend(passing(pool, c, &rest, r).await?);
             }
         }

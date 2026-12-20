@@ -536,6 +536,12 @@ async fn read_filters_apply_to_get_many_by_collection(pool: PgPool) {
     ]);
     let found = query::get_many_readable(&pool, &ids, &read).await.unwrap();
     assert!(found.iter().all(|(c, _)| *c == posts || *c == pages));
+    // The ids alone, without the bodies: the same documents.
+    let mut want: Vec<Uuid> = found.iter().map(|(_, d)| d.id).collect();
+    let mut only = query::readable_ids(&pool, &ids, &read).await.unwrap();
+    want.sort_unstable();
+    only.sort_unstable();
+    assert_eq!(only, want);
     assert_eq!(titles(found), ["open", "page"]);
 
     // A filter that matches nothing hides the whole collection; no map hides everything.
@@ -549,6 +555,8 @@ async fn read_filters_apply_to_get_many_by_collection(pool: PgPool) {
         .await
         .unwrap();
     assert!(found.is_empty());
+    let none = query::readable_ids(&pool, &ids, &HashMap::new()).await;
+    assert!(none.unwrap().is_empty());
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
