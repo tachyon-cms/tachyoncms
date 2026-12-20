@@ -2155,7 +2155,7 @@ impl Access {
     }
 
     /// Which of `ids` the caller may read the versions of, as `versions_of` judges one
-    /// (not a global): the draft's history, or without drafts what was published.
+    /// (not a global): the draft's history, or else what was published.
     async fn version_readers(
         &self,
         pool: &PgPool,
@@ -2175,15 +2175,14 @@ impl Access {
             };
             yes = passing(pool, c, ids, draft).await?;
         }
-        // With drafts, a document seen only as published shows no history.
-        if !c.schema.drafts() {
-            let rest: Vec<Uuid> = ids.iter().copied().filter(|id| !yes.contains(id)).collect();
-            let published = Readable {
-                copy: DocCopy::Published,
-                ..versions
-            };
-            yes.extend(passing(pool, c, &rest, published).await?);
-        }
+        // Otherwise they're shown what was published, as `versions_of` falls back for every
+        // collection: a draft hidden from them still leaves the published history readable.
+        let rest: Vec<Uuid> = ids.iter().copied().filter(|id| !yes.contains(id)).collect();
+        let published = Readable {
+            copy: DocCopy::Published,
+            ..versions
+        };
+        yes.extend(passing(pool, c, &rest, published).await?);
         Ok(yes)
     }
 

@@ -806,6 +806,13 @@ async fn many_documents_answer_as_each_one_does(pool: PgPool) {
     common::assert_problem(&send(&author, "GET", &uri(101), None).await, 400);
     let res = send(&author, "GET", "/api/posts/access", None).await;
     common::assert_problem(&res, 400);
+    // `access` is the route's, never a document id: any other method is a 405, not a 404.
+    for method in ["POST", "PATCH", "DELETE"] {
+        for slug in ["posts", "users"] {
+            let res = send(&author, method, &format!("/api/{slug}/access"), Some("{}")).await;
+            common::assert_problem(&res, 405);
+        }
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
