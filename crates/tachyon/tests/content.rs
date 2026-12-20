@@ -4306,11 +4306,9 @@ mod pull_json {
             old
         );
         let by_id = format!("notes/{open}.json");
-        assert_eq!(
-            files(d),
-            ["notes/a.json".to_owned(), by_id.clone()],
-            "{run:?}"
-        );
+        let mut want = ["notes/a.json".to_owned(), by_id.clone()];
+        want.sort();
+        assert_eq!(files(d), want, "{run:?}");
         assert_eq!(read(d, &by_id)["id"], open);
         let mut errs: Vec<&str> = run.stderr.lines().collect();
         errs.sort();
@@ -4759,20 +4757,22 @@ mod pull_files {
         admin.close().await;
     }
 
-    /// A skipped upload keeps its file and sidecar: another upload whose draft has the
-    /// same filename is written by its id rather than over them (#523).
+    /// A skipped upload keeps its file and sidecar: another upload of the same filename,
+    /// which filenames scoped by `alt` allow, is written by its id rather than over them
+    /// (#523).
     #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
     async fn a_skipped_uploads_file_isnt_written_over(pool: PgPool) {
         let (port, admin) = support::serve(pool).await;
         support::apply_schema(
             &admin,
-            json!({"slug": "media", "upload": true, "versions": {"drafts": true},
+            json!({"slug": "media", "versions": {"drafts": true},
+                "upload": {"filenameCompoundIndex": ["filename", "alt"]},
                 "access": {"readDrafts": {"alt": {"equals": "open"}}},
                 "fields": [{"name": "alt", "type": "text"}]}),
         )
         .await;
         let key = support::key(&admin, &["*:write"]).await;
-        // Hidden: live as `x.txt`, its draft's file replaced by `y.txt`.
+        // Hidden: live as `x.txt`.
         let doc = upload(
             port,
             &key,
@@ -4788,17 +4788,7 @@ mod pull_files {
             .send(Method::POST, &format!("/api/media/{hidden}/publish"), None)
             .await;
         assert_eq!(status, 200, "{res}");
-        upload(
-            port,
-            &key,
-            Method::PATCH,
-            &format!("/api/media/{hidden}"),
-            "y.txt",
-            b"next",
-            json!({}),
-        )
-        .await;
-        // Readable: a draft named `x.txt` too.
+        // Readable: a draft named `x.txt` too, in its own scope.
         let doc = upload(
             port,
             &key,
