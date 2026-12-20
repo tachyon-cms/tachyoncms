@@ -742,16 +742,17 @@ async fn list_from(
     trash: Option<bool>,
 ) -> Result<Page, DbError> {
     let (mut qb, scope, near) = list_select("", collection_id, q, trash)?;
-    let rows: Vec<Listed> = qb.build_query_as().fetch_all(pool).await?;
+    let mut rows: Vec<Listed> = qb.build_query_as().fetch_all(pool).await?;
+    let has_more = usize::try_from(q.limit).is_ok_and(|limit| rows.len() > limit);
+    if has_more {
+        rows.truncate(usize::try_from(q.limit).unwrap_or(rows.len()));
+    }
+    // Only the rows sent: the extra one says only whether another page follows.
     let fallback = (rows.iter())
         .filter(|r| r.copy != q.read.copy.as_str())
         .map(|r| r.doc.id)
         .collect();
-    let mut docs: Vec<Document> = rows.into_iter().map(|r| r.doc).collect();
-    let has_more = usize::try_from(q.limit).is_ok_and(|limit| docs.len() > limit);
-    if has_more {
-        docs.truncate(usize::try_from(q.limit).unwrap_or(docs.len()));
-    }
+    let docs: Vec<Document> = rows.into_iter().map(|r| r.doc).collect();
 
     let total = if q.count {
         let mut qb = QueryBuilder::<Postgres>::new("SELECT count(*)");
