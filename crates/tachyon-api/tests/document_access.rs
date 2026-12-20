@@ -239,6 +239,9 @@ async fn a_key_gets_its_answers(pool: PgPool) {
     }
     let f = answers(&key, "posts", &frozen).await;
     assert_eq!(f["update"], false, "{f}");
+    // Many at once through the key: its scopes limit the batch as they do each one.
+    let both = many(&key, "posts", &[&post, &frozen]).await;
+    assert_eq!(both, json!({ post.clone(): a, frozen.clone(): f }));
 
     // A key that may only read: nothing to change, and drafts are out of reach, so a
     // document never published isn't there for it.
@@ -256,6 +259,9 @@ async fn a_key_gets_its_answers(pool: PgPool) {
     }
     let res = send(&reader, "GET", &format!("/api/posts/{frozen}/access"), None).await;
     common::assert_problem(&res, 404);
+    // The batch leaves the draft out for a read-only key, as the one route does.
+    let rb = many(&reader, "posts", &[&post, &frozen]).await;
+    assert_eq!(rb, json!({ post.clone(): r }));
     ok(
         &admin,
         "POST",
@@ -263,6 +269,10 @@ async fn a_key_gets_its_answers(pool: PgPool) {
         None,
     )
     .await;
+    // Published, it's there, and its batch answer is what the key's requests do.
+    let rb = many(&reader, "posts", &[&post, &frozen]).await;
+    assert_eq!(rb[&frozen]["update"], false, "{rb}");
+    agrees(&reader, "posts", &frozen, &rb[&frozen]).await;
 
     agrees(&reader, "posts", &post, &r).await;
     agrees(&key, "posts", &frozen, &f).await;
@@ -822,6 +832,48 @@ async fn many_documents_answer_as_each_one_does(pool: PgPool) {
             let res = send(&author, method, &format!("/api/{slug}/access"), Some("{}")).await;
             common::assert_problem(&res, 405);
         }
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_mixed_batch_answers_as_each_document_is_judged(pool: PgPool) {
+    let admin = admin_app(pool.clone()).await;
+    collection(
+        &admin,
+        json!({"slug": "posts", "versions": {"drafts": {}, "maxVersions": 10},
+               "access": {"readVersions": {"title": {"not_equals": "hidden"}}},
+               "fields": [{"name": "title", "type": "text"}]}),
+    )
+    .await;
+    let published = async |title: &str| {
+        let d = id(&ok(
+            &admin,
+            "POST",
+            "/api/posts",
+            Some(json!({ "title": title })),
+        )
+        .await);
+        ok(&admin, "POST", &format!("/api/posts/{d}/publish"), None).await;
+        d
+    };
+    // History through its draft; through its published copy only, the draft failing the
+    // rule; and through neither.
+    let open = published("ok").await;
+    let behind = published("ok").await;
+    let body = Some(json!({"title": "hidden"}));
+    ok(&admin, "PATCH", &format!("/api/posts/{behind}"), body).await;
+    let shut = published("hidden").await;
+    let editor = app_as(&pool, "ed@example.com", "editor").await;
+
+    let all = many(&editor, "posts", &[&open, &behind, &shut]).await;
+    let got: Vec<&Value> = [&open, &behind, &shut]
+        .iter()
+        .map(|d| &all[d.as_str()]["readVersions"])
+        .collect();
+    assert_eq!(got, [&json!(true), &json!(true), &json!(false)], "{all}");
+    // Each answer, as the batch gave it, is what its requests do.
+    for d in [&open, &behind, &shut] {
+        agrees(&editor, "posts", d, &all[d.as_str()]).await;
     }
 }
 
