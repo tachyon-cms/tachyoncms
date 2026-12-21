@@ -874,7 +874,7 @@ fn list_select<'q>(
                     push_filter_in(qb, f, &base);
                 }
             };
-            piece.push(&mut qb, &from, rows.saturating_add(q.offset));
+            piece.push(&mut qb, &from, rows.saturating_add(q.offset), way.copy);
             qb.push(")");
         }
         qb.push(") AS documents");
@@ -883,7 +883,7 @@ fn list_select<'q>(
         .is_some_and(|c| null_tail(q.sort, &sort_expr, c).is_some())
     {
         qb.push(" FROM (");
-        piece.push(&mut qb, &|qb| push_from(qb, &scope), rows);
+        piece.push(&mut qb, &|qb| push_from(qb, &scope), rows, q.read.copy);
         qb.push(") AS documents");
     } else {
         push_from(&mut qb, &scope);
@@ -908,15 +908,26 @@ struct Piece<'a, 'q> {
     trash: Option<bool>,
 }
 
+/// One scan of a cursor page: the rows after the cursor (`push_after`), or, split so
+/// each seeks on its index, the rest of the cursor's tie run and the values after it,
+/// then the rows with no value.
+enum Part {
+    After,
+    Ties,
+    Values,
+    Tail(String),
+}
+
 impl Piece<'_, '_> {
-    /// `SELECT *` `from` (` FROM … WHERE …`) after the cursor, ordered, `rows` at most.
-    /// After a cursor with a value, the rows without one come from a second scan, run only
-    /// when the first doesn't fill the page: one OR over both can't start at the cursor.
+    /// `SELECT *` `from` (` FROM … WHERE …`) after the cursor, ordered, `rows` at most,
+    /// reading `copy`. Split into parts, each part is its own limited scan, started only
+    /// when the ones before it don't fill the page: one OR over them can't seek.
     fn push(
         &self,
         qb: &mut QueryBuilder<Postgres>,
         from: &dyn Fn(&mut QueryBuilder<Postgres>),
         rows: i64,
+        copy: DocCopy,
     ) {
         let q = self.q;
         let ordered = |qb: &mut QueryBuilder<Postgres>| {
@@ -929,23 +940,68 @@ impl Piece<'_, '_> {
             ordered(qb);
             return;
         };
-        let tail = null_tail(q.sort, self.sort_expr, cursor);
-        if tail.is_some() {
-            qb.push("WITH seek AS MATERIALIZED (");
+        let mut parts = Vec::new();
+        // Ascending, the newest-first tie-break runs against the value, so one condition
+        // would filter the cursor's ties. Split where an index serves both parts; with
+        // none, each part would be another scan of the collection.
+        let split = !self.descending
+            && copy == DocCopy::Published
+            && cursor.value.is_some()
+            && q.sort.is_some_and(|s| s.indexed);
+        match split {
+            true => parts.extend([Part::Ties, Part::Values]),
+            false => parts.push(Part::After),
         }
-        qb.push("SELECT *");
-        from(qb);
-        qb.push(" AND ");
-        push_after(qb, q.sort, self.sort_expr, self.descending, cursor);
-        ordered(qb);
-        if let Some(tail) = tail {
-            qb.push(") SELECT * FROM seek UNION ALL SELECT * FROM (SELECT *");
+        parts.extend(null_tail(q.sort, self.sort_expr, cursor).map(Part::Tail));
+        let push_part = |qb: &mut QueryBuilder<Postgres>, part: &Part| {
+            qb.push("SELECT *");
             from(qb);
-            qb.push(format!(" AND {tail}"));
+            qb.push(" AND ");
+            let e = self.sort_expr;
+            match (part, q.sort, &cursor.value) {
+                (Part::Ties, Some(s), Some(v)) => {
+                    qb.push("(").push(e).push(" = ");
+                    bind(qb, &s.target, v);
+                    qb.push(" AND id < ").push_bind(cursor.id).push(")");
+                }
+                (Part::Values, Some(s), Some(v)) => {
+                    qb.push(e).push(" > ");
+                    bind(qb, &s.target, v);
+                }
+                (Part::Tail(tail), ..) => {
+                    qb.push(tail.as_str());
+                }
+                _ => {
+                    push_after(qb, q.sort, e, self.descending, cursor);
+                }
+            }
             ordered(qb);
-            // Outside the limited scan, so Postgres checks it before starting that scan.
-            qb.push(") AS tail WHERE (SELECT count(*) FROM seek) < ")
-                .push_bind(rows);
+        };
+        if let [only] = parts.as_slice() {
+            push_part(qb, only);
+            return;
+        }
+        qb.push("WITH ");
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                qb.push(", ");
+            }
+            qb.push(format!("p{i} AS MATERIALIZED (SELECT * FROM ("));
+            push_part(qb, part);
+            qb.push(") AS part");
+            if i > 0 {
+                // Outside the limited scan, so Postgres checks it before starting that scan.
+                let before: Vec<String> = (0..i)
+                    .map(|j| format!("(SELECT count(*) FROM p{j})"))
+                    .collect();
+                qb.push(format!(" WHERE {} < ", before.join(" + ")))
+                    .push_bind(rows);
+            }
+            qb.push(")");
+        }
+        qb.push(" SELECT * FROM p0");
+        for i in 1..parts.len() {
+            qb.push(format!(" UNION ALL SELECT * FROM p{i}"));
         }
     }
 }
@@ -1667,6 +1723,7 @@ mod tests {
         let created = Sort {
             target: Target::CreatedAt,
             descending: false,
+            indexed: false,
         };
         assert_eq!(
             order_by_in(&Base::top(DocCopy::Published), Some(&created)),
@@ -1678,6 +1735,7 @@ mod tests {
                 kind: ValueKind::Number,
             },
             descending: true,
+            indexed: true,
         };
         assert_eq!(
             order_by_in(&Base::top(DocCopy::Published), Some(&price)),

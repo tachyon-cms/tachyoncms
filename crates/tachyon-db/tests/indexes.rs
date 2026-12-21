@@ -631,15 +631,19 @@ async fn a_late_cursor_page_seeks_to_the_cursor(pool: PgPool) {
     };
     let id = uuid::Uuid::from_u128(u128::MAX / 3);
     let mut conn = pool.acquire().await.unwrap();
-    for (sort, value, needle) in [
-        ("-price", Some(Scalar::Text("3".into())), "ROW("),
-        ("price", Some(Scalar::Text("990".into())), ">="),
-        ("-price", None, "IS NULL"),
-        ("price", None, "IS NULL"),
-        ("-title", Some(Scalar::Text("t00100".into())), "ROW("),
-        ("title", Some(Scalar::Text("t19900".into())), ">="),
-        ("-live", Some(Scalar::Bool(false)), "ROW("),
-        ("live", Some(Scalar::Bool(true)), ">="),
+    // Ascending, the cursor's tie run (`= … AND id <`) and the values after it (`>`) are
+    // each their own seek, so even a checkbox's long run of one value isn't filtered.
+    let ascending: &[&str] = &[" = ", "id <", " > "];
+    for (sort, value, needles) in [
+        ("-price", Some(Scalar::Text("3".into())), &["ROW("][..]),
+        ("price", Some(Scalar::Text("990".into())), ascending),
+        ("-price", None, &["IS NULL"][..]),
+        ("price", None, &["IS NULL"][..]),
+        ("-title", Some(Scalar::Text("t00100".into())), &["ROW("][..]),
+        ("title", Some(Scalar::Text("t19900".into())), ascending),
+        ("-live", Some(Scalar::Bool(false)), &["ROW("][..]),
+        ("live", Some(Scalar::Bool(true)), ascending),
+        ("live", Some(Scalar::Bool(false)), ascending),
     ] {
         let s = tachyon_core::query::parse_sort(&schema.fields, sort).unwrap();
         let after = Cursor {
@@ -661,20 +665,18 @@ async fn a_late_cursor_page_seeks_to_the_cursor(pool: PgPool) {
             let field = s.key();
             let field = format!("'{{{}}}'", field.trim_start_matches('-'));
             let on = |l: &String| l.contains("published #>") && l.contains(&field);
-            // The published copy's scan starts at the cursor, on the sort value…
+            // The published copy's scans start at the cursor, on the sort value…
+            for needle in needles {
+                assert!(
+                    (lines.iter())
+                        .any(|l| l.contains("Index Cond:") && on(l) && l.contains(needle)),
+                    "{sort} {needle} {:?}: {lines:#?}",
+                    read.copy
+                );
+            }
+            // …and never filter on it.
             assert!(
-                (lines.iter()).any(|l| l.contains("Index Cond:") && on(l) && l.contains(needle)),
-                "{sort} {:?}: {lines:#?}",
-                read.copy
-            );
-            // …and filters on it at most for the ties before the cursor, where an ascending
-            // value meets the newest-first tie-break: never the rows with none.
-            let ties = needle == ">=";
-            assert!(
-                !(lines.iter()).any(|l| l.contains("Filter:")
-                    && !l.contains("One-Time")
-                    && on(l)
-                    && (!ties || l.contains("IS NULL"))),
+                !(lines.iter()).any(|l| l.contains("Filter:") && !l.contains("One-Time") && on(l)),
                 "{sort} {:?}: {lines:#?}",
                 read.copy
             );

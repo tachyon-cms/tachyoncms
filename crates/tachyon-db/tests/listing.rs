@@ -1571,11 +1571,12 @@ mod mistyped {
 
     fn items() -> CollectionSchema {
         serde_json::from_value(
+            // Filterable, so ascending pages split the cursor's ties from the values after.
             json!({"slug": "items", "versions": {"drafts": true}, "fields": [
-                {"name": "title", "type": "text"},
-                {"name": "price", "type": "number"},
-                {"name": "live", "type": "boolean"},
-                {"name": "at", "type": "date"},
+                {"name": "title", "type": "text", "filterable": true},
+                {"name": "price", "type": "number", "filterable": true},
+                {"name": "live", "type": "boolean", "filterable": true},
+                {"name": "at", "type": "date", "filterable": true},
                 {"name": "seo", "type": "group", "fields": [{"name": "title", "type": "text"}]}
             ]}),
         )
