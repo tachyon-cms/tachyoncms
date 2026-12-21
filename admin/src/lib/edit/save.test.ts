@@ -136,6 +136,41 @@ test("loading reads the document and its own access together", async () => {
   expect(access.update).toBe(false);
 });
 
+test("a draft the caller can't read but whose published copy they can opens that copy", async () => {
+  // An Author on someone else's post: the draft is a 404, the document's own answer isn't.
+  const reads = (update: boolean, published: number) =>
+    fetchMock.mockImplementation(async (url) => {
+      const u = String(url);
+      if (u.endsWith("/access")) return json(200, { update, fields: {} });
+      return u.includes("draft=true") ? json(404, { title: "Not Found" }) : json(published, { id: ID, title: "Live" });
+    });
+  reads(false, 200);
+  const { doc, access, published } = await loadDocument("posts", ID, { draft: true });
+  expect(fetchMock.mock.calls.map((c) => c[0]).sort()).toEqual([`/api/posts/${ID}/access`, `/api/posts/${ID}?depth=1`, `/api/posts/${ID}?depth=1&draft=true`]);
+  expect([doc.title, access.update, published]).toEqual(["Live", false, true]);
+
+  // A caller who may change it but can't find its draft: that's a 404 to show, not a fallback.
+  fetchMock.mockReset();
+  reads(true, 200);
+  await expect(loadDocument("posts", ID, { draft: true })).rejects.toMatchObject({ status: 404 });
+  expect(fetchMock.mock.calls.map((c) => c[0])).not.toContain(`/api/posts/${ID}?depth=1`);
+
+  // A global falls back the same way, at its own address.
+  fetchMock.mockReset();
+  fetchMock.mockImplementation(async (url) => {
+    const u = String(url);
+    if (u.endsWith("/access")) return json(200, { update: false, fields: {} });
+    return u.includes("draft=true") ? json(404, { title: "Not Found" }) : json(200, { id: "g", title: "Live" });
+  });
+  expect((await loadDocument("site", "", { draft: true, global: true })).published).toBe(true);
+  expect(fetchMock.mock.calls.map((c) => c[0])).toContain("/api/globals/site?depth=1");
+
+  // Readable in neither copy: the access answer's own 404 stands.
+  fetchMock.mockReset();
+  fetchMock.mockImplementation(async () => json(404, { title: "Not Found" }));
+  await expect(loadDocument("posts", ID, { draft: true })).rejects.toMatchObject({ status: 404 });
+});
+
 test("a global is read and saved at its own address", async () => {
   fetchMock.mockImplementation(async (url) =>
     String(url).endsWith("/access") ? json(200, { update: true, fields: {} }) : json(200, { id: "g", title: "Site" }),

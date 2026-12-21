@@ -15,6 +15,8 @@
   import { afterRefusal, describe, filterableFields, fromWhere, toWhere, type Row } from "#lib/list/filters.ts";
   import { BUILT_INS, columnsFor, fieldOf, sortable } from "#lib/list/columns.ts";
   import Folders from "#lib/list/Folders.svelte";
+  import { conditional, may, pickable, rowAccess } from "#lib/list/access.ts";
+  import type { DocAccess } from "#lib/edit/save.ts";
   import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
   import { foldersOn, forSchema, searches, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
   import Library from "#lib/media/Library.svelte";
@@ -30,7 +32,7 @@
   import Table, { type Column } from "#lib/ui/Table.svelte";
 
   type Doc = { id: string } & Record<string, unknown>;
-  type Answer = { docs: Doc[]; totalDocs: number };
+  type Answer = { docs: Doc[]; totalDocs: number; own?: Map<string, DocAccess> };
   type Sub = Crumb & { count?: number };
   // The row under the folders that loads the next lot of them.
   const MORE = { id: "folders-more" };
@@ -252,7 +254,18 @@
       })
       .then((a) => {
         const again = answer?.slug === from;
-        answer = { ...a, slug: from, key };
+        // The rows show at once. Until their own answers come, a re-read keeps the last ones
+        // for the rows they cover (so their picks stay), and any other row is read-only.
+        answer = { ...a, own: again ? answer?.own : undefined, slug: from, key };
+        rowAccess(from, a.docs, ctl.signal)
+          .then((own) => {
+            if (!ctl.signal.aborted && answer) answer = { ...answer, own };
+          })
+          .catch((e: unknown) => {
+            if (ctl.signal.aborted || !answer) return;
+            answer = { ...answer, own: new Map() };
+            fail(e);
+          });
         // A link that held focus can go with the reload (Next onto the last page, Clear);
         // focus then lands on the heading rather than the whole page (WCAG 2.4.3).
         if (again) void tick().then(() => document.activeElement === document.body && heading?.focus({ preventScroll: true }));
@@ -274,7 +287,9 @@
   // one's, so they can't be picked; a re-read of the same list (a file's sizes) leaves them live.
   let loading = $state<string>();
   const switching = $derived(loading !== undefined && loading !== answer?.key);
-  const onPage = $derived(rows?.docs ?? []);
+  // The rows that can be picked: one no bulk action on offer may touch has no checkbox.
+  const picksRow = (id: string) => pickable(slug, bulk, rows?.own, id);
+  const onPage = $derived((rows?.docs ?? []).filter((d) => picksRow(d.id)));
   // Picks are of the rows shown; a reload that drops one drops its pick (all matching aside).
   $effect(() => {
     const ids = new Set(onPage.map((d) => d.id));
@@ -544,7 +559,7 @@
           actions={bulk}
           count={matching ? rows.totalDocs : picks.size}
           onPage={onPage.length}
-          {pageFull}
+          pageFull={pageFull && onPage.length === rows.docs.length && !conditional(slug)}
           total={rows.totalDocs}
           {matching}
           onselectall={() => (matching = true)}
@@ -578,6 +593,7 @@
           el.indeterminate = pagePartial;
         }}
         aria-disabled={switching || undefined}
+        disabled={!switching && !onPage.length}
         onchange={(e) => toggled(e, pickPage, pagePartial)}
       />
     {/snippet}
@@ -614,10 +630,11 @@
         more={moreFolders}
         {loadingMore}
         onmore={moreOfThem}
-        {mayTrash}
+        own={rows.own}
         {busy}
         ontrash={trash}
         picked={selectable ? (id) => picks.has(id) : undefined}
+        pickable={picksRow}
         inert={switching}
         onpick={pick}
       />
@@ -659,7 +676,9 @@
             {/each}
           {:else}
             {@const doc = r as Doc}
-            {#if selectable}
+            {#if selectable && !picksRow(doc.id)}
+              <td></td>
+            {:else if selectable}
               <td>
                 <label class="box">
                   <input
@@ -682,8 +701,8 @@
                   <!-- Beside the link, so it isn't part of the file's name. -->
                   {#if upload && processing(doc, upload)}<span class="processing">{t("media.processing")}</span>{/if}
                   <div class="actions">
-                    <a href={docHref(slug, doc.id)}>{t("list.edit")}</a>
-                    {#if mayTrash}
+                    <a href={docHref(slug, doc.id)}>{may(slug, "update", rows.own, doc.id) ? t("list.edit") : t("list.view")} <span class="vh">{name}</span></a>
+                    {#if may(slug, "delete", rows.own, doc.id)}
                       <span aria-hidden="true">|</span>
                       <button type="button" class="link" disabled={busy} onclick={() => trash(doc)}>
                         {t("list.trash")}<span class="vh"> {name}</span>

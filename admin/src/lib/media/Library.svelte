@@ -4,6 +4,8 @@
   import type { Schema } from "#lib/session.svelte.ts";
   import Icon from "#lib/ui/icons/Icon.svelte";
   import { undoChange } from "#lib/list/bulk.ts";
+  import { may } from "#lib/list/access.ts";
+  import type { DocAccess } from "#lib/edit/save.ts";
   import { processing, uploadOf } from "./upload.ts";
 
   type Doc = { id: string } & Record<string, unknown>;
@@ -20,10 +22,11 @@
     more = 0,
     loadingMore = false,
     onmore,
-    mayTrash = false,
+    own,
     busy = false,
     ontrash,
     picked,
+    pickable = () => true,
     onpick,
     inert = false,
   }: {
@@ -36,11 +39,14 @@
     more?: number;
     loadingMore?: boolean;
     onmore?: () => void;
-    mayTrash?: boolean;
+    /** Each file's own answer, where the list read them (`rowAccess`). */
+    own?: Map<string, DocAccess>;
     busy?: boolean;
     ontrash?: (doc: Doc) => void;
     /** Whether a file is picked for a bulk action; without it, no checkboxes show. */
     picked?: (id: string) => boolean;
+    /** Whether a file gets a checkbox at all. */
+    pickable?: (id: string) => boolean;
     onpick?: (doc: Doc, on: boolean) => void;
     /** Another list is being read: a pick now would be of the files about to go. */
     inert?: boolean;
@@ -72,8 +78,9 @@
   {#each docs as d (d.id)}
     {@const name = str(d.filename) || d.id}
     {@const thumb = str(d.thumbnailURL)}
+    {@const mine = may(schema.slug, "update", own, d.id)}
     <li class="tile" class:on={picked?.(d.id)}>
-      {#if picked}
+      {#if picked && pickable(d.id)}
         <label class="pick">
           <input
             type="checkbox"
@@ -98,8 +105,9 @@
         </span>
         <span class="name">{name}</span>
         {#if processing(d, upload)}<span class="meta">{t("media.processing")}</span>{/if}
+        {#if !mine}<span class="meta">{t("list.viewOnly")}</span>{/if}
       </a>
-      {#if mayTrash}
+      {#if may(schema.slug, "delete", own, d.id)}
         <button type="button" class="link trash" disabled={busy} onclick={() => ontrash?.(d)}>
           {t("list.trash")}<span class="vh"> {name}</span>
         </button>

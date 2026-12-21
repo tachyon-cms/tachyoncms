@@ -6,7 +6,7 @@
 //! `update` answer, as it does through the update's own check before the body is read.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -29,7 +29,7 @@ use tachyon_db::DbError;
 use tachyon_db::auth::{PreviewScope, USERS};
 use tachyon_db::collections::Collection;
 use tachyon_db::documents::{self, Actor, Document};
-use tachyon_db::query::get_many_readable;
+use tachyon_db::query::{get_many_readable, readable_ids};
 use uuid::Uuid;
 
 use crate::auth::authorize;
@@ -1178,7 +1178,7 @@ impl Access {
             return Ok(false);
         };
         let one = HashMap::from([(c.id, read)]);
-        Ok(!get_many_readable(pool, &[id], &one).await?.is_empty())
+        Ok(!readable_ids(pool, &[id], &one).await?.is_empty())
     }
 
     /// Whether the caller may read either copy of document `id` of `c`.
@@ -1193,7 +1193,7 @@ impl Access {
                 && (r.copy == DocCopy::Draft) == drafts
             {
                 let one = HashMap::from([(c.id, r)]);
-                if !get_many_readable(pool, &[id], &one).await?.is_empty() {
+                if !readable_ids(pool, &[id], &one).await?.is_empty() {
                     return Ok(true);
                 }
             }
@@ -1247,7 +1247,7 @@ impl Access {
         // published copy they can, is theirs to know about: a 403.
         if read.filter.is_some() || read.owner.is_some() {
             let one = HashMap::from([(c.id, read.clone())]);
-            if get_many_readable(pool, &[id], &one).await?.is_empty() {
+            if readable_ids(pool, &[id], &one).await?.is_empty() {
                 return Err(match read.copy {
                     DocCopy::Draft if self.sees_published(pool, c, id).await? => self.refuse(),
                     _ => ApiError::NotFound,
@@ -1349,7 +1349,7 @@ impl Access {
         let draft = self.publish_rules(c)?;
         // Checked first so a hidden document is a 404; the lock checks it again.
         let one = HashMap::from([(c.id, draft.clone())]);
-        if get_many_readable(pool, &[id], &one).await?.is_empty() {
+        if readable_ids(pool, &[id], &one).await?.is_empty() {
             let known = match global {
                 true => documents::get(pool, c.id, id, DocCopy::Draft).await.is_ok(),
                 false => self.sees_published(pool, c, id).await?,
@@ -1364,7 +1364,7 @@ impl Access {
                     ..Readable::published(None)
                 };
                 let one = HashMap::from([(c.id, own)]);
-                if get_many_readable(pool, &[id], &one).await?.is_empty() {
+                if readable_ids(pool, &[id], &one).await?.is_empty() {
                     return Err(DbError::NotOwner.into());
                 }
             }
@@ -1388,7 +1388,7 @@ impl Access {
         let global = c.schema.kind == CollectionKind::Global;
         let sees = |r: Readable| async move {
             let one = HashMap::from([(c.id, r)]);
-            Ok::<_, ApiError>(!get_many_readable(pool, &[id], &one).await?.is_empty())
+            Ok::<_, ApiError>(!readable_ids(pool, &[id], &one).await?.is_empty())
         };
         let draft = match self.allows_in(Action::Read, c, false) {
             Compiled::Deny => None,
@@ -1506,7 +1506,7 @@ impl Access {
         };
         let found = async |versions: &Readable| -> Result<bool, ApiError> {
             let one = HashMap::from([(c.id, versions.clone())]);
-            Ok(!get_many_readable(pool, &[id], &one).await?.is_empty())
+            Ok(!readable_ids(pool, &[id], &one).await?.is_empty())
         };
         // The draft's history takes every rule a read of the draft takes, `readDrafts` and
         // its owner included: judged by fewer, a draft hidden from the caller would still
@@ -1824,7 +1824,7 @@ impl Access {
             otherwise: None,
         };
         let one = HashMap::from([(c.id, may)]);
-        Ok(!get_many_readable(pool, &[c.id], &one).await?.is_empty())
+        Ok(!readable_ids(pool, &[c.id], &one).await?.is_empty())
     }
 }
 
@@ -1930,31 +1930,297 @@ pub(crate) async fn document_report(
     path: Result<Path<(String, String)>, PathRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Path((slug, id)) = path.map_err(|_| ApiError::NotFound)?;
-    let users = slug == USERS;
-    let c = match users {
-        true => any_collection(&state, &slug)?,
-        false => collection(&state, &slug)?,
-    };
+    let c = report_collection(&state, &slug)?;
     let id = parse_id(&id)?;
-    let seen = match users {
-        true => access.sees_account(&state.pool, &c, id).await?,
-        false => access.sees(&state.pool, &c, id).await?,
-    };
-    if !seen {
+    let mut a = document_answers(&state, &access, &c, &[id]).await?;
+    a.remove(&id.to_string())
+        .map(Json)
+        .ok_or(ApiError::NotFound)
+}
+
+/// Most distinct, well-formed ids `GET /api/{collection}/access` takes: a list page's
+/// most rows.
+const MAX_IDS: usize = 100;
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Ids {
+    ids: String,
+}
+
+/// `GET /api/{collection}/access?ids=a,b,c`: `/api/{collection}/{id}/access` for each of
+/// up to 100 documents at once (counted after repeats and malformed ids are dropped), as
+/// a map from id to its answers. A document the caller
+/// can't read in either copy is left out, as one that isn't there or an id that isn't
+/// one; a collection `/api/access` leaves out is a 404, as one that isn't there.
+pub(crate) async fn documents_report(
+    State(state): State<AppState>,
+    access: Access,
+    path: Result<Path<String>, PathRejection>,
+    query: IdsQuery,
+) -> Result<Json<Map<String, Value>>, ApiError> {
+    let Path(slug) = path.map_err(|_| ApiError::NotFound)?;
+    many_report(&state, &access, &slug, query).await.map(Json)
+}
+
+/// `GET /api/users/access?ids=a,b,c`: as for any collection, on a route of its own, since
+/// `/api/users/{id}` would take it otherwise.
+pub(crate) async fn users_report(
+    State(state): State<AppState>,
+    access: Access,
+    query: IdsQuery,
+) -> Result<Json<Map<String, Value>>, ApiError> {
+    many_report(&state, &access, USERS, query).await.map(Json)
+}
+
+type IdsQuery = Result<axum::extract::Query<Ids>, axum::extract::rejection::QueryRejection>;
+
+async fn many_report(
+    state: &AppState,
+    access: &Access,
+    slug: &str,
+    query: IdsQuery,
+) -> Result<Map<String, Value>, ApiError> {
+    let c = report_collection(state, slug)?;
+    if none(&access.answers(&c)) {
         return Err(ApiError::NotFound);
+    }
+    let axum::extract::Query(Ids { ids }) = query
+        .map_err(|_| ApiError::BadRequest("ids: list the document ids, comma-separated".into()))?;
+    // Malformed ids match nothing and repeats are answered once, so neither counts.
+    let mut ids: Vec<Uuid> = ids.split(',').filter_map(|s| parse_id(s).ok()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() > MAX_IDS {
+        return Err(ApiError::BadRequest(format!(
+            "ids: at most {MAX_IDS} different ones at once"
+        )));
+    }
+    document_answers(state, access, &c, &ids).await
+}
+
+/// The collection a document access report is for: `users` too, which other document
+/// routes keep to their own.
+fn report_collection(state: &AppState, slug: &str) -> Result<Arc<Collection>, ApiError> {
+    match slug == USERS {
+        true => any_collection(state, slug),
+        false => collection(state, slug),
+    }
+}
+
+/// `/api/access`'s entry for `c` settled for each of `ids` the caller can read in either
+/// copy, by id; the rest are left out. A few queries for the lot, however many ids: each
+/// check runs once over all of them.
+async fn document_answers(
+    state: &AppState,
+    access: &Access,
+    c: &Collection,
+    ids: &[Uuid],
+) -> Result<Map<String, Value>, ApiError> {
+    let users = c.schema.slug == USERS;
+    let seen = access.visible(&state.pool, c, ids).await?;
+    let seen: Vec<Uuid> = ids.iter().copied().filter(|id| seen.contains(id)).collect();
+    let mut out = Map::new();
+    if seen.is_empty() {
+        return Ok(out);
     }
     // Writes judge the draft and fix the request as one on drafts; fixed first, so no
     // answer settled before them has read it the other way.
     if c.schema.drafts() {
-        access.write_copy(&c)?;
+        access.write_copy(c)?;
     }
-    let mut a = access.answers(&c);
-    // `GET /api/users/{id}` reads your own profile whatever a key's scopes say.
-    if users && access.is_own_account(id) {
-        a["read"] = true.into();
+    for (id, mut a) in access
+        .settle_many(state, c, &seen, access.answers(c))
+        .await?
+    {
+        // `GET /api/users/{id}` reads your own profile whatever a key's scopes say.
+        if users && access.is_own_account(id) {
+            a["read"] = true.into();
+        }
+        out.insert(id.to_string(), access.with_fields(c, a));
     }
-    let a = access.settle(&state, &c, id, a).await?;
-    Ok(Json(access.with_fields(&c, a)))
+    Ok(out)
+}
+
+/// Which of `ids` (documents of `c`) pass `read`, in one query.
+async fn passing(
+    pool: &PgPool,
+    c: &Collection,
+    ids: &[Uuid],
+    read: Readable,
+) -> Result<HashSet<Uuid>, ApiError> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let one = HashMap::from([(c.id, read)]);
+    Ok(readable_ids(pool, ids, &one).await?.into_iter().collect())
+}
+
+/// `Ok(none)` where `r` is a refusal, as `passes` judges one; any other error stands.
+fn refused_or<T>(r: Result<T, ApiError>) -> Result<Option<T>, ApiError> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => passes(Err::<(), _>(e)).map(|_| None),
+    }
+}
+
+impl Access {
+    /// Which of `ids` the caller may read in either copy: `sees`, or for `users`
+    /// `sees_account`, for all of them at once.
+    async fn visible(
+        &self,
+        pool: &PgPool,
+        c: &Collection,
+        ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>, ApiError> {
+        let users = c.schema.slug == USERS;
+        let mut out = HashSet::new();
+        let mut rest = Vec::new();
+        for &id in ids {
+            if users && self.is_own_account(id) {
+                if self.sees_account(pool, c, id).await? {
+                    out.insert(id);
+                }
+            } else if !users || self_or_admin(&self.principal, id).is_ok() {
+                rest.push(id);
+            }
+        }
+        for drafts in [false, true] {
+            if let Some(r) = self.readable_in(c, drafts)
+                && (r.copy == DocCopy::Draft) == drafts
+            {
+                // Only what the published pass didn't already find.
+                rest.retain(|id| !out.contains(id));
+                out.extend(passing(pool, c, &rest, r).await?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `settle` for each of `ids` (documents of a collection, not a global), each check
+    /// run once over all of them: the same rules `settle`'s routes judge one by one.
+    async fn settle_many(
+        &self,
+        state: &AppState,
+        c: &Collection,
+        ids: &[Uuid],
+        a: Value,
+    ) -> Result<Vec<(Uuid, Value)>, ApiError> {
+        let pool = &state.pool;
+        let users = c.schema.slug == USERS;
+        let mut out: Vec<(Uuid, Value)> = ids.iter().map(|&id| (id, a.clone())).collect();
+        for (k, v) in a.as_object().expect("a map") {
+            if v != "conditional" {
+                continue;
+            }
+            let yes = match k.as_str() {
+                "read" => self.copy_readers(pool, c, ids, DocCopy::Published).await?,
+                "readDrafts" => self.copy_readers(pool, c, ids, DocCopy::Draft).await?,
+                "readVersions" => self.version_readers(pool, c, ids).await?,
+                "publish" => match self.scope(Action::Publish, &c.schema.slug) {
+                    Err(_) => HashSet::new(),
+                    Ok(()) => match refused_or(self.publish_rules(c))? {
+                        Some(r) => passing(pool, c, ids, r).await?,
+                        None => HashSet::new(),
+                    },
+                },
+                // The account routes judge accounts, never the collection's write rules.
+                "update" if users => ids
+                    .iter()
+                    .copied()
+                    .filter(|&id| self_or_admin(&self.principal, id).is_ok())
+                    .collect(),
+                "update" => self.changers(pool, Action::Update, c, ids).await?,
+                "delete" => self.changers(pool, Action::Delete, c, ids).await?,
+                _ => unreachable!("no other answer is conditional"),
+            };
+            for (id, answers) in &mut out {
+                answers[k] = yes.contains(id).into();
+            }
+        }
+        Ok(out)
+    }
+
+    /// Which of `ids` the caller may read in `copy`, as `read_copy` judges one.
+    async fn copy_readers(
+        &self,
+        pool: &PgPool,
+        c: &Collection,
+        ids: &[Uuid],
+        copy: DocCopy,
+    ) -> Result<HashSet<Uuid>, ApiError> {
+        match self
+            .readable_in(c, copy == DocCopy::Draft)
+            .filter(|r| r.copy == copy)
+        {
+            Some(r) => passing(pool, c, ids, r).await,
+            None => Ok(HashSet::new()),
+        }
+    }
+
+    /// Which of `ids` the caller may read the versions of, as `versions_of` judges one
+    /// (not a global): the draft's history, or else what was published.
+    async fn version_readers(
+        &self,
+        pool: &PgPool,
+        c: &Collection,
+        ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>, ApiError> {
+        let Some((versions, read)) = refused_or(self.versions_rules(c))? else {
+            return Ok(HashSet::new());
+        };
+        let mut yes = HashSet::new();
+        if let Some(d) = self.draft_readable(c, read) {
+            let draft = Readable {
+                filter: both(d.filter, versions.filter.clone()),
+                copy: DocCopy::Draft,
+                owner: versions.owner.or(d.owner),
+                otherwise: None,
+            };
+            yes = passing(pool, c, ids, draft).await?;
+        }
+        // Otherwise they're shown what was published, as `versions_of` falls back for every
+        // collection: a draft hidden from them still leaves the published history readable.
+        let rest: Vec<Uuid> = ids.iter().copied().filter(|id| !yes.contains(id)).collect();
+        let published = Readable {
+            copy: DocCopy::Published,
+            ..versions
+        };
+        yes.extend(passing(pool, c, &rest, published).await?);
+        Ok(yes)
+    }
+
+    /// Which of `ids` the caller may `action` (update or delete), as `may_change` judges
+    /// one: the copy the write reads, then the write rule and ownership.
+    async fn changers(
+        &self,
+        pool: &PgPool,
+        action: Action,
+        c: &Collection,
+        ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>, ApiError> {
+        let rules = (|| Ok::<_, ApiError>((self.write_copy(c)?, self.guard_rules(action, c)?)))();
+        let Some((copy, (read, write))) = refused_or(rules)? else {
+            return Ok(HashSet::new());
+        };
+        let mut ok = ids.to_vec();
+        if read.filter.is_some() || read.owner.is_some() {
+            let seen = passing(pool, c, &ok, read.clone()).await?;
+            ok.retain(|id| seen.contains(id));
+        }
+        let guard = both(read.filter, write);
+        let own = self.actor(action, c).filter(|a| a.own_only).map(|a| a.id);
+        if guard.is_some() || own.is_some() {
+            let may = Readable {
+                filter: guard,
+                copy,
+                owner: own,
+                otherwise: None,
+            };
+            let may = passing(pool, c, &ok, may).await?;
+            ok.retain(|id| may.contains(id));
+        }
+        Ok(ok.into_iter().collect())
+    }
 }
 
 /// `GET /api/globals/{slug}/access`: `/api/access`'s entry for the global, each
