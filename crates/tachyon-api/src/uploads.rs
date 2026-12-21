@@ -205,9 +205,10 @@ async fn claimed(
         return Err(unclaimed());
     };
     let key = access.key_id();
-    // What this request may still take; outside the router, an upload's limit.
-    let margin = limit.map_or(state.media.timeout, crate::Limit::left);
     let row = in_tx::<_, ApiError>(&state.pool, async |tx| {
+        // What this request may still take, once the transaction has begun; outside the
+        // router, an upload's limit.
+        let margin = limit.map_or(state.media.timeout, crate::Limit::left);
         let row = files::claim_pending(tx, c.id, &f.filename, user, key, document, margin).await?;
         Ok(End::Commit(row))
     })

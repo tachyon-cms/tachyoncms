@@ -278,7 +278,8 @@ pub(crate) async fn run_hashes(state: &AppState, job: &Job) -> Result<(), JobErr
                     .await
                     .map_err(retry)?
                 {
-                    // Hashed since the batch was read (a new upload's hashes, say): kept as they are.
+                    // Hashed since the batch was read (a new upload's hashes, say): kept as
+                    // they are.
                     SizeLock::Live { file, .. } if file.stored_sha256.is_some() => {
                         End::Commit(false)
                     }
@@ -1267,25 +1268,26 @@ pub(crate) async fn run_cleanup(state: &AppState, job: &Job) -> Result<(), JobEr
 /// Completes `job`, deleting gone file `forget`'s row in the same transaction.
 async fn complete(state: &AppState, job: &Job, forget: Option<Uuid>) -> Result<(), JobError> {
     in_tx(&state.pool, async |tx: &mut PgConnection| {
-    if let Some(id) = forget
-        && !files::forget_in(tx, id).await.map_err(retry)?
-    {
-        match files::get(&mut *tx, id).await {
-            // Its collection was deleted meanwhile, which queued its keys' cleanup itself.
-            Err(DbError::NotFound) => {
-                tracing::debug!(file = %id, "a cleaned-up file's row went with its collection");
-            }
-            // Gone is final and nothing can point at a gone file, so this would mean a file
-            // something holds just lost its objects.
-            _ => {
-                tracing::error!(file = %id, "a cleaned-up file was still referenced; its objects are deleted")
+        if let Some(id) = forget
+            && !files::forget_in(tx, id).await.map_err(retry)?
+        {
+            match files::get(&mut *tx, id).await {
+                // Its collection was deleted meanwhile, which queued its keys' cleanup itself.
+                Err(DbError::NotFound) => {
+                    tracing::debug!(file = %id, "a cleaned-up file's row went with its collection");
+                }
+                // Gone is final and nothing can point at a gone file, so this would mean a file
+                // something holds just lost its objects.
+                _ => {
+                    let why = "a cleaned-up file was still referenced; its objects are deleted";
+                    tracing::error!(file = %id, "{why}")
+                }
             }
         }
-    }
-    Ok(match jobs::complete_in(tx, job).await.map_err(retry)? {
-        true => End::Commit(()),
-        false => End::Rollback(()),
-    })
+        Ok(match jobs::complete_in(tx, job).await.map_err(retry)? {
+            true => End::Commit(()),
+            false => End::Rollback(()),
+        })
     })
     .await
 }
