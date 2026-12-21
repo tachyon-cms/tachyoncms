@@ -3,8 +3,9 @@ import { expect, signIn, test } from "./fixtures.ts";
 
 // Render budgets (spec, Performance budgets): an edit screen with 50 fields under 200 ms, a
 // list of 100 rows under 100 ms, the builder with 100 fields under 200 ms and its editor view
-// after a keystroke under 50 ms, failing only above twice that, so a busy CI runner doesn't
-// flap it. Each is timed in the page, from the work's start to the DOM it changes, laid out:
+// after a keystroke under 50 ms. The first three fail only above twice their budget, so a busy
+// CI runner doesn't flap them; the keystroke fails at its budget, since CI times it near 17 ms
+// and twice the budget would let a 60 ms slowdown through. Each is timed in the page, from the work's start to the DOM it changes, laid out:
 // a wait for a timer or the next frame is the runner's scheduling, not the admin's work, and on
 // a loaded runner those waits alone can pass the budget. Each takes the second best of several
 // runs after a warm-up one: load only ever adds time, so a run near the best is the work's own
@@ -180,5 +181,5 @@ test("a keystroke in a field's settings updates the editor view under 50 ms", as
   times.shift();
   const ms = best(times);
   console.log(`editor view after a keystroke: ${ms.toFixed(1)} ms either side of the pause (second best of ${RUNS})`);
-  expect(ms).toBeLessThan(100);
+  expect(ms).toBeLessThan(50);
 });
