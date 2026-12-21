@@ -293,29 +293,70 @@ pub async fn drop_orphans(pool: &PgPool) -> Result<(), DbError> {
     Ok(())
 }
 
-/// The indexes migrations build `CONCURRENTLY`. A build cut short leaves one invalid,
-/// unused but kept up on every write, and the migration's `IF NOT EXISTS` then skips it.
-pub const MIGRATED: [&str; 3] = [
-    "documents_updated",
-    "documents_published_updated",
-    "documents_created",
+/// The indexes every collection's lists sort on by time, `(time DESC, id DESC)` on live
+/// documents: the draft copy's `updated_at`, the published copy's own
+/// `published_updated_at`, and `created_at`, which both share. Descending, that's the
+/// order itself; ascending (`time ASC, id DESC`), Postgres walks it backwards and sorts
+/// only each run of equal times. Built here rather than by a migration so a server's start
+/// never waits on, or dies in, a build: until they exist, lists are right, just slower.
+pub const TIME_INDEXES: [(&str, &str); 3] = [
+    ("documents_updated", "updated_at"),
+    ("documents_published_updated", "published_updated_at"),
+    ("documents_created", "created_at"),
 ];
 
-/// Rebuilds any of `MIGRATED` a failed build left invalid.
-pub async fn repair_migrated(pool: &PgPool) -> Result<(), DbError> {
-    let invalid: Vec<String> = sqlx::query_scalar(
-        "SELECT c.relname::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-         WHERE NOT i.indisvalid AND c.relname = ANY($1)",
+/// Builds any of `TIME_INDEXES` that's missing, after dropping one a build cut short left
+/// invalid and any leftover of a `REINDEX CONCURRENTLY` (`<name>_ccnew`, `_ccold`). Under
+/// the build lock, which is taken by polling, so a server waiting its turn holds no
+/// snapshot for the build to wait out; what's there is read once the lock is held.
+pub async fn ensure_time_indexes(pool: &PgPool) -> Result<(), DbError> {
+    let mut conn = session(pool).await?;
+    // One at a time, so a schema change waiting on the lock waits out one build, not three.
+    for (name, column) in TIME_INDEXES {
+        take(&mut conn, BUILDING, None).await?;
+        let result = ensure_time_index(&mut conn, name, column).await;
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(BUILDING)
+            .execute(&mut *conn)
+            .await?;
+        result?;
+    }
+    Ok(())
+}
+
+async fn ensure_time_index(
+    conn: &mut PgConnection,
+    name: &str,
+    column: &str,
+) -> Result<(), DbError> {
+    let existing: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT c.relname::text, i.indisvalid FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+         WHERE i.indrelid = 'documents'::regclass
+           AND (c.relname = $1 OR c.relname ~ ('^' || $1 || '_cc(new|old)[0-9]*$'))",
     )
-    .bind(&MIGRATED[..])
-    .fetch_all(pool)
+    .bind(name)
+    .fetch_all(&mut *conn)
     .await?;
-    for name in invalid {
-        let mut conn = session(pool).await?;
-        concurrently(
-            &mut conn,
-            format!("REINDEX INDEX CONCURRENTLY {name}"),
-            None,
+    for (index, valid) in &existing {
+        if index != name || !valid {
+            ddl(
+                &mut *conn,
+                format!("DROP INDEX CONCURRENTLY IF EXISTS {index}"),
+            )
+            .await?;
+        }
+    }
+    if !existing
+        .iter()
+        .any(|(index, valid)| index == name && *valid)
+    {
+        ddl(
+            &mut *conn,
+            format!(
+                "CREATE INDEX CONCURRENTLY {name} ON documents \
+                 (tenant_id, collection_id, {column} DESC, id DESC) WHERE deleted_at IS NULL"
+            ),
         )
         .await?;
     }
@@ -396,7 +437,7 @@ pub(crate) async fn ddl(conn: &mut PgConnection, sql: String) -> Result<(), DbEr
 /// the table anyway, so nothing is lost by queueing here.
 const BUILDING: i64 = 0x7461_6368_7969_6478;
 
-/// `ddl` for a `CREATE`, `DROP` or `REINDEX` `CONCURRENTLY`, one at a time across every server.
+/// `ddl` for a `CREATE` or `DROP INDEX CONCURRENTLY`, one at a time across every server.
 /// The wait for its turn ends at `until`, with `BUSY`.
 pub(crate) async fn concurrently(
     conn: &mut PgConnection,

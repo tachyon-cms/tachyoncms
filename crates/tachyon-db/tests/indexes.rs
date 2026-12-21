@@ -3,7 +3,9 @@ use sqlx::PgPool;
 use tachyon_core::CollectionSchema;
 use tachyon_core::query::{Cursor, DocCopy, Scalar, ValueKind, parse_filter, parse_query};
 use tachyon_db::documents::{self, Prepared};
-use tachyon_db::indexes::{IndexKind, index_name, reconcile_indexes};
+use tachyon_db::indexes::{
+    IndexKind, TIME_INDEXES, ensure_time_indexes, index_name, reconcile_indexes,
+};
 use tachyon_db::query::{self, ListQuery, Readable};
 use tachyon_db::{DbError, collections};
 
@@ -761,7 +763,7 @@ async fn a_late_cursor_page_seeks_to_the_cursor(pool: PgPool) {
 }
 
 /// The admin's default list, newest-edited first, and the other built-in time sorts read
-/// their migration's index, page 1 and a late cursor page alike: no sort of the
+/// their index (`TIME_INDEXES`), page 1 and a mid-collection cursor page alike: no sort of the
 /// collection, and the cursor is where the scan starts, not a filter. Published, the time
 /// is the published copy's own; as drafts, the document's; an Author's list reads each.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -799,6 +801,7 @@ async fn the_built_in_time_sorts_read_their_index(pool: PgPool) {
         .await
         .unwrap();
     }
+    ensure_time_indexes(&pool).await.unwrap();
     sqlx::query("ANALYZE documents")
         .execute(&pool)
         .await
@@ -816,7 +819,14 @@ async fn the_built_in_time_sorts_read_their_index(pool: PgPool) {
         otherwise: Some(Box::new(Readable::published(None))),
     };
     let mut conn = pool.acquire().await.unwrap();
-    let at = Scalar::Text("2000-01-01T00:00:00Z".into());
+    let mid: String = sqlx::query_scalar(
+        "SELECT to_char((now() - interval '180 days') AT TIME ZONE 'UTC',
+             'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    let mid = Scalar::Text(mid);
     let id = uuid::Uuid::from_u128(u128::MAX / 3);
     for sort in ["-updatedAt", "updatedAt", "-createdAt", "createdAt"] {
         let s = tachyon_core::query::parse_sort(&schema.fields, sort).unwrap();
@@ -836,13 +846,9 @@ async fn the_built_in_time_sorts_read_their_index(pool: PgPool) {
             ),
         ];
         for (read, copies) in reads {
-            // Late in descending order, early ascending: most of the collection is before it.
+            // Mid-collection: half the documents come before it, and a page follows.
             let late = Cursor {
-                value: Some(if s.descending {
-                    at.clone()
-                } else {
-                    Scalar::Text("2999-01-01T00:00:00Z".into())
-                }),
+                value: Some(mid.clone()),
                 id,
                 sort: Some(s.key()),
             };
@@ -871,7 +877,16 @@ async fn the_built_in_time_sorts_read_their_index(pool: PgPool) {
                         );
                     }
                 }
-                assert!(!lines.iter().any(|l| l.contains("Seq Scan")), "{what}");
+                assert!(
+                    !(lines.iter()).any(|l| l.contains("Seq Scan") || l.contains("Bitmap")),
+                    "{what}"
+                );
+                // The scan starts at the collection (and, from a cursor, at the cursor).
+                assert!(
+                    (lines.iter())
+                        .any(|l| l.contains("Index Cond:") && l.contains("collection_id = ")),
+                    "{what}"
+                );
                 for (column, index) in copies {
                     let (column, index) = match sort.trim_start_matches('-') {
                         "createdAt" => ("created_at", "documents_created"),
@@ -896,21 +911,44 @@ async fn the_built_in_time_sorts_read_their_index(pool: PgPool) {
     }
 }
 
-/// A failed `CREATE INDEX CONCURRENTLY` in a migration leaves its index invalid, and the
-/// migration's `IF NOT EXISTS` skips it when run again: startup rebuilds it.
+/// Startup's `ensure_time_indexes` builds a time index that's missing, rebuilds one a
+/// failed build left invalid, and drops what a cut-short `REINDEX CONCURRENTLY` leaves.
+/// Two servers starting together each run it: neither deadlocks, and both finish.
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
-async fn an_invalid_migrated_index_is_rebuilt(pool: PgPool) {
-    for name in tachyon_db::indexes::MIGRATED {
+async fn ensure_builds_the_time_indexes_once_and_repairs_them(pool: PgPool) {
+    for (name, _) in TIME_INDEXES {
+        assert_eq!(index_state(&pool, name).await, None, "{name}");
+    }
+    let both = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(ensure_time_indexes(&pool), ensure_time_indexes(&pool))
+    })
+    .await
+    .expect("two at once finish");
+    both.0.unwrap();
+    both.1.unwrap();
+    for (name, _) in TIME_INDEXES {
         assert_eq!(index_state(&pool, name).await, Some(true), "{name}");
     }
-    sqlx::query("UPDATE pg_index SET indisvalid = false WHERE indexrelid = $1::regclass")
-        .bind("documents_updated")
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(index_state(&pool, "documents_updated").await, Some(false));
-    tachyon_db::indexes::repair_migrated(&pool).await.unwrap();
-    for name in tachyon_db::indexes::MIGRATED {
+
+    let exec = |sql: &'static str| {
+        let pool = pool.clone();
+        async move { sqlx::query(sql).execute(&pool).await.unwrap() }
+    };
+    exec("UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'documents_updated'::regclass")
+        .await;
+    exec("DROP INDEX documents_created").await;
+    exec("CREATE INDEX documents_published_updated_ccnew ON documents (id)").await;
+    exec(
+        "UPDATE pg_index SET indisvalid = false \
+         WHERE indexrelid = 'documents_published_updated_ccnew'::regclass",
+    )
+    .await;
+    ensure_time_indexes(&pool).await.unwrap();
+    for (name, _) in TIME_INDEXES {
         assert_eq!(index_state(&pool, name).await, Some(true), "{name}");
     }
+    assert_eq!(
+        index_state(&pool, "documents_published_updated_ccnew").await,
+        None
+    );
 }

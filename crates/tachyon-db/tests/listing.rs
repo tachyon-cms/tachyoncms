@@ -1653,9 +1653,12 @@ mod mistyped {
     async fn cursor_pages_join_up_to_the_full_order(pool: PgPool) {
         let c = seed(&pool).await;
         join_up(&pool, c).await;
-        // Again on the field indexes, sequential scans off, so each part of a split
+        // Again on the field and time indexes, sequential scans off, so each part of a split
         // cursor page seeks on its index.
         tachyon_db::indexes::reconcile_indexes(&pool, c)
+            .await
+            .unwrap();
+        tachyon_db::indexes::ensure_time_indexes(&pool)
             .await
             .unwrap();
         let options = (*pool.connect_options()).clone();

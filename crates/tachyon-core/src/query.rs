@@ -1270,7 +1270,7 @@ pub fn parse_sort(fields: &[Field], input: &str) -> Result<Sort, FilterError> {
         ));
     }
     let indexed = match &target {
-        // A migration indexes both copies' times (`documents_created`, `documents_updated`).
+        // Indexed for both copies (`tachyon_db::indexes::TIME_INDEXES`).
         Target::CreatedAt | Target::UpdatedAt => true,
         Target::Field { path, .. } => {
             path.len() == 1
