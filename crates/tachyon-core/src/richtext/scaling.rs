@@ -17,9 +17,10 @@ use crate::schema::{Field, FieldKind};
 
 thread_local!(pub(super) static STEPS: Cell<usize> = const { Cell::new(0) });
 
-/// The most one run may take, in a debug build: loose enough for a loaded CI runner, since
-/// the step counts are the guard that a quadratic loop can't pass (W1-R47).
-const BOUND: Duration = Duration::from_secs(10);
+/// The most one run may take, in a debug build: a guard against a hang, loose enough for a
+/// machine busy with other builds, since the step counts are the guard that a quadratic
+/// loop can't pass (W1-R47). The slowest path takes about 2s on an idle laptop.
+const BOUND: Duration = Duration::from_secs(60);
 
 /// A field that turns every feature on, links to posts, offers a `cta` block and holds
 /// files from `media`.
@@ -202,6 +203,7 @@ fn measure<T>(input: &T, op: &impl Fn(&T), runs: usize) -> (Duration, usize) {
 fn guard<T>(path: &str, input: impl Fn(&Value) -> T, op: impl Fn(&T)) {
     for (name, full) in corpus() {
         let full = input(full);
+        op(&full); // warm-up: first-touch allocation isn't the path's own cost
         let (t_full, steps) = measure(&full, &op, 3);
         eprintln!("{path} on {name}: {t_full:?} (steps: {steps})");
         // Steps first: they're the guard a machine's speed can't sway (W1-R47).
