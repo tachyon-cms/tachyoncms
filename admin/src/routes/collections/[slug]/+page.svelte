@@ -254,7 +254,8 @@
     const known = total?.slug === slug ? total : undefined;
     const query = listQuery(schema, list, readDrafts, readable, known?.key);
     const [at, from, filters] = [list.page, slug, applied];
-    const key = `${slug}?${encodeQuery(query)}`;
+    // Without `count`: a re-read that reuses the total is still the same list.
+    const key = `${slug}?${encodeQuery({ ...query, count: undefined })}`;
     error = undefined;
     loading = key;
     request<Answer>("GET", `/api/${slug}`, { query, signal: ctl.signal })
