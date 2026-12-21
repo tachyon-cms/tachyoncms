@@ -1370,6 +1370,13 @@ mod mixed {
                                 .await
                                 .unwrap();
                         assert_eq!(page.total, Some(total as i64));
+                        // Marked read in the fallback copy: the published rows sent, and
+                        // not the extra row that only says whether more follow.
+                        let published: std::collections::HashSet<Uuid> = (page.docs.iter())
+                            .filter(|d| d.data.0["title"].as_str().unwrap().starts_with('p'))
+                            .map(|d| d.id)
+                            .collect();
+                        assert_eq!(page.fallback, published, "{limit} at {offset}, {s:?}");
                         by_number.extend(titles_of(&page.docs));
                         offset += limit;
                         assert_eq!(page.has_more, (offset as usize) < total);

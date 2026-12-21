@@ -3,7 +3,7 @@
 //! The only text spliced into SQL here is static, a schema-validated field name (checked
 //! again by `assert_identifier`), or a `Uuid`. Every user-supplied value is bound.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 use sqlx::types::Json;
@@ -41,6 +41,17 @@ pub struct Page {
     pub next: Option<Cursor>,
     /// Whether at least one more document follows this page.
     pub has_more: bool,
+    /// Documents read as the fallback copy: in a draft list, the published copies of
+    /// documents whose draft the caller can't read. Lists only; empty elsewhere.
+    pub fallback: HashSet<Uuid>,
+}
+
+/// A listed document, with the copy it was read in.
+#[derive(sqlx::FromRow)]
+struct Listed {
+    #[sqlx(flatten)]
+    doc: Document,
+    copy: String,
 }
 
 fn assert_identifier(segment: &str) {
@@ -731,11 +742,17 @@ async fn list_from(
     trash: Option<bool>,
 ) -> Result<Page, DbError> {
     let (mut qb, scope, near) = list_select("", collection_id, q, trash)?;
-    let mut docs: Vec<Document> = qb.build_query_as().fetch_all(pool).await?;
-    let has_more = usize::try_from(q.limit).is_ok_and(|limit| docs.len() > limit);
+    let mut rows: Vec<Listed> = qb.build_query_as().fetch_all(pool).await?;
+    let has_more = usize::try_from(q.limit).is_ok_and(|limit| rows.len() > limit);
     if has_more {
-        docs.truncate(usize::try_from(q.limit).unwrap_or(docs.len()));
+        rows.truncate(usize::try_from(q.limit).unwrap_or(rows.len()));
     }
+    // Only the rows sent: the extra one says only whether another page follows.
+    let fallback = (rows.iter())
+        .filter(|r| r.copy != q.read.copy.as_str())
+        .map(|r| r.doc.id)
+        .collect();
+    let docs: Vec<Document> = rows.into_iter().map(|r| r.doc).collect();
 
     let total = if q.count {
         let mut qb = QueryBuilder::<Postgres>::new("SELECT count(*)");
@@ -758,6 +775,7 @@ async fn list_from(
         total,
         next,
         has_more,
+        fallback,
     })
 }
 
@@ -795,13 +813,17 @@ fn list_select<'q>(
     }
 
     // Mixed, each row's own copy comes as `data`, with that copy's `updated_at`.
-    let (updated, data) = match scope.mixed() {
-        true => ("updated_at", "data"),
-        false => (updated_at(q.read.copy), q.read.copy.as_str()),
+    let (updated, data, copy) = match scope.mixed() {
+        true => ("updated_at", "data", "copy".to_owned()),
+        false => (
+            updated_at(q.read.copy),
+            q.read.copy.as_str(),
+            format!("'{}'::text", q.read.copy.as_str()),
+        ),
     };
     let mut qb = QueryBuilder::<Postgres>::new(format!(
         "{prefix}SELECT id, {} AS status, created_at, {updated}, {PUBLISHED_AT}, deleted_at, \
-         {data} AS data",
+         {data} AS data, {copy} AS copy",
         status_expr("")
     ));
     // One extra row says whether another page follows, without a separate count.
@@ -971,6 +993,7 @@ pub async fn joined(
                 total: None,
                 next: None,
                 has_more: false,
+                fallback: HashSet::new(),
             };
             (*p, page)
         })

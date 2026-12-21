@@ -181,7 +181,7 @@ fn titles(list: &Value) -> Vec<&str> {
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn an_authors_draft_list_shows_others_published_posts(pool: PgPool) {
-    let _admin = blog(&pool).await;
+    let admin = blog(&pool).await;
     let author = app_as(&pool, "author@example.com", "author").await;
     let other = app_as(&pool, "other@example.com", "author").await;
     let post = async |app: &Router, title: &str| {
@@ -209,6 +209,33 @@ async fn an_authors_draft_list_shows_others_published_posts(pool: PgPool) {
     assert_eq!(titles(&list), ["A draft", "A pub next", "B live"], "{list}");
     assert_eq!(list["totalDocs"], 3, "{list}");
     assert_eq!(list["docs"][2]["status"], "published", "{list}");
+    // Only a published copy read in place of its draft says so, as a get of that draft
+    // would: a 404.
+    let hidden: Vec<&Value> = list["docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| &d["_draftHidden"])
+        .collect();
+    assert_eq!(hidden, [&Value::Null, &Value::Null, &json!(true)], "{list}");
+    let res = call(
+        &author,
+        "GET",
+        &format!("/api/posts/{live}?draft=true"),
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 404, "{}", res.json);
+    // Read as one copy, nothing is marked.
+    for (app, uri) in [(&author, "/api/posts"), (&admin, "/api/posts?draft=true")] {
+        let list = ok(app, "GET", uri, None).await;
+        let marked = list["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d.get("_draftHidden").is_some());
+        assert!(!marked, "{uri}: {list}");
+    }
 
     // Paged over the combined set, by number and by cursor.
     let uri = "/api/posts?draft=true&sort=title&limit=2&count=true";

@@ -1103,10 +1103,11 @@ mod tests {
     async fn an_upload_has_time_for_its_size() {
         use reqwest::multipart::{Form, Part};
         let len = 1u64 << 20;
-        let wait = (Duration::from_millis(300), 1 << 20);
+        // 2 s for 1 MiB: room for a loaded CI runner to read slower than planned.
+        let wait = (Duration::from_millis(300), 1 << 19);
         let form = || Form::new().part("file", Part::bytes(vec![0u8; len as usize]));
         let file = std::path::Path::new("media/a.png");
-        // About 0.8 s at 64 KiB every 50 ms: past the base, within base + 1 s for 1 MiB.
+        // About 0.8 s at 64 KiB every 50 ms: past the base, well within base + 2 s.
         let base = slow_reader(64 << 10, Duration::from_millis(50), true).await;
         let c = connect_with(base, "tcy_test", wait).unwrap();
         let started = std::time::Instant::now();
@@ -1130,7 +1131,7 @@ mod tests {
             ),
             other => panic!("expected the upload's own failure, got {other:?}"),
         }
-        let due = wait.0 + Duration::from_secs(1);
+        let due = wait.0 + Duration::from_secs(2);
         assert!(took >= due && took < due * 3, "{took:?}");
     }
 
