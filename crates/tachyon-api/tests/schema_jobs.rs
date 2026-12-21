@@ -113,6 +113,7 @@ fn twin(mut v: Value, slug: &str) -> Value {
     if let Some(c) = v.get_mut("collection") {
         c["id"] = Value::Null;
         c["schema"]["slug"] = Value::Null;
+        c["schema"]["labels"] = Value::Null;
     }
     let text = v.to_string().replace(&format!("\"{slug}\""), "\"twin\"");
     serde_json::from_str(&text).unwrap()

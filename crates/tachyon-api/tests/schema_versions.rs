@@ -106,7 +106,7 @@ async fn a_stale_version_is_refused_on_delete(pool: PgPool) {
     .await;
     assert_stale(
         &res,
-        "cta changed since you opened it. Reload it and try again.",
+        "Cta changed since you opened it. Reload it and try again.",
     );
     assert_eq!(version(&app, "cta").await, 1);
 
@@ -211,7 +211,7 @@ async fn a_shared_block_change_makes_reaching_schemas_stale(pool: PgPool) {
     let res = call(&app, "PUT", "/api/admin/collections/pages", body).await;
     assert_stale(
         &res,
-        "pages changed since you opened it. Reload it and try again.",
+        "Pages changed since you opened it. Reload it and try again.",
     );
 }
 
@@ -305,12 +305,12 @@ async fn a_version_read_before_a_delete_is_stale_after_a_recreate(pool: PgPool) 
     let res = call(&app, "PUT", "/api/admin/collections/cta", body).await;
     assert_stale(
         &res,
-        "cta changed since you opened it. Reload it and try again.",
+        "Cta changed since you opened it. Reload it and try again.",
     );
     let uri = format!("/api/admin/collections/cta?schemaVersion={old}");
     assert_stale(
         &send(&app, "DELETE", &uri, None).await,
-        "cta changed since you opened it. Reload it and try again.",
+        "Cta changed since you opened it. Reload it and try again.",
     );
 }
 

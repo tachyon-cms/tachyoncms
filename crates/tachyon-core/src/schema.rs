@@ -989,6 +989,16 @@ pub struct Labels {
     pub plural: String,
 }
 
+/// A slug as words, as the admin shows it: `blog_posts` reads "Blog posts".
+fn humanise(slug: &str) -> String {
+    let words = slug.replace('_', " ");
+    let mut chars = words.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 /// A block type offered by a `blocks` field: defined in place, or a shared block named by
 /// slug (`{"blockRef": "cta"}`). The API's schema cache swaps each reference for its
 /// definition (`expand`), so code past it sees only definitions.
@@ -2135,6 +2145,21 @@ fn check_caller_default(f: &Field, top_level: bool) -> Result<(), String> {
 }
 
 impl CollectionSchema {
+    /// What editors call one document and several: `labels`, else the slug as words. A
+    /// collection's slug names many, so its singular is the slug made singular (`notes`
+    /// reads "Note", `news` stays "News"); a global's or shared block's names one thing.
+    pub fn labels_or_default(&self) -> Labels {
+        if let Some(l) = &self.labels {
+            return l.clone();
+        }
+        let plural = humanise(&self.slug);
+        let singular = match self.kind {
+            CollectionKind::Collection => pluralizer::pluralize(&plural, 1, false),
+            CollectionKind::Global | CollectionKind::Block => plural.clone(),
+        };
+        Labels { singular, plural }
+    }
+
     /// Documents keep a draft apart from their published copy.
     pub fn drafts(&self) -> bool {
         self.versions.as_ref().is_some_and(|v| v.drafts.is_some())
@@ -7439,6 +7464,51 @@ mod tests {
             assert_eq!(s.check(), Ok(()));
             assert_eq!(s.to_compact_json()["labels"], labels);
         }
+    }
+
+    #[test]
+    fn missing_labels_come_from_the_slug() {
+        let named = |slug: &str, kind: &str| {
+            let l = schema(json!({"slug": slug, "kind": kind, "fields": []})).labels_or_default();
+            (l.singular, l.plural)
+        };
+        let both = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(named("notes", "collection"), both("Note", "Notes"));
+        assert_eq!(
+            named("blog_posts", "collection"),
+            both("Blog post", "Blog posts")
+        );
+        assert_eq!(
+            named("categories", "collection"),
+            both("Category", "Categories")
+        );
+        assert_eq!(named("people", "collection"), both("Person", "People"));
+        // Words whose singular is themselves aren't cut short.
+        assert_eq!(named("news", "collection"), both("News", "News"));
+        assert_eq!(named("status", "collection"), both("Status", "Status"));
+        // A global or a shared block is one thing already, so its slug is left as it is.
+        assert_eq!(
+            named("site_settings", "global"),
+            both("Site settings", "Site settings")
+        );
+        assert_eq!(named("cta", "block"), both("Cta", "Cta"));
+        // Labels written in the schema win, and stay all the compact JSON holds.
+        let s = schema(
+            json!({"slug": "library", "labels": {"singular": "File", "plural": "Library"}, "fields": []}),
+        );
+        assert_eq!(
+            s.labels_or_default(),
+            Labels {
+                singular: "File".into(),
+                plural: "Library".into()
+            }
+        );
+        assert!(
+            schema(json!({"slug": "notes", "fields": []}))
+                .to_compact_json()
+                .get("labels")
+                .is_none()
+        );
     }
 
     #[test]

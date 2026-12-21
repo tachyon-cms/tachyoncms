@@ -10,7 +10,12 @@ test("labelOf takes the schema's labels first", () =>
     plural: "Library",
   }));
 
-test("labelOf doesn't guess a singular from the slug", () => {
+test("labelOf takes the labels the server made from the slug", () =>
+  // `GET /api/admin/collections` answers a `notes` with no labels of its own like this.
+  expect(labelOf({ slug: "notes", labels: { singular: "Note", plural: "Notes" } })).toEqual({ singular: "Note", plural: "Notes" }));
+
+test("labelOf doesn't guess a singular from the slug, leaving that to the server", () => {
+  expect(labelOf({ slug: "notes" }).singular).toBe("Notes");
   expect(labelOf({ slug: "news" }).singular).toBe("News");
   expect(labelOf({ slug: "status" }).singular).toBe("Status");
 });

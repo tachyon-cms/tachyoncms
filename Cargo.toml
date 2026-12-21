@@ -51,6 +51,7 @@ clap = { version = "4.6.7", features = ["derive", "env"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 http-body-util = "0.1.5"
 httpdate = "1.0.3"
+pluralizer = "0.6.0"
 pulldown-cmark = { version = "0.13.5", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 # float_roundtrip: Postgres hands a number back as its full digits, and the

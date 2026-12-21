@@ -172,8 +172,8 @@ pub enum ChangeError {
     #[error("documents would share the file names {0:?}")]
     NameClashes(Vec<String>),
     /// The stored schema isn't at the version the caller last read: someone else changed
-    /// it since. `label` is its plural label, else its slug. Not under `Db`, whose errors a
-    /// job retries: a stale change stays stale.
+    /// it since. `label` is its plural label, made from the slug when it has none. Not
+    /// under `Db`, whose errors a job retries: a stale change stays stale.
     #[error("{label} changed since it was read")]
     Stale { label: String },
     #[error(transparent)]
@@ -199,11 +199,11 @@ pub struct Save<'a> {
     pub version: Option<i32>,
 }
 
-/// How a stale refusal names a schema: its plural label, else its slug.
+/// How a stale refusal names a schema: its plural label as the API answers it, else its slug.
 pub fn label_of(schema: &CollectionSchema) -> String {
-    match &schema.labels {
-        Some(l) if !l.plural.is_empty() => l.plural.clone(),
-        _ => schema.slug.clone(),
+    match schema.labels_or_default().plural {
+        l if l.is_empty() => schema.slug.clone(),
+        l => l,
     }
 }
 

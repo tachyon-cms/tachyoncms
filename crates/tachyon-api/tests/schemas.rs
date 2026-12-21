@@ -294,6 +294,45 @@ async fn a_reader_doesnt_see_hidden_names_in_admin_keys(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_schema_without_labels_is_named_from_its_slug(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let notes = json!({"slug": "notes", "fields": [{"name": "title", "type": "text"}]});
+    ok(&app, "POST", "/api/admin/collections", notes.clone()).await;
+    let read = entry(&app, "notes").await;
+    assert_eq!(
+        read["schema"]["labels"],
+        json!({"singular": "Note", "plural": "Notes"})
+    );
+    // Sent back as read, it's no change, and the labels it was given aren't stored.
+    let res = ok(
+        &app,
+        "PUT",
+        "/api/admin/collections/notes",
+        json!({"schema": read["schema"]}),
+    )
+    .await;
+    assert_eq!(res["collection"]["schemaVersion"], 1, "{res}");
+    let stored = tachyon_db::collections::get_by_slug(&pool, "notes")
+        .await
+        .unwrap();
+    assert_eq!(stored.schema.labels, None);
+    // Labels of its own are kept.
+    let named = json!({"slug": "notes", "labels": {"singular": "Memo", "plural": "Memos"},
+        "fields": [{"name": "title", "type": "text"}]});
+    ok(
+        &app,
+        "PUT",
+        "/api/admin/collections/notes",
+        json!({"schema": named}),
+    )
+    .await;
+    assert_eq!(
+        entry(&app, "notes").await["schema"]["labels"],
+        named["labels"]
+    );
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn builtin_marks_users_and_folders_only(pool: PgPool) {
     let app = common::admin_app(pool).await;
     ok(
