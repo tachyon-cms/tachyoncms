@@ -56,7 +56,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 # float_roundtrip: Postgres hands a number back as its full digits, and the
 # default parser can round those past f64::MAX into "number out of range".
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
-serde-saphyr = { version = "2", default-features = false, features = ["deserialize", "serialize"] }
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize", "serialize"] }
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "uuid", "time", "json"] }
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["serde-well-known", "parsing", "macros"] }
