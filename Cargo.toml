@@ -8,6 +8,8 @@ version = "0.5.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/tachyon-cms/tachyoncms"
+# Never on crates.io; this also keeps them out of THIRD-PARTY-NOTICES (about.toml).
+publish = false
 
 [workspace.dependencies]
 tachyon-core = { path = "crates/tachyon-core" }
