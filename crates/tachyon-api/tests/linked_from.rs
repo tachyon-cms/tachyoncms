@@ -117,6 +117,11 @@ async fn setup(pool: &PgPool) -> (Router, Router, Vec<Value>) {
             // Read by all, written by Admins only, directly or through its group.
             {"name": "lockedTag", "type": "relationship", "relationTo": "tags",
              "filterOptions": live, "access": {"create": admins, "update": admins}},
+            // Writable by the Editor one way only: either way will do.
+            {"name": "createOnly", "type": "relationship", "relationTo": "tags",
+             "filterOptions": live, "access": {"update": admins}},
+            {"name": "updateOnly", "type": "relationship", "relationTo": "tags",
+             "filterOptions": live, "access": {"create": admins}},
             {"name": "locked", "type": "group", "access": {"create": admins, "update": admins},
              "fields": [
                 {"name": "tag", "type": "relationship", "relationTo": "tags", "filterOptions": live}
@@ -173,6 +178,8 @@ async fn a_list_offers_only_what_the_field_takes(pool: PgPool) {
     assert_eq!(ids(&editor, &list("seo.tag")).await, set(&[a, b]));
     assert_eq!(ids(&editor, &list("flatTag")).await, set(&[a, b]));
     assert_eq!(ids(&editor, &list("rowTag")).await, set(&[a, c]));
+    assert_eq!(ids(&editor, &list("createOnly")).await, set(&[a, b]));
+    assert_eq!(ids(&editor, &list("updateOnly")).await, set(&[a, b]));
     assert_eq!(ids(&editor, &list("shared.cta.tag")).await, set(&[a, c]));
     assert_eq!(ids(&editor, &list("body.quote.tag")).await, set(&[a, b]));
     assert_eq!(
@@ -337,6 +344,11 @@ async fn a_globals_field_narrows_too(pool: PgPool) {
     let editor = common::signed_in(app, "ed@example.com").await;
     let found = ids(&editor, "/api/tags?linkedFrom=site.tag").await;
     assert_eq!(found, set(&[&t[0], &t[1]]));
+    // A Viewer reads the global but can't change it.
+    let viewer = common::app_as(&pool, "v@example.com", "viewer").await;
+    let refused_global = refused(&viewer, "/api/tags?linkedFrom=site.tag").await;
+    let missing = refused(&viewer, "/api/tags?linkedFrom=nowhere.tag").await;
+    assert_eq!(refused_global.replace("site", "nowhere"), missing);
 }
 
 /// A collection or field the caller can't see answers as one that isn't there, and a
@@ -588,4 +600,134 @@ async fn a_miss_reads_the_schemas_again(pool: PgPool) {
     .unwrap();
     let found = ids(&editor, "/api/tags?linkedFrom=posts.newTag").await;
     assert_eq!(found, set(&[&t[0], &t[1]]));
+}
+
+/// Catching up refuses as before: a field just added that the caller can't see, or can't
+/// write, is still a miss; and a filter naming a field the target just gained parses.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn catching_up_still_refuses_and_sees_the_new_target(pool: PgPool) {
+    let (admin, editor, _) = setup(&pool).await;
+    let admins = r#"{"role": ["admin"]}"#;
+    let bump = |slug: &'static str, fields: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE collections SET schema = jsonb_set(schema, '{fields}',
+                 schema->'fields' || $1::jsonb), schema_version = schema_version + 1,
+                 updated_at = now() WHERE slug = $2",
+            )
+            .bind(fields)
+            .bind(slug)
+            .execute(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    bump(
+        "posts",
+        format!(
+            r#"[{{"name": "newHidden", "type": "relationship", "relationTo": "tags",
+                 "access": {{"read": {admins}}}}},
+               {{"name": "newLocked", "type": "relationship", "relationTo": "tags",
+                 "access": {{"create": {admins}, "update": {admins}}}}},
+               {{"name": "newFresh", "type": "relationship", "relationTo": "tags",
+                 "filterOptions": {{"fresh": {{"exists": false}}}}}}]"#
+        ),
+    )
+    .await;
+    bump("tags", r#"[{"name": "fresh", "type": "text"}]"#.into()).await;
+    // First, while every cache is behind. No tag has `fresh`, so all match; against the
+    // stale tags, the filter wouldn't parse and would match none.
+    let found = ids(&editor, "/api/tags?linkedFrom=posts.newFresh").await;
+    assert_eq!(found.len(), 4);
+    let message = |path: &str| {
+        format!(
+            "`linkedFrom`: `posts` has no relationship or upload field `{path}` that links to `tags`"
+        )
+    };
+    for path in ["newHidden", "newLocked"] {
+        let url = format!("/api/tags?linkedFrom=posts.{path}");
+        assert_eq!(refused(&editor, &url).await, message(path));
+        assert_eq!(ids(&admin, &url).await.len(), 4, "{path}");
+    }
+}
+
+/// An update replaces a list whole, so a field in an array is writable only when every
+/// field in the array is: the save refuses the rest, and so does `linkedFrom`.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_list_the_caller_cant_replace_is_refused(pool: PgPool) {
+    let (admin, _, t) = setup(&pool).await;
+    let admins = json!({"role": ["admin"]});
+    schema(
+        &admin,
+        json!({"slug": "notes", "access": {"create": admins}, "fields": [
+            {"name": "rows", "type": "array", "fields": [
+                {"name": "tag", "type": "relationship", "relationTo": "tags",
+                 "filterOptions": {"secret": {"equals": "yes"}}},
+                {"name": "note", "type": "text", "access": {"update": admins}}
+            ]}
+        ]}),
+    )
+    .await;
+    let note = ok(&admin, "POST", "/api/notes", json!({"rows": []})).await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let editor = common::signed_in(app, "ed@example.com").await;
+    let url = format!("/api/notes/{}", note["id"].as_str().unwrap());
+    let body = json!({"rows": [{"tag": t[0]}]}).to_string();
+    let res = send(&editor, "PATCH", &url, Some(&body)).await;
+    assert_problem(&res, 403);
+    let detail = refused(&editor, "/api/tags?linkedFrom=notes.rows.tag").await;
+    assert!(detail.contains("field `rows.tag`"), "{detail}");
+    assert_eq!(
+        ids(&admin, "/api/tags?linkedFrom=notes.rows.tag")
+            .await
+            .len(),
+        2
+    );
+}
+
+/// Profiles are written through the users routes: by those who manage users, and by
+/// anyone signed in for their own.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_users_field_is_for_those_who_could_save_a_profile(pool: PgPool) {
+    let (admin, editor, _) = setup(&pool).await;
+    let users = ok(&admin, "GET", "/api/admin/collections/users", json!(null)).await;
+    let mut users = users["schema"].clone();
+    let fields = users["fields"].as_array_mut().unwrap();
+    fields.push(
+        json!({"name": "fav", "type": "relationship", "relationTo": "tags",
+                       "filterOptions": {"state": {"equals": "live"}}}),
+    );
+    fields.push(
+        json!({"name": "badge", "type": "relationship", "relationTo": "tags",
+                       "access": {"update": {"role": ["admin"]}}}),
+    );
+    ok(
+        &admin,
+        "PUT",
+        "/api/admin/collections/users",
+        json!({"schema": users}),
+    )
+    .await;
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let editor2 = common::signed_in(app, "ed@example.com").await;
+    drop(editor);
+    assert_eq!(ids(&admin, "/api/tags?linkedFrom=users.fav").await.len(), 2);
+    assert_eq!(
+        ids(&admin, "/api/tags?linkedFrom=users.badge").await.len(),
+        4
+    );
+    // Their own profile's `fav` is theirs to change; `badge` isn't.
+    assert_eq!(
+        ids(&editor2, "/api/tags?linkedFrom=users.fav").await.len(),
+        2
+    );
+    refused(&editor2, "/api/tags?linkedFrom=users.badge").await;
+    // Signed out, nobody's.
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    let detail = refused(&anon, "/api/tags?linkedFrom=users.fav").await;
+    assert!(
+        detail.contains("no collection or global `users`"),
+        "{detail}"
+    );
 }

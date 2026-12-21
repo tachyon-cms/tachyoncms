@@ -124,7 +124,8 @@ impl Schemas {
             return Ok(());
         }
         let turn = self.reloading.lock().await;
-        if self.current.load().seen == stored {
+        // Asked again: what's stored may have moved on while this waited its turn.
+        if self.current.load().seen == stored_seen(pool).await? {
             return Ok(());
         }
         self.reload_locked(pool, async {}, turn).await
@@ -353,6 +354,35 @@ mod tests {
             "one reload for all of them"
         );
         assert_eq!(schemas.get("posts").unwrap().schema_version, 2);
+
+        // Two changes while one waits its turn: the first one's reload, which this waits
+        // behind, reads it; the second lands before that reload stores. Asked again with
+        // its turn, it sees the second and reloads.
+        let bump = || {
+            sqlx::query(
+                "UPDATE collections SET schema_version = schema_version + 1, updated_at = now()
+                 WHERE id = $1",
+            )
+            .bind(created.id)
+            .execute(&pool)
+        };
+        let turn = schemas.reloading.lock().await;
+        bump().await.unwrap();
+        let waiting = ask();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        schemas
+            .reload_locked(
+                &pool,
+                async {
+                    bump().await.unwrap();
+                },
+                turn,
+            )
+            .await
+            .unwrap();
+        assert_eq!(schemas.get("posts").unwrap().schema_version, 3);
+        waiting.await.unwrap().unwrap();
+        assert_eq!(schemas.get("posts").unwrap().schema_version, 4);
 
         // A removal counts too.
         sqlx::query("DELETE FROM collections WHERE id = $1")

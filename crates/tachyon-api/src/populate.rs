@@ -580,6 +580,9 @@ pub(crate) async fn linked_from(
         return Ok(found);
     }
     state.schemas.catch_up(&state.pool).await?;
+    // The target as caught up too, so a filter naming a field it just gained parses.
+    let target = state.schemas.get_by_id(target.id);
+    let target = target.as_deref().ok_or(ApiError::NotFound)?;
     resolve_linked_from(state, access, target, slug, path).map_err(ApiError::BadRequest)
 }
 
@@ -608,7 +611,11 @@ fn resolve_linked_from(
         CollectionKind::Global => &[Action::UpdateGlobal],
         _ => &[Action::Create, Action::Update],
     };
-    let writes = |a: Action| access.scope(a, slug).is_ok() && access.permits_any(a, &source);
+    let writes = |a: Action| match slug {
+        // Profiles are written through the users routes, which decide for themselves.
+        tachyon_db::auth::USERS => access.writes_users(a),
+        _ => access.scope(a, slug).is_ok() && access.permits_any(a, &source),
+    };
     if !actions.iter().any(|a| writes(*a)) {
         return Err(format!(
             "`linkedFrom`: there's no collection or global `{slug}`"
@@ -627,7 +634,17 @@ fn resolve_linked_from(
         .link_field(path)
         .filter(|chain| {
             actions.iter().any(|a| {
+                // An update replaces a list whole, so it takes every field in the
+                // outermost one, as the save's `unwritable` counts them.
+                let whole = match a {
+                    Action::Create => true,
+                    _ => chain
+                        .iter()
+                        .find(|f| tachyon_core::access::replaced_whole(f))
+                        .is_none_or(|list| tachyon_core::access::replaceable(list, &caller)),
+                };
                 writes(*a)
+                    && whole
                     && chain
                         .iter()
                         .all(|f| tachyon_core::access::field_allows(f, *a, &caller))
