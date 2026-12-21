@@ -18,7 +18,7 @@
   import { conditional, may, pickable, rowAccess } from "#lib/list/access.ts";
   import type { DocAccess } from "#lib/edit/save.ts";
   import { FOLDERS, folderWhere, limited, newOnes, subfolderWhere, type Crumb } from "#lib/list/folders.ts";
-  import { foldersOn, forSchema, searches, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
+  import { countKey, foldersOn, forSchema, searches, listQuery, listState, listUrl, pageSizes, searchFields, STATUSES, type ListState } from "#lib/list/query.ts";
   import Library from "#lib/media/Library.svelte";
   import { processing, uploadOf } from "#lib/media/upload.ts";
   import Uploads from "#lib/media/Uploads.svelte";
@@ -32,7 +32,7 @@
   import Table, { type Column } from "#lib/ui/Table.svelte";
 
   type Doc = { id: string } & Record<string, unknown>;
-  type Answer = { docs: Doc[]; totalDocs: number; own?: Map<string, DocAccess> };
+  type Answer = { docs: Doc[]; totalDocs: number; hasNextPage: boolean; own?: Map<string, DocAccess> };
   type Sub = Crumb & { count?: number };
   // The row under the folders that loads the next lot of them.
   const MORE = { id: "folders-more" };
@@ -220,6 +220,14 @@
   });
   // Bumped after a trash or an undo, so the rows and counts are read again.
   let changed = $state(0);
+  // The last total read, and the matches it counts: another page or order of them reuses it
+  // rather than counting again. Not state, so setting it reads nothing again.
+  let total: { slug: string; key: string; n: number } | undefined;
+  /** After the caller's own change, which can change the total: count again. */
+  const recount = () => {
+    total = undefined;
+    changed++;
+  };
   // A trash or an undo on its way, so neither is sent twice.
   let busy = $state(false);
   let heading = $state<HTMLElement>();
@@ -243,7 +251,8 @@
     void changed;
     if (!schema) return;
     const ctl = new AbortController();
-    const query = listQuery(schema, list, readDrafts, readable);
+    const known = total?.slug === slug ? total : undefined;
+    const query = listQuery(schema, list, readDrafts, readable, known?.key);
     const [at, from, filters] = [list.page, slug, applied];
     const key = `${slug}?${encodeQuery(query)}`;
     error = undefined;
@@ -253,6 +262,14 @@
         if (!ctl.signal.aborted) loading = undefined;
       })
       .then((a) => {
+        if (query.count) total = { slug: from, key: countKey(query), n: a.totalDocs };
+        else if (known) {
+          // A total the page doesn't fit (rows added or gone meanwhile, an empty page past
+          // the end) is out of date: count again.
+          const before = (at - 1) * query.limit!;
+          if (a.hasNextPage ? known.n <= before + a.docs.length : known.n !== before + a.docs.length) return recount();
+          a.totalDocs = known.n;
+        }
         const again = answer?.slug === from;
         // The rows show at once. Until their own answers come, a re-read keeps the last ones
         // for the rows they cover (so their picks stay), and any other row is read-only.
@@ -420,7 +437,7 @@
     try {
       await request("DELETE", `/api/${slug}/${encodeURIComponent(doc.id)}`);
       trashed = { slug, id: doc.id, title: schema ? titleOf(schema, doc) : doc.id };
-      changed++;
+      recount();
     } catch (e) {
       fail(e);
     } finally {
@@ -435,7 +452,7 @@
     try {
       await request("POST", `/api/${trashed.slug}/trash/${encodeURIComponent(trashed.id)}/restore`);
       trashed.restored = true;
-      changed++;
+      recount();
     } catch (e) {
       fail(e);
     } finally {
@@ -480,7 +497,7 @@
         note={uploadNote}
         onuploaded={() => {
           polls = 0;
-          changed++;
+          recount();
         }}
       />
     {/if}
@@ -573,7 +590,7 @@
             picks.clear();
             matching = false;
             acted = true;
-            changed++;
+            recount();
           }}
           lead={upload && view === "grid" ? gridBox : undefined}
         />
