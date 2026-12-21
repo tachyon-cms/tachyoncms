@@ -226,6 +226,9 @@ pub async fn router_with(pool: PgPool, options: Options) -> Result<Router, Start
         if let Err(error) = tachyon_db::indexes::drop_orphans(&heal).await {
             tracing::warn!(%error, "couldn't drop indexes left by an unfinished change");
         }
+        if let Err(error) = tachyon_db::indexes::repair_migrated(&heal).await {
+            tracing::warn!(%error, "couldn't rebuild an index a migration left unfinished");
+        }
         for c in collections {
             if let Err(error) = tachyon_db::indexes::reconcile_indexes(&heal, c.id).await {
                 tracing::warn!(%error, collection = %c.schema.slug, "couldn't build indexes");

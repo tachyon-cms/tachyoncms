@@ -293,6 +293,35 @@ pub async fn drop_orphans(pool: &PgPool) -> Result<(), DbError> {
     Ok(())
 }
 
+/// The indexes migrations build `CONCURRENTLY`. A build cut short leaves one invalid,
+/// unused but kept up on every write, and the migration's `IF NOT EXISTS` then skips it.
+pub const MIGRATED: [&str; 3] = [
+    "documents_updated",
+    "documents_published_updated",
+    "documents_created",
+];
+
+/// Rebuilds any of `MIGRATED` a failed build left invalid.
+pub async fn repair_migrated(pool: &PgPool) -> Result<(), DbError> {
+    let invalid: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+         WHERE NOT i.indisvalid AND c.relname = ANY($1)",
+    )
+    .bind(&MIGRATED[..])
+    .fetch_all(pool)
+    .await?;
+    for name in invalid {
+        let mut conn = session(pool).await?;
+        concurrently(
+            &mut conn,
+            format!("REINDEX INDEX CONCURRENTLY {name}"),
+            None,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn reconcile_locked(conn: &mut PgConnection, collection_id: Uuid) -> Result<(), DbError> {
     let schema = sqlx::query_scalar!(
         r#"SELECT schema AS "schema: Json<CollectionSchema>" FROM collections WHERE id = $1"#,
@@ -367,7 +396,7 @@ pub(crate) async fn ddl(conn: &mut PgConnection, sql: String) -> Result<(), DbEr
 /// the table anyway, so nothing is lost by queueing here.
 const BUILDING: i64 = 0x7461_6368_7969_6478;
 
-/// `ddl` for a `CREATE` or `DROP INDEX CONCURRENTLY`, one at a time across every server.
+/// `ddl` for a `CREATE`, `DROP` or `REINDEX` `CONCURRENTLY`, one at a time across every server.
 /// The wait for its turn ends at `until`, with `BUSY`.
 pub(crate) async fn concurrently(
     conn: &mut PgConnection,

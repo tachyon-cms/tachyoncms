@@ -880,7 +880,7 @@ fn list_select<'q>(
         qb.push(") AS documents");
     } else if q
         .after
-        .is_some_and(|c| null_tail(q.sort, &sort_expr, c).is_some())
+        .is_some_and(|c| splits(q.sort, c) || null_tail(q.sort, &sort_expr, c).is_some())
     {
         qb.push(" FROM (");
         let limit = rows.saturating_add(q.offset);
@@ -941,11 +941,7 @@ impl Piece<'_, '_> {
             return;
         };
         let mut parts = Vec::new();
-        // Ascending, the newest-first tie-break runs against the value, so one condition
-        // would filter the cursor's ties. Split where an index serves both parts; with
-        // none, each part would be another scan of the collection.
-        let split = !self.descending && cursor.value.is_some() && q.sort.is_some_and(|s| s.indexed);
-        match split {
+        match splits(q.sort, cursor) {
             true => parts.extend([Part::Ties, Part::Values]),
             false => parts.push(Part::After),
         }
@@ -1630,6 +1626,14 @@ fn push_after(
         bind(qb, &sort.target, v);
         qb.push(" OR id < ").push_bind(cursor.id).push("))");
     }
+}
+
+/// Whether a cursor page splits into the cursor's tie run and the values after it
+/// (`Part::Ties`, `Part::Values`). Ascending, the newest-first tie-break runs against the
+/// value, so one condition would filter the cursor's ties. Split where an index serves
+/// both parts; with none, each part would be another scan of the collection.
+fn splits(sort: Option<&Sort>, cursor: &Cursor) -> bool {
+    sort.is_some_and(|s| !s.descending && s.indexed) && cursor.value.is_some()
 }
 
 /// The rows without a value, which follow every row with one (NULLS LAST): after a cursor

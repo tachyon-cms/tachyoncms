@@ -1599,7 +1599,8 @@ mod mistyped {
         format!("{{{}}}", parts.join(", "))
     }
 
-    /// 64 documents, a third A's, with a published copy and a draft that differ.
+    /// 64 documents, a third A's, with a published copy and a draft that differ. Their
+    /// times come in runs of a dozen or more ties.
     async fn seed(pool: &PgPool) -> Uuid {
         let c = collections::create(pool, &items()).await.unwrap().id;
         for i in 0..64 {
@@ -1609,7 +1610,7 @@ mod mistyped {
                  VALUES (gen_random_uuid(), $1, $2, 'published', $3::jsonb, $4::jsonb, $5,
                      '2026-01-01'::timestamptz + $6 * interval '1 min',
                      '2026-01-01'::timestamptz + $6 * interval '1 min',
-                     '2026-01-01'::timestamptz + $6 * interval '1 min')",
+                     '2026-01-01'::timestamptz + $7 * interval '1 min')",
             )
             .bind(tachyon_db::DEFAULT_TENANT)
             .bind(c)
@@ -1617,6 +1618,8 @@ mod mistyped {
             .bind(copy(i, 5))
             .bind(if i % 3 == 0 { A } else { B })
             .bind((i % 5) as f64)
+            // The published copy's time runs in other ties: the two copies' orders differ.
+            .bind(((i + 1) % 3) as f64)
             .execute(pool)
             .await
             .unwrap();

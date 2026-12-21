@@ -759,3 +759,158 @@ async fn a_late_cursor_page_seeks_to_the_cursor(pool: PgPool) {
         "{lines:#?}"
     );
 }
+
+/// The admin's default list, newest-edited first, and the other built-in time sorts read
+/// their migration's index, page 1 and a late cursor page alike: no sort of the
+/// collection, and the cursor is where the scan starts, not a filter. Published, the time
+/// is the published copy's own; as drafts, the document's; an Author's list reads each.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn the_built_in_time_sorts_read_their_index(pool: PgPool) {
+    let schema: CollectionSchema = serde_json::from_value(json!({
+        "slug": "items", "versions": {"drafts": true},
+        "fields": [{"name": "title", "type": "text"}]
+    }))
+    .unwrap();
+    let c = collections::create(&pool, &schema).await.unwrap();
+    let other = collections::create(
+        &pool,
+        &serde_json::from_value(json!({"slug": "other", "fields": []})).unwrap(),
+    )
+    .await
+    .unwrap();
+    // Times unrelated to the ID's order, and the other collection's in among them. A
+    // tenth are the Author's.
+    for (collection, rows) in [(c.id, 20000), (other.id, 20000)] {
+        sqlx::query(
+            "INSERT INTO documents (id, tenant_id, collection_id, status, published, draft,
+                 created_by, created_at, updated_at, published_updated_at)
+             SELECT gen_random_uuid(), $1, $2, 'published', '{}', '{}',
+                 CASE WHEN i % 10 = 0 THEN $3 ELSE $5 END,
+                 t - interval '1 day', t, t - random() * interval '1 day'
+             FROM generate_series(1, $4) i,
+                 LATERAL (SELECT now() - random() * interval '1 year' + i * interval '0 s') AS t(t)",
+        )
+        .bind(tachyon_db::DEFAULT_TENANT)
+        .bind(collection)
+        .bind(uuid::Uuid::from_u128(7))
+        .bind(rows)
+        .bind(uuid::Uuid::from_u128(8))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("ANALYZE documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let published = Readable::published(None);
+    let drafts = Readable {
+        copy: DocCopy::Draft,
+        ..Readable::published(None)
+    };
+    let authors = Readable {
+        filter: None,
+        copy: DocCopy::Draft,
+        owner: Some(uuid::Uuid::from_u128(7)),
+        otherwise: Some(Box::new(Readable::published(None))),
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let at = Scalar::Text("2000-01-01T00:00:00Z".into());
+    let id = uuid::Uuid::from_u128(u128::MAX / 3);
+    for sort in ["-updatedAt", "updatedAt", "-createdAt", "createdAt"] {
+        let s = tachyon_core::query::parse_sort(&schema.fields, sort).unwrap();
+        assert!(s.indexed, "{sort}");
+        let reads: [(&Readable, &[(&str, &str)]); 3] = [
+            (
+                &published,
+                &[("published_updated_at", "documents_published_updated")],
+            ),
+            (&drafts, &[("updated_at", "documents_updated")]),
+            (
+                &authors,
+                &[
+                    ("published_updated_at", "documents_published_updated"),
+                    ("updated_at", "documents_updated"),
+                ],
+            ),
+        ];
+        for (read, copies) in reads {
+            // Late in descending order, early ascending: most of the collection is before it.
+            let late = Cursor {
+                value: Some(if s.descending {
+                    at.clone()
+                } else {
+                    Scalar::Text("2999-01-01T00:00:00Z".into())
+                }),
+                id,
+                sort: Some(s.key()),
+            };
+            for after in [None, Some(&late)] {
+                let q = ListQuery {
+                    filter: None,
+                    sort: Some(&s),
+                    limit: 20,
+                    offset: 0,
+                    after,
+                    count: false,
+                    read,
+                };
+                let lines = query::explain_list(&mut conn, c.id, &q).await.unwrap();
+                let what = format!("{sort} {:?} {}: {lines:#?}", read.copy, after.is_some());
+                // Ascending, Postgres walks the index backwards and sorts each run of
+                // equal times by ID: an incremental sort, not one of the collection. A sort
+                // may only merge limited scans (an Author's copies, a split cursor page),
+                // never take rows from a scan.
+                for (i, l) in lines.iter().enumerate() {
+                    if l.contains("Sort  (") && !l.contains("Incremental") {
+                        let input = lines[i + 1..].iter().find(|l| l.contains("->  "));
+                        assert!(
+                            input.is_some_and(|l| !(l.contains(" Scan") && l.contains(" using "))),
+                            "{what}"
+                        );
+                    }
+                }
+                assert!(!lines.iter().any(|l| l.contains("Seq Scan")), "{what}");
+                for (column, index) in copies {
+                    let (column, index) = match sort.trim_start_matches('-') {
+                        "createdAt" => ("created_at", "documents_created"),
+                        _ => (*column, *index),
+                    };
+                    assert!(lines.iter().any(|l| l.contains(index)), "{index} {what}");
+                    if after.is_some() {
+                        // `(updated_at >`, or `ROW(updated_at, id) <` descending.
+                        let cond = format!("({column}");
+                        assert!(
+                            (lines.iter()).any(|l| l.contains("Index Cond:") && l.contains(&cond)),
+                            "{column} {what}"
+                        );
+                        assert!(
+                            !(lines.iter()).any(|l| l.contains("Filter:") && l.contains(&cond)),
+                            "{column} {what}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A failed `CREATE INDEX CONCURRENTLY` in a migration leaves its index invalid, and the
+/// migration's `IF NOT EXISTS` skips it when run again: startup rebuilds it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn an_invalid_migrated_index_is_rebuilt(pool: PgPool) {
+    for name in tachyon_db::indexes::MIGRATED {
+        assert_eq!(index_state(&pool, name).await, Some(true), "{name}");
+    }
+    sqlx::query("UPDATE pg_index SET indisvalid = false WHERE indexrelid = $1::regclass")
+        .bind("documents_updated")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(index_state(&pool, "documents_updated").await, Some(false));
+    tachyon_db::indexes::repair_migrated(&pool).await.unwrap();
+    for name in tachyon_db::indexes::MIGRATED {
+        assert_eq!(index_state(&pool, name).await, Some(true), "{name}");
+    }
+}
