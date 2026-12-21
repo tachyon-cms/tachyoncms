@@ -222,7 +222,8 @@ async fn a_failed_index_build_still_reloads_the_schema_and_startup_heals_it(pool
         Some(&change(fields, json!({}))),
     )
     .await;
-    assert_problem(&res, 500);
+    assert_eq!(res.status, 200, "the change committed: {}", res.json);
+    assert_eq!(res.json["collection"]["indexesPending"], true);
     let got = send(&app, "GET", "/api/admin/collections/posts", None).await;
     assert_eq!(
         got.json["schema"]["fields"][2]["name"], "rank",
@@ -236,19 +237,122 @@ async fn a_failed_index_build_still_reloads_the_schema_and_startup_heals_it(pool
         .await
         .unwrap();
     let _restarted = tachyon_api::router(pool.clone()).await.unwrap();
-    let mut built = false;
-    for _ in 0..100 {
-        built = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = $1)")
-            .bind(&name)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    assert!(
+        index_appears(&pool, &name).await,
+        "startup builds indexes a failed change left missing"
+    );
+}
+
+/// Whether index `name` exists within 10 s.
+async fn index_appears(pool: &PgPool, name: &str) -> bool {
+    for _ in 0..200 {
+        let built: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = $1)")
+                .bind(name)
+                .fetch_one(pool)
+                .await
+                .unwrap();
         if built {
-            break;
+            return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(built, "startup builds indexes a failed change left missing");
+    false
+}
+
+fn number_index(id: uuid::Uuid, field: &str) -> String {
+    tachyon_db::indexes::index_name(
+        id,
+        field,
+        tachyon_db::indexes::IndexKind::Filter,
+        tachyon_core::query::ValueKind::Number,
+    )
+}
+
+/// The turn to build on `documents` every index build takes, held as another build would.
+const BUILDING: i64 = 0x7461_6368_7969_6478;
+
+async fn hold_building(pool: &PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    let mut other = pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(BUILDING)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    other
+}
+
+async fn release_building(other: &mut sqlx::PgConnection) {
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(BUILDING)
+        .execute(other)
+        .await
+        .unwrap();
+}
+
+/// `fields` after the two `app` makes posts with.
+fn posts_with(fields: &[Value]) -> String {
+    let mut all = vec![
+        json!({"name": "title", "type": "text"}),
+        json!({"name": "summary", "type": "textarea"}),
+    ];
+    all.extend_from_slice(fields);
+    change(json!(all), json!({}))
+}
+
+fn filterable(name: &str) -> Value {
+    json!({"name": name, "type": "number", "filterable": true})
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_doesnt_wait_out_another_index_build(pool: PgPool) {
+    let (app, _) = app(pool.clone()).await;
+    let posts = tachyon_db::collections::get_by_slug(&pool, "posts")
+        .await
+        .unwrap();
+
+    // With the turn free, a change builds its indexes before answering and says nothing.
+    let body = posts_with(&[filterable("score")]);
+    let res = send(&app, "PUT", "/api/admin/collections/posts", Some(&body)).await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert!(res.json["collection"].get("indexesPending").is_none());
+    assert!(index_appears(&pool, &number_index(posts.id, "score")).await);
+
+    // Another build, on this server or another, holds the turn.
+    let mut other = hold_building(&pool).await;
+    let body = posts_with(&[filterable("score"), filterable("rank")]);
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        send(&app, "PUT", "/api/admin/collections/posts", Some(&body)),
+    )
+    .await
+    .expect("the change answered before the other build ended");
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["collection"]["indexesPending"], true);
+    let got = send(&app, "GET", "/api/admin/collections/posts", None).await;
+    assert_eq!(got.json["schema"]["fields"][3]["name"], "rank");
+
+    let schema = json!({"slug": "events", "fields": [filterable("day")]});
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        send(
+            &app,
+            "POST",
+            "/api/admin/collections",
+            Some(&schema.to_string()),
+        ),
+    )
+    .await
+    .expect("the create answered before the other build ended");
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["indexesPending"], true);
+    let events = tachyon_db::collections::get_by_slug(&pool, "events")
+        .await
+        .unwrap();
+
+    release_building(&mut other).await;
+    assert!(index_appears(&pool, &number_index(posts.id, "rank")).await);
+    assert!(index_appears(&pool, &number_index(events.id, "day")).await);
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -429,4 +533,145 @@ async fn a_change_normalises_drafts_as_drafts(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(version, [Some(utc)]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn saves_during_another_build_share_one_waiting_connection(pool: PgPool) {
+    let (app, _) = app(pool.clone()).await;
+    let schema = json!({"slug": "events", "fields": [{"name": "title", "type": "text"}]});
+    let res = send(
+        &app,
+        "POST",
+        "/api/admin/collections",
+        Some(&schema.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    let posts = tachyon_db::collections::get_by_slug(&pool, "posts")
+        .await
+        .unwrap();
+    let events = tachyon_db::collections::get_by_slug(&pool, "events")
+        .await
+        .unwrap();
+    let mut other = hold_building(&pool).await;
+
+    for i in 0..2 {
+        let fields: Vec<Value> = (0..=i).map(|j| filterable(&format!("n{j}"))).collect();
+        let res = send(
+            &app,
+            "PUT",
+            "/api/admin/collections/posts",
+            Some(&posts_with(&fields)),
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        assert_eq!(res.json["collection"]["indexesPending"], true);
+        let mut fields: Vec<Value> = (0..=i).map(|j| filterable(&format!("d{j}"))).collect();
+        fields.insert(0, json!({"name": "title", "type": "text"}));
+        let body = json!({"schema": {"slug": "events", "fields": fields}}).to_string();
+        let res = send(&app, "PUT", "/api/admin/collections/events", Some(&body)).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        assert_eq!(res.json["collection"]["indexesPending"], true);
+    }
+    // One reconcile waits, on one connection, however many saves to however many
+    // collections asked for one. The saves' own tries end with their sessions, which
+    // Postgres may take a moment to let go.
+    let mut waiting = 0_i64;
+    for _ in 0..100 {
+        waiting = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND pid <> pg_backend_pid()
+               AND query LIKE 'SELECT pg_try_advisory_lock%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(waiting, 1, "sessions waiting for the build lock");
+
+    release_building(&mut other).await;
+    for (id, field) in [
+        (posts.id, "n0"),
+        (posts.id, "n1"),
+        (events.id, "d0"),
+        (events.id, "d1"),
+    ] {
+        assert!(
+            index_appears(&pool, &number_index(id, field)).await,
+            "{field}"
+        );
+    }
+}
+
+/// The session holding advisory lock `key` while it polls for another, other than `not`: its
+/// `pg_try_advisory_lock` keeps running again, which a take that succeeded at once doesn't.
+async fn polling_holder(pool: &PgPool, key: i64, not: Option<i32>) -> i32 {
+    let holders = || {
+        sqlx::query_as::<_, (i32, f64)>(
+            "SELECT a.pid, extract(epoch FROM a.query_start)::float8
+             FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+             WHERE l.locktype = 'advisory' AND l.granted
+               AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND ((l.classid::bigint << 32) | l.objid::bigint) = $1
+               AND a.query LIKE 'SELECT pg_try_advisory_lock%'",
+        )
+        .bind(key)
+        .fetch_all(pool)
+    };
+    for _ in 0..100 {
+        let before = holders().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let after = holders().await.unwrap();
+        for (pid, at) in after {
+            let polled = before.iter().any(|&(p, was)| p == pid && was != at);
+            if polled && Some(pid) != not {
+                return pid;
+            }
+        }
+    }
+    panic!("nothing held {key} while polling");
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_save_while_its_reconcile_waits_is_built_too(pool: PgPool) {
+    let (app, _) = app(pool.clone()).await;
+    let posts = tachyon_db::collections::get_by_slug(&pool, "posts")
+        .await
+        .unwrap();
+    let key = i64::from_le_bytes(posts.id.as_bytes()[..8].try_into().unwrap());
+    let mut other = hold_building(&pool).await;
+
+    let first = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let body = posts_with(&[filterable("n0")]);
+            send(&app, "PUT", "/api/admin/collections/posts", Some(&body)).await
+        })
+    };
+    // The save's own try, then the background reconcile, which has read the schema by the
+    // time it waits for its turn to build.
+    let own = polling_holder(&pool, key, None).await;
+    let res = first.await.unwrap();
+    assert_eq!(res.json["collection"]["indexesPending"], true);
+    polling_holder(&pool, key, Some(own)).await;
+
+    let body = posts_with(&[filterable("n0"), filterable("n1")]);
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        send(&app, "PUT", "/api/admin/collections/posts", Some(&body)),
+    )
+    .await
+    .expect("a save already queued doesn't wait its turn");
+    assert_eq!(res.json["collection"]["indexesPending"], true);
+
+    release_building(&mut other).await;
+    assert!(index_appears(&pool, &number_index(posts.id, "n0")).await);
+    assert!(
+        index_appears(&pool, &number_index(posts.id, "n1")).await,
+        "the reconcile went round again for the later save"
+    );
 }

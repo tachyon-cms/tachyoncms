@@ -24,7 +24,7 @@ use tachyon_core::{
 };
 use tachyon_db::DbError;
 use tachyon_db::collections::{self, Collection, DeleteError};
-use tachyon_db::indexes::reconcile_indexes;
+use tachyon_db::indexes::{BUSY, reconcile_indexes, reconcile_indexes_by};
 use tachyon_db::jobs::{self, Job, NewJob};
 use tachyon_db::schema_change::{self, ChangeError, Prebuilt, Save};
 use time::OffsetDateTime;
@@ -36,6 +36,7 @@ use crate::auth::authorize;
 use crate::auth::principal::Principal;
 use crate::documents::json_body;
 use crate::jobs::{JobError, LEASE, keep_leased};
+use crate::schemas::Indexing;
 use crate::{ApiError, AppState, UploadLimits};
 use tachyon_media::storage::check_prefix;
 
@@ -256,6 +257,46 @@ fn log_index_failure(indexed: &Result<(), tachyon_db::DbError>, slug: &str) {
     }
 }
 
+/// How long a committed change waits its turn to build indexes before leaving them to the
+/// background: another build may run for minutes, and the change is saved already.
+const INDEX_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Builds the indexes a committed change to `id` asks for, answering whether any are still
+/// to come. Past `INDEX_WAIT`, or at once if `id` is queued already, `Indexing` takes over;
+/// a failed build is logged and left for the next reconcile. Lists are right without them,
+/// only slower.
+async fn index_after_change(
+    pool: &sqlx::PgPool,
+    indexing: &std::sync::Arc<Indexing>,
+    id: Uuid,
+    slug: &str,
+) -> bool {
+    if indexing.has(id) {
+        indexing.later(id);
+        return true;
+    }
+    let until = Some(tokio::time::Instant::now() + INDEX_WAIT);
+    match reconcile_indexes_by(pool, id, until).await {
+        Ok(()) => false,
+        Err(DbError::Refused(m)) if m == BUSY => {
+            indexing.later(id);
+            true
+        }
+        indexed => {
+            log_index_failure(&indexed, slug);
+            true
+        }
+    }
+}
+
+/// `entry` saying its indexes are still to come, when they are.
+fn with_indexes_pending(mut entry: Value, pending: bool) -> Value {
+    if pending {
+        entry["indexesPending"] = json!(true);
+    }
+    entry
+}
+
 /// Upload settings that say where and how files are stored, which only those who may change
 /// schemas are shown.
 const STORAGE_INTERNALS: &[&str] = &[
@@ -413,19 +454,19 @@ pub async fn create(
     }
     let room = state.schemas.write().await?;
     let (pool, new) = (state.pool.clone(), schema.clone());
-    let (created, indexed) = in_room(room, async move {
+    let indexing = state.schemas.indexing.clone();
+    let (created, pending) = in_room(room, async move {
         let created = schema_change::create(&pool, &new)
             .await
             .map_err(change_error)?;
-        // The schema is saved either way, so serve it even if its indexes failed to build.
-        let indexed = reconcile_indexes(&pool, created.id).await;
-        Ok((created, indexed))
+        // The schema is saved either way, so it's served even while its indexes aren't.
+        let pending = index_after_change(&pool, &indexing, created.id, &new.slug).await;
+        Ok((created, pending))
     })
     .await?;
-    log_index_failure(&indexed, &schema.slug);
     state.schemas.reload(&state.pool).await?;
-    indexed?;
-    Ok((StatusCode::CREATED, Json(to_json(&created))).into_response())
+    let entry = with_indexes_pending(to_json(&created), pending);
+    Ok((StatusCode::CREATED, Json(entry)).into_response())
 }
 
 /// What the create route checks before making `schema`, which its job checks again.
@@ -855,6 +896,7 @@ pub async fn update(
         return Ok(queued);
     }
     let room = state.schemas.write().await?;
+    let indexing = state.schemas.indexing.clone();
     let (pool, at, new, renames, version) = (
         state.pool.clone(),
         slug.clone(),
@@ -862,18 +904,17 @@ pub async fn update(
         req.renames.clone(),
         req.schema_version,
     );
-    let (c, p, indexed) = in_room(room, async move {
+    let (c, p, pending) = in_room(room, async move {
         let (c, p) = schema_change::apply(&pool, &at, &new, &renames, req.confirm, version)
             .await
             .map_err(change_error)?;
-        let indexed = reconcile_indexes(&pool, c.id).await;
-        Ok((c, p, indexed))
+        let pending = index_after_change(&pool, &indexing, c.id, &at).await;
+        Ok((c, p, pending))
     })
     .await?;
-    log_index_failure(&indexed, &slug);
     state.schemas.reload(&state.pool).await?;
-    indexed?;
-    Ok(Json(json!({ "collection": to_json(&c), "preview": p })).into_response())
+    let collection = with_indexes_pending(to_json(&c), pending);
+    Ok(Json(json!({ "collection": collection, "preview": p })).into_response())
 }
 
 /// Queues a change, preview or create too big to run inside its request (not `inline`, see
