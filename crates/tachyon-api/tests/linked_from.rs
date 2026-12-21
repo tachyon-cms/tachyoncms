@@ -62,8 +62,21 @@ async fn setup(pool: &PgPool) -> (Router, Router, Vec<Value>) {
         json!({"slug": "topics", "fields": [{"name": "state", "type": "text"}]}),
     )
     .await;
+    schema(
+        &admin,
+        json!({"slug": "media", "upload": true, "fields": []}),
+    )
+    .await;
     let live = json!({"state": {"equals": "live"}});
     let hidden = json!({"secret": {"equals": "yes"}});
+    schema(
+        &admin,
+        json!({"slug": "cta", "kind": "block", "fields": [
+            {"name": "tag", "type": "relationship", "relationTo": "tags", "filterOptions": hidden}
+        ]}),
+    )
+    .await;
+    let admins = json!({"role": ["admin"]});
     schema(
         &admin,
         json!({"slug": "posts", "fields": [
@@ -100,7 +113,29 @@ async fn setup(pool: &PgPool) -> (Router, Router, Vec<Value>) {
                 ]}
             ]},
             {"name": "adminTag", "type": "relationship", "relationTo": "tags",
-             "filterOptions": live, "access": {"read": {"role": ["admin"]}}}
+             "filterOptions": live, "access": {"read": {"role": ["admin"]}}},
+            // Read by all, written by Admins only, directly or through its group.
+            {"name": "lockedTag", "type": "relationship", "relationTo": "tags",
+             "filterOptions": live, "access": {"create": admins, "update": admins}},
+            {"name": "locked", "type": "group", "access": {"create": admins, "update": admins},
+             "fields": [
+                {"name": "tag", "type": "relationship", "relationTo": "tags", "filterOptions": live}
+            ]},
+            {"type": "row", "fields": [
+                {"type": "collapsible", "label": "More", "fields": [
+                    {"name": "rowTag", "type": "relationship", "relationTo": "tags",
+                     "filterOptions": hidden}
+                ]}
+            ]},
+            {"name": "shared", "type": "blocks", "blocks": [{"blockRef": "cta"}]},
+            {"name": "body", "type": "richText", "relationTo": ["media"],
+             "blocks": [{"slug": "quote", "fields": [
+                {"name": "tag", "type": "relationship", "relationTo": "tags", "filterOptions": live}
+             ]}],
+             "upload": {"collections": {"media": {"fields": [
+                {"name": "credit", "type": "relationship", "relationTo": "tags",
+                 "filterOptions": hidden}
+             ]}}}}
         ]}),
     )
     .await;
@@ -137,6 +172,13 @@ async fn a_list_offers_only_what_the_field_takes(pool: PgPool) {
     assert_eq!(ids(&editor, &list("layout.other.tag")).await, set(&[a, b]));
     assert_eq!(ids(&editor, &list("seo.tag")).await, set(&[a, b]));
     assert_eq!(ids(&editor, &list("flatTag")).await, set(&[a, b]));
+    assert_eq!(ids(&editor, &list("rowTag")).await, set(&[a, c]));
+    assert_eq!(ids(&editor, &list("shared.cta.tag")).await, set(&[a, c]));
+    assert_eq!(ids(&editor, &list("body.quote.tag")).await, set(&[a, b]));
+    assert_eq!(
+        ids(&editor, &list("body.@media.credit")).await,
+        set(&[a, c])
+    );
     // No filter: everything readable.
     assert_eq!(ids(&editor, &list("anyTag")).await.len(), 4);
     // Without it, the Editor sees every tag.
@@ -188,6 +230,20 @@ async fn the_list_and_the_save_agree(pool: PgPool) {
         ),
         ("seo.tag", Box::new(|v| json!({"seo": {"tag": v}}))),
         ("flatTag", Box::new(|v| json!({"flatTag": v}))),
+        ("rowTag", Box::new(|v| json!({"rowTag": v}))),
+        (
+            "shared.cta.tag",
+            Box::new(|v| json!({"shared": [{"blockType": "cta", "tag": v}]})),
+        ),
+        (
+            "body.quote.tag",
+            Box::new(|v| {
+                let fields = json!({"tag": v});
+                let node =
+                    json!({"type": "block", "attrs": {"blockType": "quote", "fields": fields}});
+                json!({"body": {"type": "doc", "content": [node]}})
+            }),
+        ),
     ];
     for (field, body) in cases {
         let listed = ids(&editor, &format!("/api/tags?linkedFrom=posts.{field}")).await;
@@ -323,6 +379,8 @@ async fn hidden_and_missing_are_refused_alike(pool: PgPool) {
         "rows.0.tags", // a data path, not the field's
         "layout.tag",  // no block type
         "seo",         // a tab
+        "lockedTag",   // read, but not written, by the Editor
+        "locked.tag",  // held by a group the Editor can't write
     ] {
         assert_eq!(
             refused(&editor, &get(&format!("posts.{path}"))).await,
@@ -332,14 +390,14 @@ async fn hidden_and_missing_are_refused_alike(pool: PgPool) {
     // It links elsewhere: one target of a list `relationTo` is `topics`, but `tag` isn't.
     let res = refused(&editor, "/api/topics?linkedFrom=posts.tag").await;
     assert!(res.contains("links to `topics`"), "{res}");
-    assert_eq!(
-        ids(&admin, "/api/topics?linkedFrom=posts.either")
-            .await
-            .len(),
-        0
-    );
-    // The Admin is shown `adminTag`.
-    assert_eq!(ids(&admin, &get("posts.adminTag")).await.len(), 2);
+    let live = ok(&admin, "POST", "/api/topics", json!({"state": "live"})).await;
+    ok(&admin, "POST", "/api/topics", json!({"state": "old"})).await;
+    let found = ids(&admin, "/api/topics?linkedFrom=posts.either").await;
+    assert_eq!(found, set(&[&live["id"]]));
+    // The Admin is shown `adminTag`, and writes the locked ones.
+    for path in ["adminTag", "lockedTag", "locked.tag"] {
+        assert_eq!(ids(&admin, &get(&format!("posts.{path}"))).await.len(), 2);
+    }
 
     for q in ["posts", "", ".tag"] {
         let res = send(&editor, "GET", &get(q), None).await;
@@ -408,13 +466,124 @@ async fn it_shows_nothing_the_caller_cant_read(pool: PgPool) {
     let body = json!({"tag": open["id"]}).to_string();
     let res = send(&editor, "POST", "/api/posts", Some(&body)).await;
     assert_problem(&res, 422);
-    // Signed out, the open tag is readable, but the filter reaches through people they
-    // can't read, so the list is empty, not refused.
+    // Signed out, the open tag is readable, but they can't save a post, so they may not ask.
     let anon = tachyon_api::router(pool.clone()).await.unwrap();
     assert_eq!(ids(&anon, "/api/tags").await.len(), 1);
+    refused(&anon, "/api/tags?linkedFrom=posts.tag").await;
+}
+
+/// Only a caller who could save the link learns what its filter takes: someone who can
+/// read posts but not write them gets the 400 a missing collection gets, so they can't
+/// learn which tags hold `secret = yes`, nor which link fields exist.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn only_a_caller_who_could_save_the_link_may_ask(pool: PgPool) {
+    let (admin, editor, _) = setup(&pool).await;
+    let missing = refused(&editor, "/api/tags?linkedFrom=nowhere.tag").await;
+    let same = |detail: String| assert_eq!(detail.replace("posts", "nowhere"), missing);
+
+    let anon = tachyon_api::router(pool.clone()).await.unwrap();
+    assert_eq!(ids(&anon, "/api/tags").await.len(), 4);
+    same(refused(&anon, "/api/tags?linkedFrom=posts.tag").await);
+    same(refused(&anon, "/api/tags?linkedFrom=posts.nothing").await);
+
+    let viewer = common::app_as(&pool, "v@example.com", "viewer").await;
+    assert_eq!(ids(&viewer, "/api/tags").await.len(), 4);
+    same(refused(&viewer, "/api/tags?linkedFrom=posts.tag").await);
+
+    // A key acts within its scopes: without posts:write it can't save the link.
+    let key = |scopes: Value| {
+        let admin = admin.clone();
+        async move {
+            let body = json!({"name": "k", "scopes": scopes});
+            ok(&admin, "POST", "/api/auth/keys", body).await["key"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let reader = common::with_key(anon.clone(), &key(json!(["tags:read", "posts:read"])).await);
+    same(refused(&reader, "/api/tags?linkedFrom=posts.tag").await);
+    let writer = key(json!(["tags:read", "posts:read", "posts:write"])).await;
+    let writer = common::with_key(anon.clone(), &writer);
+    assert_eq!(
+        ids(&writer, "/api/tags?linkedFrom=posts.tag").await.len(),
+        2
+    );
+}
+
+/// `users` is listed only by those who manage users, linkedFrom or not.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn users_are_listed_only_by_those_who_manage_them(pool: PgPool) {
+    let admin = common::admin_app(pool.clone()).await;
+    schema(
+        &admin,
+        json!({"slug": "posts", "fields": [
+            {"name": "reviewer", "type": "relationship", "relationTo": "users",
+             "filterOptions": {"name": {"equals": "editor"}}}
+        ]}),
+    )
+    .await;
+    let editor = common::app_as(&pool, "ed@example.com", "editor").await;
+    let found = ids(&admin, "/api/users?linkedFrom=posts.reviewer").await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let res = send(&editor, "GET", "/api/users?linkedFrom=posts.reviewer", None).await;
+    assert_problem(&res, 403);
+}
+
+/// A filter that no longer fits its target (stored before today's checks) matches nothing,
+/// at save and in the list.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_filter_that_no_longer_fits_lists_nothing(pool: PgPool) {
+    let admin = common::admin_app(pool.clone()).await;
+    schema(
+        &admin,
+        json!({"slug": "tags", "fields": [{"name": "name", "type": "text"}]}),
+    )
+    .await;
+    schema(
+        &admin,
+        json!({"slug": "posts", "fields": [
+            {"name": "tag", "type": "relationship", "relationTo": "tags",
+             "filterOptions": {"name": {"equals": "a"}}}
+        ]}),
+    )
+    .await;
+    let tag = ok(&admin, "POST", "/api/tags", json!({"name": "a"})).await["id"].clone();
+    assert_eq!(ids(&admin, "/api/tags?linkedFrom=posts.tag").await.len(), 1);
+    // Straight into the stored schema, past the checks a save would run now.
+    sqlx::query(
+        r#"UPDATE collections SET schema = jsonb_set(schema, '{fields,0,filterOptions}',
+           '{"gone": {"equals": "a"}}') WHERE slug = 'posts'"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = tachyon_api::router(pool.clone()).await.unwrap();
+    let admin = common::signed_in(app, common::ADMIN).await;
     assert!(
-        ids(&anon, "/api/tags?linkedFrom=posts.tag")
+        ids(&admin, "/api/tags?linkedFrom=posts.tag")
             .await
             .is_empty()
     );
+    let body = json!({"tag": tag}).to_string();
+    let res = send(&admin, "POST", "/api/posts", Some(&body)).await;
+    assert_problem(&res, 422);
+}
+
+/// A field this server hasn't heard of yet is found: a miss reads the schemas again, hidden
+/// or missing alike.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_miss_reads_the_schemas_again(pool: PgPool) {
+    let (_, editor, t) = setup(&pool).await;
+    // Straight into the stored schema, so no server is told and every cache is behind.
+    sqlx::query(
+        r#"UPDATE collections SET schema = jsonb_set(schema, '{fields}', schema->'fields' ||
+           '[{"name": "newTag", "type": "relationship", "relationTo": "tags",
+              "filterOptions": {"state": {"equals": "live"}}}]') WHERE slug = 'posts'"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let found = ids(&editor, "/api/tags?linkedFrom=posts.newTag").await;
+    assert_eq!(found, set(&[&t[0], &t[1]]));
 }

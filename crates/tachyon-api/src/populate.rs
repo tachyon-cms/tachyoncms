@@ -555,11 +555,17 @@ pub(crate) fn link_filter(
 /// What `GET /api/{target}?linkedFrom={source}.{field}` ANDs into the list: the
 /// `filterOptions` of `source`'s relationship or upload field at the data path `field`
 /// (`rows.author`, `layout.gallery.file`), as `link_filter` resolves it for a save. `None`
-/// when the field has none. The caller must be shown the field, as the admin's schemas show
-/// it, and it must link to `target`; otherwise a 400 that says the same whether the
-/// collection or field doesn't exist or is hidden from them. Where it matches nothing, the
-/// list is empty, as every link would be refused.
-pub(crate) fn linked_from(
+/// when the field has none. Where it matches nothing, the list is empty, as every link
+/// would be refused.
+///
+/// Only for a caller who could save a link there: one who may create or update in `source`
+/// (update a global), and whose field rules let them write the field and everything holding
+/// it. The field must also be in the schema they're shown, linking to `target`. Anything
+/// else is a 400 that says the same whether the collection or field doesn't exist or is
+/// kept from them. On either miss the schemas are read again once first, whichever it is,
+/// so a field another server just added is found, and a hidden one takes as long as a
+/// missing one.
+pub(crate) async fn linked_from(
     state: &AppState,
     access: &Access,
     target: &Collection,
@@ -570,6 +576,22 @@ pub(crate) fn linked_from(
             "`linkedFrom` must be `collection.field`, such as `posts.author`".into(),
         )
     })?;
+    if let Ok(found) = resolve_linked_from(state, access, target, slug, path) {
+        return Ok(found);
+    }
+    state.schemas.reload(&state.pool).await?;
+    resolve_linked_from(state, access, target, slug, path).map_err(ApiError::BadRequest)
+}
+
+/// `linked_from` against the schemas held now: the 400's message when it misses.
+fn resolve_linked_from(
+    state: &AppState,
+    access: &Access,
+    target: &Collection,
+    slug: &str,
+    path: &str,
+) -> Result<Option<Filter>, String> {
+    let caller = access.caller();
     let source = state
         .schemas
         .get(slug)
@@ -580,24 +602,43 @@ pub(crate) fn linked_from(
             )
         })
         .filter(|s| access.permits_any(Action::Read, s))
-        .ok_or_else(|| {
-            ApiError::BadRequest(format!(
-                "`linkedFrom`: there's no collection or global `{slug}`"
-            ))
-        })?;
+        .ok_or_else(|| format!("`linkedFrom`: there's no collection or global `{slug}`"))?;
+    // What a save of the link would be: a create or an update, or a global's update.
+    let actions: &[Action] = match source.schema.kind {
+        CollectionKind::Global => &[Action::UpdateGlobal],
+        _ => &[Action::Create, Action::Update],
+    };
+    let writes = |a: Action| access.scope(a, slug).is_ok() && access.permits_any(a, &source);
+    if !actions.iter().any(|a| writes(*a)) {
+        return Err(format!(
+            "`linkedFrom`: there's no collection or global `{slug}`"
+        ));
+    }
     let to = &target.schema.slug;
     let links_here =
         |f: &tachyon_core::Field| f.kind.link().is_some_and(|l| l.relation_to.allows(to));
     let lookup = |s: &str| access.lookup(s);
-    let shown = tachyon_core::access::shown_schema(&source.schema, &access.caller(), &lookup);
+    let shown = tachyon_core::access::shown_schema(&source.schema, &caller, &lookup);
+    let shown_here = shown
+        .link_field(path)
+        .is_some_and(|chain| chain.last().is_some_and(|f| links_here(f)));
     let field = source
         .schema
         .link_field(path)
-        .filter(|f| links_here(f) && shown.link_field(path).is_some_and(links_here))
+        .filter(|chain| {
+            actions.iter().any(|a| {
+                writes(*a)
+                    && chain
+                        .iter()
+                        .all(|f| tachyon_core::access::field_allows(f, *a, &caller))
+            })
+        })
+        .and_then(|chain| chain.last().copied())
+        .filter(|f| shown_here && links_here(f))
         .ok_or_else(|| {
-            ApiError::BadRequest(format!(
+            format!(
                 "`linkedFrom`: `{slug}` has no relationship or upload field `{path}` that links to `{to}`"
-            ))
+            )
         })?;
     let Some(filter) = field.kind.link().and_then(|l| l.filter_options) else {
         return Ok(None);

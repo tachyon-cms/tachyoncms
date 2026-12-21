@@ -2539,11 +2539,24 @@ impl CollectionSchema {
     }
 
     /// The relationship or upload field at the data path `path`, as `link_filters` names
-    /// it (`rows.author`, `layout.gallery.file`).
-    pub fn link_field(&self, path: &str) -> Option<&Field> {
-        self.fields_where(&|k| k.link().is_some())
-            .into_iter()
-            .find_map(|(p, f)| (p == path).then_some(f))
+    /// it (`rows.author`, `layout.gallery.file`), after the fields holding it, outermost
+    /// first: the field is last.
+    pub fn link_field(&self, path: &str) -> Option<Vec<&Field>> {
+        let all = self.fields_where(&|_| true);
+        let field = all
+            .iter()
+            .find(|(p, f)| p == path && f.kind.link().is_some())?
+            .1;
+        let mut chain: Vec<&Field> = all
+            .iter()
+            .filter(|(p, _)| {
+                path.strip_prefix(p.as_str())
+                    .is_some_and(|r| r.starts_with('.'))
+            })
+            .map(|(_, f)| *f)
+            .collect();
+        chain.push(field);
+        Some(chain)
     }
 
     /// Every field `keep` takes, with its data path, walked as `upload_links` walks.

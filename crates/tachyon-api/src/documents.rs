@@ -169,7 +169,7 @@ pub(crate) async fn list_in(
     let p = list_params(raw.as_deref(), &c, access)?;
     let read = access.listed_of(&c).ok_or_else(|| access.refuse())?;
     let linked = match &p.linked_from {
-        Some(from) => crate::populate::linked_from(state, access, &c, from)?,
+        Some(from) => crate::populate::linked_from(state, access, &c, from).await?,
         None => None,
     };
     let filter = match (p.filter.clone(), linked) {
