@@ -535,6 +535,7 @@ async fn pages_report_whether_more_follow_and_near_refuses_cursors(pool: PgPool)
     let cursor = Cursor {
         value: None,
         id: Uuid::nil(),
+        sort: None,
     };
     let refused = query::list(
         &pool,
@@ -677,8 +678,9 @@ async fn number_cursors_from_before_exact_text_still_resume(pool: PgPool) {
             serde_json::Number::from_f64(1.5).unwrap(),
         )),
         id: first.docs[0].id,
+        sort: None,
     };
-    assert!(old.fits(&by_price.target));
+    assert!(old.fits(Some(&by_price)));
     let rest = titles(
         &pool,
         c,

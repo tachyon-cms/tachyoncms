@@ -556,6 +556,7 @@ async fn a_mixed_list_limits_each_copy_through_its_index(pool: PgPool) {
             let after = Cursor {
                 value,
                 id: uuid::Uuid::from_u128(9),
+                sort: Some(desc.key()),
             };
             let next = ListQuery {
                 after: Some(&after),

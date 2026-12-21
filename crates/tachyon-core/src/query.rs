@@ -1192,6 +1192,25 @@ pub struct Sort {
     pub descending: bool,
 }
 
+impl Sort {
+    /// The sort as a query writes it, such as `-price` or `seo.title`: what a cursor
+    /// records so it's only ever used for the sort it was made for. Field names never
+    /// collide with the built-in ones (`RESERVED_FIELD_NAMES`).
+    pub fn key(&self) -> String {
+        let name = match &self.target {
+            Target::Id => "id".to_owned(),
+            Target::CreatedAt => "createdAt".to_owned(),
+            Target::UpdatedAt => "updatedAt".to_owned(),
+            Target::Status => "_status".to_owned(),
+            Target::Field { path, .. } => path.join("."),
+            Target::Via { .. } | Target::Row { .. } => {
+                unreachable!("parse_sort refuses nested targets")
+            }
+        };
+        format!("{}{name}", if self.descending { "-" } else { "" })
+    }
+}
+
 pub fn parse_sort(fields: &[Field], input: &str) -> Result<Sort, FilterError> {
     if input.contains(',') {
         return Err(err(
@@ -1253,6 +1272,9 @@ pub fn parse_sort(fields: &[Field], input: &str) -> Result<Sort, FilterError> {
 pub struct Cursor {
     pub value: Option<Scalar>,
     pub id: Uuid,
+    /// The sort it was made for, as `Sort::key` writes it (empty for the default order).
+    /// `None` in a token from before cursors recorded it.
+    pub sort: Option<String>,
 }
 
 impl Cursor {
@@ -1263,7 +1285,11 @@ impl Cursor {
             Some(Scalar::Number(n)) => json!(n),
             Some(Scalar::Bool(b)) => json!(b),
         };
-        json!([value, self.id])
+        let mut parts = vec![value, json!(self.id)];
+        if let Some(sort) = &self.sort {
+            parts.push(json!(sort));
+        }
+        Value::Array(parts)
             .to_string()
             .bytes()
             .map(|b| format!("{b:02x}"))
@@ -1281,8 +1307,10 @@ impl Cursor {
         let Value::Array(parts) = serde_json::from_slice(&bytes).ok()? else {
             return None;
         };
-        let [value, id] = parts.as_slice() else {
-            return None;
+        let (value, id, sort) = match parts.as_slice() {
+            [value, id] => (value, id, None),
+            [value, id, Value::String(sort)] => (value, id, Some(sort.clone())),
+            _ => return None,
         };
         let value = match value {
             Value::Null => None,
@@ -1295,11 +1323,22 @@ impl Cursor {
         Some(Cursor {
             value,
             id: Uuid::try_parse(id.as_str()?).ok()?,
+            sort,
         })
     }
 
-    /// Whether this cursor's value can be compared and bound for a sort on `target`.
-    pub fn fits(&self, target: &Target) -> bool {
+    /// Whether this cursor was made for `sort` (`None`: the default order), and its value
+    /// can be compared and bound there. A token from before cursors recorded their sort
+    /// is judged by its value's type alone.
+    pub fn fits(&self, sort: Option<&Sort>) -> bool {
+        if let Some(made) = &self.sort
+            && *made != sort.map(Sort::key).unwrap_or_default()
+        {
+            return false;
+        }
+        let Some(target) = sort.map(|s| &s.target) else {
+            return self.value.is_none();
+        };
         match (&self.value, target) {
             (Some(Scalar::Text(s)), Target::Id) => return Uuid::try_parse(s).is_ok(),
             (Some(Scalar::Text(s)), Target::CreatedAt | Target::UpdatedAt) => {
@@ -1318,7 +1357,8 @@ impl Cursor {
                 | (Some(Scalar::Number(_)), ValueKind::Number)
                 | (Some(Scalar::Bool(_)), ValueKind::Boolean)
         ) || matches!((&self.value, target.kind()),
-            (Some(Scalar::Text(s)), ValueKind::Number) if is_decimal(s))
+            // Exact decimal text: only in tokens that record their sort.
+            (Some(Scalar::Text(s)), ValueKind::Number) if self.sort.is_some() && is_decimal(s))
     }
 }
 
@@ -1700,37 +1740,79 @@ mod tests {
 
     #[test]
     fn cursors_round_trip_and_reject_garbage() {
+        let asc = |target: Target| Sort {
+            target,
+            descending: false,
+        };
+        let price = asc(field("price", ValueKind::Number));
+        let title = asc(field("title", ValueKind::Text));
+        // A token from before cursors recorded their sort: judged by its value's type.
         let c = Cursor {
             value: Some(Scalar::Number(serde_json::Number::from_f64(9.5).unwrap())),
             id: Uuid::nil(),
+            sort: None,
         };
         assert_eq!(Cursor::decode(&c.encode()), Some(c.clone()));
-        assert!(
-            c.fits(&field("price", ValueKind::Number)) && !c.fits(&field("title", ValueKind::Text))
-        );
-        assert!(
-            Cursor {
-                value: None,
-                id: Uuid::nil()
-            }
-            .fits(&field("title", ValueKind::Text))
-        );
+        assert_eq!(c.encode(), hex(&format!("[9.5,\"{}\"]", Uuid::nil())));
+        assert!(c.fits(Some(&price)) && !c.fits(Some(&title)) && !c.fits(None));
+        let none = Cursor {
+            value: None,
+            id: Uuid::nil(),
+            sort: None,
+        };
+        assert!(none.fits(Some(&title)) && none.fits(None));
         let garbage = Cursor {
             value: Some(text("garbage")),
             id: Uuid::nil(),
+            sort: None,
         };
-        assert!(garbage.fits(&field("title", ValueKind::Text)));
-        assert!(!garbage.fits(&Target::Id), "an id cursor must hold an ID");
+        assert!(garbage.fits(Some(&title)));
         assert!(
-            !garbage.fits(&Target::CreatedAt),
+            !garbage.fits(Some(&asc(Target::Id))),
+            "an id cursor must hold an ID"
+        );
+        assert!(
+            !garbage.fits(Some(&asc(Target::CreatedAt))),
             "a createdAt cursor must hold a date-time"
         );
         let nul = Cursor {
             value: Some(text("a\u{0}b")),
             id: Uuid::nil(),
+            sort: None,
         };
         assert_eq!(Cursor::decode(&nul.encode()), None);
-        // A number cursor carries its exact decimal text; anything else is refused.
+
+        // A cursor that records its sort fits that sort only, direction and all.
+        let desc_price = Sort {
+            descending: true,
+            ..price.clone()
+        };
+        assert_eq!(price.key(), "price");
+        assert_eq!(desc_price.key(), "-price");
+        assert_eq!(asc(field("seo.title", ValueKind::Text)).key(), "seo.title");
+        let made = |value: Option<Scalar>, sort: Option<&Sort>| Cursor {
+            value,
+            id: Uuid::nil(),
+            sort: Some(sort.map(Sort::key).unwrap_or_default()),
+        };
+        let from_price = made(Some(text("2")), Some(&price));
+        assert_eq!(
+            Cursor::decode(&from_price.encode()),
+            Some(from_price.clone())
+        );
+        assert!(from_price.fits(Some(&price)));
+        assert!(!from_price.fits(Some(&title)), "another field");
+        assert!(!from_price.fits(Some(&desc_price)), "the other direction");
+        assert!(!from_price.fits(None), "the default order");
+        let from_title = made(Some(text("2")), Some(&title));
+        assert!(!from_title.fits(Some(&price)));
+        let from_default = made(None, None);
+        assert!(from_default.fits(None) && !from_default.fits(Some(&title)));
+        // Its value must still suit the sort.
+        assert!(!made(Some(text("garbage")), Some(&asc(Target::Id))).fits(Some(&asc(Target::Id))));
+
+        // A number cursor carries its exact decimal text; anything else is refused, and
+        // so is decimal text in a token that doesn't record its sort.
         for (value, fits) in [
             ("12345678901234567890.123", true),
             ("-0.5", true),
@@ -1743,14 +1825,18 @@ mod tests {
             ("NaN", false),
             ("1 OR 1=1", false),
         ] {
-            let c = Cursor {
-                value: Some(text(value)),
-                id: Uuid::nil(),
-            };
+            let c = made(Some(text(value)), Some(&price));
             assert_eq!(Cursor::decode(&c.encode()), Some(c.clone()));
-            assert_eq!(c.fits(&field("price", ValueKind::Number)), fits, "{value}");
+            assert_eq!(c.fits(Some(&price)), fits, "{value}");
+            let old = Cursor { sort: None, ..c };
+            assert!(!old.fits(Some(&price)), "{value}");
         }
-        let encoded = [hex("[1]"), hex("[1, \"nope\"]")];
+        let encoded = [
+            hex("[1]"),
+            hex("[1, \"nope\"]"),
+            hex(&format!("[1, \"{}\", 5]", Uuid::nil())),
+            hex(&format!("[1, \"{}\", \"price\", 1]", Uuid::nil())),
+        ];
         for bad in ["zz", "", "00"]
             .into_iter()
             .map(String::from)
@@ -1931,6 +2017,7 @@ mod tests {
         let cursor = Cursor {
             value: Some(Scalar::Number(exact)),
             id: Uuid::nil(),
+            sort: None,
         };
         assert_eq!(Cursor::decode(&cursor.encode()), Some(cursor));
         assert!(filter("where[price][equals]=1e400").is_err());

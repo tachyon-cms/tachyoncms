@@ -110,18 +110,49 @@ async fn a_cursor_pages_past_a_string_in_a_number_field(pool: PgPool) {
         }
         assert_eq!(seen, ["a", "c", "b"], "{sort}");
     }
-    // A number cursor carries exact decimal text; text that isn't a decimal is refused.
+    // A cursor is only for the sort it was made for, direction and all.
+    let first = send(&app, "GET", "/api/items?sort=price&limit=1", None).await;
+    let cursor = first.json["nextCursor"].as_str().unwrap();
+    for (sort, ok) in [
+        ("sort=price&", true),
+        ("sort=-price&", false),
+        ("sort=title&", false),
+        ("", false),
+    ] {
+        let res = send(
+            &app,
+            "GET",
+            &format!("/api/items?{sort}after={cursor}"),
+            None,
+        )
+        .await;
+        if ok {
+            assert_eq!(res.status, 200, "{sort}: {}", res.json);
+        } else {
+            assert_problem(&res, 400);
+            assert_eq!(
+                res.json["detail"], "after doesn't match this sort; start again without it",
+                "{sort}"
+            );
+        }
+    }
+    // A number cursor carries exact decimal text; text that isn't a decimal is refused, and
+    // a token from before cursors recorded their sort still resumes from a JSON number.
     let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
     let id = "00000000-0000-0000-0000-000000000009";
-    for (value, status) in [
-        ("\"12345678901234567890.123\"", 200),
-        ("\"1 OR 1\"", 400),
-        ("2", 200),
+    for (parts, status) in [
+        (
+            format!("\"12345678901234567890.123\", \"{id}\", \"price\""),
+            200,
+        ),
+        (format!("\"1 OR 1\", \"{id}\", \"price\""), 400),
+        (format!("\"12345678901234567890.123\", \"{id}\""), 400),
+        (format!("2, \"{id}\""), 200),
     ] {
-        let cursor = hex(&format!("[{value}, \"{id}\"]"));
+        let cursor = hex(&format!("[{parts}]"));
         let uri = format!("/api/items?sort=price&after={cursor}");
         let res = send(&app, "GET", &uri, None).await;
-        assert_eq!(res.status, status, "{value}: {}", res.json);
+        assert_eq!(res.status, status, "{parts}: {}", res.json);
     }
 }
 
@@ -238,8 +269,7 @@ async fn bad_parameters_are_400(pool: PgPool) {
         ),
         ("after=zz".into(), "after isn't a valid cursor"),
         (
-            // A number cursor is exact decimal text, which no checkbox sort takes.
-            format!("sort=live&after={number_cursor}"),
+            format!("sort=title&after={number_cursor}"),
             "after doesn't match this sort; start again without it",
         ),
         (
@@ -269,6 +299,7 @@ async fn hostile_cursors_dates_and_nuls_are_400s(pool: PgPool) {
     let garbage = Cursor {
         value: Some(Scalar::Text("garbage".into())),
         id: uuid::Uuid::nil(),
+        sort: None,
     }
     .encode();
     for qs in [
@@ -320,6 +351,7 @@ async fn near_pages_by_number_not_cursor(pool: PgPool) {
     let cursor = tachyon_core::query::Cursor {
         value: None,
         id: uuid::Uuid::nil(),
+        sort: None,
     }
     .encode();
     let res = send(

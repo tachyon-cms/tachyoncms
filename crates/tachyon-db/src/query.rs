@@ -779,6 +779,7 @@ async fn list_from(
         docs.last().map(|last| Cursor {
             value: sort_value(q.sort, last, last_key),
             id: last.id,
+            sort: Some(q.sort.map(Sort::key).unwrap_or_default()),
         })
     } else {
         None
