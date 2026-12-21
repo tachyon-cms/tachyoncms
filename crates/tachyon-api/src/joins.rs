@@ -199,6 +199,7 @@ pub(crate) async fn fill_joins(
                     total: Some(0),
                     next: None,
                     has_more: false,
+                    fallback: Default::default(),
                 });
                 meta.insert(*i, (page.has_more, page.total));
                 for doc in &page.docs {
