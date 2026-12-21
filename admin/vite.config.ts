@@ -29,6 +29,8 @@ export default defineConfig({
     sourcemap: false,
     // The CSP allows fonts and styles only from 'self', so no asset may become a data: URI.
     assetsInlineLimit: 0,
+    // What the client bundle contains, for scripts/notices.mjs. It stays out of build/.
+    license: { fileName: ".vite/license.json" },
   },
   server: { proxy: { "/api": "http://localhost:3000" } },
   // e2e/ is Playwright's, against a real server.
