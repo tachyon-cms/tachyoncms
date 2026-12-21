@@ -1,4 +1,8 @@
 //! Schema changes too big to run inside a request, run on a job worker instead.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 
 mod common;
 
@@ -940,4 +944,50 @@ async fn a_key_without_the_admin_scope_never_sees_pending(pool: PgPool) {
     let (listed, one) = entries(&reader, "posts").await;
     assert!(listed.get("pendingJob").is_none(), "{listed}");
     assert!(one.get("pendingJob").is_none(), "{one}");
+}
+
+/// Another worker takes a change over while it waits to lock its collection: the run's
+/// rewrite rolls back with its completion, and the job is left as the taker has it.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_change_taken_over_as_it_saves_commits_nothing(pool: PgPool) {
+    let app = admin(&pool).await;
+    collection(&app, "posts", ROWS as usize + 1).await;
+    let before = send(&app, "GET", "/api/admin/collections/posts", None)
+        .await
+        .json;
+    let res = call(&app, "PUT", "/api/admin/collections/posts", rename("posts")).await;
+    let (_, job) = queued(&res);
+    let job: Uuid = job["id"].as_str().unwrap().parse().unwrap();
+    // Held as a document write holds it, so the change waits there, inside its transaction.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM collections WHERE id = $1::uuid FOR KEY SHARE")
+        .bind(before["id"].as_str().unwrap())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let running = tachyon_api::RunningJobs::default();
+    let mut o = options(None, 1);
+    o.jobs.running = running.clone();
+    let _worker = tachyon_api::router_with(pool.clone(), o).await.unwrap();
+    common::until_lock_wait(&pool, "SELECT id FROM collections WHERE id = $1 FOR UPDATE").await;
+    let attempt = common::take_over(&pool, job).await;
+    hold.commit().await.unwrap();
+    common::until_runs_end(&running).await;
+    assert_eq!(
+        common::job_row(&pool, job).await,
+        ("running".to_owned(), attempt, None)
+    );
+    let after = send(&app, "GET", "/api/admin/collections/posts", None)
+        .await
+        .json;
+    assert_eq!(after["schemaVersion"], before["schemaVersion"]);
+    assert_eq!(after["schema"], before["schema"], "{after}");
+    let titles: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM documents WHERE collection_id = $1::uuid AND published ? 'title'",
+    )
+    .bind(before["id"].as_str().unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(titles, ROWS + 1, "no document was rewritten");
 }
