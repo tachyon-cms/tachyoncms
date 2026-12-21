@@ -934,21 +934,103 @@ async fn ensure_builds_the_time_indexes_once_and_repairs_them(pool: PgPool) {
         let pool = pool.clone();
         async move { sqlx::query(sql).execute(&pool).await.unwrap() }
     };
+    let oids = || async {
+        let names: Vec<&str> = TIME_INDEXES.iter().map(|(name, _)| *name).collect();
+        sqlx::query_scalar::<_, String>(
+            "SELECT c.relname || ':' || c.oid FROM pg_class c WHERE c.relname = ANY($1) \
+             ORDER BY c.relname",
+        )
+        .bind(names)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    // Valid ones are left alone: the same indexes, not rebuilt.
+    let before = oids().await;
+    ensure_time_indexes(&pool).await.unwrap();
+    assert_eq!(oids().await, before);
+
     exec("UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'documents_updated'::regclass")
         .await;
     exec("DROP INDEX documents_created").await;
+    // What a cut-short `REINDEX CONCURRENTLY` leaves: the new copy, invalid, or the old one,
+    // and numbered where the name was taken.
     exec("CREATE INDEX documents_published_updated_ccnew ON documents (id)").await;
     exec(
         "UPDATE pg_index SET indisvalid = false \
          WHERE indexrelid = 'documents_published_updated_ccnew'::regclass",
     )
     .await;
+    exec("CREATE INDEX documents_updated_ccold ON documents (id)").await;
+    exec("CREATE INDEX documents_created_ccnew1 ON documents (id)").await;
     ensure_time_indexes(&pool).await.unwrap();
     for (name, _) in TIME_INDEXES {
         assert_eq!(index_state(&pool, name).await, Some(true), "{name}");
     }
-    assert_eq!(
-        index_state(&pool, "documents_published_updated_ccnew").await,
-        None
-    );
+    for leftover in [
+        "documents_published_updated_ccnew",
+        "documents_updated_ccold",
+        "documents_created_ccnew1",
+    ] {
+        assert_eq!(index_state(&pool, leftover).await, None, "{leftover}");
+    }
+}
+
+/// A schema change waiting on the build lock while the time indexes are built gets its turn
+/// between two of them, not after all three.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_waiter_gets_the_build_lock_between_time_indexes(pool: PgPool) {
+    use tachyon_db::indexes::BUILDING;
+    let mut waiter = pool.acquire().await.unwrap();
+    let try_lock = "SELECT pg_try_advisory_lock($1)";
+    let taken: bool = sqlx::query_scalar(try_lock)
+        .bind(BUILDING)
+        .fetch_one(&mut *waiter)
+        .await
+        .unwrap();
+    assert!(taken);
+    // Held here, so the builds can't start until the waiter lets go.
+    let ensure = tokio::spawn({
+        let pool = pool.clone();
+        async move { ensure_time_indexes(&pool).await }
+    });
+    let built = "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+                 WHERE i.indisvalid AND c.relname IN \
+                 ('documents_updated', 'documents_published_updated', 'documents_created')";
+    let unlock = "SELECT pg_advisory_unlock($1)";
+    let mut seen = 0_i64;
+    // Polling far faster than `take` does, and never waiting in a statement, so a build
+    // never waits on this session.
+    while seen == 0 {
+        sqlx::query(unlock)
+            .bind(BUILDING)
+            .execute(&mut *waiter)
+            .await
+            .unwrap();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let taken: bool = sqlx::query_scalar(try_lock)
+                .bind(BUILDING)
+                .fetch_one(&mut *waiter)
+                .await
+                .unwrap();
+            if taken {
+                break;
+            }
+        }
+        seen = sqlx::query_scalar(built)
+            .fetch_one(&mut *waiter)
+            .await
+            .unwrap();
+    }
+    assert!(seen < 3, "the waiter waited out all {seen} builds");
+    sqlx::query(unlock)
+        .bind(BUILDING)
+        .execute(&mut *waiter)
+        .await
+        .unwrap();
+    ensure.await.unwrap().unwrap();
+    for (name, _) in TIME_INDEXES {
+        assert_eq!(index_state(&pool, name).await, Some(true), "{name}");
+    }
 }

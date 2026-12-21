@@ -217,6 +217,9 @@ pub(crate) async fn take_lock(
     take(conn, lock_key(collection_id), until).await
 }
 
+/// How often `take` tries a lock that's held.
+const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Takes the session advisory lock `key`, trying again until it's free rather than waiting
 /// in a statement: a statement waiting holds a snapshot, which a concurrent index build
 /// waits out, while the build's session may hold the lock it waits for.
@@ -236,7 +239,7 @@ async fn take(
         if until.is_some_and(|u| tokio::time::Instant::now() >= u) {
             return Err(DbError::Refused(BUSY.into()));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(POLL).await;
     }
 }
 
@@ -312,7 +315,11 @@ pub const TIME_INDEXES: [(&str, &str); 3] = [
 pub async fn ensure_time_indexes(pool: &PgPool) -> Result<(), DbError> {
     let mut conn = session(pool).await?;
     // One at a time, so a schema change waiting on the lock waits out one build, not three.
-    for (name, column) in TIME_INDEXES {
+    // Between them the lock is left free for longer than a waiter's poll, so it gets a turn.
+    for (i, (name, column)) in TIME_INDEXES.into_iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(POLL * 4).await;
+        }
         take(&mut conn, BUILDING, None).await?;
         let result = ensure_time_index(&mut conn, name, column).await;
         sqlx::query("SELECT pg_advisory_unlock($1)")
@@ -338,6 +345,8 @@ async fn ensure_time_index(
     .bind(name)
     .fetch_all(&mut *conn)
     .await?;
+    // A `REINDEX CONCURRENTLY` run by hand on one of these as a server starts can have its
+    // `_ccnew` taken for a leftover: Postgres aborts one side, and the next start repairs it.
     for (index, valid) in &existing {
         if index != name || !valid {
             ddl(
@@ -435,7 +444,7 @@ pub(crate) async fn ddl(conn: &mut PgConnection, sql: String) -> Result<(), DbEr
 /// Held around each concurrent build or drop on `documents`. Two at once, even for different
 /// collections, can deadlock: each waits out the other's transaction. They take turns on
 /// the table anyway, so nothing is lost by queueing here.
-const BUILDING: i64 = 0x7461_6368_7969_6478;
+pub const BUILDING: i64 = 0x7461_6368_7969_6478;
 
 /// `ddl` for a `CREATE` or `DROP INDEX CONCURRENTLY`, one at a time across every server.
 /// The wait for its turn ends at `until`, with `BUSY`.
