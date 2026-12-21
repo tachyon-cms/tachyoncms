@@ -883,7 +883,8 @@ fn list_select<'q>(
         .is_some_and(|c| null_tail(q.sort, &sort_expr, c).is_some())
     {
         qb.push(" FROM (");
-        piece.push(&mut qb, &|qb| push_from(qb, &scope), rows, q.read.copy);
+        let limit = rows.saturating_add(q.offset);
+        piece.push(&mut qb, &|qb| push_from(qb, &scope), limit, q.read.copy);
         qb.push(") AS documents");
     } else {
         push_from(&mut qb, &scope);

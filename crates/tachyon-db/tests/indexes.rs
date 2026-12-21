@@ -632,18 +632,20 @@ async fn a_late_cursor_page_seeks_to_the_cursor(pool: PgPool) {
     let id = uuid::Uuid::from_u128(u128::MAX / 3);
     let mut conn = pool.acquire().await.unwrap();
     // Ascending, the cursor's tie run (`= … AND id <`) and the values after it (`>`) are
-    // each their own seek, so even a checkbox's long run of one value isn't filtered.
-    let ascending: &[&str] = &[" = ", "id <", " > "];
+    // each their own seek, so even a checkbox's long run of one value isn't filtered. The
+    // comparison follows the sort value itself: a guarded cast's `END`, or a text path.
+    let cast: &[&str] = &["END = ", "id <", "END > "];
+    let text: &[&str] = &["::text[]) = ", "id <", "::text[]) > "];
     for (sort, value, needles) in [
         ("-price", Some(Scalar::Text("3".into())), &["ROW("][..]),
-        ("price", Some(Scalar::Text("990".into())), ascending),
+        ("price", Some(Scalar::Text("990".into())), cast),
         ("-price", None, &["IS NULL"][..]),
         ("price", None, &["IS NULL"][..]),
         ("-title", Some(Scalar::Text("t00100".into())), &["ROW("][..]),
-        ("title", Some(Scalar::Text("t19900".into())), ascending),
+        ("title", Some(Scalar::Text("t19900".into())), text),
         ("-live", Some(Scalar::Bool(false)), &["ROW("][..]),
-        ("live", Some(Scalar::Bool(true)), ascending),
-        ("live", Some(Scalar::Bool(false)), ascending),
+        ("live", Some(Scalar::Bool(true)), cast),
+        ("live", Some(Scalar::Bool(false)), cast),
     ] {
         let s = tachyon_core::query::parse_sort(&schema.fields, sort).unwrap();
         let after = Cursor {
