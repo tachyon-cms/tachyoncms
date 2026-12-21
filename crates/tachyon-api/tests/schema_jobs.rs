@@ -744,8 +744,13 @@ async fn swapping_a_block_type_for_a_reference_to_it_rewrites_nothing(pool: PgPo
         assert_eq!(res.status, 200, "inline, not queued: {}", res.json);
         assert_eq!(rows().await, before, "no document is rewritten");
         // The swap is saved, not taken for no change.
-        let saved = send(&app, "GET", path, None).await.json;
-        assert_eq!(saved["schema"]["fields"][0]["blocks"][0], sent);
+        let mut saved = send(&app, "GET", path, None).await.json;
+        let block = &mut saved["schema"]["fields"][0]["blocks"][0];
+        // Labels the slug makes are filled into every answer.
+        if sent.get("labels").is_none() && block.get("labels").is_some() {
+            block.as_object_mut().unwrap().remove("labels");
+        }
+        assert_eq!(*block, sent);
         assert_eq!(saved["schemaVersion"], version + 1);
     }
 }

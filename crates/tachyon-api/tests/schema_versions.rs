@@ -106,7 +106,7 @@ async fn a_stale_version_is_refused_on_delete(pool: PgPool) {
     .await;
     assert_stale(
         &res,
-        "Cta changed since you opened it. Reload it and try again.",
+        "Ctas changed since you opened it. Reload it and try again.",
     );
     assert_eq!(version(&app, "cta").await, 1);
 
@@ -305,12 +305,12 @@ async fn a_version_read_before_a_delete_is_stale_after_a_recreate(pool: PgPool) 
     let res = call(&app, "PUT", "/api/admin/collections/cta", body).await;
     assert_stale(
         &res,
-        "Cta changed since you opened it. Reload it and try again.",
+        "Ctas changed since you opened it. Reload it and try again.",
     );
     let uri = format!("/api/admin/collections/cta?schemaVersion={old}");
     assert_stale(
         &send(&app, "DELETE", &uri, None).await,
-        "Cta changed since you opened it. Reload it and try again.",
+        "Ctas changed since you opened it. Reload it and try again.",
     );
 }
 

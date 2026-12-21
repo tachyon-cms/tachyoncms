@@ -333,6 +333,43 @@ async fn a_schema_without_labels_is_named_from_its_slug(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn block_types_without_labels_are_named_from_their_slug(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    let cta = json!({"slug": "cta", "kind": "block", "fields": []});
+    ok(&app, "POST", "/api/admin/collections", cta).await;
+    let pages = json!({"slug": "pages", "labels": {"singular": "Page", "plural": "Pages"},
+    "fields": [{"name": "layout", "type": "blocks", "blocks": [
+        {"slug": "hero", "fields": [{"name": "title", "type": "text"}]},
+        {"blockRef": "cta"}
+    ]}]});
+    ok(&app, "POST", "/api/admin/collections", pages.clone()).await;
+    assert_eq!(
+        entry(&app, "cta").await["schema"]["labels"],
+        json!({"singular": "Cta", "plural": "Ctas"})
+    );
+    let read = entry(&app, "pages").await;
+    let blocks = &read["schema"]["fields"][0]["blocks"];
+    assert_eq!(
+        blocks[0]["labels"],
+        json!({"singular": "Hero", "plural": "Heroes"})
+    );
+    assert_eq!(blocks[1], json!({"blockRef": "cta"}));
+    // Sent back as read, it's no change, and the labels it was given aren't stored.
+    let res = ok(
+        &app,
+        "PUT",
+        "/api/admin/collections/pages",
+        json!({"schema": read["schema"]}),
+    )
+    .await;
+    assert_eq!(res["collection"]["schemaVersion"], 1, "{res}");
+    let stored = tachyon_db::collections::get_by_slug(&pool, "pages")
+        .await
+        .unwrap();
+    assert_eq!(stored.schema.to_compact_json()["fields"], pages["fields"]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn builtin_marks_users_and_folders_only(pool: PgPool) {
     let app = common::admin_app(pool).await;
     ok(

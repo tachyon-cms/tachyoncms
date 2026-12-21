@@ -989,6 +989,25 @@ pub struct Labels {
     pub plural: String,
 }
 
+impl BlockDef {
+    /// What editors call one row of it and several: `labels`, else made from the slug.
+    pub fn labels_or_default(&self) -> Labels {
+        self.labels
+            .clone()
+            .unwrap_or_else(|| labels_from(&self.slug))
+    }
+}
+
+/// Labels made from a slug, as words: `hero` reads "Hero" and "Heroes", `notes` reads
+/// "Note" and "Notes", and a word that's the same either way, like `news`, stays.
+fn labels_from(slug: &str) -> Labels {
+    let words = humanise(slug);
+    Labels {
+        singular: pluralizer::pluralize(&words, 1, false),
+        plural: pluralizer::pluralize(&words, 2, false),
+    }
+}
+
 /// A slug as words, as the admin shows it: `blog_posts` reads "Blog posts".
 fn humanise(slug: &str) -> String {
     let words = slug.replace('_', " ");
@@ -2145,19 +2164,64 @@ fn check_caller_default(f: &Field, top_level: bool) -> Result<(), String> {
 }
 
 impl CollectionSchema {
-    /// What editors call one document and several: `labels`, else the slug as words. A
-    /// collection's slug names many, so its singular is the slug made singular (`notes`
-    /// reads "Note", `news` stays "News"); a global's or shared block's names one thing.
+    /// What editors call one document and several: `labels`, else made from the slug. A
+    /// collection's slug names many, so it's the plural as words, and the singular is that
+    /// made singular (`notes` reads "Note", `news` stays "News"). A global names one thing,
+    /// so its slug as words is both. A shared block is named as a block type in a field is.
     pub fn labels_or_default(&self) -> Labels {
-        if let Some(l) = &self.labels {
-            return l.clone();
+        self.labels.clone().unwrap_or_else(|| self.made_labels())
+    }
+
+    /// The labels the slug makes, whatever `labels` says.
+    fn made_labels(&self) -> Labels {
+        let words = humanise(&self.slug);
+        match self.kind {
+            CollectionKind::Collection => Labels {
+                singular: pluralizer::pluralize(&words, 1, false),
+                plural: words,
+            },
+            CollectionKind::Global => Labels {
+                singular: words.clone(),
+                plural: words,
+            },
+            CollectionKind::Block => labels_from(&self.slug),
         }
-        let plural = humanise(&self.slug);
-        let singular = match self.kind {
-            CollectionKind::Collection => pluralizer::pluralize(&plural, 1, false),
-            CollectionKind::Global | CollectionKind::Block => plural.clone(),
-        };
-        Labels { singular, plural }
+    }
+
+    /// Every missing label filled in, this schema's and its block types': what the API
+    /// answers, so each client names things alike.
+    pub fn fill_labels(&mut self) {
+        self.labels = Some(self.labels_or_default());
+        self.each_block_def(&mut |b| b.labels = Some(b.labels_or_default()));
+    }
+
+    /// Every label left out that only says what `fill_labels` would: what's stored, so a
+    /// schema sent back as read is no change.
+    pub fn drop_derived_labels(&mut self) {
+        fn drop(written: &mut Option<Labels>, made: Labels) {
+            if written.as_ref() == Some(&made) {
+                *written = None;
+            }
+        }
+        let made = self.made_labels();
+        drop(&mut self.labels, made);
+        self.each_block_def(&mut |b| drop(&mut b.labels, labels_from(&b.slug)));
+    }
+
+    /// Calls `f` on every block type defined in place, at any depth.
+    fn each_block_def(&mut self, f: &mut dyn FnMut(&mut BlockDef)) {
+        visit_fields(&mut self.fields, "", "", "fields", &mut |field, _, _, _| {
+            if let FieldKind::Blocks { blocks, .. } | FieldKind::RichText { blocks, .. } =
+                &mut field.kind
+            {
+                blocks
+                    .iter_mut()
+                    .filter_map(BlockSource::def_mut)
+                    .for_each(&mut *f);
+            }
+            Ok(())
+        })
+        .expect("the visit never fails");
     }
 
     /// Documents keep a draft apart from their published copy.
@@ -7467,6 +7531,47 @@ mod tests {
     }
 
     #[test]
+    fn block_types_without_labels_are_named_from_the_slug() {
+        let written = json!({"slug": "pages", "fields": [
+            {"name": "layout", "type": "blocks", "blocks": [
+                {"slug": "hero", "fields": [
+                    {"name": "inner", "type": "blocks", "blocks": [{"slug": "quote", "fields": []}]}
+                ]},
+                {"slug": "cta", "labels": {"singular": "Call", "plural": "Calls"}, "fields": []},
+                {"blockRef": "shared"}
+            ]},
+            {"name": "body", "type": "richText", "blocks": [{"slug": "aside", "fields": []}]}
+        ]});
+        let mut s = schema(written.clone());
+        s.fill_labels();
+        let v = s.to_compact_json();
+        let labels = |b: &Value| b["labels"].clone();
+        let layout = &v["fields"][0]["blocks"];
+        assert_eq!(v["labels"], json!({"singular": "Page", "plural": "Pages"}));
+        assert_eq!(
+            labels(&layout[0]),
+            json!({"singular": "Hero", "plural": "Heroes"})
+        );
+        assert_eq!(
+            labels(&layout[0]["fields"][0]["blocks"][0]),
+            json!({"singular": "Quote", "plural": "Quotes"})
+        );
+        assert_eq!(
+            labels(&layout[1]),
+            json!({"singular": "Call", "plural": "Calls"})
+        );
+        assert_eq!(layout[2], json!({"blockRef": "shared"}));
+        assert_eq!(
+            labels(&v["fields"][1]["blocks"][0]),
+            json!({"singular": "Aside", "plural": "Asides"})
+        );
+        // Dropped again, only the labels written are left.
+        let mut back = schema(v);
+        back.drop_derived_labels();
+        assert_eq!(back, schema(written));
+    }
+
+    #[test]
     fn missing_labels_come_from_the_slug() {
         let named = |slug: &str, kind: &str| {
             let l = schema(json!({"slug": slug, "kind": kind, "fields": []})).labels_or_default();
@@ -7486,12 +7591,13 @@ mod tests {
         // Words whose singular is themselves aren't cut short.
         assert_eq!(named("news", "collection"), both("News", "News"));
         assert_eq!(named("status", "collection"), both("Status", "Status"));
-        // A global or a shared block is one thing already, so its slug is left as it is.
+        // A global is one thing, so its slug is left as it is.
         assert_eq!(
             named("site_settings", "global"),
             both("Site settings", "Site settings")
         );
-        assert_eq!(named("cta", "block"), both("Cta", "Cta"));
+        // A shared block is named as a block type in a field is.
+        assert_eq!(named("hero", "block"), both("Hero", "Heroes"));
         // Labels written in the schema win, and stay all the compact JSON holds.
         let s = schema(
             json!({"slug": "library", "labels": {"singular": "File", "plural": "Library"}, "fields": []}),
