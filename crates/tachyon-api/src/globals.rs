@@ -256,7 +256,7 @@ pub async fn update(
                     filtered_links(&mut tx, &state, &access, &c, current, sent, access.linked())
                         .await?;
                 }
-                tx.rollback().await.map_err(DbError::from)?;
+                tachyon_db::roll_back(tx, ()).await;
                 let doc = documents::get(&state.pool, c.id, c.id, copy).await?;
                 return respond(&state, &access, c.clone(), &doc, copy, 1).await;
             }

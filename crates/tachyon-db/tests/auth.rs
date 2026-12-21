@@ -195,17 +195,7 @@ async fn a_client_turned_away_lets_its_row_go_at_once(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    // Every connection takes 3 s to go back, as on a busy server.
-    let slow = sqlx::postgres::PgPoolOptions::new()
-        .after_release(|_, _| {
-            Box::pin(async {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                Ok(true)
-            })
-        })
-        .connect_with((*pool.connect_options()).clone())
-        .await
-        .unwrap();
+    let slow = common::slow::slow_pool(&pool).await;
     let got = auth::count_attempt(&slow, None, "192.0.2.1", &limits()).await;
     assert!(matches!(got.unwrap(), auth::Attempt::ClientLocked(_)));
     let lock =

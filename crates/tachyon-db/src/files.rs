@@ -431,10 +431,10 @@ pub async fn issue(
     .await?;
     if working.n >= ISSUED_CAP {
         let secs = working.wait.unwrap_or(1).max(1);
-        tx.rollback().await?;
-        return Ok(Issued::Full {
+        let full = Issued::Full {
             retry_after: Duration::from_secs(secs.unsigned_abs()),
-        });
+        };
+        return Ok(crate::roll_back(tx, full).await);
     }
     let waiting: HashSet<String> = sqlx::query_scalar!(
         r#"SELECT filename FROM files
@@ -1522,12 +1522,10 @@ pub async fn forget_abandoned(pool: &PgPool, id: Uuid) -> Result<bool, DbError> 
     let mut tx = pool.begin().await?;
     // The job first: a cleanup that's running keeps it, and deletes the row itself.
     if !jobs::cancel_queued(&mut tx, &format!("{CLEANUP}:{id}")).await? {
-        tx.rollback().await?;
-        return Ok(false);
+        return Ok(crate::roll_back(tx, false).await);
     }
     if !forget_in(&mut tx, id).await? {
-        tx.rollback().await?;
-        return Ok(false);
+        return Ok(crate::roll_back(tx, false).await);
     }
     tx.commit().await?;
     Ok(true)
