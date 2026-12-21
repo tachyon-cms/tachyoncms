@@ -282,6 +282,45 @@ async fn mistyped_stored_values_never_break_filters(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_page_can_end_on_a_string_in_a_number_sort(pool: PgPool) {
+    // A string left in a number field sorts as no number at all, so after every price.
+    let c = collections::create(&pool, &schema()).await.unwrap().id;
+    for item in [
+        json!({"title": "cheap", "price": 1}),
+        json!({"title": "none"}),
+        // Newest, so first among the rows without a number: page 2 ends on it.
+        json!({"title": "left over", "price": "str"}),
+    ] {
+        let data = item.as_object().unwrap().clone();
+        documents::insert(&pool, c, 1, None, &Prepared::plain(data))
+            .await
+            .unwrap();
+    }
+    let by_price = sort("price");
+    let mut after: Option<Cursor> = None;
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let page = query::list(
+            &pool,
+            c,
+            &ListQuery {
+                limit: 1,
+                after: after.as_ref(),
+                ..q(None, Some(&by_price))
+            },
+        )
+        .await
+        .unwrap();
+        seen.extend(page.docs.iter().map(|d| d.data.0["title"].clone()));
+        after = page.next;
+    }
+    let all = titles(&pool, c, q(None, Some(&by_price))).await;
+    assert_eq!(seen, all);
+    assert_eq!(all, ["cheap", "left over", "none"]);
+    assert_eq!(after, None);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn contains_works_on_text_and_number_lists(pool: PgPool) {
     let s: CollectionSchema = serde_json::from_value(json!({"slug": "things", "fields": [
         {"name": "title", "type": "text"},
@@ -496,6 +535,7 @@ async fn pages_report_whether_more_follow_and_near_refuses_cursors(pool: PgPool)
     let cursor = Cursor {
         value: None,
         id: Uuid::nil(),
+        sort: None,
     };
     let refused = query::list(
         &pool,
@@ -561,6 +601,96 @@ async fn big_integers_filter_and_page_exactly(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(prices(&second), [9007199254740992]);
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn cursors_resume_from_numbers_an_f64_cannot_hold(pool: PgPool) {
+    let c = collections::create(&pool, &schema()).await.unwrap().id;
+    // Raw JSON, so each value is stored exactly; neighbours differ past f64's 17 digits.
+    for price in [
+        "9007199254740993",
+        "9007199254740992",
+        "9007199254740994",
+        "12345678901234567890.123",
+        "12345678901234567890.124",
+        "12345678901234567890.12",
+        "12345678901234567890.1230",
+        "-12345678901234567890.123",
+    ] {
+        sqlx::query(
+            "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+             VALUES (gen_random_uuid(), $1, $2, 'published', jsonb_build_object('price', $3::jsonb))",
+        )
+        .bind(tachyon_db::DEFAULT_TENANT)
+        .bind(c)
+        .bind(price)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let ids = |page: &query::Page| page.docs.iter().map(|d| d.id).collect::<Vec<_>>();
+    for s in [sort("price"), sort("-price")] {
+        let all = ids(&query::list(&pool, c, &q(None, Some(&s))).await.unwrap());
+        assert_eq!(all.len(), 8);
+        let mut walked = Vec::new();
+        let mut after: Option<Cursor> = None;
+        loop {
+            let page = query::list(
+                &pool,
+                c,
+                &ListQuery {
+                    limit: 1,
+                    after: after.as_ref(),
+                    ..q(None, Some(&s))
+                },
+            )
+            .await
+            .unwrap();
+            walked.extend(ids(&page));
+            assert!(walked.len() <= all.len(), "{s:?}");
+            // Each cursor survives the token a client sends back.
+            after = page.next.map(|n| Cursor::decode(&n.encode()).unwrap());
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(walked, all, "{s:?}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn number_cursors_from_before_exact_text_still_resume(pool: PgPool) {
+    let c = seed(&pool).await;
+    let by_price = sort("price");
+    // Older tokens carry a JSON number, not decimal text.
+    let first = query::list(
+        &pool,
+        c,
+        &ListQuery {
+            limit: 1,
+            ..q(None, Some(&by_price))
+        },
+    )
+    .await
+    .unwrap();
+    let old = Cursor {
+        value: Some(tachyon_core::query::Scalar::Number(
+            serde_json::Number::from_f64(1.5).unwrap(),
+        )),
+        id: first.docs[0].id,
+        sort: None,
+    };
+    assert!(old.fits(Some(&by_price)));
+    let rest = titles(
+        &pool,
+        c,
+        ListQuery {
+            after: Some(&old),
+            ..q(None, Some(&by_price))
+        },
+    )
+    .await;
+    assert_eq!(rest, ["Apple", "Cherry 100%", "date_fruit"]);
 }
 
 mod joins {
@@ -1404,6 +1534,155 @@ mod mixed {
                         assert!(by_cursor.len() <= total);
                     }
                     assert_eq!(by_cursor, all, "by cursor, {limit} at a time, {s:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Values a field can be left holding after a retype, or written around the schema: each
+/// sort reads the wrong types as its null, or (a text sort) as their JSON text. A cursor
+/// must resume exactly where that order left off.
+mod mistyped {
+    use super::*;
+
+    const A: Uuid = Uuid::from_u128(0xa);
+    const B: Uuid = Uuid::from_u128(0xb);
+    /// Raw JSON, so Postgres keeps each spelling (`1.50`, `1e2`); `None` leaves it out.
+    const VALUES: [Option<&str>; 16] = [
+        Some("1"),
+        Some("1.50"),
+        Some("1.5"),
+        Some("-2"),
+        Some("1e2"),
+        Some("\"str\""),
+        Some("\"5\""),
+        Some("\"\""),
+        Some("\"2026-01-01T00:00:00.000Z\""),
+        Some("true"),
+        Some("false"),
+        Some("null"),
+        None,
+        Some("{\"a\": 1, \"b\": [2]}"),
+        Some("[1, 2]"),
+        Some("0"),
+    ];
+    const FIELDS: [&str; 4] = ["title", "price", "live", "at"];
+
+    fn items() -> CollectionSchema {
+        serde_json::from_value(
+            json!({"slug": "items", "versions": {"drafts": true}, "fields": [
+                {"name": "title", "type": "text"},
+                {"name": "price", "type": "number"},
+                {"name": "live", "type": "boolean"},
+                {"name": "at", "type": "date"},
+                {"name": "seo", "type": "group", "fields": [{"name": "title", "type": "text"}]}
+            ]}),
+        )
+        .unwrap()
+    }
+
+    /// One copy of document `i`: every field (and `seo.title`) from `VALUES`, each
+    /// field stepping through them at its own rate so values meet in every pairing.
+    fn copy(i: usize, salt: usize) -> String {
+        let pick = |j: usize| VALUES[(i * (2 * j + 3) + j + salt) % VALUES.len()];
+        let mut parts: Vec<String> = FIELDS
+            .iter()
+            .enumerate()
+            .filter_map(|(j, name)| pick(j).map(|v| format!("\"{name}\": {v}")))
+            .collect();
+        if let Some(v) = pick(FIELDS.len()) {
+            parts.push(format!("\"seo\": {{\"title\": {v}}}"));
+        }
+        format!("{{{}}}", parts.join(", "))
+    }
+
+    /// 64 documents, a third A's, with a published copy and a draft that differ.
+    async fn seed(pool: &PgPool) -> Uuid {
+        let c = collections::create(pool, &items()).await.unwrap().id;
+        for i in 0..64 {
+            sqlx::query(
+                "INSERT INTO documents (id, tenant_id, collection_id, status, published, draft,
+                     created_by, created_at, updated_at, published_updated_at)
+                 VALUES (gen_random_uuid(), $1, $2, 'published', $3::jsonb, $4::jsonb, $5,
+                     '2026-01-01'::timestamptz + $6 * interval '1 min',
+                     '2026-01-01'::timestamptz + $6 * interval '1 min',
+                     '2026-01-01'::timestamptz + $6 * interval '1 min')",
+            )
+            .bind(tachyon_db::DEFAULT_TENANT)
+            .bind(c)
+            .bind(copy(i, 0))
+            .bind(copy(i, 5))
+            .bind(if i % 3 == 0 { A } else { B })
+            .bind((i % 5) as f64)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        c
+    }
+
+    fn lq<'a>(
+        sort: &'a Sort,
+        read: &'a Readable,
+        limit: i64,
+        after: Option<&'a Cursor>,
+    ) -> ListQuery<'a> {
+        ListQuery {
+            filter: None,
+            sort: Some(sort),
+            limit,
+            offset: 0,
+            after,
+            count: false,
+            read,
+        }
+    }
+
+    async fn ids(pool: &PgPool, c: Uuid, q: &ListQuery<'_>) -> (Vec<Uuid>, Option<Cursor>) {
+        let page = query::list(pool, c, q).await.unwrap();
+        (page.docs.iter().map(|d| d.id).collect(), page.next)
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn cursor_pages_join_up_to_the_full_order(pool: PgPool) {
+        let c = seed(&pool).await;
+        let fields = items().fields;
+        let draft = Readable {
+            copy: DocCopy::Draft,
+            ..PUBLISHED.clone()
+        };
+        let authors = Readable {
+            filter: None,
+            copy: DocCopy::Draft,
+            owner: Some(A),
+            otherwise: Some(Box::new(PUBLISHED.clone())),
+        };
+        let mut names: Vec<String> = FIELDS.iter().map(|f| (*f).to_owned()).collect();
+        names.extend(["seo.title", "createdAt", "updatedAt", "id"].map(String::from));
+        for read in [&PUBLISHED, &draft, &authors] {
+            for name in &names {
+                for dir in ["", "-"] {
+                    let s = parse_sort(&fields, &format!("{dir}{name}")).unwrap();
+                    let (all, _) = ids(&pool, c, &lq(&s, read, 1000, None)).await;
+                    assert_eq!(all.len(), 64);
+                    for limit in [1, 2, 3, 7] {
+                        let mut walked = Vec::new();
+                        let mut after: Option<Cursor> = None;
+                        loop {
+                            let (page, next) =
+                                ids(&pool, c, &lq(&s, read, limit, after.as_ref())).await;
+                            walked.extend(page);
+                            assert!(walked.len() <= all.len(), "{dir}{name} by {limit}");
+                            // As a client sends it back: through the token, and checked.
+                            after = next.map(|n| Cursor::decode(&n.encode()).unwrap());
+                            match &after {
+                                Some(c) => assert!(c.fits(Some(&s)), "{dir}{name}: {c:?}"),
+                                None => break,
+                            }
+                        }
+                        assert_eq!(walked, all, "{dir}{name} by {limit}, {:?}", read.copy);
+                    }
                 }
             }
         }
