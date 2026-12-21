@@ -29,7 +29,7 @@ use tachyon_core::{Field, FieldError, FieldKind};
 use tachyon_db::collections::Collection;
 use tachyon_db::documents;
 use tachyon_db::files::{self, FileRow, NewFile};
-use tachyon_db::{DbError, DocCopy};
+use tachyon_db::{DbError, DocCopy, End, in_tx};
 pub(crate) use tachyon_media::fetch::Spool;
 use tachyon_media::fetch::{FetchError, HEAD, MAX_URL};
 use tachyon_media::image::{self as picture, ImageError};
@@ -204,12 +204,14 @@ async fn claimed(
     let Some(user) = access.user_id() else {
         return Err(unclaimed());
     };
-    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
     let key = access.key_id();
     // What this request may still take; outside the router, an upload's limit.
     let margin = limit.map_or(state.media.timeout, crate::Limit::left);
-    let row = files::claim_pending(&mut tx, c.id, &f.filename, user, key, document, margin).await?;
-    tx.commit().await.map_err(DbError::from)?;
+    let row = in_tx::<_, ApiError>(&state.pool, async |tx| {
+        let row = files::claim_pending(tx, c.id, &f.filename, user, key, document, margin).await?;
+        Ok(End::Commit(row))
+    })
+    .await?;
     let row = row.ok_or_else(unclaimed)?;
     let id = row.id;
     let storage = state.media.storages.get(&row.storage).ok_or_else(|| {
@@ -1468,10 +1470,11 @@ pub(crate) async fn persist(
     let file = match &f.source {
         // Reserved when its instructions were given; now it's known what it is.
         Source::Claimed { file, .. } => {
-            let mut tx = state.pool.begin().await.map_err(DbError::from)?;
-            let settled = files::settle_in(&mut tx, file.id, &new, key_of).await?;
-            tx.commit().await.map_err(DbError::from)?;
-            settled
+            in_tx::<_, ApiError>(&state.pool, async |tx| {
+                let settled = files::settle_in(tx, file.id, &new, key_of).await?;
+                Ok(End::Commit(settled))
+            })
+            .await?
         }
         _ => files::reserve(&state.pool, &new, key_of).await?,
     };
