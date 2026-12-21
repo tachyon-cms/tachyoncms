@@ -1,5 +1,9 @@
 //! The jobs that delete stored files, run by a real worker against local storage, and
 //! those that make every file's sizes again when its collection's schema changes.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 
 mod common;
 

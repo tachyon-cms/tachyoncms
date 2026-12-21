@@ -1184,6 +1184,10 @@ fn push_references(
 /// A read-only transaction whose every query sees one snapshot, so what an earlier query
 /// found still holds for a later one.
 pub async fn snapshot(pool: &PgPool) -> Result<sqlx::Transaction<'static, Postgres>, DbError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "handed to the caller, read-only: it takes no row locks"
+    )]
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)

@@ -1,5 +1,9 @@
 //! An upload's `imageSizes`, made on the jobs worker and written wherever the file is
 //! described: its row, both copies of the document and its versions.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 
 mod common;
 

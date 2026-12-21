@@ -26,6 +26,10 @@ pub async fn in_tx<T, E>(
 where
     E: From<DbError>,
 {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one place a pool's transaction begins"
+    )]
     let mut tx = pool.begin().await.map_err(DbError::from)?;
     match work(&mut tx).await {
         Ok(End::Commit(t)) => {

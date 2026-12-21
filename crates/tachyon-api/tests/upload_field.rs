@@ -1,4 +1,8 @@
 //! The `upload` field: a relationship whose targets hold files.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 
 mod common;
 

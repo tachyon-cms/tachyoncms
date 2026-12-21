@@ -1,0 +1,5 @@
+# A transaction dropped rather than ended keeps its locks until the pool takes its connection
+# back: begin one through `tachyon_db::in_tx`, which ends it on every way out.
+disallowed-methods = [
+    { path = "sqlx::Pool::begin", reason = "use tachyon_db::in_tx, which commits or rolls back on every way out" },
+]

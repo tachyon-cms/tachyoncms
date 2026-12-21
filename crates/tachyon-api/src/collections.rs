@@ -1318,6 +1318,10 @@ async fn run_delete(state: &AppState, job: &Job) -> Result<(), JobError> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "tests hold transactions open on purpose"
+)]
 mod tests {
     use std::time::Duration;
 
