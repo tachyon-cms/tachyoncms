@@ -848,6 +848,14 @@ fn list_select<'q>(
     ));
     // One extra row says whether another page follows, without a separate count.
     let rows = q.limit.saturating_add(1);
+    let piece = Piece {
+        base: &base,
+        q,
+        sort_expr: &sort_expr,
+        descending,
+        near,
+        trash,
+    };
     if scope.mixed() {
         // Each copy sorted and limited on its own, so each can walk its index and stop
         // at the page. No document is in both, so merging them keeps the same order.
@@ -856,20 +864,26 @@ fn list_select<'q>(
             if i > 0 {
                 qb.push(" UNION ALL ");
             }
-            qb.push("(SELECT * FROM (");
-            push_way(&mut qb, collection_id, way, unless);
-            qb.push(") AS documents WHERE TRUE");
-            if let Some(f) = q.filter {
-                qb.push(" AND ");
-                push_filter_in(&mut qb, f, &base);
-            }
-            if let Some(cursor) = q.after {
-                qb.push(" AND ");
-                push_after(&mut qb, q.sort, &sort_expr, descending, cursor);
-            }
-            push_order(&mut qb, &base, q.sort, near, trash);
-            qb.push_bind(rows.saturating_add(q.offset)).push(")");
+            qb.push("(");
+            let from = |qb: &mut QueryBuilder<Postgres>| {
+                qb.push(" FROM (");
+                push_way(qb, collection_id, way, unless);
+                qb.push(") AS documents WHERE TRUE");
+                if let Some(f) = q.filter {
+                    qb.push(" AND ");
+                    push_filter_in(qb, f, &base);
+                }
+            };
+            piece.push(&mut qb, &from, rows.saturating_add(q.offset));
+            qb.push(")");
         }
+        qb.push(") AS documents");
+    } else if q
+        .after
+        .is_some_and(|c| null_tail(q.sort, &sort_expr, c).is_some())
+    {
+        qb.push(" FROM (");
+        piece.push(&mut qb, &|qb| push_from(qb, &scope), rows);
         qb.push(") AS documents");
     } else {
         push_from(&mut qb, &scope);
@@ -881,6 +895,59 @@ fn list_select<'q>(
     push_order(&mut qb, &base, q.sort, near, trash);
     qb.push_bind(rows).push(" OFFSET ").push_bind(q.offset);
     Ok((qb, scope, near.is_some()))
+}
+
+/// What one part of a list's query reads: `SELECT *` from where it's given, after the
+/// cursor, in the list's order, limited.
+struct Piece<'a, 'q> {
+    base: &'a Base,
+    q: &'a ListQuery<'q>,
+    sort_expr: &'a str,
+    descending: bool,
+    near: Option<(&'q [String], f64, f64)>,
+    trash: Option<bool>,
+}
+
+impl Piece<'_, '_> {
+    /// `SELECT *` `from` (` FROM … WHERE …`) after the cursor, ordered, `rows` at most.
+    /// After a cursor with a value, the rows without one come from a second scan, run only
+    /// when the first doesn't fill the page: one OR over both can't start at the cursor.
+    fn push(
+        &self,
+        qb: &mut QueryBuilder<Postgres>,
+        from: &dyn Fn(&mut QueryBuilder<Postgres>),
+        rows: i64,
+    ) {
+        let q = self.q;
+        let ordered = |qb: &mut QueryBuilder<Postgres>| {
+            push_order(qb, self.base, q.sort, self.near, self.trash);
+            qb.push_bind(rows);
+        };
+        let Some(cursor) = q.after else {
+            qb.push("SELECT *");
+            from(qb);
+            ordered(qb);
+            return;
+        };
+        let tail = null_tail(q.sort, self.sort_expr, cursor);
+        if tail.is_some() {
+            qb.push("WITH seek AS MATERIALIZED (");
+        }
+        qb.push("SELECT *");
+        from(qb);
+        qb.push(" AND ");
+        push_after(qb, q.sort, self.sort_expr, self.descending, cursor);
+        ordered(qb);
+        if let Some(tail) = tail {
+            qb.push(") SELECT * FROM seek UNION ALL SELECT * FROM (SELECT *");
+            from(qb);
+            qb.push(format!(" AND {tail}"));
+            ordered(qb);
+            // Outside the limited scan, so Postgres checks it before starting that scan.
+            qb.push(") AS tail WHERE (SELECT count(*) FROM seek) < ")
+                .push_bind(rows);
+        }
+    }
 }
 
 /// ` ORDER BY … LIMIT `: a list's order, nearest first with `near` and no sort, the
@@ -1471,7 +1538,11 @@ fn push_trash_where(
     }
 }
 
-/// Rows after `cursor` in `ORDER BY sort_expr <dir> NULLS LAST, id DESC` order.
+/// Rows after `cursor` in `ORDER BY e <dir> [NULLS LAST], id DESC` order, written so an
+/// index in that order can start at the cursor. Descending, the tie-break runs the same
+/// way, so a row comparison seeks straight there; ascending it doesn't, so the index seeks
+/// to the value and only the ties before the cursor are filtered. Rows without a value
+/// follow only from a cursor among them: otherwise `null_tail` reads them.
 fn push_after(
     qb: &mut QueryBuilder<Postgres>,
     sort: Option<&Sort>,
@@ -1483,24 +1554,37 @@ fn push_after(
         qb.push("id < ").push_bind(cursor.id);
         return;
     };
-    match &cursor.value {
-        Some(v) => {
-            qb.push("(")
-                .push(e)
-                .push(if descending { " < " } else { " > " });
-            bind(qb, &sort.target, v);
-            qb.push(" OR (").push(e).push(" = ");
-            bind(qb, &sort.target, v);
-            qb.push(" AND id < ").push_bind(cursor.id);
-            qb.push(") OR ").push(e).push(" IS NULL)");
-        }
-        None => {
-            qb.push("(")
-                .push(e)
-                .push(" IS NULL AND id < ")
-                .push_bind(cursor.id)
-                .push(")");
-        }
+    let Some(v) = &cursor.value else {
+        qb.push("(")
+            .push(e)
+            .push(" IS NULL AND id < ")
+            .push_bind(cursor.id)
+            .push(")");
+        return;
+    };
+    if sort.target == Target::Id {
+        // `ORDER BY id <dir>`: the value is the id.
+        qb.push(if descending { "id < " } else { "id > " });
+        bind(qb, &sort.target, v);
+    } else if descending {
+        qb.push("(").push(e).push(", id) < (");
+        bind(qb, &sort.target, v);
+        qb.push(", ").push_bind(cursor.id).push(")");
+    } else {
+        qb.push("(").push(e).push(" >= ");
+        bind(qb, &sort.target, v);
+        qb.push(" AND (").push(e).push(" > ");
+        bind(qb, &sort.target, v);
+        qb.push(" OR id < ").push_bind(cursor.id).push("))");
+    }
+}
+
+/// The rows without a value, which follow every row with one (NULLS LAST): after a cursor
+/// with a value on a field, the condition that reads them. Built-in columns are never NULL.
+fn null_tail(sort: Option<&Sort>, e: &str, cursor: &Cursor) -> Option<String> {
+    match (&sort?.target, &cursor.value) {
+        (Target::Field { .. }, Some(_)) => Some(format!("{e} IS NULL")),
+        _ => None,
     }
 }
 
