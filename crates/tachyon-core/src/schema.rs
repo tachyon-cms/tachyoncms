@@ -998,19 +998,69 @@ impl BlockDef {
     }
 }
 
-/// Labels made from a slug, as words: `hero` reads "Hero" and "Heroes", `notes` reads
-/// "Note" and "Notes", and a word that's the same either way, like `news`, stays.
+/// Labels made from a block type's slug, which names one row: the slug as words, and that
+/// made plural (`hero` reads "Hero" and "Heroes", `features` stays "Features").
 fn labels_from(slug: &str) -> Labels {
-    let words = humanise(slug);
     Labels {
-        singular: pluralizer::pluralize(&words, 1, false),
-        plural: pluralizer::pluralize(&words, 2, false),
+        singular: humanise(slug),
+        plural: inflect(slug, Number::Plural),
     }
+}
+
+/// Words that inflecting gets wrong, kept as they are either way.
+const KEEP: &[&str] = &[
+    "analytics",
+    "basis",
+    "data",
+    "feedback",
+    "info",
+    "ios",
+    "lens",
+    "metadata",
+    "os",
+    "physics",
+    "sms",
+    "species",
+];
+
+#[derive(Clone, Copy)]
+enum Number {
+    Singular,
+    Plural,
+}
+
+/// A slug as words with its last word made singular or plural: `blog_posts` reads "Blog
+/// post", `site_news` stays "Site news". A word inflected to nothing stays as it is.
+fn inflect(slug: &str, to: Number) -> String {
+    let mut words = slug_words(slug);
+    if let Some(last) = words.last_mut().filter(|w| !KEEP.contains(&w.as_str())) {
+        let made = match (to, last.as_str()) {
+            (Number::Singular, "axes" | "axis") => "axis".to_owned(),
+            (Number::Plural, "axes" | "axis") => "axes".to_owned(),
+            (Number::Singular, w) => pluralizer::pluralize(w, 1, false),
+            (Number::Plural, w) => pluralizer::pluralize(w, 2, false),
+        };
+        if !made.is_empty() {
+            *last = made;
+        }
+    }
+    capitalise(&words.join(" "))
+}
+
+/// A slug's words, lowercase: `blog__posts_` has "blog" and "posts".
+fn slug_words(slug: &str) -> Vec<String> {
+    slug.split('_')
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// A slug as words, as the admin shows it: `blog_posts` reads "Blog posts".
 fn humanise(slug: &str) -> String {
-    let words = slug.replace('_', " ");
+    capitalise(&slug_words(slug).join(" "))
+}
+
+fn capitalise(words: &str) -> String {
     let mut chars = words.chars();
     chars
         .next()
@@ -2168,6 +2218,8 @@ impl CollectionSchema {
     /// collection's slug names many, so it's the plural as words, and the singular is that
     /// made singular (`notes` reads "Note", `news` stays "News"). A global names one thing,
     /// so its slug as words is both. A shared block is named as a block type in a field is.
+    /// Labels written equal to these are dropped on save, so they follow any later change
+    /// to how labels are made.
     pub fn labels_or_default(&self) -> Labels {
         self.labels.clone().unwrap_or_else(|| self.made_labels())
     }
@@ -2177,7 +2229,7 @@ impl CollectionSchema {
         let words = humanise(&self.slug);
         match self.kind {
             CollectionKind::Collection => Labels {
-                singular: pluralizer::pluralize(&words, 1, false),
+                singular: inflect(&self.slug, Number::Singular),
                 plural: words,
             },
             CollectionKind::Global => Labels {
@@ -2206,6 +2258,14 @@ impl CollectionSchema {
         let made = self.made_labels();
         drop(&mut self.labels, made);
         self.each_block_def(&mut |b| drop(&mut b.labels, labels_from(&b.slug)));
+    }
+
+    /// The schema with `drop_derived_labels` applied: two that name everything alike are
+    /// equal in this form, however their labels were written.
+    pub fn canonical(&self) -> Self {
+        let mut s = self.clone();
+        s.drop_derived_labels();
+        s
     }
 
     /// Calls `f` on every block type defined in place, at any depth.
@@ -7571,33 +7631,59 @@ mod tests {
         assert_eq!(back, schema(written));
     }
 
+    /// Every label the slug makes, pinned: a change to the rules, or to `pluralizer`, shows
+    /// up here first, and has to be meant.
     #[test]
     fn missing_labels_come_from_the_slug() {
-        let named = |slug: &str, kind: &str| {
+        let golden = [
+            // (slug, kind, singular, plural)
+            ("notes", "collection", "Note", "Notes"),
+            ("blog_posts", "collection", "Blog post", "Blog posts"),
+            ("categories", "collection", "Category", "Categories"),
+            ("people", "collection", "Person", "People"),
+            ("news", "collection", "News", "News"),
+            ("status", "collection", "Status", "Status"),
+            ("site_news", "collection", "Site news", "Site news"),
+            (
+                "product_series",
+                "collection",
+                "Product series",
+                "Product series",
+            ),
+            ("data", "collection", "Data", "Data"),
+            ("metadata", "collection", "Metadata", "Metadata"),
+            ("sms", "collection", "Sms", "Sms"),
+            ("lens", "collection", "Lens", "Lens"),
+            ("species", "collection", "Species", "Species"),
+            ("ios", "collection", "Ios", "Ios"),
+            ("os", "collection", "Os", "Os"),
+            ("axes", "collection", "Axis", "Axes"),
+            ("s", "collection", "S", "S"),
+            ("a", "collection", "A", "A"),
+            ("h1", "collection", "H1", "H1"),
+            ("blog__posts", "collection", "Blog post", "Blog posts"),
+            ("notes_", "collection", "Note", "Notes"),
+            ("site_settings", "global", "Site settings", "Site settings"),
+            ("hero", "block", "Hero", "Heroes"),
+            ("features", "block", "Features", "Features"),
+            ("stats", "block", "Stats", "Stats"),
+            ("columns", "block", "Columns", "Columns"),
+            ("related_posts", "block", "Related posts", "Related posts"),
+            ("faq", "block", "Faq", "Faqs"),
+            ("cta", "block", "Cta", "Ctas"),
+            ("x", "block", "X", "Xes"),
+            ("h1", "block", "H1", "H1s"),
+            ("data", "block", "Data", "Data"),
+            ("axis", "block", "Axis", "Axes"),
+        ];
+        for (slug, kind, singular, plural) in golden {
             let l = schema(json!({"slug": slug, "kind": kind, "fields": []})).labels_or_default();
-            (l.singular, l.plural)
-        };
-        let both = |a: &str, b: &str| (a.to_string(), b.to_string());
-        assert_eq!(named("notes", "collection"), both("Note", "Notes"));
-        assert_eq!(
-            named("blog_posts", "collection"),
-            both("Blog post", "Blog posts")
-        );
-        assert_eq!(
-            named("categories", "collection"),
-            both("Category", "Categories")
-        );
-        assert_eq!(named("people", "collection"), both("Person", "People"));
-        // Words whose singular is themselves aren't cut short.
-        assert_eq!(named("news", "collection"), both("News", "News"));
-        assert_eq!(named("status", "collection"), both("Status", "Status"));
-        // A global is one thing, so its slug is left as it is.
-        assert_eq!(
-            named("site_settings", "global"),
-            both("Site settings", "Site settings")
-        );
-        // A shared block is named as a block type in a field is.
-        assert_eq!(named("hero", "block"), both("Hero", "Heroes"));
+            assert_eq!(
+                (l.singular.as_str(), l.plural.as_str()),
+                (singular, plural),
+                "{kind} {slug}"
+            );
+        }
         // Labels written in the schema win, and stay all the compact JSON holds.
         let s = schema(
             json!({"slug": "library", "labels": {"singular": "File", "plural": "Library"}, "fields": []}),

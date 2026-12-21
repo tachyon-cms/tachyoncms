@@ -367,6 +367,46 @@ async fn block_types_without_labels_are_named_from_their_slug(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(stored.schema.to_compact_json()["fields"], pages["fields"]);
+    // Its own labels, the same as the slug makes, aren't stored either.
+    assert_eq!(stored.schema.labels, None);
+}
+
+/// Each starter as a release before missing labels were made stored it: its labels written
+/// out, every one of them what the slug would make or not.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_starter_stored_with_its_labels_saves_back_as_no_change(pool: PgPool) {
+    let app = common::admin_app(pool.clone()).await;
+    for starter in ["blog", "docs"] {
+        let path = format!(
+            "{}/../../admin/src/lib/setup/{starter}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for schema in file["collections"].as_array().unwrap() {
+            let slug = schema["slug"].as_str().unwrap();
+            if tachyon_db::collections::get_by_slug(&pool, slug)
+                .await
+                .is_ok()
+            {
+                continue;
+            }
+            let schema: tachyon_core::CollectionSchema =
+                serde_json::from_value(schema.clone()).unwrap();
+            tachyon_db::collections::create(&pool, &schema)
+                .await
+                .unwrap();
+            let read = entry(&app, slug).await;
+            let base = format!("/api/admin/collections/{slug}");
+            let body = json!({"schema": read["schema"]});
+            let res = ok(&app, "POST", &format!("{base}/preview"), body.clone()).await;
+            assert_eq!(res["diff"]["changes"], json!([]), "{slug}: {res}");
+            let res = ok(&app, "PUT", &base, body).await;
+            assert_eq!(
+                res["collection"]["schemaVersion"], read["schemaVersion"],
+                "{slug}: {res}"
+            );
+        }
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]

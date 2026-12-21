@@ -10,9 +10,11 @@ test("labelOf takes the schema's labels first", () =>
     plural: "Library",
   }));
 
-test("labelOf takes the labels the server made from the slug", () =>
-  // `GET /api/admin/collections` answers a `notes` with no labels of its own like this.
-  expect(labelOf({ slug: "notes", labels: { singular: "Note", plural: "Notes" } })).toEqual({ singular: "Note", plural: "Notes" }));
+test("humanise reads underscore runs as the server does", () => {
+  // As tachyon-core's `humanise`: split on `_`, drop the empty words, one space between.
+  expect(humanise("notes_")).toBe("Notes");
+  expect(humanise("blog__posts")).toBe("Blog posts");
+});
 
 test("labelOf doesn't guess a singular from the slug, leaving that to the server", () => {
   expect(labelOf({ slug: "notes" }).singular).toBe("Notes");
