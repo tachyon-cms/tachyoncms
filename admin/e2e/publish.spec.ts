@@ -130,9 +130,11 @@ test.describe("publish box", { tag: "@cross" }, () => {
     await author.dispose();
     await signIn(page, "author");
 
+    // The list's own requests only: the dashboard that sign-in lands on asks for its
+    // Recently edited answers too, and the move to the list can catch that in flight.
     const asked: string[] = [];
     page.on("request", (r) => {
-      if (/\/api\/articles\/[^?]*access/.test(r.url())) asked.push(r.url());
+      if (/\/api\/articles\/[^?]*access/.test(r.url()) && r.frame().url().includes("/admin/collections/articles/")) asked.push(r.url());
     });
     await page.goto(`/admin/collections/articles/?search=${encodeURIComponent(live)}`);
     const theirs = page.getByRole("row").filter({ has: page.getByRole("link", { name: live, exact: true }) });
