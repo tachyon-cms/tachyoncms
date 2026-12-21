@@ -17,9 +17,12 @@ use crate::schema::{Field, FieldKind};
 
 thread_local!(pub(super) static STEPS: Cell<usize> = const { Cell::new(0) });
 
-/// The most one run may take, in a debug build: loose enough for a loaded CI runner, since
-/// the step counts are the guard that a quadratic loop can't pass (W1-R47).
-const BOUND: Duration = Duration::from_secs(10);
+/// The most one run may take, in a debug build: a guard against a hang, loose enough for a
+/// machine busy with other builds. It's no growth check: the step counts are, and they
+/// only see loops that call `step()` or `steps()` (W1-R47). A new loop over nodes, marks,
+/// lines or text must call one, or this bound is all that stands between it and quadratic
+/// work. The slowest path takes about 2s on an idle laptop.
+const BOUND: Duration = Duration::from_secs(60);
 
 /// A field that turns every feature on, links to posts, offers a `cta` block and holds
 /// files from `media`.
@@ -200,14 +203,21 @@ fn measure<T>(input: &T, op: &impl Fn(&T), runs: usize) -> (Duration, usize) {
 /// Runs `op` on each shape's `input`, made from the full shape: inside `BOUND`, and at most
 /// 8 counted steps a node.
 fn guard<T>(path: &str, input: impl Fn(&Value) -> T, op: impl Fn(&T)) {
-    for (name, full) in corpus() {
+    for ((name, full), (_, shape)) in corpus().iter().zip(SHAPES) {
         let full = input(full);
+        op(&full); // warm-up: first-touch allocation isn't the path's own cost
         let (t_full, steps) = measure(&full, &op, 3);
         eprintln!("{path} on {name}: {t_full:?} (steps: {steps})");
         // Steps first: they're the guard a machine's speed can't sway (W1-R47).
         assert!(
             steps <= 8 * MAX_NODES,
             "{path} on {name} took {steps} steps for {MAX_NODES} nodes"
+        );
+        // And they grow with the input: twice the nodes, about twice the steps.
+        let (_, half) = measure(&input(&shape(MAX_NODES / 2)), &op, 1);
+        assert!(
+            steps <= 2 * half + 64,
+            "{path} on {name} took {half} steps at half size, {steps} at full"
         );
         assert!(t_full < BOUND, "{path} on {name} took {t_full:?}");
     }
