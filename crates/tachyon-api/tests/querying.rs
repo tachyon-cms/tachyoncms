@@ -82,6 +82,37 @@ async fn cursor_pagination(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_cursor_pages_past_a_string_in_a_number_field(pool: PgPool) {
+    let app = app(pool.clone()).await;
+    // Left over from before `price` was a number: c holds a string, b nothing. Both sort
+    // after every number, c first as the newer.
+    sqlx::query(
+        "UPDATE documents SET published = CASE published->>'title'
+             WHEN 'c' THEN published || '{\"price\": \"str\"}'
+             ELSE published - 'price' END
+         WHERE published->>'title' IN ('b', 'c')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for sort in ["price", "-price"] {
+        let mut seen = Vec::new();
+        let mut uri = format!("/api/items?sort={sort}&limit=1");
+        loop {
+            let res = send(&app, "GET", &uri, None).await;
+            assert_eq!(res.status, 200, "{uri}: {}", res.json);
+            seen.extend(titles(&res.json).into_iter().map(str::to_owned));
+            let Some(cursor) = res.json["nextCursor"].as_str() else {
+                break;
+            };
+            uri = format!("/api/items?sort={sort}&limit=1&after={cursor}");
+            assert!(seen.len() < 3, "{sort}: {seen:?}");
+        }
+        assert_eq!(seen, ["a", "c", "b"], "{sort}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn system_timestamps_filter_at_full_precision(pool: PgPool) {
     let app = app(pool).await;
     let doc = send(&app, "GET", "/api/items?where[title][equals]=b", None)

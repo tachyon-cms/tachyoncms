@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tachyon_core::CollectionSchema;
-use tachyon_core::query::{DocCopy, ValueKind, parse_filter, parse_query};
+use tachyon_core::query::{Cursor, DocCopy, Scalar, ValueKind, parse_filter, parse_query};
 use tachyon_db::documents::{self, Prepared};
 use tachyon_db::indexes::{IndexKind, index_name, reconcile_indexes};
 use tachyon_db::query::{self, ListQuery, Readable};
@@ -526,4 +526,21 @@ async fn a_mixed_list_limits_each_copy_through_its_index(pool: PgPool) {
         lines.iter().any(|l| l.contains(&name)) && limits(&lines) == 3,
         "{lines:#?}"
     );
+
+    // A cursor page, resuming from a number or from the rows with none, walks it too.
+    for value in [Some(Scalar::Number(2.into())), None] {
+        let after = Cursor {
+            value,
+            id: uuid::Uuid::from_u128(9),
+        };
+        let next = ListQuery {
+            after: Some(&after),
+            ..by_price
+        };
+        let lines = query::explain_list(&mut conn, c.id, &next).await.unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains(&name)) && limits(&lines) == 3,
+            "{lines:#?}"
+        );
+    }
 }
