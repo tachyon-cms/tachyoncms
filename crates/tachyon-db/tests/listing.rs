@@ -1218,3 +1218,187 @@ mod cross {
         );
     }
 }
+
+/// A list read in each document's own copy (an Author's: their drafts, everyone else's
+/// published copy) sorts and limits each copy on its own, then merges them. Every page,
+/// by number or by cursor, is still a slice of the one full order.
+mod mixed {
+    use super::*;
+
+    const A: Uuid = Uuid::from_u128(0xa);
+    const B: Uuid = Uuid::from_u128(0xb);
+
+    fn posts() -> CollectionSchema {
+        serde_json::from_value(json!({"slug": "posts", "versions": {"drafts": true},
+            "fields": [{"name": "title", "type": "text"},
+                       {"name": "price", "type": "number", "filterable": true}]}))
+        .unwrap()
+    }
+
+    /// 40 posts: a third A's, some never published, prices and times with ties, some
+    /// without a price. Each copy's title says which copy it is.
+    async fn seed(pool: &PgPool) -> Uuid {
+        let c = collections::create(pool, &posts()).await.unwrap().id;
+        sqlx::query(
+            "INSERT INTO documents (id, tenant_id, collection_id, status, published, draft,
+                 created_by, created_at, updated_at, published_updated_at)
+             SELECT gen_random_uuid(), $1, $2,
+                 CASE WHEN i % 5 = 0 THEN 'draft' ELSE 'published' END,
+                 CASE WHEN i % 5 <> 0 THEN jsonb_build_object('title', 'p' || i)
+                     || CASE WHEN i % 7 = 0 THEN '{}' ELSE jsonb_build_object('price', i % 4) END
+                 END,
+                 jsonb_build_object('title', 'd' || i, 'price', i / 3 % 4),
+                 CASE WHEN i % 3 = 0 THEN $3 ELSE $4 END,
+                 '2026-01-01'::timestamptz + (i % 5) * interval '1 min',
+                 '2026-01-01'::timestamptz + (i % 6) * interval '1 min',
+                 '2026-01-01'::timestamptz + (i % 4) * interval '1 min'
+             FROM generate_series(1, 40) i",
+        )
+        .bind(tachyon_db::DEFAULT_TENANT)
+        .bind(c)
+        .bind(A)
+        .bind(B)
+        .execute(pool)
+        .await
+        .unwrap();
+        c
+    }
+
+    fn authors() -> Readable {
+        Readable {
+            filter: None,
+            copy: DocCopy::Draft,
+            owner: Some(A),
+            otherwise: Some(Box::new(PUBLISHED.clone())),
+        }
+    }
+
+    fn list_q<'a>(
+        read: &'a Readable,
+        filter: Option<&'a Filter>,
+        sort: Option<&'a Sort>,
+        limit: i64,
+        offset: i64,
+        after: Option<&'a Cursor>,
+    ) -> ListQuery<'a> {
+        ListQuery {
+            filter,
+            sort,
+            limit,
+            offset,
+            after,
+            count: true,
+            read,
+        }
+    }
+
+    fn titles_of(docs: &[documents::Document]) -> Vec<String> {
+        docs.iter()
+            .map(|d| d.data.0["title"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn the_newest_first_order_takes_each_document_in_its_own_copy(pool: PgPool) {
+        let c = seed(&pool).await;
+        let rows: Vec<(Uuid, i32, Option<String>, String)> = sqlx::query_as(
+            "SELECT id, CASE WHEN created_by = $2 THEN 1 ELSE 0 END,
+                 published->>'title', draft->>'title'
+             FROM documents WHERE collection_id = $1 ORDER BY id DESC",
+        )
+        .bind(c)
+        .bind(A)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let expected: Vec<String> = rows
+            .into_iter()
+            .filter_map(
+                |(_, mine, published, draft)| if mine == 1 { Some(draft) } else { published },
+            )
+            .collect();
+        let read = authors();
+        let page = query::list(&pool, c, &list_q(&read, None, None, 100, 0, None))
+            .await
+            .unwrap();
+        assert_eq!(titles_of(&page.docs), expected);
+        assert_eq!(page.total, Some(expected.len() as i64));
+    }
+
+    #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+    async fn every_page_is_a_slice_of_the_full_order(pool: PgPool) {
+        let c = seed(&pool).await;
+        let read = authors();
+        let schema = posts();
+        let sorts: Vec<Option<Sort>> = [
+            None,
+            Some("price"),
+            Some("-price"),
+            Some("title"),
+            Some("-updatedAt"),
+            Some("createdAt"),
+        ]
+        .into_iter()
+        .map(|s| s.map(|s| parse_sort(&schema.fields, s).unwrap()))
+        .collect();
+        let f = parse_filter(
+            &schema.fields,
+            &parse_query("where[price][gt]=0").unwrap()["where"],
+        )
+        .unwrap();
+        for filter in [None, Some(&f)] {
+            for s in &sorts {
+                let s = s.as_ref();
+                let full = query::list(&pool, c, &list_q(&read, filter, s, 1000, 0, None))
+                    .await
+                    .unwrap();
+                let all = titles_of(&full.docs);
+                let total = all.len();
+                assert_eq!(full.total, Some(total as i64), "{s:?}");
+                // Both copies take part, so pages cross from one to the other.
+                assert!(
+                    all.iter().any(|t| t.starts_with('d'))
+                        && all.iter().any(|t| t.starts_with('p')),
+                    "{all:?}"
+                );
+                for limit in [1, 3, 7] {
+                    let mut by_number = Vec::new();
+                    let mut offset = 0;
+                    loop {
+                        let page =
+                            query::list(&pool, c, &list_q(&read, filter, s, limit, offset, None))
+                                .await
+                                .unwrap();
+                        assert_eq!(page.total, Some(total as i64));
+                        by_number.extend(titles_of(&page.docs));
+                        offset += limit;
+                        assert_eq!(page.has_more, (offset as usize) < total);
+                        if !page.has_more {
+                            break;
+                        }
+                    }
+                    assert_eq!(by_number, all, "by number, {limit} at a time, {s:?}");
+
+                    let mut by_cursor = Vec::new();
+                    let mut after: Option<Cursor> = None;
+                    loop {
+                        let page = query::list(
+                            &pool,
+                            c,
+                            &list_q(&read, filter, s, limit, 0, after.as_ref()),
+                        )
+                        .await
+                        .unwrap();
+                        by_cursor.extend(titles_of(&page.docs));
+                        match page.next {
+                            Some(next) => after = Some(next),
+                            None => break,
+                        }
+                        assert!(by_cursor.len() <= total);
+                    }
+                    assert_eq!(by_cursor, all, "by cursor, {limit} at a time, {s:?}");
+                }
+            }
+        }
+    }
+}
