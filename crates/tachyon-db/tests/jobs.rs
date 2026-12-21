@@ -635,3 +635,75 @@ async fn add_once_with_one_pending_adds_none_and_leaves_the_callers_transaction(
         .unwrap();
     assert_eq!(ids, vec![first], "the pending one is left in place");
 }
+
+/// `conn`'s backend, to watch from another session.
+async fn pid(conn: &mut sqlx::PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap()
+}
+
+/// Backend `pid`'s state, as another session sees it: `idle in transaction (aborted)` while
+/// a dropped transaction's rollback waits for the connection's next use.
+async fn session_state(pool: &PgPool, pid: i32) -> String {
+    sqlx::query_scalar("SELECT state FROM pg_stat_activity WHERE pid = $1")
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A job naming a document but no collection, which the table refuses.
+fn refused(run_at: OffsetDateTime, key: &str) -> NewJob<'static> {
+    NewJob {
+        document_id: Some(Uuid::now_v7()),
+        ..job(run_at, Some(key))
+    }
+}
+
+/// An add that fails ends its transaction before it returns, rather than leaving the
+/// rollback for the connection's next use.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_failed_add_ends_its_transaction(pool: PgPool) {
+    let at = now(&pool).await;
+    for (i, which) in ["enqueue", "add_once", "replace_queued"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut conn = pool.acquire().await.unwrap();
+        let pid = pid(&mut conn).await;
+        let bad = refused(at, &format!("k{i}"));
+        let out = match which {
+            "enqueue" => jobs::enqueue(&mut conn, &bad).await.map(drop),
+            "add_once" => jobs::add_once(&mut conn, &bad).await.map(drop),
+            _ => jobs::replace_queued(&mut conn, &bad).await.map(drop),
+        };
+        assert!(out.is_err(), "{which} refused nothing");
+        assert_eq!(session_state(&pool, pid).await, "idle", "{which}");
+    }
+}
+
+/// So does a `replace_queued` whose cancel of the queued job fails, here past its wait for
+/// a lock on that job.
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn a_failed_replace_ends_its_transaction(pool: PgPool) {
+    let at = now(&pool).await;
+    let queued = add(&pool, &job(at, Some("k"))).await;
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE")
+        .bind(queued)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let pid = pid(&mut conn).await;
+    sqlx::query("SET lock_timeout = '50ms'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let out = jobs::replace_queued(&mut conn, &job(at, Some("k"))).await;
+    assert!(out.is_err(), "the cancel didn't wait on the held job");
+    assert_eq!(session_state(&pool, pid).await, "idle");
+    hold.rollback().await.unwrap();
+}

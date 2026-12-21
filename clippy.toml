@@ -1,5 +1,9 @@
 # A transaction dropped rather than ended keeps its locks until the pool takes its connection
-# back: begin one through `tachyon_db::in_tx`, which ends it on every way out.
+# back: begin one through `tachyon_db::in_tx`, which ends it on every way out it controls. A
+# cancelled or panicking caller still drops it, which only queues the rollback.
 disallowed-methods = [
     { path = "sqlx::Pool::begin", reason = "use tachyon_db::in_tx, which commits or rolls back on every way out" },
+    { path = "sqlx::Pool::try_begin", reason = "use tachyon_db::in_tx, which commits or rolls back on every way out" },
+    { path = "sqlx::Connection::begin", reason = "use tachyon_db::in_tx, or end the transaction on every way out" },
+    { path = "sqlx::Acquire::begin", reason = "use tachyon_db::in_tx, or end the transaction on every way out" },
 ]
