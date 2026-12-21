@@ -168,12 +168,20 @@ pub(crate) async fn list_in(
     access.permit(Action::Read, &c)?;
     let p = list_params(raw.as_deref(), &c, access)?;
     let read = access.listed_of(&c).ok_or_else(|| access.refuse())?;
+    let linked = match &p.linked_from {
+        Some(from) => crate::populate::linked_from(state, access, &c, from)?,
+        None => None,
+    };
+    let filter = match (p.filter.clone(), linked) {
+        (Some(a), Some(b)) => Some(tachyon_core::query::Filter::All(vec![a, b])),
+        (a, b) => a.or(b),
+    };
     let page = p.page.unwrap_or(1);
     let offset = (page - 1)
         .checked_mul(p.limit)
         .ok_or_else(|| ApiError::BadRequest("page is too large".into()))?;
     let q = ListQuery {
-        filter: p.filter.as_ref(),
+        filter: filter.as_ref(),
         sort: p.sort.as_ref(),
         limit: p.limit,
         offset: if p.after.is_some() { 0 } else { offset },

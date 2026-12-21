@@ -2538,6 +2538,14 @@ impl CollectionSchema {
             .collect()
     }
 
+    /// The relationship or upload field at the data path `path`, as `link_filters` names
+    /// it (`rows.author`, `layout.gallery.file`).
+    pub fn link_field(&self, path: &str) -> Option<&Field> {
+        self.fields_where(&|k| k.link().is_some())
+            .into_iter()
+            .find_map(|(p, f)| (p == path).then_some(f))
+    }
+
     /// Every field `keep` takes, with its data path, walked as `upload_links` walks.
     fn fields_where(&self, keep: &dyn Fn(&FieldKind) -> bool) -> Vec<(String, &Field)> {
         fn walk<'a>(
