@@ -602,6 +602,95 @@ async fn big_integers_filter_and_page_exactly(pool: PgPool) {
     assert_eq!(prices(&second), [9007199254740992]);
 }
 
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn cursors_resume_from_numbers_an_f64_cannot_hold(pool: PgPool) {
+    let c = collections::create(&pool, &schema()).await.unwrap().id;
+    // Raw JSON, so each value is stored exactly; neighbours differ past f64's 17 digits.
+    for price in [
+        "9007199254740993",
+        "9007199254740992",
+        "9007199254740994",
+        "12345678901234567890.123",
+        "12345678901234567890.124",
+        "12345678901234567890.12",
+        "12345678901234567890.1230",
+        "-12345678901234567890.123",
+    ] {
+        sqlx::query(
+            "INSERT INTO documents (id, tenant_id, collection_id, status, published)
+             VALUES (gen_random_uuid(), $1, $2, 'published', jsonb_build_object('price', $3::jsonb))",
+        )
+        .bind(tachyon_db::DEFAULT_TENANT)
+        .bind(c)
+        .bind(price)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let ids = |page: &query::Page| page.docs.iter().map(|d| d.id).collect::<Vec<_>>();
+    for s in [sort("price"), sort("-price")] {
+        let all = ids(&query::list(&pool, c, &q(None, Some(&s))).await.unwrap());
+        assert_eq!(all.len(), 8);
+        let mut walked = Vec::new();
+        let mut after: Option<Cursor> = None;
+        loop {
+            let page = query::list(
+                &pool,
+                c,
+                &ListQuery {
+                    limit: 1,
+                    after: after.as_ref(),
+                    ..q(None, Some(&s))
+                },
+            )
+            .await
+            .unwrap();
+            walked.extend(ids(&page));
+            assert!(walked.len() <= all.len(), "{s:?}");
+            // Each cursor survives the token a client sends back.
+            after = page.next.map(|n| Cursor::decode(&n.encode()).unwrap());
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(walked, all, "{s:?}");
+    }
+}
+
+#[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
+async fn number_cursors_from_before_exact_text_still_resume(pool: PgPool) {
+    let c = seed(&pool).await;
+    let by_price = sort("price");
+    // Older tokens carry a JSON number, not decimal text.
+    let first = query::list(
+        &pool,
+        c,
+        &ListQuery {
+            limit: 1,
+            ..q(None, Some(&by_price))
+        },
+    )
+    .await
+    .unwrap();
+    let old = Cursor {
+        value: Some(tachyon_core::query::Scalar::Number(
+            serde_json::Number::from_f64(1.5).unwrap(),
+        )),
+        id: first.docs[0].id,
+    };
+    assert!(old.fits(&by_price.target));
+    let rest = titles(
+        &pool,
+        c,
+        ListQuery {
+            after: Some(&old),
+            ..q(None, Some(&by_price))
+        },
+    )
+    .await;
+    assert_eq!(rest, ["Apple", "Cherry 100%", "date_fruit"]);
+}
+
 mod joins {
     use super::*;
     use std::collections::HashMap;

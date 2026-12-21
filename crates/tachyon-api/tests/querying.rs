@@ -110,6 +110,19 @@ async fn a_cursor_pages_past_a_string_in_a_number_field(pool: PgPool) {
         }
         assert_eq!(seen, ["a", "c", "b"], "{sort}");
     }
+    // A number cursor carries exact decimal text; text that isn't a decimal is refused.
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let id = "00000000-0000-0000-0000-000000000009";
+    for (value, status) in [
+        ("\"12345678901234567890.123\"", 200),
+        ("\"1 OR 1\"", 400),
+        ("2", 200),
+    ] {
+        let cursor = hex(&format!("[{value}, \"{id}\"]"));
+        let uri = format!("/api/items?sort=price&after={cursor}");
+        let res = send(&app, "GET", &uri, None).await;
+        assert_eq!(res.status, status, "{value}: {}", res.json);
+    }
 }
 
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
@@ -225,7 +238,8 @@ async fn bad_parameters_are_400(pool: PgPool) {
         ),
         ("after=zz".into(), "after isn't a valid cursor"),
         (
-            format!("sort=title&after={number_cursor}"),
+            // A number cursor is exact decimal text, which no checkbox sort takes.
+            format!("sort=live&after={number_cursor}"),
             "after doesn't match this sort; start again without it",
         ),
         (

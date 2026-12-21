@@ -1317,8 +1317,18 @@ impl Cursor {
                 | (Some(Scalar::Text(_)), ValueKind::Text | ValueKind::Date)
                 | (Some(Scalar::Number(_)), ValueKind::Number)
                 | (Some(Scalar::Bool(_)), ValueKind::Boolean)
-        )
+        ) || matches!((&self.value, target.kind()),
+            (Some(Scalar::Text(s)), ValueKind::Number) if is_decimal(s))
     }
+}
+
+/// Plain decimal text, as Postgres writes a `numeric`: how a number cursor carries its value
+/// exactly, past what an f64 holds.
+fn is_decimal(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (int, frac) = s.split_once('.').unwrap_or((s, "0"));
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    digits(int) && digits(frac)
 }
 
 #[cfg(test)]
@@ -1720,6 +1730,26 @@ mod tests {
             id: Uuid::nil(),
         };
         assert_eq!(Cursor::decode(&nul.encode()), None);
+        // A number cursor carries its exact decimal text; anything else is refused.
+        for (value, fits) in [
+            ("12345678901234567890.123", true),
+            ("-0.5", true),
+            ("100", true),
+            ("1e5", false),
+            ("1.", false),
+            (".5", false),
+            ("", false),
+            ("-", false),
+            ("NaN", false),
+            ("1 OR 1=1", false),
+        ] {
+            let c = Cursor {
+                value: Some(text(value)),
+                id: Uuid::nil(),
+            };
+            assert_eq!(Cursor::decode(&c.encode()), Some(c.clone()));
+            assert_eq!(c.fits(&field("price", ValueKind::Number)), fits, "{value}");
+        }
         let encoded = [hex("[1]"), hex("[1, \"nope\"]")];
         for bad in ["zz", "", "00"]
             .into_iter()

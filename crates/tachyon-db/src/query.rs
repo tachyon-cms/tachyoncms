@@ -258,6 +258,16 @@ fn bind(qb: &mut QueryBuilder<Postgres>, target: &Target, value: &Scalar) {
         (_, Scalar::Number(n)) => {
             qb.push_bind(n.to_string()).push("::numeric");
         }
+        // A number cursor's exact decimal text (`Cursor::fits` checked it).
+        (
+            Target::Field {
+                kind: ValueKind::Number,
+                ..
+            },
+            Scalar::Text(s),
+        ) => {
+            qb.push_bind(s.clone()).push("::numeric");
+        }
         (_, Scalar::Bool(b)) => {
             qb.push_bind(*b);
         }
@@ -1504,8 +1514,8 @@ fn sort_value(sort: Option<&Sort>, doc: &Document, key: Option<String>) -> Optio
         Target::UpdatedAt => doc.updated_at.format(&Rfc3339).ok().map(Scalar::Text),
         Target::Field { kind, .. } => {
             let key = key?;
+            // A number stays Postgres's own numeric text, exact where an f64 would round.
             Some(match kind {
-                ValueKind::Number => Scalar::Number(key.parse().ok()?),
                 ValueKind::Boolean => Scalar::Bool(key == "true"),
                 _ => Scalar::Text(key),
             })
