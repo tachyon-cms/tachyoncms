@@ -13,13 +13,13 @@
   import { uploadOf } from "#lib/media/upload.ts";
   import Field from "./Field.svelte";
   import { formContext, type FieldProps } from "./props.ts";
-  import { type Link, linksOf, linkTitle, schemaOf, searchable, searchableTitle, searchQuery, targetsOf, valueOf } from "./relationship.ts";
+  import { type Link, linkedFromOf, linksOf, linkTitle, schemaOf, searchable, searchableTitle, searchQuery, targetsOf, valueOf } from "./relationship.ts";
 
   // A link to other documents (D14a): the chosen ones, each opening its edit screen, and a
   // combobox that searches the target by its title. Several targets: a collection first.
   // `hasMany`: an ordered list, moved by buttons or by its handle, up to `maxRows`.
   // An upload field is one to an upload collection, with thumbnails and the library.
-  let { field, value = $bindable(), readOnly, errors, compact }: FieldProps = $props();
+  let { field, path, value = $bindable(), readOnly, errors, compact }: FieldProps = $props();
   const form = formContext();
   const label = $derived(fieldLabel(field));
   const chosen = $derived(linksOf(field, value));
@@ -122,7 +122,10 @@
     const slug = target;
     let found: { docs: ({ id: string } & Record<string, unknown>)[] };
     try {
-      found = await request("GET", slug === "users" ? "/api/users" : `/api/${encodeURIComponent(slug)}`, { query: searchQuery(field, slug, q, form.schemas) });
+      // Only what the save will take: the server applies the field's filter.
+      const from = form.doc && linkedFromOf(field, path, form.source, form.fields, form.doc(), form.schemas);
+      const query = searchQuery(field, slug, q, form.schemas, from || undefined);
+      found = await request("GET", slug === "users" ? "/api/users" : `/api/${encodeURIComponent(slug)}`, { query });
     } catch (e) {
       throw new Error(errorText(e).text, { cause: e });
     }
