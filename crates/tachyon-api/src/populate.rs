@@ -562,9 +562,9 @@ pub(crate) fn link_filter(
 /// (update a global), and whose field rules let them write the field and everything holding
 /// it. The field must also be in the schema they're shown, linking to `target`. Anything
 /// else is a 400 that says the same whether the collection or field doesn't exist or is
-/// kept from them. On either miss the schemas are read again once first, whichever it is,
-/// so a field another server just added is found, and a hidden one takes as long as a
-/// missing one.
+/// kept from them. On either miss the schemas are caught up first (`Schemas::catch_up`),
+/// whichever it is, so a field another server just added is found, and a hidden one takes
+/// as long as a missing one.
 pub(crate) async fn linked_from(
     state: &AppState,
     access: &Access,
@@ -579,7 +579,7 @@ pub(crate) async fn linked_from(
     if let Ok(found) = resolve_linked_from(state, access, target, slug, path) {
         return Ok(found);
     }
-    state.schemas.reload(&state.pool).await?;
+    state.schemas.catch_up(&state.pool).await?;
     resolve_linked_from(state, access, target, slug, path).map_err(ApiError::BadRequest)
 }
 

@@ -575,11 +575,13 @@ async fn a_filter_that_no_longer_fits_lists_nothing(pool: PgPool) {
 #[sqlx::test(migrator = "tachyon_db::MIGRATOR")]
 async fn a_miss_reads_the_schemas_again(pool: PgPool) {
     let (_, editor, t) = setup(&pool).await;
-    // Straight into the stored schema, so no server is told and every cache is behind.
+    // Saved as a save would, but straight into the table, so no server is told and every
+    // cache is behind.
     sqlx::query(
         r#"UPDATE collections SET schema = jsonb_set(schema, '{fields}', schema->'fields' ||
            '[{"name": "newTag", "type": "relationship", "relationTo": "tags",
-              "filterOptions": {"state": {"equals": "live"}}}]') WHERE slug = 'posts'"#,
+              "filterOptions": {"state": {"equals": "live"}}}]'),
+           schema_version = schema_version + 1, updated_at = now() WHERE slug = 'posts'"#,
     )
     .execute(&pool)
     .await
