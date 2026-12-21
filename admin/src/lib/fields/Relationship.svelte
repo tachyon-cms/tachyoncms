@@ -118,13 +118,14 @@
     else write([link], [next++]);
   }
 
+  /** What the search and the library send so the server offers only what the save will take. */
+  const linkedFrom = () => (form.doc ? linkedFromOf(field, path, form.source, form.fields, form.doc(), form.schemas) : undefined);
+
   async function find(q: string): Promise<Option[]> {
     const slug = target;
     let found: { docs: ({ id: string } & Record<string, unknown>)[] };
     try {
-      // Only what the save will take: the server applies the field's filter.
-      const from = form.doc && linkedFromOf(field, path, form.source, form.fields, form.doc(), form.schemas);
-      const query = searchQuery(field, slug, q, form.schemas, from || undefined);
+      const query = searchQuery(field, slug, q, form.schemas, linkedFrom());
       found = await request("GET", slug === "users" ? "/api/users" : `/api/${encodeURIComponent(slug)}`, { query });
     } catch (e) {
       throw new Error(errorText(e).text, { cause: e });
@@ -252,6 +253,7 @@
           <LibraryDialog
             schema={schemaOf(target, form.schemas) ?? { slug: target, fields: [] }}
             {field}
+            from={linkedFrom()}
             chosen={chosen.filter((l) => l.relationTo === target).map((l) => l.id)}
             {many}
             onpick={(d) => {
