@@ -293,6 +293,20 @@ pub async fn take_over(pool: &PgPool, id: Uuid) -> i32 {
     .unwrap()
 }
 
+/// `take_over`, then the taker's run done too, so the job's dedupe key is free again: a run
+/// that lost the job and still went on could then queue its next batch under that key.
+pub async fn take_over_and_finish(pool: &PgPool, id: Uuid) -> i32 {
+    sqlx::query_scalar(
+        "UPDATE jobs SET state = 'done', attempts = attempts + 1, locked_until = NULL,
+             finished_at = clock_timestamp()
+         WHERE id = $1 RETURNING attempts",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 /// Job `id`'s state, attempts and result, as a run that lost it must leave them.
 pub async fn job_row(pool: &PgPool, id: Uuid) -> (String, i32, Option<Value>) {
     sqlx::query_as("SELECT state, attempts, result FROM jobs WHERE id = $1")

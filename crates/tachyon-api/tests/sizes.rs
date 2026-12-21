@@ -2141,6 +2141,18 @@ async fn an_attributes_walk_taken_over_leaves_the_job_to_the_taker(pool: PgPool)
     collection(&app, "media", json!({}), json!({})).await;
     let page = post(&app, "/api/media", b"<x:html>hi</x:html>", "a.xml", None).await;
     assert_eq!(page.status, 201, "{}", page.json);
+    // A full batch and one more, so a run that completed would queue the next batch.
+    for i in 0..50 {
+        let more = post(
+            &app,
+            "/api/media",
+            b"<x:html>hi</x:html>",
+            &format!("b{i}.xml"),
+            None,
+        )
+        .await;
+        assert_eq!(more.status, 201, "{}", more.json);
+    }
     *gate.hold.lock().unwrap() = Some(key_of(&pool, &page).await);
     walk_attributes(&pool).await;
     until_waiting(&gate, 1).await;
@@ -2148,11 +2160,19 @@ async fn an_attributes_walk_taken_over_leaves_the_job_to_the_taker(pool: PgPool)
         .fetch_one(&pool)
         .await
         .unwrap();
-    let attempt = common::take_over(&pool, job).await;
+    let attempt = common::take_over_and_finish(&pool, job).await;
     gate.open.send_replace(true);
     common::until_runs_end(&gate.running).await;
     assert_eq!(
         common::job_row(&pool, job).await,
-        ("running".to_owned(), attempt, None)
+        ("done".to_owned(), attempt, None)
     );
+    // A next batch starts after the last file it walked.
+    let next: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'file_attributes' AND payload->>'after' IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(next, 0, "the next batch was queued");
 }

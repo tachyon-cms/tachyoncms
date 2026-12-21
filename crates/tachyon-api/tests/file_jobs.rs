@@ -3314,6 +3314,11 @@ mod hash_walk {
         let app = drafted(&pool, &d).await;
         let (id, file) = posted(&app, &pool, "a.png", 3, true).await;
         unhash(&pool, file).await;
+        // A full batch and one more, so a run that completed would queue the next batch.
+        for i in 0..50 {
+            let (_, more) = posted(&app, &pool, &format!("b{i}.png"), 3, false).await;
+            unhash(&pool, more).await;
+        }
         let mut hold = pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM documents WHERE id = $1::uuid FOR UPDATE")
             .bind(&id)
@@ -3330,7 +3335,7 @@ mod hash_walk {
             common::holder_lock_waiters(&pool).await >= 1
         })
         .await;
-        let attempt = common::take_over(&pool, job).await;
+        let attempt = common::take_over_and_finish(&pool, job).await;
         hold.commit().await.unwrap();
         common::until_runs_end(&running).await;
         let mut check = pool.begin().await.unwrap();
@@ -3348,12 +3353,13 @@ mod hash_walk {
         check.rollback().await.unwrap();
         assert_eq!(
             common::job_row(&pool, job).await,
-            ("running".to_owned(), attempt, None)
+            ("done".to_owned(), attempt, None)
         );
-        assert_eq!(
-            count(&pool, "SELECT count(*) FROM jobs WHERE kind = 'hash_files'").await,
-            1
-        );
+        // A next batch starts after the last file it walked; a walk from the start (the
+        // server's requeue, once the taker's done) isn't one.
+        let next =
+            "SELECT count(*) FROM jobs WHERE kind = 'hash_files' AND payload->>'after' IS NOT NULL";
+        assert_eq!(count(&pool, next).await, 0, "the next batch was queued");
         slow.close().await;
     }
 
