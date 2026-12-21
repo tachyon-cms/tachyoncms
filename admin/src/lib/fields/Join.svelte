@@ -133,10 +133,6 @@
     background: var(--c-surface);
     color: var(--c-text);
   }
-  .pages button:disabled {
-    cursor: not-allowed;
-    opacity: 0.5;
-  }
   .link {
     min-height: 1.5rem;
     margin-left: 0.5rem;

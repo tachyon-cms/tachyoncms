@@ -285,9 +285,6 @@
     border-color: var(--c-danger);
     color: var(--c-danger);
   }
-  button:disabled {
-    opacity: 0.6;
-  }
   .more,
   .refused,
   .working {
